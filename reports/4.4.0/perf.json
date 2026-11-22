@@ -1,0 +1,816 @@
+{
+    "tag": "4.4.0",
+    "generated_at": "2026-11-22T01:45:23Z",
+    "parent_pipeline_id": 69280,
+    "child_pipeline_id": 69289,
+    "summary": {
+        "total_tests": 853,
+        "passed_tests": 830,
+        "failed_tests": 22,
+        "total_languages": 44,
+        "passed_languages": 28,
+        "avg_duration_seconds": 358,
+        "max_duration_seconds": 993,
+        "min_duration_seconds": 6,
+        "slowest_language": "d",
+        "fastest_language": "lumbda"
+    },
+    "api_health": {
+        "score": 0,
+        "total_retries": 507,
+        "retries_by_type": {
+            "rate_limit_429": 252,
+            "server_error_5xx": 255,
+            "timeout": 0,
+            "connection": 0
+        },
+        "tests_with_retries": 138,
+        "per_language": [
+  {
+    "language": "bash",
+    "retries": 13,
+    "rate_limit_429": 5,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "clojure",
+    "retries": 20,
+    "rate_limit_429": 9,
+    "server_error_5xx": 11,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "cobol",
+    "retries": 22,
+    "rate_limit_429": 11,
+    "server_error_5xx": 11,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "d",
+    "retries": 29,
+    "rate_limit_429": 11,
+    "server_error_5xx": 18,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "forth",
+    "retries": 20,
+    "rate_limit_429": 12,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 5
+  },
+  {
+    "language": "fortran",
+    "retries": 21,
+    "rate_limit_429": 11,
+    "server_error_5xx": 10,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 5
+  },
+  {
+    "language": "go",
+    "retries": 21,
+    "rate_limit_429": 5,
+    "server_error_5xx": 16,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 5
+  },
+  {
+    "language": "javascript",
+    "retries": 21,
+    "rate_limit_429": 11,
+    "server_error_5xx": 10,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "lua",
+    "retries": 22,
+    "rate_limit_429": 10,
+    "server_error_5xx": 12,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "objc",
+    "retries": 18,
+    "rate_limit_429": 10,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "ocaml",
+    "retries": 15,
+    "rate_limit_429": 6,
+    "server_error_5xx": 9,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "powershell",
+    "retries": 4,
+    "rate_limit_429": 4,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "r",
+    "retries": 21,
+    "rate_limit_429": 7,
+    "server_error_5xx": 14,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 5
+  },
+  {
+    "language": "raku",
+    "retries": 11,
+    "rate_limit_429": 3,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "scheme",
+    "retries": 14,
+    "rate_limit_429": 10,
+    "server_error_5xx": 4,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "typescript",
+    "retries": 22,
+    "rate_limit_429": 11,
+    "server_error_5xx": 11,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "awk",
+    "retries": 0,
+    "rate_limit_429": 0,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 1
+  },
+  {
+    "language": "c",
+    "retries": 4,
+    "rate_limit_429": 4,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "commonlisp",
+    "retries": 19,
+    "rate_limit_429": 12,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "cpp",
+    "retries": 8,
+    "rate_limit_429": 4,
+    "server_error_5xx": 4,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "crystal",
+    "retries": 9,
+    "rate_limit_429": 2,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 1
+  },
+  {
+    "language": "csharp",
+    "retries": 9,
+    "rate_limit_429": 8,
+    "server_error_5xx": 1,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "dart",
+    "retries": 10,
+    "rate_limit_429": 5,
+    "server_error_5xx": 5,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 5
+  },
+  {
+    "language": "deno",
+    "retries": 4,
+    "rate_limit_429": 3,
+    "server_error_5xx": 1,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "dotnet",
+    "retries": 6,
+    "rate_limit_429": 6,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "elixir",
+    "retries": 11,
+    "rate_limit_429": 6,
+    "server_error_5xx": 5,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "erlang",
+    "retries": 12,
+    "rate_limit_429": 5,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "fsharp",
+    "retries": 4,
+    "rate_limit_429": 4,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "groovy",
+    "retries": 10,
+    "rate_limit_429": 5,
+    "server_error_5xx": 5,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "haskell",
+    "retries": 11,
+    "rate_limit_429": 3,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "java",
+    "retries": 8,
+    "rate_limit_429": 8,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "julia",
+    "retries": 17,
+    "rate_limit_429": 10,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "kotlin",
+    "retries": 7,
+    "rate_limit_429": 3,
+    "server_error_5xx": 4,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "nim",
+    "retries": 5,
+    "rate_limit_429": 0,
+    "server_error_5xx": 5,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "perl",
+    "retries": 5,
+    "rate_limit_429": 4,
+    "server_error_5xx": 1,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "php",
+    "retries": 3,
+    "rate_limit_429": 2,
+    "server_error_5xx": 1,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 1
+  },
+  {
+    "language": "prolog",
+    "retries": 2,
+    "rate_limit_429": 2,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "python",
+    "retries": 3,
+    "rate_limit_429": 3,
+    "server_error_5xx": 0,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "ruby",
+    "retries": 3,
+    "rate_limit_429": 2,
+    "server_error_5xx": 1,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "rust",
+    "retries": 9,
+    "rate_limit_429": 1,
+    "server_error_5xx": 8,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 2
+  },
+  {
+    "language": "tcl",
+    "retries": 9,
+    "rate_limit_429": 3,
+    "server_error_5xx": 6,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  },
+  {
+    "language": "v",
+    "retries": 11,
+    "rate_limit_429": 4,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 4
+  },
+  {
+    "language": "zig",
+    "retries": 14,
+    "rate_limit_429": 7,
+    "server_error_5xx": 7,
+    "timeout": 0,
+    "connection": 0,
+    "tests_with_retries": 3
+  }
+]
+    },
+    "languages": [
+  {
+    "language": "d",
+    "status": "Failed",
+    "queued_duration": 245.911743,
+    "started_at": "2026-11-22T01:25:36Z",
+    "updated_at": "2026-11-22T01:42:09Z",
+    "job_id": 202913,
+    "duration_seconds": 993
+  },
+  {
+    "language": "cobol",
+    "status": "Failed",
+    "queued_duration": 412.304341,
+    "started_at": "2026-11-22T01:29:43Z",
+    "updated_at": "2026-11-22T01:42:09Z",
+    "job_id": 202915,
+    "duration_seconds": 746
+  },
+  {
+    "language": "clojure",
+    "status": "Failed",
+    "queued_duration": 483.678727,
+    "started_at": "2026-11-22T01:31:57Z",
+    "updated_at": "2026-11-22T01:43:39Z",
+    "job_id": 202920,
+    "duration_seconds": 702
+  },
+  {
+    "language": "typescript",
+    "status": "Failed",
+    "queued_duration": 442.070975,
+    "started_at": "2026-11-22T01:32:08Z",
+    "updated_at": "2026-11-22T01:43:45Z",
+    "job_id": 202921,
+    "duration_seconds": 697
+  },
+  {
+    "language": "go",
+    "status": "Failed",
+    "queued_duration": 468.476954,
+    "started_at": "2026-11-22T01:31:10Z",
+    "updated_at": "2026-11-22T01:42:40Z",
+    "job_id": 202918,
+    "duration_seconds": 690
+  },
+  {
+    "language": "commonlisp",
+    "status": "Passed",
+    "queued_duration": 493.759089,
+    "started_at": "2026-11-22T01:33:42Z",
+    "updated_at": "2026-11-22T01:43:49Z",
+    "job_id": 202923,
+    "duration_seconds": 607
+  },
+  {
+    "language": "javascript",
+    "status": "Failed",
+    "queued_duration": 684.672326,
+    "started_at": "2026-11-22T01:25:28Z",
+    "updated_at": "2026-11-22T01:35:11Z",
+    "job_id": 202908,
+    "duration_seconds": 583
+  },
+  {
+    "language": "forth",
+    "status": "Failed",
+    "queued_duration": 184.082317,
+    "started_at": "2026-11-22T01:34:13Z",
+    "updated_at": "2026-11-22T01:43:36Z",
+    "job_id": 202928,
+    "duration_seconds": 563
+  },
+  {
+    "language": "fortran",
+    "status": "Failed",
+    "queued_duration": 252.800063,
+    "started_at": "2026-11-22T01:25:58Z",
+    "updated_at": "2026-11-22T01:34:52Z",
+    "job_id": 202914,
+    "duration_seconds": 534
+  },
+  {
+    "language": "objc",
+    "status": "Failed",
+    "queued_duration": 140.168046,
+    "started_at": "2026-11-22T01:34:28Z",
+    "updated_at": "2026-11-22T01:43:20Z",
+    "job_id": 202929,
+    "duration_seconds": 532
+  },
+  {
+    "language": "r",
+    "status": "Failed",
+    "queued_duration": 524.329312,
+    "started_at": "2026-11-22T01:25:30Z",
+    "updated_at": "2026-11-22T01:34:12Z",
+    "job_id": 202910,
+    "duration_seconds": 522
+  },
+  {
+    "language": "lua",
+    "status": "Failed",
+    "queued_duration": 681.997269,
+    "started_at": "2026-11-22T01:25:29Z",
+    "updated_at": "2026-11-22T01:34:10Z",
+    "job_id": 202909,
+    "duration_seconds": 521
+  },
+  {
+    "language": "rust",
+    "status": "Passed",
+    "queued_duration": 1.040943,
+    "started_at": "2026-11-22T01:35:36Z",
+    "updated_at": "2026-11-22T01:44:04Z",
+    "job_id": 202937,
+    "duration_seconds": 508
+  },
+  {
+    "language": "erlang",
+    "status": "Passed",
+    "queued_duration": 89.773592,
+    "started_at": "2026-11-22T01:35:11Z",
+    "updated_at": "2026-11-22T01:43:34Z",
+    "job_id": 202934,
+    "duration_seconds": 503
+  },
+  {
+    "language": "haskell",
+    "status": "Passed",
+    "queued_duration": 3.499895,
+    "started_at": "2026-11-22T01:35:18Z",
+    "updated_at": "2026-11-22T01:43:32Z",
+    "job_id": 202936,
+    "duration_seconds": 494
+  },
+  {
+    "language": "julia",
+    "status": "Passed",
+    "queued_duration": 615.377203,
+    "started_at": "2026-11-22T01:21:36Z",
+    "updated_at": "2026-11-22T01:29:43Z",
+    "job_id": 202897,
+    "duration_seconds": 487
+  },
+  {
+    "language": "elixir",
+    "status": "Passed",
+    "queued_duration": 4.603516,
+    "started_at": "2026-11-22T01:11:26Z",
+    "updated_at": "2026-11-22T01:19:32Z",
+    "job_id": 202870,
+    "duration_seconds": 486
+  },
+  {
+    "language": "bash",
+    "status": "Failed",
+    "queued_duration": 246.4019,
+    "started_at": "2026-11-22T01:25:35Z",
+    "updated_at": "2026-11-22T01:33:41Z",
+    "job_id": 202912,
+    "duration_seconds": 486
+  },
+  {
+    "language": "tcl",
+    "status": "Passed",
+    "queued_duration": 5.360723,
+    "started_at": "2026-11-22T01:11:27Z",
+    "updated_at": "2026-11-22T01:19:30Z",
+    "job_id": 202872,
+    "duration_seconds": 483
+  },
+  {
+    "language": "groovy",
+    "status": "Passed",
+    "queued_duration": 18.012472,
+    "started_at": "2026-11-22T01:11:37Z",
+    "updated_at": "2026-11-22T01:19:34Z",
+    "job_id": 202879,
+    "duration_seconds": 477
+  },
+  {
+    "language": "v",
+    "status": "Passed",
+    "queued_duration": 72.962253,
+    "started_at": "2026-11-22T01:35:15Z",
+    "updated_at": "2026-11-22T01:42:49Z",
+    "job_id": 202935,
+    "duration_seconds": 454
+  },
+  {
+    "language": "crystal",
+    "status": "Passed",
+    "queued_duration": 0.583908,
+    "started_at": "2026-11-22T01:37:21Z",
+    "updated_at": "2026-11-22T01:43:45Z",
+    "job_id": 202938,
+    "duration_seconds": 384
+  },
+  {
+    "language": "raku",
+    "status": "Failed",
+    "queued_duration": 523.300169,
+    "started_at": "2026-11-22T01:25:33Z",
+    "updated_at": "2026-11-22T01:31:57Z",
+    "job_id": 202911,
+    "duration_seconds": 384
+  },
+  {
+    "language": "zig",
+    "status": "Passed",
+    "queued_duration": 486.020677,
+    "started_at": "2026-11-22T01:19:30Z",
+    "updated_at": "2026-11-22T01:25:30Z",
+    "job_id": 202892,
+    "duration_seconds": 360
+  },
+  {
+    "language": "ocaml",
+    "status": "Failed",
+    "queued_duration": 1.396102,
+    "started_at": "2026-11-22T01:38:09Z",
+    "updated_at": "2026-11-22T01:43:57Z",
+    "job_id": 202939,
+    "duration_seconds": 348
+  },
+  {
+    "language": "scheme",
+    "status": "Failed",
+    "queued_duration": 497.376346,
+    "started_at": "2026-11-22T01:33:41Z",
+    "updated_at": "2026-11-22T01:39:08Z",
+    "job_id": 202922,
+    "duration_seconds": 327
+  },
+  {
+    "language": "nim",
+    "status": "Passed",
+    "queued_duration": 3.166892,
+    "started_at": "2026-11-22T01:38:36Z",
+    "updated_at": "2026-11-22T01:43:15Z",
+    "job_id": 202940,
+    "duration_seconds": 279
+  },
+  {
+    "language": "kotlin",
+    "status": "Passed",
+    "queued_duration": 70.427423,
+    "started_at": "2026-11-22T01:34:52Z",
+    "updated_at": "2026-11-22T01:38:38Z",
+    "job_id": 202933,
+    "duration_seconds": 226
+  },
+  {
+    "language": "dart",
+    "status": "Passed",
+    "queued_duration": 458.919689,
+    "started_at": "2026-11-22T01:31:10Z",
+    "updated_at": "2026-11-22T01:33:59Z",
+    "job_id": 202919,
+    "duration_seconds": 169
+  },
+  {
+    "language": "perl",
+    "status": "Passed",
+    "queued_duration": 1.450361,
+    "started_at": "2026-11-22T01:11:23Z",
+    "updated_at": "2026-11-22T01:14:11Z",
+    "job_id": 202865,
+    "duration_seconds": 168
+  },
+  {
+    "language": "ruby",
+    "status": "Passed",
+    "queued_duration": 0.604841,
+    "started_at": "2026-11-22T01:11:22Z",
+    "updated_at": "2026-11-22T01:14:02Z",
+    "job_id": 202864,
+    "duration_seconds": 160
+  },
+  {
+    "language": "php",
+    "status": "Passed",
+    "queued_duration": 2.355651,
+    "started_at": "2026-11-22T01:11:24Z",
+    "updated_at": "2026-11-22T01:14:00Z",
+    "job_id": 202866,
+    "duration_seconds": 156
+  },
+  {
+    "language": "cpp",
+    "status": "Passed",
+    "queued_duration": 165.671693,
+    "started_at": "2026-11-22T01:14:08Z",
+    "updated_at": "2026-11-22T01:16:38Z",
+    "job_id": 202884,
+    "duration_seconds": 150
+  },
+  {
+    "language": "csharp",
+    "status": "Passed",
+    "queued_duration": 732.23629,
+    "started_at": "2026-11-22T01:23:33Z",
+    "updated_at": "2026-11-22T01:25:27Z",
+    "job_id": 202901,
+    "duration_seconds": 114
+  },
+  {
+    "language": "java",
+    "status": "Passed",
+    "queued_duration": 491.431671,
+    "started_at": "2026-11-22T01:33:42Z",
+    "updated_at": "2026-11-22T01:35:30Z",
+    "job_id": 202924,
+    "duration_seconds": 108
+  },
+  {
+    "language": "deno",
+    "status": "Passed",
+    "queued_duration": 77.332447,
+    "started_at": "2026-11-22T01:12:37Z",
+    "updated_at": "2026-11-22T01:14:10Z",
+    "job_id": 202880,
+    "duration_seconds": 93
+  },
+  {
+    "language": "dotnet",
+    "status": "Passed",
+    "queued_duration": 181.621152,
+    "started_at": "2026-11-22T01:34:10Z",
+    "updated_at": "2026-11-22T01:35:17Z",
+    "job_id": 202927,
+    "duration_seconds": 67
+  },
+  {
+    "language": "powershell",
+    "status": "Failed",
+    "queued_duration": 75.80063,
+    "started_at": "2026-11-22T01:34:44Z",
+    "updated_at": "2026-11-22T01:35:39Z",
+    "job_id": 202932,
+    "duration_seconds": 55
+  },
+  {
+    "language": "c",
+    "status": "Passed",
+    "queued_duration": 165.553954,
+    "started_at": "2026-11-22T01:14:05Z",
+    "updated_at": "2026-11-22T01:14:48Z",
+    "job_id": 202883,
+    "duration_seconds": 43
+  },
+  {
+    "language": "fsharp",
+    "status": "Passed",
+    "queued_duration": 507.2847,
+    "started_at": "2026-11-22T01:34:02Z",
+    "updated_at": "2026-11-22T01:34:44Z",
+    "job_id": 202926,
+    "duration_seconds": 42
+  },
+  {
+    "language": "python",
+    "status": "Passed",
+    "queued_duration": 688.631096,
+    "started_at": "2026-11-22T01:25:27Z",
+    "updated_at": "2026-11-22T01:25:58Z",
+    "job_id": 202907,
+    "duration_seconds": 31
+  },
+  {
+    "language": "prolog",
+    "status": "Passed",
+    "queued_duration": 504.790097,
+    "started_at": "2026-11-22T01:33:59Z",
+    "updated_at": "2026-11-22T01:34:28Z",
+    "job_id": 202925,
+    "duration_seconds": 29
+  },
+  {
+    "language": "awk",
+    "status": "Passed",
+    "queued_duration": 160.442119,
+    "started_at": "2026-11-22T01:14:00Z",
+    "updated_at": "2026-11-22T01:14:24Z",
+    "job_id": 202881,
+    "duration_seconds": 24
+  },
+  {
+    "language": "lumbda",
+    "status": "Passed",
+    "queued_duration": 12.226516,
+    "started_at": "2026-11-22T01:11:31Z",
+    "updated_at": "2026-11-22T01:11:37Z",
+    "job_id": 202877,
+    "duration_seconds": 6
+  }
+]
+}
