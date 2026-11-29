@@ -1,0 +1,625 @@
+/*
+ * Security, Memory-Safety, and API Contract Tests for un.c
+ *
+ * Covers verified audit fixes (#049 - #057) offline using direct unit tests,
+ * FIFOs, temp directories, and a local loopback mock HTTP server.
+ *
+ * Build & run:
+ *   make -C clients/c test-audit
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+#include "un.h"
+
+/* Non-static helpers defined in un.c */
+extern unsigned char *base64_decode(const char *data, size_t input_length, size_t *output_length);
+extern char *base64_encode(const unsigned char *data, size_t input_length, size_t *output_length);
+extern char *read_file(const char *filename, size_t *size);
+extern int is_safe_artifact_filename(const char *name);
+extern int parse_and_print_response(const char *json_response, int save_artifacts,
+                                    const char *artifact_dir, const char *source_file);
+extern char *build_key_extend_url(const char *portal_url, const char *public_key);
+
+static int tests_passed = 0;
+static int tests_failed = 0;
+
+#define PASS(msg) do { printf("  \033[32m✓\033[0m %s\n", msg); tests_passed++; } while (0)
+#define FAIL(msg) do { printf("  \033[31m✗\033[0m %s\n", msg); tests_failed++; } while (0)
+#define CHECK(cond, msg) do { if (cond) PASS(msg); else FAIL(msg); } while (0)
+
+/* ============================================================================
+ * #049: Key extend URL validation & percent-encoding (no shell injection)
+ * ============================================================================ */
+
+static void test_key_extend_url(void) {
+    printf("\nTesting #049: build_key_extend_url()...\n");
+
+    char *u1 = build_key_extend_url("https://unsandbox.com/", "unsb-pk-1234");
+    CHECK(u1 != NULL && strcmp(u1, "https://unsandbox.com/keys/extend?pk=unsb-pk-1234") == 0,
+          "valid https URL strips trailing slash and builds extend URL");
+    free(u1);
+
+    char *u2 = build_key_extend_url("http://127.0.0.1:8080", "pk';id;#");
+    CHECK(u2 != NULL && strchr(u2, '\'') == NULL && strchr(u2, ';') == NULL &&
+          strstr(u2, "pk%27%3Bid%3B%23") != NULL,
+          "shell metacharacters in public_key are percent-encoded");
+    free(u2);
+
+    CHECK(build_key_extend_url("javascript:alert(1)", "pk") == NULL,
+          "rejects javascript: scheme");
+    CHECK(build_key_extend_url("file:///etc/passwd", "pk") == NULL,
+          "rejects file: scheme");
+    CHECK(build_key_extend_url("https://unsandbox.com'$(id)'", "pk") == NULL,
+          "rejects portal URL with single quotes");
+    CHECK(build_key_extend_url("https://unsandbox.com/a b", "pk") == NULL,
+          "rejects portal URL with whitespace");
+    CHECK(build_key_extend_url("https://unsandbox.com", "") == NULL,
+          "rejects empty public_key");
+}
+
+/* ============================================================================
+ * #050: Artifact basename sanitization & symlink protection (O_NOFOLLOW)
+ * ============================================================================ */
+
+static void test_artifact_sanitization(void) {
+    printf("\nTesting #050: artifact filename sanitization and safe writes...\n");
+
+    CHECK(is_safe_artifact_filename("a.out") == 1, "accepts normal filename a.out");
+    CHECK(is_safe_artifact_filename("chart_01.png") == 1, "accepts chart_01.png");
+    CHECK(is_safe_artifact_filename(NULL) == 0, "rejects NULL filename");
+    CHECK(is_safe_artifact_filename("") == 0, "rejects empty filename");
+    CHECK(is_safe_artifact_filename(".") == 0, "rejects '.'");
+    CHECK(is_safe_artifact_filename("..") == 0, "rejects '..'");
+    CHECK(is_safe_artifact_filename("-rf") == 0, "rejects leading '-'");
+    CHECK(is_safe_artifact_filename("../../.bashrc") == 0, "rejects path traversal ../../.bashrc");
+    CHECK(is_safe_artifact_filename("/etc/passwd") == 0, "rejects absolute path /etc/passwd");
+    CHECK(is_safe_artifact_filename("sub/file.txt") == 0, "rejects slash in filename");
+    CHECK(is_safe_artifact_filename("sub\\file.txt") == 0, "rejects backslash in filename");
+    CHECK(is_safe_artifact_filename("bad\nname.txt") == 0, "rejects control char in filename");
+
+    char tmpdir_tmpl[] = "/tmp/un_audit_art_XXXXXX";
+    char *tmpdir = mkdtemp(tmpdir_tmpl);
+    CHECK(tmpdir != NULL, "created temp directory for artifact tests");
+    if (!tmpdir) return;
+
+    char sub_dir[256];
+    snprintf(sub_dir, sizeof(sub_dir), "%s/out", tmpdir);
+    CHECK(mkdir(sub_dir, 0700) == 0, "created artifact output subdirectory");
+
+    /* 1. Safe artifact should be saved cleanly with 0644 for .txt data */
+    const char *good_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"filename\":\"hello.txt\",\"content_base64\":\"SGVsbG8=\"}]}";
+    int rc = parse_and_print_response(good_json, 1, sub_dir, NULL);
+    char good_path[512];
+    snprintf(good_path, sizeof(good_path), "%s/hello.txt", sub_dir);
+    struct stat st;
+    CHECK(rc == 0 && stat(good_path, &st) == 0 && st.st_size == 5 && (st.st_mode & 0111) == 0,
+          "safe data artifact saved with expected size and non-exec permissions");
+
+    /* 2. Path traversal artifact must be refused and must NOT write outside sub_dir */
+    const char *trav_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"filename\":\"../escaped.txt\",\"content_base64\":\"SGVsbG8=\"}]}";
+    rc = parse_and_print_response(trav_json, 1, sub_dir, NULL);
+    char escaped_path[512];
+    snprintf(escaped_path, sizeof(escaped_path), "%s/escaped.txt", tmpdir);
+    CHECK(rc != 0 && access(escaped_path, F_OK) != 0,
+          "path traversal artifact ../escaped.txt is rejected and not written");
+
+    /* 3. Leading-dash artifact must be refused */
+    const char *dash_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"filename\":\"-evil\",\"content_base64\":\"SGVsbG8=\"}]}";
+    rc = parse_and_print_response(dash_json, 1, sub_dir, NULL);
+    char dash_path[512];
+    snprintf(dash_path, sizeof(dash_path), "%s/-evil", sub_dir);
+    CHECK(rc != 0 && access(dash_path, F_OK) != 0,
+          "leading-dash artifact -evil is rejected and not written");
+
+    /* 4. Symlink target must NOT be overwritten (O_NOFOLLOW) */
+    char victim_path[512], link_path[512];
+    snprintf(victim_path, sizeof(victim_path), "%s/victim.txt", tmpdir);
+    snprintf(link_path, sizeof(link_path), "%s/sym.txt", sub_dir);
+    FILE *vf = fopen(victim_path, "wb");
+    if (vf) {
+        fwrite("KEEP", 1, 4, vf);
+        fclose(vf);
+    }
+    if (symlink(victim_path, link_path) == 0) {
+        const char *sym_json =
+            "{\"exit_code\":0,\"artifacts\":[{\"filename\":\"sym.txt\",\"content_base64\":\"UFdORUQ=\"}]}";
+        rc = parse_and_print_response(sym_json, 1, sub_dir, NULL);
+        size_t vlen = 0;
+        char *vdata = read_file(victim_path, &vlen);
+        CHECK(rc != 0 && vdata != NULL && vlen == 4 && memcmp(vdata, "KEEP", 4) == 0,
+              "symlink inside artifact_dir is refused via O_NOFOLLOW without modifying target");
+        free(vdata);
+        unlink(link_path);
+    }
+
+    unlink(good_path);
+    unlink(victim_path);
+    rmdir(sub_dir);
+    rmdir(tmpdir);
+}
+
+/* ============================================================================
+ * #053: read_file() on non-seekable inputs (FIFO where ftell() == -1)
+ * ============================================================================ */
+
+static void test_read_file_non_seekable(void) {
+    printf("\nTesting #053: read_file() on non-seekable FIFO...\n");
+
+    char tmpdir_tmpl[] = "/tmp/un_audit_fifo_XXXXXX";
+    char *tmpdir = mkdtemp(tmpdir_tmpl);
+    CHECK(tmpdir != NULL, "created temp directory for FIFO test");
+    if (!tmpdir) return;
+
+    char fifo_path[512];
+    snprintf(fifo_path, sizeof(fifo_path), "%s/input.pipe", tmpdir);
+    if (mkfifo(fifo_path, 0600) != 0) {
+        FAIL("mkfifo failed");
+        rmdir(tmpdir);
+        return;
+    }
+
+    /* Stream 20000 bytes (larger than initial 4096-byte buffer and 8192-byte chunk) */
+    const size_t expected_len = 20000;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(fifo_path, O_WRONLY);
+        if (fd >= 0) {
+            char chunk[1000];
+            memset(chunk, 'A', sizeof(chunk));
+            for (int i = 0; i < 20; i++) {
+                size_t off = 0;
+                while (off < sizeof(chunk)) {
+                    ssize_t w = write(fd, chunk + off, sizeof(chunk) - off);
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+            }
+            close(fd);
+        }
+        _exit(0);
+    }
+
+    size_t got_len = 0;
+    char *data = read_file(fifo_path, &got_len);
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    int all_a = (data != NULL && got_len == expected_len);
+    if (all_a) {
+        for (size_t i = 0; i < got_len; i++) {
+            if (data[i] != 'A') { all_a = 0; break; }
+        }
+    }
+    CHECK(all_a && data[got_len] == '\0',
+          "read_file() reads 20000 bytes cleanly from non-seekable FIFO without overflow");
+    free(data);
+
+    unlink(fifo_path);
+    rmdir(tmpdir);
+}
+
+/* ============================================================================
+ * #054: base64_decode() empty input, < 4, invalid bytes, and padding checks
+ * ============================================================================ */
+
+static void test_base64_decode_safety(void) {
+    printf("\nTesting #054: base64_decode() edge cases...\n");
+
+    size_t out_len = 999;
+    unsigned char *empty = base64_decode("", 0, &out_len);
+    CHECK(empty != NULL && out_len == 0 && empty[0] == '\0',
+          "base64_decode(\"\", 0) returns empty NUL-terminated buffer with out_len == 0");
+    free(empty);
+
+    out_len = 999;
+    unsigned char *empty_null = base64_decode(NULL, 0, &out_len);
+    CHECK(empty_null != NULL && out_len == 0,
+          "base64_decode(NULL, 0) returns empty buffer safely");
+    free(empty_null);
+
+    CHECK(base64_decode("A", 1, &out_len) == NULL && out_len == 0, "rejects length 1");
+    CHECK(base64_decode("AB", 2, &out_len) == NULL && out_len == 0, "rejects length 2");
+    CHECK(base64_decode("ABC", 3, &out_len) == NULL && out_len == 0, "rejects length 3");
+    CHECK(base64_decode("====", 4, &out_len) == NULL, "rejects all-padding ====");
+    CHECK(base64_decode("AA=A", 4, &out_len) == NULL, "rejects malformed padding AA=A");
+    CHECK(base64_decode("AA==AAAA", 8, &out_len) == NULL, "rejects mid-stream padding");
+    CHECK(base64_decode("AB!D", 4, &out_len) == NULL, "rejects non-base64 character '!'");
+
+    unsigned char *hello = base64_decode("SGVsbG8=", 8, &out_len);
+    CHECK(hello != NULL && out_len == 5 && memcmp(hello, "Hello", 5) == 0,
+          "decodes valid base64 SGVsbG8= -> Hello");
+    free(hello);
+
+    const unsigned char raw[5] = {0x00, 0x7F, 0x80, 0xFE, 0xFF};
+    size_t enc_len = 0;
+    char *enc = base64_encode(raw, sizeof(raw), &enc_len);
+    unsigned char *dec = enc ? base64_decode(enc, enc_len, &out_len) : NULL;
+    CHECK(dec != NULL && out_len == sizeof(raw) && memcmp(dec, raw, sizeof(raw)) == 0,
+          "binary round-trip base64_encode -> base64_decode succeeds");
+    free(enc);
+    free(dec);
+}
+
+/* ============================================================================
+ * #051, #052, #056, #057: Offline loopback HTTP mock server tests
+ * ============================================================================ */
+
+static int read_full_http_request(int fd, char **out_buf, size_t *out_len) {
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) return -1;
+
+    size_t header_end = 0;
+    size_t content_length = 0;
+    int headers_done = 0;
+
+    for (;;) {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            if (cap > 2 * 1024 * 1024) {
+                free(buf);
+                return -1;
+            }
+            char *tmp = realloc(buf, cap);
+            if (!tmp) {
+                free(buf);
+                return -1;
+            }
+            buf = tmp;
+        }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+
+        if (!headers_done) {
+            char *sep = strstr(buf, "\r\n\r\n");
+            if (sep) {
+                headers_done = 1;
+                header_end = (size_t)(sep - buf) + 4;
+                /* Case-insensitive search for Content-Length */
+                const char *p = buf;
+                while (p < sep) {
+                    if (strncasecmp(p, "Content-Length:", 15) == 0) {
+                        content_length = (size_t)strtoull(p + 15, NULL, 10);
+                        break;
+                    }
+                    const char *nl = strstr(p, "\r\n");
+                    if (!nl || nl >= sep) break;
+                    p = nl + 2;
+                }
+            }
+        }
+        if (headers_done && len >= header_end + content_length) {
+            break;
+        }
+    }
+
+    *out_buf = buf;
+    *out_len = len;
+    return 0;
+}
+
+static void send_http_reply(int fd, int status, const char *reason, const char *body) {
+    size_t body_len = body ? strlen(body) : 0;
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n",
+                        status, reason, body_len);
+    if (hlen > 0) {
+        if (write(fd, hdr, (size_t)hlen) < 0) { /* ignore */ }
+    }
+    if (body_len > 0) {
+        if (write(fd, body, body_len) < 0) { /* ignore */ }
+    }
+}
+
+static void run_mock_server(int listen_fd) {
+    for (;;) {
+        int cfd = accept(listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        char *req = NULL;
+        size_t req_len = 0;
+        if (read_full_http_request(cfd, &req, &req_len) != 0 || !req) {
+            close(cfd);
+            continue;
+        }
+
+        /* Parse request line: METHOD PATH HTTP/1.1 */
+        char method[16] = {0};
+        char path[256] = {0};
+        sscanf(req, "%15s %255s", method, path);
+        const char *body = strstr(req, "\r\n\r\n");
+        body = body ? body + 4 : "";
+
+        /* Route mock responses */
+        if (strcmp(method, "POST") == 0 && strcmp(path, "/images") == 0) {
+            /* #051: verify large payload + escaped injection did NOT inject raw "evil":true */
+            if (strstr(body, "\"evil\":true") != NULL) {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"unquoted injection detected\"}");
+            } else if (strlen(body) > 8000 && strstr(body, "\\\"evil\\\":true") != NULL) {
+                send_http_reply(cfd, 201, "Created", "{\"id\":\"img-large-ok\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"unexpected publish body\"}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-1/spawn") == 0) {
+            if (strstr(body, "\"injected\":1") != NULL) {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"injection detected\"}");
+            } else if (strlen(body) > 8000) {
+                send_http_reply(cfd, 201, "Created", "{\"id\":\"svc-spawned-ok\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"body too small\"}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-1/clone") == 0) {
+            if (strlen(body) > 8000) {
+                send_http_reply(cfd, 201, "Created", "{\"id\":\"img-cloned-ok\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"body too small\"}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/sessions") == 0) {
+            if (strstr(body, "\"vcpu\":99") != NULL) {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"json injection\"}");
+            } else {
+                send_http_reply(cfd, 201, "Created", "{\"session_id\":\"sess-safe-1\",\"status\":\"running\"}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services") == 0) {
+            /* #052: verify control-char 6x expansion (\\u0001) did not overflow or corrupt */
+            if (strstr(body, "\\u0001") != NULL && strlen(body) > 10000) {
+                send_http_reply(cfd, 201, "Created", "{\"id\":\"svc-big-ok\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"unexpected service body\"}");
+            }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/img-empty-502") == 0) {
+            /* #056: 0-byte HTTP error response */
+            send_http_reply(cfd, 502, "Bad Gateway", "");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-deny/lock") == 0) {
+            send_http_reply(cfd, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/lock") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"locked\":true}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-deny/visibility") == 0) {
+            send_http_reply(cfd, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/visibility") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"visibility\":\"public\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-deny/grant") == 0) {
+            send_http_reply(cfd, 500, "Internal Server Error", "");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/grant") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"granted\":true}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-deny/revoke") == 0) {
+            send_http_reply(cfd, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/revoke") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"revoked\":true}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-deny/transfer") == 0) {
+            send_http_reply(cfd, 401, "Unauthorized", "");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/transfer") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"transferred\":true}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/sessions/sess-1/execute") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"stdout\":\"sess-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/execute") == 0) {
+            send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-svc-1\",\"status\":\"pending\"}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs/job-svc-1") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"job_id\":\"job-svc-1\",\"status\":\"completed\",\"stdout\":\"svc-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/env/export") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"env\":\"FOO=bar\\n\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/sessions/sess-1/snapshot") == 0) {
+            send_http_reply(cfd, 201, "Created", "{\"id\":\"snap-sess-1\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/snapshot") == 0) {
+            send_http_reply(cfd, 201, "Created", "{\"id\":\"snap-svc-1\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/snapshots/snap-1/clone") == 0) {
+            if (strstr(body, "\"type\":\"service\"") != NULL && strstr(body, "\"ports\":[8080,8443]") != NULL) {
+                send_http_reply(cfd, 201, "Created", "{\"service_id\":\"svc-from-snap\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"bad clone payload\"}");
+            }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/owned") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"images\":[{\"id\":\"img-owned-1\",\"name\":\"n1\",\"visibility\":\"private\"}]}");
+        } else {
+            send_http_reply(cfd, 404, "Not Found", "{\"error\":\"mock route mismatch\"}");
+        }
+
+        free(req);
+        close(cfd);
+    }
+}
+
+static void test_http_and_library_contracts(void) {
+    printf("\nTesting #051, #052, #056, #057: payload safety, 0-byte responses, and library contracts...\n");
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "created loopback socket for mock API server");
+    if (lfd < 0) return;
+
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 16) != 0) {
+        FAIL("bind/listen on loopback failed");
+        close(lfd);
+        return;
+    }
+
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    pid_t srv_pid = fork();
+    if (srv_pid == 0) {
+        run_mock_server(lfd);
+        _exit(0);
+    }
+    close(lfd);
+
+    char api_url[64];
+    snprintf(api_url, sizeof(api_url), "http://127.0.0.1:%d", port);
+    setenv("UNSANDBOX_API_URL", api_url, 1);
+
+    const char *pk = "unsb-pk-test-0000-0000-0000";
+    const char *sk = "unsb-sk-test0-00000-00000-00000";
+
+    /* Build >8KB string for overflow tests (#051) */
+    char *big = malloc(9001);
+    memset(big, 'x', 9000);
+    big[9000] = '\0';
+
+    /* #051: image_publish with >8KB description and JSON injection in source_type */
+    char *pub_id = unsandbox_image_publish("service\",\"evil\":true,\"x\":\"", "src-1", "myimg", big, pk, sk);
+    CHECK(pub_id != NULL && strcmp(pub_id, "img-large-ok") == 0,
+          "#051 unsandbox_image_publish handles >8KB fields and escapes source_type safely");
+    free(pub_id);
+
+    /* #051: image_spawn with >8KB bootstrap and JSON injection in ports/network_mode */
+    char *spawn_id = unsandbox_image_spawn("img-1", "svc", "80\",\"injected\":1,\"z\":\"",
+                                           big, "zerotrust\",\"injected\":1,\"y\":\"", pk, sk);
+    CHECK(spawn_id != NULL && strcmp(spawn_id, "svc-spawned-ok") == 0,
+          "#051 unsandbox_image_spawn handles >8KB bootstrap and escapes ports/network_mode");
+    free(spawn_id);
+
+    /* #051: image_clone with >8KB description */
+    char *clone_img_id = unsandbox_image_clone("img-1", "cloned", big, pk, sk);
+    CHECK(clone_img_id != NULL && strcmp(clone_img_id, "img-cloned-ok") == 0,
+          "#051 unsandbox_image_clone handles >8KB description without stack overflow");
+    free(clone_img_id);
+
+    free(big);
+
+    /* #052: session_create escapes network_mode and shell (blocks vcpu injection) */
+    unsandbox_session_t *sess = unsandbox_session_create(
+        "zerotrust\",\"vcpu\":99,\"x\":\"", "bash\",\"vcpu\":99,\"y\":\"", pk, sk);
+    CHECK(sess != NULL && sess->id != NULL && strcmp(sess->id, "sess-safe-1") == 0,
+          "#052 unsandbox_session_create escapes network_mode and shell");
+    unsandbox_free_session(sess);
+
+    /* #052: service_create handles 6x control-character expansion without heap overflow */
+    char *ctrl_boot = malloc(2501);
+    memset(ctrl_boot, 0x01, 2500);
+    ctrl_boot[2500] = '\0';
+    char *svc_big = unsandbox_service_create("svc-ctrl", "8080", "a.example.com",
+                                             ctrl_boot, "zerotrust", pk, sk);
+    CHECK(svc_big != NULL && strcmp(svc_big, "svc-big-ok") == 0,
+          "#052 unsandbox_service_create safely handles 6x control-char expansion (>15KB escaped)");
+    free(svc_big);
+    free(ctrl_boot);
+
+    /* #056: 0-byte HTTP 502 response must not OOB read or crash */
+    unsandbox_image_t *empty_img = unsandbox_image_get("img-empty-502", pk, sk);
+    CHECK(empty_img == NULL,
+          "#056 0-byte HTTP 502 response handled cleanly with NUL-terminated ResponseBuffer");
+
+    /* #057: image security controls require 2xx HTTP status */
+    CHECK(unsandbox_image_lock("img-deny", pk, sk) != 0,
+          "#057 unsandbox_image_lock returns error on HTTP 403");
+    CHECK(unsandbox_image_lock("img-ok", pk, sk) == 0,
+          "#057 unsandbox_image_lock returns 0 on HTTP 200");
+
+    CHECK(unsandbox_image_set_visibility("img-deny", "public", pk, sk) != 0,
+          "#057 unsandbox_image_set_visibility returns error on HTTP 403");
+    CHECK(unsandbox_image_set_visibility("img-ok", "public", pk, sk) == 0,
+          "#057 unsandbox_image_set_visibility returns 0 on HTTP 200");
+
+    CHECK(unsandbox_image_grant_access("img-deny", "unsb-pk-other", pk, sk) != 0,
+          "#057 unsandbox_image_grant_access returns error on HTTP 500 (empty body)");
+    CHECK(unsandbox_image_grant_access("img-ok", "unsb-pk-other", pk, sk) == 0,
+          "#057 unsandbox_image_grant_access returns 0 on HTTP 200");
+
+    CHECK(unsandbox_image_revoke_access("img-deny", "unsb-pk-other", pk, sk) != 0,
+          "#057 unsandbox_image_revoke_access returns error on HTTP 403");
+    CHECK(unsandbox_image_revoke_access("img-ok", "unsb-pk-other", pk, sk) == 0,
+          "#057 unsandbox_image_revoke_access returns 0 on HTTP 200");
+
+    CHECK(unsandbox_image_transfer("img-deny", "unsb-pk-other", pk, sk) != 0,
+          "#057 unsandbox_image_transfer returns error on HTTP 401 (empty body)");
+    CHECK(unsandbox_image_transfer("img-ok", "unsb-pk-other", pk, sk) == 0,
+          "#057 unsandbox_image_transfer returns 0 on HTTP 200");
+
+    /* #057: fixed library API contracts */
+    unsandbox_result_t *sess_res = unsandbox_session_execute("sess-1", "echo hi", pk, sk);
+    CHECK(sess_res != NULL && sess_res->success && sess_res->stdout_str &&
+          strcmp(sess_res->stdout_str, "sess-out\n") == 0,
+          "#057 unsandbox_session_execute calls POST /sessions/:id/execute");
+    unsandbox_free_result(sess_res);
+
+    unsandbox_result_t *svc_res = unsandbox_service_execute("svc-1", "echo hi", 5000, pk, sk);
+    CHECK(svc_res != NULL && svc_res->success && svc_res->stdout_str &&
+          strcmp(svc_res->stdout_str, "svc-out\n") == 0,
+          "#057 unsandbox_service_execute handles HTTP 202 + polls /jobs/:id");
+    unsandbox_free_result(svc_res);
+
+    char *exported_env = unsandbox_service_env_export("svc-1", pk, sk);
+    CHECK(exported_env != NULL && strcmp(exported_env, "FOO=bar\n") == 0,
+          "#057 unsandbox_service_env_export calls POST /services/:id/env/export");
+    free(exported_env);
+
+    char *snap_sess = unsandbox_snapshot_session("sess-1", "backup", 1, pk, sk);
+    CHECK(snap_sess != NULL && strcmp(snap_sess, "snap-sess-1") == 0,
+          "#057 unsandbox_snapshot_session calls POST /sessions/:id/snapshot");
+    free(snap_sess);
+
+    char *snap_svc = unsandbox_snapshot_service("svc-1", "backup", 0, pk, sk);
+    CHECK(snap_svc != NULL && strcmp(snap_svc, "snap-svc-1") == 0,
+          "#057 unsandbox_snapshot_service calls POST /services/:id/snapshot");
+    free(snap_svc);
+
+    char *cloned_svc = unsandbox_snapshot_clone("snap-1", "service", "cloned", "8080,8443", NULL, pk, sk);
+    CHECK(cloned_svc != NULL && strcmp(cloned_svc, "svc-from-snap") == 0,
+          "#057 unsandbox_snapshot_clone symbol exists and calls POST /snapshots/:id/clone");
+    free(cloned_svc);
+
+    unsandbox_image_list_t *owned = unsandbox_image_list("owned", pk, sk);
+    CHECK(owned != NULL && owned->count == 1 && owned->images[0].id &&
+          strcmp(owned->images[0].id, "img-owned-1") == 0,
+          "#057 unsandbox_image_list(\"owned\") calls GET /images/owned");
+    unsandbox_free_image_list(owned);
+
+    kill(srv_pid, SIGTERM);
+    waitpid(srv_pid, NULL, 0);
+}
+
+int main(void) {
+    printf("=====================================\n");
+    printf("UN C SDK - Audit Fixes Test Suite\n");
+    printf("=====================================\n");
+
+    test_key_extend_url();
+    test_artifact_sanitization();
+    test_read_file_non_seekable();
+    test_base64_decode_safety();
+    test_http_and_library_contracts();
+
+    printf("\n=====================================\n");
+    printf("Passed: \033[32m%d\033[0m  Failed: \033[31m%d\033[0m\n", tests_passed, tests_failed);
+    printf("=====================================\n");
+
+    return tests_failed > 0 ? 1 : 0;
+}

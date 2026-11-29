@@ -59,13 +59,13 @@ test-clients:
 		echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; \
 		echo "Testing $$dir"; \
 		echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; \
-		$(MAKE) -C $$dir test || true; \
+		$(MAKE) -C $$dir test || exit 1; \
 	done
 
 # Test root-level implementations (un.py, un.go, etc.)
 test-root:
 	@echo "Testing root-level implementations..."
-	@$(MAKE) test-python-root test-go-root test-javascript-root || true
+	@$(MAKE) test-python-root test-go-root test-javascript-root
 
 # ============================================================================
 # C Client (delegates to clients/c/Makefile)
@@ -374,6 +374,11 @@ GITLAB_URL ?= https://git.unturf.com
 PROJECT_ID ?= 116
 DEPLOY_KEY_NAME ?= ci-perf-report
 DEPLOY_KEY_PATH ?= $(HOME)/.ssh/un-inception-ci
+GIT_SSH_KNOWN_HOST ?= [git.unturf.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXrqOHXfrqcsNDSNah/4O3ZmP8LfoAL77dbHy/Lkmdm
+
+ifdef GITLAB_TOKEN
+export GITLAB_TOKEN
+endif
 
 .PHONY: setup-ci-deploy-key
 setup-ci-deploy-key:
@@ -386,43 +391,49 @@ endif
 	@echo "Setting up CI Deploy Key"
 	@echo "========================================"
 	@echo ""
-	@# Step 1: Generate SSH key if not exists
+	@# Step 1: Generate SSH key if not exists (0700 dir, 0600 key via umask 077)
 	@if [ -f "$(DEPLOY_KEY_PATH)" ]; then \
 		echo "Key already exists: $(DEPLOY_KEY_PATH)"; \
 		echo "Delete it first if you want to regenerate"; \
 	else \
 		echo "Step 1: Generating SSH key..."; \
-		ssh-keygen -t ed25519 -C "ci@un-inception" -f "$(DEPLOY_KEY_PATH)" -N ""; \
+		( umask 077; \
+		  KEYDIR="$$(dirname "$(DEPLOY_KEY_PATH)")"; \
+		  mkdir -p -m 700 "$$KEYDIR" && chmod 700 "$$KEYDIR"; \
+		  ssh-keygen -t ed25519 -C "ci@un-inception" -f "$(DEPLOY_KEY_PATH)" -N ""; \
+		  chmod 600 "$(DEPLOY_KEY_PATH)" ); \
 		echo "✓ Key generated: $(DEPLOY_KEY_PATH)"; \
 	fi
 	@echo ""
-	@# Step 2: Add public key as deploy key to repo
+	@# Step 2: Add public key as deploy key to repo (token via curl -K -, never argv)
 	@echo "Step 2: Adding deploy key to GitLab repo..."
 	@PUBKEY=$$(cat "$(DEPLOY_KEY_PATH).pub"); \
-	curl -s --request POST \
-		--header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	PAYLOAD=$$(jq -n --arg title "$(DEPLOY_KEY_NAME)" --arg key "$$PUBKEY" '{title: $$title, key: $$key, can_push: true}'); \
+	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
 		--header "Content-Type: application/json" \
-		--data "{\"title\": \"$(DEPLOY_KEY_NAME)\", \"key\": \"$$PUBKEY\", \"can_push\": true}" \
+		--data "$$PAYLOAD" \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys" | jq -r 'if .id then "✓ Deploy key added (id: \(.id))" else "⚠ \(.message // "Already exists or error")" end'
 	@echo ""
 	@# Step 3: Protect release tags (so protected variables are available)
 	@echo "Step 3: Protecting release tags (*.*.*) ..."
-	@curl -s --request POST \
-		--header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
 		--header "Content-Type: application/json" \
 		--data '{"name": "*.*.*", "create_access_level": "40"}' \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/protected_tags" | jq -r 'if .name then "✓ Protected tag added: \(.name)" else "⚠ \(.message // "Already exists or error")" end'
 	@echo ""
-	@# Step 4: Add private key as CI variable
+	@# Step 4: Add private key as CI variable (via 0600 temp file and curl -K -, never argv)
 	@echo "Step 4: Adding DEPLOY_KEY variable to CI..."
-	@PRIVKEY=$$(base64 -w0 < "$(DEPLOY_KEY_PATH)"); \
-	curl -s --request POST \
-		--header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	@( umask 077; \
+	TMP_B64=$$(mktemp); \
+	trap 'rm -f "$$TMP_B64"' EXIT; \
+	chmod 600 "$$TMP_B64"; \
+	base64 -w0 < "$(DEPLOY_KEY_PATH)" > "$$TMP_B64"; \
+	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
 		--form "key=DEPLOY_KEY" \
-		--form "value=$$PRIVKEY" \
+		--form "value=<$$TMP_B64" \
 		--form "protected=true" \
 		--form "masked=true" \
-		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/variables" | jq -r 'if .key then "✓ CI variable added: \(.key) (protected, masked)" else "⚠ \(.message // "Already exists or error")" end'
+		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/variables" | jq -r 'if .key then "✓ CI variable added: \(.key) (protected, masked)" else "⚠ \(.message // "Already exists or error")" end' )
 	@echo ""
 	@echo "========================================"
 	@echo "Setup complete!"
@@ -436,7 +447,12 @@ endif
 .PHONY: test-ci-deploy-key
 test-ci-deploy-key:
 	@echo "Testing deploy key SSH access..."
-	@ssh -i "$(DEPLOY_KEY_PATH)" -o StrictHostKeyChecking=no -p 2222 git@git.unturf.com 2>&1 | head -5 || true
+	@( umask 077; \
+	TMP_KH=$$(mktemp); \
+	trap 'rm -f "$$TMP_KH"' EXIT; \
+	chmod 600 "$$TMP_KH"; \
+	printf '%s\n' '$(GIT_SSH_KNOWN_HOST)' > "$$TMP_KH"; \
+	ssh -i "$(DEPLOY_KEY_PATH)" -o UserKnownHostsFile="$$TMP_KH" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -p 2222 git@git.unturf.com 2>&1 | head -5 )
 
 .PHONY: remove-ci-deploy-key
 remove-ci-deploy-key:
@@ -445,23 +461,23 @@ ifndef GITLAB_TOKEN
 	@exit 1
 endif
 	@echo "Removing deploy key and CI variable..."
-	@# Get deploy key ID and delete
-	@KEYID=$$(curl -s --header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	@# Get deploy key ID and delete (token via curl -K -, never argv)
+	@KEYID=$$(printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys" | \
 		jq -r '.[] | select(.title == "$(DEPLOY_KEY_NAME)") | .id'); \
 	if [ -n "$$KEYID" ]; then \
-		curl -s --request DELETE --header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+		printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
 			"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys/$$KEYID"; \
 		echo "✓ Deploy key removed"; \
 	else \
 		echo "⚠ Deploy key not found"; \
 	fi
 	@# Delete CI variable
-	@curl -s --request DELETE --header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/variables/DEPLOY_KEY" && \
 		echo "✓ CI variable removed" || echo "⚠ CI variable not found"
 	@# Delete protected tag
-	@curl -s --request DELETE --header "PRIVATE-TOKEN: $(GITLAB_TOKEN)" \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/protected_tags/*.*.*" && \
 		echo "✓ Protected tag removed" || echo "⚠ Protected tag not found"
 	@# Optionally remove local key

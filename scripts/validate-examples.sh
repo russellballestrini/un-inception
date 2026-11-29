@@ -43,7 +43,7 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 RESULTS_DIR="${PROJECT_ROOT}/science-results"
 REPORT_JSON="${RESULTS_DIR}/examples-validation-results.json"
 REPORT_HTML="${RESULTS_DIR}/examples-validation-results.html"
-TEMP_DIR="/tmp/unsandbox-examples-$$"
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unsandbox-examples.XXXXXX")"
 EXAMPLES_DIR="${PROJECT_ROOT}/clients"
 
 # Default configuration
@@ -99,7 +99,7 @@ declare -A LANGUAGE_STATS
 declare -A EXECUTION_TIMES
 
 # Create results directory
-mkdir -p "$RESULTS_DIR" "$TEMP_DIR"
+mkdir -p "$RESULTS_DIR"
 
 # Cleanup on exit
 cleanup() {
@@ -267,7 +267,8 @@ safe_json_extract() {
 # Helper: Compile C example to binary
 compile_c_example() {
     local source_file=$1
-    local binary_file="${TEMP_DIR}/example-${RANDOM}"
+    local binary_file
+    binary_file=$(mktemp "${TEMP_DIR}/example-XXXXXX")
 
     debug "Compiling C example: $source_file"
 
@@ -334,7 +335,8 @@ validate_example() {
     local stdout_content
     local stderr_content
     local exit_code
-    local result_file="${TEMP_DIR}/result-${RANDOM}.json"
+    local result_file
+    result_file=$(mktemp "${TEMP_DIR}/result-XXXXXX.json")
     local execution_method="api"
 
     # Detect language
@@ -422,47 +424,105 @@ validate_example() {
                 '{language: $lang, code: $code, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}}')
         fi
 
-        local timestamp=$(date +%s)
-        local signature=$(generate_hmac_signature "POST" "/execute" "$body" "$timestamp")
+        # Execute via API with retry on transient errors (429/5xx/timeouts)
+        local max_retries=10
+        local retry_delay=2
+        local attempt=0
+        local http_code="000"
+        local curl_exit=0
+        local resp_file
+        local err_file
+        resp_file=$(mktemp "${TEMP_DIR}/resp-XXXXXX.json")
+        err_file=$(mktemp "${TEMP_DIR}/err-XXXXXX.txt")
 
-        # Execute via API with timeout - pipe body via stdin to avoid arg length limits
-        debug "Executing $example_file ($api_lang) via API"
-        api_response=$(echo "$body" | curl -s -X POST "${UNSANDBOX_API_URL}/execute" \
-            -H "Authorization: Bearer ${UNSANDBOX_PUBLIC_KEY}" \
-            -H "X-Timestamp: ${timestamp}" \
-            -H "X-Signature: ${signature}" \
-            -H "Content-Type: application/json" \
-            --max-time "$TIMEOUT_SECONDS" \
-            --data @- \
-            2>&1)
+        while [[ $attempt -lt $max_retries ]]; do
+            local timestamp
+            timestamp=$(date +%s)
+            local signature
+            signature=$(generate_hmac_signature "POST" "/execute" "$body" "$timestamp")
 
-        exit_code=$?
+            debug "Executing $example_file ($api_lang) via API (attempt $((attempt + 1))/$max_retries)"
+            http_code=$(echo "$body" | curl -sS -o "$resp_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
+                -H "Authorization: Bearer ${UNSANDBOX_PUBLIC_KEY}" \
+                -H "X-Timestamp: ${timestamp}" \
+                -H "X-Signature: ${signature}" \
+                -H "Content-Type: application/json" \
+                --max-time "$TIMEOUT_SECONDS" \
+                --data @- \
+                2>"$err_file")
+            curl_exit=$?
 
-        # Extract results from API response
-        if [[ $exit_code -eq 0 ]]; then
+            # Retry on curl failure (timeouts/connection issues) or HTTP 429/5xx
+            if [[ $curl_exit -ne 0 || "$http_code" == "429" || "$http_code" =~ ^5[0-9][0-9]$ ]]; then
+                attempt=$((attempt + 1))
+                if [[ $attempt -lt $max_retries ]]; then
+                    debug "Transient API failure (curl=$curl_exit, http=$http_code), retrying in ${retry_delay}s"
+                    sleep "$retry_delay"
+                    retry_delay=$((retry_delay * 2))
+                    if [[ $retry_delay -gt 60 ]]; then
+                        retry_delay=60
+                    fi
+                    continue
+                fi
+            fi
+            break
+        done
+
+        api_response=$(cat "$resp_file" 2>/dev/null || echo "")
+        local curl_err
+        curl_err=$(cat "$err_file" 2>/dev/null || echo "")
+        rm -f "$resp_file" "$err_file"
+
+        # Require curl exit 0, HTTP 200, and explicit numeric exit_code in response
+        if [[ $curl_exit -ne 0 ]]; then
+            stdout_content=""
+            stderr_content="API request failed (curl exit code $curl_exit): $curl_err"
+            exit_code=1
+        elif [[ "$http_code" != "200" ]]; then
+            stdout_content=""
+            local api_err_msg
+            api_err_msg=$(echo "$api_response" | jq -r '.error // .message // empty' 2>/dev/null || echo "")
+            if [[ -n "$api_err_msg" ]]; then
+                stderr_content="HTTP $http_code: $api_err_msg"
+            else
+                stderr_content="HTTP $http_code: ${api_response:0:200}"
+            fi
+            exit_code=1
+        else
             stdout_content=$(safe_json_extract "$api_response" "stdout")
             stderr_content=$(safe_json_extract "$api_response" "stderr")
-            exit_code=$(safe_json_extract "$api_response" "exit_code")
+            local raw_exit_code
+            raw_exit_code=$(echo "$api_response" | jq -r 'if (type == "object") and has("exit_code") and (.exit_code | type == "number") then .exit_code else empty end' 2>/dev/null || echo "")
 
-            # Treat empty stderr as success
             if [[ -z "$stderr_content" || "$stderr_content" == "null" ]]; then
                 stderr_content=""
             fi
-        else
-            stderr_content="API request failed (curl exit code $exit_code)"
+
+            if [[ -z "$raw_exit_code" ]]; then
+                local api_err_msg
+                api_err_msg=$(echo "$api_response" | jq -r '.error // .message // empty' 2>/dev/null || echo "")
+                if [[ -n "$api_err_msg" ]]; then
+                    stderr_content="API response missing numeric exit_code: $api_err_msg"
+                else
+                    stderr_content="API response missing numeric exit_code"
+                fi
+                exit_code=1
+            else
+                exit_code="$raw_exit_code"
+            fi
         fi
     fi
 
     elapsed_time=$(( ($(date +%s%N) - start_time) / 1000000 ))  # Convert to milliseconds
 
-    # Check if execution was successful
-    if [[ "$exit_code" == "0" || -z "$exit_code" ]]; then
+    # Check if execution was successful (strictly require explicit numeric exit code 0)
+    if [[ "$exit_code" == "0" ]]; then
         log_pass "$example_file ($language) - ${elapsed_time}ms [$execution_method]"
         LANGUAGE_STATS[$language]=$((${LANGUAGE_STATS[$language]} + 1))
         EXECUTION_TIMES[$language]=$((${EXECUTION_TIMES[$language]:-0} + elapsed_time))
         TOTAL_VALIDATED=$((TOTAL_VALIDATED + 1))
     else
-        log_fail "$example_file ($language) - exit code $exit_code [$execution_method]"
+        log_fail "$example_file ($language) - exit code ${exit_code:-missing} [$execution_method]"
         # Always show error details for failures
         if [[ -n "$stderr_content" && "$stderr_content" != "null" ]]; then
             echo "  stderr: ${stderr_content:0:200}" >&2
@@ -483,27 +543,38 @@ validate_example() {
         TOTAL_FAILED=$((TOTAL_FAILED + 1))
     fi
 
-    # Save result for JSON report
-    # Use same pass/fail logic as the log output (empty exit_code = pass)
-    local result_status="pass"
-    if [[ -n "$exit_code" && "$exit_code" != "0" ]]; then
-        result_status="fail"
+    # Save result for JSON report (truncate previews before JSON encoding so JSON stays valid)
+    local result_status="fail"
+    if [[ "$exit_code" == "0" ]]; then
+        result_status="pass"
     fi
-    local result_exit_code="${exit_code:-0}"  # Default to 0 if empty
+    local result_exit_code="${exit_code:-1}"
+    if ! [[ "$result_exit_code" =~ ^-?[0-9]+$ ]]; then
+        result_exit_code=1
+    fi
+    local stdout_preview="${stdout_content:0:200}"
+    local stderr_preview="${stderr_content:0:200}"
 
     debug "Writing result to $result_file (TEMP_DIR=$TEMP_DIR)"
-    cat > "$result_file" <<EOF
-{
-    "file": "$example_file",
-    "language": "$language",
-    "execution_method": "$execution_method",
-    "status": "$result_status",
-    "execution_time_ms": $elapsed_time,
-    "exit_code": $result_exit_code,
-    "stdout_preview": $(echo "$stdout_content" | jq -R -s . | head -c 200),
-    "stderr_preview": $(echo "$stderr_content" | jq -R -s . | head -c 200)
-}
-EOF
+    jq -n \
+        --arg file "$example_file" \
+        --arg language "$language" \
+        --arg execution_method "$execution_method" \
+        --arg status "$result_status" \
+        --argjson execution_time_ms "$elapsed_time" \
+        --argjson exit_code "$result_exit_code" \
+        --arg stdout_preview "$stdout_preview" \
+        --arg stderr_preview "$stderr_preview" \
+        '{
+            file: $file,
+            language: $language,
+            execution_method: $execution_method,
+            status: $status,
+            execution_time_ms: $execution_time_ms,
+            exit_code: $exit_code,
+            stdout_preview: $stdout_preview,
+            stderr_preview: $stderr_preview
+        }' > "$result_file"
 
     return 0
 }

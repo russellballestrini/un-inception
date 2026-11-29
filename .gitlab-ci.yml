@@ -139,12 +139,13 @@ build:
       # Build C examples
       if [ -d "clients/c" ] && [ -f "clients/c/Makefile" ]; then
         echo "Building C examples..."
-        make -C clients/c compile-examples || true
+        make -C clients/c examples
       fi
   artifacts:
     paths:
       - build/
-      - clients/c/examples/*.o
+      - clients/c/examples/hello_world
+      - clients/c/examples/fibonacci
     expire_in: 1 hour
   only:
     - main
@@ -202,7 +203,6 @@ science-lint-sdks:
     paths:
       - lint-results/
     expire_in: 30 days
-  allow_failure: true
   only:
     - main
     - /^\d+\.\d+\.\d+$/
@@ -217,7 +217,6 @@ science-benchmark-clients:
     paths:
       - benchmark-results/
     expire_in: 30 days
-  allow_failure: true
   only:
     - main
     - /^\d+\.\d+\.\d+$/
@@ -263,20 +262,24 @@ generate-documentation:
     - validate-examples
   script:
     - mkdir -p docs
-    - bash scripts/generate-docs.sh || true
+    - |
+      if [ -f scripts/generate-docs.sh ]; then
+        bash scripts/generate-docs.sh
+      else
+        echo "Note: scripts/generate-docs.sh not present; generating verification timestamp only"
+      fi
     - |
       VALIDATION_TIME=$(date +%s)
       CURRENT_TIME=$(date +%s)
       MINUTES_AGO=$((($CURRENT_TIME - $VALIDATION_TIME) / 60))
       echo "Last verified: $MINUTES_AGO minutes ago" > docs/VERIFICATION_TIMESTAMP.txt
       echo "Generated: $(date -u +"%Y-%m-%dT%H:%M:%SZ")" >> docs/VERIFICATION_TIMESTAMP.txt
-    - ls -la docs/ || echo "No documentation generated"
+    - ls -la docs/
   artifacts:
     paths:
       - docs/
       - docs/VERIFICATION_TIMESTAMP.txt
     expire_in: 30 days
-  allow_failure: true
   only:
     - main
     - /^\d+\.\d+\.\d+$/
@@ -291,10 +294,45 @@ report:
   script:
     - bash scripts/filter-results.sh
     - |
-      if [ -f science-results/examples-validation-results.json ]; then
+      if [ -f science-results/examples-validation-results.json ] && [ -f final-report.xml ]; then
         echo "Including example validation stats in final report..."
-        EXAMPLE_STATS=$(cat science-results/examples-validation-results.json)
-        jq --argjson examples "$EXAMPLE_STATS" '.properties += [{name: "example_validation_passed", value: $examples.examples.passed | tostring}, {name: "example_validation_failed", value: $examples.examples.failed | tostring}]' final-report.xml > final-report.xml.tmp && mv final-report.xml.tmp final-report.xml || true
+        python3 - <<'PY'
+      import json
+      import xml.etree.ElementTree as ET
+
+      with open("science-results/examples-validation-results.json", "r", encoding="utf-8") as f:
+          stats = json.load(f)
+
+      examples = stats.get("examples") or stats.get("summary") or {}
+      passed = str(examples.get("passed", examples.get("total_validated", 0)))
+      failed = str(examples.get("failed", examples.get("total_failed", 0)))
+
+      tree = ET.parse("final-report.xml")
+      root = tree.getroot()
+      suite = root.find("testsuite")
+      if suite is None:
+          suite = root
+      props = suite.find("properties")
+      if props is None:
+          props = ET.SubElement(suite, "properties")
+
+      for name, value in (
+          ("example_validation_passed", passed),
+          ("example_validation_failed", failed),
+      ):
+          existing = None
+          for prop in props.findall("property"):
+              if prop.get("name") == name:
+                  existing = prop
+                  break
+          if existing is not None:
+              existing.set("value", value)
+          else:
+              ET.SubElement(props, "property", {"name": name, "value": value})
+
+      tree.write("final-report.xml.tmp", encoding="utf-8", xml_declaration=True)
+      PY
+        mv final-report.xml.tmp final-report.xml
       fi
     - echo "Including documentation generation artifacts..."
     - ls -la docs/ 2>/dev/null | tail -5 || echo "No documentation available"
@@ -345,7 +383,6 @@ collect-pool-metrics:
     expire_in: 90 days
   rules:
     - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
-  allow_failure: true
 
 # ============================================================================
 # STAGE 9: Performance Report (Tags Only)
@@ -362,6 +399,7 @@ perf-report:
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: 0
+    GIT_SSH_KNOWN_HOST: "[git.unturf.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXrqOHXfrqcsNDSNah/4O3ZmP8LfoAL77dbHy/Lkmdm"
   script:
     - echo "========================================"
     - echo "Performance Report Generator"
@@ -371,11 +409,22 @@ perf-report:
     - echo "Step 0 - Waiting 60s for pipeline data to settle..."
     - sleep 60
     - echo "Step 1 - Setting up git on main branch..."
-    - test -z "$DEPLOY_KEY" && echo "WARN - No DEPLOY_KEY, skipping commit" && exit 0 || true
-    - mkdir -p ~/.ssh
-    - echo "$DEPLOY_KEY" | base64 -d > ~/.ssh/id_ed25519
-    - chmod 600 ~/.ssh/id_ed25519
-    - ssh-keyscan -p 2222 -H git.unturf.com >> ~/.ssh/known_hosts 2>/dev/null
+    - |
+      if [ -z "$DEPLOY_KEY" ]; then
+        echo "WARN - No DEPLOY_KEY, skipping commit"
+        exit 0
+      fi
+    - |
+      (
+        umask 077
+        mkdir -p -m 700 ~/.ssh
+        chmod 700 ~/.ssh
+        install -m 600 /dev/null ~/.ssh/id_ed25519
+        printf '%s\n' "$DEPLOY_KEY" | base64 -d > ~/.ssh/id_ed25519
+        install -m 600 /dev/null ~/.ssh/known_hosts
+        printf '%s\n' "$GIT_SSH_KNOWN_HOST" > ~/.ssh/known_hosts
+      )
+    - export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
     - git remote set-url origin "ssh://git@git.unturf.com:2222/${CI_PROJECT_PATH}.git"
     - git config user.email "ci@unturf.com"
     - git config user.name "GitLab CI"
@@ -404,7 +453,6 @@ perf-report:
     when: always
   rules:
     - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
-  allow_failure: true
 
 # ============================================================================
 # STAGE 9b: Aggregated Performance Analysis (cross-release trends)
@@ -416,6 +464,7 @@ perf-aggregate-report:
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: 0
+    GIT_SSH_KNOWN_HOST: "[git.unturf.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAXrqOHXfrqcsNDSNah/4O3ZmP8LfoAL77dbHy/Lkmdm"
   script:
     - echo "========================================"
     - echo "Aggregated Performance Analysis"
@@ -454,10 +503,17 @@ perf-aggregate-report:
         echo "WARN - No DEPLOY_KEY, skipping commit"
         exit 0
       fi
-    - mkdir -p ~/.ssh
-    - echo "$DEPLOY_KEY" | base64 -d > ~/.ssh/id_ed25519
-    - chmod 600 ~/.ssh/id_ed25519
-    - ssh-keyscan -p 2222 -H git.unturf.com >> ~/.ssh/known_hosts 2>/dev/null
+    - |
+      (
+        umask 077
+        mkdir -p -m 700 ~/.ssh
+        chmod 700 ~/.ssh
+        install -m 600 /dev/null ~/.ssh/id_ed25519
+        printf '%s\n' "$DEPLOY_KEY" | base64 -d > ~/.ssh/id_ed25519
+        install -m 600 /dev/null ~/.ssh/known_hosts
+        printf '%s\n' "$GIT_SSH_KNOWN_HOST" > ~/.ssh/known_hosts
+      )
+    - export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes"
     - git remote set-url origin "ssh://git@git.unturf.com:2222/${CI_PROJECT_PATH}.git"
     - git config user.email "ci@unturf.com"
     - git config user.name "GitLab CI"
@@ -490,4 +546,3 @@ perf-aggregate-report:
     when: always
   rules:
     - if: '$CI_COMMIT_TAG =~ /^\d+\.\d+\.\d+$/'
-  allow_failure: true

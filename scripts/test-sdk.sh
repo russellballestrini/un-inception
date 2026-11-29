@@ -28,7 +28,7 @@
 #   6. Snapshots endpoint
 #   7. Images endpoint
 #   8. Key validation
-#   9. QR code generation (native library or qrencode CLI fallback)
+#   9. QR code generation (native library)
 #
 # Usage: test-sdk.sh LANGUAGE
 
@@ -384,13 +384,10 @@ run_test "exec_network" \
     "network-ok"
 
 # Test 1.5: Execute SDK file in sandbox (inception)
-# Runs the SDK file inside unsandbox - tests that the interpreter can load/parse the SDK
-# Expected: help/usage output, or interpreter errors (all acceptable).
-# Same command as sdk_runs below, so the same pattern (a missing-module error
-# from an SDK whose deps the image lacks counts as an attempted run in both).
+# Runs the SDK file inside unsandbox - must exit 0 and print genuine usage/help output
 run_test "exec_sdk_inception" \
-    "build/un -n semitrusted '$SDK_FILE' 2>&1 || echo 'attempted'" \
-    "usage|help|unsandbox|un |version|error|Error|compile|undefined|attempted|unexpected|syntax|import|require|module|WARNING|domain|license"
+    "build/un -n semitrusted '$SDK_FILE'" \
+    "usage|help|unsandbox|version"
 
 echo ""
 
@@ -596,11 +593,10 @@ run_test "sdk_exists" \
     "[0-9]+"
 
 # Test 8.2: Run SDK file directly (auto-detect language from extension)
-# Note: Complex SDK files may fail (shebangs, deps, compile errors) - that's ok
-# We accept any output showing the runtime attempted execution
+# Must exit 0 and print genuine usage/help/version output (no soft passes)
 run_test "sdk_runs" \
-    "build/un -n semitrusted '$SDK_FILE' 2>&1 || echo 'attempted'" \
-    "usage|help|unsandbox|un |version|error|Error|compile|undefined|attempted|unexpected|syntax|import|require|module|WARNING|domain|license"
+    "build/un -n semitrusted '$SDK_FILE'" \
+    "usage|help|unsandbox|version"
 
 echo ""
 

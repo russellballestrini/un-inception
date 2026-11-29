@@ -25,11 +25,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -304,8 +306,24 @@ func signRequest(secretKey string, timestamp int64, method, path string, body []
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// validatePathSegment validates a single URL path segment and returns its escaped form.
+func validatePathSegment(value, label string) (string, error) {
+	if value == "" || value == "." || value == ".." {
+		return "", fmt.Errorf("invalid %s: %q", label, value)
+	}
+	for _, r := range value {
+		if r == '/' || r == '\\' || r == '?' || r == '#' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid %s: %q", label, value)
+		}
+	}
+	return url.PathEscape(value), nil
+}
+
 // makeRequest makes an authenticated HTTP request to the API (synchronous, internal use)
 func makeRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	if creds == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
 	url := APIBase + path
 	timestamp := time.Now().Unix()
 
@@ -518,7 +536,7 @@ func ExecuteAsyncWithOptions(creds *Credentials, language, code string, opts *Ex
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", "/execute", creds, data)
+		response, err := makeRequest("POST", "/execute/async", creds, data)
 		if err != nil {
 			resultChan <- JobIDResult{Err: err}
 			return
@@ -543,7 +561,12 @@ func GetJob(creds *Credentials, jobID string) <-chan JobResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", fmt.Sprintf("/jobs/%s", jobID), creds, nil)
+		id, err := validatePathSegment(jobID, "jobID")
+		if err != nil {
+			resultChan <- JobResult{Err: err}
+			return
+		}
+		response, err := makeRequest("GET", fmt.Sprintf("/jobs/%s", id), creds, nil)
 		resultChan <- JobResult{Data: response, Err: err}
 	}()
 
@@ -562,6 +585,12 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 
 	go func() {
 		defer close(resultChan)
+
+		id, err := validatePathSegment(jobID, "jobID")
+		if err != nil {
+			resultChan <- JobResult{Err: err}
+			return
+		}
 
 		pollCount := 0
 		var deadline time.Time
@@ -584,7 +613,7 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 			time.Sleep(time.Duration(PollDelaysMs[delayIdx]) * time.Millisecond)
 			pollCount++
 
-			response, err := makeRequest("GET", fmt.Sprintf("/jobs/%s", jobID), creds, nil)
+			response, err := makeRequest("GET", fmt.Sprintf("/jobs/%s", id), creds, nil)
 			if err != nil {
 				resultChan <- JobResult{Err: err}
 				return
@@ -612,7 +641,12 @@ func CancelJob(creds *Credentials, jobID string) <-chan CancelResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("DELETE", fmt.Sprintf("/jobs/%s", jobID), creds, nil)
+		id, err := validatePathSegment(jobID, "jobID")
+		if err != nil {
+			resultChan <- CancelResult{Err: err}
+			return
+		}
+		response, err := makeRequest("DELETE", fmt.Sprintf("/jobs/%s", id), creds, nil)
 		resultChan <- CancelResult{Data: response, Err: err}
 	}()
 
@@ -740,15 +774,19 @@ func SessionSnapshot(creds *Credentials, sessionID, name string, hot bool) <-cha
 	go func() {
 		defer close(resultChan)
 
+		sid, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SnapshotResult{Err: err}
+			return
+		}
 		data := map[string]interface{}{
-			"session_id": sessionID,
-			"hot":        hot,
+			"hot": hot,
 		}
 		if name != "" {
 			data["name"] = name
 		}
 
-		response, err := makeRequest("POST", "/snapshots", creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/snapshot", sid), creds, data)
 		if err != nil {
 			resultChan <- SnapshotResult{Err: err}
 			return
@@ -779,14 +817,17 @@ func ServiceSnapshot(creds *Credentials, serviceID, name string) <-chan Snapshot
 	go func() {
 		defer close(resultChan)
 
-		data := map[string]interface{}{
-			"service_id": serviceID,
+		sid, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- SnapshotResult{Err: err}
+			return
 		}
+		data := map[string]interface{}{}
 		if name != "" {
 			data["name"] = name
 		}
 
-		response, err := makeRequest("POST", "/snapshots", creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/snapshot", sid), creds, data)
 		if err != nil {
 			resultChan <- SnapshotResult{Err: err}
 			return
@@ -841,7 +882,12 @@ func RestoreSnapshot(creds *Credentials, snapshotID string) <-chan RestoreResult
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/restore", snapshotID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- RestoreResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/restore", id), creds, map[string]interface{}{})
 		resultChan <- RestoreResult{Data: response, Err: err}
 	}()
 
@@ -856,7 +902,12 @@ func DeleteSnapshot(creds *Credentials, snapshotID string) <-chan DeleteResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("DELETE", fmt.Sprintf("/snapshots/%s", snapshotID), creds, nil)
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- DeleteResult{Err: err}
+			return
+		}
+		response, err := makeRequest("DELETE", fmt.Sprintf("/snapshots/%s", id), creds, nil)
 		resultChan <- DeleteResult{Data: response, Err: err}
 	}()
 
@@ -927,7 +978,12 @@ func GetSession(creds *Credentials, sessionID string) <-chan SessionResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", fmt.Sprintf("/sessions/%s", sessionID), creds, nil)
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		response, err := makeRequest("GET", fmt.Sprintf("/sessions/%s", id), creds, nil)
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -990,7 +1046,12 @@ func DeleteSession(creds *Credentials, sessionID string) <-chan SessionResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("DELETE", fmt.Sprintf("/sessions/%s", sessionID), creds, nil)
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		response, err := makeRequest("DELETE", fmt.Sprintf("/sessions/%s", id), creds, nil)
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1005,7 +1066,12 @@ func FreezeSession(creds *Credentials, sessionID string) <-chan SessionResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/freeze", sessionID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/freeze", id), creds, map[string]interface{}{})
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1020,7 +1086,12 @@ func UnfreezeSession(creds *Credentials, sessionID string) <-chan SessionResult 
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/unfreeze", sessionID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/unfreeze", id), creds, map[string]interface{}{})
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1041,10 +1112,15 @@ func BoostSession(creds *Credentials, sessionID string, vcpu int) <-chan Session
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
 		data := map[string]interface{}{
 			"vcpu": vcpu,
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/boost", sessionID), creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/boost", id), creds, data)
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1059,7 +1135,12 @@ func UnboostSession(creds *Credentials, sessionID string) <-chan SessionResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/unboost", sessionID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/unboost", id), creds, map[string]interface{}{})
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1077,10 +1158,16 @@ func ShellSession(creds *Credentials, sessionID, command string) <-chan SessionR
 	go func() {
 		defer close(resultChan)
 
-		data := map[string]interface{}{
-			"command": command,
+		id, err := validatePathSegment(sessionID, "sessionID")
+		if err != nil {
+			resultChan <- SessionResult{Err: err}
+			return
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/shell", sessionID), creds, data)
+		data := map[string]interface{}{
+			"language": "bash",
+			"code":     command,
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/execute", id), creds, data)
 		resultChan <- SessionResult{Data: response, Err: err}
 	}()
 
@@ -1207,7 +1294,12 @@ func GetService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", fmt.Sprintf("/services/%s", serviceID), creds, nil)
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("GET", fmt.Sprintf("/services/%s", id), creds, nil)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1222,13 +1314,18 @@ func UpdateService(creds *Credentials, serviceID string, opts *ServiceUpdateOpti
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
 		data := make(map[string]interface{})
 		if opts != nil {
 			if opts.VCPU > 0 {
 				data["vcpu"] = opts.VCPU
 			}
 		}
-		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", serviceID), creds, data)
+		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, data)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1243,7 +1340,12 @@ func DeleteService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("DELETE", fmt.Sprintf("/services/%s", serviceID), creds, nil)
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("DELETE", fmt.Sprintf("/services/%s", id), creds, nil)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1258,7 +1360,12 @@ func FreezeService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/freeze", serviceID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/freeze", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1273,7 +1380,12 @@ func UnfreezeService(creds *Credentials, serviceID string) <-chan ServiceResult 
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/unfreeze", serviceID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/unfreeze", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1288,7 +1400,12 @@ func LockService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/lock", serviceID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/lock", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1303,7 +1420,12 @@ func UnlockService(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/unlock", serviceID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/unlock", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1318,7 +1440,12 @@ func SetUnfreezeOnDemand(creds *Credentials, serviceID string, enabled bool) <-c
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", serviceID), creds, map[string]interface{}{
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, map[string]interface{}{
 			"unfreeze_on_demand": enabled,
 		})
 		resultChan <- ServiceResult{Data: response, Err: err}
@@ -1336,7 +1463,12 @@ func SetShowFreezePage(creds *Credentials, serviceID string, enabled bool) <-cha
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", serviceID), creds, map[string]interface{}{
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, map[string]interface{}{
 			"show_freeze_page": enabled,
 		})
 		resultChan <- ServiceResult{Data: response, Err: err}
@@ -1359,9 +1491,14 @@ func GetServiceLogs(creds *Credentials, serviceID string, all bool) <-chan Servi
 	go func() {
 		defer close(resultChan)
 
-		path := fmt.Sprintf("/services/%s/logs", serviceID)
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		path := fmt.Sprintf("/services/%s/logs", id)
 		if all {
-			path = fmt.Sprintf("/services/%s/logs?all=true", serviceID)
+			path = fmt.Sprintf("/services/%s/logs?all=true", id)
 		}
 		response, err := makeRequest("GET", path, creds, nil)
 		resultChan <- ServiceResult{Data: response, Err: err}
@@ -1379,7 +1516,12 @@ func GetServiceEnv(creds *Credentials, serviceID string) <-chan ServiceResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", fmt.Sprintf("/services/%s/env", serviceID), creds, nil)
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("GET", fmt.Sprintf("/services/%s/env", id), creds, nil)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1400,7 +1542,12 @@ func SetServiceEnv(creds *Credentials, serviceID string, env map[string]string) 
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("PUT", fmt.Sprintf("/services/%s/env", serviceID), creds, map[string]interface{}{"env": env})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("PUT", fmt.Sprintf("/services/%s/env", id), creds, map[string]interface{}{"env": env})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1421,11 +1568,16 @@ func DeleteServiceEnv(creds *Credentials, serviceID string, keys []string) <-cha
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
 		var data interface{}
 		if keys != nil {
 			data = map[string]interface{}{"keys": keys}
 		}
-		response, err := makeRequest("DELETE", fmt.Sprintf("/services/%s/env", serviceID), creds, data)
+		response, err := makeRequest("DELETE", fmt.Sprintf("/services/%s/env", id), creds, data)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1441,7 +1593,12 @@ func ExportServiceEnv(creds *Credentials, serviceID string) <-chan ServiceResult
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/env/export", serviceID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/env/export", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1462,11 +1619,16 @@ func RedeployService(creds *Credentials, serviceID string, bootstrap string) <-c
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
 		data := make(map[string]interface{})
 		if bootstrap != "" {
 			data["bootstrap"] = bootstrap
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/redeploy", serviceID), creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/redeploy", id), creds, data)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1481,10 +1643,15 @@ func ExecuteInService(creds *Credentials, serviceID, command string) <-chan Serv
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
 		data := map[string]interface{}{
 			"command": command,
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/execute", serviceID), creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/execute", id), creds, data)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1503,7 +1670,12 @@ func LockSnapshot(creds *Credentials, snapshotID string) <-chan DeleteResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/lock", snapshotID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- DeleteResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/lock", id), creds, map[string]interface{}{})
 		resultChan <- DeleteResult{Data: response, Err: err}
 	}()
 
@@ -1518,7 +1690,12 @@ func UnlockSnapshot(creds *Credentials, snapshotID string) <-chan DeleteResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", snapshotID), creds, map[string]interface{}{})
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- DeleteResult{Err: err}
+			return
+		}
+		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", id), creds, map[string]interface{}{})
 		resultChan <- DeleteResult{Data: response, Err: err}
 	}()
 
@@ -1553,6 +1730,11 @@ func CloneSnapshot(creds *Credentials, snapshotID, cloneType string, opts *Clone
 	go func() {
 		defer close(resultChan)
 
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- CloneSnapshotResult{Err: err}
+			return
+		}
 		data := map[string]interface{}{
 			"type": cloneType,
 		}
@@ -1569,7 +1751,7 @@ func CloneSnapshot(creds *Credentials, snapshotID, cloneType string, opts *Clone
 			}
 		}
 
-		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/clone", snapshotID), creds, data)
+		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/clone", id), creds, data)
 		resultChan <- CloneSnapshotResult{Data: response, Err: err}
 	}()
 
@@ -1621,35 +1803,36 @@ type ImageResult struct {
 	Err       error
 }
 
-// Image generates images from a text prompt using AI.
+// Image generates images from a text prompt.
 // Returns a channel that receives exactly one ImageResult then closes.
 func Image(creds *Credentials, prompt string, opts *ImageOptions) <-chan ImageResult {
 	resultChan := make(chan ImageResult, 1)
 
+	var optsCopy ImageOptions
+	if opts != nil {
+		optsCopy = *opts
+	}
+	if optsCopy.Size == "" {
+		optsCopy.Size = "1024x1024"
+	}
+	if optsCopy.Quality == "" {
+		optsCopy.Quality = "standard"
+	}
+	if optsCopy.N == 0 {
+		optsCopy.N = 1
+	}
+
 	go func() {
 		defer close(resultChan)
 
-		if opts == nil {
-			opts = &ImageOptions{}
-		}
-		if opts.Size == "" {
-			opts.Size = "1024x1024"
-		}
-		if opts.Quality == "" {
-			opts.Quality = "standard"
-		}
-		if opts.N == 0 {
-			opts.N = 1
-		}
-
 		payload := map[string]interface{}{
 			"prompt":  prompt,
-			"size":    opts.Size,
-			"quality": opts.Quality,
-			"n":       opts.N,
+			"size":    optsCopy.Size,
+			"quality": optsCopy.Quality,
+			"n":       optsCopy.N,
 		}
-		if opts.Model != "" {
-			payload["model"] = opts.Model
+		if optsCopy.Model != "" {
+			payload["model"] = optsCopy.Model
 		}
 
 		response, err := makeRequest("POST", "/image", creds, payload)
@@ -1700,7 +1883,12 @@ func GetSnapshot(creds *Credentials, snapshotID string) <-chan GetSnapshotResult
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", fmt.Sprintf("/snapshots/%s", snapshotID), creds, nil)
+		id, err := validatePathSegment(snapshotID, "snapshotID")
+		if err != nil {
+			resultChan <- GetSnapshotResult{Err: err}
+			return
+		}
+		response, err := makeRequest("GET", fmt.Sprintf("/snapshots/%s", id), creds, nil)
 		resultChan <- GetSnapshotResult{Data: response, Err: err}
 	}()
 
@@ -2335,7 +2523,9 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if result.Err != nil {
 			return cliError(result.Err.Error(), ExitAPIError)
 		}
-		if content, ok := result.Data["logs"].(string); ok {
+		if content, ok := result.Data["log"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := result.Data["logs"].(string); ok {
 			fmt.Print(content)
 		}
 		return ExitSuccess
@@ -2348,7 +2538,9 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if result.Err != nil {
 			return cliError(result.Err.Error(), ExitAPIError)
 		}
-		if content, ok := result.Data["logs"].(string); ok {
+		if content, ok := result.Data["log"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := result.Data["logs"].(string); ok {
 			fmt.Print(content)
 		}
 		return ExitSuccess
@@ -2953,9 +3145,18 @@ func NormalizeOS(v string) (string, error) {
 func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 	opts := &CLIOptions{}
 	remaining := []string{}
+	inSubcommand := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if inSubcommand && (arg == "-h" || arg == "--help" || arg == "-s" || arg == "--shell") {
+			remaining = append(remaining, arg)
+			if (arg == "-s" || arg == "--shell") && i+1 < len(args) {
+				remaining = append(remaining, args[i+1])
+				i++
+			}
+			continue
+		}
 		switch {
 		case arg == "-s" || arg == "--shell":
 			if i+1 < len(args) {
@@ -3027,11 +3228,27 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 		case arg == "-h" || arg == "--help":
 			opts.Help = true
 		default:
+			if len(remaining) == 0 {
+				switch arg {
+				case "session", "service", "snapshot", "key":
+					inSubcommand = true
+				}
+			}
 			remaining = append(remaining, arg)
 		}
 	}
 
 	return opts, remaining
+}
+
+// hasHelpFlag reports whether args contains -h or --help.
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 // CliMain is the main entry point for the CLI
@@ -3067,6 +3284,23 @@ func CliMain() {
 		default:
 			command = "execute"
 			opts.Args = remaining
+		}
+	}
+
+	if opts.Help || hasHelpFlag(cmdArgs) {
+		switch command {
+		case "session":
+			printSessionUsage()
+			os.Exit(ExitSuccess)
+		case "service":
+			printServiceUsage()
+			os.Exit(ExitSuccess)
+		case "snapshot":
+			printSnapshotUsage()
+			os.Exit(ExitSuccess)
+		case "key", "execute", "":
+			printUsage()
+			os.Exit(ExitSuccess)
 		}
 	}
 

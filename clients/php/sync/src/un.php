@@ -258,8 +258,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $jid = self::validatePathSegment($jobId, 'jobId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/jobs/{$jobId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/jobs/{$jid}", $publicKey, $secretKey);
     }
 
     /**
@@ -314,8 +315,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function cancelJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $jid = self::validatePathSegment($jobId, 'jobId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/jobs/{$jobId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/jobs/{$jid}", $publicKey, $secretKey);
     }
 
     /**
@@ -469,8 +471,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/snapshots/{$snapshotId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/snapshots/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -484,8 +487,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function restoreSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/restore", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/restore", $publicKey, $secretKey, []);
     }
 
     /**
@@ -499,8 +503,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function deleteSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('DELETE', "/snapshots/{$snapshotId}", $publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/snapshots/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -514,8 +519,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function lockSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/lock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/lock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -529,8 +535,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unlockSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('POST', "/snapshots/{$snapshotId}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequestWithSudo('POST', "/snapshots/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -552,6 +559,7 @@ class Unsandbox {
         ?string $secretKey = null,
         array $opts = []
     ): array {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
         $data = [];
@@ -568,7 +576,7 @@ class Unsandbox {
             $data['ports'] = $opts['ports'];
         }
 
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/clone", $publicKey, $secretKey, $data);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/clone", $publicKey, $secretKey, $data);
     }
 
     // =========================================================================
@@ -623,9 +631,10 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function listImages(?string $filterType = null, ?string $publicKey = null, ?string $secretKey = null): array {
+        $ft = $filterType !== null ? self::validatePathSegment($filterType, 'filterType') : null;
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        $path = $filterType !== null ? "/images/{$filterType}" : '/images';
+        $path = $ft !== null ? "/images/{$ft}" : '/images';
         $response = $this->makeRequest('GET', $path, $publicKey, $secretKey);
         return $response['images'] ?? [];
     }
@@ -641,8 +650,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/images/{$imageId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/images/{$iid}", $publicKey, $secretKey);
     }
 
     /**
@@ -656,8 +666,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function deleteImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('DELETE', "/images/{$imageId}", $publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/images/{$iid}", $publicKey, $secretKey);
     }
 
     /**
@@ -671,8 +682,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function lockImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$imageId}/lock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/images/{$iid}/lock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -686,8 +698,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unlockImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('POST', "/images/{$imageId}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequestWithSudo('POST', "/images/{$iid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -707,8 +720,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$imageId}/visibility", $publicKey, $secretKey, [
+        return $this->makeRequest('POST', "/images/{$iid}/visibility", $publicKey, $secretKey, [
             'visibility' => $visibility,
         ]);
     }
@@ -730,8 +744,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$imageId}/grant", $publicKey, $secretKey, [
+        return $this->makeRequest('POST', "/images/{$iid}/grant", $publicKey, $secretKey, [
             'trusted_api_key' => $trustedApiKey,
         ]);
     }
@@ -753,8 +768,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$imageId}/revoke", $publicKey, $secretKey, [
+        return $this->makeRequest('POST', "/images/{$iid}/revoke", $publicKey, $secretKey, [
             'trusted_api_key' => $trustedApiKey,
         ]);
     }
@@ -770,8 +786,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function listImageTrusted(string $imageId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        $response = $this->makeRequest('GET', "/images/{$imageId}/trusted", $publicKey, $secretKey);
+        $response = $this->makeRequest('GET', "/images/{$iid}/trusted", $publicKey, $secretKey);
         return $response['trusted'] ?? [];
     }
 
@@ -792,8 +809,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$imageId}/transfer", $publicKey, $secretKey, [
+        return $this->makeRequest('POST', "/images/{$iid}/transfer", $publicKey, $secretKey, [
             'to_api_key' => $toApiKey,
         ]);
     }
@@ -821,6 +839,7 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
         $data = [
@@ -840,7 +859,7 @@ class Unsandbox {
             $data['bootstrap'] = $bootstrap;
         }
 
-        return $this->makeRequest('POST', "/images/{$imageId}/spawn", $publicKey, $secretKey, $data);
+        return $this->makeRequest('POST', "/images/{$iid}/spawn", $publicKey, $secretKey, $data);
     }
 
     /**
@@ -862,6 +881,7 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
         $data = [];
@@ -872,7 +892,7 @@ class Unsandbox {
             $data['description'] = $description;
         }
 
-        return $this->makeRequest('POST', "/images/{$imageId}/clone", $publicKey, $secretKey, $data);
+        return $this->makeRequest('POST', "/images/{$iid}/clone", $publicKey, $secretKey, $data);
     }
 
     // =========================================================================
@@ -905,8 +925,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/sessions/{$sessionId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/sessions/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -966,8 +987,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function deleteSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/sessions/{$sessionId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/sessions/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -981,8 +1003,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function freezeSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/freeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/freeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -996,8 +1019,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unfreezeSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/unfreeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/unfreeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1017,8 +1041,9 @@ class Unsandbox {
         ?string $secretKey = null,
         int $vcpu = 2
     ): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/boost", $publicKey, $secretKey, ['vcpu' => $vcpu]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/boost", $publicKey, $secretKey, ['vcpu' => $vcpu]);
     }
 
     /**
@@ -1032,8 +1057,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unboostSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/unboost", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/unboost", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1055,8 +1081,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/shell", $publicKey, $secretKey, ['command' => $command]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/shell", $publicKey, $secretKey, ['command' => $command]);
     }
 
     // =========================================================================
@@ -1152,8 +1179,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/services/{$serviceId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/services/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -1173,8 +1201,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, $opts);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, $opts);
     }
 
     /**
@@ -1188,8 +1217,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function deleteService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('DELETE', "/services/{$serviceId}", $publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/services/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -1203,8 +1233,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function freezeService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/freeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/freeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1218,8 +1249,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unfreezeService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/unfreeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/unfreeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1233,8 +1265,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function lockService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/lock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/lock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1248,8 +1281,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function unlockService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestWithSudo('POST', "/services/{$serviceId}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequestWithSudo('POST', "/services/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1264,8 +1298,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function setUnfreezeOnDemand(string $serviceId, bool $enabled, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, ['unfreeze_on_demand' => $enabled]);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['unfreeze_on_demand' => $enabled]);
     }
 
     /**
@@ -1280,8 +1315,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function setShowFreezePage(string $serviceId, bool $enabled, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, ['show_freeze_page' => $enabled]);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['show_freeze_page' => $enabled]);
     }
 
     /**
@@ -1301,8 +1337,9 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        $path = "/services/{$serviceId}/logs" . ($all ? '?all=true' : '');
+        $path = "/services/{$sid}/logs" . ($all ? '?all=true' : '');
         return $this->makeRequest('GET', $path, $publicKey, $secretKey);
     }
 
@@ -1317,8 +1354,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function getServiceEnv(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/services/{$serviceId}/env", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/services/{$sid}/env", $publicKey, $secretKey);
     }
 
     /**
@@ -1338,18 +1376,22 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestRaw('PUT', "/services/{$serviceId}/env", $publicKey, $secretKey, $env, 'text/plain');
+        return $this->makeRequestRaw('PUT', "/services/{$sid}/env", $publicKey, $secretKey, $env, 'text/plain');
     }
 
     /**
      * Delete environment vault for a service.
      *
      * @param string $serviceId Service ID
-     * @param array|null $keys Optional specific keys to delete; if null, deletes entire vault
+     * @param array|null $keys Individual key deletion is not supported by DELETE /services/:id/env;
+     *                         passing a non-null value throws InvalidArgumentException to prevent
+     *                         accidental full-vault deletion.
      * @param string|null $publicKey Optional API key
      * @param string|null $secretKey Optional API secret
      * @return array Response array with deletion confirmation
+     * @throws \InvalidArgumentException When $keys is non-null or $serviceId is invalid
      * @throws CredentialsException Missing credentials
      * @throws ApiException API request failed
      */
@@ -1359,8 +1401,15 @@ class Unsandbox {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): array {
+        if ($keys !== null) {
+            throw new \InvalidArgumentException(
+                'Deleting individual keys is not supported by DELETE /services/:id/env; ' .
+                'export with exportServiceEnv, edit locally, and call setServiceEnv'
+            );
+        }
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/services/{$serviceId}/env", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/services/{$sid}/env", $publicKey, $secretKey);
     }
 
     /**
@@ -1374,8 +1423,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function exportServiceEnv(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/env/export", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/env/export", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1390,12 +1440,13 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function redeployService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null, array $opts = []): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         $data = [];
         if (isset($opts['input_files'])) {
             $data['input_files'] = $opts['input_files'];
         }
-        return $this->makeRequest('POST', "/services/{$serviceId}/redeploy", $publicKey, $secretKey, $data);
+        return $this->makeRequest('POST', "/services/{$sid}/redeploy", $publicKey, $secretKey, $data);
     }
 
     /**
@@ -1417,9 +1468,10 @@ class Unsandbox {
         ?string $secretKey = null,
         int $timeout = 30000
     ): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        $response = $this->makeRequest('POST', "/services/{$serviceId}/execute", $publicKey, $secretKey, [
+        $response = $this->makeRequest('POST', "/services/{$sid}/execute", $publicKey, $secretKey, [
             'command' => $command,
             'timeout' => $timeout,
         ]);
@@ -1445,8 +1497,9 @@ class Unsandbox {
      * @throws ApiException API request failed
      */
     public function resizeService(string $serviceId, int $vcpu, ?string $publicKey = null, ?string $secretKey = null): array {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, ['vcpu' => $vcpu]);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['vcpu' => $vcpu]);
     }
 
     // =========================================================================
@@ -1526,10 +1579,27 @@ class Unsandbox {
         return rtrim(($url !== false && $url !== '') ? $url : 'https://unsandbox.com', '/');
     }
 
+    private static function validatePathSegment(string $value, string $name = 'id'): string {
+        if ($value === '' || $value === '.' || $value === '..' || !preg_match('/^[A-Za-z0-9._-]+$/', $value)) {
+            throw new \InvalidArgumentException("Invalid {$name}: must match ^[A-Za-z0-9._-]+$");
+        }
+        return rawurlencode($value);
+    }
+
     private static function logsPath(string $source, bool $stream = false): string {
-        $src = trim($source, '/');
-        if ($src === '') $src = 'all';
-        return "/logs/{$src}" . ($stream ? '/stream' : '');
+        if ($source === '') {
+            return '/logs/all' . ($stream ? '/stream' : '');
+        }
+        $parts = explode('/', $source);
+        if (count($parts) === 1) {
+            $seg = self::validatePathSegment($parts[0], 'source');
+            return "/logs/{$seg}" . ($stream ? '/stream' : '');
+        }
+        if (count($parts) === 2 && $parts[0] === 'pool') {
+            $node = self::validatePathSegment($parts[1], 'pool node');
+            return "/logs/pool/{$node}" . ($stream ? '/stream' : '');
+        }
+        throw new \InvalidArgumentException("Invalid log source '{$source}'");
     }
 
     private static function logsQuery(array $params): string {
@@ -1911,16 +1981,65 @@ HELP;
      */
     private function getUnsandboxDir(): string {
         $home = getenv('HOME') ?: (getenv('USERPROFILE') ?: '');
+        if (empty($home) && function_exists('posix_getpwuid') && function_exists('posix_getuid')) {
+            $pw = posix_getpwuid(posix_getuid());
+            $home = is_array($pw) ? ($pw['dir'] ?? '') : '';
+        }
         if (empty($home)) {
-            $home = posix_getpwuid(posix_getuid())['dir'] ?? '/tmp';
+            throw new CredentialsException('Cannot determine home directory for ~/.unsandbox (HOME is unset)');
         }
 
         $dir = $home . '/.unsandbox';
         if (!is_dir($dir)) {
             mkdir($dir, 0700, true);
         }
+        @chmod($dir, 0700);
 
         return $dir;
+    }
+
+    /**
+     * Atomically write sensitive file contents with 0600 permissions using an
+     * unpredictable temp filename opened with O_CREAT|O_EXCL (mode 'xb'),
+     * refusing symlinks.
+     */
+    private static function writeFileAtomic0600(string $path, string $content): bool {
+        if (is_link($path)) {
+            return false;
+        }
+        $dir = dirname($path);
+        $base = basename($path);
+        try {
+            $suffix = bin2hex(random_bytes(16));
+        } catch (\Exception $e) {
+            return false;
+        }
+        $tmp = $dir . '/.' . $base . '.' . $suffix . '.tmp';
+        $oldUmask = umask(0077);
+        $fp = @fopen($tmp, 'xb');
+        umask($oldUmask);
+        if ($fp === false) {
+            return false;
+        }
+        @chmod($tmp, 0600);
+        $len = strlen($content);
+        $written = 0;
+        while ($written < $len) {
+            $n = fwrite($fp, substr($content, $written));
+            if ($n === false || $n === 0) {
+                fclose($fp);
+                @unlink($tmp);
+                return false;
+            }
+            $written += $n;
+        }
+        fflush($fp);
+        fclose($fp);
+        if (!rename($tmp, $path)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -2007,6 +2126,9 @@ HELP;
         }
 
         if ($effectiveIndex !== null) {
+            if ($effectiveIndex < 0) {
+                throw new CredentialsException("Invalid account index: {$effectiveIndex}");
+            }
             $unsandboxDir = $this->getUnsandboxDir();
             $creds = $this->loadCredentialsFromCsv($unsandboxDir . '/accounts.csv', $effectiveIndex);
             if ($creds !== null) {
@@ -2016,6 +2138,9 @@ HELP;
             if ($creds !== null) {
                 return $creds;
             }
+            throw new CredentialsException(
+                "Account index {$effectiveIndex} not found in {$unsandboxDir}/accounts.csv or ./accounts.csv"
+            );
         }
 
         // Tier 3: Environment variables
@@ -2543,8 +2668,9 @@ HELP;
         $i = 0;
         while ($i < count($argv)) {
             $arg = $argv[$i];
+            $subcommand = $args[0] ?? null;
 
-            if ($arg === '-s' || $arg === '--shell') {
+            if (($arg === '-s' || $arg === '--shell') && !in_array($subcommand, ['session', 'snapshot'], true)) {
                 $i++;
                 $opts['shell'] = $argv[$i] ?? null;
             } elseif ($arg === '-e' || $arg === '--env') {
@@ -2600,17 +2726,22 @@ HELP;
                 $opts['yes'] = true;
             } elseif ($arg === '-h' || $arg === '--help') {
                 $opts['help'] = true;
-            } elseif ($arg === '--account') {
-                $i++;
-                if (isset($argv[$i])) {
-                    $opts['account'] = (int)$argv[$i];
+            } elseif ($arg === '--account' || strpos($arg, '--account=') === 0) {
+                if ($arg === '--account') {
+                    $i++;
+                    if (isset($argv[$i])) {
+                        $opts['account'] = (int)$argv[$i];
+                    }
+                } else {
+                    $opts['account'] = (int)substr($arg, strlen('--account='));
                 }
             } elseif ($arg === '--rotate') {
                 $opts['rotate'] = true;
             } elseif ($arg === '--otp') {
                 $i++;
                 $opts['otp'] = $argv[$i] ?? null;
-            } elseif (strpos($arg, '-') !== 0) {
+            } else {
+                // Forward positional arguments and subcommand-specific flags intact
                 $args[] = $arg;
             }
 
@@ -2872,6 +3003,9 @@ HELP;
                 $opts['shell'] = $args[$i] ?? null;
             } elseif ($arg === '--audit') {
                 $opts['audit'] = true;
+            } elseif (strpos($arg, '-') === 0) {
+                $this->cliError("Unknown session option: {$arg}");
+                exit(2);
             }
 
             $i++;
@@ -3728,6 +3862,7 @@ HELP;
                     return $path;
                 }
             }
+            return null;
         }
         if (!empty(getenv('UNSANDBOX_PUBLIC_KEY')) && !empty(getenv('UNSANDBOX_SECRET_KEY'))) {
             return null;
@@ -3767,16 +3902,7 @@ HELP;
         if (!$changed) {
             return false;
         }
-        $tmp = dirname($path) . '/.' . basename($path) . '.' . getmypid() . '.tmp';
-        $oldUmask = umask(0077);
-        $ok = file_put_contents($tmp, implode("\n", $lines)) !== false;
-        umask($oldUmask);
-        if (!$ok) {
-            @unlink($tmp);
-            return false;
-        }
-        chmod($tmp, 0600);
-        return rename($tmp, $path);
+        return self::writeFileAtomic0600($path, implode("\n", $lines));
     }
 
     /**
@@ -3827,7 +3953,7 @@ HELP;
         $challengeFile = $dir . '/rotate-' . substr(hash('sha256', $pk), 0, 16) . '.challenge';
 
         if ($opts['otp'] !== null) {
-            $challenge = @file_get_contents($challengeFile);
+            $challenge = is_link($challengeFile) ? false : @file_get_contents($challengeFile);
             if ($challenge === false) {
                 fwrite(STDERR, "Error: no rotation in progress; run: un key --rotate\n");
                 exit(2);
@@ -3851,10 +3977,11 @@ HELP;
                     if (!is_dir($dir)) {
                         mkdir($dir, 0700, true);
                     }
-                    $oldUmask = umask(0077);
-                    file_put_contents($challengeFile, $challenge);
-                    umask($oldUmask);
-                    chmod($challengeFile, 0600);
+                    @chmod($dir, 0700);
+                    if (!self::writeFileAtomic0600($challengeFile, $challenge)) {
+                        fwrite(STDERR, "Error: failed to write rotation challenge file\n");
+                        exit(1);
+                    }
                     echo "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n";
                     return;
                 }

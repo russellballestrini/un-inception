@@ -17,18 +17,8 @@ qr_width(Text, Width) :-
     c_call(FreeFn, [QRPtr], _).
 
 main :-
-    (   catch(qr_width("unsandbox-qr-ok", W), _, fail)
-    ->  format('QR:unsandbox-qr-ok:ROWS:~w~n', [W])
-    ;   % SWI-Prolog FFI may not be available; use process interface
-        process_create(path(qrencode),
-            ['-t', 'ASCII', '-m', '0', 'unsandbox-qr-ok'],
-            [stdout(pipe(Out))]),
-        read_string(Out, _, Str),
-        split_string(Str, "\n", "", Lines0),
-        exclude(=(""), Lines0, Lines),
-        length(Lines, Rows),
-        format('QR:unsandbox-qr-ok:ROWS:~w~n', [Rows])
-    ),
+    qr_width("unsandbox-qr-ok", W),
+    format('QR:unsandbox-qr-ok:ROWS:~w~n', [W]),
     halt.
 
 :- initialization(main).

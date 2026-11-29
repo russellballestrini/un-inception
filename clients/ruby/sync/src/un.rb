@@ -59,6 +59,7 @@ require 'fileutils'
 require 'optparse'
 require 'cgi'
 require 'base64'
+require 'securerandom'
 
 # Unsandbox Ruby SDK module (synchronous)
 module Un
@@ -192,8 +193,9 @@ module Un
     #     job = Un.get_job(job_id)
     #     puts job["status"]  # => "running" or "completed"
     def get_job(job_id, public_key: nil, secret_key: nil)
+      jid = validate_path_segment(job_id, 'job_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/jobs/#{job_id}", pk, sk)
+      make_request('GET', "/jobs/#{jid}", pk, sk)
     end
 
     # Wait for job completion with exponential backoff polling
@@ -248,8 +250,9 @@ module Un
     # @example
     #     Un.cancel_job(job_id)
     def cancel_job(job_id, public_key: nil, secret_key: nil)
+      jid = validate_path_segment(job_id, 'job_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('DELETE', "/jobs/#{job_id}", pk, sk)
+      make_request('DELETE', "/jobs/#{jid}", pk, sk)
     end
 
     # List all jobs for the authenticated account
@@ -394,8 +397,9 @@ module Un
     #     snapshot = Un.get_snapshot(snapshot_id)
     #     puts "Snapshot: #{snapshot['name']} (#{snapshot['type']})"
     def get_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/snapshots/#{snapshot_id}", pk, sk)
+      make_request('GET', "/snapshots/#{sid}", pk, sk)
     end
 
     # Restore a snapshot
@@ -411,8 +415,9 @@ module Un
     #     result = Un.restore_snapshot(snapshot_id)
     #     puts result["session_id"]  # or result["service_id"]
     def restore_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/snapshots/#{snapshot_id}/restore", pk, sk, {})
+      make_request('POST', "/snapshots/#{sid}/restore", pk, sk, {})
     end
 
     # Delete a snapshot
@@ -427,8 +432,9 @@ module Un
     # @example
     #     Un.delete_snapshot(snapshot_id)
     def delete_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('DELETE', "/snapshots/#{snapshot_id}", pk, sk)
+      make_request_with_sudo('DELETE', "/snapshots/#{sid}", pk, sk)
     end
 
     # Lock a snapshot to prevent deletion
@@ -443,8 +449,9 @@ module Un
     # @example
     #     Un.lock_snapshot(snapshot_id)
     def lock_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/snapshots/#{snapshot_id}/lock", pk, sk, {})
+      make_request('POST', "/snapshots/#{sid}/lock", pk, sk, {})
     end
 
     # Unlock a snapshot to allow deletion
@@ -459,8 +466,9 @@ module Un
     # @example
     #     Un.unlock_snapshot(snapshot_id)
     def unlock_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('POST', "/snapshots/#{snapshot_id}/unlock", pk, sk, {})
+      make_request_with_sudo('POST', "/snapshots/#{sid}/unlock", pk, sk, {})
     end
 
     # Clone a snapshot to create a new session or service
@@ -484,12 +492,13 @@ module Un
     #     result = Un.clone_snapshot(snapshot_id, type: "service", ports: [80, 443])
     #     puts result["service_id"]
     def clone_snapshot(snapshot_id, public_key: nil, secret_key: nil, name: nil, type: 'session', shell: nil, ports: nil)
+      sid = validate_path_segment(snapshot_id, 'snapshot_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       data = { type: type }
       data[:name] = name if name
       data[:shell] = shell if shell
       data[:ports] = ports if ports
-      make_request('POST', "/snapshots/#{snapshot_id}/clone", pk, sk, data)
+      make_request('POST', "/snapshots/#{sid}/clone", pk, sk, data)
     end
 
     # ============================================================================
@@ -542,8 +551,9 @@ module Un
     # @example List shared images
     #     shared = Un.list_images(filter_type: "shared")
     def list_images(filter_type: nil, public_key: nil, secret_key: nil)
+      ft = filter_type ? validate_path_segment(filter_type, 'filter_type') : nil
       pk, sk = resolve_credentials(public_key, secret_key)
-      path = filter_type ? "/images/#{filter_type}" : '/images'
+      path = ft ? "/images/#{ft}" : '/images'
       response = make_request('GET', path, pk, sk)
       response['images'] || []
     end
@@ -561,8 +571,9 @@ module Un
     #     image = Un.get_image(image_id)
     #     puts "#{image['name']}: #{image['description']}"
     def get_image(image_id, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/images/#{image_id}", pk, sk)
+      make_request('GET', "/images/#{iid}", pk, sk)
     end
 
     # Delete an image
@@ -577,8 +588,9 @@ module Un
     # @example
     #     Un.delete_image(image_id)
     def delete_image(image_id, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('DELETE', "/images/#{image_id}", pk, sk)
+      make_request_with_sudo('DELETE', "/images/#{iid}", pk, sk)
     end
 
     # Lock an image to prevent deletion
@@ -593,8 +605,9 @@ module Un
     # @example
     #     Un.lock_image(image_id)
     def lock_image(image_id, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{image_id}/lock", pk, sk, {})
+      make_request('POST', "/images/#{iid}/lock", pk, sk, {})
     end
 
     # Unlock an image to allow deletion
@@ -609,8 +622,9 @@ module Un
     # @example
     #     Un.unlock_image(image_id)
     def unlock_image(image_id, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('POST', "/images/#{image_id}/unlock", pk, sk, {})
+      make_request_with_sudo('POST', "/images/#{iid}/unlock", pk, sk, {})
     end
 
     # Set image visibility (private, public, or shared)
@@ -629,8 +643,9 @@ module Un
     # @example Make image private
     #     Un.set_image_visibility(image_id, "private")
     def set_image_visibility(image_id, visibility, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{image_id}/visibility", pk, sk, { visibility: visibility })
+      make_request('POST', "/images/#{iid}/visibility", pk, sk, { visibility: visibility })
     end
 
     # Grant access to an image for another API key
@@ -646,8 +661,9 @@ module Un
     # @example
     #     Un.grant_image_access(image_id, "unsb-pk-xxxxx-xxxxx-xxxxx-xxxxx")
     def grant_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{image_id}/grant", pk, sk, { trusted_api_key: trusted_api_key })
+      make_request('POST', "/images/#{iid}/grant", pk, sk, { trusted_api_key: trusted_api_key })
     end
 
     # Revoke access to an image from another API key
@@ -663,8 +679,9 @@ module Un
     # @example
     #     Un.revoke_image_access(image_id, "unsb-pk-xxxxx-xxxxx-xxxxx-xxxxx")
     def revoke_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{image_id}/revoke", pk, sk, { trusted_api_key: trusted_api_key })
+      make_request('POST', "/images/#{iid}/revoke", pk, sk, { trusted_api_key: trusted_api_key })
     end
 
     # List API keys with access to an image
@@ -680,8 +697,9 @@ module Un
     #     trusted = Un.list_image_trusted(image_id)
     #     trusted.each { |t| puts t["api_key"] }
     def list_image_trusted(image_id, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      response = make_request('GET', "/images/#{image_id}/trusted", pk, sk)
+      response = make_request('GET', "/images/#{iid}/trusted", pk, sk)
       response['trusted'] || []
     end
 
@@ -698,8 +716,9 @@ module Un
     # @example
     #     Un.transfer_image(image_id, "unsb-pk-xxxxx-xxxxx-xxxxx-xxxxx")
     def transfer_image(image_id, to_api_key, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{image_id}/transfer", pk, sk, { to_api_key: to_api_key })
+      make_request('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
     end
 
     # Spawn a new service from an image
@@ -723,12 +742,13 @@ module Un
     #     result = Un.spawn_from_image(image_id, name: "web", ports: [80, 443], network_mode: "semitrusted")
     #     puts result["service_id"]
     def spawn_from_image(image_id, name: nil, ports: nil, bootstrap: nil, network_mode: 'zerotrust', public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       data = { network_mode: network_mode }
       data[:name] = name if name
       data[:ports] = ports if ports
       data[:bootstrap] = bootstrap if bootstrap
-      make_request('POST', "/images/#{image_id}/spawn", pk, sk, data)
+      make_request('POST', "/images/#{iid}/spawn", pk, sk, data)
     end
 
     # Clone an image to create a new image
@@ -746,11 +766,12 @@ module Un
     #     result = Un.clone_image(image_id, name: "my-clone", description: "Cloned from production")
     #     puts result["image_id"]
     def clone_image(image_id, name: nil, description: nil, public_key: nil, secret_key: nil)
+      iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       data = {}
       data[:name] = name if name
       data[:description] = description if description
-      make_request('POST', "/images/#{image_id}/clone", pk, sk, data)
+      make_request('POST', "/images/#{iid}/clone", pk, sk, data)
     end
 
     # ============================================================================
@@ -787,8 +808,9 @@ module Un
     #     session = Un.get_session(session_id)
     #     puts session["status"]
     def get_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/sessions/#{session_id}", pk, sk)
+      make_request('GET', "/sessions/#{sid}", pk, sk)
     end
 
     # Create a new interactive session
@@ -834,8 +856,9 @@ module Un
     # @example
     #     Un.delete_session(session_id)
     def delete_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('DELETE', "/sessions/#{session_id}", pk, sk)
+      make_request('DELETE', "/sessions/#{sid}", pk, sk)
     end
 
     # Freeze a session (pause execution, reduce resource usage)
@@ -850,8 +873,9 @@ module Un
     # @example
     #     Un.freeze_session(session_id)
     def freeze_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{session_id}/freeze", pk, sk, {})
+      make_request('POST', "/sessions/#{sid}/freeze", pk, sk, {})
     end
 
     # Unfreeze a session (resume execution)
@@ -866,8 +890,9 @@ module Un
     # @example
     #     Un.unfreeze_session(session_id)
     def unfreeze_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{session_id}/unfreeze", pk, sk, {})
+      make_request('POST', "/sessions/#{sid}/unfreeze", pk, sk, {})
     end
 
     # Boost a session (increase vCPU allocation)
@@ -882,8 +907,9 @@ module Un
     # @example
     #     Un.boost_session(session_id)
     def boost_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{session_id}/boost", pk, sk, {})
+      make_request('POST', "/sessions/#{sid}/boost", pk, sk, {})
     end
 
     # Unboost a session (reduce vCPU allocation)
@@ -898,8 +924,9 @@ module Un
     # @example
     #     Un.unboost_session(session_id)
     def unboost_session(session_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{session_id}/unboost", pk, sk, {})
+      make_request('POST', "/sessions/#{sid}/unboost", pk, sk, {})
     end
 
     # Execute a shell command in an existing session
@@ -917,8 +944,9 @@ module Un
     #     result = Un.shell_session(session_id, "ls -la")
     #     puts result["stdout"]
     def shell_session(session_id, command, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{session_id}/shell", pk, sk, { command: command })
+      make_request('POST', "/sessions/#{sid}/shell", pk, sk, { command: command })
     end
 
     # ============================================================================
@@ -994,8 +1022,9 @@ module Un
     #     service = Un.get_service(service_id)
     #     puts service["status"]
     def get_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/services/#{service_id}", pk, sk)
+      make_request('GET', "/services/#{sid}", pk, sk)
     end
 
     # Update a service (e.g., resize vCPU)
@@ -1012,11 +1041,12 @@ module Un
     # @example
     #     Un.update_service(service_id, vcpu: 4)
     def update_service(service_id, public_key: nil, secret_key: nil, vcpu: nil, name: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       data = {}
       data[:vcpu] = vcpu if vcpu
       data[:name] = name if name
-      make_request('PATCH', "/services/#{service_id}", pk, sk, data)
+      make_request('PATCH', "/services/#{sid}", pk, sk, data)
     end
 
     # Delete (destroy) a service
@@ -1031,8 +1061,9 @@ module Un
     # @example
     #     Un.delete_service(service_id)
     def delete_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('DELETE', "/services/#{service_id}", pk, sk)
+      make_request_with_sudo('DELETE', "/services/#{sid}", pk, sk)
     end
 
     # Freeze a service (stop container, reduce resource usage)
@@ -1047,8 +1078,9 @@ module Un
     # @example
     #     Un.freeze_service(service_id)
     def freeze_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/services/#{service_id}/freeze", pk, sk, {})
+      make_request('POST', "/services/#{sid}/freeze", pk, sk, {})
     end
 
     # Unfreeze a service (start container)
@@ -1063,8 +1095,9 @@ module Un
     # @example
     #     Un.unfreeze_service(service_id)
     def unfreeze_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/services/#{service_id}/unfreeze", pk, sk, {})
+      make_request('POST', "/services/#{sid}/unfreeze", pk, sk, {})
     end
 
     # Lock a service to prevent deletion
@@ -1079,8 +1112,9 @@ module Un
     # @example
     #     Un.lock_service(service_id)
     def lock_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/services/#{service_id}/lock", pk, sk, {})
+      make_request('POST', "/services/#{sid}/lock", pk, sk, {})
     end
 
     # Unlock a service to allow deletion
@@ -1095,8 +1129,9 @@ module Un
     # @example
     #     Un.unlock_service(service_id)
     def unlock_service(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request_with_sudo('POST', "/services/#{service_id}/unlock", pk, sk, {})
+      make_request_with_sudo('POST', "/services/#{sid}/unlock", pk, sk, {})
     end
 
     # Set unfreeze-on-demand for a service
@@ -1114,8 +1149,9 @@ module Un
     # @example
     #     Un.set_unfreeze_on_demand(service_id, true)
     def set_unfreeze_on_demand(service_id, enabled, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('PATCH', "/services/#{service_id}", pk, sk, { unfreeze_on_demand: enabled })
+      make_request('PATCH', "/services/#{sid}", pk, sk, { unfreeze_on_demand: enabled })
     end
 
     # Set show-freeze-page for a service
@@ -1133,8 +1169,9 @@ module Un
     # @example
     #     Un.set_show_freeze_page(service_id, true)
     def set_show_freeze_page(service_id, enabled, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('PATCH', "/services/#{service_id}", pk, sk, { show_freeze_page: enabled })
+      make_request('PATCH', "/services/#{sid}", pk, sk, { show_freeze_page: enabled })
     end
 
     # Get service logs (bootstrap output)
@@ -1151,8 +1188,9 @@ module Un
     #     logs = Un.get_service_logs(service_id)
     #     puts logs["log"]
     def get_service_logs(service_id, all: false, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      path = "/services/#{service_id}/logs"
+      path = "/services/#{sid}/logs"
       path += '?all=true' if all
       make_request('GET', path, pk, sk)
     end
@@ -1170,8 +1208,9 @@ module Un
     #     status = Un.get_service_env(service_id)
     #     puts "Variables: #{status['count']}"
     def get_service_env(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('GET', "/services/#{service_id}/env", pk, sk)
+      make_request('GET', "/services/#{sid}/env", pk, sk)
     end
 
     # Set service environment variables (replaces existing vault)
@@ -1187,9 +1226,10 @@ module Un
     # @example
     #     Un.set_service_env(service_id, "API_KEY=secret\nDEBUG=true")
     def set_service_env(service_id, env, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       # This endpoint uses text/plain content type and PUT method
-      make_request_text('PUT', "/services/#{service_id}/env", pk, sk, env)
+      make_request_text('PUT', "/services/#{sid}/env", pk, sk, env)
     end
 
     # Delete service environment vault
@@ -1208,11 +1248,12 @@ module Un
     # @example Delete specific keys (if API supports it)
     #     Un.delete_service_env(service_id, keys: ["API_KEY", "DEBUG"])
     def delete_service_env(service_id, keys: nil, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       if keys
-        make_request('DELETE', "/services/#{service_id}/env", pk, sk, { keys: keys })
+        make_request('DELETE', "/services/#{sid}/env", pk, sk, { keys: keys })
       else
-        make_request('DELETE', "/services/#{service_id}/env", pk, sk)
+        make_request('DELETE', "/services/#{sid}/env", pk, sk)
       end
     end
 
@@ -1229,8 +1270,9 @@ module Un
     #     result = Un.export_service_env(service_id)
     #     puts result["env"]  # API_KEY=secret\nDEBUG=true
     def export_service_env(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/services/#{service_id}/env/export", pk, sk, {})
+      make_request('POST', "/services/#{sid}/env/export", pk, sk, {})
     end
 
     # Redeploy a service (re-run bootstrap script)
@@ -1247,11 +1289,12 @@ module Un
     # @example
     #     Un.redeploy_service(service_id)
     def redeploy_service(service_id, public_key: nil, secret_key: nil, bootstrap: nil, input_files: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       data = {}
       data[:bootstrap] = bootstrap if bootstrap
       data[:input_files] = input_files if input_files && !input_files.empty?
-      make_request('POST', "/services/#{service_id}/redeploy", pk, sk, data)
+      make_request('POST', "/services/#{sid}/redeploy", pk, sk, data)
     end
 
     # Execute a command in a running service
@@ -1269,10 +1312,11 @@ module Un
     #     result = Un.execute_in_service(service_id, "ls -la")
     #     puts result["stdout"]
     def execute_in_service(service_id, command, public_key: nil, secret_key: nil, timeout: 30_000)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
 
       # Start async execution
-      response = make_request('POST', "/services/#{service_id}/execute", pk, sk, {
+      response = make_request('POST', "/services/#{sid}/execute", pk, sk, {
                                 command: command,
                                 timeout: timeout
                               })
@@ -1297,8 +1341,9 @@ module Un
     # @example
     #     Un.resize_service(service_id, 4)
     def resize_service(service_id, vcpu, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('PATCH', "/services/#{service_id}", pk, sk, { vcpu: vcpu })
+      make_request('PATCH', "/services/#{sid}", pk, sk, { vcpu: vcpu })
     end
 
     # ============================================================================
@@ -1359,11 +1404,31 @@ module Un
     # Platform logs live on the portal (RequireLogAccess, partner keys), not the API host:
     # GET {PORTAL_BASE}/logs/{api|portal|pool/NODE|all}[/stream]. HMAC signs the path only.
 
+    # Validate a single URL path segment (resource ID or filter type).
+    # Rejects empty values, traversal ('..'), '/', '?', '#', whitespace, and control chars.
+    def validate_path_segment(value, name = 'id')
+      s = value.to_s
+      if s.empty? || s == '.' || s == '..' || s !~ /\A[A-Za-z0-9._-]+\z/
+        raise ArgumentError, "Invalid #{name}: must match ^[A-Za-z0-9._-]+$"
+      end
+      URI.encode_www_form_component(s)
+    end
+
     # @return [String] "/logs/<source>" (+ "/stream")
     def logs_path(source, stream = false)
-      src = source.to_s.gsub(%r{\A/+|/+\z}, '')
-      src = 'all' if src.empty?
-      "/logs/#{src}#{stream ? '/stream' : ''}"
+      raw = source.to_s
+      return "/logs/all#{stream ? '/stream' : ''}" if raw.empty?
+
+      parts = raw.split('/', -1)
+      if parts.length == 1
+        seg = validate_path_segment(parts[0], 'source')
+        return "/logs/#{seg}#{stream ? '/stream' : ''}"
+      elsif parts.length == 2 && parts[0] == 'pool'
+        node = validate_path_segment(parts[1], 'pool node')
+        return "/logs/pool/#{node}#{stream ? '/stream' : ''}"
+      end
+
+      raise ArgumentError, "Invalid log source '#{raw}'"
     end
 
     # @return [String] "?k=v&..." with values percent-encoded, empty ones omitted
@@ -1613,7 +1678,31 @@ module Un
     def unsandbox_dir
       dir = File.join(Dir.home, '.unsandbox')
       FileUtils.mkdir_p(dir, mode: 0o700) unless Dir.exist?(dir)
+      File.chmod(0o700, dir)
       dir
+    end
+
+    # Atomically write sensitive file contents with 0600 permissions using an
+    # unpredictable temp filename opened with O_CREAT|O_EXCL|O_NOFOLLOW.
+    def write_file_atomic_0600(path, content)
+      raise Errno::ELOOP, "Refusing to follow symlink: #{path}" if File.symlink?(path)
+
+      dir = File.dirname(path)
+      base = File.basename(path)
+      tmp = File.join(dir, ".#{base}.#{SecureRandom.hex(16)}.tmp")
+      flags = File::WRONLY | File::CREAT | File::EXCL
+      flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+      begin
+        File.open(tmp, flags, 0o600) do |f|
+          f.chmod(0o600)
+          f.write(content)
+          f.flush
+        end
+        File.rename(tmp, path)
+      rescue StandardError
+        File.delete(tmp) if File.exist?(tmp)
+        raise
+      end
     end
 
     # Load credentials from CSV file (public_key,secret_key per line)
@@ -1669,6 +1758,9 @@ module Un
 
         creds = load_credentials_from_csv('accounts.csv', effective_index)
         return creds if creds
+
+        raise CredentialsError,
+              "Account index #{effective_index} not found in #{File.join(unsandbox_dir, 'accounts.csv')} or ./accounts.csv"
       end
 
       # Tier 3: Environment variables
@@ -2019,17 +2111,9 @@ module Un
         output: nil
       }
 
-      # Pre-scan for --account N before subcommand dispatch so it works in any position.
-      # The flag will also be consumed by parse_global_options inside each sub-handler.
-      ARGV.each_with_index do |arg, i|
-        if arg == '--account' && ARGV[i + 1] =~ /\A-?\d+\z/
-          options[:account_index] = ARGV[i + 1].to_i
-          break
-        elsif arg =~ /\A--account=(-?\d+)\z/
-          options[:account_index] = Regexp.last_match(1).to_i
-          break
-        end
-      end
+      # --account N / --account=N is global: extract and remove from ARGV before
+      # subcommand dispatch so `--account 1 key` dispatches to `key` cleanly.
+      cli_extract_account(options)
       Un.cli_account_index = options[:account_index]
 
       # --os OS / --os=OS is global: take it out of ARGV before dispatch,
@@ -2085,6 +2169,36 @@ module Un
     end
 
     private
+
+    # Remove --account N / --account=N from ARGV into options[:account_index].
+    # Exits with an error on a missing or invalid value.
+    def cli_extract_account(options)
+      i = 0
+      while i < ARGV.length
+        arg = ARGV[i]
+        break if arg == '--'
+
+        if arg == '--account'
+          if i + 1 >= ARGV.length
+            $stderr.puts 'Error: --account requires a non-negative integer value'
+            exit(EXIT_INVALID_ARGS)
+          end
+          value = ARGV[i + 1]
+          ARGV.slice!(i, 2)
+        elsif arg.start_with?('--account=')
+          value = arg.sub('--account=', '')
+          ARGV.slice!(i, 1)
+        else
+          i += 1
+          next
+        end
+        unless value =~ /\A\d+\z/
+          $stderr.puts "Error: invalid --account '#{value}' (expected non-negative integer)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        options[:account_index] = value.to_i
+      end
+    end
 
     # Remove --os OS / --os=OS from ARGV into options[:os] (normalized).
     # Exits with an error on a missing or invalid value.
@@ -3429,10 +3543,7 @@ module Un
       fields = lines[idx].split(',', -1)
       fields[1] = new_secret
       lines[idx] = fields.join(',')
-      tmp = File.join(File.dirname(path), ".#{File.basename(path)}.#{Process.pid}.tmp")
-      File.open(tmp, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(lines.join("\n")) }
-      File.chmod(0o600, tmp)
-      File.rename(tmp, path)
+      write_file_atomic_0600(path, lines.join("\n"))
       true
     end
 
@@ -3474,6 +3585,8 @@ module Un
 
       if options[:otp]
         challenge = begin
+          raise Errno::ELOOP if File.symlink?(challenge_file)
+
           File.read(challenge_file).strip
         rescue SystemCallError
           $stderr.puts 'Error: no rotation in progress; run: un key --rotate'
@@ -3497,8 +3610,8 @@ module Un
             status, data = rotate_post(pk, sk, otp, challenge)
           else
             FileUtils.mkdir_p(dir, mode: 0o700)
-            File.open(challenge_file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |f| f.write(challenge) }
-            File.chmod(0o600, challenge_file)
+            File.chmod(0o700, dir)
+            write_file_atomic_0600(challenge_file, challenge)
             puts 'One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE'
             return
           end

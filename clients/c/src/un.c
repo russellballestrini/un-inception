@@ -37,6 +37,10 @@
 #include <pwd.h>
 #include <fcntl.h>
 #include <strings.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #ifdef UNSANDBOX_LIBRARY
 #include "un.h"
@@ -591,6 +595,15 @@ struct ResponseBuffer {
     size_t size;
 };
 
+// Initialize a ResponseBuffer with a NUL-terminated 1-byte allocation so
+// empty HTTP responses (0-byte body) never leave response.data uninitialized.
+static int response_buffer_init(struct ResponseBuffer *rb) {
+    if (!rb) return 0;
+    rb->data = calloc(1, 1);
+    rb->size = 0;
+    return rb->data != NULL;
+}
+
 // Input file structure
 struct InputFile {
     char *filename;
@@ -657,34 +670,55 @@ char* base64_encode(const unsigned char *data, size_t input_length, size_t *outp
 
 // Base64 decode
 unsigned char* base64_decode(const char *data, size_t input_length, size_t *output_length) {
-    if (input_length % 4 != 0) return NULL;
+    if (!output_length) return NULL;
+    *output_length = 0;
 
-    *output_length = input_length / 4 * 3;
-    if (data[input_length - 1] == '=') (*output_length)--;
-    if (data[input_length - 2] == '=') (*output_length)--;
+    if (input_length == 0) {
+        return calloc(1, 1);
+    }
+    if (!data || input_length < 4 || (input_length % 4) != 0) {
+        return NULL;
+    }
 
-    unsigned char *decoded = malloc(*output_length + 1);
+    size_t out_len = (input_length / 4) * 3;
+    if (data[input_length - 1] == '=') out_len--;
+    if (data[input_length - 2] == '=') out_len--;
+
+    unsigned char *decoded = malloc(out_len + 1);
     if (!decoded) return NULL;
 
     int decoding_table[256];
     for (int i = 0; i < 256; i++) decoding_table[i] = -1;
     for (int i = 0; i < 64; i++) decoding_table[(unsigned char)base64_table[i]] = i;
 
-    size_t i, j;
-    for (i = 0, j = 0; i < input_length;) {
-        uint32_t sextet_a = data[i] == '=' ? 0 : decoding_table[(unsigned char)data[i]]; i++;
-        uint32_t sextet_b = data[i] == '=' ? 0 : decoding_table[(unsigned char)data[i]]; i++;
-        uint32_t sextet_c = data[i] == '=' ? 0 : decoding_table[(unsigned char)data[i]]; i++;
-        uint32_t sextet_d = data[i] == '=' ? 0 : decoding_table[(unsigned char)data[i]]; i++;
+    size_t i = 0, j = 0;
+    while (i < input_length) {
+        unsigned char c0 = (unsigned char)data[i++];
+        unsigned char c1 = (unsigned char)data[i++];
+        unsigned char c2 = (unsigned char)data[i++];
+        unsigned char c3 = (unsigned char)data[i++];
 
-        uint32_t triple = (sextet_a << 18) + (sextet_b << 12) + (sextet_c << 6) + sextet_d;
+        int is_last = (i == input_length);
+        int v0 = decoding_table[c0];
+        int v1 = decoding_table[c1];
+        int v2 = (c2 == '=' && is_last && c3 == '=') ? 0 : decoding_table[c2];
+        int v3 = (c3 == '=' && is_last) ? 0 : decoding_table[c3];
 
-        if (j < *output_length) decoded[j++] = (triple >> 16) & 0xFF;
-        if (j < *output_length) decoded[j++] = (triple >> 8) & 0xFF;
-        if (j < *output_length) decoded[j++] = triple & 0xFF;
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+            free(decoded);
+            return NULL;
+        }
+
+        uint32_t triple = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) |
+                          ((uint32_t)v2 << 6) | (uint32_t)v3;
+
+        if (j < out_len) decoded[j++] = (unsigned char)((triple >> 16) & 0xFF);
+        if (j < out_len) decoded[j++] = (unsigned char)((triple >> 8) & 0xFF);
+        if (j < out_len) decoded[j++] = (unsigned char)(triple & 0xFF);
     }
 
-    decoded[*output_length] = '\0';
+    decoded[out_len] = '\0';
+    *output_length = out_len;
     return decoded;
 }
 
@@ -766,42 +800,104 @@ const char* detect_language_from_extension(const char *filename) {
     return NULL;
 }
 
+// Stream-read from FILE* into a dynamically growing buffer capped at max_size.
+// Works safely on both seekable files and non-seekable streams (FIFOs, /dev/stdin, <(...)).
+static char* read_stream_capped(FILE *f, size_t max_size, size_t *out_size, const char *label) {
+    if (!f) return NULL;
+
+    size_t cap = 4096;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long fsize = ftell(f);
+        if (fsize >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+            if ((size_t)fsize > max_size) {
+                fprintf(stderr, "Error: %s too large (max %zu bytes)\n", label, max_size);
+                return NULL;
+            }
+            if ((size_t)fsize + 1 > cap) {
+                cap = (size_t)fsize + 1;
+            }
+        } else {
+            clearerr(f);
+        }
+    } else {
+        clearerr(f);
+    }
+
+    char *content = malloc(cap);
+    if (!content) {
+        fprintf(stderr, "Error: out of memory\n");
+        return NULL;
+    }
+
+    size_t total = 0;
+    unsigned char chunk[8192];
+    for (;;) {
+        size_t n = fread(chunk, 1, sizeof(chunk), f);
+        if (n > 0) {
+            if (n > max_size - total) {
+                fprintf(stderr, "Error: %s too large (max %zu bytes)\n", label, max_size);
+                free(content);
+                return NULL;
+            }
+            if (total + n + 1 > cap) {
+                size_t new_cap = cap;
+                while (new_cap < total + n + 1) {
+                    if (new_cap > max_size / 2) {
+                        new_cap = max_size + 1;
+                        break;
+                    }
+                    new_cap *= 2;
+                }
+                char *tmp = realloc(content, new_cap);
+                if (!tmp) {
+                    fprintf(stderr, "Error: out of memory\n");
+                    free(content);
+                    return NULL;
+                }
+                content = tmp;
+                cap = new_cap;
+            }
+            memcpy(content + total, chunk, n);
+            total += n;
+        }
+        if (n < sizeof(chunk)) {
+            if (ferror(f)) {
+                fprintf(stderr, "Error: failed reading %s\n", label);
+                free(content);
+                return NULL;
+            }
+            break;
+        }
+    }
+
+    content[total] = '\0';
+    if (out_size) *out_size = total;
+    return content;
+}
+
 // Read file contents
 char* read_file(const char *filename, size_t *size) {
+    if (!filename) return NULL;
     FILE *f = fopen(filename, "rb");
     if (!f) {
         fprintf(stderr, "Error: cannot open file '%s'\n", filename);
         return NULL;
     }
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (fsize > MAX_FILE_SIZE) {
-        fprintf(stderr, "Error: file too large (max %d bytes)\n", MAX_FILE_SIZE);
-        fclose(f);
-        return NULL;
-    }
-
-    char *content = malloc(fsize + 1);
-    if (!content) {
-        fprintf(stderr, "Error: out of memory\n");
-        fclose(f);
-        return NULL;
-    }
-
-    size_t read_size = fread(content, 1, fsize, f);
-    content[read_size] = 0;
-    *size = read_size;
-
+    size_t read_size = 0;
+    char *content = read_stream_capped(f, MAX_FILE_SIZE, &read_size, "file");
     fclose(f);
+    if (!content) return NULL;
+
+    if (size) *size = read_size;
     return content;
 }
 
 // Escape JSON string
 char* escape_json_string(const char *str) {
+    if (!str) return NULL;
     size_t len = strlen(str);
+    if (len > (SIZE_MAX - 1) / 6) return NULL;
     char *escaped = malloc(len * 6 + 1); // Worst case: \uXXXX for each char
     if (!escaped) return NULL;
 
@@ -827,6 +923,330 @@ char* escape_json_string(const char *str) {
     }
     *out = 0;
     return escaped;
+}
+
+// Dynamic growable JSON builder (eliminates fixed stack/heap payload overflows and JSON injection)
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    int error;
+} JsonBuilder;
+
+static void jb_init(JsonBuilder *jb) {
+    jb->cap = 256;
+    jb->len = 0;
+    jb->error = 0;
+    jb->buf = malloc(jb->cap);
+    if (!jb->buf) {
+        jb->cap = 0;
+        jb->error = 1;
+    } else {
+        jb->buf[0] = '\0';
+    }
+}
+
+static int jb_reserve(JsonBuilder *jb, size_t extra) {
+    if (jb->error) return 0;
+    if (extra > SIZE_MAX - jb->len - 1) {
+        jb->error = 1;
+        return 0;
+    }
+    size_t needed = jb->len + extra + 1;
+    if (needed <= jb->cap) return 1;
+    size_t new_cap = jb->cap ? jb->cap : 256;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+    char *p = realloc(jb->buf, new_cap);
+    if (!p) {
+        jb->error = 1;
+        return 0;
+    }
+    jb->buf = p;
+    jb->cap = new_cap;
+    return 1;
+}
+
+static void jb_append_raw(JsonBuilder *jb, const char *s) {
+    if (jb->error || !s) return;
+    size_t n = strlen(s);
+    if (!jb_reserve(jb, n)) return;
+    memcpy(jb->buf + jb->len, s, n);
+    jb->len += n;
+    jb->buf[jb->len] = '\0';
+}
+
+static void jb_append_char(JsonBuilder *jb, char c) {
+    if (jb->error) return;
+    if (!jb_reserve(jb, 1)) return;
+    jb->buf[jb->len++] = c;
+    jb->buf[jb->len] = '\0';
+}
+
+static void jb_append_escaped_str(JsonBuilder *jb, const char *s) {
+    if (jb->error) return;
+    if (!s) s = "";
+    char *esc = escape_json_string(s);
+    if (!esc) {
+        jb->error = 1;
+        return;
+    }
+    jb_append_char(jb, '"');
+    jb_append_raw(jb, esc);
+    jb_append_char(jb, '"');
+    free(esc);
+}
+
+static void jb_append_fmt(JsonBuilder *jb, const char *fmt, ...) {
+    if (jb->error) return;
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        va_end(ap2);
+        jb->error = 1;
+        return;
+    }
+    if (!jb_reserve(jb, (size_t)n)) {
+        va_end(ap2);
+        return;
+    }
+    vsnprintf(jb->buf + jb->len, jb->cap - jb->len, fmt, ap2);
+    va_end(ap2);
+    jb->len += (size_t)n;
+}
+
+static void jb_append_kv_str(JsonBuilder *jb, int *first, const char *key, const char *val) {
+    if (jb->error) return;
+    if (!*first) jb_append_char(jb, ',');
+    *first = 0;
+    jb_append_escaped_str(jb, key);
+    jb_append_char(jb, ':');
+    jb_append_escaped_str(jb, val);
+}
+
+static void jb_append_kv_int(JsonBuilder *jb, int *first, const char *key, int val) {
+    if (jb->error) return;
+    if (!*first) jb_append_char(jb, ',');
+    *first = 0;
+    jb_append_escaped_str(jb, key);
+    jb_append_fmt(jb, ":%d", val);
+}
+
+__attribute__((unused))
+static void jb_append_kv_bool(JsonBuilder *jb, int *first, const char *key, int val) {
+    if (jb->error) return;
+    if (!*first) jb_append_char(jb, ',');
+    *first = 0;
+    jb_append_escaped_str(jb, key);
+    jb_append_raw(jb, val ? ":true" : ":false");
+}
+
+static void jb_append_ports_array(JsonBuilder *jb, int *first, const char *key, const char *ports) {
+    if (jb->error || !ports || !ports[0]) return;
+    char *ports_copy = strdup(ports);
+    if (!ports_copy) {
+        jb->error = 1;
+        return;
+    }
+    if (!*first) jb_append_char(jb, ',');
+    *first = 0;
+    jb_append_escaped_str(jb, key);
+    jb_append_raw(jb, ":[");
+    char *tok = strtok(ports_copy, ",");
+    int pfirst = 1;
+    while (tok) {
+        if (!pfirst) jb_append_char(jb, ',');
+        jb_append_fmt(jb, "%d", atoi(tok));
+        pfirst = 0;
+        tok = strtok(NULL, ",");
+    }
+    free(ports_copy);
+    jb_append_char(jb, ']');
+}
+
+__attribute__((unused))
+static void jb_append_input_files(JsonBuilder *jb, int *first, struct InputFile *input_files, int input_file_count) {
+    if (jb->error || input_file_count <= 0) return;
+    if (!*first) jb_append_char(jb, ',');
+    *first = 0;
+    jb_append_raw(jb, "\"input_files\":[");
+    for (int i = 0; i < input_file_count; i++) {
+        if (i > 0) jb_append_char(jb, ',');
+        jb_append_raw(jb, "{\"filename\":");
+        jb_append_escaped_str(jb, input_files[i].filename);
+        jb_append_raw(jb, ",\"content\":");
+        jb_append_escaped_str(jb, input_files[i].content_base64);
+        jb_append_char(jb, '}');
+    }
+    jb_append_char(jb, ']');
+}
+
+static char* jb_finish(JsonBuilder *jb) {
+    if (jb->error) {
+        free(jb->buf);
+        jb->buf = NULL;
+        jb->len = 0;
+        jb->cap = 0;
+        return NULL;
+    }
+    char *res = jb->buf;
+    jb->buf = NULL;
+    jb->len = 0;
+    jb->cap = 0;
+    return res;
+}
+
+// Strict basename validation for artifact filenames:
+// Rejects empty, '.', '..', leading '-', path separators ('/', '\\'), control chars, and overly long names.
+int is_safe_artifact_filename(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    if (name[0] == '-') return 0;
+    size_t len = 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++, len++) {
+        if (*p == '/' || *p == '\\' || *p < 0x20 || *p == 0x7F) return 0;
+        if (len >= 255) return 0;
+    }
+    return 1;
+}
+
+// Write an artifact file safely inside artifact_dir (or "." if NULL) without following symlinks.
+static int write_artifact_file_safe(const char *artifact_dir, const char *fname,
+                                    const unsigned char *data, size_t len, int make_executable) {
+    if (!is_safe_artifact_filename(fname)) {
+        fprintf(stderr, "Error: Refusing unsafe artifact filename '%s'\n", fname ? fname : "(null)");
+        return -1;
+    }
+
+    const char *dir = (artifact_dir && artifact_dir[0] != '\0') ? artifact_dir : ".";
+    int dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0) {
+        fprintf(stderr, "Error: Cannot open artifact directory '%s': %s\n", dir, strerror(errno));
+        return -1;
+    }
+
+    int fd = openat(dirfd, fname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    close(dirfd);
+    if (fd < 0) {
+        fprintf(stderr, "Error: Cannot create artifact file '%s': %s\n", fname, strerror(errno));
+        return -1;
+    }
+
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "Error: Failed writing artifact '%s': %s\n", fname, strerror(errno));
+            close(fd);
+            return -1;
+        }
+        written += (size_t)n;
+    }
+
+    if (make_executable) {
+        if (fchmod(fd, 0755) != 0) {
+            fprintf(stderr, "Error: Failed setting permissions on artifact '%s': %s\n", fname, strerror(errno));
+            close(fd);
+            return -1;
+        }
+    }
+
+    close(fd);
+    return 0;
+}
+
+// Validate portal base URL scheme and build percent-encoded key extension URL.
+// Returns heap-allocated URL string (caller must free), or NULL on invalid input.
+char* build_key_extend_url(const char *portal_url, const char *public_key) {
+    if (!portal_url || !public_key || !public_key[0]) return NULL;
+    if (strncmp(portal_url, "https://", 8) != 0 && strncmp(portal_url, "http://", 7) != 0) {
+        return NULL;
+    }
+    for (const unsigned char *p = (const unsigned char *)portal_url; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F || *p == '\'' || *p == '"' || *p == '<' || *p == '>') {
+            return NULL;
+        }
+    }
+
+    size_t base_len = strlen(portal_url);
+    while (base_len > 0 && portal_url[base_len - 1] == '/') base_len--;
+    size_t pk_len = strlen(public_key);
+    if (pk_len > (SIZE_MAX - base_len - 32) / 3) return NULL;
+
+    size_t cap = base_len + sizeof("/keys/extend?pk=") + pk_len * 3 + 1;
+    char *url = malloc(cap);
+    if (!url) return NULL;
+
+    memcpy(url, portal_url, base_len);
+    size_t pos = base_len;
+    const char *suffix = "/keys/extend?pk=";
+    size_t suffix_len = strlen(suffix);
+    memcpy(url + pos, suffix, suffix_len);
+    pos += suffix_len;
+
+    for (size_t i = 0; i < pk_len; i++) {
+        unsigned char c = (unsigned char)public_key[i];
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            url[pos++] = (char)c;
+        } else {
+            pos += (size_t)snprintf(url + pos, cap - pos, "%%%02X", c);
+        }
+    }
+    url[pos] = '\0';
+    return url;
+}
+
+#ifndef _WIN32
+// Launch a browser binary directly via fork() + execvp() with no shell interpretation.
+__attribute__((unused))
+static int exec_browser_cmd(const char *prog, const char *url) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        char *argv_exec[3];
+        argv_exec[0] = (char *)prog;
+        argv_exec[1] = (char *)url;
+        argv_exec[2] = NULL;
+        execvp(prog, argv_exec);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+#endif
+
+__attribute__((unused))
+static void launch_browser_url(const char *url) {
+    if (!url) return;
+#ifdef __APPLE__
+    (void)exec_browser_cmd("open", url);
+#elif defined(__linux__)
+    if (exec_browser_cmd("xdg-open", url) != 0) {
+        (void)exec_browser_cmd("sensible-browser", url);
+    }
+#elif defined(_WIN32)
+    (void)url;
+#else
+    (void)exec_browser_cmd("xdg-open", url);
+#endif
 }
 
 // Extract JSON string value (simple parser)
@@ -1048,7 +1468,6 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
                     unsigned char *decoded = base64_decode(artifact_data, strlen(artifact_data), &decoded_len);
 
                     if (decoded) {
-                        char output_path[512];
                         const char *fname = artifact_filename ? artifact_filename : "a.out";
 
                         // For executables, use source filename instead of API filename
@@ -1065,132 +1484,144 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
                             fname = source_basename;
                         }
 
-                        if (artifact_dir) {
-                            snprintf(output_path, sizeof(output_path), "%s/%s", artifact_dir, fname);
-                        } else {
-                            snprintf(output_path, sizeof(output_path), "%s", fname);
+                        if (!is_safe_artifact_filename(fname)) {
+                            fprintf(stderr, "Error: Refusing unsafe artifact filename '%s'\n",
+                                    fname ? fname : "(null)");
+                            if (rc == 0) rc = 1;
+                            if (source_basename) free(source_basename);
+                            free(decoded);
+                            free(artifact_data);
+                            if (artifact_filename) free(artifact_filename);
+                            pos++;
+                            const char *next_obj = strchr(pos, '{');
+                            const char *end_arr = strchr(pos, ']');
+                            if (!next_obj || (end_arr && end_arr < next_obj)) break;
+                            pos = next_obj;
+                            continue;
                         }
 
-                        FILE *f = fopen(output_path, "wb");
-                        if (f) {
-                            fwrite(decoded, 1, decoded_len, f);
-                            fclose(f);
-
-                            // Check magic bytes to determine if executable
-                            int is_executable = 0;
-                            int is_data = 0;
-                            if (decoded_len >= 4) {
-                                // Executable formats
-                                if (decoded[0] == 0x7F && decoded[1] == 'E' &&
-                                    decoded[2] == 'L' && decoded[3] == 'F') {
-                                    is_executable = 1;  // ELF
-                                } else if (decoded[0] == 'M' && decoded[1] == 'Z') {
-                                    is_executable = 1;  // PE/Windows
-                                } else if ((decoded[0] == 0xCF && decoded[1] == 0xFA) ||
-                                           (decoded[0] == 0xFE && decoded[1] == 0xED)) {
-                                    is_executable = 1;  // Mach-O
-                                } else if (decoded[0] == '#' && decoded[1] == '!') {
-                                    is_executable = 1;  // Shebang script
-                                }
-                                // Data formats - don't make executable
-                                else if (decoded[0] == 0x89 && decoded[1] == 'P' &&
-                                         decoded[2] == 'N' && decoded[3] == 'G') {
-                                    is_data = 1;  // PNG
-                                } else if (decoded[0] == 0xFF && decoded[1] == 0xD8) {
-                                    is_data = 1;  // JPEG
-                                } else if (decoded[0] == 'G' && decoded[1] == 'I' &&
-                                           decoded[2] == 'F' && decoded[3] == '8') {
-                                    is_data = 1;  // GIF
-                                } else if (decoded[0] == '%' && decoded[1] == 'P' &&
-                                           decoded[2] == 'D' && decoded[3] == 'F') {
-                                    is_data = 1;  // PDF
-                                } else if (decoded[0] == 'P' && decoded[1] == 'K' &&
-                                           decoded[2] == 0x03 && decoded[3] == 0x04) {
-                                    is_data = 1;  // ZIP
-                                } else if (decoded[0] == 0x1F && decoded[1] == 0x8B) {
-                                    is_data = 1;  // GZIP
-                                } else if (decoded[0] == '{' || decoded[0] == '[') {
-                                    is_data = 1;  // JSON
-                                } else if (decoded[0] == '<') {
-                                    is_data = 1;  // XML/HTML
-                                }
+                        // Check magic bytes to determine if executable
+                        int is_executable = 0;
+                        int is_data = 0;
+                        if (decoded_len >= 4) {
+                            // Executable formats
+                            if (decoded[0] == 0x7F && decoded[1] == 'E' &&
+                                decoded[2] == 'L' && decoded[3] == 'F') {
+                                is_executable = 1;  // ELF
+                            } else if (decoded[0] == 'M' && decoded[1] == 'Z') {
+                                is_executable = 1;  // PE/Windows
+                            } else if ((decoded[0] == 0xCF && decoded[1] == 0xFA) ||
+                                       (decoded[0] == 0xFE && decoded[1] == 0xED)) {
+                                is_executable = 1;  // Mach-O
+                            } else if (decoded[0] == '#' && decoded[1] == '!') {
+                                is_executable = 1;  // Shebang script
                             }
-
-                            // Fall back to extension if magic bytes inconclusive
-                            if (!is_executable && !is_data) {
-                                const char *ext = strrchr(fname, '.');
-                                if (ext) {
-                                    is_data = (
-                                        // Images
-                                        strcmp(ext, ".png") == 0 || strcmp(ext, ".jpg") == 0 ||
-                                        strcmp(ext, ".jpeg") == 0 || strcmp(ext, ".gif") == 0 ||
-                                        strcmp(ext, ".svg") == 0 || strcmp(ext, ".webp") == 0 ||
-                                        strcmp(ext, ".bmp") == 0 || strcmp(ext, ".ico") == 0 ||
-                                        strcmp(ext, ".tiff") == 0 || strcmp(ext, ".tif") == 0 ||
-                                        strcmp(ext, ".psd") == 0 || strcmp(ext, ".ai") == 0 ||
-                                        strcmp(ext, ".eps") == 0 || strcmp(ext, ".raw") == 0 ||
-                                        // Documents
-                                        strcmp(ext, ".pdf") == 0 || strcmp(ext, ".doc") == 0 ||
-                                        strcmp(ext, ".docx") == 0 || strcmp(ext, ".xls") == 0 ||
-                                        strcmp(ext, ".xlsx") == 0 || strcmp(ext, ".ppt") == 0 ||
-                                        strcmp(ext, ".pptx") == 0 || strcmp(ext, ".odt") == 0 ||
-                                        strcmp(ext, ".ods") == 0 || strcmp(ext, ".odp") == 0 ||
-                                        strcmp(ext, ".rtf") == 0 || strcmp(ext, ".tex") == 0 ||
-                                        // Text/Config
-                                        strcmp(ext, ".txt") == 0 || strcmp(ext, ".md") == 0 ||
-                                        strcmp(ext, ".rst") == 0 || strcmp(ext, ".log") == 0 ||
-                                        strcmp(ext, ".json") == 0 || strcmp(ext, ".xml") == 0 ||
-                                        strcmp(ext, ".yaml") == 0 || strcmp(ext, ".yml") == 0 ||
-                                        strcmp(ext, ".toml") == 0 || strcmp(ext, ".ini") == 0 ||
-                                        strcmp(ext, ".conf") == 0 || strcmp(ext, ".cfg") == 0 ||
-                                        strcmp(ext, ".config") == 0 || strcmp(ext, ".env") == 0 ||
-                                        strcmp(ext, ".properties") == 0 || strcmp(ext, ".plist") == 0 ||
-                                        // Data
-                                        strcmp(ext, ".csv") == 0 || strcmp(ext, ".tsv") == 0 ||
-                                        strcmp(ext, ".sql") == 0 || strcmp(ext, ".db") == 0 ||
-                                        strcmp(ext, ".sqlite") == 0 || strcmp(ext, ".parquet") == 0 ||
-                                        strcmp(ext, ".avro") == 0 || strcmp(ext, ".npy") == 0 ||
-                                        strcmp(ext, ".npz") == 0 || strcmp(ext, ".pkl") == 0 ||
-                                        strcmp(ext, ".pickle") == 0 || strcmp(ext, ".h5") == 0 ||
-                                        strcmp(ext, ".hdf5") == 0 ||
-                                        // Web
-                                        strcmp(ext, ".html") == 0 || strcmp(ext, ".htm") == 0 ||
-                                        strcmp(ext, ".css") == 0 || strcmp(ext, ".scss") == 0 ||
-                                        strcmp(ext, ".sass") == 0 || strcmp(ext, ".less") == 0 ||
-                                        strcmp(ext, ".woff") == 0 || strcmp(ext, ".woff2") == 0 ||
-                                        strcmp(ext, ".ttf") == 0 || strcmp(ext, ".otf") == 0 ||
-                                        strcmp(ext, ".eot") == 0 ||
-                                        // Archives
-                                        strcmp(ext, ".zip") == 0 || strcmp(ext, ".tar") == 0 ||
-                                        strcmp(ext, ".gz") == 0 || strcmp(ext, ".tgz") == 0 ||
-                                        strcmp(ext, ".bz2") == 0 || strcmp(ext, ".xz") == 0 ||
-                                        strcmp(ext, ".7z") == 0 || strcmp(ext, ".rar") == 0 ||
-                                        strcmp(ext, ".zst") == 0 ||
-                                        // Audio
-                                        strcmp(ext, ".mp3") == 0 || strcmp(ext, ".wav") == 0 ||
-                                        strcmp(ext, ".flac") == 0 || strcmp(ext, ".aac") == 0 ||
-                                        strcmp(ext, ".ogg") == 0 || strcmp(ext, ".m4a") == 0 ||
-                                        strcmp(ext, ".wma") == 0 || strcmp(ext, ".aiff") == 0 ||
-                                        // Video
-                                        strcmp(ext, ".mp4") == 0 || strcmp(ext, ".mkv") == 0 ||
-                                        strcmp(ext, ".avi") == 0 || strcmp(ext, ".mov") == 0 ||
-                                        strcmp(ext, ".wmv") == 0 || strcmp(ext, ".flv") == 0 ||
-                                        strcmp(ext, ".webm") == 0 || strcmp(ext, ".m4v") == 0 ||
-                                        // 3D/CAD
-                                        strcmp(ext, ".obj") == 0 || strcmp(ext, ".stl") == 0 ||
-                                        strcmp(ext, ".fbx") == 0 || strcmp(ext, ".gltf") == 0 ||
-                                        strcmp(ext, ".glb") == 0 ||
-                                        // Misc
-                                        strcmp(ext, ".lock") == 0 || strcmp(ext, ".sum") == 0 ||
-                                        strcmp(ext, ".map") == 0 || strcmp(ext, ".wasm") == 0
-                                    );
-                                }
+                            // Data formats - don't make executable
+                            else if (decoded[0] == 0x89 && decoded[1] == 'P' &&
+                                     decoded[2] == 'N' && decoded[3] == 'G') {
+                                is_data = 1;  // PNG
+                            } else if (decoded[0] == 0xFF && decoded[1] == 0xD8) {
+                                is_data = 1;  // JPEG
+                            } else if (decoded[0] == 'G' && decoded[1] == 'I' &&
+                                       decoded[2] == 'F' && decoded[3] == '8') {
+                                is_data = 1;  // GIF
+                            } else if (decoded[0] == '%' && decoded[1] == 'P' &&
+                                       decoded[2] == 'D' && decoded[3] == 'F') {
+                                is_data = 1;  // PDF
+                            } else if (decoded[0] == 'P' && decoded[1] == 'K' &&
+                                       decoded[2] == 0x03 && decoded[3] == 0x04) {
+                                is_data = 1;  // ZIP
+                            } else if (decoded[0] == 0x1F && decoded[1] == 0x8B) {
+                                is_data = 1;  // GZIP
+                            } else if (decoded[0] == '{' || decoded[0] == '[') {
+                                is_data = 1;  // JSON
+                            } else if (decoded[0] == '<') {
+                                is_data = 1;  // XML/HTML
                             }
+                        }
 
-                            if (is_executable || !is_data) {
-                                chmod(output_path, 0755);
+                        // Fall back to extension if magic bytes inconclusive
+                        if (!is_executable && !is_data) {
+                            const char *ext = strrchr(fname, '.');
+                            if (ext) {
+                                is_data = (
+                                    // Images
+                                    strcmp(ext, ".png") == 0 || strcmp(ext, ".jpg") == 0 ||
+                                    strcmp(ext, ".jpeg") == 0 || strcmp(ext, ".gif") == 0 ||
+                                    strcmp(ext, ".svg") == 0 || strcmp(ext, ".webp") == 0 ||
+                                    strcmp(ext, ".bmp") == 0 || strcmp(ext, ".ico") == 0 ||
+                                    strcmp(ext, ".tiff") == 0 || strcmp(ext, ".tif") == 0 ||
+                                    strcmp(ext, ".psd") == 0 || strcmp(ext, ".ai") == 0 ||
+                                    strcmp(ext, ".eps") == 0 || strcmp(ext, ".raw") == 0 ||
+                                    // Documents
+                                    strcmp(ext, ".pdf") == 0 || strcmp(ext, ".doc") == 0 ||
+                                    strcmp(ext, ".docx") == 0 || strcmp(ext, ".xls") == 0 ||
+                                    strcmp(ext, ".xlsx") == 0 || strcmp(ext, ".ppt") == 0 ||
+                                    strcmp(ext, ".pptx") == 0 || strcmp(ext, ".odt") == 0 ||
+                                    strcmp(ext, ".ods") == 0 || strcmp(ext, ".odp") == 0 ||
+                                    strcmp(ext, ".rtf") == 0 || strcmp(ext, ".tex") == 0 ||
+                                    // Text/Config
+                                    strcmp(ext, ".txt") == 0 || strcmp(ext, ".md") == 0 ||
+                                    strcmp(ext, ".rst") == 0 || strcmp(ext, ".log") == 0 ||
+                                    strcmp(ext, ".json") == 0 || strcmp(ext, ".xml") == 0 ||
+                                    strcmp(ext, ".yaml") == 0 || strcmp(ext, ".yml") == 0 ||
+                                    strcmp(ext, ".toml") == 0 || strcmp(ext, ".ini") == 0 ||
+                                    strcmp(ext, ".conf") == 0 || strcmp(ext, ".cfg") == 0 ||
+                                    strcmp(ext, ".config") == 0 || strcmp(ext, ".env") == 0 ||
+                                    strcmp(ext, ".properties") == 0 || strcmp(ext, ".plist") == 0 ||
+                                    // Data
+                                    strcmp(ext, ".csv") == 0 || strcmp(ext, ".tsv") == 0 ||
+                                    strcmp(ext, ".sql") == 0 || strcmp(ext, ".db") == 0 ||
+                                    strcmp(ext, ".sqlite") == 0 || strcmp(ext, ".parquet") == 0 ||
+                                    strcmp(ext, ".avro") == 0 || strcmp(ext, ".npy") == 0 ||
+                                    strcmp(ext, ".npz") == 0 || strcmp(ext, ".pkl") == 0 ||
+                                    strcmp(ext, ".pickle") == 0 || strcmp(ext, ".h5") == 0 ||
+                                    strcmp(ext, ".hdf5") == 0 ||
+                                    // Web
+                                    strcmp(ext, ".html") == 0 || strcmp(ext, ".htm") == 0 ||
+                                    strcmp(ext, ".css") == 0 || strcmp(ext, ".scss") == 0 ||
+                                    strcmp(ext, ".sass") == 0 || strcmp(ext, ".less") == 0 ||
+                                    strcmp(ext, ".woff") == 0 || strcmp(ext, ".woff2") == 0 ||
+                                    strcmp(ext, ".ttf") == 0 || strcmp(ext, ".otf") == 0 ||
+                                    strcmp(ext, ".eot") == 0 ||
+                                    // Archives
+                                    strcmp(ext, ".zip") == 0 || strcmp(ext, ".tar") == 0 ||
+                                    strcmp(ext, ".gz") == 0 || strcmp(ext, ".tgz") == 0 ||
+                                    strcmp(ext, ".bz2") == 0 || strcmp(ext, ".xz") == 0 ||
+                                    strcmp(ext, ".7z") == 0 || strcmp(ext, ".rar") == 0 ||
+                                    strcmp(ext, ".zst") == 0 ||
+                                    // Audio
+                                    strcmp(ext, ".mp3") == 0 || strcmp(ext, ".wav") == 0 ||
+                                    strcmp(ext, ".flac") == 0 || strcmp(ext, ".aac") == 0 ||
+                                    strcmp(ext, ".ogg") == 0 || strcmp(ext, ".m4a") == 0 ||
+                                    strcmp(ext, ".wma") == 0 || strcmp(ext, ".aiff") == 0 ||
+                                    // Video
+                                    strcmp(ext, ".mp4") == 0 || strcmp(ext, ".mkv") == 0 ||
+                                    strcmp(ext, ".avi") == 0 || strcmp(ext, ".mov") == 0 ||
+                                    strcmp(ext, ".wmv") == 0 || strcmp(ext, ".flv") == 0 ||
+                                    strcmp(ext, ".webm") == 0 || strcmp(ext, ".m4v") == 0 ||
+                                    // 3D/CAD
+                                    strcmp(ext, ".obj") == 0 || strcmp(ext, ".stl") == 0 ||
+                                    strcmp(ext, ".fbx") == 0 || strcmp(ext, ".gltf") == 0 ||
+                                    strcmp(ext, ".glb") == 0 ||
+                                    // Misc
+                                    strcmp(ext, ".lock") == 0 || strcmp(ext, ".sum") == 0 ||
+                                    strcmp(ext, ".map") == 0 || strcmp(ext, ".wasm") == 0
+                                );
+                            }
+                        }
+
+                        if (write_artifact_file_safe(artifact_dir, fname, decoded, decoded_len,
+                                                     (is_executable || !is_data)) == 0) {
+                            char output_path[512];
+                            if (artifact_dir) {
+                                snprintf(output_path, sizeof(output_path), "%s/%s", artifact_dir, fname);
+                            } else {
+                                snprintf(output_path, sizeof(output_path), "%s", fname);
                             }
                             fprintf(stderr, "\033[32mArtifact saved: %s (%zu bytes)\033[0m\n", output_path, decoded_len);
+                        } else {
+                            if (rc == 0) rc = 1;
                         }
                         if (source_basename) free(source_basename);
                         free(decoded);
@@ -1245,8 +1676,10 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
         poll_count++;
 
         struct ResponseBuffer response = {0};
-        response.data = malloc(1);
-        response.size = 0;
+        if (!response_buffer_init(&response)) {
+            fprintf(stderr, "Error: out of memory\n");
+            break;
+        }
 
         // Regenerate auth headers each poll to keep timestamp fresh
         struct curl_slist *headers = NULL;
@@ -1397,16 +1830,55 @@ static void handle_sigint(int sig) {
     shell_running = 0;
 }
 
+#define SHELL_WS_TX_CHUNK 256
+#define SHELL_WS_MAX_QUEUE (1024 * 1024)
+
 // WebSocket shell state
 struct shell_state {
     char *session_id;
     int connected;
     unsigned char *send_buf;
     size_t send_len;
+    size_t send_cap;
     int need_resize;
     int detached;  // 1 if session was detached (can reconnect), 0 if ended
     int need_initial_enter;  // 1 to send Enter after connect (tmux repaint fix)
 };
+
+// Append stdin bytes to the pending TX buffer (preserves unsent data, bounds-checked)
+__attribute__((unused))
+static int shell_state_enqueue_stdin(struct shell_state *state, const void *data, size_t n) {
+    if (!state || !data || n == 0) return -1;
+    if (n > SHELL_WS_MAX_QUEUE || state->send_len > SHELL_WS_MAX_QUEUE - n) {
+        return -1;
+    }
+    size_t needed = state->send_len + n;
+    if (needed > state->send_cap) {
+        size_t new_cap = state->send_cap ? state->send_cap : 512;
+        while (new_cap < needed) {
+            if (new_cap > SHELL_WS_MAX_QUEUE / 2) {
+                new_cap = SHELL_WS_MAX_QUEUE;
+                break;
+            }
+            new_cap *= 2;
+        }
+        unsigned char *tmp = realloc(state->send_buf, new_cap);
+        if (!tmp) return -1;
+        state->send_buf = tmp;
+        state->send_cap = new_cap;
+    }
+    memcpy(state->send_buf + state->send_len, data, n);
+    state->send_len += n;
+    return 0;
+}
+
+static void shell_state_clear_send_buf(struct shell_state *state) {
+    if (!state) return;
+    free(state->send_buf);
+    state->send_buf = NULL;
+    state->send_len = 0;
+    state->send_cap = 0;
+}
 
 // WebSocket callback for shell
 static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
@@ -1428,7 +1900,19 @@ static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                 if (write(STDOUT_FILENO, in, len) < 0) { /* ignore */ }
             } else {
                 // Text frame = JSON control message (exit, error, detached, etc.)
-                char *json = (char *)in;
+                // LWS receive buffers are not guaranteed NUL-terminated; copy into a
+                // NUL-terminated buffer before calling string search functions.
+                char stack_buf[4096];
+                char *json = stack_buf;
+                int heap_alloc = 0;
+                if (len >= sizeof(stack_buf)) {
+                    json = malloc(len + 1);
+                    if (!json) break;
+                    heap_alloc = 1;
+                }
+                memcpy(json, in, len);
+                json[len] = '\0';
+
                 if (strstr(json, "\"type\":\"exit\"")) {
                     shell_running = 0;
                     state->detached = 0;  // Session ended
@@ -1436,6 +1920,8 @@ static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                     shell_running = 0;
                     state->detached = 1;  // Detached, can reconnect
                 }
+
+                if (heap_alloc) free(json);
             }
         }
         break;
@@ -1450,9 +1936,12 @@ static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             char msg[128];
             int mlen = snprintf(msg, sizeof(msg),
                 "{\"type\":\"resize\",\"cols\":%d,\"rows\":%d}", cols, rows);
-            unsigned char buf[LWS_PRE + 128];
-            memcpy(&buf[LWS_PRE], msg, mlen);
-            lws_write(wsi, &buf[LWS_PRE], mlen, LWS_WRITE_TEXT);
+            if (mlen > 0) {
+                if ((size_t)mlen >= sizeof(msg)) mlen = (int)sizeof(msg) - 1;
+                unsigned char buf[LWS_PRE + 128];
+                memcpy(&buf[LWS_PRE], msg, (size_t)mlen);
+                lws_write(wsi, &buf[LWS_PRE], (size_t)mlen, LWS_WRITE_TEXT);
+            }
             state->need_resize = 0;
             lws_callback_on_writable(wsi);
             break;
@@ -1464,27 +1953,39 @@ static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
             buf[LWS_PRE] = '\n';
             lws_write(wsi, &buf[LWS_PRE], 1, LWS_WRITE_BINARY);
             state->need_initial_enter = 0;
+            if (state->send_len > 0) lws_callback_on_writable(wsi);
             break;
         }
 
-        // Send stdin data as binary frame (fast path, no JSON encoding)
+        // Send stdin data as binary frame (fast path, clamped to TX chunk size)
         if (state->send_buf && state->send_len > 0) {
-            unsigned char buf[LWS_PRE + 256];
-            memcpy(&buf[LWS_PRE], state->send_buf, state->send_len);
-            lws_write(wsi, &buf[LWS_PRE], state->send_len, LWS_WRITE_BINARY);
+            size_t chunk = state->send_len > SHELL_WS_TX_CHUNK ? SHELL_WS_TX_CHUNK : state->send_len;
+            unsigned char buf[LWS_PRE + SHELL_WS_TX_CHUNK];
+            memcpy(&buf[LWS_PRE], state->send_buf, chunk);
+            lws_write(wsi, &buf[LWS_PRE], chunk, LWS_WRITE_BINARY);
 
-            free(state->send_buf);
-            state->send_buf = NULL;
-            state->send_len = 0;
+            if (chunk < state->send_len) {
+                memmove(state->send_buf, state->send_buf + chunk, state->send_len - chunk);
+                state->send_len -= chunk;
+                lws_callback_on_writable(wsi);
+            } else {
+                state->send_len = 0;
+            }
         }
         break;
 
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
-        fprintf(stderr, "\r\nConnection error: %s\r\n", in ? (char *)in : "unknown");
+        if (in && len > 0) {
+            fprintf(stderr, "\r\nConnection error: %.*s\r\n", (int)len, (const char *)in);
+        } else {
+            fprintf(stderr, "\r\nConnection error: unknown\r\n");
+        }
+        shell_state_clear_send_buf(state);
         shell_running = 0;
         break;
 
     case LWS_CALLBACK_CLIENT_CLOSED:
+        shell_state_clear_send_buf(state);
         shell_running = 0;
         break;
 
@@ -1511,8 +2012,10 @@ static char* find_session_by_container(const UnsandboxCredentials *creds, const 
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
@@ -1602,8 +2105,11 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        free(session_id);
+        return 1;
+    }
 
     char url[512];
     char path[256];
@@ -1667,8 +2173,10 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     char path[256];
@@ -1730,8 +2238,10 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     char path[256];
@@ -1793,8 +2303,10 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     char path[256];
@@ -1859,8 +2371,10 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     char path[256];
@@ -1910,13 +2424,16 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
 }
 
 // List active sessions
+__attribute__((unused))
 static int list_sessions(const UnsandboxCredentials *creds) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
@@ -2140,6 +2657,7 @@ static void save_languages_cache(const char *json_response) {
 }
 
 // List supported languages (CLI helper)
+__attribute__((unused))
 static int list_languages_cli(const UnsandboxCredentials *creds, int json_output) {
     // Try cache first
     char *cached = load_languages_cache();
@@ -2182,8 +2700,10 @@ static int list_languages_cli(const UnsandboxCredentials *creds, int json_output
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/languages", API_BASE);
@@ -2270,8 +2790,10 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
     if (!curl) return info;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return info;
+    }
 
     char url[256];
     if (audit) {
@@ -2280,47 +2802,34 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
         snprintf(url, sizeof(url), "%s/sessions", API_BASE);
     }
 
-    // Calculate required payload size
-    size_t payload_size = 512;  // Base size for JSON structure
-    for (int i = 0; i < input_file_count; i++) {
-        payload_size += strlen(input_files[i].content_base64) + strlen(input_files[i].filename) * 6 + 256;
+    // Build payload with optional shell and multiplexer using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "network_mode", network_mode ? network_mode : "zerotrust");
+    jb_append_kv_int(&jb, &first, "ttl", 3600);
+    if (shell && strlen(shell) > 0) {
+        jb_append_kv_str(&jb, &first, "shell", shell);
     }
+    if (multiplexer && strlen(multiplexer) > 0) {
+        jb_append_kv_str(&jb, &first, "multiplexer", multiplexer);
+    }
+    if (vcpu > 1) {
+        jb_append_kv_int(&jb, &first, "vcpu", vcpu);
+    }
+    if (g_target_os) {
+        jb_append_kv_str(&jb, &first, "os", g_target_os);
+    }
+    jb_append_input_files(&jb, &first, input_files, input_file_count);
+    jb_append_char(&jb, '}');
 
-    // Build payload with optional shell and multiplexer
-    char *payload = malloc(payload_size);
+    char *payload = jb_finish(&jb);
     if (!payload) {
         curl_easy_cleanup(curl);
         free(response.data);
         return info;
     }
-    char *p = payload;
-    p += sprintf(p, "{\"network_mode\":\"%s\",\"ttl\":3600",
-                 network_mode ? network_mode : "zerotrust");
-    if (shell && strlen(shell) > 0) {
-        p += sprintf(p, ",\"shell\":\"%s\"", shell);
-    }
-    if (multiplexer && strlen(multiplexer) > 0) {
-        p += sprintf(p, ",\"multiplexer\":\"%s\"", multiplexer);
-    }
-    if (vcpu > 1) {
-        p += sprintf(p, ",\"vcpu\":%d", vcpu);
-    }
-    if (g_target_os) {
-        p += sprintf(p, ",\"os\":\"%s\"", g_target_os);
-    }
-    // Add input files
-    if (input_file_count > 0) {
-        p += sprintf(p, ",\"input_files\":[");
-        for (int i = 0; i < input_file_count; i++) {
-            if (i > 0) *p++ = ',';
-            char *esc_filename = escape_json_string(input_files[i].filename);
-            p += sprintf(p, "{\"filename\":\"%s\",\"content\":\"%s\"}",
-                        esc_filename, input_files[i].content_base64);
-            free(esc_filename);
-        }
-        p += sprintf(p, "]");
-    }
-    p += sprintf(p, "}");
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -2424,8 +2933,10 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
     if (!curl) return;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return;
+    }
 
     char url[512];
     char path[256];
@@ -2466,40 +2977,43 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
                     unsigned char *decoded = base64_decode(artifact_data, strlen(artifact_data), &decoded_len);
 
                     if (decoded) {
-                        char output_path[512];
                         const char *fname = artifact_filename ? artifact_filename : "artifact";
 
-                        // Postfix filename with container name if available
-                        // e.g., bash_history -> bash_history-sandbox-abc123
-                        char postfixed_name[256];
-                        if (container_name) {
-                            // Find extension if any
-                            const char *ext = strrchr(fname, '.');
-                            if (ext) {
-                                // Has extension: file.ext -> file-container.ext
-                                size_t base_len = ext - fname;
-                                snprintf(postfixed_name, sizeof(postfixed_name), "%.*s-%s%s",
-                                         (int)base_len, fname, container_name, ext);
-                            } else {
-                                // No extension: file -> file-container
-                                snprintf(postfixed_name, sizeof(postfixed_name), "%s-%s", fname, container_name);
-                            }
-                            fname = postfixed_name;
-                        }
-
-                        if (artifact_dir) {
-                            snprintf(output_path, sizeof(output_path), "%s/%s", artifact_dir, fname);
+                        if (!is_safe_artifact_filename(fname)) {
+                            fprintf(stderr, "Error: Refusing unsafe artifact filename '%s'\n",
+                                    fname ? fname : "(null)");
+                            free(decoded);
                         } else {
-                            snprintf(output_path, sizeof(output_path), "%s", fname);
-                        }
+                            // Postfix filename with container name if available
+                            // e.g., bash_history -> bash_history-sandbox-abc123
+                            char postfixed_name[256];
+                            if (container_name && is_safe_artifact_filename(container_name)) {
+                                const char *ext = strrchr(fname, '.');
+                                int n_pf;
+                                if (ext) {
+                                    size_t base_len = (size_t)(ext - fname);
+                                    n_pf = snprintf(postfixed_name, sizeof(postfixed_name), "%.*s-%s%s",
+                                                    (int)base_len, fname, container_name, ext);
+                                } else {
+                                    n_pf = snprintf(postfixed_name, sizeof(postfixed_name), "%s-%s", fname, container_name);
+                                }
+                                if (n_pf > 0 && (size_t)n_pf < sizeof(postfixed_name) &&
+                                    is_safe_artifact_filename(postfixed_name)) {
+                                    fname = postfixed_name;
+                                }
+                            }
 
-                        FILE *f = fopen(output_path, "wb");
-                        if (f) {
-                            fwrite(decoded, 1, decoded_len, f);
-                            fclose(f);
-                            fprintf(stderr, "\033[32mArtifact saved: %s (%zu bytes)\033[0m\n", output_path, decoded_len);
+                            if (write_artifact_file_safe(artifact_dir, fname, decoded, decoded_len, 0) == 0) {
+                                char output_path[512];
+                                if (artifact_dir) {
+                                    snprintf(output_path, sizeof(output_path), "%s/%s", artifact_dir, fname);
+                                } else {
+                                    snprintf(output_path, sizeof(output_path), "%s", fname);
+                                }
+                                fprintf(stderr, "\033[32mArtifact saved: %s (%zu bytes)\033[0m\n", output_path, decoded_len);
+                            }
+                            free(decoded);
                         }
-                        free(decoded);
                     }
                     free(artifact_data);
                 }
@@ -2519,6 +3033,7 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
 }
 
 // Reconnect to existing session (shared WebSocket setup with shell_command)
+__attribute__((unused))
 static int reconnect_session(const UnsandboxCredentials *creds, const char *session_id_or_container, int save_artifacts, const char *artifact_dir, int audit_history);
 
 // Main shell command
@@ -2545,6 +3060,7 @@ static void shell_ws_path(char *out, size_t out_len, const UnsandboxCredentials 
     free(signature);
 }
 
+__attribute__((unused))
 static int shell_command(const UnsandboxCredentials *creds, const char *network_mode, int save_artifacts, const char *artifact_dir, int audit_history, const char *shell, const char *multiplexer, int vcpu, struct InputFile *input_files, int input_file_count) {
     // Disable stdout buffering for real-time output
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2633,12 +3149,11 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0 && state->connected) {
-                state->send_buf = malloc(n);
-                memcpy(state->send_buf, buf, n);
-                state->send_len = n;
-                lws_callback_on_writable(shell_wsi);
-                // Wake up lws_service if it's sleeping
-                lws_cancel_service(context);
+                if (shell_state_enqueue_stdin(state, buf, (size_t)n) == 0) {
+                    lws_callback_on_writable(shell_wsi);
+                    // Wake up lws_service if it's sleeping
+                    lws_cancel_service(context);
+                }
             }
         }
 
@@ -2649,6 +3164,7 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     // Cleanup
     disable_raw_mode();
     int was_detached = state->detached;
+    shell_state_clear_send_buf(state);
     lws_context_destroy(context);
 
     if (was_detached) {
@@ -2671,6 +3187,7 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
 }
 
 // Reconnect to an existing session by ID or container name
+__attribute__((unused))
 static int reconnect_session(const UnsandboxCredentials *creds, const char *session_id_or_container, int save_artifacts, const char *artifact_dir, int audit_history) {
     // Disable stdout buffering for real-time output
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2773,11 +3290,10 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0 && state->connected) {
-                state->send_buf = malloc(n);
-                memcpy(state->send_buf, buf, n);
-                state->send_len = n;
-                lws_callback_on_writable(shell_wsi);
-                lws_cancel_service(context);
+                if (shell_state_enqueue_stdin(state, buf, (size_t)n) == 0) {
+                    lws_callback_on_writable(shell_wsi);
+                    lws_cancel_service(context);
+                }
             }
         }
 
@@ -2786,6 +3302,7 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 
     // Cleanup
     disable_raw_mode();
+    shell_state_clear_send_buf(state);
     lws_context_destroy(context);
 
     fprintf(stderr, "\r\nSession ended.\r\n");
@@ -2824,8 +3341,10 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[512];
     char path[256];
@@ -2877,6 +3396,7 @@ static const char *get_log_cursor_path(void) {
 }
 
 // Read cursor: returns seconds-ago string like "42s", or NULL if no cursor
+__attribute__((unused))
 static char *read_log_cursor(void) {
     const char *path = get_log_cursor_path();
     if (!path) return NULL;
@@ -2991,6 +3511,7 @@ static size_t stream_sse_callback(void *contents, size_t size, size_t nmemb, voi
 }
 
 // Fetch PaaS logs (batch) — returns 0 on success
+__attribute__((unused))
 static int fetch_paas_logs(const UnsandboxCredentials *creds,
                            const char *source, int lines,
                            const char *since, const char *grep,
@@ -2999,8 +3520,10 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     // Build path: /logs/{source}
     char path[256];
@@ -3140,6 +3663,7 @@ static void stream_sigint_handler(int sig) {
 }
 
 // Stream PaaS logs (SSE) — blocks until Ctrl+C, auto-reconnects on drop
+__attribute__((unused))
 static int stream_paas_logs(const UnsandboxCredentials *creds,
                             const char *source, const char *grep,
                             const char *level) {
@@ -3274,148 +3798,98 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
 
-    // Calculate required payload size (bootstrap_content can be large)
-    size_t payload_size = 1024;  // Base size for JSON structure
-    if (bootstrap_content) {
-        payload_size += strlen(bootstrap_content) * 2 + 100;  // Escaped content + field name
-    } else if (bootstrap) {
-        payload_size += strlen(bootstrap) * 2 + 100;
-    }
-    if (domains) {
-        payload_size += strlen(domains) * 2 + 100;  // Escaped domains + JSON overhead
-    }
-    // Add space for input files
-    for (int i = 0; i < input_file_count; i++) {
-        payload_size += strlen(input_files[i].content_base64) + strlen(input_files[i].filename) * 6 + 256;
-    }
-
-    // Build payload
-    char *payload = malloc(payload_size);
-    if (!payload) {
-        curl_easy_cleanup(curl);
-        return NULL;
-    }
-    char *p = payload;
-    p += sprintf(p, "{");
+    // Build payload using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
 
     if (name && strlen(name) > 0) {
-        char *esc_name = escape_json_string(name);
-        p += sprintf(p, "\"name\":\"%s\"", esc_name);
-        free(esc_name);
+        jb_append_kv_str(&jb, &first, "name", name);
     }
 
     if (ports && strlen(ports) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"ports\":[");
-        // Parse comma-separated ports
-        char *ports_copy = strdup(ports);
-        char *port_token = strtok(ports_copy, ",");
-        int first = 1;
-        while (port_token) {
-            if (!first) p += sprintf(p, ",");
-            p += sprintf(p, "%d", atoi(port_token));
-            first = 0;
-            port_token = strtok(NULL, ",");
-        }
-        free(ports_copy);
-        p += sprintf(p, "]");
+        jb_append_ports_array(&jb, &first, "ports", ports);
     }
 
     // Add custom_domains as JSON array of strings
     if (domains && strlen(domains) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"custom_domains\":[");
-        // Parse comma-separated domains
         char *domains_copy = strdup(domains);
-        char *domain_token = strtok(domains_copy, ",");
-        int first = 1;
-        while (domain_token) {
-            if (!first) p += sprintf(p, ",");
-            // Trim whitespace from domain
-            while (*domain_token == ' ') domain_token++;
-            char *end = domain_token + strlen(domain_token) - 1;
-            while (end > domain_token && *end == ' ') *end-- = '\0';
-            char *esc_domain = escape_json_string(domain_token);
-            p += sprintf(p, "\"%s\"", esc_domain);
-            free(esc_domain);
+        if (!domains_copy) {
+            jb.error = 1;
+        } else {
+            if (!first) jb_append_char(&jb, ',');
             first = 0;
-            domain_token = strtok(NULL, ",");
+            jb_append_raw(&jb, "\"custom_domains\":[");
+            char *domain_token = strtok(domains_copy, ",");
+            int dfirst = 1;
+            while (domain_token) {
+                if (!dfirst) jb_append_char(&jb, ',');
+                while (*domain_token == ' ') domain_token++;
+                size_t dlen = strlen(domain_token);
+                while (dlen > 0 && domain_token[dlen - 1] == ' ') domain_token[--dlen] = '\0';
+                jb_append_escaped_str(&jb, domain_token);
+                dfirst = 0;
+                domain_token = strtok(NULL, ",");
+            }
+            free(domains_copy);
+            jb_append_char(&jb, ']');
         }
-        free(domains_copy);
-        p += sprintf(p, "]");
     }
 
     // Prefer bootstrap_content (file contents), fall back to bootstrap (URL/command)
     if (bootstrap_content && strlen(bootstrap_content) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        char *esc_content = escape_json_string(bootstrap_content);
-        p += sprintf(p, "\"bootstrap_content\":\"%s\"", esc_content);
-        free(esc_content);
+        jb_append_kv_str(&jb, &first, "bootstrap_content", bootstrap_content);
     } else if (bootstrap && strlen(bootstrap) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        char *esc_bootstrap = escape_json_string(bootstrap);
-        p += sprintf(p, "\"bootstrap\":\"%s\"", esc_bootstrap);
-        free(esc_bootstrap);
+        jb_append_kv_str(&jb, &first, "bootstrap", bootstrap);
     }
 
     if (network_mode && strlen(network_mode) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"network_mode\":\"%s\"", network_mode);
+        jb_append_kv_str(&jb, &first, "network_mode", network_mode);
     }
 
     if (vcpu > 1) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"vcpu\":%d", vcpu);
+        jb_append_kv_int(&jb, &first, "vcpu", vcpu);
     }
 
     if (g_target_os) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"os\":\"%s\"", g_target_os);
+        jb_append_kv_str(&jb, &first, "os", g_target_os);
     }
 
     // Service type for SRV-enabled services (minecraft, mumble, etc.)
     if (service_type && strlen(service_type) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        char *esc_type = escape_json_string(service_type);
-        p += sprintf(p, "\"service_type\":\"%s\"", esc_type);
-        free(esc_type);
+        jb_append_kv_str(&jb, &first, "service_type", service_type);
     }
 
     // Golden image override (for testing with different base images)
     if (golden_image && strlen(golden_image) > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        char *esc_image = escape_json_string(golden_image);
-        p += sprintf(p, "\"golden_image\":\"%s\"", esc_image);
-        free(esc_image);
+        jb_append_kv_str(&jb, &first, "golden_image", golden_image);
     }
 
     // Add input files
-    if (input_file_count > 0) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"input_files\":[");
-        for (int i = 0; i < input_file_count; i++) {
-            if (i > 0) *p++ = ',';
-            char *esc_filename = escape_json_string(input_files[i].filename);
-            p += sprintf(p, "{\"filename\":\"%s\",\"content\":\"%s\"}",
-                        esc_filename, input_files[i].content_base64);
-            free(esc_filename);
-        }
-        p += sprintf(p, "]");
-    }
+    jb_append_input_files(&jb, &first, input_files, input_file_count);
 
     // Unfreeze on demand (auto-wake on HTTP request)
     if (unfreeze_on_demand) {
-        if (p > payload + 1) p += sprintf(p, ",");
-        p += sprintf(p, "\"unfreeze_on_demand\":true");
+        jb_append_kv_bool(&jb, &first, "unfreeze_on_demand", 1);
     }
 
-    p += sprintf(p, "}");
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
+    if (!payload) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3460,13 +3934,16 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
 }
 
 // List all services
+__attribute__((unused))
 static int list_services(const UnsandboxCredentials *creds) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
@@ -3592,13 +4069,16 @@ static int list_services(const UnsandboxCredentials *creds) {
 }
 
 // Get service info
+__attribute__((unused))
 static int get_service_info(const UnsandboxCredentials *creds, const char *service_id) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
@@ -3692,8 +4172,10 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/freeze", API_BASE, service_id);
@@ -3746,13 +4228,16 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
 // Unfreeze a service
 // Adopt a service whose record is gone (unsandbox ticket #131): a record the
 // ghost reaper set aside, or one rebuilt from the container's own record.
+__attribute__((unused))
 static int adopt_service(const UnsandboxCredentials *creds, const char *service_id) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/adopt", API_BASE, service_id);
@@ -3802,8 +4287,10 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/unfreeze", API_BASE, service_id);
@@ -3890,8 +4377,10 @@ static int handle_sudo_challenge(const char *response_data,
     }
 
     struct ResponseBuffer retry_response = {0};
-    retry_response.data = malloc(1);
-    retry_response.size = 0;
+    if (!response_buffer_init(&retry_response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, method, path, body);
@@ -3963,8 +4452,10 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
@@ -4025,8 +4516,10 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/lock", API_BASE, service_id);
@@ -4084,8 +4577,10 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/unlock", API_BASE, service_id);
@@ -4146,13 +4641,16 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
 // Update custom domains for a service
 // action: "custom_domains" (full replace), "add", or "remove"
 // domains: comma-separated domain list
+__attribute__((unused))
 static int update_service_domains(const UnsandboxCredentials *creds, const char *service_id, const char *action, const char *domains) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/domains", API_BASE, service_id);
@@ -4161,31 +4659,37 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     snprintf(path, sizeof(path), "/services/%s/domains", service_id);
 
     // Build JSON payload: {"action": ["domain1", "domain2"]}
-    size_t payload_size = strlen(domains) * 2 + 256;
-    char *payload = malloc(payload_size);
-    if (!payload) {
-        curl_easy_cleanup(curl);
-        return 1;
-    }
-    char *p = payload;
-    p += sprintf(p, "{\"%s\":[", action);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    jb_append_escaped_str(&jb, action);
+    jb_append_raw(&jb, ":[");
 
     char *domains_copy = strdup(domains);
-    char *token = strtok(domains_copy, ",");
-    int first = 1;
-    while (token) {
-        while (*token == ' ') token++;
-        char *end = token + strlen(token) - 1;
-        while (end > token && *end == ' ') *end-- = '\0';
-        if (!first) p += sprintf(p, ",");
-        char *esc = escape_json_string(token);
-        p += sprintf(p, "\"%s\"", esc);
-        free(esc);
-        first = 0;
-        token = strtok(NULL, ",");
+    if (!domains_copy) {
+        jb.error = 1;
+    } else {
+        char *token = strtok(domains_copy, ",");
+        int first = 1;
+        while (token) {
+            while (*token == ' ') token++;
+            size_t tlen = strlen(token);
+            while (tlen > 0 && token[tlen - 1] == ' ') token[--tlen] = '\0';
+            if (!first) jb_append_char(&jb, ',');
+            jb_append_escaped_str(&jb, token);
+            first = 0;
+            token = strtok(NULL, ",");
+        }
+        free(domains_copy);
     }
-    free(domains_copy);
-    p += sprintf(p, "]}");
+    jb_append_raw(&jb, "]}");
+
+    char *payload = jb_finish(&jb);
+    if (!payload) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "PUT", path, payload);
@@ -4258,8 +4762,10 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
@@ -4314,13 +4820,16 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
 }
 
 // Set show_freeze_page for a service (controls whether frozen services show payment page or JSON error)
+__attribute__((unused))
 static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *service_id, int enabled) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
@@ -4380,8 +4889,10 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
@@ -4459,13 +4970,16 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
 
 // Get environment vault status for a service
 // Returns: 0 on success, 1 on error
+__attribute__((unused))
 static int service_env_status(const UnsandboxCredentials *creds, const char *service_id) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
@@ -4563,8 +5077,10 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
@@ -4633,14 +5149,17 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
 // Export environment vault for a service (POST /services/:id/env/export)
 // HMAC auth proves ownership - returns .env format string
 // Returns: 0 on success, 1 on error
+__attribute__((unused))
 static int service_env_export(const UnsandboxCredentials *creds, const char *service_id) {
     // HMAC auth proves ownership - no additional confirmation needed
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/env/export", API_BASE, service_id);
@@ -4714,8 +5233,10 @@ static int service_env_delete(const UnsandboxCredentials *creds, const char *ser
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
@@ -4772,69 +5293,27 @@ static int service_env_delete(const UnsandboxCredentials *creds, const char *ser
     return 0;
 }
 
-// Read .env file contents
+// Read .env file contents (supports seekable files and non-seekable streams/FIFOs)
 // Returns: allocated string with file contents, or NULL on error
+__attribute__((unused))
 static char* read_env_file(const char *filename) {
+    if (!filename) return NULL;
     FILE *f = fopen(filename, "r");
     if (!f) {
         fprintf(stderr, "Error: Cannot open env file '%s'\n", filename);
         return NULL;
     }
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (fsize > MAX_ENV_CONTENT_SIZE) {
-        fprintf(stderr, "Error: Env file too large (max %d bytes)\n", MAX_ENV_CONTENT_SIZE);
-        fclose(f);
-        return NULL;
-    }
-
-    char *content = malloc(fsize + 1);
-    if (!content) {
-        fprintf(stderr, "Error: Out of memory\n");
-        fclose(f);
-        return NULL;
-    }
-
-    size_t read_size = fread(content, 1, fsize, f);
-    content[read_size] = '\0';
+    char *content = read_stream_capped(f, MAX_ENV_CONTENT_SIZE, NULL, "Env file");
     fclose(f);
-
     return content;
 }
 
 // Read env content from stdin until EOF
 // Returns: allocated string with content, or NULL on error
+__attribute__((unused))
 static char* read_env_stdin(void) {
-    size_t capacity = 4096;
-    size_t size = 0;
-    char *content = malloc(capacity);
-    if (!content) return NULL;
-
-    char buf[1024];
-    while (fgets(buf, sizeof(buf), stdin)) {
-        size_t len = strlen(buf);
-        if (size + len + 1 > capacity) {
-            capacity *= 2;
-            if (capacity > MAX_ENV_CONTENT_SIZE) {
-                fprintf(stderr, "Error: Input too large (max %d bytes)\n", MAX_ENV_CONTENT_SIZE);
-                free(content);
-                return NULL;
-            }
-            char *new_content = realloc(content, capacity);
-            if (!new_content) {
-                free(content);
-                return NULL;
-            }
-            content = new_content;
-        }
-        memcpy(content + size, buf, len);
-        size += len;
-    }
-    content[size] = '\0';
-    return content;
+    return read_stream_capped(stdin, MAX_ENV_CONTENT_SIZE, NULL, "Input");
 }
 
 // ============================================================================
@@ -4848,8 +5327,10 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/redeploy", API_BASE, service_id);
@@ -4885,56 +5366,30 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
         }
     }
 
-    // Calculate required payload size
-    size_t payload_size = 256;  // Base size
+    // Build JSON payload using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+
     if (bootstrap_content) {
-        payload_size += strlen(bootstrap_content) * 2 + 100;
+        jb_append_kv_str(&jb, &first, "bootstrap_content", bootstrap_content);
+        free(bootstrap_content);
+        bootstrap_content = NULL;
     } else if (bootstrap_url) {
-        payload_size += strlen(bootstrap_url) * 2 + 100;
-    }
-    for (int i = 0; i < input_file_count; i++) {
-        payload_size += strlen(input_files[i].content_base64) + strlen(input_files[i].filename) * 6 + 256;
+        jb_append_kv_str(&jb, &first, "bootstrap", bootstrap_url);
     }
 
-    // Build JSON payload manually (matching create_service pattern)
-    char *payload = malloc(payload_size);
+    jb_append_input_files(&jb, &first, input_files, input_file_count);
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
     if (!payload) {
         if (bootstrap_content) free(bootstrap_content);
         curl_easy_cleanup(curl);
         free(response.data);
         return 1;
     }
-    char *p = payload;
-    p += sprintf(p, "{");
-
-    int has_field = 0;
-    if (bootstrap_content) {
-        char *esc_content = escape_json_string(bootstrap_content);
-        p += sprintf(p, "\"bootstrap_content\":\"%s\"", esc_content);
-        free(esc_content);
-        free(bootstrap_content);
-        has_field = 1;
-    } else if (bootstrap_url) {
-        char *esc_url = escape_json_string(bootstrap_url);
-        p += sprintf(p, "\"bootstrap\":\"%s\"", esc_url);
-        free(esc_url);
-        has_field = 1;
-    }
-
-    if (input_file_count > 0) {
-        if (has_field) p += sprintf(p, ",");
-        p += sprintf(p, "\"input_files\":[");
-        for (int i = 0; i < input_file_count; i++) {
-            if (i > 0) p += sprintf(p, ",");
-            char *esc_filename = escape_json_string(input_files[i].filename);
-            p += sprintf(p, "{\"filename\":\"%s\",\"content\":\"%s\"}",
-                        esc_filename, input_files[i].content_base64);
-            free(esc_filename);
-        }
-        p += sprintf(p, "]");
-    }
-
-    p += sprintf(p, "}");
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -4992,13 +5447,16 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
 // Execute a command in a running service container
 // Uses async job polling for long-running commands
 // Optional input_files: files to upload before executing (written to /tmp/input/)
+__attribute__((unused))
 static int execute_service(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms, struct InputFile *input_files, int input_file_count) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/execute", API_BASE, service_id);
@@ -5006,46 +5464,22 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
     char path[256];
     snprintf(path, sizeof(path), "/services/%s/execute", service_id);
 
-    // Build JSON payload
-    char *esc_command = escape_json_string(command);
-    if (!esc_command) {
-        curl_easy_cleanup(curl);
-        free(response.data);
-        return 1;
-    }
+    // Build JSON payload using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "command", command);
+    jb_append_kv_int(&jb, &first, "timeout", timeout_ms);
+    jb_append_input_files(&jb, &first, input_files, input_file_count);
+    jb_append_char(&jb, '}');
 
-    // Calculate payload size (escaped command + files); a fixed base here
-    // overflowed on commands past ~8KB (ticket #78)
-    size_t payload_size = strlen(esc_command) + 256;
-    for (int i = 0; i < input_file_count; i++) {
-        payload_size += strlen(input_files[i].content_base64) + strlen(input_files[i].filename) * 6 + 256;
-    }
-
-    char *payload = malloc(payload_size);
+    char *payload = jb_finish(&jb);
     if (!payload) {
-        free(esc_command);
         curl_easy_cleanup(curl);
         free(response.data);
         return 1;
     }
-
-    char *p = payload;
-    p += sprintf(p, "{\"command\":\"%s\",\"timeout\":%d", esc_command, timeout_ms);
-    free(esc_command);
-
-    // Add input files if provided
-    if (input_file_count > 0) {
-        p += sprintf(p, ",\"input_files\":[");
-        for (int i = 0; i < input_file_count; i++) {
-            if (i > 0) *p++ = ',';
-            char *esc_filename = escape_json_string(input_files[i].filename);
-            p += sprintf(p, "{\"filename\":\"%s\",\"content\":\"%s\"}",
-                        esc_filename, input_files[i].content_base64);
-            free(esc_filename);
-        }
-        p += sprintf(p, "]");
-    }
-    p += sprintf(p, "}");
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5130,36 +5564,36 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
 }
 
 // Execute a command in a service and capture output (returns malloc'd string or NULL)
+__attribute__((unused))
 static char* execute_service_capture(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms) {
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char path[256];
     char url[512];
     snprintf(path, sizeof(path), "/services/%s/execute", service_id);
     snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
-    char *esc_command = escape_json_string(command);
-    if (!esc_command) {
-        curl_easy_cleanup(curl);
-        free(response.data);
-        return NULL;
-    }
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "command", command);
+    jb_append_kv_int(&jb, &first, "timeout", timeout_ms);
+    jb_append_char(&jb, '}');
 
-    size_t payload_size = strlen(esc_command) + 64;
-    char *payload = malloc(payload_size);
+    char *payload = jb_finish(&jb);
     if (!payload) {
-        free(esc_command);
         curl_easy_cleanup(curl);
         free(response.data);
         return NULL;
     }
-    snprintf(payload, payload_size, "{\"command\":\"%s\",\"timeout\":%d}", esc_command, timeout_ms);
-    free(esc_command);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5212,8 +5646,11 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
         }
 
         struct ResponseBuffer job_response = {0};
-        job_response.data = malloc(1);
-        job_response.size = 0;
+        if (!response_buffer_init(&job_response)) {
+            curl_easy_cleanup(curl);
+            free(job_id);
+            return NULL;
+        }
 
         // Regenerate auth headers each poll to keep timestamp fresh
         headers = NULL;
@@ -5265,13 +5702,16 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
 // ============================================================================
 
 // List all snapshots
+__attribute__((unused))
 static int list_snapshots(const UnsandboxCredentials *creds) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
@@ -5387,13 +5827,16 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
 }
 
 // Get snapshot info
+__attribute__((unused))
 static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snapshot_id) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
@@ -5483,8 +5926,10 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
@@ -5545,8 +5990,10 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s/lock", API_BASE, snapshot_id);
@@ -5604,8 +6051,10 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s/unlock", API_BASE, snapshot_id);
@@ -5664,13 +6113,16 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 }
 
 // Create snapshot of a session
+__attribute__((unused))
 static int create_session_snapshot(const UnsandboxCredentials *creds, const char *session_id, const char *name, int hot) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/sessions/%s/snapshot", API_BASE, session_id);
@@ -5678,13 +6130,21 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
     char path[256];
     snprintf(path, sizeof(path), "/sessions/%s/snapshot", session_id);
 
-    char payload[1024];
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
     if (name && strlen(name) > 0) {
-        char *esc_name = escape_json_string(name);
-        snprintf(payload, sizeof(payload), "{\"name\":\"%s\",\"hot\":%s}", esc_name, hot ? "true" : "false");
-        free(esc_name);
-    } else {
-        snprintf(payload, sizeof(payload), "{\"hot\":%s}", hot ? "true" : "false");
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    jb_append_kv_bool(&jb, &first, "hot", hot ? 1 : 0);
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
+    if (!payload) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
     }
 
     struct curl_slist *headers = NULL;
@@ -5701,6 +6161,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
     fflush(stderr);
 
     CURLcode res = curl_easy_perform(curl);
+    free(payload);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5751,13 +6212,16 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
 }
 
 // Create snapshot of a service
+__attribute__((unused))
 static int create_service_snapshot(const UnsandboxCredentials *creds, const char *service_id, const char *name, int hot) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/services/%s/snapshot", API_BASE, service_id);
@@ -5765,13 +6229,21 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
     char path[256];
     snprintf(path, sizeof(path), "/services/%s/snapshot", service_id);
 
-    char payload[1024];
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
     if (name && strlen(name) > 0) {
-        char *esc_name = escape_json_string(name);
-        snprintf(payload, sizeof(payload), "{\"name\":\"%s\",\"hot\":%s}", esc_name, hot ? "true" : "false");
-        free(esc_name);
-    } else {
-        snprintf(payload, sizeof(payload), "{\"hot\":%s}", hot ? "true" : "false");
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    jb_append_kv_bool(&jb, &first, "hot", hot ? 1 : 0);
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
+    if (!payload) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
     }
 
     struct curl_slist *headers = NULL;
@@ -5788,6 +6260,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
     fflush(stderr);
 
     CURLcode res = curl_easy_perform(curl);
+    free(payload);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5843,8 +6316,10 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s/restore", API_BASE, snapshot_id);
@@ -5863,7 +6338,7 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    fprintf(stderr, "Restoring %s from snapshot %s...", type, snapshot_id);
+    fprintf(stderr, "Restoring %s from snapshot %s...", type ? type : "snapshot", snapshot_id);
     fflush(stderr);
 
     CURLcode res = curl_easy_perform(curl);
@@ -5897,21 +6372,24 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
     }
 
     fprintf(stderr, " done\n");
-    printf("\033[32m%s restored from snapshot\033[0m\n", type);
+    printf("\033[32m%s restored from snapshot\033[0m\n", type ? type : "Snapshot");
 
     free(response.data);
     return 0;
 }
 
 // Clone from snapshot to create new session or service
+__attribute__((unused))
 static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id, const char *clone_type,
                          const char *name, const char *shell, const char *ports) {
     CURL *curl = curl_easy_init();
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[512];
     snprintf(url, sizeof(url), "%s/snapshots/%s/clone", API_BASE, snapshot_id);
@@ -5919,46 +6397,29 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
     char path[256];
     snprintf(path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
 
-    // Build payload
-    size_t payload_size = (clone_type ? strlen(clone_type) : 0) + (name ? strlen(name) * 6 : 0) + (shell ? strlen(shell) * 6 : 0) + (ports ? strlen(ports) * 2 : 0) + 256;
-    char *payload = malloc(payload_size);
+    // Build payload using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "type", clone_type);
+    if (name && strlen(name) > 0) {
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    if (shell && strlen(shell) > 0) {
+        jb_append_kv_str(&jb, &first, "shell", shell);
+    }
+    if (ports && strlen(ports) > 0) {
+        jb_append_ports_array(&jb, &first, "ports", ports);
+    }
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
     if (!payload) {
         curl_easy_cleanup(curl);
         free(response.data);
         return 1;
     }
-    char *p = payload;
-    p += sprintf(p, "{\"type\":\"%s\"", clone_type);
-
-    if (name && strlen(name) > 0) {
-        char *esc = escape_json_string(name);
-        p += sprintf(p, ",\"name\":\"%s\"", esc);
-        free(esc);
-    }
-
-    if (shell && strlen(shell) > 0) {
-        char *esc = escape_json_string(shell);
-        p += sprintf(p, ",\"shell\":\"%s\"", esc);
-        free(esc);
-    }
-
-    if (ports && strlen(ports) > 0) {
-        // Parse comma-separated ports into array
-        p += sprintf(p, ",\"ports\":[");
-        char *ports_copy = strdup(ports);
-        char *tok = strtok(ports_copy, ",");
-        int first = 1;
-        while (tok) {
-            if (!first) p += sprintf(p, ",");
-            p += sprintf(p, "%d", atoi(tok));
-            first = 0;
-            tok = strtok(NULL, ",");
-        }
-        free(ports_copy);
-        p += sprintf(p, "]");
-    }
-
-    p += sprintf(p, "}");
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6056,27 +6517,35 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/images", API_BASE);
 
-    // Build JSON body
-    char body[2048];
-    char *p = body;
-    p += sprintf(p, "{\"source_type\":\"%s\",\"source_id\":\"%s\"", source_type, source_id);
+    // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "source_type", source_type);
+    jb_append_kv_str(&jb, &first, "source_id", source_id);
     if (name && strlen(name) > 0) {
-        char *esc = escape_json_string(name);
-        p += sprintf(p, ",\"name\":\"%s\"", esc);
-        free(esc);
+        jb_append_kv_str(&jb, &first, "name", name);
     }
     if (description && strlen(description) > 0) {
-        char *esc = escape_json_string(description);
-        p += sprintf(p, ",\"description\":\"%s\"", esc);
-        free(esc);
+        jb_append_kv_str(&jb, &first, "description", description);
     }
-    p += sprintf(p, "}");
+    jb_append_char(&jb, '}');
+
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6089,10 +6558,13 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    free(body);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6101,6 +6573,7 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
 }
 
 // List images (filter_type can be NULL, "owned", "shared", or "public")
+__attribute__((unused))
 static char* list_images(const UnsandboxCredentials *creds, const char *filter_type) {
     if (!creds || !creds->public_key || !creds->secret_key) {
         return NULL;
@@ -6110,8 +6583,10 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     char path[128];
@@ -6132,10 +6607,12 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6144,6 +6621,7 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
 }
 
 // Get image details
+__attribute__((unused))
 static char* get_image(const UnsandboxCredentials *creds, const char *image_id) {
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return NULL;
@@ -6153,8 +6631,10 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     char path[128];
@@ -6170,10 +6650,12 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6191,8 +6673,10 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
@@ -6228,9 +6712,9 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
         return result;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
         free(response.data);
         return 1;
     }
@@ -6249,8 +6733,10 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
@@ -6268,11 +6754,32 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return 1;
+    }
+
+    if (http_code == 428) {
+        int result = handle_sudo_challenge(response.data, creds, "POST", url, path, "{}");
+        free(response.data);
+        return result;
+    }
+
+    if (http_code < 200 || http_code >= 300) {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        free(response.data);
+        return 1;
+    }
+
     free(response.data);
-    return (res == CURLE_OK) ? 0 : 1;
+    return 0;
 }
 
 // Unlock an image
@@ -6285,8 +6792,10 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
@@ -6323,9 +6832,9 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
         return result;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
         free(response.data);
         return 1;
     }
@@ -6344,16 +6853,28 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/visibility", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/visibility", image_id);
 
-    char body[128];
-    snprintf(body, sizeof(body), "{\"visibility\":\"%s\"}", visibility);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "visibility", visibility);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6366,11 +6887,35 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(body);
+        free(response.data);
+        return 1;
+    }
+
+    if (http_code == 428) {
+        int result = handle_sudo_challenge(response.data, creds, "POST", url, path, body);
+        free(body);
+        free(response.data);
+        return result;
+    }
+
+    free(body);
+    if (http_code < 200 || http_code >= 300) {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        free(response.data);
+        return 1;
+    }
+
     free(response.data);
-    return (res == CURLE_OK) ? 0 : 1;
+    return 0;
 }
 
 // Grant image access to another API key
@@ -6384,16 +6929,28 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/grant", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/grant", image_id);
 
-    char body[256];
-    snprintf(body, sizeof(body), "{\"trusted_api_key\":\"%s\"}", trusted_api_key);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "trusted_api_key", trusted_api_key);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6406,11 +6963,35 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(body);
+        free(response.data);
+        return 1;
+    }
+
+    if (http_code == 428) {
+        int result = handle_sudo_challenge(response.data, creds, "POST", url, path, body);
+        free(body);
+        free(response.data);
+        return result;
+    }
+
+    free(body);
+    if (http_code < 200 || http_code >= 300) {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        free(response.data);
+        return 1;
+    }
+
     free(response.data);
-    return (res == CURLE_OK) ? 0 : 1;
+    return 0;
 }
 
 // Revoke image access from another API key
@@ -6424,16 +7005,28 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/revoke", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/revoke", image_id);
 
-    char body[256];
-    snprintf(body, sizeof(body), "{\"trusted_api_key\":\"%s\"}", trusted_api_key);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "trusted_api_key", trusted_api_key);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6446,11 +7039,35 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(body);
+        free(response.data);
+        return 1;
+    }
+
+    if (http_code == 428) {
+        int result = handle_sudo_challenge(response.data, creds, "POST", url, path, body);
+        free(body);
+        free(response.data);
+        return result;
+    }
+
+    free(body);
+    if (http_code < 200 || http_code >= 300) {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        free(response.data);
+        return 1;
+    }
+
     free(response.data);
-    return (res == CURLE_OK) ? 0 : 1;
+    return 0;
 }
 
 // List API keys with access to an image
@@ -6464,8 +7081,10 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     char path[128];
@@ -6481,10 +7100,12 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6503,16 +7124,28 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/transfer", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/transfer", image_id);
 
-    char body[256];
-    snprintf(body, sizeof(body), "{\"to_api_key\":\"%s\"}", to_api_key);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "to_api_key", to_api_key);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6525,11 +7158,35 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(body);
+        free(response.data);
+        return 1;
+    }
+
+    if (http_code == 428) {
+        int result = handle_sudo_challenge(response.data, creds, "POST", url, path, body);
+        free(body);
+        free(response.data);
+        return result;
+    }
+
+    free(body);
+    if (http_code < 200 || http_code >= 300) {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        free(response.data);
+        return 1;
+    }
+
     free(response.data);
-    return (res == CURLE_OK) ? 0 : 1;
+    return 0;
 }
 
 // Spawn a new service from an image
@@ -6544,43 +7201,42 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/spawn", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/spawn", image_id);
 
-    // Build JSON body
-    char body[4096];
-    char *p = body;
-    p += sprintf(p, "{");
-    int need_comma = 0;
+    // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
 
     if (name && strlen(name) > 0) {
-        char *esc = escape_json_string(name);
-        p += sprintf(p, "\"name\":\"%s\"", esc);
-        free(esc);
-        need_comma = 1;
+        jb_append_kv_str(&jb, &first, "name", name);
     }
     if (ports && strlen(ports) > 0) {
-        if (need_comma) p += sprintf(p, ",");
-        p += sprintf(p, "\"ports\":\"%s\"", ports);
-        need_comma = 1;
+        jb_append_kv_str(&jb, &first, "ports", ports);
     }
     if (bootstrap && strlen(bootstrap) > 0) {
-        if (need_comma) p += sprintf(p, ",");
-        char *esc = escape_json_string(bootstrap);
-        p += sprintf(p, "\"bootstrap\":\"%s\"", esc);
-        free(esc);
-        need_comma = 1;
+        jb_append_kv_str(&jb, &first, "bootstrap", bootstrap);
     }
     if (network_mode && strlen(network_mode) > 0) {
-        if (need_comma) p += sprintf(p, ",");
-        p += sprintf(p, "\"network_mode\":\"%s\"", network_mode);
+        jb_append_kv_str(&jb, &first, "network_mode", network_mode);
     }
-    p += sprintf(p, "}");
+    jb_append_char(&jb, '}');
+
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6593,10 +7249,13 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    free(body);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6615,33 +7274,36 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     char url[256];
     char path[128];
     snprintf(url, sizeof(url), "%s/images/%s/clone", API_BASE, image_id);
     snprintf(path, sizeof(path), "/images/%s/clone", image_id);
 
-    // Build JSON body
-    char body[2048];
-    char *p = body;
-    p += sprintf(p, "{");
-    int need_comma = 0;
+    // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
 
     if (name && strlen(name) > 0) {
-        char *esc = escape_json_string(name);
-        p += sprintf(p, "\"name\":\"%s\"", esc);
-        free(esc);
-        need_comma = 1;
+        jb_append_kv_str(&jb, &first, "name", name);
     }
     if (description && strlen(description) > 0) {
-        if (need_comma) p += sprintf(p, ",");
-        char *esc = escape_json_string(description);
-        p += sprintf(p, "\"description\":\"%s\"", esc);
-        free(esc);
+        jb_append_kv_str(&jb, &first, "description", description);
     }
-    p += sprintf(p, "}");
+    jb_append_char(&jb, '}');
+
+    char *body = jb_finish(&jb);
+    if (!body) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6654,10 +7316,13 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    free(body);
 
-    if (res != CURLE_OK) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         free(response.data);
         return NULL;
     }
@@ -6753,9 +7418,10 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     if (!curl) return 0;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
-    if (response.data) response.data[0] = '\0';
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 0;
+    }
 
     char url[600];
     snprintf(url, sizeof(url), "%s%s", API_BASE, path);
@@ -6934,8 +7600,10 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 1;
+    }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/keys/validate", API_BASE);
@@ -7655,8 +8323,7 @@ char *unsandbox_logs_fetch(
     if (!curl) { free_credentials(creds); set_last_error("curl init failed"); return NULL; }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) { curl_easy_cleanup(curl); free_credentials(creds); set_last_error("Out of memory"); return NULL; }
 
     char path[256];
     if (!source || strcmp(source, "all") == 0)
@@ -7843,25 +8510,21 @@ unsandbox_result_t *unsandbox_execute(
         return NULL;
     }
 
-    // Escape code for JSON
-    char *escaped_code = escape_json_string(code);
-    if (!escaped_code) {
-        set_last_error("Failed to escape code");
-        free_credentials(creds);
-        return NULL;
-    }
+    // Build JSON payload using growable JsonBuilder (escapes language and code)
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "language", language);
+    jb_append_kv_str(&jb, &first, "code", code);
+    jb_append_char(&jb, '}');
 
-    // Build JSON payload
-    size_t payload_size = strlen(escaped_code) + strlen(language) + 64;
-    char *json_payload = malloc(payload_size);
+    char *json_payload = jb_finish(&jb);
     if (!json_payload) {
         set_last_error("Out of memory");
-        free(escaped_code);
         free_credentials(creds);
         return NULL;
     }
-    snprintf(json_payload, payload_size, "{\"language\":\"%s\",\"code\":\"%s\"}", language, escaped_code);
-    free(escaped_code);
 
     // Initialize curl
     CURL *curl = curl_easy_init();
@@ -7873,8 +8536,13 @@ unsandbox_result_t *unsandbox_execute(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free(json_payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -7946,23 +8614,20 @@ char *unsandbox_execute_async(
         return NULL;
     }
 
-    char *escaped_code = escape_json_string(code);
-    if (!escaped_code) {
-        set_last_error("Failed to escape code");
-        free_credentials(creds);
-        return NULL;
-    }
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "language", language);
+    jb_append_kv_str(&jb, &first, "code", code);
+    jb_append_char(&jb, '}');
 
-    size_t payload_size = strlen(escaped_code) + strlen(language) + 64;
-    char *json_payload = malloc(payload_size);
+    char *json_payload = jb_finish(&jb);
     if (!json_payload) {
         set_last_error("Out of memory");
-        free(escaped_code);
         free_credentials(creds);
         return NULL;
     }
-    snprintf(json_payload, payload_size, "{\"language\":\"%s\",\"code\":\"%s\"}", language, escaped_code);
-    free(escaped_code);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -7973,8 +8638,13 @@ char *unsandbox_execute_async(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free(json_payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8072,8 +8742,12 @@ unsandbox_job_t *unsandbox_get_job(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/jobs/%s", job_id);
@@ -8192,8 +8866,12 @@ unsandbox_job_list_t *unsandbox_list_jobs(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", "/jobs", NULL);
@@ -8279,8 +8957,12 @@ unsandbox_languages_t *unsandbox_get_languages(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", "/languages", NULL);
@@ -8396,8 +9078,12 @@ unsandbox_session_list_t *unsandbox_session_list(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", "/sessions", NULL);
@@ -8490,8 +9176,12 @@ unsandbox_session_t *unsandbox_session_get(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/sessions/%s", session_id);
@@ -8549,26 +9239,25 @@ unsandbox_session_t *unsandbox_session_create(
         return NULL;
     }
 
-    // Build payload
-    size_t payload_size = (network_mode ? strlen(network_mode) : 0) + (shell ? strlen(shell) : 0) + 64;
-    char *payload = malloc(payload_size);
+    // Build payload using growable JsonBuilder
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    if (network_mode && strlen(network_mode) > 0) {
+        jb_append_kv_str(&jb, &first, "network_mode", network_mode);
+    }
+    if (shell && strlen(shell) > 0) {
+        jb_append_kv_str(&jb, &first, "shell", shell);
+    }
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
     if (!payload) {
         set_last_error("Out of memory");
         free_credentials(creds);
         return NULL;
     }
-    char *p = payload;
-    p += sprintf(p, "{");
-    int has_field = 0;
-    if (network_mode && strlen(network_mode) > 0) {
-        p += sprintf(p, "\"network_mode\":\"%s\"", network_mode);
-        has_field = 1;
-    }
-    if (shell && strlen(shell) > 0) {
-        if (has_field) p += sprintf(p, ",");
-        p += sprintf(p, "\"shell\":\"%s\"", shell);
-    }
-    p += sprintf(p, "}");
 
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
@@ -8582,8 +9271,13 @@ unsandbox_session_t *unsandbox_session_create(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        free(payload);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8646,29 +9340,25 @@ unsandbox_result_t *unsandbox_session_execute(
         return NULL;
     }
 
-    char *escaped_cmd = escape_json_string(command);
-    if (!escaped_cmd) {
-        set_last_error("Failed to escape command");
-        free_credentials(creds);
-        return NULL;
-    }
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "command", command);
+    jb_append_char(&jb, '}');
 
-    size_t payload_size = strlen(escaped_cmd) + 64;
-    char *payload = malloc(payload_size);
+    char *payload = jb_finish(&jb);
     if (!payload) {
         set_last_error("Out of memory");
-        free(escaped_cmd);
         free_credentials(creds);
         return NULL;
     }
-    snprintf(payload, payload_size, "{\"command\":\"%s\"}", escaped_cmd);
-    free(escaped_cmd);
 
     char url[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/shell", API_BASE, session_id);
+    snprintf(url, sizeof(url), "%s/sessions/%s/execute", API_BASE, session_id);
 
     char path[128];
-    snprintf(path, sizeof(path), "/sessions/%s/shell", session_id);
+    snprintf(path, sizeof(path), "/sessions/%s/execute", session_id);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -8679,8 +9369,13 @@ unsandbox_result_t *unsandbox_session_execute(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8701,16 +9396,33 @@ unsandbox_result_t *unsandbox_session_execute(
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     free(payload);
-    free_credentials(creds);
 
-    if (res != CURLE_OK || http_code != 200) {
+    if (res != CURLE_OK || (http_code != 200 && http_code != 202)) {
         set_last_error("Failed to execute in session: HTTP %ld", http_code);
         free(response.data);
+        free_credentials(creds);
         return NULL;
     }
 
-    unsandbox_result_t *result = parse_execute_response(response.data);
+    unsandbox_result_t *result = NULL;
+    char *job_id = extract_json_string(response.data, "job_id");
+    char *status = extract_json_string(response.data, "status");
+    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0)))) {
+        char *final_response = poll_job_status(creds, job_id);
+        if (final_response) {
+            result = parse_execute_response(final_response);
+            free(final_response);
+        } else {
+            set_last_error("Failed to poll session execution job");
+        }
+    } else {
+        result = parse_execute_response(response.data);
+    }
+
+    free(job_id);
+    free(status);
     free(response.data);
+    free_credentials(creds);
     return result;
 }
 
@@ -8736,8 +9448,12 @@ unsandbox_service_list_t *unsandbox_service_list(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", "/services", NULL);
@@ -8835,8 +9551,12 @@ unsandbox_service_t *unsandbox_service_get(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/services/%s", service_id);
@@ -8917,27 +9637,22 @@ unsandbox_result_t *unsandbox_service_execute(
         return NULL;
     }
 
-    char *escaped_cmd = escape_json_string(command);
-    if (!escaped_cmd) {
-        set_last_error("Failed to escape command");
-        free_credentials(creds);
-        return NULL;
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "command", command);
+    if (timeout_ms > 0) {
+        jb_append_kv_int(&jb, &first, "timeout", timeout_ms);
     }
+    jb_append_char(&jb, '}');
 
-    size_t payload_size = strlen(escaped_cmd) + 128;
-    char *payload = malloc(payload_size);
+    char *payload = jb_finish(&jb);
     if (!payload) {
         set_last_error("Out of memory");
-        free(escaped_cmd);
         free_credentials(creds);
         return NULL;
     }
-    if (timeout_ms > 0) {
-        snprintf(payload, payload_size, "{\"command\":\"%s\",\"timeout\":%d}", escaped_cmd, timeout_ms);
-    } else {
-        snprintf(payload, payload_size, "{\"command\":\"%s\"}", escaped_cmd);
-    }
-    free(escaped_cmd);
 
     char url[256];
     snprintf(url, sizeof(url), "%s/services/%s/execute", API_BASE, service_id);
@@ -8954,8 +9669,13 @@ unsandbox_result_t *unsandbox_service_execute(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8976,16 +9696,33 @@ unsandbox_result_t *unsandbox_service_execute(
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     free(payload);
-    free_credentials(creds);
 
-    if (res != CURLE_OK || http_code != 200) {
+    if (res != CURLE_OK || (http_code != 200 && http_code != 202)) {
         set_last_error("Failed to execute in service: HTTP %ld", http_code);
         free(response.data);
+        free_credentials(creds);
         return NULL;
     }
 
-    unsandbox_result_t *result = parse_execute_response(response.data);
+    unsandbox_result_t *result = NULL;
+    char *job_id = extract_json_string(response.data, "job_id");
+    char *status = extract_json_string(response.data, "status");
+    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0)))) {
+        char *final_response = poll_job_status(creds, job_id);
+        if (final_response) {
+            result = parse_execute_response(final_response);
+            free(final_response);
+        } else {
+            set_last_error("Failed to poll service execution job");
+        }
+    } else {
+        result = parse_execute_response(response.data);
+    }
+
+    free(job_id);
+    free(status);
     free(response.data);
+    free_credentials(creds);
     return result;
 }
 
@@ -9015,8 +9752,12 @@ char *unsandbox_service_env_get(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/services/%s/env", service_id);
@@ -9064,7 +9805,7 @@ char *unsandbox_service_env_export(
     }
 
     char url[256];
-    snprintf(url, sizeof(url), "%s/services/%s/env?format=export", API_BASE, service_id);
+    snprintf(url, sizeof(url), "%s/services/%s/env/export", API_BASE, service_id);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -9074,17 +9815,24 @@ char *unsandbox_service_env_export(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
-    snprintf(path, sizeof(path), "/services/%s/env", service_id);
+    snprintf(path, sizeof(path), "/services/%s/env/export", service_id);
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, "");
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
@@ -9103,7 +9851,11 @@ char *unsandbox_service_env_export(
         return NULL;
     }
 
-    // Return the export-formatted env content
+    char *env_content = extract_json_string(response.data, "env");
+    if (env_content) {
+        free(response.data);
+        return env_content;
+    }
     return response.data;
 }
 
@@ -9129,8 +9881,12 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", "/snapshots", NULL);
@@ -9224,8 +9980,12 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/snapshots/%s", snapshot_id);
@@ -9288,28 +10048,27 @@ char *unsandbox_snapshot_session(
         return NULL;
     }
 
-    // Build payload
-    size_t payload_size = strlen(session_id) + (name ? strlen(name) * 6 : 0) + 128;
-    char *payload = malloc(payload_size);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    if (name && strlen(name) > 0) {
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    jb_append_kv_bool(&jb, &first, "hot", hot ? 1 : 0);
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
     if (!payload) {
         set_last_error("Out of memory");
         free_credentials(creds);
         return NULL;
     }
-    char *p = payload;
-    p += sprintf(p, "{\"source_type\":\"session\",\"source_id\":\"%s\"", session_id);
-    if (name && strlen(name) > 0) {
-        char *esc_name = escape_json_string(name);
-        p += sprintf(p, ",\"name\":\"%s\"", esc_name);
-        free(esc_name);
-    }
-    if (hot) {
-        p += sprintf(p, ",\"hot\":true");
-    }
-    p += sprintf(p, "}");
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
+    char url[512];
+    char path[256];
+    snprintf(url, sizeof(url), "%s/sessions/%s/snapshot", API_BASE, session_id);
+    snprintf(path, sizeof(path), "/sessions/%s/snapshot", session_id);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -9320,12 +10079,17 @@ char *unsandbox_snapshot_session(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        free(payload);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = add_hmac_auth_headers(headers, creds, "POST", "/snapshots", payload);
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, payload);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -9350,6 +10114,7 @@ char *unsandbox_snapshot_session(
     }
 
     char *snapshot_id = extract_json_string(response.data, "id");
+    if (!snapshot_id) snapshot_id = extract_json_string(response.data, "snapshot_id");
     free(response.data);
     return snapshot_id;
 }
@@ -9369,28 +10134,27 @@ char *unsandbox_snapshot_service(
         return NULL;
     }
 
-    // Build payload
-    size_t payload_size = strlen(service_id) + (name ? strlen(name) * 6 : 0) + 128;
-    char *payload = malloc(payload_size);
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    if (name && strlen(name) > 0) {
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    jb_append_kv_bool(&jb, &first, "hot", hot ? 1 : 0);
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
     if (!payload) {
         set_last_error("Out of memory");
         free_credentials(creds);
         return NULL;
     }
-    char *p = payload;
-    p += sprintf(p, "{\"source_type\":\"service\",\"source_id\":\"%s\"", service_id);
-    if (name && strlen(name) > 0) {
-        char *esc_name = escape_json_string(name);
-        p += sprintf(p, ",\"name\":\"%s\"", esc_name);
-        free(esc_name);
-    }
-    if (hot) {
-        p += sprintf(p, ",\"hot\":true");
-    }
-    p += sprintf(p, "}");
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
+    char url[512];
+    char path[256];
+    snprintf(url, sizeof(url), "%s/services/%s/snapshot", API_BASE, service_id);
+    snprintf(path, sizeof(path), "/services/%s/snapshot", service_id);
 
     CURL *curl = curl_easy_init();
     if (!curl) {
@@ -9401,12 +10165,17 @@ char *unsandbox_snapshot_service(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        free(payload);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = add_hmac_auth_headers(headers, creds, "POST", "/snapshots", payload);
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, payload);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -9431,8 +10200,110 @@ char *unsandbox_snapshot_service(
     }
 
     char *snapshot_id = extract_json_string(response.data, "id");
+    if (!snapshot_id) snapshot_id = extract_json_string(response.data, "snapshot_id");
     free(response.data);
     return snapshot_id;
+}
+
+char *unsandbox_snapshot_clone(
+    const char *snapshot_id,
+    const char *clone_type,
+    const char *name,
+    const char *ports,
+    const char *shell,
+    const char *public_key, const char *secret_key) {
+
+    if (!snapshot_id || !clone_type || !clone_type[0]) {
+        set_last_error("Snapshot ID and clone type are required");
+        return NULL;
+    }
+
+    UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
+    if (!creds) {
+        set_last_error("No credentials available");
+        return NULL;
+    }
+
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "type", clone_type);
+    if (name && strlen(name) > 0) {
+        jb_append_kv_str(&jb, &first, "name", name);
+    }
+    if (shell && strlen(shell) > 0) {
+        jb_append_kv_str(&jb, &first, "shell", shell);
+    }
+    if (ports && strlen(ports) > 0) {
+        jb_append_ports_array(&jb, &first, "ports", ports);
+    }
+    jb_append_char(&jb, '}');
+
+    char *payload = jb_finish(&jb);
+    if (!payload) {
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
+
+    char url[512];
+    char path[256];
+    snprintf(url, sizeof(url), "%s/snapshots/%s/clone", API_BASE, snapshot_id);
+    snprintf(path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        set_last_error("Failed to initialize curl");
+        free_credentials(creds);
+        free(payload);
+        return NULL;
+    }
+
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        free(payload);
+        return NULL;
+    }
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, payload);
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
+
+    CURLcode res = curl_easy_perform(curl);
+    free(payload);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    free_credentials(creds);
+
+    if (res != CURLE_OK || (http_code != 200 && http_code != 201)) {
+        set_last_error("Failed to clone snapshot: HTTP %ld", http_code);
+        free(response.data);
+        return NULL;
+    }
+
+    char *cloned_id = NULL;
+    if (strcmp(clone_type, "session") == 0) {
+        cloned_id = extract_json_string(response.data, "session_id");
+    } else {
+        cloned_id = extract_json_string(response.data, "service_id");
+    }
+    if (!cloned_id) cloned_id = extract_json_string(response.data, "id");
+    free(response.data);
+    return cloned_id;
 }
 
 /* ============================================================================
@@ -9452,8 +10323,8 @@ unsandbox_image_list_t *unsandbox_image_list(
     char url[256];
     char path[128];
     if (filter && strlen(filter) > 0) {
-        snprintf(url, sizeof(url), "%s/images?filter=%s", API_BASE, filter);
-        snprintf(path, sizeof(path), "/images?filter=%s", filter);
+        snprintf(url, sizeof(url), "%s/images/%s", API_BASE, filter);
+        snprintf(path, sizeof(path), "/images/%s", filter);
     } else {
         snprintf(url, sizeof(url), "%s/images", API_BASE);
         snprintf(path, sizeof(path), "/images");
@@ -9467,11 +10338,15 @@ unsandbox_image_list_t *unsandbox_image_list(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "GET", "/images", NULL);
+    headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -9564,8 +10439,12 @@ unsandbox_image_t *unsandbox_image_get(
     }
 
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        set_last_error("Out of memory");
+        free_credentials(creds);
+        return NULL;
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/images/%s", image_id);
@@ -10071,30 +10950,19 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
-        // Handle --extend: validate key to get public key, then open portal
+        // Handle --extend: validate portal URL, percent-encode public key, launch without shell
         if (do_extend) {
-            // If we have public_key from credentials, use it directly
             if (creds->public_key) {
-                char extend_url[512];
-                snprintf(extend_url, sizeof(extend_url), "%s/keys/extend?pk=%s", PORTAL_BASE, creds->public_key);
+                char *extend_url = build_key_extend_url(PORTAL_BASE, creds->public_key);
+                if (!extend_url) {
+                    fprintf(stderr, "Error: Invalid portal URL or public key for --extend\n");
+                    free_credentials(creds);
+                    return 1;
+                }
                 printf("Opening extension page in browser...\n");
                 printf("If browser doesn't open, visit: %s\n", extend_url);
-
-                // Try to open URL in browser
-                #ifdef __APPLE__
-                char cmd[1024];
-                snprintf(cmd, sizeof(cmd), "open '%s'", extend_url);
-                if (system(cmd) != 0) { /* ignore */ }
-                #elif defined(__linux__)
-                char cmd[2048];
-                snprintf(cmd, sizeof(cmd), "xdg-open '%s' 2>/dev/null || sensible-browser '%s' 2>/dev/null", extend_url, extend_url);
-                if (system(cmd) != 0) { /* ignore */ }
-                #elif defined(_WIN32)
-                char cmd[1024];
-                snprintf(cmd, sizeof(cmd), "start %s", extend_url);
-                if (system(cmd) != 0) { /* ignore */ }
-                #endif
-
+                launch_browser_url(extend_url);
+                free(extend_url);
                 free_credentials(creds);
                 return 0;
             }
@@ -11252,8 +12120,11 @@ int main(int argc, char *argv[]) {
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
             struct ResponseBuffer resp = {0};
-            resp.data = malloc(1);
-            resp.size = 0;
+            if (!response_buffer_init(&resp)) {
+                curl_easy_cleanup(curl);
+                ret = 1;
+                goto jobs_cleanup;
+            }
 
             struct curl_slist *hdrs = NULL;
             hdrs = add_hmac_auth_headers(hdrs, creds, "GET", path, NULL);
@@ -11320,8 +12191,11 @@ int main(int argc, char *argv[]) {
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
             struct ResponseBuffer resp = {0};
-            resp.data = malloc(1);
-            resp.size = 0;
+            if (!response_buffer_init(&resp)) {
+                curl_easy_cleanup(curl);
+                ret = 1;
+                goto jobs_cleanup;
+            }
 
             struct curl_slist *hdrs = NULL;
             hdrs = add_hmac_auth_headers(hdrs, creds, "GET", "/jobs", NULL);
@@ -11908,91 +12782,71 @@ jobs_cleanup:
         return 1;
     }
 
-    // Escape code for JSON
-    char *escaped_code = escape_json_string(code);
+    // Build JSON payload using growable JsonBuilder (escapes all strings safely)
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_char(&jb, '{');
+    int first = 1;
+    jb_append_kv_str(&jb, &first, "language", language);
+    jb_append_kv_str(&jb, &first, "code", code);
     free(code);
-    if (!escaped_code) {
-        fprintf(stderr, "Error: failed to escape code\n");
-        return 1;
-    }
-
-    // Build JSON payload
-    size_t payload_size = strlen(escaped_code) + 4096;
-    for (int i = 0; i < input_file_count; i++) {
-        payload_size += strlen(input_files[i].content_base64) + strlen(input_files[i].filename) * 6 + 256;
-    }
-    for (int i = 0; i < env_var_count; i++) {
-        payload_size += strlen(env_vars[i].key) + strlen(env_vars[i].value) + 32;
-    }
-
-    char *json_payload = malloc(payload_size);
-    if (!json_payload) {
-        fprintf(stderr, "Error: out of memory\n");
-        free(escaped_code);
-        return 1;
-    }
-
-    char *p = json_payload;
-    p += sprintf(p, "{\"language\":\"%s\",\"code\":\"%s\"", language, escaped_code);
-    free(escaped_code);
 
     // Add input files
-    if (input_file_count > 0) {
-        p += sprintf(p, ",\"input_files\":[");
-        for (int i = 0; i < input_file_count; i++) {
-            if (i > 0) *p++ = ',';
-            char *esc_filename = escape_json_string(input_files[i].filename);
-            p += sprintf(p, "{\"filename\":\"%s\",\"content\":\"%s\"}",
-                        esc_filename, input_files[i].content_base64);
-            free(esc_filename);
-            free(input_files[i].filename);
-            free(input_files[i].content_base64);
-        }
-        p += sprintf(p, "]");
+    jb_append_input_files(&jb, &first, input_files, input_file_count);
+    for (int i = 0; i < input_file_count; i++) {
+        free(input_files[i].filename);
+        free(input_files[i].content_base64);
     }
 
     // Add env vars
     if (env_var_count > 0) {
-        p += sprintf(p, ",\"env\":{");
+        if (!first) jb_append_char(&jb, ',');
+        first = 0;
+        jb_append_raw(&jb, "\"env\":{");
         for (int i = 0; i < env_var_count; i++) {
-            if (i > 0) *p++ = ',';
-            char *esc_key = escape_json_string(env_vars[i].key);
-            char *esc_val = escape_json_string(env_vars[i].value);
-            p += sprintf(p, "\"%s\":\"%s\"", esc_key, esc_val);
-            free(esc_key);
-            free(esc_val);
+            if (i > 0) jb_append_char(&jb, ',');
+            jb_append_escaped_str(&jb, env_vars[i].key);
+            jb_append_char(&jb, ':');
+            jb_append_escaped_str(&jb, env_vars[i].value);
             free(env_vars[i].key);
             free(env_vars[i].value);
         }
-        p += sprintf(p, "}");
+        jb_append_char(&jb, '}');
     }
 
     // Add artifact flag
     if (save_artifacts) {
-        p += sprintf(p, ",\"return_artifact\":true");
+        jb_append_kv_bool(&jb, &first, "return_artifact", 1);
     }
 
     // Add vcpu if specified (> 1)
     if (vcpu > 1) {
-        p += sprintf(p, ",\"vcpu\":%d", vcpu);
+        jb_append_kv_int(&jb, &first, "vcpu", vcpu);
     }
 
     // Add network_mode if specified
     if (network_mode && strlen(network_mode) > 0) {
-        p += sprintf(p, ",\"network_mode\":\"%s\"", network_mode);
+        jb_append_kv_str(&jb, &first, "network_mode", network_mode);
     }
 
     // Add TTL if specified
     if (ttl > 0) {
-        p += sprintf(p, ",\"ttl\":%d", ttl);
+        jb_append_kv_int(&jb, &first, "ttl", ttl);
     }
 
     // Add target OS only when --os was given
     if (g_target_os) {
-        p += sprintf(p, ",\"os\":\"%s\"", g_target_os);
+        jb_append_kv_str(&jb, &first, "os", g_target_os);
     }
 
-    p += sprintf(p, "}");
+    jb_append_char(&jb, '}');
+
+    char *json_payload = jb_finish(&jb);
+    if (!json_payload) {
+        fprintf(stderr, "Error: out of memory\n");
+        free_credentials(creds);
+        return 1;
+    }
 
     // Initialize libcurl
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -12006,8 +12860,14 @@ jobs_cleanup:
 
     // Set up response buffer
     struct ResponseBuffer response = {0};
-    response.data = malloc(1);
-    response.size = 0;
+    if (!response_buffer_init(&response)) {
+        fprintf(stderr, "Error: out of memory\n");
+        curl_easy_cleanup(curl);
+        free(json_payload);
+        curl_global_cleanup();
+        free_credentials(creds);
+        return 1;
+    }
 
     // Set up request headers with HMAC authentication
     struct curl_slist *headers = NULL;

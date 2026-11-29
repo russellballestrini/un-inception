@@ -32,6 +32,7 @@ if (IS_NODE) {
 }
 
 const API_BASE = ((IS_NODE && process.env.UNSANDBOX_API_URL) || 'https://api.unsandbox.com').replace(/\/+$/, '');
+const PORTAL_BASE = ((IS_NODE && process.env.UNSANDBOX_PORTAL_URL) || 'https://unsandbox.com').replace(/\/+$/, '');
 const POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000];
 const LANGUAGES_CACHE_TTL = 3600; // 1 hour
 
@@ -244,6 +245,33 @@ class TimeoutError extends Error {
   constructor(message) {
     super(message);
     this.name = 'TimeoutError';
+  }
+}
+
+function validatePathSegment(value, label = 'resource ID') {
+  if (typeof value !== 'string' || !value || value === '.' || value === '..') {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    const code = value.charCodeAt(i);
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#' || /\s/.test(ch) || code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+    }
+  }
+  return encodeURIComponent(value);
+}
+
+function writePrivateAtomic(targetPath, content) {
+  const rand = crypto.randomBytes(8).toString('hex');
+  const tmp = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${rand}.tmp`);
+  try {
+    fs.writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* ignore cleanup error */ }
+    throw err;
   }
 }
 
@@ -589,7 +617,7 @@ async function executeCode(language, code, publicKey, secretKey, opts = {}) {
 async function executeAsync(language, code, publicKey, secretKey, opts = {}) {
   const data = withOS({ language, code }, opts.os);
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const response = await makeRequest('POST', '/execute', publicKey, secretKey, data);
+  const response = await makeRequest('POST', '/execute/async', publicKey, secretKey, data);
   return response.job_id;
 }
 
@@ -600,7 +628,7 @@ async function executeAsync(language, code, publicKey, secretKey, opts = {}) {
  */
 async function getJob(jobId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/jobs/${jobId}`, publicKey, secretKey);
+  return makeRequest('GET', `/jobs/${validatePathSegment(jobId, 'jobId')}`, publicKey, secretKey);
 }
 
 /**
@@ -655,7 +683,7 @@ async function waitForJob(jobId, publicKey, secretKey, timeout = null) {
  */
 async function cancelJob(jobId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/jobs/${jobId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/jobs/${validatePathSegment(jobId, 'jobId')}`, publicKey, secretKey);
 }
 
 /**
@@ -784,15 +812,13 @@ function detectLanguage(filename) {
  */
 async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, ephemeral = false) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const data = {
-    session_id: sessionId,
-    ephemeral,
-  };
+  const sid = validatePathSegment(sessionId, 'sessionId');
+  const data = { ephemeral };
   if (name) {
     data.name = name;
   }
 
-  const response = await makeRequest('POST', '/snapshots', publicKey, secretKey, data);
+  const response = await makeRequest('POST', `/sessions/${sid}/snapshot`, publicKey, secretKey, data);
   return response.snapshot_id;
 }
 
@@ -809,14 +835,13 @@ async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, eph
  */
 async function serviceSnapshot(serviceId, publicKey, secretKey, name = null) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const data = {
-    service_id: serviceId,
-  };
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const data = {};
   if (name) {
     data.name = name;
   }
 
-  const response = await makeRequest('POST', '/snapshots', publicKey, secretKey, data);
+  const response = await makeRequest('POST', `/services/${sid}/snapshot`, publicKey, secretKey, data);
   return response.snapshot_id;
 }
 
@@ -838,7 +863,7 @@ async function listSnapshots(publicKey, secretKey) {
  */
 async function restoreSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${snapshotId}/restore`, publicKey, secretKey, {});
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/restore`, publicKey, secretKey, {});
 }
 
 /**
@@ -848,7 +873,7 @@ async function restoreSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function deleteSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/snapshots/${snapshotId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
 }
 
 // ============================================================================
@@ -876,7 +901,7 @@ async function listSessions(publicKey, secretKey) {
  */
 async function getSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/sessions/${sessionId}`, publicKey, secretKey);
+  return makeRequest('GET', `/sessions/${validatePathSegment(sessionId, 'sessionId')}`, publicKey, secretKey);
 }
 
 /**
@@ -919,7 +944,7 @@ async function createSession(language, opts = {}, publicKey, secretKey) {
  */
 async function deleteSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/sessions/${sessionId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/sessions/${validatePathSegment(sessionId, 'sessionId')}`, publicKey, secretKey);
 }
 
 /**
@@ -932,7 +957,7 @@ async function deleteSession(sessionId, publicKey, secretKey) {
  */
 async function freezeSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/freeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/freeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -945,7 +970,7 @@ async function freezeSession(sessionId, publicKey, secretKey) {
  */
 async function unfreezeSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/unfreeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/unfreeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -959,7 +984,7 @@ async function unfreezeSession(sessionId, publicKey, secretKey) {
  */
 async function boostSession(sessionId, vcpu = 2, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/boost`, publicKey, secretKey, { vcpu });
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/boost`, publicKey, secretKey, { vcpu });
 }
 
 /**
@@ -972,7 +997,7 @@ async function boostSession(sessionId, vcpu = 2, publicKey, secretKey) {
  */
 async function unboostSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/unboost`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/unboost`, publicKey, secretKey, {});
 }
 
 /**
@@ -989,7 +1014,10 @@ async function unboostSession(sessionId, publicKey, secretKey) {
  */
 async function shellSession(sessionId, command, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/shell`, publicKey, secretKey, { command });
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/execute`, publicKey, secretKey, {
+    language: 'bash',
+    code: command,
+  });
 }
 
 // ============================================================================
@@ -1057,7 +1085,7 @@ async function createService(name, ports, bootstrap, opts = {}, publicKey, secre
  */
 async function getService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/services/${serviceId}`, publicKey, secretKey);
+  return makeRequest('GET', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1074,7 +1102,7 @@ async function updateService(serviceId, opts = {}, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const data = {};
   if (opts.vcpu) data.vcpu = opts.vcpu;
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, data);
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, data);
 }
 
 /**
@@ -1087,7 +1115,7 @@ async function updateService(serviceId, opts = {}, publicKey, secretKey) {
  */
 async function deleteService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/services/${serviceId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1100,7 +1128,7 @@ async function deleteService(serviceId, publicKey, secretKey) {
  */
 async function freezeService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/freeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/freeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1113,7 +1141,7 @@ async function freezeService(serviceId, publicKey, secretKey) {
  */
 async function unfreezeService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/unfreeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unfreeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1126,7 +1154,7 @@ async function unfreezeService(serviceId, publicKey, secretKey) {
  */
 async function lockService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/lock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/lock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1139,7 +1167,7 @@ async function lockService(serviceId, publicKey, secretKey) {
  */
 async function unlockService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/unlock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1155,7 +1183,7 @@ async function unlockService(serviceId, publicKey, secretKey) {
  */
 async function setUnfreezeOnDemand(serviceId, enabled, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, { unfreeze_on_demand: enabled });
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { unfreeze_on_demand: enabled });
 }
 
 /**
@@ -1171,7 +1199,7 @@ async function setUnfreezeOnDemand(serviceId, enabled, publicKey, secretKey) {
  */
 async function setShowFreezePage(serviceId, enabled, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, { show_freeze_page: enabled });
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { show_freeze_page: enabled });
 }
 
 /**
@@ -1185,7 +1213,7 @@ async function setShowFreezePage(serviceId, enabled, publicKey, secretKey) {
  */
 async function getServiceLogs(serviceId, all = false, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const path = all ? `/services/${serviceId}/logs?all=true` : `/services/${serviceId}/logs`;
+  const path = all ? `/services/${validatePathSegment(serviceId, 'serviceId')}/logs?all=true` : `/services/${validatePathSegment(serviceId, 'serviceId')}/logs`;
   return makeRequest('GET', path, publicKey, secretKey);
 }
 
@@ -1199,7 +1227,7 @@ async function getServiceLogs(serviceId, all = false, publicKey, secretKey) {
  */
 async function getServiceEnv(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/services/${serviceId}/env`, publicKey, secretKey);
+  return makeRequest('GET', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey);
 }
 
 /**
@@ -1222,7 +1250,7 @@ async function setServiceEnv(serviceId, env, publicKey, secretKey) {
       .join('\n');
   }
   // PUT /services/{id}/env takes a raw .env body as text/plain
-  return makeRequest('PUT', `/services/${serviceId}/env`, publicKey, secretKey, String(envContent));
+  return makeRequest('PUT', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey, String(envContent));
 }
 
 /**
@@ -1237,7 +1265,7 @@ async function setServiceEnv(serviceId, env, publicKey, secretKey) {
 async function deleteServiceEnv(serviceId, keys = null, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const data = keys ? { keys } : {};
-  return makeRequest('DELETE', `/services/${serviceId}/env`, publicKey, secretKey, data);
+  return makeRequest('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey, data);
 }
 
 /**
@@ -1250,7 +1278,7 @@ async function deleteServiceEnv(serviceId, keys = null, publicKey, secretKey) {
  */
 async function exportServiceEnv(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/env/export`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/env/export`, publicKey, secretKey, {});
 }
 
 /**
@@ -1272,7 +1300,7 @@ async function redeployService(serviceId, bootstrap = null, publicKey, secretKey
       data.bootstrap_content = bootstrap;
     }
   }
-  return makeRequest('POST', `/services/${serviceId}/redeploy`, publicKey, secretKey, data);
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/redeploy`, publicKey, secretKey, data);
 }
 
 /**
@@ -1287,7 +1315,7 @@ async function redeployService(serviceId, bootstrap = null, publicKey, secretKey
  */
 async function executeInService(serviceId, command, timeout = 30000, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const response = await makeRequest('POST', `/services/${serviceId}/execute`, publicKey, secretKey, {
+  const response = await makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/execute`, publicKey, secretKey, {
     command,
     timeout,
   });
@@ -1315,7 +1343,7 @@ async function executeInService(serviceId, command, timeout = 30000, publicKey, 
  */
 async function lockSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${snapshotId}/lock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/lock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1328,7 +1356,7 @@ async function lockSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function unlockSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${snapshotId}/unlock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1351,7 +1379,7 @@ async function cloneSnapshot(snapshotId, name, opts = {}, publicKey, secretKey) 
   if (opts.type) data.type = opts.type;
   if (opts.shell) data.shell = opts.shell;
   if (opts.ports) data.ports = opts.ports;
-  return makeRequest('POST', `/snapshots/${snapshotId}/clone`, publicKey, secretKey, data);
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/clone`, publicKey, secretKey, data);
 }
 
 // ============================================================================
@@ -1659,6 +1687,10 @@ function parseArgs(args) {
     // Snapshot options
     delete: null,
     clone: null,
+    // Key options
+    accountIndex: undefined,
+    rotate: false,
+    otp: null,
   };
 
   let i = 0;
@@ -1847,6 +1879,15 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--clone') {
       result.clone = args[++i];
+      i++;
+    } else if (arg === '--rotate') {
+      result.rotate = true;
+      i++;
+    } else if (arg === '--otp') {
+      result.otp = args[++i];
+      i++;
+    } else if (arg === '-A' || arg === '--account') {
+      result.accountIndex = parseInt(args[++i], 10);
       i++;
     } else if (arg.startsWith('-')) {
       console.error(`Error: Unknown option: ${arg}`);
@@ -2067,9 +2108,11 @@ async function handleService(opts) {
   // Get service logs
   if (opts.logs) {
     const logs = await getServiceLogs(opts.logs, true, pk, sk);
-    if (logs.logs) {
+    if (logs.log !== undefined) {
+      console.log(logs.log);
+    } else if (logs.logs !== undefined) {
       console.log(logs.logs);
-    } else if (logs.stdout) {
+    } else if (logs.stdout !== undefined) {
       console.log(logs.stdout);
     } else {
       console.log(JSON.stringify(logs, null, 2));
@@ -2080,9 +2123,11 @@ async function handleService(opts) {
   // Get service tail
   if (opts.tail) {
     const logs = await getServiceLogs(opts.tail, false, pk, sk);
-    if (logs.logs) {
+    if (logs.log !== undefined) {
+      console.log(logs.log);
+    } else if (logs.logs !== undefined) {
       console.log(logs.logs);
-    } else if (logs.stdout) {
+    } else if (logs.stdout !== undefined) {
       console.log(logs.stdout);
     } else {
       console.log(JSON.stringify(logs, null, 2));
@@ -2228,7 +2273,7 @@ async function handleSnapshot(opts) {
   if (opts.info) {
     // Use GET /snapshots/{id}
     const [resolvedPk, resolvedSk] = resolveCredentials(pk, sk);
-    const snapshot = await makeRequest('GET', `/snapshots/${opts.info}`, resolvedPk, resolvedSk);
+    const snapshot = await makeRequest('GET', `/snapshots/${validatePathSegment(opts.info, 'snapshotId')}`, resolvedPk, resolvedSk);
     console.log(JSON.stringify(snapshot, null, 2));
     return;
   }
@@ -2278,15 +2323,231 @@ async function handleSnapshot(opts) {
  * Handle key command.
  */
 async function handleKey(opts) {
+  const [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
+  const urlPath = '/keys/validate';
+  const timestamp = Math.floor(Date.now() / 1000);
+  let status;
+  let data = {};
   try {
-    const result = await validateKeys(opts.publicKey, opts.secretKey);
-    console.log('API Key Status:');
-    console.log(JSON.stringify(result, null, 2));
+    const response = await fetch(`${API_BASE}${urlPath}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${pk}`,
+        'X-Timestamp': timestamp.toString(),
+        'X-Signature': await signRequest(sk, timestamp, 'POST', urlPath, ''),
+        'Content-Type': 'application/json',
+        'User-Agent': 'un-js/2.0',
+      },
+      body: '',
+      signal: AbortSignal.timeout(30000),
+    });
+    status = response.status;
+    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
   } catch (err) {
-    // If validate endpoint doesn't exist, just show that credentials were resolved
-    const [pk] = resolveCredentials(opts.publicKey, opts.secretKey);
-    console.log(`Public Key: ${pk}`);
-    console.log('Key validation endpoint returned error - key may still be valid.');
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
+  printKeyResult(status, data, pk);
+}
+
+/**
+ * Print a /keys/validate answer per CLI_SPEC.md (`un key` output); exits non-zero
+ * unless our key validated.
+ */
+function printKeyResult(status, data, pk) {
+  let state;
+  let reason;
+  if (status === 200) {
+    state = data.status || (data.valid ? 'active' : 'invalid');
+    reason = `status ${state}`;
+  } else if (status === 401) {
+    reason = String(data.error || 'unauthorized');
+    state = { ':expired': 'expired', 'expired': 'expired', ':suspended': 'suspended', 'suspended': 'suspended' }[reason] || 'invalid';
+  } else {
+    console.error(`Error: HTTP ${status} ${data.error || data.message || ''}`.trim());
+    process.exit(4);
+  }
+  if (state !== 'active') {
+    if (state === 'expired') {
+      console.log('Expired');
+      console.log(`Public Key: ${pk}`);
+      console.log(`To renew: Visit ${PORTAL_BASE}/keys/extend`);
+    } else if (state === 'suspended') {
+      console.log('Suspended');
+      console.log(`Public Key: ${pk}`);
+    } else {
+      console.log('Invalid');
+      console.log(`Public Key: ${pk}`);
+      console.log(`Reason: ${reason}`);
+    }
+    process.exit(3);
+  }
+  let expires = 'N/A';
+  let remaining = 'N/A';
+  if (typeof data.valid_through === 'number') {
+    const secs = Math.floor(data.valid_through / 1000);
+    expires = new Date(secs * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const left = secs - Math.floor(Date.now() / 1000);
+    remaining = left <= 0 ? 'expired'
+      : `${Math.floor(left / 86400)}d ${Math.floor((left % 86400) / 3600)}h ${Math.floor((left % 3600) / 60)}m`;
+  }
+  console.log('Valid');
+  console.log(`Public Key: ${pk}`);
+  console.log(`Tier: ${data.tier !== undefined && data.tier !== null ? data.tier : 'N/A'}`);
+  console.log(`Status: ${data.status || 'N/A'}`);
+  console.log(`Expires: ${expires}`);
+  console.log(`Time Remaining: ${remaining}`);
+}
+
+/**
+ * The accounts.csv the CLI's credentials came from, or null (flags / env vars).
+ * Mirrors resolveCredentials' tiers.
+ */
+function credentialsCsvPath(opts) {
+  if (opts.publicKey && opts.secretKey) return null;
+  const hasAccount = opts.accountIndex !== undefined && opts.accountIndex >= 0;
+  if (!hasAccount && process.env.UNSANDBOX_PUBLIC_KEY && process.env.UNSANDBOX_SECRET_KEY) return null;
+  const index = hasAccount ? opts.accountIndex : parseInt(process.env.UNSANDBOX_ACCOUNT || '0', 10);
+  for (const p of [path.join(getUnsandboxDir(), 'accounts.csv'), 'accounts.csv']) {
+    if (loadCredentialsFromCsv(p, index)) return p;
+  }
+  return null;
+}
+
+/**
+ * Replace the secret on the line whose first field is publicKey. Every other
+ * line, field, comment and the order stay as they are. Temp file (0600) + rename.
+ */
+function rewriteAccountsCsv(csvPath, publicKey, newSecret) {
+  const lines = fs.readFileSync(csvPath, 'utf-8').split('\n');
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const fields = lines[i].split(',');
+    if (fields.length >= 2 && fields[0].trim() === publicKey) {
+      fields[1] = newSecret;
+      lines[i] = fields.join(',');
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return false;
+  writePrivateAtomic(csvPath, lines.join('\n'));
+  return true;
+}
+
+/**
+ * Handle key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
+ */
+async function handleKeyRotate(opts) {
+  const [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
+  const urlPath = '/keys/self/rotate-secret';
+  const body = '{}';
+  const unsandboxDir = getUnsandboxDir();
+  const challengeFile = path.join(unsandboxDir,
+    'rotate-' + crypto.createHash('sha256').update(pk).digest('hex').slice(0, 16) + '.challenge');
+
+  const post = async (otp, challenge) => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const headers = {
+      'Authorization': `Bearer ${pk}`,
+      'X-Timestamp': timestamp.toString(),
+      'X-Signature': await signRequest(sk, timestamp, 'POST', urlPath, body),
+      'Content-Type': 'application/json',
+      'User-Agent': 'un-js/2.0',
+    };
+    if (otp) {
+      headers['X-Sudo-OTP'] = otp;
+      headers['X-Sudo-Challenge'] = challenge || '';
+    }
+    const response = await fetch(`${API_BASE}${urlPath}`, {
+      method: 'POST', headers, body, signal: AbortSignal.timeout(120000),
+    });
+    let data = {};
+    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
+    return { status: response.status, data };
+  };
+
+  const fail = (resp) => {
+    if (resp.status === 403 && resp.data.error === 'email_required') {
+      console.error('Error: this key has no email; add one or use POST /keys/recover');
+      process.exit(3);
+    }
+    if (resp.status === 401) {
+      console.error('Error: authentication failed');
+      process.exit(3);
+    }
+    console.error(`Error: ${resp.data.message || resp.data.error || 'HTTP ' + resp.status}`);
+    process.exit(4);
+  };
+
+  let resp;
+  if (opts.otp) {
+    let challenge;
+    try {
+      challenge = fs.readFileSync(challengeFile, 'utf-8').trim();
+    } catch (e) {
+      console.error('Error: no rotation in progress; run: un key --rotate');
+      process.exit(2);
+    }
+    resp = await post(opts.otp.trim(), challenge);
+    try { fs.unlinkSync(challengeFile); } catch (e) { /* already gone */ }
+  } else {
+    resp = await post();
+    if (resp.status === 428) {
+      const challenge = resp.data.challenge_id || '';
+      if (process.stdin && process.stdin.isTTY) {
+        console.error('One-time code emailed to the key owner.');
+        const readline = await import('readline');
+        const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+        const otp = await new Promise((resolve) => {
+          let settled = false;
+          const finish = (val) => {
+            if (!settled) {
+              settled = true;
+              resolve(val);
+            }
+          };
+          rl.once('close', () => finish(''));
+          rl.question('Code: ', (answer) => { rl.close(); finish(answer.trim()); });
+        });
+        if (!otp) {
+          console.error('Error: cancelled');
+          process.exit(1);
+        }
+        resp = await post(otp, challenge);
+      } else {
+        fs.mkdirSync(unsandboxDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(unsandboxDir, 0o700);
+        writePrivateAtomic(challengeFile, challenge);
+        console.log('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE');
+        return;
+      }
+    }
+  }
+
+  if (resp.status !== 200) fail(resp);
+  const newSecret = resp.data.secret;
+  if (!newSecret) {
+    console.error('Error: API returned no secret');
+    process.exit(4);
+  }
+
+  let updatedPath = null;
+  try {
+    const csvPath = credentialsCsvPath(opts);
+    if (csvPath && rewriteAccountsCsv(csvPath, pk, newSecret)) {
+      updatedPath = csvPath;
+    }
+  } catch (err) {
+    console.error(`Warning: failed to update accounts.csv: ${err.message}`);
+  }
+  if (updatedPath) {
+    console.log(`Secret rotated. Updated ${updatedPath} (public key ${pk}).`);
+  } else {
+    console.log(`New secret (shown once, store it now): ${newSecret}`);
+    console.log('Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.');
   }
 }
 
@@ -2409,7 +2670,11 @@ async function cliMain() {
         await handleSnapshot(opts);
         break;
       case 'key':
-        await handleKey(opts);
+        if (opts.rotate) {
+          await handleKeyRotate(opts);
+        } else {
+          await handleKey(opts);
+        }
         break;
       default:
         await handleExecute(opts);

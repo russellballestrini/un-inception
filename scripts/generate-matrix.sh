@@ -136,7 +136,6 @@ cat >> test-matrix.yml << 'EOF'
       - "test-results-$SDK_LANG/"
     expire_in: 30 days
     when: always
-  allow_failure: true
   retry: 1
 EOF
 

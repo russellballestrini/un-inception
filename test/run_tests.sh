@@ -74,8 +74,10 @@ PASSED=0
 FAILED=0
 SKIPPED=0
 RATE_LIMITED=0
+TOTAL_RETRIES=0
 REQUEST_COUNT=0
 DELAY_SECONDS=9  # 7 requests/minute = ~8.6s between requests, use 9s to be safe
+MAX_RETRIES=10
 
 # Arrays to store timing data
 declare -a TIMINGS
@@ -96,44 +98,74 @@ for file in fib.*; do
     fi
     REQUEST_COUNT=$((REQUEST_COUNT + 1))
 
-    # Run the test and measure time
-    START_TIME=$(date +%s%N)
-    OUTPUT=$($UN "$file" 2>&1 || true)
-    END_TIME=$(date +%s%N)
+    # Run the test with exponential backoff retries on transient/rate-limit errors
+    ATTEMPT=0
+    RETRY_DELAY=2
+    CMD_EXIT=0
+    OUTPUT=""
+    EXEC_TIME=0
+    LAST_WAS_RATE_LIMIT=false
 
-    # Calculate execution time in milliseconds
-    EXEC_TIME=$(( (END_TIME - START_TIME) / 1000000 ))
+    while [ $ATTEMPT -lt $MAX_RETRIES ]; do
+        START_TIME=$(date +%s%N)
+        CMD_EXIT=0
+        OUTPUT=$($UN "$file" 2>&1) || CMD_EXIT=$?
+        END_TIME=$(date +%s%N)
+        EXEC_TIME=$(( (END_TIME - START_TIME) / 1000000 ))
 
-    # Check for rate limiting
-    if echo "$OUTPUT" | grep -q "rate_limit_exceeded"; then
-        echo -e "${YELLOW}RATE LIMITED${NC} (${EXEC_TIME}ms)"
-        RATE_LIMITED=$((RATE_LIMITED + 1))
-        TIMINGS+=("$EXEC_TIME")
-        LANGUAGES+=("$ext")
-        STATUSES+=("rate_limited")
-        continue
-    fi
+        if [ $CMD_EXIT -eq 0 ] && echo "$OUTPUT" | grep -qF "$EXPECTED"; then
+            LAST_WAS_RATE_LIMIT=false
+            break
+        fi
 
-    # Check if execution was successful
-    if echo "$OUTPUT" | grep -q "Error:"; then
-        echo -e "${YELLOW}SKIPPED${NC} (${EXEC_TIME}ms)"
-        echo "  Output: $OUTPUT"
-        SKIPPED=$((SKIPPED + 1))
-        TIMINGS+=("$EXEC_TIME")
-        LANGUAGES+=("$ext")
-        STATUSES+=("skipped")
-        continue
-    fi
+        IS_TRANSIENT=false
+        if echo "$OUTPUT" | grep -qiE "rate_limit_exceeded|HTTP 429|concurrency_limit|too many.*concurrent|rate.limit"; then
+            IS_TRANSIENT=true
+            LAST_WAS_RATE_LIMIT=true
+        elif echo "$OUTPUT" | grep -qiE "HTTP 5[0-9][0-9]|server error|internal error|bad gateway|service unavailable|gateway timeout|timeout|timed out|ETIMEDOUT|connection refused|connection reset|ECONNREFUSED"; then
+            IS_TRANSIENT=true
+            LAST_WAS_RATE_LIMIT=false
+        else
+            LAST_WAS_RATE_LIMIT=false
+        fi
 
-    # Verify output matches expected
-    if echo "$OUTPUT" | grep -qF "$EXPECTED"; then
-        echo -e "${GREEN}PASS${NC} (${EXEC_TIME}ms)"
+        if [ "$IS_TRANSIENT" = true ]; then
+            ATTEMPT=$((ATTEMPT + 1))
+            TOTAL_RETRIES=$((TOTAL_RETRIES + 1))
+            if [ $ATTEMPT -lt $MAX_RETRIES ]; then
+                echo -n "(retry $ATTEMPT/$MAX_RETRIES in ${RETRY_DELAY}s)... "
+                sleep $RETRY_DELAY
+                RETRY_DELAY=$((RETRY_DELAY * 2))
+                if [ $RETRY_DELAY -gt 60 ]; then
+                    RETRY_DELAY=60
+                fi
+                continue
+            fi
+        fi
+        break
+    done
+
+    # Verify output matches expected (no soft passes; errors and exhausted rate limits FAIL)
+    if [ $CMD_EXIT -eq 0 ] && echo "$OUTPUT" | grep -qF "$EXPECTED"; then
+        if [ $ATTEMPT -gt 0 ]; then
+            echo -e "${GREEN}PASS${NC} (${EXEC_TIME}ms, after $ATTEMPT retries)"
+        else
+            echo -e "${GREEN}PASS${NC} (${EXEC_TIME}ms)"
+        fi
         PASSED=$((PASSED + 1))
         TIMINGS+=("$EXEC_TIME")
         LANGUAGES+=("$ext")
         STATUSES+=("passed")
+    elif [ "$LAST_WAS_RATE_LIMIT" = true ]; then
+        echo -e "${RED}FAIL (rate limited after $ATTEMPT retries)${NC} (${EXEC_TIME}ms)"
+        echo "  Output: $OUTPUT"
+        RATE_LIMITED=$((RATE_LIMITED + 1))
+        FAILED=$((FAILED + 1))
+        TIMINGS+=("$EXEC_TIME")
+        LANGUAGES+=("$ext")
+        STATUSES+=("rate_limited")
     else
-        echo -e "${RED}FAIL${NC} (${EXEC_TIME}ms)"
+        echo -e "${RED}FAIL${NC} (${EXEC_TIME}ms, exit=$CMD_EXIT)"
         echo "  Expected:"
         echo "$EXPECTED" | sed 's/^/    /'
         echo "  Got:"
@@ -153,6 +185,7 @@ echo -e "  ${GREEN}Passed:       $PASSED${NC}"
 echo -e "  ${RED}Failed:       $FAILED${NC}"
 echo -e "  ${YELLOW}Skipped:      $SKIPPED${NC}"
 echo -e "  ${YELLOW}Rate Limited: $RATE_LIMITED${NC}"
+echo "  Retries:      $TOTAL_RETRIES"
 echo "=========================="
 
 if [ $RATE_LIMITED -gt 0 ]; then
@@ -257,15 +290,11 @@ echo "To generate SVG:"
 echo "  dot -Tsvg $DOT_FILE -o timing_chart.svg"
 echo ""
 
-# Now exit with appropriate status
-if [ $FAILED -eq 0 ]; then
-    if [ $RATE_LIMITED -eq 0 ]; then
-        echo -e "${GREEN}All tests passed!${NC}"
-    else
-        echo -e "${YELLOW}All non-rate-limited tests passed!${NC}"
-    fi
+# Now exit with appropriate status (must pass all tests; zero soft passes)
+if [ $FAILED -eq 0 ] && [ $PASSED -eq $TOTAL ] && [ $TOTAL -gt 0 ]; then
+    echo -e "${GREEN}All $PASSED/$TOTAL tests passed!${NC}"
     exit 0
 else
-    echo -e "${RED}Some tests failed (but timing chart was generated)${NC}"
+    echo -e "${RED}Tests failed ($PASSED/$TOTAL passed, $FAILED failed, $RATE_LIMITED rate limited)${NC}"
     exit 1
 fi

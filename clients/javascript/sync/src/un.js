@@ -241,6 +241,41 @@ class CredentialsError extends Error {
   }
 }
 
+class SudoChallengeError extends Error {
+  constructor(message, challengeId = '') {
+    super(message);
+    this.name = 'SudoChallengeError';
+    this.challengeId = challengeId;
+  }
+}
+
+function validatePathSegment(value, label = 'resource ID') {
+  if (typeof value !== 'string' || !value || value === '.' || value === '..') {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    const code = value.charCodeAt(i);
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#' || /\s/.test(ch) || code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+    }
+  }
+  return encodeURIComponent(value);
+}
+
+function writePrivateAtomic(targetPath, content) {
+  const rand = crypto.randomBytes(8).toString('hex');
+  const tmp = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${rand}.tmp`);
+  try {
+    fs.writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* ignore cleanup error */ }
+    throw err;
+  }
+}
+
 /**
  * Get ~/.unsandbox directory path, creating if necessary. [Node.js only]
  */
@@ -554,21 +589,32 @@ async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) 
 
     console.error('\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m');
 
-    // Prompt for OTP (Node.js only)
+    // Prompt for OTP (Node.js interactive TTY only)
     if (!IS_NODE) {
-      throw new Error('Sudo OTP challenge not supported in browser environment');
+      throw new SudoChallengeError('Sudo OTP challenge not supported in browser environment', challengeId);
+    }
+    if (!process.stdin || !process.stdin.isTTY) {
+      throw new SudoChallengeError('Sudo OTP confirmation required in a non-interactive environment', challengeId);
     }
 
-    const readline = require('readline');
+    const readline = await import('readline');
     const rl = readline.createInterface({
       input: process.stdin,
       output: process.stderr
     });
 
     const otp = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      rl.once('close', () => finish(''));
       rl.question('Enter OTP: ', (answer) => {
         rl.close();
-        resolve(answer.trim());
+        finish(answer.trim());
       });
     });
 
@@ -723,7 +769,7 @@ async function executeCode(language, code, publicKey, secretKey, opts = {}) {
 async function executeAsync(language, code, publicKey, secretKey, opts = {}) {
   const data = withOS({ language, code }, opts.os);
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const response = await makeRequest('POST', '/execute', publicKey, secretKey, data);
+  const response = await makeRequest('POST', '/execute/async', publicKey, secretKey, data);
   return response.job_id;
 }
 
@@ -734,7 +780,7 @@ async function executeAsync(language, code, publicKey, secretKey, opts = {}) {
  */
 async function getJob(jobId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/jobs/${jobId}`, publicKey, secretKey);
+  return makeRequest('GET', `/jobs/${validatePathSegment(jobId, 'jobId')}`, publicKey, secretKey);
 }
 
 /**
@@ -773,7 +819,7 @@ async function waitForJob(jobId, publicKey, secretKey) {
  */
 async function cancelJob(jobId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/jobs/${jobId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/jobs/${validatePathSegment(jobId, 'jobId')}`, publicKey, secretKey);
 }
 
 /**
@@ -895,15 +941,13 @@ function detectLanguage(filename) {
  */
 async function sessionSnapshot(sessionId, publicKey, secretKey, name, hot = false) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const data = {
-    session_id: sessionId,
-    hot,
-  };
+  const sid = validatePathSegment(sessionId, 'sessionId');
+  const data = { hot };
   if (name) {
     data.name = name;
   }
 
-  const response = await makeRequest('POST', '/snapshots', publicKey, secretKey, data);
+  const response = await makeRequest('POST', `/sessions/${sid}/snapshot`, publicKey, secretKey, data);
   return response.snapshot_id;
 }
 
@@ -914,15 +958,13 @@ async function sessionSnapshot(sessionId, publicKey, secretKey, name, hot = fals
  */
 async function serviceSnapshot(serviceId, publicKey, secretKey, name, hot = false) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const data = {
-    service_id: serviceId,
-    hot,
-  };
+  const sid = validatePathSegment(serviceId, 'serviceId');
+  const data = { hot };
   if (name) {
     data.name = name;
   }
 
-  const response = await makeRequest('POST', '/snapshots', publicKey, secretKey, data);
+  const response = await makeRequest('POST', `/services/${sid}/snapshot`, publicKey, secretKey, data);
   return response.snapshot_id;
 }
 
@@ -947,7 +989,7 @@ async function listSnapshots(publicKey, secretKey) {
  */
 async function getSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/snapshots/${snapshotId}`, publicKey, secretKey);
+  return makeRequest('GET', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
 }
 
 /**
@@ -957,7 +999,7 @@ async function getSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function restoreSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${snapshotId}/restore`, publicKey, secretKey, {});
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/restore`, publicKey, secretKey, {});
 }
 
 /**
@@ -967,7 +1009,7 @@ async function restoreSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function deleteSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('DELETE', `/snapshots/${snapshotId}`, publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
 }
 
 // ============================================================================
@@ -995,7 +1037,7 @@ async function listSessions(publicKey, secretKey) {
  */
 async function getSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/sessions/${sessionId}`, publicKey, secretKey);
+  return makeRequest('GET', `/sessions/${validatePathSegment(sessionId, 'sessionId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1038,7 +1080,7 @@ async function createSession(language, opts = {}, publicKey, secretKey) {
  */
 async function deleteSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/sessions/${sessionId}`, publicKey, secretKey);
+  return makeRequest('DELETE', `/sessions/${validatePathSegment(sessionId, 'sessionId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1051,7 +1093,7 @@ async function deleteSession(sessionId, publicKey, secretKey) {
  */
 async function freezeSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/freeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/freeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1064,7 +1106,7 @@ async function freezeSession(sessionId, publicKey, secretKey) {
  */
 async function unfreezeSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/unfreeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/unfreeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1078,7 +1120,7 @@ async function unfreezeSession(sessionId, publicKey, secretKey) {
  */
 async function boostSession(sessionId, vcpu = 2, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/boost`, publicKey, secretKey, { vcpu });
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/boost`, publicKey, secretKey, { vcpu });
 }
 
 /**
@@ -1091,7 +1133,7 @@ async function boostSession(sessionId, vcpu = 2, publicKey, secretKey) {
  */
 async function unboostSession(sessionId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/unboost`, publicKey, secretKey, {});
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/unboost`, publicKey, secretKey, {});
 }
 
 /**
@@ -1108,7 +1150,10 @@ async function unboostSession(sessionId, publicKey, secretKey) {
  */
 async function shellSession(sessionId, command, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/sessions/${sessionId}/shell`, publicKey, secretKey, { command });
+  return makeRequest('POST', `/sessions/${validatePathSegment(sessionId, 'sessionId')}/execute`, publicKey, secretKey, {
+    language: 'bash',
+    code: command,
+  });
 }
 
 // ============================================================================
@@ -1178,7 +1223,7 @@ async function createService(name, ports, bootstrap, opts = {}, publicKey, secre
  */
 async function getService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/services/${serviceId}`, publicKey, secretKey);
+  return makeRequest('GET', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1195,7 +1240,7 @@ async function updateService(serviceId, opts = {}, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const data = {};
   if (opts.vcpu) data.vcpu = opts.vcpu;
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, data);
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, data);
 }
 
 /**
@@ -1208,7 +1253,7 @@ async function updateService(serviceId, opts = {}, publicKey, secretKey) {
  */
 async function deleteService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('DELETE', `/services/${serviceId}`, publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1221,7 +1266,7 @@ async function deleteService(serviceId, publicKey, secretKey) {
  */
 async function freezeService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/freeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/freeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1234,7 +1279,7 @@ async function freezeService(serviceId, publicKey, secretKey) {
  */
 async function unfreezeService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/unfreeze`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unfreeze`, publicKey, secretKey, {});
 }
 
 /**
@@ -1247,7 +1292,7 @@ async function unfreezeService(serviceId, publicKey, secretKey) {
  */
 async function lockService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/lock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/lock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1260,7 +1305,7 @@ async function lockService(serviceId, publicKey, secretKey) {
  */
 async function unlockService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('POST', `/services/${serviceId}/unlock`, publicKey, secretKey, {});
+  return makeRequestWithSudo('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1276,7 +1321,7 @@ async function unlockService(serviceId, publicKey, secretKey) {
  */
 async function setUnfreezeOnDemand(serviceId, enabled, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, { unfreeze_on_demand: enabled });
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { unfreeze_on_demand: enabled });
 }
 
 /**
@@ -1292,7 +1337,7 @@ async function setUnfreezeOnDemand(serviceId, enabled, publicKey, secretKey) {
  */
 async function setShowFreezePage(serviceId, enabled, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, { show_freeze_page: enabled });
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { show_freeze_page: enabled });
 }
 
 /**
@@ -1306,7 +1351,7 @@ async function setShowFreezePage(serviceId, enabled, publicKey, secretKey) {
  */
 async function getServiceLogs(serviceId, all = false, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const path = all ? `/services/${serviceId}/logs?all=true` : `/services/${serviceId}/logs`;
+  const path = all ? `/services/${validatePathSegment(serviceId, 'serviceId')}/logs?all=true` : `/services/${validatePathSegment(serviceId, 'serviceId')}/logs`;
   return makeRequest('GET', path, publicKey, secretKey);
 }
 
@@ -1320,7 +1365,7 @@ async function getServiceLogs(serviceId, all = false, publicKey, secretKey) {
  */
 async function getServiceEnv(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/services/${serviceId}/env`, publicKey, secretKey);
+  return makeRequest('GET', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey);
 }
 
 /**
@@ -1343,7 +1388,7 @@ async function setServiceEnv(serviceId, env, publicKey, secretKey) {
       .join('\n');
   }
   // PUT /services/{id}/env takes a raw .env body as text/plain
-  return makeRequest('PUT', `/services/${serviceId}/env`, publicKey, secretKey, String(envContent));
+  return makeRequest('PUT', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey, String(envContent));
 }
 
 /**
@@ -1358,7 +1403,7 @@ async function setServiceEnv(serviceId, env, publicKey, secretKey) {
 async function deleteServiceEnv(serviceId, keys = null, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const data = keys ? { keys } : {};
-  return makeRequest('DELETE', `/services/${serviceId}/env`, publicKey, secretKey, data);
+  return makeRequest('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}/env`, publicKey, secretKey, data);
 }
 
 /**
@@ -1371,7 +1416,7 @@ async function deleteServiceEnv(serviceId, keys = null, publicKey, secretKey) {
  */
 async function exportServiceEnv(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${serviceId}/env/export`, publicKey, secretKey, {});
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/env/export`, publicKey, secretKey, {});
 }
 
 /**
@@ -1395,7 +1440,7 @@ async function redeployService(serviceId, bootstrap = null, inputFiles = null, p
     }
   }
   if (inputFiles && inputFiles.length > 0) data.input_files = inputFiles;
-  return makeRequest('POST', `/services/${serviceId}/redeploy`, publicKey, secretKey, data);
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/redeploy`, publicKey, secretKey, data);
 }
 
 /**
@@ -1410,7 +1455,7 @@ async function redeployService(serviceId, bootstrap = null, inputFiles = null, p
  */
 async function executeInService(serviceId, command, timeout = 30000, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const response = await makeRequest('POST', `/services/${serviceId}/execute`, publicKey, secretKey, {
+  const response = await makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/execute`, publicKey, secretKey, {
     command,
     timeout,
   });
@@ -1435,7 +1480,7 @@ async function executeInService(serviceId, command, timeout = 30000, publicKey, 
  */
 async function resizeService(serviceId, vcpu, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('PATCH', `/services/${serviceId}`, publicKey, secretKey, { vcpu });
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { vcpu });
 }
 
 // ============================================================================
@@ -1452,7 +1497,7 @@ async function resizeService(serviceId, vcpu, publicKey, secretKey) {
  */
 async function lockSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${snapshotId}/lock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/lock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1465,7 +1510,7 @@ async function lockSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function unlockSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('POST', `/snapshots/${snapshotId}/unlock`, publicKey, secretKey, {});
+  return makeRequestWithSudo('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1488,7 +1533,7 @@ async function cloneSnapshot(snapshotId, name, opts = {}, publicKey, secretKey) 
   if (opts.type) data.type = opts.type;
   if (opts.shell) data.shell = opts.shell;
   if (opts.ports) data.ports = opts.ports;
-  return makeRequest('POST', `/snapshots/${snapshotId}/clone`, publicKey, secretKey, data);
+  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/clone`, publicKey, secretKey, data);
 }
 
 // ============================================================================
@@ -1535,7 +1580,7 @@ async function imagePublish(sourceType, sourceId, options = {}) {
  */
 async function listImages(filterType, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const path = filterType ? `/images/${filterType}` : '/images';
+  const path = filterType ? `/images/${validatePathSegment(filterType, 'filterType')}` : '/images';
   const response = await makeRequest('GET', path, publicKey, secretKey);
   return response.images || [];
 }
@@ -1552,7 +1597,7 @@ async function listImages(filterType, publicKey, secretKey) {
  */
 async function getImage(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('GET', `/images/${imageId}`, publicKey, secretKey);
+  return makeRequest('GET', `/images/${validatePathSegment(imageId, 'imageId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1567,7 +1612,7 @@ async function getImage(imageId, publicKey, secretKey) {
  */
 async function deleteImage(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('DELETE', `/images/${imageId}`, publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/images/${validatePathSegment(imageId, 'imageId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1582,7 +1627,7 @@ async function deleteImage(imageId, publicKey, secretKey) {
  */
 async function lockImage(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${imageId}/lock`, publicKey, secretKey, {});
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/lock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1597,7 +1642,7 @@ async function lockImage(imageId, publicKey, secretKey) {
  */
 async function unlockImage(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequestWithSudo('POST', `/images/${imageId}/unlock`, publicKey, secretKey, {});
+  return makeRequestWithSudo('POST', `/images/${validatePathSegment(imageId, 'imageId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1613,7 +1658,7 @@ async function unlockImage(imageId, publicKey, secretKey) {
  */
 async function setImageVisibility(imageId, visibility, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${imageId}/visibility`, publicKey, secretKey, { visibility });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/visibility`, publicKey, secretKey, { visibility });
 }
 
 /**
@@ -1629,7 +1674,7 @@ async function setImageVisibility(imageId, visibility, publicKey, secretKey) {
  */
 async function grantImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${imageId}/grant`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/grant`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
 }
 
 /**
@@ -1645,7 +1690,7 @@ async function grantImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
  */
 async function revokeImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${imageId}/revoke`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/revoke`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
 }
 
 /**
@@ -1660,7 +1705,7 @@ async function revokeImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
  */
 async function listImageTrusted(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  const response = await makeRequest('GET', `/images/${imageId}/trusted`, publicKey, secretKey);
+  const response = await makeRequest('GET', `/images/${validatePathSegment(imageId, 'imageId')}/trusted`, publicKey, secretKey);
   return response.trusted || [];
 }
 
@@ -1677,7 +1722,7 @@ async function listImageTrusted(imageId, publicKey, secretKey) {
  */
 async function transferImage(imageId, toApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${imageId}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
 }
 
 /**
@@ -1709,7 +1754,7 @@ async function spawnFromImage(imageId, options = {}) {
   if (networkMode) data.network_mode = networkMode;
   if (vcpu) data.vcpu = vcpu;
 
-  return makeRequest('POST', `/images/${imageId}/spawn`, pk, sk, data);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/spawn`, pk, sk, data);
 }
 
 /**
@@ -1733,7 +1778,7 @@ async function cloneImage(imageId, options = {}) {
   if (name) data.name = name;
   if (description) data.description = description;
 
-  return makeRequest('POST', `/images/${imageId}/clone`, pk, sk, data);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/clone`, pk, sk, data);
 }
 
 // ============================================================================
@@ -1791,8 +1836,20 @@ let _lastError = null;
 // GET {PORTAL_BASE}/logs/{api|portal|pool/NODE|all}[/stream]. HMAC signs the path only.
 
 function logsPath(source, stream = false) {
-  const src = String(source || 'all').replace(/^\/+|\/+$/g, '') || 'all';
-  return `/logs/${src}${stream ? '/stream' : ''}`;
+  const raw = (source === null || source === undefined || source === '') ? 'all' : source;
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid log source: ${JSON.stringify(source)}`);
+  }
+  let normalized;
+  if (raw === 'all' || raw === 'api' || raw === 'portal') {
+    normalized = raw;
+  } else if (raw.startsWith('pool/')) {
+    const node = validatePathSegment(raw.slice(5), 'pool node');
+    normalized = `pool/${node}`;
+  } else {
+    throw new Error(`Invalid log source: ${JSON.stringify(source)}`);
+  }
+  return `/logs/${normalized}${stream ? '/stream' : ''}`;
 }
 
 function logsQuery(params) {
@@ -2059,6 +2116,7 @@ export {
   image,
   // Errors
   CredentialsError,
+  SudoChallengeError,
   // CLI
   cliMain,
   // Vault (browser only)
@@ -2144,6 +2202,7 @@ export default {
   image,
   // Errors
   CredentialsError,
+  SudoChallengeError,
   // CLI
   cliMain,
   // Vault (browser only)
@@ -2749,9 +2808,11 @@ async function handleService(opts) {
   // Get service logs
   if (opts.logs) {
     const logs = await getServiceLogs(opts.logs, true, pk, sk);
-    if (logs.logs) {
+    if (logs.log !== undefined) {
+      console.log(logs.log);
+    } else if (logs.logs !== undefined) {
       console.log(logs.logs);
-    } else if (logs.stdout) {
+    } else if (logs.stdout !== undefined) {
       console.log(logs.stdout);
     } else {
       console.log(JSON.stringify(logs, null, 2));
@@ -2762,9 +2823,11 @@ async function handleService(opts) {
   // Get service tail
   if (opts.tail) {
     const logs = await getServiceLogs(opts.tail, false, pk, sk);
-    if (logs.logs) {
+    if (logs.log !== undefined) {
+      console.log(logs.log);
+    } else if (logs.logs !== undefined) {
       console.log(logs.logs);
-    } else if (logs.stdout) {
+    } else if (logs.stdout !== undefined) {
       console.log(logs.stdout);
     } else {
       console.log(JSON.stringify(logs, null, 2));
@@ -2932,7 +2995,7 @@ async function handleSnapshot(opts) {
   if (opts.info) {
     // Use GET /snapshots/{id} - need to add this function or use makeRequest directly
     const [resolvedPk, resolvedSk] = resolveCredentials(pk, sk);
-    const snapshot = await makeRequest('GET', `/snapshots/${opts.info}`, resolvedPk, resolvedSk);
+    const snapshot = await makeRequest('GET', `/snapshots/${validatePathSegment(opts.info, 'snapshotId')}`, resolvedPk, resolvedSk);
     console.log(JSON.stringify(snapshot, null, 2));
     return;
   }
@@ -3195,10 +3258,7 @@ function rewriteAccountsCsv(csvPath, publicKey, newSecret) {
     }
   }
   if (!changed) return false;
-  const tmp = path.join(path.dirname(csvPath), `.${path.basename(csvPath)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, lines.join('\n'), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, csvPath);
+  writePrivateAtomic(csvPath, lines.join('\n'));
   return true;
 }
 
@@ -3267,7 +3327,15 @@ async function handleKeyRotate(opts) {
         const readline = await import('readline');
         const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
         const otp = await new Promise((resolve) => {
-          rl.question('Code: ', (answer) => { rl.close(); resolve(answer.trim()); });
+          let settled = false;
+          const finish = (val) => {
+            if (!settled) {
+              settled = true;
+              resolve(val);
+            }
+          };
+          rl.once('close', () => finish(''));
+          rl.question('Code: ', (answer) => { rl.close(); finish(answer.trim()); });
         });
         if (!otp) {
           console.error('Error: cancelled');
@@ -3276,8 +3344,8 @@ async function handleKeyRotate(opts) {
         resp = await post(otp, challenge);
       } else {
         fs.mkdirSync(unsandboxDir, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(challengeFile, challenge, { mode: 0o600 });
-        fs.chmodSync(challengeFile, 0o600);
+        fs.chmodSync(unsandboxDir, 0o700);
+        writePrivateAtomic(challengeFile, challenge);
         console.log('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE');
         return;
       }
@@ -3291,9 +3359,17 @@ async function handleKeyRotate(opts) {
     process.exit(4);
   }
 
-  const csvPath = credentialsCsvPath(opts);
-  if (csvPath && rewriteAccountsCsv(csvPath, pk, newSecret)) {
-    console.log(`Secret rotated. Updated ${csvPath} (public key ${pk}).`);
+  let updatedPath = null;
+  try {
+    const csvPath = credentialsCsvPath(opts);
+    if (csvPath && rewriteAccountsCsv(csvPath, pk, newSecret)) {
+      updatedPath = csvPath;
+    }
+  } catch (err) {
+    console.error(`Warning: failed to update accounts.csv: ${err.message}`);
+  }
+  if (updatedPath) {
+    console.log(`Secret rotated. Updated ${updatedPath} (public key ${pk}).`);
   } else {
     console.log(`New secret (shown once, store it now): ${newSecret}`);
     console.log('Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.');

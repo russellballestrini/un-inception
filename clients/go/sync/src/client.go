@@ -61,13 +61,13 @@ func toExecuteResult(raw map[string]interface{}) *ExecuteResult {
 }
 
 // Execute runs code synchronously (blocks until completion).
-func (c *Client) Execute(_ context.Context, language, code string) (*ExecuteResult, error) {
-	return c.ExecuteWithOpts(context.Background(), language, code, "")
+func (c *Client) Execute(ctx context.Context, language, code string) (*ExecuteResult, error) {
+	return c.ExecuteWithOpts(ctx, language, code, "")
 }
 
 // ExecuteWithOpts runs code with optional network mode.
-func (c *Client) ExecuteWithOpts(_ context.Context, language, code, networkMode string) (*ExecuteResult, error) {
-	// Use the low-level makeRequest to support network_mode
+func (c *Client) ExecuteWithOpts(ctx context.Context, language, code, networkMode string) (*ExecuteResult, error) {
+	// Use the low-level makeRequestContext to support network_mode and ctx cancellation
 	data := map[string]interface{}{
 		"language": language,
 		"code":     code,
@@ -76,16 +76,16 @@ func (c *Client) ExecuteWithOpts(_ context.Context, language, code, networkMode 
 		data["network_mode"] = networkMode
 	}
 
-	resp, err := makeRequest("POST", "/execute", c.Creds, data)
+	resp, err := makeRequestContext(ctx, "POST", "/execute", c.Creds, data)
 	if err != nil {
 		return nil, err
 	}
 
 	result := toExecuteResult(resp)
 
-	// Poll if job is not terminal
-	if result.JobID != "" && result.Status != "completed" && result.Status != "failed" {
-		polled, err := WaitForJob(c.Creds, result.JobID)
+	// Poll only if the server explicitly returned an in-progress async job status
+	if result.JobID != "" && (result.Status == "pending" || result.Status == "running") {
+		polled, err := WaitForJobContext(ctx, c.Creds, result.JobID)
 		if err != nil {
 			return nil, err
 		}
@@ -96,8 +96,8 @@ func (c *Client) ExecuteWithOpts(_ context.Context, language, code, networkMode 
 }
 
 // WaitForJobResult polls a job until completion.
-func (c *Client) WaitForJobResult(_ context.Context, jobID string) (*ExecuteResult, error) {
-	raw, err := WaitForJob(c.Creds, jobID)
+func (c *Client) WaitForJobResult(ctx context.Context, jobID string) (*ExecuteResult, error) {
+	raw, err := WaitForJobContext(ctx, c.Creds, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -112,15 +112,16 @@ type SessionResult struct {
 }
 
 // CreateSession creates a new execution session.
-func (c *Client) CreateSession(_ context.Context, language, networkMode string) (*SessionResult, error) {
-	opts := &SessionOptions{
-		Shell: language,
+func (c *Client) CreateSession(ctx context.Context, language, networkMode string) (*SessionResult, error) {
+	data := make(map[string]interface{})
+	if language != "" {
+		data["shell"] = language
 	}
 	if networkMode != "" {
-		opts.NetworkMode = networkMode
+		data["network_mode"] = networkMode
 	}
 
-	raw, err := CreateSession(c.Creds, opts)
+	raw, err := makeRequestContext(ctx, "POST", "/sessions", c.Creds, data)
 	if err != nil {
 		return nil, err
 	}
@@ -139,17 +140,25 @@ func (c *Client) CreateSession(_ context.Context, language, networkMode string) 
 }
 
 // ShellExec runs a command in an existing session.
-func (c *Client) ShellExec(_ context.Context, sessionID, command string) (*ExecuteResult, error) {
-	raw, err := ShellSession(c.Creds, sessionID, command)
+func (c *Client) ShellExec(ctx context.Context, sessionID, command string) (*ExecuteResult, error) {
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	data := map[string]interface{}{
+		"language": "bash",
+		"code":     command,
+	}
+	raw, err := makeRequestContext(ctx, "POST", fmt.Sprintf("/sessions/%s/execute", id), c.Creds, data)
 	if err != nil {
 		return nil, err
 	}
 
 	result := toExecuteResult(raw)
 
-	// Poll if async
-	if result.JobID != "" && result.Status != "completed" && result.Status != "failed" {
-		polled, err := WaitForJob(c.Creds, result.JobID)
+	// Poll only if async
+	if result.JobID != "" && (result.Status == "pending" || result.Status == "running") {
+		polled, err := WaitForJobContext(ctx, c.Creds, result.JobID)
 		if err != nil {
 			return nil, err
 		}
@@ -160,26 +169,63 @@ func (c *Client) ShellExec(_ context.Context, sessionID, command string) (*Execu
 }
 
 // DestroySession deletes a session.
-func (c *Client) DestroySession(_ context.Context, sessionID string) error {
-	_, err := DeleteSession(c.Creds, sessionID)
+func (c *Client) DestroySession(ctx context.Context, sessionID string) error {
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return err
+	}
+	_, err = makeRequestContext(ctx, "DELETE", fmt.Sprintf("/sessions/%s", id), c.Creds, nil)
 	return err
 }
 
 // Sessions returns all active sessions.
-func (c *Client) Sessions(_ context.Context) ([]map[string]interface{}, error) {
-	return ListSessions(c.Creds)
+func (c *Client) Sessions(ctx context.Context) ([]map[string]interface{}, error) {
+	response, err := makeRequestContext(ctx, "GET", "/sessions", c.Creds, nil)
+	if err != nil {
+		return nil, err
+	}
+	if sessions, ok := response["sessions"].([]interface{}); ok {
+		result := make([]map[string]interface{}, len(sessions))
+		for i, session := range sessions {
+			if m, ok := session.(map[string]interface{}); ok {
+				result[i] = m
+			}
+		}
+		return result, nil
+	}
+	return []map[string]interface{}{}, nil
 }
 
 // Services returns all services.
-func (c *Client) Services(_ context.Context) ([]map[string]interface{}, error) {
-	return ListServices(c.Creds)
+func (c *Client) Services(ctx context.Context) ([]map[string]interface{}, error) {
+	response, err := makeRequestContext(ctx, "GET", "/services", c.Creds, nil)
+	if err != nil {
+		return nil, err
+	}
+	if services, ok := response["services"].([]interface{}); ok {
+		result := make([]map[string]interface{}, len(services))
+		for i, service := range services {
+			if m, ok := service.(map[string]interface{}); ok {
+				result[i] = m
+			}
+		}
+		return result, nil
+	}
+	return []map[string]interface{}{}, nil
 }
 
 // ServiceLogs retrieves logs for a service.
-func (c *Client) ServiceLogs(_ context.Context, serviceID string) (string, error) {
-	raw, err := GetServiceLogs(c.Creds, serviceID, false)
+func (c *Client) ServiceLogs(ctx context.Context, serviceID string) (string, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
 	if err != nil {
 		return "", err
+	}
+	raw, err := makeRequestContext(ctx, "GET", fmt.Sprintf("/services/%s/logs", id), c.Creds, nil)
+	if err != nil {
+		return "", err
+	}
+	if v, ok := raw["log"].(string); ok {
+		return v, nil
 	}
 	if v, ok := raw["logs"].(string); ok {
 		return v, nil
@@ -188,13 +234,16 @@ func (c *Client) ServiceLogs(_ context.Context, serviceID string) (string, error
 }
 
 // CheckKeys verifies credentials are valid and returns key info.
-func (c *Client) CheckKeys(_ context.Context) (map[string]interface{}, error) {
-	return ValidateKeys(c.Creds)
+func (c *Client) CheckKeys(ctx context.Context) (map[string]interface{}, error) {
+	return makeRequestContext(ctx, "POST", "/keys/validate", c.Creds, nil)
 }
 
 // InjectDirectory uploads a local directory to a session as a tarball.
 // This is a higher-level operation that creates a tar.gz, base64-chunks it,
 // and streams it into the session via shell commands.
-func (c *Client) InjectDirectory(_ context.Context, sessionID, localDir, remoteDir string) error {
-	return fmt.Errorf("InjectDirectory not implemented in SDK client — use orchestra's upload package")
+func (c *Client) InjectDirectory(ctx context.Context, sessionID, localDir, remoteDir string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("InjectDirectory not implemented in SDK client; use orchestra's upload package")
 }

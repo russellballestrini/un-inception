@@ -38,10 +38,10 @@ for SDK in un.py un.js un.rb un.go un.php; do
     # Create simple test for this language
     TEST_CODE="print('example validation passed')" # Python syntax
 
-    RESULT=$(curl -s -X POST https://api.unsandbox.com/execute \
-      -H "Authorization: Bearer ${UNSANDBOX_API_KEY}" \
-      -H "Content-Type: application/json" \
-      -d "{\"language\": \"$LANG\", \"code\": \"$TEST_CODE\"}" \
+    RESULT=$(printf 'header = "Authorization: Bearer %s"\n' "${UNSANDBOX_API_KEY}" \
+      | curl -s -K - -X POST https://api.unsandbox.com/execute \
+        -H "Content-Type: application/json" \
+        -d "{\"language\": \"$LANG\", \"code\": \"$TEST_CODE\"}" \
       | jq -r '.stdout' 2>/dev/null || echo "FAILED")
 
     if [[ "$RESULT" == *"passed"* ]]; then
@@ -66,4 +66,4 @@ cat > science-results.xml << EOF
 EOF
 
 echo "Science job complete: $PASSED passed, $FAILED failed"
-[ $FAILED -eq 0 ] && exit 0 || exit 0  # allow_failure: true
+[ $FAILED -eq 0 ] && exit 0 || exit 1

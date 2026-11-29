@@ -19,10 +19,12 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from urllib.parse import quote
 
 try:
     import requests
@@ -142,6 +144,33 @@ def _resolve_credentials(
         "  4. ~/.unsandbox/accounts.csv\n"
         "  5. ./accounts.csv"
     )
+
+
+def _validate_path_segment(value: str, label: str = "resource ID") -> str:
+    """Validate a single URL path segment and return its percent-encoded form."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    for ch in value:
+        if ch in "/\\?#" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValueError(f"Invalid {label}: {value!r}")
+    return quote(value, safe="")
+
+
+def _write_private_atomic(target: Path, content: str) -> None:
+    """Atomically write content to target via an exclusive 0600 random temp file."""
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _sign_request(
@@ -462,7 +491,7 @@ def get_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/jobs/{job_id}", public_key, secret_key)
+    return _make_request("GET", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 def wait_for_job(
@@ -539,7 +568,7 @@ def cancel_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("DELETE", f"/jobs/{job_id}", public_key, secret_key)
+    return _make_request("DELETE", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 def list_jobs(
@@ -710,7 +739,7 @@ def session_snapshot(
     if name:
         data["name"] = name
 
-    response = _make_request("POST", f"/sessions/{session_id}/snapshot", public_key, secret_key, data)
+    response = _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -744,7 +773,7 @@ def service_snapshot(
     if name:
         data["name"] = name
 
-    response = _make_request("POST", f"/services/{service_id}/snapshot", public_key, secret_key, data)
+    response = _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -802,7 +831,7 @@ def get_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return _make_request("GET", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 def restore_snapshot(
@@ -827,7 +856,7 @@ def restore_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/snapshots/{snapshot_id}/restore", public_key, secret_key, {})
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/restore", public_key, secret_key, {})
 
 
 def delete_snapshot(
@@ -852,7 +881,7 @@ def delete_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 # =============================================================================
@@ -906,7 +935,7 @@ def get_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/sessions/{session_id}", public_key, secret_key)
+    return _make_request("GET", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 def create_session(
@@ -982,7 +1011,7 @@ def delete_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("DELETE", f"/sessions/{session_id}", public_key, secret_key)
+    return _make_request("DELETE", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 def freeze_session(
@@ -1007,7 +1036,7 @@ def freeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/freeze", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/freeze", public_key, secret_key, {})
 
 
 def unfreeze_session(
@@ -1032,7 +1061,7 @@ def unfreeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/unfreeze", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unfreeze", public_key, secret_key, {})
 
 
 def boost_session(
@@ -1057,7 +1086,7 @@ def boost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/boost", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/boost", public_key, secret_key, {})
 
 
 def unboost_session(
@@ -1082,7 +1111,7 @@ def unboost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/unboost", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unboost", public_key, secret_key, {})
 
 
 def shell_session(
@@ -1114,7 +1143,7 @@ def shell_session(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "POST",
-        f"/sessions/{session_id}/shell",
+        f"/sessions/{_validate_path_segment(session_id, 'session_id')}/shell",
         public_key,
         secret_key,
         {"command": command},
@@ -1243,7 +1272,7 @@ def get_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/services/{service_id}", public_key, secret_key)
+    return _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 def update_service(
@@ -1277,7 +1306,7 @@ def update_service(
         data["vcpu"] = vcpu
     data.update(kwargs)
 
-    return _make_request("PATCH", f"/services/{service_id}", public_key, secret_key, data)
+    return _make_request("PATCH", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key, data)
 
 
 def delete_service(
@@ -1302,7 +1331,7 @@ def delete_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/services/{service_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 def freeze_service(
@@ -1327,7 +1356,7 @@ def freeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/freeze", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/freeze", public_key, secret_key, {})
 
 
 def unfreeze_service(
@@ -1352,7 +1381,7 @@ def unfreeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/unfreeze", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unfreeze", public_key, secret_key, {})
 
 
 def lock_service(
@@ -1377,7 +1406,7 @@ def lock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_service(
@@ -1402,7 +1431,7 @@ def unlock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/services/{service_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unlock", public_key, secret_key, {})
 
 
 def update_service_domains(
@@ -1426,7 +1455,7 @@ def update_service_domains(
         Response dict with updated domains
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("PUT", f"/services/{service_id}/domains", public_key, secret_key, {action: domains})
+    return _make_request("PUT", f"/services/{_validate_path_segment(service_id, 'service_id')}/domains", public_key, secret_key, {action: domains})
 
 
 def set_unfreeze_on_demand(
@@ -1458,7 +1487,7 @@ def set_unfreeze_on_demand(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"unfreeze_on_demand": enabled},
@@ -1494,7 +1523,7 @@ def set_show_freeze_page(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"show_freeze_page": enabled},
@@ -1525,7 +1554,7 @@ def get_service_logs(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/logs"
+    path = f"/services/{_validate_path_segment(service_id, 'service_id')}/logs"
     if all_logs:
         path += "?all=true"
     return _make_request("GET", path, public_key, secret_key)
@@ -1556,7 +1585,7 @@ def get_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/services/{service_id}/env", public_key, secret_key)
+    return _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}/env", public_key, secret_key)
 
 
 def set_service_env(
@@ -1589,7 +1618,7 @@ def set_service_env(
     # PUT /services/{id}/env takes JSON {"env": {KEY: value, ...}}
     return _make_request(
         "PUT",
-        f"/services/{service_id}/env",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/env",
         public_key,
         secret_key,
         {"env": dict(env_dict)},
@@ -1603,11 +1632,13 @@ def delete_service_env(
     secret_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Delete environment vault or specific keys from a service.
+    Delete environment vault for a service.
 
     Args:
         service_id: Service ID to delete env from
-        keys: Optional list of specific keys to delete; if None, deletes entire vault
+        keys: Individual key deletion is not supported by DELETE /services/:id/env;
+            passing a non-None value raises NotImplementedError to prevent accidental
+            full-vault deletion.
         public_key: Optional API key
         secret_key: Optional API secret
 
@@ -1615,13 +1646,19 @@ def delete_service_env(
         Response dict with deletion confirmation
 
     Raises:
+        NotImplementedError: When keys is not None
+        ValueError: Invalid service_id or response format
         requests.RequestException: Network errors
-        ValueError: Invalid response format
         CredentialsError: Missing credentials
     """
+    if keys is not None:
+        raise NotImplementedError(
+            "Deleting individual keys is not supported by DELETE /services/:id/env; "
+            "export with export_service_env, edit locally, and call set_service_env"
+        )
+    sid = _validate_path_segment(service_id, "service_id")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/env"
-    # If specific keys provided, could add as query params (API dependent)
+    path = f"/services/{sid}/env"
     return _make_request("DELETE", path, public_key, secret_key)
 
 
@@ -1650,7 +1687,7 @@ def export_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/env/export", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/env/export", public_key, secret_key, {})
 
 
 def redeploy_service(
@@ -1690,7 +1727,7 @@ def redeploy_service(
     if input_files:
         data["input_files"] = input_files
 
-    return _make_request("POST", f"/services/{service_id}/redeploy", public_key, secret_key, data)
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/redeploy", public_key, secret_key, data)
 
 
 def execute_in_service(
@@ -1723,7 +1760,7 @@ def execute_in_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "POST",
-        f"/services/{service_id}/execute",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/execute",
         public_key,
         secret_key,
         {"command": command, "timeout": timeout},
@@ -1756,7 +1793,7 @@ def resize_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"vcpu": vcpu},
@@ -1790,7 +1827,7 @@ def lock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/snapshots/{snapshot_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_snapshot(
@@ -1815,7 +1852,7 @@ def unlock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/snapshots/{snapshot_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/unlock", public_key, secret_key, {})
 
 
 def clone_snapshot(
@@ -1856,7 +1893,7 @@ def clone_snapshot(
     if ports:
         data["ports"] = ports
 
-    return _make_request("POST", f"/snapshots/{snapshot_id}/clone", public_key, secret_key, data)
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -1935,7 +1972,7 @@ def list_images(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     endpoint = "/images"
     if filter_type:
-        endpoint = f"/images/{filter_type}"
+        endpoint = f"/images/{_validate_path_segment(filter_type, 'filter_type')}"
     return _make_request("GET", endpoint, public_key, secret_key)
 
 
@@ -1960,7 +1997,7 @@ def get_image(
         - trusted_keys, created_at
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/images/{image_id}", public_key, secret_key)
+    return _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 def delete_image(
@@ -1982,7 +2019,7 @@ def delete_image(
         Response dict with deletion confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/images/{image_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 def lock_image(
@@ -2002,7 +2039,7 @@ def lock_image(
         Response dict with lock status
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_image(
@@ -2022,7 +2059,7 @@ def unlock_image(
         Response dict with unlock confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/images/{image_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/unlock", public_key, secret_key, {})
 
 
 def set_image_visibility(
@@ -2047,7 +2084,7 @@ def set_image_visibility(
         Response dict with updated image info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/visibility", public_key, secret_key, {"visibility": visibility})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/visibility", public_key, secret_key, {"visibility": visibility})
 
 
 def grant_image_access(
@@ -2071,7 +2108,7 @@ def grant_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 def revoke_image_access(
@@ -2093,7 +2130,7 @@ def revoke_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 def list_image_trusted(
@@ -2114,7 +2151,7 @@ def list_image_trusted(
         - trusted_keys: List of API public keys with access
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/images/{image_id}/trusted", public_key, secret_key)
+    return _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}/trusted", public_key, secret_key)
 
 
 def transfer_image(
@@ -2138,7 +2175,7 @@ def transfer_image(
         Response dict with updated owner info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
 
 
 def spawn_from_image(
@@ -2179,7 +2216,7 @@ def spawn_from_image(
         data["ports"] = ports
     if bootstrap:
         data["bootstrap"] = bootstrap
-    return _make_request("POST", f"/images/{image_id}/spawn", public_key, secret_key, data)
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/spawn", public_key, secret_key, data)
 
 
 def clone_image(
@@ -2214,7 +2251,7 @@ def clone_image(
         data["name"] = name
     if description:
         data["description"] = description
-    return _make_request("POST", f"/images/{image_id}/clone", public_key, secret_key, data)
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -2329,8 +2366,17 @@ PORTAL_BASE = (os.environ.get("UNSANDBOX_PORTAL_URL") or "https://unsandbox.com"
 
 
 def _logs_path(source: str, stream: bool = False) -> str:
-    source = (source or "all").strip("/") or "all"
-    return f"/logs/{source}" + ("/stream" if stream else "")
+    raw = "all" if (source is None or source == "") else source
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid log source: {source!r}")
+    if raw in ("all", "api", "portal"):
+        normalized = raw
+    elif raw.startswith("pool/"):
+        node = _validate_path_segment(raw[5:], "pool node")
+        normalized = f"pool/{node}"
+    else:
+        raise ValueError(f"Invalid log source: {source!r}")
+    return f"/logs/{normalized}" + ("/stream" if stream else "")
 
 
 def _logs_query(**params) -> str:
@@ -3651,12 +3697,7 @@ def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
             break
     if not changed:
         return False
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(lines))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _write_private_atomic(path, "\n".join(lines))
     return True
 
 
@@ -3719,10 +3760,8 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
                 resp = post(otp, challenge)
             else:
                 unsandbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(challenge_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(challenge)
-                os.chmod(challenge_file, 0o600)
+                os.chmod(unsandbox_dir, 0o700)
+                _write_private_atomic(challenge_file, challenge)
                 print("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 return
 
@@ -3733,9 +3772,16 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
         print("Error: API returned no secret", file=sys.stderr)
         sys.exit(4)
 
-    csv_path = _credentials_csv_path(args)
-    if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
-        print(f"Secret rotated. Updated {csv_path} (public key {public_key}).")
+    updated_path = None
+    try:
+        csv_path = _credentials_csv_path(args)
+        if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
+            updated_path = csv_path
+    except Exception as exc:
+        print(f"Warning: failed to update accounts.csv: {exc}", file=sys.stderr)
+
+    if updated_path:
+        print(f"Secret rotated. Updated {updated_path} (public key {public_key}).")
     else:
         print(f"New secret (shown once, store it now): {new_secret}")
         print("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.")
