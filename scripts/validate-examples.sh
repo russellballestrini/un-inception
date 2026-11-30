@@ -406,18 +406,19 @@ validate_example() {
             debug "Built input_files with $(echo "$input_files_json" | jq 'length' 2>/dev/null || echo '?') files"
         fi
 
-        # Build JSON body with credentials and optional input_files. Our secret
-        # reaches jq through its environment, never its argv.
+        # Build compact JSON body with credentials and optional input_files.
+        # Pass large input_files via stdin (avoids MAX_ARG_STRLEN "Argument list
+        # too long") and our secret via env (never argv). Use -c + --data-binary
+        # so curl sends the exact bytes signed by generate_hmac_signature.
         local body
         if [[ -n "$input_files_json" && "$input_files_json" != "[]" ]]; then
-            body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -n \
+            body=$(printf '%s' "$input_files_json" | UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -c \
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
-                --argjson input_files "$input_files_json" \
-                '{language: $lang, code: $code, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: $input_files}')
+                '{language: $lang, code: $code, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
         else
-            body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -n \
+            body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -cn \
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
@@ -442,13 +443,13 @@ validate_example() {
             signature=$(generate_hmac_signature "POST" "/execute" "$body" "$timestamp")
 
             debug "Executing $example_file ($api_lang) via API (attempt $((attempt + 1))/$max_retries)"
-            http_code=$(echo "$body" | curl -sS -o "$resp_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
+            http_code=$(printf '%s' "$body" | curl -sS -o "$resp_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
                 -H "Authorization: Bearer ${UNSANDBOX_PUBLIC_KEY}" \
                 -H "X-Timestamp: ${timestamp}" \
                 -H "X-Signature: ${signature}" \
                 -H "Content-Type: application/json" \
                 --max-time "$TIMEOUT_SECONDS" \
-                --data @- \
+                --data-binary @- \
                 2>"$err_file")
             curl_exit=$?
 
