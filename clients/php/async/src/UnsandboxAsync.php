@@ -154,6 +154,7 @@ class UnsandboxAsync {
     private ?string $defaultPublicKey = null;
     private ?string $defaultSecretKey = null;
     private int $accountIndex = 0;
+    private bool $accountIndexExplicit = false;
 
     /**
      * Create a new UnsandboxAsync client.
@@ -278,8 +279,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to job response array
      */
     public function getJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $jid = self::validatePathSegment($jobId, 'jobId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/jobs/{$jobId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/jobs/{$jid}", $publicKey, $secretKey);
     }
 
     /**
@@ -347,8 +349,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with cancellation confirmation
      */
     public function cancelJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $jid = self::validatePathSegment($jobId, 'jobId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/jobs/{$jobId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/jobs/{$jid}", $publicKey, $secretKey);
     }
 
     /**
@@ -486,8 +489,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with restored resource info
      */
     public function restoreSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/restore", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/restore", $publicKey, $secretKey, []);
     }
 
     /**
@@ -499,8 +503,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with deletion confirmation
      */
     public function deleteSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/snapshots/{$snapshotId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/snapshots/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -512,8 +517,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with lock confirmation
      */
     public function lockSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/lock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/lock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -525,8 +531,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with unlock confirmation
      */
     public function unlockSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -546,6 +553,7 @@ class UnsandboxAsync {
         ?string $secretKey = null,
         array $opts = []
     ): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
         $data = [];
@@ -562,7 +570,7 @@ class UnsandboxAsync {
             $data['ports'] = $opts['ports'];
         }
 
-        return $this->makeRequest('POST', "/snapshots/{$snapshotId}/clone", $publicKey, $secretKey, $data);
+        return $this->makeRequest('POST', "/snapshots/{$sid}/clone", $publicKey, $secretKey, $data);
     }
 
     // =========================================================================
@@ -592,8 +600,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to session details
      */
     public function getSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/sessions/{$sessionId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/sessions/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -649,8 +658,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with deletion confirmation
      */
     public function deleteSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/sessions/{$sessionId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/sessions/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -662,8 +672,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with freeze confirmation
      */
     public function freezeSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/freeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/freeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -675,8 +686,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with unfreeze confirmation
      */
     public function unfreezeSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/unfreeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/unfreeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -694,8 +706,9 @@ class UnsandboxAsync {
         ?string $secretKey = null,
         int $vcpu = 2
     ): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/boost", $publicKey, $secretKey, ['vcpu' => $vcpu]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/boost", $publicKey, $secretKey, ['vcpu' => $vcpu]);
     }
 
     /**
@@ -707,8 +720,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with unboost confirmation
      */
     public function unboostSession(string $sessionId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/unboost", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/sessions/{$sid}/unboost", $publicKey, $secretKey, []);
     }
 
     /**
@@ -728,8 +742,9 @@ class UnsandboxAsync {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): PromiseInterface {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sessionId}/shell", $publicKey, $secretKey, ['command' => $command]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/shell", $publicKey, $secretKey, ['command' => $command]);
     }
 
     // =========================================================================
@@ -820,8 +835,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to service details
      */
     public function getService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/services/{$serviceId}", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/services/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -839,8 +855,9 @@ class UnsandboxAsync {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, $opts);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, $opts);
     }
 
     /**
@@ -852,8 +869,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with deletion confirmation
      */
     public function deleteService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/services/{$serviceId}", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/services/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -865,8 +883,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with freeze confirmation
      */
     public function freezeService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/freeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/freeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -878,8 +897,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with unfreeze confirmation
      */
     public function unfreezeService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/unfreeze", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/unfreeze", $publicKey, $secretKey, []);
     }
 
     /**
@@ -891,8 +911,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with lock confirmation
      */
     public function lockService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/lock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/lock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -904,8 +925,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with unlock confirmation
      */
     public function unlockService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -918,8 +940,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with update confirmation
      */
     public function setUnfreezeOnDemand(string $serviceId, bool $enabled, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, ['unfreeze_on_demand' => $enabled]);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['unfreeze_on_demand' => $enabled]);
     }
 
     /**
@@ -932,8 +955,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with update confirmation
      */
     public function setShowFreezePage(string $serviceId, bool $enabled, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('PATCH', "/services/{$serviceId}", $publicKey, $secretKey, ['show_freeze_page' => $enabled]);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['show_freeze_page' => $enabled]);
     }
 
     /**
@@ -951,8 +975,9 @@ class UnsandboxAsync {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        $path = "/services/{$serviceId}/logs" . ($all ? '?all=true' : '');
+        $path = "/services/{$sid}/logs" . ($all ? '?all=true' : '');
         return $this->makeRequest('GET', $path, $publicKey, $secretKey);
     }
 
@@ -965,8 +990,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with vault status (has_vault, count, updated_at)
      */
     public function getServiceEnv(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('GET', "/services/{$serviceId}/env", $publicKey, $secretKey);
+        return $this->makeRequest('GET', "/services/{$sid}/env", $publicKey, $secretKey);
     }
 
     /**
@@ -984,18 +1010,22 @@ class UnsandboxAsync {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequestRaw('PUT', "/services/{$serviceId}/env", $publicKey, $secretKey, $env, 'text/plain');
+        return $this->makeRequestRaw('PUT', "/services/{$sid}/env", $publicKey, $secretKey, $env, 'text/plain');
     }
 
     /**
      * Delete environment vault for a service.
      *
      * @param string $serviceId Service ID
-     * @param array|null $keys Optional specific keys to delete; if null, deletes entire vault
+     * @param array|null $keys Individual key deletion is not supported by DELETE /services/:id/env;
+     *                         passing a non-null value throws InvalidArgumentException to prevent
+     *                         accidental full-vault deletion.
      * @param string|null $publicKey Optional API key
      * @param string|null $secretKey Optional API secret
      * @return PromiseInterface Resolves to response array with deletion confirmation
+     * @throws \InvalidArgumentException When $keys is non-null or $serviceId is invalid
      */
     public function deleteServiceEnv(
         string $serviceId,
@@ -1003,8 +1033,15 @@ class UnsandboxAsync {
         ?string $publicKey = null,
         ?string $secretKey = null
     ): PromiseInterface {
+        if ($keys !== null) {
+            throw new \InvalidArgumentException(
+                'Deleting individual keys is not supported by DELETE /services/:id/env; ' .
+                'export with exportServiceEnv, edit locally, and call setServiceEnv'
+            );
+        }
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/services/{$serviceId}/env", $publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/services/{$sid}/env", $publicKey, $secretKey);
     }
 
     /**
@@ -1016,8 +1053,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with env content
      */
     public function exportServiceEnv(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/env/export", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/env/export", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1029,8 +1067,9 @@ class UnsandboxAsync {
      * @return PromiseInterface Resolves to response array with redeploy confirmation
      */
     public function redeployService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$serviceId}/redeploy", $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', "/services/{$sid}/redeploy", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1050,9 +1089,10 @@ class UnsandboxAsync {
         ?string $secretKey = null,
         int $timeout = 30000
     ): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        return $this->makeRequest('POST', "/services/{$serviceId}/execute", $publicKey, $secretKey, [
+        return $this->makeRequest('POST', "/services/{$sid}/execute", $publicKey, $secretKey, [
             'command' => $command,
             'timeout' => $timeout,
         ])->then(function (array $response) use ($publicKey, $secretKey) {
@@ -1121,6 +1161,13 @@ class UnsandboxAsync {
         return $this->makeRequest('POST', '/image', $publicKey, $secretKey, $payload);
     }
 
+    private static function validatePathSegment(string $value, string $name = 'id'): string {
+        if ($value === '' || $value === '.' || $value === '..' || !preg_match('/^[A-Za-z0-9._-]+$/', $value)) {
+            throw new \InvalidArgumentException("Invalid {$name}: must match ^[A-Za-z0-9._-]+$");
+        }
+        return rawurlencode($value);
+    }
+
     /**
      * Get path to ~/.unsandbox directory, creating if necessary.
      *
@@ -1128,15 +1175,19 @@ class UnsandboxAsync {
      */
     private function getUnsandboxDir(): string {
         $home = getenv('HOME') ?: (getenv('USERPROFILE') ?: '');
-        if (empty($home)) {
+        if (empty($home) && function_exists('posix_getpwuid') && function_exists('posix_getuid')) {
             $info = posix_getpwuid(posix_getuid());
-            $home = $info['dir'] ?? '/tmp';
+            $home = is_array($info) ? ($info['dir'] ?? '') : '';
+        }
+        if (empty($home)) {
+            throw new AsyncCredentialsException('Cannot determine home directory for ~/.unsandbox (HOME is unset)');
         }
 
         $dir = $home . '/.unsandbox';
         if (!is_dir($dir)) {
             mkdir($dir, 0700, true);
         }
+        @chmod($dir, 0700);
 
         return $dir;
     }
@@ -1195,7 +1246,7 @@ class UnsandboxAsync {
      * @return array [publicKey, secretKey]
      * @throws AsyncCredentialsException If no credentials found
      */
-    private function resolveCredentials(?string $publicKey, ?string $secretKey): array {
+    private function resolveCredentials(?string $publicKey, ?string $secretKey, ?int $accountIndex = null): array {
         // Tier 1: Method arguments
         if (!empty($publicKey) && !empty($secretKey)) {
             return [$publicKey, $secretKey];
@@ -1206,29 +1257,54 @@ class UnsandboxAsync {
             return [$this->defaultPublicKey, $this->defaultSecretKey];
         }
 
-        // Tier 2: Environment variables
+        // Tier 2: Explicit account index (--account N, UNSANDBOX_ACCOUNT, or non-zero constructor index)
+        $effectiveIndex = null;
+        if ($accountIndex !== null && $accountIndex >= 0) {
+            $effectiveIndex = $accountIndex;
+        } elseif ($this->accountIndexExplicit) {
+            $effectiveIndex = $this->accountIndex;
+        } else {
+            $envAccount = getenv('UNSANDBOX_ACCOUNT');
+            if ($envAccount !== false && $envAccount !== '') {
+                $effectiveIndex = (int)$envAccount;
+            } elseif ($this->accountIndex !== 0) {
+                $effectiveIndex = $this->accountIndex;
+            }
+        }
+
+        if ($effectiveIndex !== null) {
+            if ($effectiveIndex < 0) {
+                throw new AsyncCredentialsException("Invalid account index: {$effectiveIndex}");
+            }
+            $unsandboxDir = $this->getUnsandboxDir();
+            $creds = $this->loadCredentialsFromCsv($unsandboxDir . '/accounts.csv', $effectiveIndex);
+            if ($creds !== null) {
+                return $creds;
+            }
+            $creds = $this->loadCredentialsFromCsv('./accounts.csv', $effectiveIndex);
+            if ($creds !== null) {
+                return $creds;
+            }
+            throw new AsyncCredentialsException(
+                "Account index {$effectiveIndex} not found in {$unsandboxDir}/accounts.csv or ./accounts.csv"
+            );
+        }
+
+        // Tier 3: Environment variables
         $envPk = getenv('UNSANDBOX_PUBLIC_KEY');
         $envSk = getenv('UNSANDBOX_SECRET_KEY');
         if (!empty($envPk) && !empty($envSk)) {
             return [$envPk, $envSk];
         }
 
-        // Determine account index
-        $accountIndex = $this->accountIndex;
-        $envAccount = getenv('UNSANDBOX_ACCOUNT');
-        if ($envAccount !== false && $envAccount !== '') {
-            $accountIndex = (int)$envAccount;
-        }
-
-        // Tier 3: ~/.unsandbox/accounts.csv
+        // Tier 4: Default CSV lookup (account 0)
         $unsandboxDir = $this->getUnsandboxDir();
-        $creds = $this->loadCredentialsFromCsv($unsandboxDir . '/accounts.csv', $accountIndex);
+        $creds = $this->loadCredentialsFromCsv($unsandboxDir . '/accounts.csv', 0);
         if ($creds !== null) {
             return $creds;
         }
 
-        // Tier 4: ./accounts.csv
-        $creds = $this->loadCredentialsFromCsv('./accounts.csv', $accountIndex);
+        $creds = $this->loadCredentialsFromCsv('./accounts.csv', 0);
         if ($creds !== null) {
             return $creds;
         }
@@ -1236,9 +1312,9 @@ class UnsandboxAsync {
         throw new AsyncCredentialsException(
             "No credentials found. Please provide via:\n" .
             "  1. Method arguments (publicKey, secretKey)\n" .
-            "  2. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)\n" .
-            "  3. ~/.unsandbox/accounts.csv\n" .
-            "  4. ./accounts.csv"
+            "  2. --account N flag or UNSANDBOX_ACCOUNT env var (CSV row N)\n" .
+            "  3. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)\n" .
+            "  4. ~/.unsandbox/accounts.csv or ./accounts.csv (row 0)"
         );
     }
 
@@ -1459,6 +1535,10 @@ class UnsandboxAsync {
         if (!empty($opts['secret_key'])) {
             $this->defaultSecretKey = $opts['secret_key'];
         }
+        if ($opts['account'] !== null) {
+            $this->accountIndex = $opts['account'];
+            $this->accountIndexExplicit = true;
+        }
 
         // Determine the command
         if (empty($args)) {
@@ -1525,14 +1605,16 @@ class UnsandboxAsync {
             'vcpu' => 1,
             'yes' => false,
             'help' => false,
+            'account' => null,
         ];
         $args = [];
 
         $i = 0;
         while ($i < count($argv)) {
             $arg = $argv[$i];
+            $subcommand = $args[0] ?? null;
 
-            if ($arg === '-s' || $arg === '--shell') {
+            if (($arg === '-s' || $arg === '--shell') && !in_array($subcommand, ['session', 'snapshot'], true)) {
                 $i++;
                 $opts['shell'] = $argv[$i] ?? null;
             } elseif ($arg === '-e' || $arg === '--env') {
@@ -1588,7 +1670,17 @@ class UnsandboxAsync {
                 $opts['yes'] = true;
             } elseif ($arg === '-h' || $arg === '--help') {
                 $opts['help'] = true;
-            } elseif (strpos($arg, '-') !== 0) {
+            } elseif ($arg === '--account' || strpos($arg, '--account=') === 0) {
+                if ($arg === '--account') {
+                    $i++;
+                    if (isset($argv[$i])) {
+                        $opts['account'] = (int)$argv[$i];
+                    }
+                } else {
+                    $opts['account'] = (int)substr($arg, strlen('--account='));
+                }
+            } else {
+                // Forward positional arguments and subcommand-specific flags intact
                 $args[] = $arg;
             }
 
@@ -1850,6 +1942,9 @@ class UnsandboxAsync {
                 $opts['shell'] = $args[$i] ?? null;
             } elseif ($arg === '--audit') {
                 $opts['audit'] = true;
+            } elseif (strpos($arg, '-') === 0) {
+                $this->cliError("Unknown session option: {$arg}");
+                exit(2);
             }
 
             $i++;

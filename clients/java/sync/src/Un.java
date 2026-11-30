@@ -159,6 +159,96 @@ public class Un {
     // Credential Resolution
     // ========================================================================
 
+    private static String validatePathSegment(String value, String name) {
+        if (value == null || value.isEmpty() || ".".equals(value) || "..".equals(value)
+                || !value.matches("^[A-Za-z0-9._-]+$")) {
+            throw new IllegalArgumentException("Invalid " + name + ": must match ^[A-Za-z0-9._-]+$");
+        }
+        return value;
+    }
+
+    private static void ensureDir0700(Path dir) throws IOException {
+        if (dir == null) {
+            return;
+        }
+        try {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> dirPerms =
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(dirPerms));
+            }
+            Files.setPosixFilePermissions(dir, dirPerms);
+        } catch (UnsupportedOperationException e) {
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir);
+            }
+        }
+    }
+
+    /**
+     * Atomically write sensitive file contents with 0600 permissions using an
+     * unpredictable random temp filename opened with CREATE_NEW (O_CREAT|O_EXCL),
+     * refusing symlinks.
+     */
+    private static void writeFileAtomic0600(Path target, byte[] bytes) throws IOException {
+        Path absTarget = target.toAbsolutePath();
+        if (Files.isSymbolicLink(absTarget)) {
+            throw new IOException("Refusing to follow symlink: " + absTarget);
+        }
+        Path dir = absTarget.getParent();
+        ensureDir0700(dir);
+        byte[] rand = new byte[16];
+        new java.security.SecureRandom().nextBytes(rand);
+        StringBuilder hex = new StringBuilder(32);
+        for (byte b : rand) {
+            hex.append(String.format("%02x", b));
+        }
+        Path tmp = dir.resolve("." + absTarget.getFileName() + "." + hex + ".tmp");
+        java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
+            java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
+        boolean created = false;
+        try {
+            java.util.Set<? extends java.nio.file.OpenOption> opts = java.util.EnumSet.of(
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.CREATE_NEW
+            );
+            try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(
+                    tmp, opts, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))) {
+                created = true;
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+            } catch (UnsupportedOperationException e) {
+                try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(tmp, opts)) {
+                    created = true;
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes);
+                    while (buf.hasRemaining()) {
+                        ch.write(buf);
+                    }
+                }
+            }
+            try {
+                Files.setPosixFilePermissions(tmp, perms);
+            } catch (UnsupportedOperationException ignored) {
+            }
+            try {
+                Files.move(tmp, absTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, absTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            if (created) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
+            }
+            throw e;
+        }
+    }
+
     private static Path getUnsandboxDir() {
         String home = System.getenv("HOME");
         if (home == null || home.isEmpty()) {
@@ -166,9 +256,7 @@ public class Un {
         }
         Path unsandboxDir = Paths.get(home, ".unsandbox");
         try {
-            if (!Files.exists(unsandboxDir)) {
-                Files.createDirectories(unsandboxDir);
-            }
+            ensureDir0700(unsandboxDir);
         } catch (IOException e) {
             // Ignore - will fail later if needed
         }
@@ -1058,8 +1146,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String jid = validatePathSegment(jobId, "jobId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/jobs/" + jobId, creds[0], creds[1], null);
+        return makeRequest("GET", "/jobs/" + jid, creds[0], creds[1], null);
     }
 
     /**
@@ -1135,8 +1224,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String jid = validatePathSegment(jobId, "jobId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/jobs/" + jobId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/jobs/" + jid, creds[0], creds[1], null);
     }
 
     /**
@@ -1321,8 +1411,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/restore", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/snapshots/" + sid + "/restore", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1341,8 +1432,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("DELETE", "/snapshots/" + snapshotId, creds[0], creds[1], null);
+        return makeDestructiveRequest("DELETE", "/snapshots/" + sid, creds[0], creds[1], null);
     }
 
     // ========================================================================
@@ -1395,8 +1487,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/sessions/" + sessionId, creds[0], creds[1], null);
+        return makeRequest("GET", "/sessions/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1453,8 +1546,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/sessions/" + sessionId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/sessions/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1473,8 +1567,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1493,8 +1588,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1513,10 +1609,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("vcpu", 2);
-        return makeRequest("POST", "/sessions/" + sessionId + "/boost", creds[0], creds[1], data);
+        return makeRequest("POST", "/sessions/" + sid + "/boost", creds[0], creds[1], data);
     }
 
     /**
@@ -1535,8 +1632,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/unboost", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/unboost", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1557,10 +1655,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/sessions/" + sessionId + "/shell", creds[0], creds[1], data);
+        return makeRequest("POST", "/sessions/" + sid + "/shell", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -1767,8 +1866,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/services/" + serviceId, creds[0], creds[1], null);
+        return makeRequest("GET", "/services/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1789,8 +1889,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], opts);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], opts);
     }
 
     /**
@@ -1809,8 +1910,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("DELETE", "/services/" + serviceId, creds[0], creds[1], null);
+        return makeDestructiveRequest("DELETE", "/services/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1829,8 +1931,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1849,8 +1952,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1869,8 +1973,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1889,8 +1994,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("POST", "/services/" + serviceId + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeDestructiveRequest("POST", "/services/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1914,10 +2020,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("unfreeze_on_demand", enabled);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], data);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
     }
 
     /**
@@ -1941,10 +2048,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("show_freeze_page", enabled);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], data);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
     }
 
     /**
@@ -1965,8 +2073,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        String path = "/services/" + serviceId + "/logs";
+        String path = "/services/" + sid + "/logs";
         if (all) {
             path += "?all=true";
         }
@@ -1989,8 +2098,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/services/" + serviceId + "/env", creds[0], creds[1], null);
+        return makeRequest("GET", "/services/" + sid + "/env", creds[0], creds[1], null);
     }
 
     /**
@@ -2011,10 +2121,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("env", env);
-        return makeRequest("PUT", "/services/" + serviceId + "/env", creds[0], creds[1], data);
+        return makeRequest("PUT", "/services/" + sid + "/env", creds[0], creds[1], data);
     }
 
     /**
@@ -2035,11 +2146,18 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        String path = "/services/" + serviceId + "/env";
+        String path = "/services/" + sid + "/env";
         if (keys != null && !keys.isEmpty()) {
-            // URL encode keys parameter
-            path += "?keys=" + String.join(",", keys);
+            StringBuilder encodedKeys = new StringBuilder();
+            for (int i = 0; i < keys.size(); i++) {
+                if (i > 0) {
+                    encodedKeys.append(",");
+                }
+                encodedKeys.append(java.net.URLEncoder.encode(keys.get(i), "UTF-8").replace("+", "%20"));
+            }
+            path += "?keys=" + encodedKeys.toString();
         }
         return makeRequest("DELETE", path, creds[0], creds[1], null);
     }
@@ -2060,8 +2178,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/env/export", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/env/export", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2101,12 +2220,13 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         if (inputFiles != null && !inputFiles.isEmpty()) {
             data.put("input_files", inputFiles);
         }
-        return makeRequest("POST", "/services/" + serviceId + "/redeploy", creds[0], creds[1], data);
+        return makeRequest("POST", "/services/" + sid + "/redeploy", creds[0], creds[1], data);
     }
 
     /**
@@ -2127,10 +2247,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/services/" + serviceId + "/execute", creds[0], creds[1], data);
+        return makeRequest("POST", "/services/" + sid + "/execute", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -2153,8 +2274,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/snapshots/" + sid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2173,8 +2295,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("POST", "/snapshots/" + snapshotId + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeDestructiveRequest("POST", "/snapshots/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2195,12 +2318,13 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/clone", creds[0], creds[1], data);
+        return makeRequest("POST", "/snapshots/" + sid + "/clone", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -2260,7 +2384,7 @@ public class Un {
         String[] creds = resolveCredentials(publicKey, secretKey);
         String path = "/images";
         if (filterType != null && !filterType.isEmpty()) {
-            path = "/images/" + filterType;
+            path = "/images/" + validatePathSegment(filterType, "filterType");
         }
         Map<String, Object> response = makeRequest("GET", path, creds[0], creds[1], null);
         Object images = response.get("images");
@@ -2292,8 +2416,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/images/" + imageId, creds[0], creds[1], null);
+        return makeRequest("GET", "/images/" + iid, creds[0], creds[1], null);
     }
 
     /**
@@ -2312,8 +2437,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("DELETE", "/images/" + imageId, creds[0], creds[1], null);
+        return makeDestructiveRequest("DELETE", "/images/" + iid, creds[0], creds[1], null);
     }
 
     /**
@@ -2332,8 +2458,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/images/" + imageId + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/images/" + iid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2352,8 +2479,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeDestructiveRequest("POST", "/images/" + imageId + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeDestructiveRequest("POST", "/images/" + iid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2374,10 +2502,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("visibility", visibility);
-        return makeRequest("POST", "/images/" + imageId + "/visibility", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/visibility", creds[0], creds[1], data);
     }
 
     /**
@@ -2428,10 +2557,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("trusted_api_key", trustedApiKey);
-        return makeRequest("POST", "/images/" + imageId + "/grant", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/grant", creds[0], creds[1], data);
     }
 
     /**
@@ -2452,10 +2582,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("trusted_api_key", trustedApiKey);
-        return makeRequest("POST", "/images/" + imageId + "/revoke", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/revoke", creds[0], creds[1], data);
     }
 
     /**
@@ -2475,8 +2606,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        Map<String, Object> response = makeRequest("GET", "/images/" + imageId + "/trusted", creds[0], creds[1], null);
+        Map<String, Object> response = makeRequest("GET", "/images/" + iid + "/trusted", creds[0], creds[1], null);
         Object trusted = response.get("trusted");
         if (trusted instanceof List) {
             List<Map<String, Object>> result = new ArrayList<>();
@@ -2508,10 +2640,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("to_api_key", toApiKey);
-        return makeRequest("POST", "/images/" + imageId + "/transfer", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
     }
 
     /**
@@ -2538,6 +2671,7 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("name", name);
@@ -2562,7 +2696,7 @@ public class Un {
         if (networkMode != null && !networkMode.isEmpty()) {
             data.put("network_mode", networkMode);
         }
-        return makeRequest("POST", "/images/" + imageId + "/spawn", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/spawn", creds[0], creds[1], data);
     }
 
     /**
@@ -2585,6 +2719,7 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         if (name != null && !name.isEmpty()) {
@@ -2593,7 +2728,7 @@ public class Un {
         if (description != null && !description.isEmpty()) {
             data.put("description", description);
         }
-        return makeRequest("POST", "/images/" + imageId + "/clone", creds[0], creds[1], data);
+        return makeRequest("POST", "/images/" + iid + "/clone", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -2650,8 +2785,17 @@ public class Un {
 
     /** Portal logs path: /logs/{source}[/stream]. */
     private static String logsPath(String source, boolean stream) {
-        String src = (source == null || source.isEmpty()) ? "all" : source;
-        return "/logs/" + src + (stream ? "/stream" : "");
+        if (source == null || source.isEmpty()) {
+            return "/logs/all" + (stream ? "/stream" : "");
+        }
+        String[] parts = source.split("/", -1);
+        if (parts.length == 1) {
+            return "/logs/" + validatePathSegment(parts[0], "source") + (stream ? "/stream" : "");
+        }
+        if (parts.length == 2 && "pool".equals(parts[0])) {
+            return "/logs/pool/" + validatePathSegment(parts[1], "pool node") + (stream ? "/stream" : "");
+        }
+        throw new IllegalArgumentException("Invalid log source: " + source);
     }
 
     /** Query string from key/value pairs, percent-encoded, empty values skipped. */
@@ -2812,7 +2956,7 @@ public class Un {
     private static void writeLogCursor() {
         try {
             Path p = logCursorPath();
-            Files.createDirectories(p.getParent());
+            ensureDir0700(p.getParent());
             Files.write(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             // cursor is best effort
@@ -3045,8 +3189,9 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/snapshots/" + snapshotId, creds[0], creds[1], null);
+        return makeRequest("GET", "/snapshots/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -3067,10 +3212,11 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("vcpu", vcpu);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], data);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -4430,16 +4576,7 @@ public class Un {
         if (!changed) {
             return false;
         }
-        Path dir = path.toAbsolutePath().getParent();
-        Path tmp = dir.resolve("." + path.getFileName() + "." + ProcessHandle.current().pid() + ".tmp");
-        java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
-            java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
-        Files.deleteIfExists(tmp);
-        Files.createFile(tmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms));
-        Files.write(tmp, String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
-        Files.setPosixFilePermissions(tmp, perms);
-        Files.move(tmp, path.toAbsolutePath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        writeFileAtomic0600(path, String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
         return true;
     }
 
@@ -4520,6 +4657,9 @@ public class Un {
         if (otp != null) {
             String challenge;
             try {
+                if (Files.isSymbolicLink(challengeFile)) {
+                    throw new IOException("Refusing to follow symlink: " + challengeFile);
+                }
                 challenge = new String(Files.readAllBytes(challengeFile), StandardCharsets.UTF_8).trim();
             } catch (IOException e) {
                 System.err.println("Error: no rotation in progress; run: un key --rotate");
@@ -4545,18 +4685,7 @@ public class Un {
                     }
                     resp = rotatePost(publicKey, secretKey, code, challenge);
                 } else {
-                    java.util.Set<java.nio.file.attribute.PosixFilePermission> dirPerms =
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
-                    java.util.Set<java.nio.file.attribute.PosixFilePermission> filePerms =
-                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
-                    Files.createDirectories(unsandboxDir);
-                    Files.setPosixFilePermissions(unsandboxDir, dirPerms);
-                    if (!Files.exists(challengeFile)) {
-                        Files.createFile(challengeFile,
-                            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(filePerms));
-                    }
-                    Files.setPosixFilePermissions(challengeFile, filePerms);
-                    Files.write(challengeFile, challenge.getBytes(StandardCharsets.UTF_8));
+                    writeFileAtomic0600(challengeFile, challenge.getBytes(StandardCharsets.UTF_8));
                     System.out.println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE");
                     return;
                 }

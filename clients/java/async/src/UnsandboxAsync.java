@@ -154,13 +154,40 @@ public class UnsandboxAsync {
     // Credential Resolution
     // ========================================================================
 
+    private static String validatePathSegment(String value, String name) {
+        if (value == null || value.isEmpty() || ".".equals(value) || "..".equals(value)
+                || !value.matches("^[A-Za-z0-9._-]+$")) {
+            throw new IllegalArgumentException("Invalid " + name + ": must match ^[A-Za-z0-9._-]+$");
+        }
+        return value;
+    }
+
+    private static void ensureDir0700(Path dir) throws IOException {
+        if (dir == null) {
+            return;
+        }
+        try {
+            java.util.Set<java.nio.file.attribute.PosixFilePermission> dirPerms =
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(dirPerms));
+            }
+            Files.setPosixFilePermissions(dir, dirPerms);
+        } catch (UnsupportedOperationException e) {
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir);
+            }
+        }
+    }
+
     private static Path getUnsandboxDir() {
-        String home = System.getProperty("user.home");
+        String home = System.getenv("HOME");
+        if (home == null || home.isEmpty()) {
+            home = System.getProperty("user.home");
+        }
         Path unsandboxDir = Paths.get(home, ".unsandbox");
         try {
-            if (!Files.exists(unsandboxDir)) {
-                Files.createDirectories(unsandboxDir);
-            }
+            ensureDir0700(unsandboxDir);
         } catch (IOException e) {
             // Ignore - will fail later if needed
         }
@@ -881,8 +908,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String jid = validatePathSegment(jobId, "jobId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/jobs/" + jobId, creds[0], creds[1], null);
+        return makeRequest("GET", "/jobs/" + jid, creds[0], creds[1], null);
     }
 
     /**
@@ -969,8 +997,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String jid = validatePathSegment(jobId, "jobId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/jobs/" + jobId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/jobs/" + jid, creds[0], creds[1], null);
     }
 
     /**
@@ -1145,8 +1174,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/restore", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/snapshots/" + sid + "/restore", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1162,8 +1192,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/snapshots/" + snapshotId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/snapshots/" + sid, creds[0], creds[1], null);
     }
 
     // ========================================================================
@@ -1212,8 +1243,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/sessions/" + sessionId, creds[0], creds[1], null);
+        return makeRequest("GET", "/sessions/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1264,8 +1296,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/sessions/" + sessionId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/sessions/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1281,8 +1314,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1298,8 +1332,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1315,10 +1350,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("vcpu", 2);
-        return makeRequest("POST", "/sessions/" + sessionId + "/boost", creds[0], creds[1], data);
+        return makeRequest("POST", "/sessions/" + sid + "/boost", creds[0], creds[1], data);
     }
 
     /**
@@ -1334,8 +1370,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/sessions/" + sessionId + "/unboost", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/sessions/" + sid + "/unboost", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1353,10 +1390,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/sessions/" + sessionId + "/shell", creds[0], creds[1], data);
+        return makeRequest("POST", "/sessions/" + sid + "/shell", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -1496,8 +1534,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/services/" + serviceId, creds[0], creds[1], null);
+        return makeRequest("GET", "/services/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1515,8 +1554,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], opts);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], opts);
     }
 
     /**
@@ -1532,8 +1572,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/services/" + serviceId, creds[0], creds[1], null);
+        return makeRequest("DELETE", "/services/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1549,8 +1590,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/freeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1566,8 +1608,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/unfreeze", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1583,8 +1626,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1600,8 +1644,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1622,10 +1667,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("unfreeze_on_demand", enabled);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], data);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
     }
 
     /**
@@ -1646,10 +1692,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("show_freeze_page", enabled);
-        return makeRequestWithMethod("PATCH", "/services/" + serviceId, creds[0], creds[1], data);
+        return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
     }
 
     /**
@@ -1667,8 +1714,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        String path = "/services/" + serviceId + "/logs";
+        String path = "/services/" + sid + "/logs";
         if (all) {
             path += "?all=true";
         }
@@ -1688,8 +1736,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("GET", "/services/" + serviceId + "/env", creds[0], creds[1], null);
+        return makeRequest("GET", "/services/" + sid + "/env", creds[0], creds[1], null);
     }
 
     /**
@@ -1707,10 +1756,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("env", env);
-        return makeRequest("PUT", "/services/" + serviceId + "/env", creds[0], creds[1], data);
+        return makeRequest("PUT", "/services/" + sid + "/env", creds[0], creds[1], data);
     }
 
     /**
@@ -1728,10 +1778,22 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        String path = "/services/" + serviceId + "/env";
+        String path = "/services/" + sid + "/env";
         if (keys != null && !keys.isEmpty()) {
-            path += "?keys=" + String.join(",", keys);
+            StringBuilder encodedKeys = new StringBuilder();
+            for (int i = 0; i < keys.size(); i++) {
+                if (i > 0) {
+                    encodedKeys.append(",");
+                }
+                try {
+                    encodedKeys.append(java.net.URLEncoder.encode(keys.get(i), "UTF-8").replace("+", "%20"));
+                } catch (UnsupportedEncodingException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            path += "?keys=" + encodedKeys.toString();
         }
         return makeRequest("DELETE", path, creds[0], creds[1], null);
     }
@@ -1749,8 +1811,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/env/export", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/env/export", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1766,8 +1829,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + serviceId + "/redeploy", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/services/" + sid + "/redeploy", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1785,10 +1849,11 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/services/" + serviceId + "/execute", creds[0], creds[1], data);
+        return makeRequest("POST", "/services/" + sid + "/execute", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -1808,8 +1873,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/snapshots/" + sid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1825,8 +1891,9 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/snapshots/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -1844,12 +1911,13 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
-        return makeRequest("POST", "/snapshots/" + snapshotId + "/clone", creds[0], creds[1], data);
+        return makeRequest("POST", "/snapshots/" + sid + "/clone", creds[0], creds[1], data);
     }
 
     // ========================================================================

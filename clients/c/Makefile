@@ -14,7 +14,7 @@
 # Dependencies:
 #   apt install build-essential libcurl4-openssl-dev libwebsockets-dev libssl-dev
 
-.PHONY: all build test test-cli test-library test-integration test-functional test-os test-key clean help examples
+.PHONY: all build test test-cli test-library test-audit test-integration test-functional test-os test-exit test-key clean help examples
 
 # Paths
 ROOT_DIR := $(shell cd ../.. && pwd)
@@ -102,18 +102,37 @@ deps:
 # TEST
 # ============================================================================
 
-test: build $(TEST_DIR)/test_library
+test: build $(TEST_DIR)/test_library $(TEST_DIR)/test_audit_fixes
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing un.c functions"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
 	@./$(TEST_DIR)/test_library
+	@$(MAKE) --no-print-directory test-audit
+	@$(MAKE) --no-print-directory test-cli
+
+test-cli: cli
+	@echo ""
+	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	@echo "CLI MODE: Testing un binary"
+	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	@echo ""
+	@./$(CLI) --help >/dev/null
 	@$(MAKE) --no-print-directory test-os
 	@$(MAKE) --no-print-directory test-key
 	@$(MAKE) --no-print-directory test-exit
 
-test-library: test
+test-audit: build $(TEST_DIR)/test_audit_fixes
+	@echo ""
+	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	@echo "AUDIT FIXES: Security & memory-safety tests"
+	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	@echo ""
+	@./$(TEST_DIR)/test_audit_fixes
+
+test-library: build $(TEST_DIR)/test_library
+	@./$(TEST_DIR)/test_library
 
 test-os: cli
 	@bash $(TEST_DIR)/test_os_flag.sh
@@ -146,6 +165,12 @@ $(TEST_DIR)/test_library: $(TEST_DIR)/test_library.c $(SRC) $(HEADER)
 	$(CC) $(CFLAGS_LIB) -o $@ $< $(SRC) $(LDFLAGS)
 	@echo "$(GREEN)✓$(NC) Test binary ready"
 
+$(TEST_DIR)/test_audit_fixes: $(TEST_DIR)/test_audit_fixes.c $(SRC) $(HEADER)
+	@mkdir -p $(TEST_DIR)
+	@echo "Building audit fixes test suite..."
+	$(CC) $(CFLAGS_LIB) -o $@ $< $(SRC) $(LDFLAGS)
+	@echo "$(GREEN)✓$(NC) Audit fixes test binary ready"
+
 $(TEST_DIR)/test_functional: $(TEST_DIR)/test_functional.c $(SRC) $(HEADER)
 	@mkdir -p $(TEST_DIR)
 	@echo "Building functional test suite..."
@@ -159,6 +184,7 @@ $(TEST_DIR)/test_functional: $(TEST_DIR)/test_functional.c $(SRC) $(HEADER)
 clean:
 	rm -f $(CLI)
 	rm -f $(TEST_DIR)/test_library
+	rm -f $(TEST_DIR)/test_audit_fixes
 	rm -f $(TEST_DIR)/test_functional
 	rm -f $(EXAMPLES_DIR)/hello_world
 	rm -f $(EXAMPLES_DIR)/fibonacci

@@ -141,6 +141,10 @@ pub enum UnsandboxError {
     /// Invalid target OS (expected "linux" or "freebsd")
     #[error("invalid os '{0}' (expected linux or freebsd)")]
     InvalidOs(String),
+
+    /// Invalid resource identifier or path segment
+    #[error("Invalid {label}: {value:?}")]
+    InvalidInput { label: &'static str, value: String },
 }
 
 /// Result type for unsandbox SDK operations
@@ -151,12 +155,21 @@ pub type Result<T> = std::result::Result<T, UnsandboxError>;
 // =============================================================================
 
 /// API credentials for authentication
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     /// Public key (unsb-pk-xxxx-xxxx-xxxx-xxxx) - used as Bearer token
     pub public_key: String,
     /// Secret key (unsb-sk-xxxxx-xxxxx-xxxxx-xxxxx) - used for HMAC signing, never transmitted
     pub secret_key: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("public_key", &self.public_key)
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -349,7 +362,7 @@ pub struct Service {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellResult {
     /// Command output (stdout + stderr)
-    #[serde(default)]
+    #[serde(default, alias = "stdout")]
     pub output: String,
     /// Exit code
     #[serde(default)]
@@ -534,13 +547,19 @@ pub struct SpawnFromImageResult {
 
 #[derive(Debug, Deserialize)]
 struct ExecuteResponse {
+    #[serde(default)]
     job_id: String,
+    #[serde(default)]
     status: String,
     #[serde(default)]
     output: String,
     #[serde(default)]
-    exit_code: i32,
+    stdout: String,
     #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    exit_code: i32,
+    #[serde(default, alias = "total_time_ms")]
     execution_time_ms: u64,
 }
 
@@ -593,13 +612,9 @@ struct ServicesListResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct EnvResponse {
-    env: HashMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct EnvExportResponse {
-    content: String,
+    #[serde(default, alias = "content")]
+    env: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -707,10 +722,48 @@ fn get_unsandbox_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".unsandbox"))
 }
 
-/// Ensure ~/.unsandbox directory exists
+/// Create a directory recursively with mode 0700 (unix) and verify permissions.
+fn ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        builder.create(dir)?;
+    }
+    Ok(())
+}
+
+/// Validate a single URL path segment and return its percent-encoded form.
+fn validate_path_segment(value: &str, label: &'static str) -> Result<String> {
+    if value.is_empty() || value == "." || value == ".." {
+        return Err(UnsandboxError::InvalidInput {
+            label,
+            value: value.to_string(),
+        });
+    }
+    for ch in value.chars() {
+        let code = ch as u32;
+        if matches!(ch, '/' | '\\' | '?' | '#') || ch.is_whitespace() || code < 0x20 || code == 0x7F {
+            return Err(UnsandboxError::InvalidInput {
+                label,
+                value: value.to_string(),
+            });
+        }
+    }
+    Ok(pct_encode(value))
+}
+
+/// Ensure ~/.unsandbox directory exists with mode 0700 (unix)
 fn ensure_unsandbox_dir() -> Option<PathBuf> {
     let dir = get_unsandbox_dir()?;
-    fs::create_dir_all(&dir).ok()?;
+    ensure_private_dir(&dir).ok()?;
     Some(dir)
 }
 
@@ -786,7 +839,7 @@ pub fn resolve_credentials(
         }
     }
 
-    // Tier 2: Explicit account index → load from CSV before consulting env vars
+    // Tier 2: Explicit account index -> load from CSV before consulting env vars (fail closed)
     if let Some(idx) = account_index {
         if let Some(dir) = get_unsandbox_dir() {
             let csv_path = dir.join("accounts.csv");
@@ -798,6 +851,7 @@ pub fn resolve_credentials(
         if let Some(creds) = load_credentials_from_csv(&local_csv, idx) {
             return Ok(creds);
         }
+        return Err(UnsandboxError::NoCredentials);
     }
 
     // Tier 3: Environment variables
@@ -1182,14 +1236,29 @@ pub fn execute_code_with_os(
     let response: ExecuteResponse = make_request("POST", "/execute", creds, Some(&body))?;
 
     // If job is still pending/running, poll until completion
-    if response.status == "pending" || response.status == "running" {
+    if !response.job_id.is_empty() && (response.status == "pending" || response.status == "running") {
         return wait_for_job(&response.job_id, creds, None);
     }
 
+    let output = if !response.output.is_empty() {
+        response.output
+    } else if !response.stderr.is_empty() {
+        format!("{}{}", response.stdout, response.stderr)
+    } else {
+        response.stdout
+    };
+    let status = if !response.status.is_empty() {
+        response.status
+    } else if response.exit_code == 0 {
+        "completed".to_string()
+    } else {
+        "failed".to_string()
+    };
+
     Ok(ExecuteResult {
         job_id: response.job_id,
-        status: response.status,
-        output: response.output,
+        status,
+        output,
         exit_code: response.exit_code,
         execution_time_ms: response.execution_time_ms,
     })
@@ -1231,7 +1300,7 @@ pub fn execute_async_with_os(
     });
     with_os(&mut body, os)?;
 
-    let response: ExecuteResponse = make_request("POST", "/execute", creds, Some(&body))?;
+    let response: ExecuteResponse = make_request("POST", "/execute/async", creds, Some(&body))?;
     Ok(response.job_id)
 }
 
@@ -1244,7 +1313,8 @@ pub fn execute_async_with_os(
 /// # Returns
 /// JobStatus with current state
 pub fn get_job(job_id: &str, creds: &Credentials) -> Result<JobStatus> {
-    let path = format!("/jobs/{}", job_id);
+    let id = validate_path_segment(job_id, "job_id")?;
+    let path = format!("/jobs/{}", id);
     make_request("GET", &path, creds, None::<&()>)
 }
 
@@ -1305,7 +1375,7 @@ pub fn wait_for_job(
 /// * `job_id` - Job ID to cancel
 /// * `creds` - API credentials
 pub fn cancel_job(job_id: &str, creds: &Credentials) -> Result<()> {
-    let path = format!("/jobs/{}", job_id);
+    let path = format!("/jobs/{}", validate_path_segment(job_id, "job_id")?);
     let _: serde_json::Value = make_request("DELETE", &path, creds, None::<&()>)?;
     Ok(())
 }
@@ -1361,8 +1431,9 @@ pub fn session_snapshot(
     name: Option<&str>,
     ephemeral: bool,
 ) -> Result<Snapshot> {
+    let sid = validate_path_segment(session_id, "session_id")?;
+    let path = format!("/sessions/{}/snapshot", sid);
     let mut body = serde_json::json!({
-        "session_id": session_id,
         "hot": ephemeral
     });
 
@@ -1370,7 +1441,7 @@ pub fn session_snapshot(
         body["name"] = serde_json::json!(n);
     }
 
-    let response: SnapshotCreateResponse = make_request("POST", "/snapshots", creds, Some(&body))?;
+    let response: SnapshotCreateResponse = make_request("POST", &path, creds, Some(&body))?;
 
     Ok(Snapshot {
         snapshot_id: response.snapshot_id,
@@ -1397,8 +1468,9 @@ pub fn service_snapshot(
     creds: &Credentials,
     name: Option<&str>,
 ) -> Result<Snapshot> {
+    let sid = validate_path_segment(service_id, "service_id")?;
+    let path = format!("/services/{}/snapshot", sid);
     let mut body = serde_json::json!({
-        "service_id": service_id,
         "hot": false
     });
 
@@ -1406,7 +1478,7 @@ pub fn service_snapshot(
         body["name"] = serde_json::json!(n);
     }
 
-    let response: SnapshotCreateResponse = make_request("POST", "/snapshots", creds, Some(&body))?;
+    let response: SnapshotCreateResponse = make_request("POST", &path, creds, Some(&body))?;
 
     Ok(Snapshot {
         snapshot_id: response.snapshot_id,
@@ -1440,7 +1512,7 @@ pub fn list_snapshots(creds: &Credentials) -> Result<Vec<Snapshot>> {
 /// # Returns
 /// Snapshot information
 pub fn get_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
-    let path = format!("/snapshots/{}", snapshot_id);
+    let path = format!("/snapshots/{}", validate_path_segment(snapshot_id, "snapshot_id")?);
     make_request("GET", &path, creds, None::<&()>)
 }
 
@@ -1453,7 +1525,7 @@ pub fn get_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> 
 /// # Returns
 /// RestoreResult with new session/service ID
 pub fn restore_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<RestoreResult> {
-    let path = format!("/snapshots/{}/restore", snapshot_id);
+    let path = format!("/snapshots/{}/restore", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -1466,7 +1538,7 @@ pub fn restore_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Restor
 /// * `snapshot_id` - Snapshot ID to delete
 /// * `creds` - API credentials
 pub fn delete_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<()> {
-    let path = format!("/snapshots/{}", snapshot_id);
+    let path = format!("/snapshots/{}", validate_path_segment(snapshot_id, "snapshot_id")?);
     let _: serde_json::Value = make_destructive_request("DELETE", &path, creds, None::<&()>)?;
     Ok(())
 }
@@ -1480,7 +1552,7 @@ pub fn delete_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<()> {
 /// # Returns
 /// Updated Snapshot information
 pub fn lock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
-    let path = format!("/snapshots/{}/lock", snapshot_id);
+    let path = format!("/snapshots/{}/lock", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -1496,7 +1568,7 @@ pub fn lock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot>
 /// # Returns
 /// Updated Snapshot information
 pub fn unlock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
-    let path = format!("/snapshots/{}/unlock", snapshot_id);
+    let path = format!("/snapshots/{}/unlock", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
     make_destructive_request("POST", &path, creds, Some(&body))
 }
@@ -1511,7 +1583,7 @@ pub fn unlock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapsho
 /// # Returns
 /// New Snapshot information
 pub fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) -> Result<Snapshot> {
-    let path = format!("/snapshots/{}/clone", snapshot_id);
+    let path = format!("/snapshots/{}/clone", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({
         "name": name
     });
@@ -1591,7 +1663,7 @@ pub fn image_publish(
 /// ```
 pub fn list_images(filter_type: Option<&str>, creds: &Credentials) -> Result<Vec<LxdImage>> {
     let path = match filter_type {
-        Some(ft) => format!("/images/{}", ft),
+        Some(ft) => format!("/images/{}", validate_path_segment(ft, "filter_type")?),
         None => "/images".to_string(),
     };
     let response: ImagesListResponse = make_request("GET", &path, creds, None::<&()>)?;
@@ -1607,7 +1679,7 @@ pub fn list_images(filter_type: Option<&str>, creds: &Credentials) -> Result<Vec
 /// # Returns
 /// LxdImage information
 pub fn get_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
-    let path = format!("/images/{}", image_id);
+    let path = format!("/images/{}", validate_path_segment(image_id, "image_id")?);
     make_request("GET", &path, creds, None::<&()>)
 }
 
@@ -1620,7 +1692,7 @@ pub fn get_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
 /// * `image_id` - Image ID to delete
 /// * `creds` - API credentials
 pub fn delete_image(image_id: &str, creds: &Credentials) -> Result<()> {
-    let path = format!("/images/{}", image_id);
+    let path = format!("/images/{}", validate_path_segment(image_id, "image_id")?);
     let _: serde_json::Value = make_destructive_request("DELETE", &path, creds, None::<&()>)?;
     Ok(())
 }
@@ -1634,7 +1706,7 @@ pub fn delete_image(image_id: &str, creds: &Credentials) -> Result<()> {
 /// # Returns
 /// Updated LxdImage information
 pub fn lock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
-    let path = format!("/images/{}/lock", image_id);
+    let path = format!("/images/{}/lock", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -1650,7 +1722,7 @@ pub fn lock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
 /// # Returns
 /// Updated LxdImage information
 pub fn unlock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
-    let path = format!("/images/{}/unlock", image_id);
+    let path = format!("/images/{}/unlock", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({});
     make_destructive_request("POST", &path, creds, Some(&body))
 }
@@ -1680,7 +1752,7 @@ pub fn set_image_visibility(
     visibility: &str,
     creds: &Credentials,
 ) -> Result<LxdImage> {
-    let path = format!("/images/{}/visibility", image_id);
+    let path = format!("/images/{}/visibility", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({
         "visibility": visibility
     });
@@ -1703,7 +1775,7 @@ pub fn grant_image_access(
     trusted_api_key: &str,
     creds: &Credentials,
 ) -> Result<LxdImage> {
-    let path = format!("/images/{}/grant", image_id);
+    let path = format!("/images/{}/grant", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({
         "trusted_api_key": trusted_api_key
     });
@@ -1724,7 +1796,7 @@ pub fn revoke_image_access(
     trusted_api_key: &str,
     creds: &Credentials,
 ) -> Result<LxdImage> {
-    let path = format!("/images/{}/revoke", image_id);
+    let path = format!("/images/{}/revoke", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({
         "trusted_api_key": trusted_api_key
     });
@@ -1740,7 +1812,7 @@ pub fn revoke_image_access(
 /// # Returns
 /// Vector of trusted API keys (public keys)
 pub fn list_image_trusted(image_id: &str, creds: &Credentials) -> Result<Vec<String>> {
-    let path = format!("/images/{}/trusted", image_id);
+    let path = format!("/images/{}/trusted", validate_path_segment(image_id, "image_id")?);
     let response: TrustedKeysResponse = make_request("GET", &path, creds, None::<&()>)?;
     Ok(response.trusted_keys)
 }
@@ -1758,7 +1830,7 @@ pub fn list_image_trusted(image_id: &str, creds: &Credentials) -> Result<Vec<Str
 /// # Returns
 /// Updated LxdImage information
 pub fn transfer_image(image_id: &str, to_api_key: &str, creds: &Credentials) -> Result<LxdImage> {
-    let path = format!("/images/{}/transfer", image_id);
+    let path = format!("/images/{}/transfer", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({
         "to_api_key": to_api_key
     });
@@ -1806,7 +1878,7 @@ pub fn spawn_from_image(
     network_mode: Option<&str>,
     creds: &Credentials,
 ) -> Result<SpawnFromImageResult> {
-    let path = format!("/images/{}/spawn", image_id);
+    let path = format!("/images/{}/spawn", validate_path_segment(image_id, "image_id")?);
     let mut body = serde_json::json!({
         "name": name
     });
@@ -1838,7 +1910,7 @@ pub fn clone_image(
     description: Option<&str>,
     creds: &Credentials,
 ) -> Result<LxdImage> {
-    let path = format!("/images/{}/clone", image_id);
+    let path = format!("/images/{}/clone", validate_path_segment(image_id, "image_id")?);
     let mut body = serde_json::json!({
         "name": name
     });
@@ -1882,7 +1954,7 @@ pub fn list_sessions(creds: &Credentials) -> Result<Vec<Session>> {
 /// # Returns
 /// Session information
 pub fn get_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}", session_id);
+    let path = format!("/sessions/{}", validate_path_segment(session_id, "session_id")?);
     make_request("GET", &path, creds, None::<&()>)
 }
 
@@ -1948,7 +2020,7 @@ pub fn create_session(
 /// * `session_id` - Session ID to delete
 /// * `creds` - API credentials
 pub fn delete_session(session_id: &str, creds: &Credentials) -> Result<()> {
-    let path = format!("/sessions/{}", session_id);
+    let path = format!("/sessions/{}", validate_path_segment(session_id, "session_id")?);
     let _: serde_json::Value = make_request("DELETE", &path, creds, None::<&()>)?;
     Ok(())
 }
@@ -1964,7 +2036,7 @@ pub fn delete_session(session_id: &str, creds: &Credentials) -> Result<()> {
 /// # Returns
 /// Updated Session information
 pub fn freeze_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}/freeze", session_id);
+    let path = format!("/sessions/{}/freeze", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -1978,7 +2050,7 @@ pub fn freeze_session(session_id: &str, creds: &Credentials) -> Result<Session> 
 /// # Returns
 /// Updated Session information
 pub fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}/unfreeze", session_id);
+    let path = format!("/sessions/{}/unfreeze", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -1994,7 +2066,7 @@ pub fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<Session
 /// # Returns
 /// Updated Session information
 pub fn boost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}/boost", session_id);
+    let path = format!("/sessions/{}/boost", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2008,7 +2080,7 @@ pub fn boost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
 /// # Returns
 /// Updated Session information
 pub fn unboost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}/unboost", session_id);
+    let path = format!("/sessions/{}/unboost", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2031,9 +2103,11 @@ pub fn unboost_session(session_id: &str, creds: &Credentials) -> Result<Session>
 /// println!("Exit code: {}", result.exit_code);
 /// ```
 pub fn shell_session(session_id: &str, command: &str, creds: &Credentials) -> Result<ShellResult> {
-    let path = format!("/sessions/{}/shell", session_id);
+    let sid = validate_path_segment(session_id, "session_id")?;
+    let path = format!("/sessions/{}/execute", sid);
     let body = serde_json::json!({
-        "command": command
+        "language": "bash",
+        "code": command
     });
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2147,7 +2221,7 @@ pub fn create_service(
 /// # Returns
 /// Service information
 pub fn get_service(service_id: &str, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}", service_id);
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
     make_request("GET", &path, creds, None::<&()>)
 }
 
@@ -2165,7 +2239,7 @@ pub fn update_service(
     creds: &Credentials,
     opts: ServiceUpdateOptions,
 ) -> Result<Service> {
-    let path = format!("/services/{}", service_id);
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
     let mut body = serde_json::Map::new();
 
     if let Some(name) = opts.name {
@@ -2192,7 +2266,7 @@ pub fn update_service(
 /// * `service_id` - Service ID to delete
 /// * `creds` - API credentials
 pub fn delete_service(service_id: &str, creds: &Credentials) -> Result<()> {
-    let path = format!("/services/{}", service_id);
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
     let _: serde_json::Value = make_destructive_request("DELETE", &path, creds, None::<&()>)?;
     Ok(())
 }
@@ -2206,7 +2280,7 @@ pub fn delete_service(service_id: &str, creds: &Credentials) -> Result<()> {
 /// # Returns
 /// Updated Service information
 pub fn freeze_service(service_id: &str, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}/freeze", service_id);
+    let path = format!("/services/{}/freeze", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2220,7 +2294,7 @@ pub fn freeze_service(service_id: &str, creds: &Credentials) -> Result<Service> 
 /// # Returns
 /// Updated Service information
 pub fn unfreeze_service(service_id: &str, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}/unfreeze", service_id);
+    let path = format!("/services/{}/unfreeze", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2234,7 +2308,7 @@ pub fn unfreeze_service(service_id: &str, creds: &Credentials) -> Result<Service
 /// # Returns
 /// Updated Service information
 pub fn lock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}/lock", service_id);
+    let path = format!("/services/{}/lock", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
     make_request("POST", &path, creds, Some(&body))
 }
@@ -2250,7 +2324,7 @@ pub fn lock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
 /// # Returns
 /// Updated Service information
 pub fn unlock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}/unlock", service_id);
+    let path = format!("/services/{}/unlock", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
     make_destructive_request("POST", &path, creds, Some(&body))
 }
@@ -2268,7 +2342,7 @@ pub fn unlock_service(service_id: &str, creds: &Credentials) -> Result<Service> 
 /// # Returns
 /// Updated Service information
 pub fn set_unfreeze_on_demand(service_id: &str, enabled: bool, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}", service_id);
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({
         "unfreeze_on_demand": enabled
     });
@@ -2285,34 +2359,56 @@ pub fn set_unfreeze_on_demand(service_id: &str, enabled: bool, creds: &Credentia
 /// # Returns
 /// Log content as string
 pub fn get_service_logs(service_id: &str, all: bool, creds: &Credentials) -> Result<String> {
+    let sid = validate_path_segment(service_id, "service_id")?;
     let path = if all {
-        format!("/services/{}/logs?all=true", service_id)
+        format!("/services/{}/logs?all=true", sid)
     } else {
-        format!("/services/{}/logs", service_id)
+        format!("/services/{}/logs", sid)
     };
 
     #[derive(Deserialize)]
     struct LogsResponse {
         #[serde(default)]
+        log: String,
+        #[serde(default)]
         logs: String,
     }
 
     let response: LogsResponse = make_request("GET", &path, creds, None::<&()>)?;
-    Ok(response.logs)
+    if !response.log.is_empty() {
+        Ok(response.log)
+    } else {
+        Ok(response.logs)
+    }
 }
 
-/// Get environment variables for a service.
+/// Get environment vault status (or environment map if returned) for a service.
 ///
 /// # Arguments
 /// * `service_id` - Service ID to get env for
 /// * `creds` - API credentials
 ///
 /// # Returns
-/// HashMap of environment variable key-value pairs
+/// HashMap of vault status fields or environment variable key-value pairs
 pub fn get_service_env(service_id: &str, creds: &Credentials) -> Result<HashMap<String, String>> {
-    let path = format!("/services/{}/env", service_id);
-    let response: EnvResponse = make_request("GET", &path, creds, None::<&()>)?;
-    Ok(response.env)
+    let sid = validate_path_segment(service_id, "service_id")?;
+    let path = format!("/services/{}/env", sid);
+    let response: serde_json::Value = make_request("GET", &path, creds, None::<&()>)?;
+    let mut out = HashMap::new();
+    let map = response
+        .get("env")
+        .and_then(|v| v.as_object())
+        .or_else(|| response.as_object());
+    if let Some(obj) = map {
+        for (k, v) in obj {
+            let s = v
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| v.to_string());
+            out.insert(k.clone(), s);
+        }
+    }
+    Ok(out)
 }
 
 /// Set environment variables for a service.
@@ -2326,7 +2422,7 @@ pub fn set_service_env(
     env: &HashMap<String, String>,
     creds: &Credentials,
 ) -> Result<()> {
-    let path = format!("/services/{}/env", service_id);
+    let path = format!("/services/{}/env", validate_path_segment(service_id, "service_id")?);
 
     // Convert to .env format
     let content: String = env
@@ -2377,7 +2473,7 @@ pub fn delete_service_env(
     keys: &[&str],
     creds: &Credentials,
 ) -> Result<()> {
-    let path = format!("/services/{}/env", service_id);
+    let path = format!("/services/{}/env", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({
         "keys": keys
     });
@@ -2394,10 +2490,11 @@ pub fn delete_service_env(
 /// # Returns
 /// Environment variables in .env format string
 pub fn export_service_env(service_id: &str, creds: &Credentials) -> Result<String> {
-    let path = format!("/services/{}/env/export", service_id);
+    let sid = validate_path_segment(service_id, "service_id")?;
+    let path = format!("/services/{}/env/export", sid);
     let body = serde_json::json!({});
     let response: EnvExportResponse = make_request("POST", &path, creds, Some(&body))?;
-    Ok(response.content)
+    Ok(response.env)
 }
 
 /// Redeploy a service with a new bootstrap script.
@@ -2414,7 +2511,7 @@ pub fn redeploy_service(
     creds: &Credentials,
     input_files: Option<Vec<InputFile>>,
 ) -> Result<Service> {
-    let path = format!("/services/{}/redeploy", service_id);
+    let path = format!("/services/{}/redeploy", validate_path_segment(service_id, "service_id")?);
     let mut body = serde_json::json!({});
     if let Some(files) = input_files {
         if !files.is_empty() {
@@ -2441,11 +2538,12 @@ pub fn redeploy_service(
 /// println!("Service now has {} vCPUs", service.vcpu);
 /// ```
 pub fn resize_service(service_id: &str, vcpu: u32, creds: &Credentials) -> Result<Service> {
-    let path = format!("/services/{}/resize", service_id);
+    let sid = validate_path_segment(service_id, "service_id")?;
+    let path = format!("/services/{}", sid);
     let body = serde_json::json!({
         "vcpu": vcpu
     });
-    make_request("POST", &path, creds, Some(&body))
+    make_request("PATCH", &path, creds, Some(&body))
 }
 
 /// Execute a command in a service container.
@@ -2469,7 +2567,7 @@ pub fn execute_in_service(
     command: &str,
     creds: &Credentials,
 ) -> Result<ExecuteResult> {
-    let path = format!("/services/{}/execute", service_id);
+    let path = format!("/services/{}/execute", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({
         "command": command,
         "timeout": 30000
@@ -2625,9 +2723,26 @@ fn pct_encode(v: &str) -> String {
 }
 
 /// Portal path for a log source: "/logs/{source}" (+ "/stream").
-fn logs_path(source: &str, stream: bool) -> String {
-    let src = if source.is_empty() { "all" } else { source };
-    if stream { format!("/logs/{}/stream", src) } else { format!("/logs/{}", src) }
+fn logs_path(source: &str, stream: bool) -> Result<String> {
+    let raw = if source.is_empty() { "all" } else { source };
+    let normalized = match raw {
+        "all" | "api" | "portal" => raw.to_string(),
+        _ if raw.starts_with("pool/") => {
+            let node = validate_path_segment(&raw[5..], "pool node")?;
+            format!("pool/{}", node)
+        }
+        _ => {
+            return Err(UnsandboxError::InvalidInput {
+                label: "log source",
+                value: source.to_string(),
+            });
+        }
+    };
+    if stream {
+        Ok(format!("/logs/{}/stream", normalized))
+    } else {
+        Ok(format!("/logs/{}", normalized))
+    }
 }
 
 /// Append "key=value" (percent-encoded) for every non-empty value.
@@ -2660,7 +2775,7 @@ fn portal_get(path: &str, url: &str, creds: &Credentials, timeout: Option<Durati
 
 /// Fetch raw JSON from {PORTAL}/logs/{source}. Returns (status, body text).
 fn logs_fetch_raw(source: &str, lines: u32, since: Option<&str>, grep: Option<&str>, level: Option<&str>, creds: &Credentials) -> Result<(u16, String)> {
-    let path = logs_path(source, false);
+    let path = logs_path(source, false)?;
     let mut url = format!("{}{}?lines={}", portal_base(), path, lines);
     logs_query(&mut url, &[("since", since), ("grep", grep), ("level", level)]);
     let resp = portal_get(&path, &url, creds, Some(Duration::from_secs(120)))?;
@@ -2731,7 +2846,7 @@ pub type LogCallback = fn(source: &str, line: &str);
 /// logs_stream("all", "", handle_log, &creds)?;
 /// ```
 pub fn logs_stream(source: &str, grep: &str, callback: LogCallback, creds: &Credentials) -> Result<()> {
-    let path = logs_path(source, true);
+    let path = logs_path(source, true)?;
     let mut url = format!("{}{}", portal_base(), path);
     logs_query(&mut url, &[("grep", Some(grep))]);
     let resp = portal_get(&path, &url, creds, None)?;
@@ -2783,9 +2898,11 @@ fn read_paas_cursor() -> Option<String> {
 fn write_paas_cursor() {
     if let Some(p) = paas_cursor_path() {
         if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
+            if ensure_private_dir(dir).is_err() {
+                return;
+            }
         }
-        let _ = fs::write(p, format!("{}\n", get_timestamp()));
+        let _ = write_private_atomic(&p, format!("{}\n", get_timestamp()).as_bytes());
     }
 }
 
@@ -2919,7 +3036,13 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
 /// Follow {PORTAL}/logs/{source}/stream; reconnects (2s doubling to 30s) with
 /// since= covering the gap, fresh signature per connection. 401/403 is fatal.
 fn stream_paas_logs(creds: &Credentials, source: &str, grep: Option<&str>, level: Option<&str>) -> i32 {
-    let path = logs_path(source, true);
+    let path = match logs_path(source, true) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return 1;
+        }
+    };
     let mut base_url = format!("{}{}", portal_base(), path);
     logs_query(&mut base_url, &[("grep", grep), ("level", level)]);
     eprintln!("Streaming {} logs... (Ctrl+C to stop)", source);
@@ -4933,35 +5056,61 @@ fn rewrite_accounts_csv(path: &PathBuf, public_key: &str, new_secret: &str) -> b
     if !changed {
         return false;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "accounts.csv".to_string());
-    let tmp = path.with_file_name(format!(".{}.{}.tmp", name, std::process::id()));
-    let written = (|| -> io::Result<()> {
-        let mut f = open_private(&tmp)?;
-        f.write_all(lines.join("\n").as_bytes())?;
-        f.sync_all()?;
-        set_private(&tmp)?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    true
+    write_private_atomic(path, lines.join("\n").as_bytes()).is_ok()
 }
 
-/// Create/truncate a file with mode 0600 (unix)
-fn open_private(path: &PathBuf) -> io::Result<fs::File> {
+/// Generate a 16-hex-character random suffix for exclusive temporary filenames.
+fn random_hex_suffix() -> String {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if io::Read::read_exact(&mut f, &mut buf).is_ok() {
+            return hex::encode(buf);
+        }
+    }
+    use sha2::Digest;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hex::encode(&hasher.finalize()[..8])
+}
+
+/// Exclusively create a new file with mode 0600 (O_EXCL on unix).
+fn open_private_exclusive(path: &PathBuf) -> io::Result<fs::File> {
     let mut o = fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
     o.open(path)
+}
+
+/// Atomically write content to target via an exclusive 0600 random temp file.
+fn write_private_atomic(target: &PathBuf, content: &[u8]) -> io::Result<()> {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp = target.with_file_name(format!(".{}.{}.tmp", name, random_hex_suffix()));
+    let res = (|| -> io::Result<()> {
+        let mut f = open_private_exclusive(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        set_private(&tmp)?;
+        fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// chmod 0600 (unix; no-op elsewhere)
@@ -5056,15 +5205,8 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
                     post_rotate_secret(creds, Some(otp), &challenge)
                 } else {
                     let saved = (|| -> io::Result<()> {
-                        fs::create_dir_all(&unsandbox_dir)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&unsandbox_dir, fs::Permissions::from_mode(0o700));
-                        }
-                        let mut f = open_private(&challenge_file)?;
-                        f.write_all(challenge.as_bytes())?;
-                        set_private(&challenge_file)
+                        ensure_private_dir(&unsandbox_dir)?;
+                        write_private_atomic(&challenge_file, challenge.as_bytes())
                     })();
                     if let Err(e) = saved {
                         eprintln!("Error: {}", e);

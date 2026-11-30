@@ -294,8 +294,9 @@ module UnAsync
     #     puts job["status"]  # => "running" or "completed"
     def get_job(job_id, public_key: nil, secret_key: nil)
       Future.new do
+        jid = validate_path_segment(job_id, 'job_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('GET', "/jobs/#{job_id}", pk, sk)
+        make_request_sync('GET', "/jobs/#{jid}", pk, sk)
       end
     end
 
@@ -335,8 +336,9 @@ module UnAsync
     #     UnAsync.cancel_job(job_id).value
     def cancel_job(job_id, public_key: nil, secret_key: nil)
       Future.new do
+        jid = validate_path_segment(job_id, 'job_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/jobs/#{job_id}", pk, sk)
+        make_request_sync('DELETE', "/jobs/#{jid}", pk, sk)
       end
     end
 
@@ -488,8 +490,9 @@ module UnAsync
     #     puts result["session_id"]  # or result["service_id"]
     def restore_snapshot(snapshot_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/snapshots/#{snapshot_id}/restore", pk, sk, {})
+        make_request_sync('POST', "/snapshots/#{sid}/restore", pk, sk, {})
       end
     end
 
@@ -506,8 +509,9 @@ module UnAsync
     #     UnAsync.delete_snapshot(snapshot_id).value
     def delete_snapshot(snapshot_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/snapshots/#{snapshot_id}", pk, sk)
+        make_request_sync('DELETE', "/snapshots/#{sid}", pk, sk)
       end
     end
 
@@ -524,8 +528,9 @@ module UnAsync
     #     UnAsync.lock_snapshot(snapshot_id).value
     def lock_snapshot(snapshot_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/snapshots/#{snapshot_id}/lock", pk, sk, {})
+        make_request_sync('POST', "/snapshots/#{sid}/lock", pk, sk, {})
       end
     end
 
@@ -542,8 +547,9 @@ module UnAsync
     #     UnAsync.unlock_snapshot(snapshot_id).value
     def unlock_snapshot(snapshot_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/snapshots/#{snapshot_id}/unlock", pk, sk, {})
+        make_request_sync('POST', "/snapshots/#{sid}/unlock", pk, sk, {})
       end
     end
 
@@ -565,12 +571,13 @@ module UnAsync
     #     puts result["session_id"]
     def clone_snapshot(snapshot_id, public_key: nil, secret_key: nil, name: nil, type: 'session', shell: nil, ports: nil)
       Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
         data = { type: type }
         data[:name] = name if name
         data[:shell] = shell if shell
         data[:ports] = ports if ports
-        make_request_sync('POST', "/snapshots/#{snapshot_id}/clone", pk, sk, data)
+        make_request_sync('POST', "/snapshots/#{sid}/clone", pk, sk, data)
       end
     end
 
@@ -611,8 +618,9 @@ module UnAsync
     #     puts session["status"]
     def get_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('GET', "/sessions/#{session_id}", pk, sk)
+        make_request_sync('GET', "/sessions/#{sid}", pk, sk)
       end
     end
 
@@ -661,8 +669,9 @@ module UnAsync
     #     UnAsync.delete_session(session_id).value
     def delete_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/sessions/#{session_id}", pk, sk)
+        make_request_sync('DELETE', "/sessions/#{sid}", pk, sk)
       end
     end
 
@@ -679,8 +688,9 @@ module UnAsync
     #     UnAsync.freeze_session(session_id).value
     def freeze_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{session_id}/freeze", pk, sk, {})
+        make_request_sync('POST', "/sessions/#{sid}/freeze", pk, sk, {})
       end
     end
 
@@ -697,8 +707,9 @@ module UnAsync
     #     UnAsync.unfreeze_session(session_id).value
     def unfreeze_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{session_id}/unfreeze", pk, sk, {})
+        make_request_sync('POST', "/sessions/#{sid}/unfreeze", pk, sk, {})
       end
     end
 
@@ -715,8 +726,9 @@ module UnAsync
     #     UnAsync.boost_session(session_id).value
     def boost_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{session_id}/boost", pk, sk, {})
+        make_request_sync('POST', "/sessions/#{sid}/boost", pk, sk, {})
       end
     end
 
@@ -733,8 +745,9 @@ module UnAsync
     #     UnAsync.unboost_session(session_id).value
     def unboost_session(session_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{session_id}/unboost", pk, sk, {})
+        make_request_sync('POST', "/sessions/#{sid}/unboost", pk, sk, {})
       end
     end
 
@@ -753,8 +766,9 @@ module UnAsync
     #     puts result["stdout"]
     def shell_session(session_id, command, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{session_id}/shell", pk, sk, { command: command })
+        make_request_sync('POST', "/sessions/#{sid}/shell", pk, sk, { command: command })
       end
     end
 
@@ -833,8 +847,9 @@ module UnAsync
     #     puts service["status"]
     def get_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('GET', "/services/#{service_id}", pk, sk)
+        make_request_sync('GET', "/services/#{sid}", pk, sk)
       end
     end
 
@@ -853,11 +868,12 @@ module UnAsync
     #     UnAsync.update_service(service_id, vcpu: 4).value
     def update_service(service_id, public_key: nil, secret_key: nil, vcpu: nil, name: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
         data = {}
         data[:vcpu] = vcpu if vcpu
         data[:name] = name if name
-        make_request_sync('PATCH', "/services/#{service_id}", pk, sk, data)
+        make_request_sync('PATCH', "/services/#{sid}", pk, sk, data)
       end
     end
 
@@ -874,8 +890,9 @@ module UnAsync
     #     UnAsync.delete_service(service_id).value
     def delete_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/services/#{service_id}", pk, sk)
+        make_request_sync('DELETE', "/services/#{sid}", pk, sk)
       end
     end
 
@@ -892,8 +909,9 @@ module UnAsync
     #     UnAsync.freeze_service(service_id).value
     def freeze_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{service_id}/freeze", pk, sk, {})
+        make_request_sync('POST', "/services/#{sid}/freeze", pk, sk, {})
       end
     end
 
@@ -910,8 +928,9 @@ module UnAsync
     #     UnAsync.unfreeze_service(service_id).value
     def unfreeze_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{service_id}/unfreeze", pk, sk, {})
+        make_request_sync('POST', "/services/#{sid}/unfreeze", pk, sk, {})
       end
     end
 
@@ -928,8 +947,9 @@ module UnAsync
     #     UnAsync.lock_service(service_id).value
     def lock_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{service_id}/lock", pk, sk, {})
+        make_request_sync('POST', "/services/#{sid}/lock", pk, sk, {})
       end
     end
 
@@ -946,8 +966,9 @@ module UnAsync
     #     UnAsync.unlock_service(service_id).value
     def unlock_service(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{service_id}/unlock", pk, sk, {})
+        make_request_sync('POST', "/services/#{sid}/unlock", pk, sk, {})
       end
     end
 
@@ -967,8 +988,9 @@ module UnAsync
     #     UnAsync.set_unfreeze_on_demand(service_id, true).value
     def set_unfreeze_on_demand(service_id, enabled, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('PATCH', "/services/#{service_id}", pk, sk, { unfreeze_on_demand: enabled })
+        make_request_sync('PATCH', "/services/#{sid}", pk, sk, { unfreeze_on_demand: enabled })
       end
     end
 
@@ -988,8 +1010,9 @@ module UnAsync
     #     UnAsync.set_show_freeze_page(service_id, true).value
     def set_show_freeze_page(service_id, enabled, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('PATCH', "/services/#{service_id}", pk, sk, { show_freeze_page: enabled })
+        make_request_sync('PATCH', "/services/#{sid}", pk, sk, { show_freeze_page: enabled })
       end
     end
 
@@ -1008,8 +1031,9 @@ module UnAsync
     #     puts logs["log"]
     def get_service_logs(service_id, all: false, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        path = "/services/#{service_id}/logs"
+        path = "/services/#{sid}/logs"
         path += '?all=true' if all
         make_request_sync('GET', path, pk, sk)
       end
@@ -1029,8 +1053,9 @@ module UnAsync
     #     puts "Variables: #{status['count']}"
     def get_service_env(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('GET', "/services/#{service_id}/env", pk, sk)
+        make_request_sync('GET', "/services/#{sid}/env", pk, sk)
       end
     end
 
@@ -1048,8 +1073,9 @@ module UnAsync
     #     UnAsync.set_service_env(service_id, "API_KEY=secret\nDEBUG=true").value
     def set_service_env(service_id, env, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_text_sync('PUT', "/services/#{service_id}/env", pk, sk, env)
+        make_request_text_sync('PUT', "/services/#{sid}/env", pk, sk, env)
       end
     end
 
@@ -1067,11 +1093,12 @@ module UnAsync
     #     UnAsync.delete_service_env(service_id).value
     def delete_service_env(service_id, keys: nil, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
         if keys
-          make_request_sync('DELETE', "/services/#{service_id}/env", pk, sk, { keys: keys })
+          make_request_sync('DELETE', "/services/#{sid}/env", pk, sk, { keys: keys })
         else
-          make_request_sync('DELETE', "/services/#{service_id}/env", pk, sk)
+          make_request_sync('DELETE', "/services/#{sid}/env", pk, sk)
         end
       end
     end
@@ -1090,8 +1117,9 @@ module UnAsync
     #     puts result["env"]
     def export_service_env(service_id, public_key: nil, secret_key: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{service_id}/env/export", pk, sk, {})
+        make_request_sync('POST', "/services/#{sid}/env/export", pk, sk, {})
       end
     end
 
@@ -1109,10 +1137,11 @@ module UnAsync
     #     UnAsync.redeploy_service(service_id).value
     def redeploy_service(service_id, public_key: nil, secret_key: nil, bootstrap: nil)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
         data = {}
         data[:bootstrap] = bootstrap if bootstrap
-        make_request_sync('POST', "/services/#{service_id}/redeploy", pk, sk, data)
+        make_request_sync('POST', "/services/#{sid}/redeploy", pk, sk, data)
       end
     end
 
@@ -1132,10 +1161,11 @@ module UnAsync
     #     puts result["stdout"]
     def execute_in_service(service_id, command, public_key: nil, secret_key: nil, timeout: 30_000)
       Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
 
         # Start async execution
-        response = make_request_sync('POST', "/services/#{service_id}/execute", pk, sk, {
+        response = make_request_sync('POST', "/services/#{sid}/execute", pk, sk, {
                                        command: command,
                                        timeout: timeout
                                      })
@@ -1342,12 +1372,29 @@ module UnAsync
       'fth' => 'forth'
     }.freeze
 
+    attr_writer :cli_account_index
+
+    def cli_account_index
+      @cli_account_index || -1
+    end
+
+    # Validate a single URL path segment (resource ID or filter type).
+    # Rejects empty values, traversal ('..'), '/', '?', '#', whitespace, and control chars.
+    def validate_path_segment(value, name = 'id')
+      s = value.to_s
+      if s.empty? || s == '.' || s == '..' || s !~ /\A[A-Za-z0-9._-]+\z/
+        raise ArgumentError, "Invalid #{name}: must match ^[A-Za-z0-9._-]+$"
+      end
+      URI.encode_www_form_component(s)
+    end
+
     # Get ~/.unsandbox directory path, creating if necessary
     #
     # @return [String] Path to unsandbox config directory
     def unsandbox_dir
       dir = File.join(Dir.home, '.unsandbox')
       FileUtils.mkdir_p(dir, mode: 0o700) unless Dir.exist?(dir)
+      File.chmod(0o700, dir)
       dir
     end
 
@@ -1393,28 +1440,43 @@ module UnAsync
       # Tier 1: Method arguments
       return [public_key, secret_key] if public_key && secret_key
 
-      # Tier 2: Environment variables
+      # Resolve effective account_index: parameter takes precedence, then CLI-set value
+      effective_index = account_index
+      effective_index = UnAsync.cli_account_index if effective_index.nil?
+
+      # Tier 2: Explicit account_index (--account N) -> load from CSV row N before env vars
+      if effective_index && effective_index >= 0
+        creds = load_credentials_from_csv(File.join(unsandbox_dir, 'accounts.csv'), effective_index)
+        return creds if creds
+
+        creds = load_credentials_from_csv('accounts.csv', effective_index)
+        return creds if creds
+
+        raise CredentialsError,
+              "Account index #{effective_index} not found in #{File.join(unsandbox_dir, 'accounts.csv')} or ./accounts.csv"
+      end
+
+      # Tier 3: Environment variables
       env_pk = ENV['UNSANDBOX_PUBLIC_KEY']
       env_sk = ENV['UNSANDBOX_SECRET_KEY']
       return [env_pk, env_sk] if env_pk && env_sk
 
-      # Determine account index
-      account_index ||= ENV.fetch('UNSANDBOX_ACCOUNT', '0').to_i
+      # Tier 4: Default CSV lookup (UNSANDBOX_ACCOUNT env or row 0)
+      default_index = ENV.fetch('UNSANDBOX_ACCOUNT', '0').to_i
 
-      # Tier 3: ~/.unsandbox/accounts.csv
-      creds = load_credentials_from_csv(File.join(unsandbox_dir, 'accounts.csv'), account_index)
+      creds = load_credentials_from_csv(File.join(unsandbox_dir, 'accounts.csv'), default_index)
       return creds if creds
 
-      # Tier 4: ./accounts.csv
-      creds = load_credentials_from_csv('accounts.csv', account_index)
+      creds = load_credentials_from_csv('accounts.csv', default_index)
       return creds if creds
 
       raise CredentialsError, <<~MSG
         No credentials found. Please provide via:
           1. Method arguments (public_key:, secret_key:)
-          2. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)
-          3. ~/.unsandbox/accounts.csv
-          4. ./accounts.csv
+          2. --account N flag (CSV row N)
+          3. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)
+          4. ~/.unsandbox/accounts.csv
+          5. ./accounts.csv
       MSG
     end
 
@@ -1564,6 +1626,7 @@ module UnAsync
     # @return [Hash] Final job result
     # @raise [APIError] If timeout reached
     def wait_for_job_sync(job_id, public_key, secret_key, timeout = 3600)
+      jid = validate_path_segment(job_id, 'job_id')
       poll_count = 0
       start_time = Time.now
 
@@ -1577,7 +1640,7 @@ module UnAsync
         sleep(POLL_DELAYS_MS[delay_idx] / 1000.0)
         poll_count += 1
 
-        response = make_request_sync('GET', "/jobs/#{job_id}", public_key, secret_key)
+        response = make_request_sync('GET', "/jobs/#{jid}", public_key, secret_key)
         status = response['status']
 
         return response if %w[completed failed timeout cancelled].include?(status)
@@ -1649,12 +1712,18 @@ module UnAsync
         file_paths: [],
         public_key: nil,
         secret_key: nil,
+        account_index: -1,
         network: 'zerotrust',
         vcpu: 1,
         yes: false,
         artifacts: false,
         output: nil
       }
+
+      # --account N / --account=N is global: extract and remove from ARGV before
+      # subcommand dispatch so `--account 1 key` dispatches to `key` cleanly.
+      cli_extract_account(options)
+      UnAsync.cli_account_index = options[:account_index]
 
       # --os OS / --os=OS is global: take it out of ARGV before dispatch,
       # validate it before any credentials or HTTP request.
@@ -1700,6 +1769,36 @@ module UnAsync
     end
 
     private
+
+    # Remove --account N / --account=N from ARGV into options[:account_index].
+    # Exits with an error on a missing or invalid value.
+    def cli_extract_account(options)
+      i = 0
+      while i < ARGV.length
+        arg = ARGV[i]
+        break if arg == '--'
+
+        if arg == '--account'
+          if i + 1 >= ARGV.length
+            $stderr.puts 'Error: --account requires a non-negative integer value'
+            exit(EXIT_INVALID_ARGS)
+          end
+          value = ARGV[i + 1]
+          ARGV.slice!(i, 2)
+        elsif arg.start_with?('--account=')
+          value = arg.sub('--account=', '')
+          ARGV.slice!(i, 1)
+        else
+          i += 1
+          next
+        end
+        unless value =~ /\A\d+\z/
+          $stderr.puts "Error: invalid --account '#{value}' (expected non-negative integer)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        options[:account_index] = value.to_i
+      end
+    end
 
     # Remove --os OS / --os=OS from ARGV into options[:os] (normalized).
     # Exits with an error on a missing or invalid value.

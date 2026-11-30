@@ -123,6 +123,52 @@ enum UnsandboxError: Error, CustomStringConvertible {
     }
 }
 
+/// Build a validated API URL from API_BASE + path without force-unwrapping.
+func buildAPIURL(path: String) throws -> URL {
+    let urlString = "\(API_BASE)\(path)"
+    guard let url = URL(string: urlString) else {
+        throw UnsandboxError.invalidArgument("Invalid URL: \(urlString)")
+    }
+    return url
+}
+
+/// Validate a single URL path segment (resource ID or filter type).
+/// Rejects empty values, traversal ("." / ".."), "/", "?", "#", whitespace, and control chars.
+func validatePathSegment(_ value: String, name: String = "id") throws -> String {
+    guard !value.isEmpty, value != ".", value != ".." else {
+        throw UnsandboxError.invalidArgument("Invalid \(name): must match ^[A-Za-z0-9._-]+$")
+    }
+    for scalar in value.unicodeScalars {
+        let v = scalar.value
+        let ok = (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || v == 0x2E || v == 0x5F || v == 0x2D
+        if !ok {
+            throw UnsandboxError.invalidArgument("Invalid \(name): must match ^[A-Za-z0-9._-]+$")
+        }
+    }
+    return value
+}
+
+/// Validate a PaaS log source ("all", "api", "portal", or "pool/<node>") and return "/logs/...".
+func buildLogsPath(_ source: String, stream: Bool = false) throws -> String {
+    let suffix = stream ? "/stream" : ""
+    if source.isEmpty {
+        return "/logs/all\(suffix)"
+    }
+    let parts = source.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    if parts.count == 1 {
+        let seg = try validatePathSegment(parts[0], name: "source")
+        return "/logs/\(seg)\(suffix)"
+    }
+    if parts.count == 2 && parts[0] == "pool" {
+        let node = try validatePathSegment(parts[1], name: "pool node")
+        return "/logs/pool/\(node)\(suffix)"
+    }
+    throw UnsandboxError.invalidArgument("Invalid log source '\(source)'")
+}
+
 // MARK: - Credentials Resolution
 
 /// Get ~/.unsandbox directory path, creating if necessary
@@ -135,6 +181,7 @@ func getUnsandboxDir() -> URL {
     if !FileManager.default.fileExists(atPath: unsandboxDir.path) {
         try? FileManager.default.createDirectory(at: unsandboxDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: unsandboxDir.path)
 
     return unsandboxDir
 }
@@ -327,7 +374,7 @@ func handleSudoChallenge(responseData: [String: Any], publicKey: String, secretK
         throw UnsandboxError.invalidArgument("Operation cancelled - no OTP provided")
     }
 
-    let url = URL(string: "\(API_BASE)\(path)")!
+    let url = try buildAPIURL(path: path)
     var request = URLRequest(url: url)
     request.httpMethod = method
     request.timeoutInterval = 120
@@ -402,7 +449,7 @@ func handleSudoChallenge(responseData: [String: Any], publicKey: String, secretK
 
 /// Make an authenticated HTTP request that may require sudo OTP, returns (statusCode, response)
 func makeRequestWithSudo(method: String, path: String, publicKey: String, secretKey: String, data: [String: Any]? = nil) throws -> (Int, [String: Any]) {
-    let url = URL(string: "\(API_BASE)\(path)")!
+    let url = try buildAPIURL(path: path)
     var request = URLRequest(url: url)
     request.httpMethod = method
     request.timeoutInterval = 120
@@ -475,7 +522,7 @@ func makeRequestWithSudo(method: String, path: String, publicKey: String, secret
 
 /// Make an authenticated HTTP request to the API
 func makeRequest(method: String, path: String, publicKey: String, secretKey: String, data: [String: Any]? = nil) throws -> [String: Any] {
-    let url = URL(string: "\(API_BASE)\(path)")!
+    let url = try buildAPIURL(path: path)
     var request = URLRequest(url: url)
     request.httpMethod = method
     request.timeoutInterval = 120
@@ -756,8 +803,9 @@ func executeAsync(language: String, code: String, os: String? = nil, publicKey: 
 
 /// Get current status/result of a job (single poll, no waiting)
 func getJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let jid = try validatePathSegment(jobId, name: "jobId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/jobs/\(jobId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/jobs/\(jid)", publicKey: pk, secretKey: sk)
 }
 
 /// Wait for job completion with exponential backoff polling
@@ -790,8 +838,9 @@ func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = 
 
 /// Cancel a running job
 func cancelJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let jid = try validatePathSegment(jobId, name: "jobId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "DELETE", path: "/jobs/\(jobId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "DELETE", path: "/jobs/\(jid)", publicKey: pk, secretKey: sk)
 }
 
 /// List all jobs for the authenticated account
@@ -828,8 +877,9 @@ func listSessions(publicKey: String? = nil, secretKey: String? = nil) throws -> 
 
 /// Get details of a specific session
 func getSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/sessions/\(sessionId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/sessions/\(sid)", publicKey: pk, secretKey: sk)
 }
 
 /// Create a new interactive session
@@ -874,38 +924,44 @@ func createSession(
 
 /// Delete/terminate a session
 func deleteSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "DELETE", path: "/sessions/\(sessionId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "DELETE", path: "/sessions/\(sid)", publicKey: pk, secretKey: sk)
 }
 
 /// Freeze a session (pause execution, preserve state)
 func freezeSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sessionId)/freeze", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/freeze", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unfreeze a session (resume execution)
 func unfreezeSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sessionId)/unfreeze", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/unfreeze", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Boost a session (increase resources)
 func boostSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sessionId)/boost", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/boost", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unboost a session (return to normal resources)
 func unboostSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sessionId)/unboost", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/unboost", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Execute a shell command in a session
 func shellSession(_ sessionId: String, command: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sessionId)/shell", publicKey: pk, secretKey: sk, data: ["command": command])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/shell", publicKey: pk, secretKey: sk, data: ["command": command])
 }
 
 // MARK: - Service Functions
@@ -969,24 +1025,27 @@ func createService(
 
 /// Get details of a specific service
 func getService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/services/\(serviceId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/services/\(sid)", publicKey: pk, secretKey: sk)
 }
 
 /// Update a service (e.g., resize vCPU/memory)
 func updateService(_ serviceId: String, vcpu: Int? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = [:]
     if let vcpu = vcpu {
         data["vcpu"] = vcpu
     }
-    return try makeRequest(method: "PATCH", path: "/services/\(serviceId)", publicKey: pk, secretKey: sk, data: data)
+    return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: data)
 }
 
 /// Delete/destroy a service (handles 428 sudo OTP challenge)
 func deleteService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/services/\(serviceId)"
+    let path = "/services/\(sid)"
     let (statusCode, response) = try makeRequestWithSudo(method: "DELETE", path: path, publicKey: pk, secretKey: sk)
 
     if statusCode == 428 {
@@ -1001,26 +1060,30 @@ func deleteService(_ serviceId: String, publicKey: String? = nil, secretKey: Str
 
 /// Freeze a service (pause execution, preserve state)
 func freezeService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/freeze", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/services/\(sid)/freeze", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unfreeze a service (resume execution)
 func unfreezeService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/unfreeze", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/services/\(sid)/unfreeze", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Lock a service to prevent accidental deletion
 func lockService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/lock", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/services/\(sid)/lock", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unlock a service to allow deletion (handles 428 sudo OTP challenge)
 func unlockService(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/services/\(serviceId)/unlock"
+    let path = "/services/\(sid)/unlock"
     let (statusCode, response) = try makeRequestWithSudo(method: "POST", path: path, publicKey: pk, secretKey: sk, data: [:])
 
     if statusCode == 428 {
@@ -1035,14 +1098,16 @@ func unlockService(_ serviceId: String, publicKey: String? = nil, secretKey: Str
 
 /// Enable or disable automatic unfreezing on incoming requests
 func setUnfreezeOnDemand(_ serviceId: String, enabled: Bool, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "PATCH", path: "/services/\(serviceId)", publicKey: pk, secretKey: sk, data: ["unfreeze_on_demand": enabled])
+    return try makeRequest(method: "PATCH", path: "/services/\(sid)", publicKey: pk, secretKey: sk, data: ["unfreeze_on_demand": enabled])
 }
 
 /// Get bootstrap/runtime logs for a service
 func getServiceLogs(_ serviceId: String, allLogs: Bool = false, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    var path = "/services/\(serviceId)/logs"
+    var path = "/services/\(sid)/logs"
     if allLogs {
         path += "?all=true"
     }
@@ -1051,31 +1116,36 @@ func getServiceLogs(_ serviceId: String, allLogs: Bool = false, publicKey: Strin
 
 /// Get environment vault status for a service
 func getServiceEnv(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/services/\(serviceId)/env", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/services/\(sid)/env", publicKey: pk, secretKey: sk)
 }
 
 /// Set environment variables for a service
 func setServiceEnv(_ serviceId: String, envDict: [String: String], publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     // PUT /services/{id}/env takes JSON {"env": {KEY: value, ...}}
-    return try makeRequest(method: "PUT", path: "/services/\(serviceId)/env", publicKey: pk, secretKey: sk, data: ["env": envDict])
+    return try makeRequest(method: "PUT", path: "/services/\(sid)/env", publicKey: pk, secretKey: sk, data: ["env": envDict])
 }
 
 /// Delete environment vault from a service
 func deleteServiceEnv(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "DELETE", path: "/services/\(serviceId)/env", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "DELETE", path: "/services/\(sid)/env", publicKey: pk, secretKey: sk)
 }
 
 /// Export environment vault secrets for a service
 func exportServiceEnv(_ serviceId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/env/export", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/services/\(sid)/env/export", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Redeploy a service (re-run bootstrap script)
 func redeployService(_ serviceId: String, bootstrap: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = [:]
     if let bootstrap = bootstrap {
@@ -1085,13 +1155,14 @@ func redeployService(_ serviceId: String, bootstrap: String? = nil, publicKey: S
             data["bootstrap_content"] = bootstrap
         }
     }
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/redeploy", publicKey: pk, secretKey: sk, data: data)
+    return try makeRequest(method: "POST", path: "/services/\(sid)/redeploy", publicKey: pk, secretKey: sk, data: data)
 }
 
 /// Execute a command in a running service container
 func executeInService(_ serviceId: String, command: String, timeout: Int = 30000, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(serviceId)/execute", publicKey: pk, secretKey: sk, data: ["command": command, "timeout": timeout])
+    return try makeRequest(method: "POST", path: "/services/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["command": command, "timeout": timeout])
 }
 
 // MARK: - Snapshot Functions
@@ -1127,14 +1198,16 @@ func listSnapshots(publicKey: String? = nil, secretKey: String? = nil) throws ->
 
 /// Restore a snapshot
 func restoreSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(snapshotId, name: "snapshotId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/snapshots/\(snapshotId)/restore", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/snapshots/\(sid)/restore", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Delete a snapshot (handles 428 sudo OTP challenge)
 func deleteSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(snapshotId, name: "snapshotId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/snapshots/\(snapshotId)"
+    let path = "/snapshots/\(sid)"
     let (statusCode, response) = try makeRequestWithSudo(method: "DELETE", path: path, publicKey: pk, secretKey: sk)
 
     if statusCode == 428 {
@@ -1149,14 +1222,16 @@ func deleteSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: S
 
 /// Lock a snapshot to prevent accidental deletion
 func lockSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(snapshotId, name: "snapshotId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/snapshots/\(snapshotId)/lock", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/snapshots/\(sid)/lock", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unlock a snapshot to allow deletion (handles 428 sudo OTP challenge)
 func unlockSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let sid = try validatePathSegment(snapshotId, name: "snapshotId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/snapshots/\(snapshotId)/unlock"
+    let path = "/snapshots/\(sid)/unlock"
     let (statusCode, response) = try makeRequestWithSudo(method: "POST", path: path, publicKey: pk, secretKey: sk, data: [:])
 
     if statusCode == 428 {
@@ -1179,6 +1254,7 @@ func cloneSnapshot(
     publicKey: String? = nil,
     secretKey: String? = nil
 ) throws -> [String: Any] {
+    let sid = try validatePathSegment(snapshotId, name: "snapshotId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = ["type": cloneType]
     if let name = name {
@@ -1190,7 +1266,7 @@ func cloneSnapshot(
     if let ports = ports {
         data["ports"] = ports
     }
-    return try makeRequest(method: "POST", path: "/snapshots/\(snapshotId)/clone", publicKey: pk, secretKey: sk, data: data)
+    return try makeRequest(method: "POST", path: "/snapshots/\(sid)/clone", publicKey: pk, secretKey: sk, data: data)
 }
 
 // MARK: - Image Functions
@@ -1220,21 +1296,24 @@ func listImages(filterType: String? = nil, publicKey: String? = nil, secretKey: 
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var endpoint = "/images"
     if let filterType = filterType {
-        endpoint = "/images/\(filterType)"
+        let ft = try validatePathSegment(filterType, name: "filterType")
+        endpoint = "/images/\(ft)"
     }
     return try makeRequest(method: "GET", path: endpoint, publicKey: pk, secretKey: sk)
 }
 
 /// Get details of a specific image
 func getImage(_ imageId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/images/\(imageId)", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/images/\(iid)", publicKey: pk, secretKey: sk)
 }
 
 /// Delete an image (handles 428 sudo OTP challenge)
 func deleteImage(_ imageId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/images/\(imageId)"
+    let path = "/images/\(iid)"
     let (statusCode, response) = try makeRequestWithSudo(method: "DELETE", path: path, publicKey: pk, secretKey: sk)
 
     if statusCode == 428 {
@@ -1249,14 +1328,16 @@ func deleteImage(_ imageId: String, publicKey: String? = nil, secretKey: String?
 
 /// Lock an image to prevent accidental deletion
 func lockImage(_ imageId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/lock", publicKey: pk, secretKey: sk, data: [:])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/lock", publicKey: pk, secretKey: sk, data: [:])
 }
 
 /// Unlock an image to allow deletion (handles 428 sudo OTP challenge)
 func unlockImage(_ imageId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/images/\(imageId)/unlock"
+    let path = "/images/\(iid)/unlock"
     let (statusCode, response) = try makeRequestWithSudo(method: "POST", path: path, publicKey: pk, secretKey: sk, data: [:])
 
     if statusCode == 428 {
@@ -1271,8 +1352,9 @@ func unlockImage(_ imageId: String, publicKey: String? = nil, secretKey: String?
 
 /// Set image visibility
 func setImageVisibility(_ imageId: String, visibility: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/visibility", publicKey: pk, secretKey: sk, data: ["visibility": visibility])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/visibility", publicKey: pk, secretKey: sk, data: ["visibility": visibility])
 }
 
 /// Create a new service from an image
@@ -1285,6 +1367,7 @@ func spawnFromImage(
     publicKey: String? = nil,
     secretKey: String? = nil
 ) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = ["network_mode": networkMode]
     if let name = name {
@@ -1296,11 +1379,12 @@ func spawnFromImage(
     if let bootstrap = bootstrap {
         data["bootstrap"] = bootstrap
     }
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/spawn", publicKey: pk, secretKey: sk, data: data)
+    return try makeRequest(method: "POST", path: "/images/\(iid)/spawn", publicKey: pk, secretKey: sk, data: data)
 }
 
 /// Clone an image to create a copy owned by you
 func cloneImage(_ imageId: String, name: String? = nil, description: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = [:]
     if let name = name {
@@ -1309,31 +1393,35 @@ func cloneImage(_ imageId: String, name: String? = nil, description: String? = n
     if let description = description {
         data["description"] = description
     }
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/clone", publicKey: pk, secretKey: sk, data: data)
+    return try makeRequest(method: "POST", path: "/images/\(iid)/clone", publicKey: pk, secretKey: sk, data: data)
 }
 
 /// Grant access to an image
 func grantImageAccess(_ imageId: String, trustedApiKey: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/grant", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/grant", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
 }
 
 /// Revoke access to an image
 func revokeImageAccess(_ imageId: String, trustedApiKey: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(imageId)/revoke", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/revoke", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
 }
 
 /// List trusted keys for an image
 func listImageTrusted(_ imageId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "GET", path: "/images/\(imageId)/trusted", publicKey: pk, secretKey: sk)
+    return try makeRequest(method: "GET", path: "/images/\(iid)/trusted", publicKey: pk, secretKey: sk)
 }
 
 /// Transfer image ownership
 func transferImage(_ imageId: String, toApiKey: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/images/\(imageId)/transfer"
+    let path = "/images/\(iid)/transfer"
     let data: [String: Any] = ["to_api_key": toApiKey]
     let (statusCode, response) = try makeRequestWithSudo(method: "POST", path: path, publicKey: pk, secretKey: sk, data: data)
 
@@ -1353,8 +1441,8 @@ func transferImage(_ imageId: String, toApiKey: String, publicKey: String? = nil
 /// Fetch batch logs from the portal: GET {PORTAL}/logs/{source}
 /// (source: all, api, portal, pool/<node>). Signs the path only.
 func fetchLogs(source: String = "all", lines: Int = 100, since: String = "1h", grep: String? = nil, level: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+    let path = try buildLogsPath(source, stream: false)
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    let path = "/logs/\(source)"
     let (status, data, netError) = portalGet(path: path, query: paasLogsQuery(lines: lines, since: since, grep: grep, level: level), publicKey: pk, secretKey: sk)
     if let netError = netError { throw UnsandboxError.networkError(netError) }
     let json = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
@@ -1407,7 +1495,7 @@ func portalGet(path: String, query: String, publicKey: String, secretKey: String
 
 /// Check API health status
 func healthCheck() throws -> [String: Any] {
-    let url = URL(string: "\(API_BASE)/health")!
+    let url = try buildAPIURL(path: "/health")
     var request = URLRequest(url: url)
     request.httpMethod = "GET"
     request.timeoutInterval = 10
@@ -1475,7 +1563,7 @@ func getVersion() -> [String: String] {
 func validateKeys(publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
 
-    let url = URL(string: "\(API_BASE)/keys/validate")!
+    let url = try buildAPIURL(path: "/keys/validate")
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.timeoutInterval = 30
@@ -2618,8 +2706,14 @@ func paasLogsPrintTagged(_ source: String, _ line: String) {
 }
 
 func runPaasLogs(_ o: PaasLogsOptions, _ pk: String, _ sk: String) -> Int32 {
-    let path = "/logs/\(o.source)"
     if o.follow { return streamPaasLogs(o, pk, sk) }
+    let path: String
+    do {
+        path = try buildLogsPath(o.source, stream: false)
+    } catch {
+        fputs("Error: \(error)\n", stderr)
+        return 2
+    }
     let since = o.since ?? readPaasLogCursor() ?? "5m"
     let (status, data, netError) = portalGet(path: path, query: paasLogsQuery(lines: o.lines, since: since, grep: o.grep, level: o.level), publicKey: pk, secretKey: sk)
     if let netError = netError {
@@ -2695,7 +2789,13 @@ final class PaasSSEDelegate: NSObject, URLSessionDataDelegate {
 }
 
 func streamPaasLogs(_ o: PaasLogsOptions, _ pk: String, _ sk: String) -> Int32 {
-    let path = "/logs/\(o.source)/stream"
+    let path: String
+    do {
+        path = try buildLogsPath(o.source, stream: true)
+    } catch {
+        fputs("Error: \(error)\n", stderr)
+        return 2
+    }
     fputs("Streaming \(o.source) logs... (Ctrl+C to stop)\n", stderr)
     var delay: UInt32 = 2
     var lastRecv: Date? = nil
@@ -2767,15 +2867,29 @@ func formatImageListOutput(_ images: [[String: Any]]) -> String {
     }
 
     var lines: [String] = []
-    lines.append(String(format: "%-38s  %-20s  %-10s  %-10s  %s", "ID", "NAME", "VISIBILITY", "SOURCE", "CREATED"))
+    let headerCols = [
+        "ID".padding(toLength: 38, withPad: " ", startingAt: 0),
+        "NAME".padding(toLength: 20, withPad: " ", startingAt: 0),
+        "VISIBILITY".padding(toLength: 10, withPad: " ", startingAt: 0),
+        "SOURCE".padding(toLength: 10, withPad: " ", startingAt: 0),
+        "CREATED"
+    ]
+    lines.append(headerCols.joined(separator: "  "))
 
     for image in images {
-        let id = (image["image_id"] as? String ?? image["id"] as? String ?? "-").prefix(38)
-        let name = (image["name"] as? String ?? "-").prefix(20)
-        let visibility = (image["visibility"] as? String ?? "private").prefix(10)
-        let sourceType = (image["source_type"] as? String ?? "-").prefix(10)
-        let createdAt = (image["created_at"] as? String ?? "-").prefix(19)
-        lines.append(String(format: "%-38s  %-20s  %-10s  %-10s  %s", String(id), String(name), String(visibility), String(sourceType), String(createdAt)))
+        let id = String((image["image_id"] as? String ?? image["id"] as? String ?? "-").prefix(38))
+        let name = String((image["name"] as? String ?? "-").prefix(20))
+        let visibility = String((image["visibility"] as? String ?? "private").prefix(10))
+        let sourceType = String((image["source_type"] as? String ?? "-").prefix(10))
+        let createdAt = String((image["created_at"] as? String ?? "-").prefix(19))
+        let rowCols = [
+            id.padding(toLength: 38, withPad: " ", startingAt: 0),
+            name.padding(toLength: 20, withPad: " ", startingAt: 0),
+            visibility.padding(toLength: 10, withPad: " ", startingAt: 0),
+            sourceType.padding(toLength: 10, withPad: " ", startingAt: 0),
+            createdAt
+        ]
+        lines.append(rowCols.joined(separator: "  "))
     }
 
     return lines.joined(separator: "\n")
@@ -2801,15 +2915,58 @@ func credentialsCSVPath(_ args: CLIArgs) -> URL? {
     return nil
 }
 
-/// Write data to path created with mode 0600.
+/// Generate 128 bits of random hex for unpredictable temp filenames.
+func randomHex128() -> String {
+    let a = UInt64.random(in: UInt64.min...UInt64.max)
+    let b = UInt64.random(in: UInt64.min...UInt64.max)
+    let sa = String(a, radix: 16)
+    let sb = String(b, radix: 16)
+    let pa = String(repeating: "0", count: max(0, 16 - sa.count)) + sa
+    let pb = String(repeating: "0", count: max(0, 16 - sb.count)) + sb
+    return pa + pb
+}
+
+/// Return true if path is a symbolic link (does not follow the link).
+func isSymlinkPath(_ path: String) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+          let fileType = attrs[.type] as? FileAttributeType else {
+        return false
+    }
+    return fileType == .typeSymbolicLink
+}
+
+/// Atomically write data to path with mode 0600 using a random temp file opened with
+/// O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, refusing symlinks.
 func writePrivateFile(_ path: String, _ text: String) -> Bool {
-    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    if isSymlinkPath(path) {
+        return false
+    }
+    let targetURL = URL(fileURLWithPath: path)
+    let tmp = targetURL.deletingLastPathComponent()
+        .appendingPathComponent(".\(targetURL.lastPathComponent).\(randomHex128()).tmp").path
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     if fd < 0 { return false }
-    let bytes = Array(text.utf8)
-    let written = bytes.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
     fchmod(fd, 0o600)
+    let bytes = Array(text.utf8)
+    var totalWritten = 0
+    var writeOK = true
+    bytes.withUnsafeBufferPointer { buf in
+        guard let base = buf.baseAddress else { return }
+        while totalWritten < bytes.count {
+            let n = write(fd, base.advanced(by: totalWritten), bytes.count - totalWritten)
+            if n <= 0 {
+                writeOK = false
+                break
+            }
+            totalWritten += n
+        }
+    }
     let closed = close(fd)
-    return written == bytes.count && closed == 0
+    if !writeOK || closed != 0 || rename(tmp, path) != 0 {
+        unlink(tmp)
+        return false
+    }
+    return true
 }
 
 /// Replace the secret (2nd field) on the line whose 1st field equals publicKey.
@@ -2831,20 +2988,14 @@ func rewriteAccountsCSV(_ path: URL, publicKey: String, newSecret: String) -> Bo
         }
     }
     if !changed { return false }
-    let tmp = path.deletingLastPathComponent()
-        .appendingPathComponent(".\(path.lastPathComponent).\(getpid()).tmp").path
-    if !writePrivateFile(tmp, lines.joined(separator: "\n")) || rename(tmp, path.path) != 0 {
-        unlink(tmp)
-        return false
-    }
-    return true
+    return writePrivateFile(path.path, lines.joined(separator: "\n"))
 }
 
 /// POST /keys/self/rotate-secret, body {}, fresh signature each call.
 func rotateSecretPost(_ pk: String, _ sk: String, otp: String? = nil, challenge: String? = nil) throws -> (Int, [String: Any]) {
     let path = "/keys/self/rotate-secret"
     let body = "{}"
-    var request = URLRequest(url: URL(string: "\(API_BASE)\(path)")!)
+    var request = URLRequest(url: try buildAPIURL(path: path))
     request.httpMethod = "POST"
     request.timeoutInterval = 120
     let timestamp = Int(Date().timeIntervalSince1970)
@@ -2888,7 +3039,8 @@ func handleKeyRotate(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
 
     var (status, json): (Int, [String: Any])
     if let otpArg = args.otp {
-        guard let saved = try? String(contentsOfFile: challengeFile, encoding: .utf8) else {
+        guard !isSymlinkPath(challengeFile),
+              let saved = try? String(contentsOfFile: challengeFile, encoding: .utf8) else {
             fputs("Error: no rotation in progress; run: un key --rotate\n", stderr)
             exit(2)
         }

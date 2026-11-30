@@ -24,9 +24,11 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from urllib.parse import quote
 
 try:
     import aiohttp
@@ -62,19 +64,45 @@ def _check_aiohttp():
 class _Response:
     """A finished HTTP exchange: status, headers & the whole body, read once."""
 
-    def __init__(self, status_code: int, text: str, url: str = "", headers=None):
+    def __init__(
+        self,
+        status_code: int,
+        text: str,
+        url: str = "",
+        headers=None,
+        request_info=None,
+        history=(),
+    ):
         self.status_code = status_code
         self.text = text
         self.url = url
         self.headers = headers or {}
+        self.request_info = request_info
+        self.history = history
 
     def json(self):
         return json.loads(self.text)
 
     def raise_for_status(self):
         if self.status_code >= 400:
+            req_info = self.request_info
+            if req_info is None:
+                from multidict import CIMultiDict, CIMultiDictProxy
+                from yarl import URL
+
+                req_url = URL(self.url or API_BASE)
+                req_info = aiohttp.RequestInfo(
+                    url=req_url,
+                    method="GET",
+                    headers=CIMultiDictProxy(CIMultiDict(self.headers)),
+                    real_url=req_url,
+                )
             error = aiohttp.ClientResponseError(
-                None, (), status=self.status_code, message=self.text[:200], headers=None
+                req_info,
+                self.history,
+                status=self.status_code,
+                message=self.text[:200],
+                headers=self.headers,
             )
             error.response = self
             raise error
@@ -96,7 +124,14 @@ async def _http(
             async with session.request(
                 method, url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=timeout)
             ) as resp:
-                return _Response(resp.status, await resp.text(), str(resp.url), dict(resp.headers))
+                return _Response(
+                    resp.status,
+                    await resp.text(),
+                    str(resp.url),
+                    dict(resp.headers),
+                    request_info=resp.request_info,
+                    history=resp.history,
+                )
         except asyncio.TimeoutError as e:
             raise aiohttp.ServerTimeoutError(f"Timed out after {timeout}s: {method} {url}") from e
 
@@ -187,6 +222,33 @@ def _resolve_credentials(
         "  4. ~/.unsandbox/accounts.csv\n"
         "  5. ./accounts.csv"
     )
+
+
+def _validate_path_segment(value: str, label: str = "resource ID") -> str:
+    """Validate a single URL path segment and return its percent-encoded form."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    for ch in value:
+        if ch in "/\\?#" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValueError(f"Invalid {label}: {value!r}")
+    return quote(value, safe="")
+
+
+def _write_private_atomic(target: Path, content: str) -> None:
+    """Atomically write content to target via an exclusive 0600 random temp file."""
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _sign_request(
@@ -471,7 +533,7 @@ async def get_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/jobs/{job_id}", public_key, secret_key)
+    return await _make_request("GET", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 async def wait_for_job(
@@ -548,7 +610,7 @@ async def cancel_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("DELETE", f"/jobs/{job_id}", public_key, secret_key)
+    return await _make_request("DELETE", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 async def list_jobs(
@@ -719,7 +781,7 @@ async def session_snapshot(
     if name:
         data["name"] = name
 
-    response = await _make_request("POST", f"/sessions/{session_id}/snapshot", public_key, secret_key, data)
+    response = await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -753,7 +815,7 @@ async def service_snapshot(
     if name:
         data["name"] = name
 
-    response = await _make_request("POST", f"/services/{service_id}/snapshot", public_key, secret_key, data)
+    response = await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -811,7 +873,7 @@ async def get_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return await _make_request("GET", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 async def restore_snapshot(
@@ -836,7 +898,7 @@ async def restore_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/snapshots/{snapshot_id}/restore", public_key, secret_key, {})
+    return await _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/restore", public_key, secret_key, {})
 
 
 async def delete_snapshot(
@@ -861,7 +923,7 @@ async def delete_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("DELETE", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return await _make_request_with_sudo("DELETE", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 # =============================================================================
@@ -915,7 +977,7 @@ async def get_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/sessions/{session_id}", public_key, secret_key)
+    return await _make_request("GET", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 async def create_session(
@@ -991,7 +1053,7 @@ async def delete_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("DELETE", f"/sessions/{session_id}", public_key, secret_key)
+    return await _make_request("DELETE", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 async def freeze_session(
@@ -1016,7 +1078,7 @@ async def freeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/sessions/{session_id}/freeze", public_key, secret_key, {})
+    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/freeze", public_key, secret_key, {})
 
 
 async def unfreeze_session(
@@ -1041,7 +1103,7 @@ async def unfreeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/sessions/{session_id}/unfreeze", public_key, secret_key, {})
+    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unfreeze", public_key, secret_key, {})
 
 
 async def boost_session(
@@ -1066,7 +1128,7 @@ async def boost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/sessions/{session_id}/boost", public_key, secret_key, {})
+    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/boost", public_key, secret_key, {})
 
 
 async def unboost_session(
@@ -1091,7 +1153,7 @@ async def unboost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/sessions/{session_id}/unboost", public_key, secret_key, {})
+    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unboost", public_key, secret_key, {})
 
 
 async def shell_session(
@@ -1123,7 +1185,7 @@ async def shell_session(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "POST",
-        f"/sessions/{session_id}/shell",
+        f"/sessions/{_validate_path_segment(session_id, 'session_id')}/shell",
         public_key,
         secret_key,
         {"command": command},
@@ -1252,7 +1314,7 @@ async def get_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/services/{service_id}", public_key, secret_key)
+    return await _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 async def update_service(
@@ -1286,7 +1348,7 @@ async def update_service(
         data["vcpu"] = vcpu
     data.update(kwargs)
 
-    return await _make_request("PATCH", f"/services/{service_id}", public_key, secret_key, data)
+    return await _make_request("PATCH", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key, data)
 
 
 async def delete_service(
@@ -1311,7 +1373,7 @@ async def delete_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("DELETE", f"/services/{service_id}", public_key, secret_key)
+    return await _make_request_with_sudo("DELETE", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 async def freeze_service(
@@ -1336,7 +1398,7 @@ async def freeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/services/{service_id}/freeze", public_key, secret_key, {})
+    return await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/freeze", public_key, secret_key, {})
 
 
 async def unfreeze_service(
@@ -1361,7 +1423,7 @@ async def unfreeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/services/{service_id}/unfreeze", public_key, secret_key, {})
+    return await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unfreeze", public_key, secret_key, {})
 
 
 async def lock_service(
@@ -1386,7 +1448,7 @@ async def lock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/services/{service_id}/lock", public_key, secret_key, {})
+    return await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/lock", public_key, secret_key, {})
 
 
 async def unlock_service(
@@ -1411,7 +1473,7 @@ async def unlock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("POST", f"/services/{service_id}/unlock", public_key, secret_key, {})
+    return await _make_request_with_sudo("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unlock", public_key, secret_key, {})
 
 
 async def update_service_domains(
@@ -1435,7 +1497,7 @@ async def update_service_domains(
         Response dict with updated domains
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("PUT", f"/services/{service_id}/domains", public_key, secret_key, {action: domains})
+    return await _make_request("PUT", f"/services/{_validate_path_segment(service_id, 'service_id')}/domains", public_key, secret_key, {action: domains})
 
 
 async def set_unfreeze_on_demand(
@@ -1467,7 +1529,7 @@ async def set_unfreeze_on_demand(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"unfreeze_on_demand": enabled},
@@ -1503,7 +1565,7 @@ async def set_show_freeze_page(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"show_freeze_page": enabled},
@@ -1534,7 +1596,7 @@ async def get_service_logs(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/logs"
+    path = f"/services/{_validate_path_segment(service_id, 'service_id')}/logs"
     if all_logs:
         path += "?all=true"
     return await _make_request("GET", path, public_key, secret_key)
@@ -1565,7 +1627,7 @@ async def get_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/services/{service_id}/env", public_key, secret_key)
+    return await _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}/env", public_key, secret_key)
 
 
 async def set_service_env(
@@ -1598,7 +1660,7 @@ async def set_service_env(
     # PUT /services/{id}/env takes JSON {"env": {KEY: value, ...}}
     return await _make_request(
         "PUT",
-        f"/services/{service_id}/env",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/env",
         public_key,
         secret_key,
         {"env": dict(env_dict)},
@@ -1612,11 +1674,13 @@ async def delete_service_env(
     secret_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Delete environment vault or specific keys from a service.
+    Delete environment vault for a service.
 
     Args:
         service_id: Service ID to delete env from
-        keys: Optional list of specific keys to delete; if None, deletes entire vault
+        keys: Individual key deletion is not supported by DELETE /services/:id/env;
+            passing a non-None value raises NotImplementedError to prevent accidental
+            full-vault deletion.
         public_key: Optional API key
         secret_key: Optional API secret
 
@@ -1624,13 +1688,19 @@ async def delete_service_env(
         Response dict with deletion confirmation
 
     Raises:
+        NotImplementedError: When keys is not None
+        ValueError: Invalid service_id or response format
         aiohttp.ClientError: Network errors
-        ValueError: Invalid response format
         CredentialsError: Missing credentials
     """
+    if keys is not None:
+        raise NotImplementedError(
+            "Deleting individual keys is not supported by DELETE /services/:id/env; "
+            "export with export_service_env, edit locally, and call set_service_env"
+        )
+    sid = _validate_path_segment(service_id, "service_id")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/env"
-    # If specific keys provided, could add as query params (API dependent)
+    path = f"/services/{sid}/env"
     return await _make_request("DELETE", path, public_key, secret_key)
 
 
@@ -1659,7 +1729,7 @@ async def export_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/services/{service_id}/env/export", public_key, secret_key, {})
+    return await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/env/export", public_key, secret_key, {})
 
 
 async def redeploy_service(
@@ -1699,7 +1769,7 @@ async def redeploy_service(
     if input_files:
         data["input_files"] = input_files
 
-    return await _make_request("POST", f"/services/{service_id}/redeploy", public_key, secret_key, data)
+    return await _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/redeploy", public_key, secret_key, data)
 
 
 async def execute_in_service(
@@ -1732,7 +1802,7 @@ async def execute_in_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "POST",
-        f"/services/{service_id}/execute",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/execute",
         public_key,
         secret_key,
         {"command": command, "timeout": timeout},
@@ -1765,7 +1835,7 @@ async def resize_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"vcpu": vcpu},
@@ -1799,7 +1869,7 @@ async def lock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/snapshots/{snapshot_id}/lock", public_key, secret_key, {})
+    return await _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/lock", public_key, secret_key, {})
 
 
 async def unlock_snapshot(
@@ -1824,7 +1894,7 @@ async def unlock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("POST", f"/snapshots/{snapshot_id}/unlock", public_key, secret_key, {})
+    return await _make_request_with_sudo("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/unlock", public_key, secret_key, {})
 
 
 async def clone_snapshot(
@@ -1865,7 +1935,7 @@ async def clone_snapshot(
     if ports:
         data["ports"] = ports
 
-    return await _make_request("POST", f"/snapshots/{snapshot_id}/clone", public_key, secret_key, data)
+    return await _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -1944,7 +2014,7 @@ async def list_images(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     endpoint = "/images"
     if filter_type:
-        endpoint = f"/images/{filter_type}"
+        endpoint = f"/images/{_validate_path_segment(filter_type, 'filter_type')}"
     return await _make_request("GET", endpoint, public_key, secret_key)
 
 
@@ -1969,7 +2039,7 @@ async def get_image(
         - trusted_keys, created_at
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/images/{image_id}", public_key, secret_key)
+    return await _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 async def delete_image(
@@ -1991,7 +2061,7 @@ async def delete_image(
         Response dict with deletion confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("DELETE", f"/images/{image_id}", public_key, secret_key)
+    return await _make_request_with_sudo("DELETE", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 async def lock_image(
@@ -2011,7 +2081,7 @@ async def lock_image(
         Response dict with lock status
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{image_id}/lock", public_key, secret_key, {})
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/lock", public_key, secret_key, {})
 
 
 async def unlock_image(
@@ -2031,7 +2101,7 @@ async def unlock_image(
         Response dict with unlock confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request_with_sudo("POST", f"/images/{image_id}/unlock", public_key, secret_key, {})
+    return await _make_request_with_sudo("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/unlock", public_key, secret_key, {})
 
 
 async def set_image_visibility(
@@ -2056,7 +2126,7 @@ async def set_image_visibility(
         Response dict with updated image info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{image_id}/visibility", public_key, secret_key, {"visibility": visibility})
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/visibility", public_key, secret_key, {"visibility": visibility})
 
 
 async def grant_image_access(
@@ -2080,7 +2150,7 @@ async def grant_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{image_id}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 async def revoke_image_access(
@@ -2102,7 +2172,7 @@ async def revoke_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{image_id}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 async def list_image_trusted(
@@ -2123,7 +2193,7 @@ async def list_image_trusted(
         - trusted_keys: List of API public keys with access
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("GET", f"/images/{image_id}/trusted", public_key, secret_key)
+    return await _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}/trusted", public_key, secret_key)
 
 
 async def transfer_image(
@@ -2147,7 +2217,7 @@ async def transfer_image(
         Response dict with updated owner info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{image_id}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
 
 
 async def spawn_from_image(
@@ -2188,7 +2258,7 @@ async def spawn_from_image(
         data["ports"] = ports
     if bootstrap:
         data["bootstrap"] = bootstrap
-    return await _make_request("POST", f"/images/{image_id}/spawn", public_key, secret_key, data)
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/spawn", public_key, secret_key, data)
 
 
 async def clone_image(
@@ -2223,7 +2293,7 @@ async def clone_image(
         data["name"] = name
     if description:
         data["description"] = description
-    return await _make_request("POST", f"/images/{image_id}/clone", public_key, secret_key, data)
+    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -2338,8 +2408,17 @@ PORTAL_BASE = (os.environ.get("UNSANDBOX_PORTAL_URL") or "https://unsandbox.com"
 
 
 def _logs_path(source: str, stream: bool = False) -> str:
-    source = (source or "all").strip("/") or "all"
-    return f"/logs/{source}" + ("/stream" if stream else "")
+    raw = "all" if (source is None or source == "") else source
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid log source: {source!r}")
+    if raw in ("all", "api", "portal"):
+        normalized = raw
+    elif raw.startswith("pool/"):
+        node = _validate_path_segment(raw[5:], "pool node")
+        normalized = f"pool/{node}"
+    else:
+        raise ValueError(f"Invalid log source: {source!r}")
+    return f"/logs/{normalized}" + ("/stream" if stream else "")
 
 
 def _logs_query(**params) -> str:
@@ -2464,10 +2543,10 @@ async def logs_stream(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    async with await _portal_logs_stream(_logs_path(source, stream=True), _logs_query(grep=grep, level=level),
+    async with _portal_logs_stream(_logs_path(source, stream=True), _logs_query(grep=grep, level=level),
                                    public_key, secret_key) as response:
         response.raise_for_status()
-        async for src, line in await _sse_entries(response):
+        async for src, line in _sse_entries(response):
             src = src or source
             if callback:
                 callback(src, line)
@@ -2633,14 +2712,14 @@ async def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
             status = None
             try:
                 # fresh signature each connection (timestamps expire)
-                async with await _portal_logs_stream(path, _logs_query(grep=grep, level=level, since=since),
+                async with _portal_logs_stream(path, _logs_query(grep=grep, level=level, since=since),
                                                public_key, secret_key) as response:
                     status = response.status
                     if status in (401, 403):
                         print(f"Error: HTTP {status} (auth failed)", file=sys.stderr)
                         return 1
                     if status == 200:
-                        async for src, line in await _sse_entries(response):
+                        async for src, line in _sse_entries(response):
                             if src is not None:
                                 print(f"{src:<12} {line}", flush=True)
                             else:
@@ -3713,12 +3792,7 @@ def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
             break
     if not changed:
         return False
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(lines))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _write_private_atomic(path, "\n".join(lines))
     return True
 
 
@@ -3781,10 +3855,8 @@ async def _handle_key_rotate(args, public_key: str, secret_key: str):
                 resp = await post(otp, challenge)
             else:
                 unsandbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(challenge_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(challenge)
-                os.chmod(challenge_file, 0o600)
+                os.chmod(unsandbox_dir, 0o700)
+                _write_private_atomic(challenge_file, challenge)
                 print("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 return
 
@@ -3795,9 +3867,16 @@ async def _handle_key_rotate(args, public_key: str, secret_key: str):
         print("Error: API returned no secret", file=sys.stderr)
         sys.exit(4)
 
-    csv_path = _credentials_csv_path(args)
-    if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
-        print(f"Secret rotated. Updated {csv_path} (public key {public_key}).")
+    updated_path = None
+    try:
+        csv_path = _credentials_csv_path(args)
+        if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
+            updated_path = csv_path
+    except Exception as exc:
+        print(f"Warning: failed to update accounts.csv: {exc}", file=sys.stderr)
+
+    if updated_path:
+        print(f"Secret rotated. Updated {updated_path} (public key {public_key}).")
     else:
         print(f"New secret (shown once, store it now): {new_secret}")
         print("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.")

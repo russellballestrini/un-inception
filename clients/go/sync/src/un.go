@@ -19,7 +19,9 @@ package un
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -35,11 +37,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 )
 
 const (
-	LanguagesCacheTTL    = 3600 // 1 hour
+	LanguagesCacheTTL = 3600 // 1 hour
 )
 
 // APIBase is the API endpoint, overridable via UNSANDBOX_API_URL (trailing slash stripped)
@@ -174,10 +178,10 @@ func loadCredentialsFromCsv(csvPath string, accountIndex int) *Credentials {
 // ResolveCredentials resolves credentials from 4-tier priority system.
 //
 // Priority:
-//   1. Function arguments (publicKey, secretKey non-empty)
-//   2. accountIndex >= 0 → load from accounts.csv row N (before env vars)
-//   3. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)
-//   4. Default CSV lookup (account 0 or UNSANDBOX_ACCOUNT env)
+//  1. Function arguments (publicKey, secretKey non-empty)
+//  2. accountIndex >= 0 → load from accounts.csv row N (before env vars)
+//  3. Environment variables (UNSANDBOX_PUBLIC_KEY, UNSANDBOX_SECRET_KEY)
+//  4. Default CSV lookup (account 0 or UNSANDBOX_ACCOUNT env)
 //
 // Pass accountIndex = -1 to mean "not specified".
 func ResolveCredentials(publicKey, secretKey string, accountIndex int) (*Credentials, error) {
@@ -268,9 +272,59 @@ func signRequest(secretKey string, timestamp int64, method, path string, body []
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// makeRequest makes an authenticated HTTP request to the API
-func makeRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
-	url := APIBase + path
+// validatePathSegment validates a single URL path segment and returns its escaped form.
+func validatePathSegment(value, label string) (string, error) {
+	if value == "" || value == "." || value == ".." {
+		return "", fmt.Errorf("invalid %s: %q", label, value)
+	}
+	for _, r := range value {
+		if r == '/' || r == '\\' || r == '?' || r == '#' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid %s: %q", label, value)
+		}
+	}
+	return url.PathEscape(value), nil
+}
+
+// writePrivateAtomic writes content to targetPath via an exclusive 0600 random temp file.
+func writePrivateAtomic(targetPath string, content []byte) error {
+	var randBuf [8]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(targetPath), fmt.Sprintf(".%s.%s.tmp", filepath.Base(targetPath), hex.EncodeToString(randBuf[:])))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(content)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := os.Chmod(tmp, 0600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, targetPath); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// makeRequestContext makes an authenticated HTTP request to the API with context support
+func makeRequestContext(ctx context.Context, method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	if creds == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqURL := APIBase + path
 	timestamp := time.Now().Unix()
 
 	var body []byte
@@ -284,7 +338,7 @@ func makeRequest(method, path string, creds *Credentials, data interface{}) (map
 
 	signature := signRequest(creds.SecretKey, timestamp, method, path, body)
 
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +373,11 @@ func makeRequest(method, path string, creds *Credentials, data interface{}) (map
 	return result, nil
 }
 
+// makeRequest makes an authenticated HTTP request to the API
+func makeRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	return makeRequestContext(context.Background(), method, path, creds, data)
+}
+
 // SudoChallengeError represents a 428 response requiring OTP confirmation
 type SudoChallengeError struct {
 	ChallengeID string
@@ -333,6 +392,9 @@ func (e *SudoChallengeError) Error() string {
 
 // makeRequestWithSudo makes an authenticated HTTP request with optional sudo headers
 func makeRequestWithSudo(method, path string, creds *Credentials, data interface{}, sudoOTP, sudoChallengeID string) (map[string]interface{}, int, []byte, error) {
+	if creds == nil {
+		return nil, 0, nil, fmt.Errorf("credentials are required")
+	}
 	url := APIBase + path
 	timestamp := time.Now().Unix()
 
@@ -547,7 +609,7 @@ func ExecuteAsync(creds *Credentials, language, code string) (string, error) {
 		"code":     code,
 	}
 
-	response, err := makeRequest("POST", "/execute", creds, data)
+	response, err := makeRequest("POST", "/execute/async", creds, data)
 	if err != nil {
 		return "", err
 	}
@@ -561,26 +623,40 @@ func ExecuteAsync(creds *Credentials, language, code string) (string, error) {
 
 // GetJob gets current status/result of a job (single poll, no waiting)
 func GetJob(creds *Credentials, jobID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/jobs/%s", jobID), creds, nil)
+	id, err := validatePathSegment(jobID, "jobID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/jobs/%s", id), creds, nil)
 }
 
-// WaitForJob waits for job completion with exponential backoff polling
-//
-// Polling delays (ms): [300, 450, 700, 900, 650, 1600, 2000, ...]
-// Cumulative: 300, 750, 1450, 2350, 3000, 4600, 6600ms+
-func WaitForJob(creds *Credentials, jobID string) (map[string]interface{}, error) {
+// WaitForJobContext waits for job completion with exponential backoff polling and context cancellation.
+func WaitForJobContext(ctx context.Context, creds *Credentials, jobID string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(jobID, "jobID")
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pollCount := 0
 
 	for {
-		// Sleep before polling
+		// Sleep before polling, honoring ctx cancellation
 		delayIdx := pollCount
 		if delayIdx >= len(PollDelaysMs) {
 			delayIdx = len(PollDelaysMs) - 1
 		}
-		time.Sleep(time.Duration(PollDelaysMs[delayIdx]) * time.Millisecond)
+		timer := time.NewTimer(time.Duration(PollDelaysMs[delayIdx]) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 		pollCount++
 
-		response, err := GetJob(creds, jobID)
+		response, err := makeRequestContext(ctx, "GET", fmt.Sprintf("/jobs/%s", id), creds, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -595,9 +671,21 @@ func WaitForJob(creds *Credentials, jobID string) (map[string]interface{}, error
 	}
 }
 
+// WaitForJob waits for job completion with exponential backoff polling
+//
+// Polling delays (ms): [300, 450, 700, 900, 650, 1600, 2000, ...]
+// Cumulative: 300, 750, 1450, 2350, 3000, 4600, 6600ms+
+func WaitForJob(creds *Credentials, jobID string) (map[string]interface{}, error) {
+	return WaitForJobContext(context.Background(), creds, jobID)
+}
+
 // CancelJob cancels a running job
 func CancelJob(creds *Credentials, jobID string) (map[string]interface{}, error) {
-	return makeRequest("DELETE", fmt.Sprintf("/jobs/%s", jobID), creds, nil)
+	id, err := validatePathSegment(jobID, "jobID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("DELETE", fmt.Sprintf("/jobs/%s", id), creds, nil)
 }
 
 // ListJobs lists all jobs for the authenticated account
@@ -651,16 +739,19 @@ func GetLanguages(creds *Credentials) ([]string, error) {
 // DetectLanguage detects programming language from filename extension
 //
 // Args:
-//   filename: Filename to detect language from (e.g., "script.py")
+//
+//	filename: Filename to detect language from (e.g., "script.py")
 //
 // Returns:
-//   Language identifier (e.g., "python") or empty string if unknown
+//
+//	Language identifier (e.g., "python") or empty string if unknown
 //
 // Examples:
-//   DetectLanguage("hello.py")   // -> "python"
-//   DetectLanguage("script.js")  // -> "javascript"
-//   DetectLanguage("main.go")    // -> "go"
-//   DetectLanguage("unknown")    // -> ""
+//
+//	DetectLanguage("hello.py")   // -> "python"
+//	DetectLanguage("script.js")  // -> "javascript"
+//	DetectLanguage("main.go")    // -> "go"
+//	DetectLanguage("unknown")    // -> ""
 func DetectLanguage(filename string) string {
 	if !strings.Contains(filename, ".") {
 		return ""
@@ -684,15 +775,18 @@ func DetectLanguage(filename string) string {
 
 // SessionSnapshot creates a snapshot of a session (NEW)
 func SessionSnapshot(creds *Credentials, sessionID, name string, hot bool) (string, error) {
+	sid, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return "", err
+	}
 	data := map[string]interface{}{
-		"session_id": sessionID,
-		"hot":        hot,
+		"hot": hot,
 	}
 	if name != "" {
 		data["name"] = name
 	}
 
-	response, err := makeRequest("POST", "/snapshots", creds, data)
+	response, err := makeRequest("POST", fmt.Sprintf("/sessions/%s/snapshot", sid), creds, data)
 	if err != nil {
 		return "", err
 	}
@@ -706,15 +800,18 @@ func SessionSnapshot(creds *Credentials, sessionID, name string, hot bool) (stri
 
 // ServiceSnapshot creates a snapshot of a service (NEW)
 func ServiceSnapshot(creds *Credentials, serviceID, name string, hot bool) (string, error) {
+	sid, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return "", err
+	}
 	data := map[string]interface{}{
-		"service_id": serviceID,
-		"hot":        hot,
+		"hot": hot,
 	}
 	if name != "" {
 		data["name"] = name
 	}
 
-	response, err := makeRequest("POST", "/snapshots", creds, data)
+	response, err := makeRequest("POST", fmt.Sprintf("/services/%s/snapshot", sid), creds, data)
 	if err != nil {
 		return "", err
 	}
@@ -748,13 +845,21 @@ func ListSnapshots(creds *Credentials) ([]map[string]interface{}, error) {
 
 // RestoreSnapshot restores a snapshot (NEW)
 func RestoreSnapshot(creds *Credentials, snapshotID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/restore", snapshotID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/restore", id), creds, map[string]interface{}{})
 }
 
 // DeleteSnapshot deletes a snapshot (NEW)
 // This operation may require sudo OTP confirmation (428 response handling)
 func DeleteSnapshot(creds *Credentials, snapshotID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("DELETE", fmt.Sprintf("/snapshots/%s", snapshotID), creds, nil)
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("DELETE", fmt.Sprintf("/snapshots/%s", id), creds, nil)
 }
 
 // ============================================================================
@@ -793,7 +898,11 @@ func ListSessions(creds *Credentials) ([]map[string]interface{}, error) {
 
 // GetSession gets details of a specific session.
 func GetSession(creds *Credentials, sessionID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/sessions/%s", sessionID), creds, nil)
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/sessions/%s", id), creds, nil)
 }
 
 // CreateSession creates a new interactive session.
@@ -835,17 +944,29 @@ func CreateSession(creds *Credentials, opts *SessionOptions) (map[string]interfa
 
 // DeleteSession terminates a session.
 func DeleteSession(creds *Credentials, sessionID string) (map[string]interface{}, error) {
-	return makeRequest("DELETE", fmt.Sprintf("/sessions/%s", sessionID), creds, nil)
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("DELETE", fmt.Sprintf("/sessions/%s", id), creds, nil)
 }
 
 // FreezeSession freezes a session (pauses execution, preserves state).
 func FreezeSession(creds *Credentials, sessionID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/sessions/%s/freeze", sessionID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/sessions/%s/freeze", id), creds, map[string]interface{}{})
 }
 
 // UnfreezeSession unfreezes a previously frozen session.
 func UnfreezeSession(creds *Credentials, sessionID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/sessions/%s/unfreeze", sessionID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/sessions/%s/unfreeze", id), creds, map[string]interface{}{})
 }
 
 // BoostSession increases the vCPU allocation for a session.
@@ -856,15 +977,23 @@ func UnfreezeSession(creds *Credentials, sessionID string) (map[string]interface
 //	sessionID: Session ID to boost
 //	vcpu: Number of vCPUs (2, 4, 8, etc.)
 func BoostSession(creds *Credentials, sessionID string, vcpu int) (map[string]interface{}, error) {
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"vcpu": vcpu,
 	}
-	return makeRequest("POST", fmt.Sprintf("/sessions/%s/boost", sessionID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/sessions/%s/boost", id), creds, data)
 }
 
 // UnboostSession resets the vCPU allocation for a session to default.
 func UnboostSession(creds *Credentials, sessionID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/sessions/%s/unboost", sessionID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/sessions/%s/unboost", id), creds, map[string]interface{}{})
 }
 
 // ShellSession executes a command in a session's shell.
@@ -872,10 +1001,15 @@ func UnboostSession(creds *Credentials, sessionID string) (map[string]interface{
 // Note: For interactive shell access, use the WebSocket-based shell endpoint.
 // This function is for executing single commands.
 func ShellSession(creds *Credentials, sessionID, command string) (map[string]interface{}, error) {
-	data := map[string]interface{}{
-		"command": command,
+	id, err := validatePathSegment(sessionID, "sessionID")
+	if err != nil {
+		return nil, err
 	}
-	return makeRequest("POST", fmt.Sprintf("/sessions/%s/shell", sessionID), creds, data)
+	data := map[string]interface{}{
+		"language": "bash",
+		"code":     command,
+	}
+	return makeRequest("POST", fmt.Sprintf("/sessions/%s/execute", id), creds, data)
 }
 
 // ============================================================================
@@ -965,50 +1099,82 @@ func CreateService(creds *Credentials, name string, ports []int, bootstrap strin
 
 // GetService gets details of a specific service.
 func GetService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/services/%s", serviceID), creds, nil)
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/services/%s", id), creds, nil)
 }
 
 // UpdateService updates a service's configuration.
 func UpdateService(creds *Credentials, serviceID string, opts *ServiceUpdateOptions) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
 	data := make(map[string]interface{})
 	if opts != nil {
 		if opts.VCPU > 0 {
 			data["vcpu"] = opts.VCPU
 		}
 	}
-	return makeRequest("PATCH", fmt.Sprintf("/services/%s", serviceID), creds, data)
+	return makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, data)
 }
 
 // DeleteService destroys a service.
 // This operation may require sudo OTP confirmation (428 response handling)
 func DeleteService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("DELETE", fmt.Sprintf("/services/%s", serviceID), creds, nil)
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("DELETE", fmt.Sprintf("/services/%s", id), creds, nil)
 }
 
 // FreezeService freezes a service (pauses execution, preserves state).
 func FreezeService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/services/%s/freeze", serviceID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/services/%s/freeze", id), creds, map[string]interface{}{})
 }
 
 // UnfreezeService unfreezes a previously frozen service.
 func UnfreezeService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/services/%s/unfreeze", serviceID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/services/%s/unfreeze", id), creds, map[string]interface{}{})
 }
 
 // LockService locks a service to prevent modifications or deletion.
 func LockService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/services/%s/lock", serviceID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/services/%s/lock", id), creds, map[string]interface{}{})
 }
 
 // UnlockService unlocks a previously locked service.
 // This operation may require sudo OTP confirmation (428 response handling)
 func UnlockService(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("POST", fmt.Sprintf("/services/%s/unlock", serviceID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("POST", fmt.Sprintf("/services/%s/unlock", id), creds, map[string]interface{}{})
 }
 
 // SetUnfreezeOnDemand enables or disables automatic unfreezing on HTTP request.
 func SetUnfreezeOnDemand(creds *Credentials, serviceID string, enabled bool) (map[string]interface{}, error) {
-	return makeRequest("PATCH", fmt.Sprintf("/services/%s", serviceID), creds, map[string]interface{}{
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, map[string]interface{}{
 		"unfreeze_on_demand": enabled,
 	})
 }
@@ -1021,9 +1187,13 @@ func SetUnfreezeOnDemand(creds *Credentials, serviceID string, enabled bool) (ma
 //	serviceID: Service ID
 //	all: If true, returns all logs; if false, returns only recent logs
 func GetServiceLogs(creds *Credentials, serviceID string, all bool) (map[string]interface{}, error) {
-	path := fmt.Sprintf("/services/%s/logs", serviceID)
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/services/%s/logs", id)
 	if all {
-		path = fmt.Sprintf("/services/%s/logs?all=true", serviceID)
+		path = fmt.Sprintf("/services/%s/logs?all=true", id)
 	}
 	return makeRequest("GET", path, creds, nil)
 }
@@ -1031,7 +1201,11 @@ func GetServiceLogs(creds *Credentials, serviceID string, all bool) (map[string]
 // GetServiceEnv retrieves the environment variable names for a service.
 // Note: Values are not returned for security; use ExportServiceEnv for full export.
 func GetServiceEnv(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/services/%s/env", serviceID), creds, nil)
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/services/%s/env", id), creds, nil)
 }
 
 // SetServiceEnv sets environment variables for a service.
@@ -1042,7 +1216,11 @@ func GetServiceEnv(creds *Credentials, serviceID string) (map[string]interface{}
 //	serviceID: Service ID
 //	env: Map of environment variable names to values
 func SetServiceEnv(creds *Credentials, serviceID string, env map[string]string) (map[string]interface{}, error) {
-	return makeRequest("PUT", fmt.Sprintf("/services/%s/env", serviceID), creds, map[string]interface{}{"env": env})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("PUT", fmt.Sprintf("/services/%s/env", id), creds, map[string]interface{}{"env": env})
 }
 
 // DeleteServiceEnv deletes environment variables from a service.
@@ -1053,17 +1231,25 @@ func SetServiceEnv(creds *Credentials, serviceID string, env map[string]string) 
 //	serviceID: Service ID
 //	keys: List of environment variable names to delete (nil deletes all)
 func DeleteServiceEnv(creds *Credentials, serviceID string, keys []string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
 	var data interface{}
 	if keys != nil {
 		data = map[string]interface{}{"keys": keys}
 	}
-	return makeRequest("DELETE", fmt.Sprintf("/services/%s/env", serviceID), creds, data)
+	return makeRequest("DELETE", fmt.Sprintf("/services/%s/env", id), creds, data)
 }
 
 // ExportServiceEnv exports all environment variables for a service.
 // Returns the full .env format content with values.
 func ExportServiceEnv(creds *Credentials, serviceID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/services/%s/env/export", serviceID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/services/%s/env/export", id), creds, map[string]interface{}{})
 }
 
 // RedeployService redeploys a service with optional new bootstrap script.
@@ -1075,6 +1261,10 @@ func ExportServiceEnv(creds *Credentials, serviceID string) (map[string]interfac
 //	bootstrap: New bootstrap script (empty string to keep existing)
 //	inputFiles: Optional files to include (written to /tmp/ in container)
 func RedeployService(creds *Credentials, serviceID string, bootstrap string, inputFiles []InputFile) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
 	data := make(map[string]interface{})
 	if bootstrap != "" {
 		data["bootstrap"] = bootstrap
@@ -1082,15 +1272,19 @@ func RedeployService(creds *Credentials, serviceID string, bootstrap string, inp
 	if len(inputFiles) > 0 {
 		data["input_files"] = inputFiles
 	}
-	return makeRequest("POST", fmt.Sprintf("/services/%s/redeploy", serviceID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/services/%s/redeploy", id), creds, data)
 }
 
 // ExecuteInService executes a command in a running service.
 func ExecuteInService(creds *Credentials, serviceID, command string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"command": command,
 	}
-	return makeRequest("POST", fmt.Sprintf("/services/%s/execute", serviceID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/services/%s/execute", id), creds, data)
 }
 
 // ResizeService changes the vCPU count for a running service.
@@ -1101,10 +1295,14 @@ func ExecuteInService(creds *Credentials, serviceID, command string) (map[string
 //	serviceID: Service ID
 //	vcpu: New vCPU count (1-8)
 func ResizeService(creds *Credentials, serviceID string, vcpu int) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"vcpu": vcpu,
 	}
-	return makeRequest("POST", fmt.Sprintf("/services/%s/resize", serviceID), creds, data)
+	return makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, data)
 }
 
 // ============================================================================
@@ -1113,20 +1311,28 @@ func ResizeService(creds *Credentials, serviceID string, vcpu int) (map[string]i
 
 // LockSnapshot locks a snapshot to prevent deletion.
 func LockSnapshot(creds *Credentials, snapshotID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/lock", snapshotID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/lock", id), creds, map[string]interface{}{})
 }
 
 // UnlockSnapshot unlocks a previously locked snapshot.
 // This operation may require sudo OTP confirmation (428 response handling)
 func UnlockSnapshot(creds *Credentials, snapshotID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", snapshotID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", id), creds, map[string]interface{}{})
 }
 
 // CloneSnapshotOptions contains optional parameters for snapshot cloning.
 type CloneSnapshotOptions struct {
-	Name   string   // Name for the cloned resource
-	Shell  string   // Shell to use (for session clones)
-	Ports  []int    // Ports to expose (for service clones)
+	Name  string // Name for the cloned resource
+	Shell string // Shell to use (for session clones)
+	Ports []int  // Ports to expose (for service clones)
 }
 
 // CloneSnapshot clones a snapshot into a new session or service.
@@ -1138,6 +1344,10 @@ type CloneSnapshotOptions struct {
 //	cloneType: "session" or "service"
 //	opts: Optional clone configuration (can be nil)
 func CloneSnapshot(creds *Credentials, snapshotID, cloneType string, opts *CloneSnapshotOptions) (map[string]interface{}, error) {
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"type": cloneType,
 	}
@@ -1154,7 +1364,7 @@ func CloneSnapshot(creds *Credentials, snapshotID, cloneType string, opts *Clone
 		}
 	}
 
-	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/clone", snapshotID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/snapshots/%s/clone", id), creds, data)
 }
 
 // ============================================================================
@@ -1242,7 +1452,11 @@ func Image(creds *Credentials, prompt string, opts *ImageOptions) (*ImageResult,
 
 // GetSnapshot gets details of a specific snapshot.
 func GetSnapshot(creds *Credentials, snapshotID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/snapshots/%s", snapshotID), creds, nil)
+	id, err := validatePathSegment(snapshotID, "snapshotID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/snapshots/%s", id), creds, nil)
 }
 
 // ============================================================================
@@ -1298,7 +1512,11 @@ func ImagePublish(creds *Credentials, sourceType, sourceID string, opts *ImagePu
 func ListImages(creds *Credentials, filterType string) ([]map[string]interface{}, error) {
 	path := "/images"
 	if filterType != "" {
-		path = fmt.Sprintf("/images/%s", filterType)
+		ft, err := validatePathSegment(filterType, "filterType")
+		if err != nil {
+			return nil, err
+		}
+		path = fmt.Sprintf("/images/%s", ft)
 	}
 
 	response, err := makeRequest("GET", path, creds, nil)
@@ -1321,7 +1539,11 @@ func ListImages(creds *Credentials, filterType string) ([]map[string]interface{}
 
 // GetImage gets details of a specific LXD container image.
 func GetImage(creds *Credentials, imageID string) (map[string]interface{}, error) {
-	return makeRequest("GET", fmt.Sprintf("/images/%s", imageID), creds, nil)
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/images/%s", id), creds, nil)
 }
 
 // DeleteImage deletes an LXD container image.
@@ -1329,18 +1551,30 @@ func GetImage(creds *Credentials, imageID string) (map[string]interface{}, error
 // Note: Locked images cannot be deleted. Use UnlockImage first if needed.
 // This operation may require sudo OTP confirmation (428 response handling)
 func DeleteImage(creds *Credentials, imageID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("DELETE", fmt.Sprintf("/images/%s", imageID), creds, nil)
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("DELETE", fmt.Sprintf("/images/%s", id), creds, nil)
 }
 
 // LockImage locks an LXD container image to prevent deletion.
 func LockImage(creds *Credentials, imageID string) (map[string]interface{}, error) {
-	return makeRequest("POST", fmt.Sprintf("/images/%s/lock", imageID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/images/%s/lock", id), creds, map[string]interface{}{})
 }
 
 // UnlockImage unlocks a previously locked LXD container image.
 // This operation may require sudo OTP confirmation (428 response handling)
 func UnlockImage(creds *Credentials, imageID string) (map[string]interface{}, error) {
-	return makeDestructiveRequest("POST", fmt.Sprintf("/images/%s/unlock", imageID), creds, map[string]interface{}{})
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
+	return makeDestructiveRequest("POST", fmt.Sprintf("/images/%s/unlock", id), creds, map[string]interface{}{})
 }
 
 // SetImageVisibility sets the visibility of an LXD container image.
@@ -1351,10 +1585,14 @@ func UnlockImage(creds *Credentials, imageID string) (map[string]interface{}, er
 //	imageID: Image ID
 //	visibility: Visibility level ("private", "shared", or "public")
 func SetImageVisibility(creds *Credentials, imageID, visibility string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"visibility": visibility,
 	}
-	return makeRequest("POST", fmt.Sprintf("/images/%s/visibility", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/visibility", id), creds, data)
 }
 
 // GrantImageAccess grants access to an LXD container image for another API key.
@@ -1365,10 +1603,14 @@ func SetImageVisibility(creds *Credentials, imageID, visibility string) (map[str
 //	imageID: Image ID
 //	trustedKey: The public API key to grant access to
 func GrantImageAccess(creds *Credentials, imageID, trustedKey string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"trusted_key": trustedKey,
 	}
-	return makeRequest("POST", fmt.Sprintf("/images/%s/grant", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/grant", id), creds, data)
 }
 
 // RevokeImageAccess revokes access to an LXD container image from another API key.
@@ -1379,15 +1621,23 @@ func GrantImageAccess(creds *Credentials, imageID, trustedKey string) (map[strin
 //	imageID: Image ID
 //	trustedKey: The public API key to revoke access from
 func RevokeImageAccess(creds *Credentials, imageID, trustedKey string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"trusted_key": trustedKey,
 	}
-	return makeRequest("POST", fmt.Sprintf("/images/%s/revoke", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/revoke", id), creds, data)
 }
 
 // ListImageTrusted lists the API keys that have been granted access to an image.
 func ListImageTrusted(creds *Credentials, imageID string) ([]map[string]interface{}, error) {
-	response, err := makeRequest("GET", fmt.Sprintf("/images/%s/trusted", imageID), creds, nil)
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
+	response, err := makeRequest("GET", fmt.Sprintf("/images/%s/trusted", id), creds, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1413,10 +1663,14 @@ func ListImageTrusted(creds *Credentials, imageID string) ([]map[string]interfac
 //	imageID: Image ID
 //	toAPIKey: The public API key to transfer ownership to
 func TransferImage(creds *Credentials, imageID, toAPIKey string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := map[string]interface{}{
 		"to_api_key": toAPIKey,
 	}
-	return makeRequest("POST", fmt.Sprintf("/images/%s/transfer", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/transfer", id), creds, data)
 }
 
 // SpawnFromImageOptions contains options for spawning a service from an image.
@@ -1439,6 +1693,10 @@ type SpawnFromImageOptions struct {
 //
 //	Service info including service_id
 func SpawnFromImage(creds *Credentials, imageID string, opts *SpawnFromImageOptions) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := make(map[string]interface{})
 
 	if opts != nil {
@@ -1456,7 +1714,7 @@ func SpawnFromImage(creds *Credentials, imageID string, opts *SpawnFromImageOpti
 		}
 	}
 
-	return makeRequest("POST", fmt.Sprintf("/images/%s/spawn", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/spawn", id), creds, data)
 }
 
 // CloneImageOptions contains options for cloning an LXD container image.
@@ -1477,6 +1735,10 @@ type CloneImageOptions struct {
 //
 //	New image info including image_id
 func CloneImage(creds *Credentials, imageID string, opts *CloneImageOptions) (map[string]interface{}, error) {
+	id, err := validatePathSegment(imageID, "imageID")
+	if err != nil {
+		return nil, err
+	}
 	data := make(map[string]interface{})
 
 	if opts != nil {
@@ -1488,7 +1750,7 @@ func CloneImage(creds *Credentials, imageID string, opts *CloneImageOptions) (ma
 		}
 	}
 
-	return makeRequest("POST", fmt.Sprintf("/images/%s/clone", imageID), creds, data)
+	return makeRequest("POST", fmt.Sprintf("/images/%s/clone", id), creds, data)
 }
 
 // ============================================================================
@@ -1513,15 +1775,28 @@ type LogsFetchOptions struct {
 }
 
 // logsPath returns the portal path for a source: /logs/{source}[/stream].
-func logsPath(source string, stream bool) string {
+func logsPath(source string, stream bool) (string, error) {
 	if source == "" {
 		source = "all"
 	}
-	p := "/logs/" + source
+	var normalized string
+	switch {
+	case source == "all" || source == "api" || source == "portal":
+		normalized = source
+	case strings.HasPrefix(source, "pool/"):
+		node, err := validatePathSegment(strings.TrimPrefix(source, "pool/"), "pool node")
+		if err != nil {
+			return "", err
+		}
+		normalized = "pool/" + node
+	default:
+		return "", fmt.Errorf("invalid log source: %q", source)
+	}
+	p := "/logs/" + normalized
 	if stream {
 		p += "/stream"
 	}
-	return p
+	return p, nil
 }
 
 // logsQuery builds "?k=v&..." from ordered pairs, skipping empty values.
@@ -1541,6 +1816,9 @@ func logsQuery(pairs ...string) string {
 // portalGet signs path only (the server verifies conn.request_path, no query)
 // and sends GET {PortalBase}{path}{query}.
 func portalGet(creds *Credentials, path, query string, client *http.Client) (*http.Response, error) {
+	if creds == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
 	timestamp := time.Now().Unix()
 	req, err := http.NewRequest("GET", PortalBase+path+query, nil)
 	if err != nil {
@@ -1562,8 +1840,12 @@ func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (in
 	if lines <= 0 {
 		lines = 100
 	}
+	lp, err := logsPath(source, false)
+	if err != nil {
+		return 0, nil, err
+	}
 	q := logsQuery("lines", strconv.Itoa(lines), "since", opts.Since, "grep", opts.Grep, "level", opts.Level)
-	resp, err := portalGet(creds, logsPath(source, false), q, &http.Client{Timeout: 120 * time.Second})
+	resp, err := portalGet(creds, lp, q, &http.Client{Timeout: 120 * time.Second})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1603,8 +1885,12 @@ type LogCallback func(source, line string)
 
 // logsStreamOnce opens one SSE connection; returns HTTP status (0 on network error).
 func logsStreamOnce(creds *Credentials, source, grep, level, since string, callback LogCallback) (int, error) {
+	lp, err := logsPath(source, true)
+	if err != nil {
+		return 0, err
+	}
 	q := logsQuery("grep", grep, "level", level, "since", since)
-	resp, err := portalGet(creds, logsPath(source, true), q, &http.Client{Timeout: 0})
+	resp, err := portalGet(creds, lp, q, &http.Client{Timeout: 0})
 	if err != nil {
 		return 0, err
 	}
@@ -1926,16 +2212,24 @@ func Version() string {
 }
 
 // lastError holds the most recent error message for thread-safe access.
-var lastError string
+var (
+	lastErrorMu sync.RWMutex
+	lastError   string
+)
 
 // SetLastError sets the last error message (internal use).
 func SetLastError(msg string) {
+	lastErrorMu.Lock()
 	lastError = msg
+	lastErrorMu.Unlock()
 }
 
 // LastError returns the most recent error message from the SDK.
 func LastError() string {
-	return lastError
+	lastErrorMu.RLock()
+	msg := lastError
+	lastErrorMu.RUnlock()
+	return msg
 }
 
 // ============================================================================
@@ -1944,12 +2238,12 @@ func LastError() string {
 
 // Exit codes
 const (
-	ExitSuccess        = 0
-	ExitGeneralError   = 1
-	ExitInvalidArgs    = 2
-	ExitAuthError      = 3
-	ExitAPIError       = 4
-	ExitTimeout        = 5
+	ExitSuccess      = 0
+	ExitGeneralError = 1
+	ExitInvalidArgs  = 2
+	ExitAuthError    = 3
+	ExitAPIError     = 4
+	ExitTimeout      = 5
 )
 
 // CLIOptions holds parsed CLI arguments
@@ -2618,7 +2912,9 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if err != nil {
 			return cliError(err.Error(), ExitAPIError)
 		}
-		if content, ok := logs["logs"].(string); ok {
+		if content, ok := logs["log"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := logs["logs"].(string); ok {
 			fmt.Print(content)
 		}
 		return ExitSuccess
@@ -2630,7 +2926,9 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if err != nil {
 			return cliError(err.Error(), ExitAPIError)
 		}
-		if content, ok := logs["logs"].(string); ok {
+		if content, ok := logs["log"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := logs["logs"].(string); ok {
 			fmt.Print(content)
 		}
 		return ExitSuccess
@@ -3455,7 +3753,10 @@ func runKey(creds *Credentials) int {
 	switch {
 	case status >= 200 && status < 300:
 		if result == nil {
-			return cliError(err.Error(), ExitAPIError)
+			if err != nil {
+				return cliError(err.Error(), ExitAPIError)
+			}
+			return cliError("empty or null response from /keys/validate", ExitAPIError)
 		}
 		if st, ok := result["status"].(string); ok {
 			state = st
@@ -3611,18 +3912,7 @@ func rewriteAccountsCsv(path, publicKey, newSecret string) bool {
 	if !changed {
 		return false
 	}
-	tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".%s.%d.tmp", filepath.Base(path), os.Getpid()))
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return false
-	}
-	_, werr := f.WriteString(strings.Join(lines, "\n"))
-	cerr := f.Close()
-	if werr != nil || cerr != nil || os.Chmod(tmp, 0600) != nil || os.Rename(tmp, path) != nil {
-		os.Remove(tmp)
-		return false
-	}
-	return true
+	return writePrivateAtomic(path, []byte(strings.Join(lines, "\n"))) == nil
 }
 
 // stdinIsTerminal reports whether stdin is an interactive terminal
@@ -3721,10 +4011,12 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 				if err := os.MkdirAll(unsandboxDir, 0700); err != nil {
 					return cliError(err.Error(), ExitGeneralError)
 				}
-				if err := os.WriteFile(challengeFile, []byte(challenge), 0600); err != nil {
+				if err := os.Chmod(unsandboxDir, 0700); err != nil {
 					return cliError(err.Error(), ExitGeneralError)
 				}
-				os.Chmod(challengeFile, 0600)
+				if err := writePrivateAtomic(challengeFile, []byte(challenge)); err != nil {
+					return cliError(err.Error(), ExitGeneralError)
+				}
 				fmt.Println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
 				return ExitSuccess
 			}
@@ -3792,7 +4084,7 @@ func runLanguages(creds *Credentials, args []string) int {
 // osMissingValue marks a --os flag given without a value (fails NormalizeOS).
 const osMissingValue = "\x00missing"
 
-// osEmptyValue marks "--os ''", an explicitly empty value (fails NormalizeOS).
+// osEmptyValue marks "--os ”", an explicitly empty value (fails NormalizeOS).
 const osEmptyValue = "\x00empty"
 
 // NormalizeOS validates a target OS name case-insensitively and returns its
@@ -3820,9 +4112,18 @@ func NormalizeOS(v string) (string, error) {
 func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 	opts := &CLIOptions{AccountIndex: -1}
 	remaining := []string{}
+	inSubcommand := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if inSubcommand && (arg == "-h" || arg == "--help" || arg == "-s" || arg == "--shell") {
+			remaining = append(remaining, arg)
+			if (arg == "-s" || arg == "--shell") && i+1 < len(args) {
+				remaining = append(remaining, args[i+1])
+				i++
+			}
+			continue
+		}
 		switch {
 		case arg == "-s" || arg == "--shell":
 			if i+1 < len(args) {
@@ -3900,11 +4201,27 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 		case arg == "-h" || arg == "--help":
 			opts.Help = true
 		default:
+			if len(remaining) == 0 {
+				switch arg {
+				case "session", "service", "snapshot", "image", "key", "languages":
+					inSubcommand = true
+				}
+			}
 			remaining = append(remaining, arg)
 		}
 	}
 
 	return opts, remaining
+}
+
+// hasHelpFlag reports whether args contains -h or --help.
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 // CliMain is the main entry point for the CLI
@@ -3939,12 +4256,34 @@ func CliMain() {
 	cmdArgs := remaining
 	if len(remaining) > 0 {
 		switch remaining[0] {
-		case "session", "service", "snapshot", "key", "languages":
+		case "session", "service", "snapshot", "image", "key", "languages":
 			command = remaining[0]
 			cmdArgs = remaining[1:]
 		default:
 			command = "execute"
 			opts.Args = remaining
+		}
+	}
+
+	// Handle subcommand help before credential resolution so `--help` never
+	// requires credentials or touches the API.
+	if opts.Help || hasHelpFlag(cmdArgs) {
+		switch command {
+		case "session":
+			printSessionUsage()
+			os.Exit(ExitSuccess)
+		case "service":
+			printServiceUsage()
+			os.Exit(ExitSuccess)
+		case "snapshot":
+			printSnapshotUsage()
+			os.Exit(ExitSuccess)
+		case "image":
+			printImageUsage()
+			os.Exit(ExitSuccess)
+		case "key", "languages", "execute", "":
+			printUsage()
+			os.Exit(ExitSuccess)
 		}
 	}
 
