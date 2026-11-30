@@ -24,7 +24,12 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 try:
     import requests
@@ -63,7 +68,29 @@ def _get_unsandbox_dir() -> Path:
     home = Path.home()
     unsandbox_dir = home / ".unsandbox"
     unsandbox_dir.mkdir(exist_ok=True, mode=0o700)
+    try:
+        os.chmod(unsandbox_dir, 0o700)
+    except OSError:
+        pass
     return unsandbox_dir
+
+
+def _parse_account_env() -> int:
+    """Parse UNSANDBOX_ACCOUNT env var as a non-negative integer (default 0)."""
+    raw = os.environ.get("UNSANDBOX_ACCOUNT")
+    if raw is None:
+        return 0
+    try:
+        idx = int(raw.strip())
+    except ValueError:
+        raise CredentialsError(
+            f"Invalid UNSANDBOX_ACCOUNT value {raw!r}: must be a non-negative integer"
+        )
+    if idx < 0:
+        raise CredentialsError(
+            f"Invalid UNSANDBOX_ACCOUNT value {raw!r}: must be a non-negative integer"
+        )
+    return idx
 
 
 def _load_credentials_from_csv(csv_path: Path, account_index: int = 0) -> Optional[tuple[str, str]]:
@@ -126,7 +153,7 @@ def _resolve_credentials(
         return (env_pk, env_sk)
 
     # Tier 4: Default CSV lookup (UNSANDBOX_ACCOUNT env or index 0)
-    default_index = int(os.environ.get("UNSANDBOX_ACCOUNT", "0"))
+    default_index = _parse_account_env()
     unsandbox_dir = _get_unsandbox_dir()
     creds = _load_credentials_from_csv(unsandbox_dir / "accounts.csv", default_index)
     if creds:
@@ -156,6 +183,27 @@ def _validate_path_segment(value: str, label: str = "resource ID") -> str:
     return quote(value, safe="")
 
 
+def _validate_base_url(url: str, name: str = "base URL") -> str:
+    """Validate that a base URL uses http:// or https:// with a non-empty hostname."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"Invalid {name}: {url!r}")
+    stripped = url.strip().rstrip("/")
+    parsed = urlparse(stripped)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid {name}: must use http:// or https:// with a non-empty hostname"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Invalid {name}: userinfo is not allowed in base URL")
+    if parsed.query or parsed.fragment or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped
+    ):
+        raise ValueError(
+            f"Invalid {name}: must not contain whitespace, control characters, query, or fragment"
+        )
+    return stripped
+
+
 def _write_private_atomic(target: Path, content: str) -> None:
     """Atomically write content to target via an exclusive 0600 random temp file."""
     tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
@@ -163,6 +211,8 @@ def _write_private_atomic(target: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, target)
     except Exception:
@@ -171,6 +221,18 @@ def _write_private_atomic(target: Path, content: str) -> None:
         except OSError:
             pass
         raise
+    dir_fd = None
+    try:
+        dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 def _sign_request(
@@ -214,7 +276,8 @@ def _make_request(
     Raises DependencyError if requests is not installed.
     """
     _check_requests()
-    url = f"{API_BASE}{path}"
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}{path}"
     timestamp = int(time.time())
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
@@ -230,15 +293,15 @@ def _make_request(
     }
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=120)
+        response = requests.get(url, headers=headers, timeout=120, allow_redirects=False)
     elif method == "POST":
-        response = requests.post(url, headers=headers, data=payload, timeout=120)
+        response = requests.post(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PUT":
-        response = requests.put(url, headers=headers, data=payload, timeout=120)
+        response = requests.put(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PATCH":
-        response = requests.patch(url, headers=headers, data=payload, timeout=120)
+        response = requests.patch(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "DELETE":
-        response = requests.delete(url, headers=headers, data=payload, timeout=120)
+        response = requests.delete(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -264,7 +327,9 @@ def _make_request_with_sudo(
     """
     import sys
 
-    url = f"{API_BASE}{path}"
+    _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}{path}"
     timestamp = int(time.time())
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
@@ -280,15 +345,15 @@ def _make_request_with_sudo(
     }
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=120)
+        response = requests.get(url, headers=headers, timeout=120, allow_redirects=False)
     elif method == "POST":
-        response = requests.post(url, headers=headers, data=payload, timeout=120)
+        response = requests.post(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PUT":
-        response = requests.put(url, headers=headers, data=payload, timeout=120)
+        response = requests.put(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PATCH":
-        response = requests.patch(url, headers=headers, data=payload, timeout=120)
+        response = requests.patch(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "DELETE":
-        response = requests.delete(url, headers=headers, data=payload, timeout=120)
+        response = requests.delete(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -296,9 +361,18 @@ def _make_request_with_sudo(
     if response.status_code == 428:
         try:
             challenge_data = response.json()
-            challenge_id = challenge_data.get("challenge_id", "")
+            if isinstance(challenge_data, dict):
+                raw_cid = challenge_data.get("challenge_id")
+                challenge_id = str(raw_cid) if raw_cid is not None else ""
+            else:
+                challenge_id = ""
         except (ValueError, KeyError):
             challenge_id = ""
+
+        if not sys.stdin or not getattr(sys.stdin, "isatty", lambda: False)():
+            raise RuntimeError(
+                "Sudo OTP confirmation required (HTTP 428), but stdin is not an interactive TTY"
+            )
 
         print("\033[33mConfirmation required. Check your email for a one-time code.\033[0m", file=sys.stderr)
         try:
@@ -323,15 +397,15 @@ def _make_request_with_sudo(
         }
 
         if method == "GET":
-            response = requests.get(url, headers=retry_headers, timeout=120)
+            response = requests.get(url, headers=retry_headers, timeout=120, allow_redirects=False)
         elif method == "POST":
-            response = requests.post(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.post(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "PUT":
-            response = requests.put(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.put(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "PATCH":
-            response = requests.patch(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.patch(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "DELETE":
-            response = requests.delete(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.delete(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
 
     response.raise_for_status()
     return response.json()
@@ -367,8 +441,8 @@ def _save_languages_cache(languages: List[str]) -> None:
     """Save languages to cache."""
     try:
         cache_path = _get_languages_cache_path()
-        with open(cache_path, "w") as f:
-            json.dump({"languages": languages, "timestamp": int(time.time())}, f)
+        payload = json.dumps({"languages": languages, "timestamp": int(time.time())})
+        _write_private_atomic(cache_path, payload)
     except Exception:
         pass  # Cache failures are non-fatal
 
@@ -523,18 +597,23 @@ def wait_for_job(
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     poll_count = 0
-    start_time = time.time()
+    start_time = time.monotonic()
 
     while True:
         # Check timeout
+        remaining = None
         if timeout is not None:
-            elapsed = time.time() - start_time
-            if elapsed >= timeout:
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
                 raise TimeoutError(f"Job {job_id} did not complete within {timeout} seconds")
 
-        # Sleep before polling
+        # Sleep before polling (capped to remaining timeout)
         delay_idx = min(poll_count, len(POLL_DELAYS_MS) - 1)
-        time.sleep(POLL_DELAYS_MS[delay_idx] / 1000.0)
+        delay = POLL_DELAYS_MS[delay_idx] / 1000.0
+        if remaining is not None:
+            delay = min(delay, remaining)
+        time.sleep(delay)
         poll_count += 1
 
         response = get_job(job_id, public_key, secret_key)
@@ -2285,9 +2364,11 @@ def validate_keys(
         ValueError: Invalid response format
         CredentialsError: Missing credentials
     """
+    _check_requests()
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
 
-    url = f"{API_BASE}/keys/validate"
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}/keys/validate"
     timestamp = int(time.time())
     body = ""
 
@@ -2300,7 +2381,7 @@ def validate_keys(
         "Content-Type": "application/json",
     }
 
-    response = requests.post(url, headers=headers, data=body, timeout=30)
+    response = requests.post(url, headers=headers, data=body, timeout=30, allow_redirects=False)
     response.raise_for_status()
     return response.json()
 
@@ -2388,6 +2469,7 @@ def _logs_query(**params) -> str:
 def _portal_logs_get(path: str, query: str, public_key: str, secret_key: str, stream: bool = False):
     """Signed GET to the portal; returns the requests.Response (caller checks status)."""
     _check_requests()
+    base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
     timestamp = int(time.time())
     headers = {
         "Authorization": f"Bearer {public_key}",
@@ -2396,9 +2478,9 @@ def _portal_logs_get(path: str, query: str, public_key: str, secret_key: str, st
     }
     if stream:
         headers["Accept"] = "text/event-stream"
-        return requests.get(f"{PORTAL_BASE}{path}{query}", headers=headers, stream=True,
-                            timeout=(30, 120))
-    return requests.get(f"{PORTAL_BASE}{path}{query}", headers=headers, timeout=120)
+        return requests.get(f"{base}{path}{query}", headers=headers, stream=True,
+                            timeout=(30, 120), allow_redirects=False)
+    return requests.get(f"{base}{path}{query}", headers=headers, timeout=120, allow_redirects=False)
 
 
 def logs_fetch(
@@ -2516,7 +2598,11 @@ def _write_log_cursor() -> None:
     try:
         p = _log_cursor_path()
         p.parent.mkdir(mode=0o700, exist_ok=True)
-        p.write_text(f"{int(time.time())}\n")
+        try:
+            os.chmod(p.parent, 0o700)
+        except OSError:
+            pass
+        _write_private_atomic(p, f"{int(time.time())}\n")
     except OSError:
         pass
 
@@ -2610,10 +2696,15 @@ def _paas_command(argv: List[str]) -> int:
     if since is None:
         since = _read_log_cursor() or "5m"
     _check_requests()
+    try:
+        log_path = _logs_path(source, stream=follow)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     if follow:
         return _paas_logs_follow(source, grep, level, public_key, secret_key)
     try:
-        response = _portal_logs_get(_logs_path(source),
+        response = _portal_logs_get(log_path,
                                     _logs_query(lines=lines, since=since, grep=grep, level=level),
                                     public_key, secret_key)
     except requests.exceptions.RequestException as e:
@@ -2708,8 +2799,10 @@ def health_check() -> bool:
         True if API is healthy, False otherwise
     """
     global _last_error
+    _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
     try:
-        response = requests.get(f"{API_BASE}/health", timeout=10)
+        response = requests.get(f"{base}/health", timeout=10, allow_redirects=False)
         if response.status_code == 200:
             return True
         _last_error = f"Health check failed: HTTP {response.status_code}"
@@ -3618,7 +3711,8 @@ def _key_billing(result: dict) -> str:
 def _handle_key_buy_credit(public_key: str, secret_key: str):
     """un key --buy-credit: open our portal's buy credit page."""
     public_key, _ = _resolve_credentials(public_key, secret_key)
-    url = f"{PORTAL_BASE}/buy-credit?key={public_key}"
+    portal_base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
+    url = f"{portal_base}/buy-credit?key={quote(public_key, safe='')}"
     print("Opening buy credit page in browser...")
     print(f"If browser doesn't open, visit: {url}")
     try:
@@ -3630,6 +3724,8 @@ def _handle_key_buy_credit(public_key: str, secret_key: str):
 
 def _handle_key_command(public_key: str, secret_key: str):
     """Handle key validation command (CLI_SPEC.md: `un key` output)."""
+    _check_requests()
+    api_base = _validate_base_url(API_BASE, "API_BASE")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     timestamp = int(time.time())
     headers = {
@@ -3639,7 +3735,9 @@ def _handle_key_command(public_key: str, secret_key: str):
         "Content-Type": "application/json",
     }
     try:
-        response = requests.post(f"{API_BASE}/keys/validate", headers=headers, data="", timeout=30)
+        response = requests.post(
+            f"{api_base}/keys/validate", headers=headers, data="", timeout=30, allow_redirects=False
+        )
     except requests.RequestException as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -3664,9 +3762,10 @@ def _handle_key_command(public_key: str, secret_key: str):
 
     if state != "active":
         if state == "expired":
+            portal_base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
             print("Expired")
             print(f"Public Key: {public_key}")
-            print(f"To buy credit: Visit {PORTAL_BASE}/buy-credit?key={public_key}")
+            print(f"To buy credit: Visit {portal_base}/buy-credit?key={quote(public_key, safe='')}")
         elif state == "suspended":
             print("Suspended")
             print(f"Public Key: {public_key}")
@@ -3707,7 +3806,7 @@ def _credentials_csv_path(args) -> Optional[Path]:
         return None
     if args.account is None and os.environ.get("UNSANDBOX_PUBLIC_KEY") and os.environ.get("UNSANDBOX_SECRET_KEY"):
         return None
-    index = args.account if args.account is not None else int(os.environ.get("UNSANDBOX_ACCOUNT", "0"))
+    index = args.account if args.account is not None else _parse_account_env()
     for path in (_get_unsandbox_dir() / "accounts.csv", Path("accounts.csv")):
         if _load_credentials_from_csv(path, index):
             return path
@@ -3717,27 +3816,50 @@ def _credentials_csv_path(args) -> Optional[Path]:
 def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
     """Replace the secret on the line whose first field is public_key. Every other
     line, field, comment and the order stay as they are. Temp file (0600) + rename."""
-    lines = path.read_text().split("\n")
-    changed = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        fields = line.split(",")
-        if len(fields) >= 2 and fields[0].strip() == public_key:
-            fields[1] = new_secret
-            lines[i] = ",".join(fields)
-            changed = True
-            break
-    if not changed:
-        return False
-    _write_private_atomic(path, "\n".join(lines))
-    return True
+    path = Path(path)
+    lock_fd = None
+    if fcntl is not None:
+        lock_path = path.with_name(f".{path.name}.lock")
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+    try:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        lines = path.read_text().split("\n")
+        changed = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            fields = line.split(",")
+            if len(fields) >= 2 and fields[0].strip() == public_key:
+                fields[1] = new_secret
+                lines[i] = ",".join(fields)
+                changed = True
+                break
+        if not changed:
+            return False
+        _write_private_atomic(path, "\n".join(lines))
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _handle_key_rotate(args, public_key: str, secret_key: str):
     """un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)."""
     _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
     path = "/keys/self/rotate-secret"
     body = "{}"
     unsandbox_dir = _get_unsandbox_dir()
@@ -3756,13 +3878,19 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
         if otp:
             headers["X-Sudo-OTP"] = otp
             headers["X-Sudo-Challenge"] = challenge or ""
-        return requests.post(f"{API_BASE}{path}", headers=headers, data=body, timeout=120)
+        return requests.post(
+            f"{base}{path}", headers=headers, data=body, timeout=120, allow_redirects=False
+        )
+
+    def parse_json(resp):
+        try:
+            parsed = resp.json()
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def fail(resp):
-        try:
-            data = resp.json()
-        except ValueError:
-            data = {}
+        data = parse_json(resp)
         if resp.status_code == 403 and data.get("error") == "email_required":
             print("Error: this key has no email; add one or use POST /keys/recover", file=sys.stderr)
             sys.exit(3)
@@ -3779,12 +3907,13 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
             print("Error: no rotation in progress; run: un key --rotate", file=sys.stderr)
             sys.exit(2)
         resp = post(args.otp.strip(), challenge)
-        challenge_file.unlink(missing_ok=True)
+        if 200 <= resp.status_code < 300 or resp.status_code in (404, 410):
+            challenge_file.unlink(missing_ok=True)
     else:
         resp = post()
         if resp.status_code == 428:
-            challenge = (resp.json() or {}).get("challenge_id", "")
-            if sys.stdin.isatty():
+            challenge = str(parse_json(resp).get("challenge_id") or "")
+            if sys.stdin and getattr(sys.stdin, "isatty", lambda: False)():
                 print("One-time code emailed to the key owner.", file=sys.stderr)
                 print("Code: ", end="", file=sys.stderr, flush=True)
                 otp = sys.stdin.readline().strip()
@@ -3794,14 +3923,17 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
                 resp = post(otp, challenge)
             else:
                 unsandbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                os.chmod(unsandbox_dir, 0o700)
+                try:
+                    os.chmod(unsandbox_dir, 0o700)
+                except OSError:
+                    pass
                 _write_private_atomic(challenge_file, challenge)
                 print("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 return
 
     if resp.status_code != 200:
         fail(resp)
-    new_secret = (resp.json() or {}).get("secret")
+    new_secret = parse_json(resp).get("secret")
     if not new_secret:
         print("Error: API returned no secret", file=sys.stderr)
         sys.exit(4)
