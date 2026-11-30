@@ -12,7 +12,7 @@ using System.Text.Json.Serialization;
 
 const string API_BASE = "https://api.unsandbox.com";
 const string PORTAL_BASE = "https://unsandbox.com";
-const string VERSION = "4.3.4";
+const string VERSION = "4.4.0";
 
 // ANSI colors
 const string BLUE = "\x1B[34m";
@@ -227,6 +227,17 @@ async Task CmdSessionAsync(Args args)
 async Task CmdKeyAsync(Args args)
 {
     var (publicKey, secretKey) = GetApiKeys(args.ApiKey);
+
+    if (args.KeyBuyCredit)
+    {
+        // key --buy-credit: open our portal's buy credit page
+        var buyCreditUrl = $"{PORTAL_BASE}/buy-credit?key={publicKey}";
+        Console.WriteLine("Opening buy credit page in browser...");
+        Console.WriteLine($"If browser doesn't open, visit: {buyCreditUrl}");
+        try { OpenBrowser(buyCreditUrl); } catch (Exception) { }
+        return;
+    }
+
     var result = await ApiRequestAsync("/keys/validate", HttpMethod.Post, null, publicKey, secretKey);
 
     if (!result.TryGetValue("valid", out var validObj) || validObj is not JsonElement validEl)
@@ -241,25 +252,26 @@ async Task CmdKeyAsync(Args args)
     if (isValid && !isExpired)
     {
         Console.WriteLine($"{GREEN}Valid{RESET}");
-        if (result.TryGetValue("public_key", out var pk) && pk is JsonElement pkEl) Console.WriteLine($"Public Key: {pkEl.GetString()}");
-        if (result.TryGetValue("tier", out var tier) && tier is JsonElement tierEl) Console.WriteLine($"Tier: {tierEl.GetString()}");
+        Console.WriteLine($"Public Key: {publicKey}");
+        // Billing (ticket #155): "billing" wins; else derive from deprecated "tier".
+        string billing = "N/A";
+        if (result.TryGetValue("billing", out var b) && b is JsonElement bEl && bEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(bEl.GetString()))
+            billing = bEl.GetString()!;
+        else if (result.TryGetValue("tier", out var tier) && tier is JsonElement tierEl && tierEl.ValueKind == JsonValueKind.Number)
+            billing = tierEl.GetDouble() == -1 ? "free" : tierEl.GetDouble() == 0 ? "demo" : "credit";
+        Console.WriteLine($"Billing: {billing}");
+        Console.WriteLine(result.TryGetValue("concurrency", out var c) && c is JsonElement cEl && cEl.ValueKind == JsonValueKind.Number
+            ? $"Concurrency: {cEl}" : "Concurrency: N/A");
+        if (billing == "credit" && result.TryGetValue("credit_balance_usd", out var cr) && cr is JsonElement crEl && crEl.ValueKind == JsonValueKind.String)
+            Console.WriteLine($"Credit: ${crEl.GetString()}");
         if (result.TryGetValue("expires_at", out var exp) && exp is JsonElement expAtEl) Console.WriteLine($"Expires: {expAtEl.GetString()}");
     }
     else if (isExpired)
     {
         Console.WriteLine($"{RED}Expired{RESET}");
-        string? pkStr = null;
-        if (result.TryGetValue("public_key", out var pk) && pk is JsonElement pkEl) { pkStr = pkEl.GetString(); Console.WriteLine($"Public Key: {pkStr}"); }
-        if (result.TryGetValue("tier", out var tier) && tier is JsonElement tierEl) Console.WriteLine($"Tier: {tierEl.GetString()}");
+        Console.WriteLine($"Public Key: {publicKey}");
         if (result.TryGetValue("expired_at", out var expAt) && expAt is JsonElement expAtEl) Console.WriteLine($"Expired: {expAtEl.GetString()}");
-        Console.WriteLine($"{YELLOW}To renew: Visit {PORTAL_BASE}/keys/extend{RESET}");
-
-        if (args.KeyExtend && !string.IsNullOrEmpty(pkStr))
-        {
-            var url = $"{PORTAL_BASE}/keys/extend?pk={pkStr}";
-            Console.WriteLine($"{YELLOW}Opening: {url}{RESET}");
-            OpenBrowser(url);
-        }
+        Console.WriteLine($"{YELLOW}To buy credit: Visit {PORTAL_BASE}/buy-credit?key={publicKey}{RESET}");
     }
     else
     {
@@ -960,7 +972,7 @@ Args ParseArgs(string[] args)
         else if (arg == "--unfreeze-on-demand") result.ServiceUnfreezeOnDemand = args[++i];
         else if (arg == "--unfreeze-on-demand-enabled") result.ServiceUnfreezeOnDemandEnabled = args[++i].ToLower() == "true";
         else if (arg == "--with-unfreeze-on-demand") result.ServiceCreateUnfreezeOnDemand = true;
-        else if (arg == "--extend") result.KeyExtend = true;
+        else if (arg == "--buy-credit") result.KeyBuyCredit = true;
         // Snapshot options
         else if (arg == "--delete")
         {
@@ -1087,7 +1099,7 @@ Languages options:
   --json            Output as JSON array
 
 Key options:
-  --extend          Open browser to extend expired key
+  --buy-credit      Open browser to buy credit
 
 Environment:
   UNSANDBOX_PUBLIC_KEY   Your public API key
@@ -1113,7 +1125,7 @@ class Args
     public bool ServiceUnfreezeOnDemandEnabled = true;
     public bool ServiceCreateUnfreezeOnDemand;
     public string? EnvFile, EnvAction, EnvTarget;
-    public bool KeyExtend;
+    public bool KeyBuyCredit;
     // Snapshot command
     public bool SnapshotList;
     public string? SnapshotInfo, SnapshotDelete, SnapshotLock, SnapshotUnlock, SnapshotClone;

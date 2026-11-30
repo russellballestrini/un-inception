@@ -30,7 +30,7 @@ Un.API_BASE = (_api_url:gsub("/+$", ""))
 local _portal_url = os.getenv("UNSANDBOX_PORTAL_URL")
 if not _portal_url or _portal_url == "" then _portal_url = "https://unsandbox.com" end
 Un.PORTAL_BASE = (_portal_url:gsub("/+$", ""))
-Un.VERSION = "4.3.4"
+Un.VERSION = "4.4.0"
 Un.LAST_ERROR = ""
 Un.ACCOUNT_INDEX = -1  -- -1 means not set; set to N to use accounts.csv row N
 
@@ -1382,7 +1382,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("       lua un.lua snapshot [options]")
         print("       lua un.lua image [options]")
         print("       lua un.lua languages [--json]")
-        print("       lua un.lua key [--extend]")
+        print("       lua un.lua key [--buy-credit]          (buy credit)")
         print("       lua un.lua key --rotate [--otp CODE]")
         print("       lua un.lua paas logs [options]")
         os.exit(1)
@@ -1413,11 +1413,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
         end
     elseif cmd == "key" then
-        local rotate, otp = false, nil
+        local rotate, otp, buyCredit = false, nil, false
         local k = 2
         while k <= #args do
             if args[k] == "--rotate" then
                 rotate = true
+            elseif args[k] == "--buy-credit" then
+                buyCredit = true
             elseif args[k] == "--otp" then
                 k = k + 1
                 otp = args[k]
@@ -1429,6 +1431,14 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             os.exit(0)
         end
         local pk = Un.get_credentials({})
+        if buyCredit then
+            -- --buy-credit: open our portal's buy credit page
+            local url = Un.PORTAL_BASE .. "/buy-credit?key=" .. pk
+            print("Opening buy credit page in browser...")
+            print("If browser doesn't open, visit: " .. url)
+            os.execute("xdg-open '" .. url .. "' >/dev/null 2>&1 || open '" .. url .. "' >/dev/null 2>&1")
+            os.exit(0)
+        end
         local status, text = Un.validate_keys_raw()
         if type(status) ~= "number" then
             io.stderr:write(RED .. "Error: request to " .. Un.API_BASE .. "/keys/validate failed" .. RESET .. "\n")
@@ -1457,7 +1467,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         if state == "expired" then
             print(RED .. "Expired" .. RESET)
             print("Public Key: " .. pk)
-            print(YELLOW .. "To renew: Visit https://unsandbox.com/keys/extend" .. RESET)
+            print(YELLOW .. "To buy credit: Visit " .. Un.PORTAL_BASE .. "/buy-credit?key=" .. pk .. RESET)
             os.exit(3)
         elseif state == "suspended" then
             print(RED .. "Suspended" .. RESET)
@@ -1482,7 +1492,20 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         end
         print(GREEN .. "Valid" .. RESET)
         print("Public Key: " .. pk)
-        print("Tier: " .. (result.tier ~= nil and str(result.tier) or "N/A"))
+        -- Billing (ticket #155): "billing" wins, else derive from deprecated "tier"
+        local billing = "N/A"
+        if type(result.billing) == "string" and result.billing ~= "" then
+            billing = result.billing
+        elseif type(result.tier) == "number" then
+            if result.tier == -1 then billing = "free"
+            elseif result.tier == 0 then billing = "demo"
+            else billing = "credit" end
+        end
+        print("Billing: " .. billing)
+        print("Concurrency: " .. (type(result.concurrency) == "number" and str(result.concurrency) or "N/A"))
+        if billing == "credit" and type(result.credit_balance_usd) == "string" then
+            print("Credit: $" .. result.credit_balance_usd)
+        end
         print("Status: " .. (result.status ~= nil and str(result.status) or "N/A"))
         print("Expires: " .. expires)
         print("Time Remaining: " .. remaining)
@@ -1796,7 +1819,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("       lua un.lua snapshot [options]")
         print("       lua un.lua image [options]")
         print("       lua un.lua languages [--json]")
-        print("       lua un.lua key [--extend]")
+        print("       lua un.lua key [--buy-credit]          (buy credit)")
         print("       lua un.lua key --rotate [--otp CODE]")
         print("")
         print("Global options:")

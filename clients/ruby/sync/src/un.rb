@@ -2243,6 +2243,7 @@ module Un
           ruby un.rb service [options]            Manage services
           ruby un.rb snapshot [options]           Manage snapshots
           ruby un.rb key                          Check API key
+          ruby un.rb key --buy-credit             Buy credit in browser
           ruby un.rb key --rotate [--otp CODE]    Rotate key secret (sudo OTP)
           ruby un.rb paas logs [options]          Platform logs (partner keys; -h for options)
           ruby un.rb languages [--json]           List available languages
@@ -3428,14 +3429,53 @@ module Un
       HELP
     end
 
+    # Billing from a /keys/validate payload: "billing" when set, else derived
+    # from the deprecated "tier" (-1 free, 0 demo, other credit), else N/A.
+    def key_billing(result)
+      billing = result['billing']
+      return billing if billing.is_a?(String) && !billing.empty?
+
+      tier = result['tier']
+      return 'N/A' unless tier.is_a?(Numeric)
+
+      case tier
+      when -1 then 'free'
+      when 0 then 'demo'
+      else 'credit'
+      end
+    end
+
+    # key --buy-credit: open our portal's buy credit page
+    def cli_key_buy_credit(options)
+      pk, = resolve_credentials(options[:public_key], options[:secret_key])
+      url = "#{PORTAL_BASE}/buy-credit?key=#{pk}"
+      puts 'Opening buy credit page in browser...'
+      puts "If browser doesn't open, visit: #{url}"
+      opener = if RUBY_PLATFORM =~ /darwin/ then 'open'
+               elsif RUBY_PLATFORM =~ /mswin|mingw|cygwin/ then 'start'
+               else 'xdg-open'
+               end
+      begin
+        pid = Process.spawn(opener, url, out: File::NULL, err: File::NULL)
+        Process.detach(pid)
+      rescue StandardError
+        nil
+      end
+      exit(EXIT_SUCCESS)
+    end
+
     # Key command
     def cli_key(options)
       parser = parse_global_options(options) do
-        puts 'Usage: ruby un.rb key [-p PUBLIC_KEY] [-k SECRET_KEY] [--rotate [--otp CODE]]'
+        puts 'Usage: ruby un.rb key [-p PUBLIC_KEY] [-k SECRET_KEY] [--buy-credit] [--rotate [--otp CODE]]'
         puts
         puts 'Check API key validity and show account info'
+        puts '  --buy-credit  Open our portal to buy credit'
         puts '  --rotate      Rotate this key\'s secret (sudo OTP); updates accounts.csv'
         puts '  --otp CODE    Finish a rotation started without a terminal'
+      end
+      parser.on('--buy-credit', 'Buy credit') do
+        options[:buy_credit] = true
       end
       parser.on('--rotate', 'Rotate this key\'s secret') do
         options[:rotate] = true
@@ -3446,6 +3486,7 @@ module Un
       parser.parse!(ARGV)
 
       return cli_key_rotate(options) if options[:rotate]
+      return cli_key_buy_credit(options) if options[:buy_credit]
 
       # `un key` output per CLI_SPEC.md: no public key in the payload, so print
       # the one we signed with; expiry comes from valid_through (ms).
@@ -3484,7 +3525,7 @@ module Un
         when 'expired'
           puts 'Expired'
           puts "Public Key: #{pk}"
-          puts "To renew: Visit #{PORTAL_BASE}/keys/extend"
+          puts "To buy credit: Visit #{PORTAL_BASE}/buy-credit?key=#{pk}"
         when 'suspended'
           puts 'Suspended'
           puts "Public Key: #{pk}"
@@ -3506,7 +3547,10 @@ module Un
       end
       puts 'Valid'
       puts "Public Key: #{pk}"
-      puts "Tier: #{result['tier'].nil? ? 'N/A' : result['tier']}"
+      billing = key_billing(result)
+      puts "Billing: #{billing}"
+      puts "Concurrency: #{result['concurrency'].nil? ? 'N/A' : result['concurrency']}"
+      puts "Credit: $#{result['credit_balance_usd']}" if billing == 'credit' && !result['credit_balance_usd'].nil?
       puts "Status: #{result['status'] || 'N/A'}"
       puts "Expires: #{expires}"
       puts "Time Remaining: #{remaining}"

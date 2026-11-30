@@ -60,7 +60,7 @@ static const char* api_base(void) {
 }
 
 // Portal base URL: UNSANDBOX_PORTAL_URL (default https://unsandbox.com, no trailing slash).
-// Serves /logs/{source} (partner log access) and /keys/extend.
+// Serves /logs/{source} (partner log access) and /buy-credit?key= (buy credit).
 static const char* portal_base(void) {
     static char *base = NULL;
     if (!base) {
@@ -1164,9 +1164,9 @@ static int write_artifact_file_safe(const char *artifact_dir, const char *fname,
     return 0;
 }
 
-// Validate portal base URL scheme and build percent-encoded key extension URL.
+// Validate portal base URL scheme and build percent-encoded buy-credit URL.
 // Returns heap-allocated URL string (caller must free), or NULL on invalid input.
-char* build_key_extend_url(const char *portal_url, const char *public_key) {
+char* build_key_buy_credit_url(const char *portal_url, const char *public_key) {
     if (!portal_url || !public_key || !public_key[0]) return NULL;
     if (strncmp(portal_url, "https://", 8) != 0 && strncmp(portal_url, "http://", 7) != 0) {
         return NULL;
@@ -1182,13 +1182,13 @@ char* build_key_extend_url(const char *portal_url, const char *public_key) {
     size_t pk_len = strlen(public_key);
     if (pk_len > (SIZE_MAX - base_len - 32) / 3) return NULL;
 
-    size_t cap = base_len + sizeof("/keys/extend?pk=") + pk_len * 3 + 1;
+    size_t cap = base_len + sizeof("/buy-credit?key=") + pk_len * 3 + 1;
     char *url = malloc(cap);
     if (!url) return NULL;
 
     memcpy(url, portal_url, base_len);
     size_t pos = base_len;
-    const char *suffix = "/keys/extend?pk=";
+    const char *suffix = "/buy-credit?key=";
     size_t suffix_len = strlen(suffix);
     memcpy(url + pos, suffix, suffix_len);
     pos += suffix_len;
@@ -1327,6 +1327,24 @@ long long extract_json_number(const char *json, const char *key) {
     if (strncmp(start, "null", 4) == 0) return -1;
 
     return atoll(start);
+}
+
+// True when "key" holds a JSON number; stores it in *out. Unlike
+// extract_json_number, -1 (a free key's tier) stays distinguishable from absent.
+static int json_number_field(const char *json, const char *key, long long *out) {
+    char search[256];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+    for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
+        const char *q = p + strlen(search);
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != '-' && (*q < '0' || *q > '9')) return 0;
+        *out = atoll(q);
+        return 1;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -7684,7 +7702,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         if (state && strcmp(state, "expired") == 0) {
             printf("\033[31mExpired\033[0m\n");
             printf("Public Key: %s\n", pk);
-            printf("\033[33mTo renew:\033[0m Visit https://unsandbox.com/keys/extend\n");
+            printf("\033[33mTo buy credit:\033[0m Visit %s/buy-credit?key=%s\n", PORTAL_BASE, pk);
         } else if (state && strcmp(state, "suspended") == 0) {
             printf("\033[31mSuspended\033[0m\n");
             printf("Public Key: %s\n", pk);
@@ -7700,9 +7718,21 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     }
     free(reason);
 
-    char tier[32] = "N/A";
-    long long t = extract_json_number(body, "tier");
-    if (t >= 0) snprintf(tier, sizeof(tier), "%lld", t);
+    // Billing (ticket #155): "billing" wins; else derive from deprecated "tier"
+    // (-1 free, 0 demo, other credit). Tier itself is never printed.
+    char billing[32] = "N/A";
+    char *b = extract_json_string(body, "billing");
+    long long t;
+    if (b && *b) snprintf(billing, sizeof(billing), "%s", b);
+    else if (json_number_field(body, "tier", &t))
+        snprintf(billing, sizeof(billing), "%s", t == -1 ? "free" : t == 0 ? "demo" : "credit");
+    free(b);
+
+    char concurrency[32] = "N/A";
+    long long c;
+    if (json_number_field(body, "concurrency", &c)) snprintf(concurrency, sizeof(concurrency), "%lld", c);
+
+    char *credit_usd = strcmp(billing, "credit") == 0 ? extract_json_string(body, "credit_balance_usd") : NULL;
 
     char expires[32] = "N/A", remaining[64] = "N/A";
     long long vt = extract_json_number(body, "valid_through");
@@ -7721,11 +7751,14 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
 
     printf("\033[32mValid\033[0m\n");
     printf("Public Key: %s\n", pk);
-    printf("Tier: %s\n", tier);
+    printf("Billing: %s\n", billing);
+    printf("Concurrency: %s\n", concurrency);
+    if (credit_usd) printf("Credit: $%s\n", credit_usd);
     printf("Status: %s\n", state);
     printf("Expires: %s\n", expires);
     printf("Time Remaining: %s\n", remaining);
 
+    free(credit_usd);
     free(state);
     free(response.data);
     return 0;
@@ -7921,7 +7954,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  %s paas logs --follow                    # follow all logs in real-time\n", prog);
     fprintf(stderr, "  %s paas logs --follow -l warning         # follow warnings+ in real-time\n", prog);
     fprintf(stderr, "  %s key                             # check API key validity\n", prog);
-    fprintf(stderr, "  %s key --extend                    # open portal to extend key\n", prog);
+    fprintf(stderr, "  %s key --buy-credit                # open portal to buy credit\n", prog);
     fprintf(stderr, "  %s key --rotate                    # rotate secret (sudo OTP), update accounts.csv\n", prog);
     fprintf(stderr, "  %s key --rotate --otp CODE         # finish a rotation started without a terminal\n", prog);
     fprintf(stderr, "\nAuthentication:\n");
@@ -7939,7 +7972,7 @@ void print_usage(const char *prog) {
  * ============================================================================ */
 
 const char *unsandbox_version(void) {
-    return "4.3.4";
+    return "4.4.0";
 }
 
 const char *unsandbox_detect_language(const char *filename) {
@@ -10913,7 +10946,7 @@ int main(int argc, char *argv[]) {
 
     // Check for key command first
     if (argc >= 2 && strcmp(argv[1], "key") == 0) {
-        int do_extend = 0;
+        int do_buy_credit = 0;
         int do_rotate = 0;
         const char *rotate_otp = NULL;
 
@@ -10928,8 +10961,8 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
                 i++;
                 cli_account_index = atoi(argv[i]);
-            } else if (strcmp(argv[i], "--extend") == 0) {
-                do_extend = 1;
+            } else if (strcmp(argv[i], "--buy-credit") == 0) {
+                do_buy_credit = 1;
             } else if (strcmp(argv[i], "--rotate") == 0) {
                 do_rotate = 1;
             } else if (strcmp(argv[i], "--otp") == 0 && i + 1 < argc) {
@@ -10950,19 +10983,19 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
-        // Handle --extend: validate portal URL, percent-encode public key, launch without shell
-        if (do_extend) {
+        // Handle --buy-credit: validate portal URL, percent-encode public key, launch without shell
+        if (do_buy_credit) {
             if (creds->public_key) {
-                char *extend_url = build_key_extend_url(PORTAL_BASE, creds->public_key);
-                if (!extend_url) {
-                    fprintf(stderr, "Error: Invalid portal URL or public key for --extend\n");
+                char *buy_credit_url = build_key_buy_credit_url(PORTAL_BASE, creds->public_key);
+                if (!buy_credit_url) {
+                    fprintf(stderr, "Error: Invalid portal URL or public key for --buy-credit\n");
                     free_credentials(creds);
                     return 1;
                 }
-                printf("Opening extension page in browser...\n");
-                printf("If browser doesn't open, visit: %s\n", extend_url);
-                launch_browser_url(extend_url);
-                free(extend_url);
+                printf("Opening buy credit page in browser...\n");
+                printf("If browser doesn't open, visit: %s\n", buy_credit_url);
+                launch_browser_url(buy_credit_url);
+                free(buy_credit_url);
                 free_credentials(creds);
                 return 0;
             }

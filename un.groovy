@@ -1829,7 +1829,7 @@ class Args {
     String snapshotName = null
     String snapshotShell = null
     String snapshotPorts = null
-    Boolean keyExtend = false
+    Boolean keyBuyCredit = false
     Boolean keyRotate = false
     String keyOtp = null
     Boolean imageList = false
@@ -2435,25 +2435,30 @@ def cmdKey(args) {
     def concurrency = result.concurrency ?: 'N/A'
     def expired = result.expired ?: false
 
-    if (args.keyExtend && fetchedPublicKey != 'N/A') {
-        def extendUrl = "${PORTAL_BASE}/keys/extend?pk=${fetchedPublicKey}"
-        println("${BLUE}Opening browser to extend key...${RESET}")
-        openBrowser(extendUrl)
+    if (args.keyBuyCredit && fetchedPublicKey != 'N/A') {
+        def buyCreditUrl = "${PORTAL_BASE}/buy-credit?key=${fetchedPublicKey}"
+        println("Opening buy credit page in browser...")
+        println("If browser doesn't open, visit: ${buyCreditUrl}")
+        openBrowser(buyCreditUrl)
         return
     }
 
     if (expired) {
         println("${RED}Expired${RESET}")
         println("Public Key: ${fetchedPublicKey}")
-        println("Tier: ${tier}")
         println("Expired: ${expiresAt}")
-        println("${YELLOW}To renew: Visit https://unsandbox.com/keys/extend${RESET}")
+        println("${YELLOW}To buy credit: Visit ${PORTAL_BASE}/buy-credit?key=${fetchedPublicKey}${RESET}")
         System.exit(1)
     }
 
     println("${GREEN}Valid${RESET}")
     println("Public Key: ${fetchedPublicKey}")
-    println("Tier: ${tier}")
+    def billing = result.billing ?: (result.tier instanceof Number ? (result.tier == -1 ? 'free' : (result.tier == 0 ? 'demo' : 'credit')) : 'N/A')
+    println("Billing: ${billing}")
+    println("Concurrency: ${concurrency}")
+    if (billing == 'credit' && result.credit_balance_usd != null) {
+        println("Credit: \$${result.credit_balance_usd}")
+    }
     println("Status: ${status}")
     println("Expires: ${expiresAt}")
     println("Time Remaining: ${timeRemaining}")
@@ -2840,8 +2845,8 @@ def parseArgs(argv) {
             case '--dump-file':
                 args.serviceDumpFile = argv[++i]
                 break
-            case '--extend':
-                args.keyExtend = true
+            case '--buy-credit':
+                args.keyBuyCredit = true
                 break
             case '--rotate':
                 args.keyRotate = true
@@ -2925,7 +2930,7 @@ Vault commands:
   service env delete <id>   Delete vault
 
 Key options:
-  --extend            Open browser to extend key
+  --buy-credit        Open portal to buy credit
   --rotate            Rotate the key's secret (emailed one-time code)
   --otp CODE          Finish a rotation started without a terminal
 

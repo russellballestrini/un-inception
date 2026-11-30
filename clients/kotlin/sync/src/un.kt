@@ -107,7 +107,7 @@ data class Args(
     var serviceUnfreezeOnDemandValue: Boolean? = null,
     var serviceShowFreezePage: String? = null,
     var serviceshowFreezePageValue: Boolean? = null,
-    var keyExtend: Boolean = false,
+    var keyBuyCredit: Boolean = false,
     var keyRotate: Boolean = false,
     var keyOtp: String? = null,
     var envFile: String? = null,
@@ -693,10 +693,10 @@ fun cmdKey(args: Args) {
     val (publicKeyOpt, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
     val publicKey = publicKeyOpt ?: ""
 
-    if (args.keyExtend) {
-        val extendUrl = "$PORTAL_BASE/keys/extend?pk=$publicKey"
-        println("${YELLOW}Opening browser to extend key...${RESET}")
-        println(extendUrl)
+    if (args.keyBuyCredit) {
+        val buyCreditUrl = "$PORTAL_BASE/buy-credit?key=$publicKey"
+        println("Opening buy credit page in browser...")
+        println("If browser doesn't open, visit: $buyCreditUrl")
 
         // Try to open browser using common commands
         val osName = System.getProperty("os.name").lowercase()
@@ -707,9 +707,9 @@ fun cmdKey(args: Args) {
         }
 
         try {
-            Runtime.getRuntime().exec(arrayOf(openCmd, extendUrl))
+            Runtime.getRuntime().exec(arrayOf(openCmd, buyCreditUrl))
         } catch (e: Exception) {
-            println("${YELLOW}Could not open browser automatically. Please visit the URL above.${RESET}")
+            // no browser: the URL above is enough
         }
         return
     }
@@ -749,7 +749,7 @@ fun cmdKey(args: Args) {
         "expired" -> {
             println("${RED}Expired${RESET}")
             println("Public Key: $publicKey")
-            println("${YELLOW}To renew: Visit $PORTAL_BASE/keys/extend${RESET}")
+            println("${YELLOW}To buy credit: Visit $PORTAL_BASE/buy-credit?key=$publicKey${RESET}")
             exitProcess(3)
         }
         "suspended" -> {
@@ -765,12 +765,21 @@ fun cmdKey(args: Args) {
         }
     }
 
+    // Billing (ticket #155): billing, else derived from deprecated tier
+    val billingV = result["billing"]
     val tierV = result["tier"]
-    val tier = when (tierV) {
-        null, "null" -> "N/A"
-        is Number -> tierV.toLong().toString()
-        else -> tierV.toString()
+    val billing = when {
+        billingV is String && billingV.isNotEmpty() && billingV != "null" -> billingV
+        tierV is Number -> when (tierV.toLong()) { -1L -> "free"; 0L -> "demo"; else -> "credit" }
+        else -> "N/A"
     }
+    val concV = result["concurrency"]
+    val concurrency = when (concV) {
+        null, "null" -> "N/A"
+        is Number -> concV.toLong().toString()
+        else -> concV.toString()
+    }
+    val creditV = result["credit_balance_usd"]
     val statusV = result["status"]
     val status = if (statusV == null || statusV == "null") "N/A" else statusV.toString()
     var expires = "N/A"
@@ -786,7 +795,11 @@ fun cmdKey(args: Args) {
 
     println("${GREEN}Valid${RESET}")
     println("Public Key: $publicKey")
-    println("Tier: $tier")
+    println("Billing: $billing")
+    println("Concurrency: $concurrency")
+    if (billing == "credit" && creditV != null && creditV != "null") {
+        println("Credit: \$$creditV")
+    }
     println("Status: $status")
     println("Expires: $expires")
     println("Time Remaining: $remaining")
@@ -1571,7 +1584,7 @@ fun parseArgs(args: Array<String>): Args {
             "--command" -> result.serviceCommand = args[++i]
             "--dump-bootstrap" -> result.serviceDumpBootstrap = args[++i]
             "--dump-file" -> result.serviceDumpFile = args[++i]
-            "--extend" -> result.keyExtend = true
+            "--buy-credit" -> result.keyBuyCredit = true
             "--rotate" -> result.keyRotate = true
             "--otp" -> result.keyOtp = args[++i]
             "--account" -> result.accountIndex = args[++i].toInt()
@@ -2365,7 +2378,7 @@ Service env commands:
   env delete ID     Delete vault
 
 Key options:
-  --extend          Open browser to extend key
+  --buy-credit      Open portal to buy credit
   --rotate          Rotate the key's secret (emailed one-time code)
   --otp CODE        Finish a rotation started without a terminal
 

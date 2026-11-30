@@ -843,7 +843,12 @@ function validate_key(api_key::String)
             # Print valid key info
             println("$(GREEN)Valid$(RESET)\n")
             println(@sprintf("%-20s %s", "Public Key:", get(data, "public_key", "N/A")))
-            println(@sprintf("%-20s %s", "Tier:", get(data, "tier", "N/A")))
+            t = get(data, "tier", nothing)
+            b = get(data, "billing", t isa Real ? (t == -1 ? "free" : t == 0 ? "demo" : "credit") : "N/A")
+            println(@sprintf("%-20s %s", "Billing:", b))
+            if b == "credit" && haskey(data, "credit_balance_usd")
+                println(@sprintf("%-20s \$%s", "Credit:", data["credit_balance_usd"]))
+            end
             println(@sprintf("%-20s %s", "Status:", get(data, "status", "N/A")))
             println(@sprintf("%-20s %s", "Expires:", get(data, "valid_through_datetime", "N/A")))
             println(@sprintf("%-20s %s", "Time Remaining:", get(data, "valid_for_human", "N/A")))
@@ -857,7 +862,6 @@ function validate_key(api_key::String)
             if reason == "expired"
                 println("$(RED)Expired$(RESET)\n")
                 println(@sprintf("%-20s %s", "Public Key:", get(data, "public_key", "N/A")))
-                println(@sprintf("%-20s %s", "Tier:", get(data, "tier", "N/A")))
                 expired_at = get(data, "expired_at_datetime", "N/A")
                 expired_ago = get(data, "expired_ago", "")
                 if !isempty(expired_ago)
@@ -886,7 +890,6 @@ function validate_key(api_key::String)
                 if reason == "expired"
                     println("$(RED)Expired$(RESET)\n")
                     println(@sprintf("%-20s %s", "Public Key:", get(data, "public_key", "N/A")))
-                    println(@sprintf("%-20s %s", "Tier:", get(data, "tier", "N/A")))
                     expired_at = get(data, "expired_at_datetime", "N/A")
                     expired_ago = get(data, "expired_ago", "")
                     if !isempty(expired_ago)
@@ -1138,8 +1141,8 @@ function cmd_key(args)
     # For portal validation, we still use public_key as bearer token
     api_key = public_key
 
-    # Handle --extend flag
-    if args["extend"]
+    # Handle --buy-credit flag
+    if args["buy-credit"]
         # Validate key to get public key
         url = PORTAL_BASE * "/keys/validate"
         headers = [
@@ -1157,27 +1160,27 @@ function cmd_key(args)
                 exit(1)
             end
 
-            # Build extend URL
-            extend_url = "$(PORTAL_BASE)/keys/extend?pk=$(public_key)"
+            # Build buy credit URL
+            buy_credit_url = "$(PORTAL_BASE)/buy-credit?key=$(public_key)"
 
-            println("Opening extension page in browser...")
-            println("If browser doesn't open, visit: $extend_url")
+            println("Opening buy credit page in browser...")
+            println("If browser doesn't open, visit: $buy_credit_url")
 
             # Try to open browser
             if Sys.isapple()
-                run(`open $extend_url`)
+                run(`open $buy_credit_url`)
             elseif Sys.islinux()
                 try
-                    run(`xdg-open $extend_url`)
+                    run(`xdg-open $buy_credit_url`)
                 catch
                     try
-                        run(`sensible-browser $extend_url`)
+                        run(`sensible-browser $buy_credit_url`)
                     catch
                         # Already printed the URL
                     end
                 end
             elseif Sys.iswindows()
-                run(`cmd /c start $extend_url`)
+                run(`cmd /c start $buy_credit_url`)
             end
 
             exit(0)
@@ -1401,8 +1404,8 @@ function main()
     end
 
     @add_arg_table! s["key"] begin
-        "--extend"
-            help = "Open browser to extend/renew key"
+        "--buy-credit"
+            help = "Open browser to buy credit (--buy-credit: same)"
             action = :store_true
         "--rotate"
             help = "Rotate this key's secret (sudo OTP); updates accounts.csv in place"

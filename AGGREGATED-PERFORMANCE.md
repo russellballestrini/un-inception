@@ -1,13 +1,13 @@
 # UN Inception: Aggregated Performance Analysis
 
-**Analysis Date:** 1771084652.659423
-**Reports Analyzed:** 4.2.0, 4.2.10, 4.2.11, 4.2.12, 4.2.13, 4.2.14, 4.2.15, 4.2.16, 4.2.17, 4.2.18, 4.2.19, 4.2.20, 4.2.21, 4.2.22, 4.2.23, 4.2.24, 4.2.25, 4.2.26, 4.2.27, 4.2.28, 4.2.29, 4.2.3, 4.2.30, 4.2.31, 4.2.32, 4.2.36, 4.2.37, 4.2.38, 4.2.4, 4.2.46, 4.2.5, 4.2.50, 4.2.51, 4.2.52, 4.2.6, 4.2.7, 4.2.8, 4.2.9, 4.3.0, 4.3.1, 4.3.2, 4.3.3, 4.3.4
+**Analysis Date:** 1795311962.4902935
+**Reports Analyzed:** 4.2.0, 4.2.10, 4.2.11, 4.2.12, 4.2.13, 4.2.14, 4.2.15, 4.2.16, 4.2.17, 4.2.18, 4.2.19, 4.2.20, 4.2.21, 4.2.22, 4.2.23, 4.2.24, 4.2.25, 4.2.26, 4.2.27, 4.2.28, 4.2.29, 4.2.3, 4.2.30, 4.2.31, 4.2.32, 4.2.36, 4.2.37, 4.2.38, 4.2.4, 4.2.46, 4.2.5, 4.2.50, 4.2.51, 4.2.52, 4.2.6, 4.2.7, 4.2.8, 4.2.9, 4.3.0, 4.3.1, 4.3.2, 4.3.3, 4.3.4, 4.4.0
 
 ---
 
 ## Executive Summary
 
-Analysis of 43 performance reports reveals **significant variance** in execution metrics across releases. Different languages rank as slowest/fastest in different runs, indicating **non-deterministic execution patterns** likely caused by:
+Analysis of 44 performance reports reveals **significant variance** in execution metrics across releases. Different languages rank as slowest/fastest in different runs, indicating **non-deterministic execution patterns** likely caused by:
 
 1. **Orchestrator placement on CPU-bound pool** (not an SRE best practice)
 2. **Resource contention** between the orchestrator & test jobs
@@ -65,6 +65,7 @@ Analysis of 43 performance reports reveals **significant variance** in execution
 | 4.3.2 | 132s | crystal (314s) | c (66s) | -106s (-44.5%) |
 | 4.3.3 | 175s | go (447s) | v (65s) | +43s (+32.6%) |
 | 4.3.4 | 204s | perl (456s) | php (49s) | +29s (+16.6%) |
+| 4.4.0 | 358s | d (993s) | lumbda (6s) | +154s (+75.5%) |
 
 **Observation:** Average duration increased **0.0%** from 0s to 0s.
 
@@ -124,6 +125,7 @@ The same language changes dramatically in rank between runs:
   - 4.3.2: 193s
   - 4.3.3: 202s
   - 4.3.4: 198s
+  - 4.4.0: 583s
   - **Range:** 32s → 2173s (6690.6% variance)
 
 **R:**
@@ -170,6 +172,7 @@ The same language changes dramatically in rank between runs:
   - 4.3.2: 179s
   - 4.3.3: 81s
   - 4.3.4: 106s
+  - 4.4.0: 522s
   - **Range:** 9s → 1834s (20277.8% variance)
 
 **SCHEME:**
@@ -216,6 +219,7 @@ The same language changes dramatically in rank between runs:
   - 4.3.2: 132s
   - 4.3.3: 196s
   - 4.3.4: 148s
+  - 4.4.0: 327s
   - **Range:** 15s → 1574s (10393.3% variance)
 
 **PYTHON:**
@@ -262,6 +266,7 @@ The same language changes dramatically in rank between runs:
   - 4.3.2: 85s
   - 4.3.3: 158s
   - 4.3.4: 307s
+  - 4.4.0: 31s
   - **Range:** 19s → 1574s (8184.2% variance)
 
 **TCL:**
@@ -308,6 +313,7 @@ The same language changes dramatically in rank between runs:
   - 4.3.2: 80s
   - 4.3.3: 186s
   - 4.3.4: 247s
+  - 4.4.0: 483s
   - **Range:** 20s → 1572s (7760.0% variance)
 
 
@@ -360,6 +366,7 @@ The same language changes dramatically in rank between runs:
 4.3.2: c, cpp, fsharp, perl, csharp
 4.3.3: v, r, dart, perl, rust
 4.3.4: php, powershell, v, bash, fortran
+4.4.0: lumbda, awk, prolog, python, fsharp
 
 **Slowest Languages by Run:**
 
@@ -406,6 +413,7 @@ The same language changes dramatically in rank between runs:
 4.3.2: crystal, erlang, elixir, rust, groovy
 4.3.3: go, crystal, raku, typescript, kotlin
 4.3.4: perl, ruby, go, cobol, kotlin
+4.4.0: d, cobol, clojure, typescript, go
 
 **Conclusion:** No consistent "fast" or "slow" languages across runs. This proves:
 - Execution order is random or system-dependent
@@ -416,9 +424,9 @@ The same language changes dramatically in rank between runs:
 
 ### 4. API Health Trends
 
-**Overall API Health:** 5.2/100 (avg across 12 releases)
+**Overall API Health:** 4.8/100 (avg across 13 releases)
 **Trend:** STABLE
-**Total Retries (all releases):** 5332
+**Total Retries (all releases):** 5839
 
 | Release | Health Score | Total Retries | 429 (Rate Limit) | 5xx (Server) | Timeout | Connection |
 |---------|--------------|---------------|------------------|--------------|---------|------------|
@@ -434,6 +442,7 @@ The same language changes dramatically in rank between runs:
 | 4.3.2 | 0/100 | 217 | 207 | 0 | 10 | 0 |
 | 4.3.3 | 0/100 | 330 | 320 | 0 | 10 | 0 |
 | 4.3.4 | 0/100 | 492 | 482 | 0 | 10 | 0 |
+| 4.4.0 | 0/100 | 507 | 252 | 255 | 0 | 0 |
 
 **Interpretation:**
 - **Score 95-100:** API healthy, tests pass on first attempt
@@ -589,26 +598,26 @@ Keep it as-is for stress testing, but in separate test environment.
 
 | Language | Min (s) | Max (s) | Avg (s) | Range (s) | Variance % |
 |----------|---------|---------|---------|-----------|------------|
-| DOTNET | 5 | 1539 | 171.3 | 1534 | 30680.0% |
-| R | 9 | 1834 | 219.7 | 1825 | 20277.8% |
-| NIM | 8 | 1557 | 173.6 | 1549 | 19362.5% |
-| CLOJURE | 8 | 1549 | 190.6 | 1541 | 19262.5% |
-| FORTRAN | 8 | 1547 | 138.9 | 1539 | 19237.5% |
-| PERL | 8 | 1546 | 183.8 | 1538 | 19225.0% |
-| D | 8 | 1545 | 142.7 | 1537 | 19212.5% |
-| ZIG | 8 | 1542 | 215.1 | 1534 | 19175.0% |
-| FORTH | 8 | 1540 | 172.4 | 1532 | 19150.0% |
-| KOTLIN | 8 | 1536 | 168.5 | 1528 | 19100.0% |
-| CSHARP | 8 | 1534 | 159.8 | 1526 | 19075.0% |
-| LUA | 9 | 1548 | 208.0 | 1539 | 17100.0% |
-| PROLOG | 9 | 1540 | 127.8 | 1531 | 17011.1% |
-| RUST | 9 | 1537 | 189.3 | 1528 | 16977.8% |
-| SCHEME | 15 | 1574 | 167.3 | 1559 | 10393.3% |
-| OBJC | 17 | 1559 | 165.9 | 1542 | 9070.6% |
-| POWERSHELL | 14 | 1269 | 124.9 | 1255 | 8964.3% |
-| PYTHON | 19 | 1574 | 175.4 | 1555 | 8184.2% |
-| OCAML | 19 | 1537 | 168.0 | 1518 | 7989.5% |
-| TCL | 20 | 1572 | 186.0 | 1552 | 7760.0% |
+| DOTNET | 5 | 1539 | 168.6 | 1534 | 30680.0% |
+| R | 9 | 1834 | 226.5 | 1825 | 20277.8% |
+| NIM | 8 | 1557 | 176.0 | 1549 | 19362.5% |
+| CLOJURE | 8 | 1549 | 202.2 | 1541 | 19262.5% |
+| FORTRAN | 8 | 1547 | 147.9 | 1539 | 19237.5% |
+| PERL | 8 | 1546 | 183.4 | 1538 | 19225.0% |
+| D | 8 | 1545 | 162.0 | 1537 | 19212.5% |
+| ZIG | 8 | 1542 | 218.4 | 1534 | 19175.0% |
+| FORTH | 8 | 1540 | 181.3 | 1532 | 19150.0% |
+| KOTLIN | 8 | 1536 | 169.8 | 1528 | 19100.0% |
+| CSHARP | 8 | 1534 | 158.7 | 1526 | 19075.0% |
+| LUA | 9 | 1548 | 215.1 | 1539 | 17100.0% |
+| PROLOG | 9 | 1540 | 125.6 | 1531 | 17011.1% |
+| RUST | 9 | 1537 | 196.6 | 1528 | 16977.8% |
+| SCHEME | 15 | 1574 | 171.0 | 1559 | 10393.3% |
+| OBJC | 17 | 1559 | 174.2 | 1542 | 9070.6% |
+| POWERSHELL | 14 | 1269 | 123.3 | 1255 | 8964.3% |
+| PYTHON | 19 | 1574 | 172.1 | 1555 | 8184.2% |
+| OCAML | 19 | 1537 | 172.1 | 1518 | 7989.5% |
+| TCL | 20 | 1572 | 192.7 | 1552 | 7760.0% |
 
 
 ---
@@ -706,6 +715,7 @@ Individual Reports → Aggregation Script → Chart Generation (via UN) → Fina
 - `reports/4.3.2/perf.json` - 860 tests, generated 2026-02-08T18:34:37Z
 - `reports/4.3.3/perf.json` - 848 tests, generated 2026-02-08T19:28:06Z
 - `reports/4.3.4/perf.json` - 844 tests, generated 2026-02-14T15:56:41Z
+- `reports/4.4.0/perf.json` - 853 tests, generated 2026-11-22T01:45:23Z
 
 
 Each `perf.json` contains:
@@ -902,5 +912,5 @@ For questions about this methodology or to report issues:
 ---
 
 **Generated by UN Inception Performance Analysis Pipeline**
-**Analysis Date:** 2026-02-14T10:57:32.791573
+**Analysis Date:** 2026-11-21T20:46:02.667086
 **Report Version:** 1.0.0

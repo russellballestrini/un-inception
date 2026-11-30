@@ -2104,17 +2104,20 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
 sub cmd-key(@args, Int :$account-index = -1) {
     return cmd-key-rotate(@args, :$account-index) if '--rotate' (elem) @args;
     my ($public-key, $secret-key) = get-credentials(:$account-index);
-    my $extend = False;
+    my $buy-credit = False;
 
     for @args -> $arg {
-        if $arg eq '--extend' {
-            $extend = True;
+        if $arg eq '--buy-credit' {
+            $buy-credit = True;
         }
     }
 
-    if $extend {
-        say "{$BLUE}Opening browser to extend key...{$RESET}";
-        CORE::<&run>('xdg-open', "$PORTAL_BASE/keys/extend?pk=$public-key");
+    # --buy-credit: open our portal's buy credit page
+    if $buy-credit {
+        my $buy-credit-url = "$PORTAL_BASE/buy-credit?key=$public-key";
+        say "Opening buy credit page in browser...";
+        say "If browser doesn't open, visit: $buy-credit-url";
+        try { my $p = CORE::<&run>('xdg-open', $buy-credit-url, :out, :err); $p.out.slurp(:close); $p.err.slurp(:close); }
         return;
     }
 
@@ -2161,7 +2164,7 @@ sub cmd-key(@args, Int :$account-index = -1) {
     if $state eq 'expired' {
         say "{$RED}Expired{$RESET}";
         say "Public Key: $public-key";
-        say "{$YELLOW}To renew: Visit https://unsandbox.com/keys/extend{$RESET}";
+        say "{$YELLOW}To buy credit: Visit $PORTAL_BASE/buy-credit?key=$public-key{$RESET}";
         exit 3;
     }
     if $state eq 'suspended' {
@@ -2187,7 +2190,16 @@ sub cmd-key(@args, Int :$account-index = -1) {
     }
     say "{$GREEN}Valid{$RESET}";
     say "Public Key: $public-key";
-    say "Tier: {%result<tier> // 'N/A'}";
+    # Billing (ticket #155): "billing" wins, else derive from deprecated "tier"
+    my $billing = 'N/A';
+    if %result<billing> ~~ Str && %result<billing> ne '' {
+        $billing = %result<billing>;
+    } elsif %result<tier> ~~ Real {
+        $billing = %result<tier> == -1 ?? 'free' !! %result<tier> == 0 ?? 'demo' !! 'credit';
+    }
+    say "Billing: $billing";
+    say "Concurrency: {%result<concurrency> ~~ Real ?? %result<concurrency> !! 'N/A'}";
+    say "Credit: \${%result<credit_balance_usd>}" if $billing eq 'credit' && %result<credit_balance_usd> ~~ Str;
     say "Status: {%result<status> // 'N/A'}";
     say "Expires: $expires";
     say "Time Remaining: $remaining";
@@ -2688,6 +2700,7 @@ sub MAIN(*@args is copy) is export {
         note "       un.raku snapshot [options]";
         note "       un.raku image [options]";
         note "       un.raku key [options]";
+        note "       un.raku key --buy-credit        (buy credit)";
         note "       un.raku languages [--json]";
         note "       un.raku paas logs [options]";
         note "";

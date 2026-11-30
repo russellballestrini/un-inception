@@ -2609,6 +2609,8 @@ HELP;
                 case 'key':
                     if ($opts['rotate']) {
                         $this->cliHandleKeyRotate($opts);
+                    } elseif ($opts['buy_credit']) {
+                        $this->cliHandleKeyBuyCredit();
                     } else {
                         $this->cliHandleKey($opts);
                     }
@@ -2661,6 +2663,7 @@ HELP;
             'help' => false,
             'account' => null,
             'rotate' => false,
+            'buy_credit' => false,
             'otp' => null,
         ];
         $args = [];
@@ -2737,6 +2740,8 @@ HELP;
                 }
             } elseif ($arg === '--rotate') {
                 $opts['rotate'] = true;
+            } elseif ($arg === '--buy-credit') {
+                $opts['buy_credit'] = true;
             } elseif ($arg === '--otp') {
                 $i++;
                 $opts['otp'] = $argv[$i] ?? null;
@@ -3768,6 +3773,40 @@ HELP;
     }
 
     /**
+     * Billing from a /keys/validate payload: "billing" when set, else derived from
+     * the deprecated "tier" (-1 free, 0 demo, other credit), else "N/A".
+     */
+    private static function keyBilling(array $result): string {
+        if (isset($result['billing']) && is_string($result['billing']) && $result['billing'] !== '') {
+            return $result['billing'];
+        }
+        if (isset($result['tier']) && is_numeric($result['tier'])) {
+            $tier = (int)$result['tier'];
+            return $tier === -1 ? 'free' : ($tier === 0 ? 'demo' : 'credit');
+        }
+        return 'N/A';
+    }
+
+    /**
+     * Handle key --buy-credit: open our portal's buy credit page.
+     */
+    private function cliHandleKeyBuyCredit(): void {
+        [$pk, $sk] = $this->resolveCredentials(null, null);
+        $url = self::portalBase() . "/buy-credit?key={$pk}";
+        echo "Opening buy credit page in browser...\n";
+        echo "If browser doesn't open, visit: {$url}\n";
+        if (PHP_OS_FAMILY === 'Darwin') {
+            $cmd = 'open ' . escapeshellarg($url);
+        } elseif (PHP_OS_FAMILY === 'Windows') {
+            $cmd = 'start "" ' . escapeshellarg($url);
+        } else {
+            $cmd = 'xdg-open ' . escapeshellarg($url) . ' >/dev/null 2>&1 &';
+        }
+        @exec($cmd);
+        exit(0);
+    }
+
+    /**
      * Handle key subcommand.
      *
      * @param array $opts Global options
@@ -3807,7 +3846,7 @@ HELP;
             if ($state === 'expired') {
                 echo "Expired\n";
                 echo "Public Key: {$pk}\n";
-                echo "To renew: Visit " . self::portalBase() . "/keys/extend\n";
+                echo "To buy credit: Visit " . self::portalBase() . "/buy-credit?key={$pk}\n";
             } elseif ($state === 'suspended') {
                 echo "Suspended\n";
                 echo "Public Key: {$pk}\n";
@@ -3830,7 +3869,12 @@ HELP;
         }
         echo "Valid\n";
         echo "Public Key: {$pk}\n";
-        echo "Tier: " . (isset($result['tier']) ? $result['tier'] : 'N/A') . "\n";
+        $billing = self::keyBilling($result);
+        echo "Billing: {$billing}\n";
+        echo "Concurrency: " . (isset($result['concurrency']) ? $result['concurrency'] : 'N/A') . "\n";
+        if ($billing === 'credit' && isset($result['credit_balance_usd'])) {
+            echo "Credit: \$" . $result['credit_balance_usd'] . "\n";
+        }
         echo "Status: " . ($result['status'] ?? 'N/A') . "\n";
         echo "Expires: {$expires}\n";
         echo "Time Remaining: {$remaining}\n";
@@ -4164,6 +4208,7 @@ USAGE:
     php un.php service [options]
     php un.php snapshot [options]
     php un.php key
+    php un.php key --buy-credit            Buy credit in browser
     php un.php key --rotate [--otp CODE]   Rotate key secret (sudo OTP)
     php un.php paas logs [options]         Platform logs (partner keys; -h for options)
     php un.php languages [--json]

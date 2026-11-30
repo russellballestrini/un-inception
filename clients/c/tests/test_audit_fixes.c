@@ -32,7 +32,7 @@ extern char *read_file(const char *filename, size_t *size);
 extern int is_safe_artifact_filename(const char *name);
 extern int parse_and_print_response(const char *json_response, int save_artifacts,
                                     const char *artifact_dir, const char *source_file);
-extern char *build_key_extend_url(const char *portal_url, const char *public_key);
+extern char *build_key_buy_credit_url(const char *portal_url, const char *public_key);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -45,29 +45,29 @@ static int tests_failed = 0;
  * #049: Key extend URL validation & percent-encoding (no shell injection)
  * ============================================================================ */
 
-static void test_key_extend_url(void) {
-    printf("\nTesting #049: build_key_extend_url()...\n");
+static void test_key_buy_credit_url(void) {
+    printf("\nTesting #049: build_key_buy_credit_url()...\n");
 
-    char *u1 = build_key_extend_url("https://unsandbox.com/", "unsb-pk-1234");
-    CHECK(u1 != NULL && strcmp(u1, "https://unsandbox.com/keys/extend?pk=unsb-pk-1234") == 0,
-          "valid https URL strips trailing slash and builds extend URL");
+    char *u1 = build_key_buy_credit_url("https://unsandbox.com/", "unsb-pk-1234");
+    CHECK(u1 != NULL && strcmp(u1, "https://unsandbox.com/buy-credit?key=unsb-pk-1234") == 0,
+          "valid https URL strips trailing slash and builds buy-credit URL");
     free(u1);
 
-    char *u2 = build_key_extend_url("http://127.0.0.1:8080", "pk';id;#");
+    char *u2 = build_key_buy_credit_url("http://127.0.0.1:8080", "pk';id;#");
     CHECK(u2 != NULL && strchr(u2, '\'') == NULL && strchr(u2, ';') == NULL &&
           strstr(u2, "pk%27%3Bid%3B%23") != NULL,
           "shell metacharacters in public_key are percent-encoded");
     free(u2);
 
-    CHECK(build_key_extend_url("javascript:alert(1)", "pk") == NULL,
+    CHECK(build_key_buy_credit_url("javascript:alert(1)", "pk") == NULL,
           "rejects javascript: scheme");
-    CHECK(build_key_extend_url("file:///etc/passwd", "pk") == NULL,
+    CHECK(build_key_buy_credit_url("file:///etc/passwd", "pk") == NULL,
           "rejects file: scheme");
-    CHECK(build_key_extend_url("https://unsandbox.com'$(id)'", "pk") == NULL,
+    CHECK(build_key_buy_credit_url("https://unsandbox.com'$(id)'", "pk") == NULL,
           "rejects portal URL with single quotes");
-    CHECK(build_key_extend_url("https://unsandbox.com/a b", "pk") == NULL,
+    CHECK(build_key_buy_credit_url("https://unsandbox.com/a b", "pk") == NULL,
           "rejects portal URL with whitespace");
-    CHECK(build_key_extend_url("https://unsandbox.com", "") == NULL,
+    CHECK(build_key_buy_credit_url("https://unsandbox.com", "") == NULL,
           "rejects empty public_key");
 }
 
@@ -611,7 +611,7 @@ int main(void) {
     printf("UN C SDK - Audit Fixes Test Suite\n");
     printf("=====================================\n");
 
-    test_key_extend_url();
+    test_key_buy_credit_url();
     test_artifact_sanitization();
     test_read_file_non_seekable();
     test_base64_decode_safety();

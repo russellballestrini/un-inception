@@ -31,8 +31,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1755,7 +1757,7 @@ func CloneImage(creds *Credentials, imageID string, opts *CloneImageOptions) (ma
 // PaaS Logs API
 // ============================================================================
 
-// PortalBase is the portal endpoint (/logs, /keys/extend), overridable via
+// PortalBase is the portal endpoint (/logs, /buy-credit), overridable via
 // UNSANDBOX_PORTAL_URL (trailing slash stripped).
 var PortalBase = func() string {
 	if v := os.Getenv("UNSANDBOX_PORTAL_URL"); v != "" {
@@ -2182,7 +2184,7 @@ func runPaasLogs(args []string) int {
 // ============================================================================
 
 // SDKVersion is the version of this SDK.
-const SDKVersion = "4.3.4"
+const SDKVersion = "4.4.0"
 
 // HmacSign computes an HMAC-SHA256 signature for the given message using the secret key.
 // Returns the signature as a lowercase hex string.
@@ -2279,6 +2281,7 @@ Usage:
   un service [options]              Manage services
   un snapshot [options]             Manage snapshots
   un key                            Check API key
+  un key --buy-credit               Open portal to buy credit
   un key --rotate [--otp CODE]      Rotate API secret (sudo OTP)
   un languages [--json]             List available languages
 
@@ -3721,6 +3724,25 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 	return ExitInvalidArgs
 }
 
+// runKeyBuyCredit handles `un key --buy-credit`: open our portal's
+// buy credit page (CLI_SPEC.md "`un key --buy-credit`").
+func runKeyBuyCredit(creds *Credentials) int {
+	url := PortalBase + "/buy-credit?key=" + creds.PublicKey
+	fmt.Println("Opening buy credit page in browser...")
+	fmt.Printf("If browser doesn't open, visit: %s\n", url)
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", url)
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "start", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	_ = cmd.Run()
+	return ExitSuccess
+}
+
 // runKey handles the key command (CLI_SPEC.md "`un key` output").
 func runKey(creds *Credentials) int {
 	result, status, body, err := makeRequestWithSudo("POST", "/keys/validate", creds, nil, "", "")
@@ -3778,7 +3800,7 @@ func runKey(creds *Credentials) int {
 	case "expired":
 		fmt.Println("Expired")
 		fmt.Printf("Public Key: %s\n", pk)
-		fmt.Println("To renew: Visit " + PortalBase + "/keys/extend")
+		fmt.Println("To buy credit: Visit " + PortalBase + "/buy-credit?key=" + pk)
 		return ExitAuthError
 	case "suspended":
 		fmt.Println("Suspended")
@@ -3791,14 +3813,25 @@ func runKey(creds *Credentials) int {
 		return ExitAuthError
 	}
 
-	tier, statusStr, expires, remaining := "N/A", "N/A", "N/A", "N/A"
-	if t, ok := result["tier"]; ok && t != nil {
-		if f, ok := t.(float64); ok {
-			tier = strconv.FormatInt(int64(f), 10)
-		} else {
-			tier = fmt.Sprint(t)
+	// Billing (ticket #155): billing, else derived from deprecated tier
+	// (-1 free, 0 demo, other credit). Tier itself is never printed.
+	billing, concurrency, statusStr, expires, remaining := "N/A", "N/A", "N/A", "N/A", "N/A"
+	if b, ok := result["billing"].(string); ok && b != "" {
+		billing = b
+	} else if t, ok := result["tier"].(float64); ok {
+		switch int64(t) {
+		case -1:
+			billing = "free"
+		case 0:
+			billing = "demo"
+		default:
+			billing = "credit"
 		}
 	}
+	if c, ok := result["concurrency"].(float64); ok {
+		concurrency = strconv.FormatInt(int64(c), 10)
+	}
+	credit, hasCredit := result["credit_balance_usd"].(string)
 	if st, ok := result["status"].(string); ok {
 		statusStr = st
 	}
@@ -3814,7 +3847,11 @@ func runKey(creds *Credentials) int {
 	}
 	fmt.Println("Valid")
 	fmt.Printf("Public Key: %s\n", pk)
-	fmt.Printf("Tier: %s\n", tier)
+	fmt.Printf("Billing: %s\n", billing)
+	fmt.Printf("Concurrency: %s\n", concurrency)
+	if billing == "credit" && hasCredit {
+		fmt.Printf("Credit: $%s\n", credit)
+	}
 	fmt.Printf("Status: %s\n", statusStr)
 	fmt.Printf("Expires: %s\n", expires)
 	fmt.Printf("Time Remaining: %s\n", remaining)
@@ -4276,9 +4313,11 @@ func CliMain() {
 	case "image":
 		exitCode = runImage(creds, cmdArgs, opts)
 	case "key":
-		rotate, otp := false, ""
+		rotate, buyCredit, otp := false, false, ""
 		for i := 0; i < len(cmdArgs); i++ {
 			switch cmdArgs[i] {
+			case "--buy-credit":
+				buyCredit = true
 			case "--rotate":
 				rotate = true
 			case "--otp":
@@ -4290,6 +4329,8 @@ func CliMain() {
 		}
 		if rotate {
 			exitCode = runKeyRotate(creds, opts, otp)
+		} else if buyCredit {
+			exitCode = runKeyBuyCredit(creds)
 		} else {
 			exitCode = runKey(creds)
 		}
