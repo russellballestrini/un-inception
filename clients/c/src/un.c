@@ -364,6 +364,25 @@ static void ensure_unsandbox_dir(void) {
     mkdir(dir, 0700);
 }
 
+// Parse a non-negative integer account index strictly (rejects empty, negative,
+// whitespace, non-numeric, trailing garbage, or overflow).
+// Returns 0 on success (storing into *out_index), -1 on invalid input.
+int parse_account_index(const char *str, int *out_index) {
+    if (!str || str[0] == '\0') return -1;
+    // Must consist solely of ASCII digits (rejects leading spaces, '+', '-', etc.)
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        if (!isdigit(*p)) return -1;
+    }
+    errno = 0;
+    char *endptr = NULL;
+    long val = strtol(str, &endptr, 10);
+    if (errno == ERANGE || endptr == str || *endptr != '\0' || val < 0 || val > INT_MAX) {
+        return -1;
+    }
+    if (out_index) *out_index = (int)val;
+    return 0;
+}
+
 // Load account from ~/.unsandbox/accounts.csv by index (0-based)
 // Format: public_key,secret_key (one per line)
 // index -1 means use first valid account
@@ -380,12 +399,14 @@ static UnsandboxCredentials* load_credentials_from_csv(int account_index) {
     int current_index = 0;
 
     while (fgets(line, sizeof(line), f)) {
-        // Skip empty lines and comments
-        if (line[0] == '\n' || line[0] == '#') continue;
-
-        // Remove newline
+        // Strip trailing LF/CR (supports both Unix LF and Windows CRLF)
         size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+
+        // Skip empty lines and comments
+        if (line[0] == '\0' || line[0] == '#') continue;
 
         // Parse CSV: public_key,secret_key[,comment]
         char *comma = strchr(line, ',');
@@ -442,9 +463,11 @@ static int count_accounts_in_csv(void) {
     int count = 0;
 
     while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '\n' || line[0] == '#') continue;
         size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (line[0] == '\0' || line[0] == '#') continue;
         char *comma = strchr(line, ',');
         if (!comma) continue;
         *comma = '\0';
@@ -457,12 +480,18 @@ static int count_accounts_in_csv(void) {
     return count;
 }
 
-// Get credentials using POSIX priority: CLI flags > env vars > CSV file
+// Get credentials using POSIX priority: CLI flags > --account > env vars > CSV file
 // cli_pk/cli_sk: from -p/-k flags (can be NULL)
 // account_index: from --account flag (-1 means use env var or default to 0)
 static UnsandboxCredentials* get_credentials(const char *cli_pk, const char *cli_sk, int account_index) {
     // Priority 1: CLI flags (-p and -k) - highest priority per POSIX convention
-    if (cli_pk && cli_sk && strlen(cli_pk) > 0 && strlen(cli_sk) > 0) {
+    int has_cli_pk = (cli_pk && cli_pk[0] != '\0');
+    int has_cli_sk = (cli_sk && cli_sk[0] != '\0');
+    if (has_cli_pk != has_cli_sk) {
+        fprintf(stderr, "Error: Both -p (public key) and -k (secret key) must be provided together\n");
+        return NULL;
+    }
+    if (has_cli_pk && has_cli_sk) {
         UnsandboxCredentials *creds = malloc(sizeof(UnsandboxCredentials));
         if (!creds) return NULL;
 
@@ -488,8 +517,14 @@ static UnsandboxCredentials* get_credentials(const char *cli_pk, const char *cli
     // Priority 3: Environment variables (keys)
     const char *env_pk = getenv("UNSANDBOX_PUBLIC_KEY");
     const char *env_sk = getenv("UNSANDBOX_SECRET_KEY");
+    int has_env_pk = (env_pk && env_pk[0] != '\0');
+    int has_env_sk = (env_sk && env_sk[0] != '\0');
+    if (has_env_pk != has_env_sk) {
+        fprintf(stderr, "Error: Both UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY must be set together\n");
+        return NULL;
+    }
 
-    if (env_pk && env_sk && strlen(env_pk) > 0 && strlen(env_sk) > 0) {
+    if (has_env_pk && has_env_sk) {
         UnsandboxCredentials *creds = malloc(sizeof(UnsandboxCredentials));
         if (!creds) return NULL;
 
@@ -509,8 +544,11 @@ static UnsandboxCredentials* get_credentials(const char *cli_pk, const char *cli
     // Use UNSANDBOX_ACCOUNT env var, or default to account 0
     int csv_index = 0;
     const char *env_account = getenv("UNSANDBOX_ACCOUNT");
-    if (env_account && strlen(env_account) > 0) {
-        csv_index = atoi(env_account);
+    if (env_account && env_account[0] != '\0') {
+        if (parse_account_index(env_account, &csv_index) != 0) {
+            fprintf(stderr, "Error: Invalid UNSANDBOX_ACCOUNT '%s' (expected non-negative integer)\n", env_account);
+            return NULL;
+        }
     }
     return load_credentials_from_csv(csv_index);
 }
@@ -1249,8 +1287,76 @@ static void launch_browser_url(const char *url) {
 #endif
 }
 
+// Advance past a JSON string starting at p (first char after opening '"').
+// Properly handles consecutive backslashes (e.g., "foo\\" ends at the closing '"').
+// Returns pointer to the closing '"', or pointer to '\0' if unterminated.
+static const char* scan_json_string_end(const char *p) {
+    while (*p) {
+        if (*p == '\\' && p[1]) {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            return p;
+        }
+        p++;
+    }
+    return p;
+}
+
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+// Parse 4 hex digits into *out_val; returns 1 on success, 0 on failure.
+static int parse_hex4(const char *p, unsigned int *out_val) {
+    int h0 = hex_digit_val(p[0]);
+    int h1 = hex_digit_val(p[1]);
+    int h2 = hex_digit_val(p[2]);
+    int h3 = hex_digit_val(p[3]);
+    if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return 0;
+    *out_val = ((unsigned int)h0 << 12) | ((unsigned int)h1 << 8) |
+               ((unsigned int)h2 << 4) | (unsigned int)h3;
+    return 1;
+}
+
+// Encode a Unicode codepoint as UTF-8 into out, returning updated out pointer.
+static char* append_utf8(char *out, unsigned int cp) {
+    if (cp < 0x80) {
+        *out++ = (char)cp;
+    } else if (cp < 0x800) {
+        *out++ = (char)(0xC0 | (cp >> 6));
+        *out++ = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        *out++ = (char)(0xE0 | (cp >> 12));
+        *out++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+        *out++ = (char)(0x80 | (cp & 0x3F));
+    } else if (cp <= 0x10FFFF) {
+        *out++ = (char)(0xF0 | (cp >> 18));
+        *out++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+        *out++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+        *out++ = (char)(0x80 | (cp & 0x3F));
+    }
+    return out;
+}
+
+// Portable case-insensitive substring search.
+static const char* ci_strstr(const char *haystack, const char *needle) {
+    if (!haystack || !needle) return NULL;
+    if (!*needle) return haystack;
+    size_t nlen = strlen(needle);
+    for (const char *h = haystack; *h; h++) {
+        if (strncasecmp(h, needle, nlen) == 0) return h;
+    }
+    return NULL;
+}
+
 // Extract JSON string value (simple parser)
 char* extract_json_string(const char *json, const char *key) {
+    if (!json || !key) return NULL;
     // Matches "key":"value" with optional whitespace around the colon
     char search[256];
     snprintf(search, sizeof(search), "\"%s\"", key);
@@ -1267,17 +1373,13 @@ char* extract_json_string(const char *json, const char *key) {
     }
     if (!start) return NULL;
 
-    const char *end = start;
+    const char *end = scan_json_string_end(start);
 
-    while (*end && !(*end == '"' && *(end - 1) != '\\')) {
-        end++;
-    }
-
-    size_t len = end - start;
+    size_t len = (size_t)(end - start);
     char *result = malloc(len + 1);
     if (!result) return NULL;
 
-    // Unescape while copying
+    // Unescape while copying (UTF-8 output is always <= escaped input length)
     char *out = result;
     for (const char *p = start; p < end; p++) {
         if (*p == '\\' && p + 1 < end) {
@@ -1286,8 +1388,31 @@ char* extract_json_string(const char *json, const char *key) {
                 case 'n': *out++ = '\n'; break;
                 case 't': *out++ = '\t'; break;
                 case 'r': *out++ = '\r'; break;
+                case 'b': *out++ = '\b'; break;
+                case 'f': *out++ = '\f'; break;
+                case '/': *out++ = '/'; break;
                 case '\\': *out++ = '\\'; break;
                 case '"': *out++ = '"'; break;
+                case 'u':
+                    if (p + 4 < end) {
+                        unsigned int cp = 0;
+                        if (parse_hex4(p + 1, &cp)) {
+                            p += 4;
+                            // Handle UTF-16 surrogate pair (\uD800..\uDBFF + \uDC00..\uDFFF)
+                            if (cp >= 0xD800 && cp <= 0xDBFF &&
+                                p + 6 < end && p[1] == '\\' && p[2] == 'u') {
+                                unsigned int low = 0;
+                                if (parse_hex4(p + 3, &low) && low >= 0xDC00 && low <= 0xDFFF) {
+                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                                    p += 6;
+                                }
+                            }
+                            out = append_utf8(out, cp);
+                            break;
+                        }
+                    }
+                    *out++ = 'u';
+                    break;
                 default: *out++ = *p; break;
             }
         } else {
@@ -1296,6 +1421,34 @@ char* extract_json_string(const char *json, const char *key) {
     }
     *out = 0;
     return result;
+}
+
+// Extract JSON number token as a string (supports integers and decimals, e.g. "12.50").
+// Returns heap-allocated string (caller frees) or NULL if not found / not numeric.
+static char* extract_json_number_str(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char search[256];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+    for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
+        const char *q = p + strlen(search);
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != '-' && (*q < '0' || *q > '9')) return NULL;
+        const char *start = q;
+        if (*q == '-') q++;
+        while ((*q >= '0' && *q <= '9') || *q == '.' || *q == 'e' || *q == 'E' || *q == '+' || *q == '-') {
+            q++;
+        }
+        size_t n = (size_t)(q - start);
+        char *res = malloc(n + 1);
+        if (!res) return NULL;
+        memcpy(res, start, n);
+        res[n] = '\0';
+        return res;
+    }
+    return NULL;
 }
 
 // Extract JSON number value (returns -1 if not found or null)
@@ -1332,6 +1485,7 @@ long long extract_json_number(const char *json, const char *key) {
 // True when "key" holds a JSON number; stores it in *out. Unlike
 // extract_json_number, -1 (a free key's tier) stays distinguishable from absent.
 static int json_number_field(const char *json, const char *key, long long *out) {
+    if (!json || !key) return 0;
     char search[256];
     snprintf(search, sizeof(search), "\"%s\"", key);
     for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
@@ -1345,6 +1499,98 @@ static int json_number_field(const char *json, const char *key, long long *out) 
         return 1;
     }
     return 0;
+}
+
+// Format and print structured HTTP error responses (especially 402, 409, 429, 503).
+static void print_http_error(long http_code, const char *body) {
+    const char *b = body ? body : "";
+    char *error = extract_json_string(b, "error");
+    char *message = extract_json_string(b, "message");
+
+    if (http_code == 402) {
+        if (error && strcmp(error, "deep_freeze") == 0) {
+            fprintf(stderr, "Error: Account in deep freeze (HTTP 402)\n");
+        } else if (error && strcmp(error, "out_of_credit") == 0) {
+            fprintf(stderr, "Error: Out of credit (HTTP 402)\n");
+        } else {
+            fprintf(stderr, "Error: Payment required (HTTP 402)\n");
+        }
+        if (message && message[0]) {
+            fprintf(stderr, "  %s\n", message);
+        } else if (error && error[0]) {
+            fprintf(stderr, "  %s\n", error);
+        }
+        char *bal = extract_json_string(b, "credit_balance_usd");
+        if (!bal) bal = extract_json_string(b, "balance");
+        if (!bal) bal = extract_json_number_str(b, "balance");
+        if (bal && bal[0]) {
+            fprintf(stderr, "  Balance: %s%s\n", bal[0] == '$' ? "" : "$", bal);
+            free(bal);
+        }
+        char *buy_url = extract_json_string(b, "buy_credit_url");
+        if (!buy_url) buy_url = extract_json_string(b, "topup_url");
+        if (buy_url && buy_url[0]) {
+            fprintf(stderr, "  Buy credit: %s\n", buy_url);
+            free(buy_url);
+        }
+    } else if (http_code == 409) {
+        if (message && message[0]) {
+            if (error && error[0] && strcmp(error, message) != 0) {
+                fprintf(stderr, "Error (%s): %s\n", error, message);
+            } else {
+                fprintf(stderr, "Error: %s\n", message);
+            }
+        } else if (error && error[0]) {
+            if (strcmp(error, "service_busy") == 0) {
+                fprintf(stderr, "Error: Service is busy with another operation. Try again shortly.\n");
+            } else if (strcmp(error, "invalid_transition") == 0) {
+                fprintf(stderr, "Error: Invalid state transition for this resource.\n");
+            } else if (strcmp(error, "locked") == 0) {
+                fprintf(stderr, "Error: Resource is locked. Unlock it first.\n");
+            } else if (strcmp(error, "name_taken") == 0) {
+                fprintf(stderr, "Error: Service name is already taken.\n");
+            } else if (strcmp(error, "domain_taken") == 0) {
+                fprintf(stderr, "Error: Custom domain is already in use.\n");
+            } else {
+                fprintf(stderr, "Error: Conflict (%s)\n", error);
+            }
+        } else {
+            fprintf(stderr, "Error: HTTP 409 Conflict\n");
+            if (b[0]) fprintf(stderr, "%s\n", b);
+        }
+    } else if (http_code == 429) {
+        if (message && message[0]) {
+            fprintf(stderr, "Error: Rate limit exceeded (HTTP 429): %s\n", message);
+        } else if (error && error[0]) {
+            fprintf(stderr, "Error: Rate limit exceeded (HTTP 429): %s\n", error);
+        } else {
+            fprintf(stderr, "Error: Too many requests (HTTP 429). Please wait and try again.\n");
+        }
+        long long retry_after = 0;
+        if (json_number_field(b, "retry_after", &retry_after) && retry_after > 0) {
+            fprintf(stderr, "  Retry after %lld seconds.\n", retry_after);
+        }
+    } else if (http_code == 503) {
+        if (message && message[0]) {
+            fprintf(stderr, "Error: Service unavailable (HTTP 503): %s\n", message);
+        } else if (error && error[0]) {
+            fprintf(stderr, "Error: Service unavailable (HTTP 503): %s\n", error);
+        } else {
+            fprintf(stderr, "Error: Service temporarily unavailable (HTTP 503). Please try again shortly.\n");
+        }
+    } else {
+        fprintf(stderr, "Error: HTTP %ld\n", http_code);
+        if (message && message[0]) {
+            fprintf(stderr, "%s\n", message);
+        } else if (error && error[0]) {
+            fprintf(stderr, "%s\n", error);
+        } else if (b[0]) {
+            fprintf(stderr, "%s\n", b);
+        }
+    }
+
+    free(error);
+    free(message);
 }
 
 // ============================================================================
@@ -1370,8 +1616,8 @@ static int count_json_array_objects(const char *json, const char *array_key) {
             depth--;
         } else if (*p == '"') {
             // Skip string contents (may contain { } characters)
-            p++;
-            while (*p && !(*p == '"' && *(p-1) != '\\')) p++;
+            p = scan_json_string_end(p + 1);
+            if (!*p) break;
         }
     }
     return count;
@@ -1391,8 +1637,8 @@ static const char* skip_json_object(const char *pos) {
             depth--;
         } else if (*pos == '"') {
             // Skip string contents
-            pos++;
-            while (*pos && !(*pos == '"' && *(pos-1) != '\\')) pos++;
+            pos = scan_json_string_end(pos + 1);
+            if (!*pos) break;
         }
         pos++;
     }
@@ -1666,6 +1912,35 @@ const char* get_basename(const char *path) {
     return base ? base + 1 : path;
 }
 
+struct PollHeaderInfo {
+    long retry_after_sec;
+    int has_retry_after;
+};
+
+static size_t poll_header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
+    size_t total = size * nitems;
+    struct PollHeaderInfo *info = (struct PollHeaderInfo *)userdata;
+    if (!info || !buffer || total < 12) return total;
+
+    if (strncasecmp(buffer, "Retry-After:", 12) == 0) {
+        size_t i = 12;
+        while (i < total && (buffer[i] == ' ' || buffer[i] == '\t')) i++;
+        if (i < total && isdigit((unsigned char)buffer[i])) {
+            long val = 0;
+            while (i < total && isdigit((unsigned char)buffer[i])) {
+                if (val < 60) {
+                    val = val * 10 + (buffer[i] - '0');
+                }
+                i++;
+            }
+            if (val > 60) val = 60;
+            info->retry_after_sec = val;
+            info->has_retry_after = 1;
+        }
+    }
+    return total;
+}
+
 // Poll job status with exponential backoff and transient error resilience
 // Returns the final response JSON (caller must free), or NULL on error
 static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_id) {
@@ -1680,12 +1955,15 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
     int poll_count = 0;
     int consecutive_errors = 0;
     int saw_server_errors = 0;
+    long custom_backoff_ms = -1;
     char *final_response = NULL;
 
     while (1) {
-        // Sleep before polling — use backoff schedule for normal polls,
-        // fixed backoff during error recovery
-        if (consecutive_errors > 0) {
+        // Sleep before polling — honor Retry-After when provided, else backoff schedule
+        if (custom_backoff_ms >= 0) {
+            usleep((useconds_t)custom_backoff_ms * 1000);
+            custom_backoff_ms = -1;
+        } else if (consecutive_errors > 0) {
             usleep(POLL_ERROR_BACKOFF_MS * 1000);
         } else {
             int delay_idx = poll_count < POLL_DELAYS_COUNT ? poll_count : POLL_DELAYS_COUNT - 1;
@@ -1699,6 +1977,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
             break;
         }
 
+        struct PollHeaderInfo hdr_info = {0, 0};
+
         // Regenerate auth headers each poll to keep timestamp fresh
         struct curl_slist *headers = NULL;
         headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -1708,6 +1988,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
         curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, poll_header_callback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr_info);
 
         CURLcode res = curl_easy_perform(curl);
         curl_slist_free_all(headers);
@@ -1748,23 +2030,60 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
             continue;
         }
 
-        if (http_code >= 500) {
+        if (http_code == 429) {
             consecutive_errors++;
-            saw_server_errors = 1;
             if (consecutive_errors >= POLL_MAX_CONSECUTIVE_ERRORS) {
-                fprintf(stderr, "Error: Server errors after %d retries\n", consecutive_errors);
+                print_http_error(http_code, response.data);
                 fprintf(stderr, "Job ID: %s — check later with: un jobs --get %s\n", job_id, job_id);
                 free(response.data);
                 break;
             }
-            fprintf(stderr, "Server error %ld, retrying... (%d/%d)\n", http_code, consecutive_errors, POLL_MAX_CONSECUTIVE_ERRORS);
+            long delay_ms = 0;
+            long long json_ra = 0;
+            if (hdr_info.has_retry_after) {
+                delay_ms = hdr_info.retry_after_sec > 0 ? hdr_info.retry_after_sec * 1000L : 50L;
+            } else if (json_number_field(response.data, "retry_after", &json_ra) && json_ra >= 0) {
+                long clamped = json_ra > 60 ? 60 : (long)json_ra;
+                delay_ms = clamped > 0 ? clamped * 1000L : 50L;
+            } else {
+                int shift = consecutive_errors - 1;
+                if (shift > 3) shift = 3;
+                delay_ms = (long)POLL_ERROR_BACKOFF_MS * (1L << shift);
+                if (delay_ms > 30000L) delay_ms = 30000L;
+            }
+            custom_backoff_ms = delay_ms;
+            char *msg = extract_json_string(response.data, "message");
+            if (!msg) msg = extract_json_string(response.data, "error");
+            fprintf(stderr, "Rate limited (HTTP 429)%s%s, retrying... (%d/%d)\n",
+                    msg ? ": " : "", msg ? msg : "", consecutive_errors, POLL_MAX_CONSECUTIVE_ERRORS);
+            free(msg);
+            free(response.data);
+            continue;
+        }
+
+        if (http_code >= 500) {
+            consecutive_errors++;
+            saw_server_errors = 1;
+            if (consecutive_errors >= POLL_MAX_CONSECUTIVE_ERRORS) {
+                print_http_error(http_code, response.data);
+                fprintf(stderr, "Job ID: %s — check later with: un jobs --get %s\n", job_id, job_id);
+                free(response.data);
+                break;
+            }
+            if (hdr_info.has_retry_after) {
+                custom_backoff_ms = hdr_info.retry_after_sec > 0 ? hdr_info.retry_after_sec * 1000L : 50L;
+            }
+            char *msg = extract_json_string(response.data, "message");
+            fprintf(stderr, "Server error %ld%s%s, retrying... (%d/%d)\n",
+                    http_code, msg ? ": " : "", msg ? msg : "", consecutive_errors, POLL_MAX_CONSECUTIVE_ERRORS);
+            free(msg);
             free(response.data);
             continue;
         }
 
         if (http_code != 200) {
-            // 4xx (non-404) — not transient, bail immediately
-            fprintf(stderr, "Error: HTTP %ld while polling job\n", http_code);
+            // 4xx (non-404, non-429) — not transient, bail immediately with structured error
+            print_http_error(http_code, response.data);
             free(response.data);
             break;
         }
@@ -2296,16 +2615,8 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
         return 1;
     }
 
-    if (http_code == 429) {
-        // Concurrency limit reached
-        fprintf(stderr, "Error: Concurrency limit reached - cannot unfreeze session\n");
-        free(response.data);
-        return 1;
-    }
-
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -2364,15 +2675,8 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
         return 1;
     }
 
-    if (http_code == 429) {
-        fprintf(stderr, "Error: Not enough concurrency slots to boost (boost consumes additional slots)\n");
-        free(response.data);
-        return 1;
-    }
-
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -2928,6 +3232,9 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
                 fprintf(stderr, "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY to valid keys.\n");
             }
             fprintf(stderr, "\n");
+        } else if (http_code == 402 || http_code == 409 || http_code == 503) {
+            fprintf(stderr, "\n");
+            print_http_error(http_code, response.data);
         } else if (error || message) {
             fprintf(stderr, "\n  \033[1;31mError:\033[0m %s\n", message ? message : error);
         } else {
@@ -3117,6 +3424,7 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     if (!context) {
         fprintf(stderr, "\r\nError: Failed to create WebSocket context\r\n");
         free(session_id);
+        free(container_name);
         return 1;
     }
 
@@ -3143,6 +3451,7 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
         fprintf(stderr, "\r\nError: Failed to connect to WebSocket\r\n");
         lws_context_destroy(context);
         free(session_id);
+        free(container_name);
         return 1;
     }
 
@@ -3186,7 +3495,8 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     lws_context_destroy(context);
 
     if (was_detached) {
-        fprintf(stderr, "\r\n\033[32mSession detached.\033[0m Reconnect with: un session --attach %s\r\n", container_name);
+        fprintf(stderr, "\r\n\033[32mSession detached.\033[0m Reconnect with: un session --attach %s\r\n",
+                container_name ? container_name : session_id);
         // Don't terminate - session is still running in multiplexer
     } else {
         fprintf(stderr, "\r\nSession ended.\r\n");
@@ -3384,10 +3694,20 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
 
     CURLcode res = curl_easy_perform(curl);
 
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -3660,11 +3980,10 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
         while (*p && *p != ']') {
             if (*p == '"') {
                 p++;
-                // Find end of string (handle escaped quotes)
-                const char *end = p;
-                while (*end && !(*end == '"' && *(end - 1) != '\\')) end++;
+                // Find end of string (handles consecutive backslashes safely)
+                const char *end = scan_json_string_end(p);
                 printf("%.*s\n", (int)(end - p), p);
-                p = end + 1;
+                p = *end ? end + 1 : end;
             } else {
                 p++;
             }
@@ -3936,8 +4255,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
     }
 
     if (http_code != 200 && http_code != 201) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -4069,8 +4387,8 @@ static int list_services(const UnsandboxCredentials *creds) {
                 else if (*pos == '}') brace_depth--;
                 else if (*pos == '"') {
                     // Skip strings (may contain { or })
-                    pos++;
-                    while (*pos && !(*pos == '"' && *(pos-1) != '\\')) pos++;
+                    pos = scan_json_string_end(pos + 1);
+                    if (!*pos) break;
                 }
                 pos++;
             }
@@ -4232,8 +4550,7 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4347,8 +4664,7 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4517,8 +4833,7 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4578,8 +4893,7 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4645,8 +4959,7 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4748,8 +5061,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -4952,13 +5264,6 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
         return 1;
     }
 
-    if (http_code == 429) {
-        fprintf(stderr, "Error: Cannot resize - would exceed tier concurrency limit\n");
-        if (response.data) fprintf(stderr, "%s\n", response.data);
-        free(response.data);
-        return 1;
-    }
-
     if (http_code == 400) {
         fprintf(stderr, "Error: Invalid vcpu value (must be 1-8)\n");
         if (response.data) fprintf(stderr, "%s\n", response.data);
@@ -4967,8 +5272,7 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -5449,8 +5753,7 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
     }
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -5530,15 +5833,8 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    if (http_code == 409) {
-        fprintf(stderr, "Error: Service is not running. Unfreeze it first with --unfreeze\n");
-        free(response.data);
-        return 1;
-    }
-
     if (http_code != 202) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -5633,8 +5929,10 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK || http_code != 202) {
-        if (http_code == 409) {
-            fprintf(stderr, "\033[34mError: Instance is not running\n\033[0m");
+        if (res != CURLE_OK) {
+            fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        } else {
+            print_http_error(http_code, response.data);
         }
         free(response.data);
         return NULL;
@@ -5828,8 +6126,8 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
                 if (*pos == '{') brace_depth++;
                 else if (*pos == '}') brace_depth--;
                 else if (*pos == '"') {
-                    pos++;
-                    while (*pos && !(*pos == '"' && *(pos-1) != '\\')) pos++;
+                    pos = scan_json_string_end(pos + 1);
+                    if (!*pos) break;
                 }
                 pos++;
             }
@@ -6210,8 +6508,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
 
     if (http_code != 200 && http_code != 201) {
         fprintf(stderr, " failed\n");
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6309,8 +6606,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
 
     if (http_code != 200 && http_code != 201) {
         fprintf(stderr, " failed\n");
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6383,8 +6679,7 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
 
     if (http_code != 200) {
         fprintf(stderr, " failed\n");
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6484,8 +6779,7 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
 
     if (http_code != 200 && http_code != 201) {
         fprintf(stderr, " failed\n");
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6582,7 +6876,13 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
     curl_easy_cleanup(curl);
     free(body);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -6630,7 +6930,13 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -6673,7 +6979,13 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -6731,8 +7043,7 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
     }
 
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6790,8 +7101,7 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
     }
 
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6851,8 +7161,7 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
     }
 
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -6926,8 +7235,7 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
 
     free(body);
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -7002,8 +7310,7 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
 
     free(body);
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -7078,8 +7385,7 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
 
     free(body);
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -7123,7 +7429,13 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -7197,8 +7509,7 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
 
     free(body);
     if (http_code < 200 || http_code >= 300) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data && response.data[0]) fprintf(stderr, "%s\n", response.data);
+        print_http_error(http_code, response.data);
         free(response.data);
         return 1;
     }
@@ -7273,7 +7584,13 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
     curl_easy_cleanup(curl);
     free(body);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -7340,7 +7657,13 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
     curl_easy_cleanup(curl);
     free(body);
 
-    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return NULL;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
     }
@@ -7681,18 +8004,23 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         if (reason) snprintf(reason, rl, "status %s", state);
     } else if (http_code == 401) {
         reason = extract_json_string(body, "error");
+        char *msg = extract_json_string(body, "message");
+        if (!reason && msg) {
+            reason = msg;
+            msg = NULL;
+        }
         if (!reason) reason = strdup("unauthorized");
-        if (strcmp(reason, ":expired") == 0 || strcmp(reason, "expired") == 0)
+        if ((reason && ci_strstr(reason, "expired") != NULL) ||
+            (msg && ci_strstr(msg, "expired") != NULL))
             state = strdup("expired");
-        else if (strcmp(reason, ":suspended") == 0 || strcmp(reason, "suspended") == 0)
+        else if ((reason && ci_strstr(reason, "suspended") != NULL) ||
+                 (msg && ci_strstr(msg, "suspended") != NULL))
             state = strdup("suspended");
         else
             state = strdup("invalid");
-    } else {
-        char *msg = extract_json_string(body, "error");
-        if (!msg) msg = extract_json_string(body, "message");
-        fprintf(stderr, "Error: HTTP %ld %s\n", http_code, msg ? msg : body);
         free(msg);
+    } else {
+        print_http_error(http_code, body);
         free(response.data);
         return 4;
     }
@@ -7702,7 +8030,13 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         if (state && strcmp(state, "expired") == 0) {
             printf("\033[31mExpired\033[0m\n");
             printf("Public Key: %s\n", pk);
-            printf("\033[33mTo buy credit:\033[0m Visit %s/buy-credit?key=%s\n", PORTAL_BASE, pk);
+            char *buy_url = build_key_buy_credit_url(PORTAL_BASE, pk);
+            if (buy_url) {
+                printf("\033[33mTo buy credit:\033[0m Visit %s\n", buy_url);
+                free(buy_url);
+            } else {
+                printf("\033[33mTo buy credit:\033[0m Visit %s/buy-credit?key=%s\n", PORTAL_BASE, pk);
+            }
         } else if (state && strcmp(state, "suspended") == 0) {
             printf("\033[31mSuspended\033[0m\n");
             printf("Public Key: %s\n", pk);
@@ -7732,7 +8066,12 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     long long c;
     if (json_number_field(body, "concurrency", &c)) snprintf(concurrency, sizeof(concurrency), "%lld", c);
 
-    char *credit_usd = strcmp(billing, "credit") == 0 ? extract_json_string(body, "credit_balance_usd") : NULL;
+    char *credit_usd = NULL;
+    if (strcmp(billing, "credit") == 0) {
+        credit_usd = extract_json_string(body, "credit_balance_usd");
+        if (!credit_usd) credit_usd = extract_json_string(body, "balance");
+        if (!credit_usd) credit_usd = extract_json_number_str(body, "balance");
+    }
 
     char expires[32] = "N/A", remaining[64] = "N/A";
     long long vt = extract_json_number(body, "valid_through");
@@ -8679,11 +9018,14 @@ char *unsandbox_execute_async(
         return NULL;
     }
 
+    char url[512];
+    snprintf(url, sizeof(url), "%s/execute/async", API_BASE);
+
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = add_hmac_auth_headers(headers, creds, "POST", "/execute", json_payload);
+    headers = add_hmac_auth_headers(headers, creds, "POST", "/execute/async", json_payload);
 
-    curl_easy_setopt(curl, CURLOPT_URL, API_URL);
+    curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_payload);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
@@ -8852,6 +9194,14 @@ int unsandbox_cancel_job(
         return -1;
     }
 
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        set_last_error("Out of memory");
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        return -1;
+    }
+
     char path[128];
     snprintf(path, sizeof(path), "/jobs/%s", job_id);
 
@@ -8861,6 +9211,8 @@ int unsandbox_cancel_job(
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
     CURLcode res = curl_easy_perform(curl);
@@ -8873,10 +9225,19 @@ int unsandbox_cancel_job(
 
     if (res != CURLE_OK) {
         set_last_error("Request failed: %s", curl_easy_strerror(res));
+        free(response.data);
         return -1;
     }
 
-    return (http_code == 200 || http_code == 204) ? 0 : -1;
+    if (http_code != 200 && http_code != 204) {
+        set_last_error("Failed to cancel job: HTTP %ld: %s", http_code,
+                       response.data ? response.data : "");
+        free(response.data);
+        return -1;
+    }
+
+    free(response.data);
+    return 0;
 }
 
 unsandbox_job_list_t *unsandbox_list_jobs(
@@ -10958,9 +11319,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "--buy-credit") == 0) {
                 do_buy_credit = 1;
             } else if (strcmp(argv[i], "--rotate") == 0) {
@@ -11030,9 +11395,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "--json") == 0) {
                 json_output = 1;
             } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -11089,9 +11458,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
                 do_list = 1;
             } else if (strcmp(argv[i], "--info") == 0 && i + 1 < argc) {
@@ -11217,9 +11590,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
                 do_list = 1;
             } else if (strcmp(argv[i], "--info") == 0 && i + 1 < argc) {
@@ -11511,9 +11888,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
                 i++;
                 network_mode = argv[i];
@@ -12079,9 +12460,13 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "--get") == 0 && i + 1 < argc) {
                 i++;
                 get_id = argv[i];
@@ -12123,12 +12508,21 @@ int main(int argc, char *argv[]) {
             CURL *curl = curl_easy_init();
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
+            struct ResponseBuffer resp = {0};
+            if (!response_buffer_init(&resp)) {
+                curl_easy_cleanup(curl);
+                ret = 1;
+                goto jobs_cleanup;
+            }
+
             struct curl_slist *hdrs = NULL;
             hdrs = add_hmac_auth_headers(hdrs, creds, "DELETE", path, NULL);
 
             curl_easy_setopt(curl, CURLOPT_URL, url);
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
             curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
             CURLcode cres = curl_easy_perform(curl);
@@ -12140,9 +12534,14 @@ int main(int argc, char *argv[]) {
             if (cres == CURLE_OK && (hcode == 200 || hcode == 204)) {
                 printf("Job %s cancelled\n", cancel_id);
             } else {
-                fprintf(stderr, "Error: Failed to cancel job %s (HTTP %ld)\n", cancel_id, hcode);
+                if (cres != CURLE_OK) {
+                    fprintf(stderr, "Error: Failed to cancel job %s: %s\n", cancel_id, curl_easy_strerror(cres));
+                } else {
+                    print_http_error(hcode, resp.data);
+                }
                 ret = 1;
             }
+            free(resp.data);
         } else if (get_id) {
             // un jobs --get ID — GET /jobs/:id
             char path[256], url[512];
@@ -12320,9 +12719,13 @@ jobs_cleanup:
                 } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                     i++;
                     cli_secret_key = argv[i];
-                } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+                } else if (strcmp(argv[i], "--account") == 0) {
+                    if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                        fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                                (i + 1 < argc) ? argv[i + 1] : "");
+                        return 1;
+                    }
                     i++;
-                    cli_account_index = atoi(argv[i]);
                 } else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
                     i++;
                     source = argv[i];
@@ -12464,9 +12867,13 @@ jobs_cleanup:
             } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
                 i++;
                 cli_secret_key = argv[i];
-            } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+            } else if (strcmp(argv[i], "--account") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                    fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
                 i++;
-                cli_account_index = atoi(argv[i]);
             } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
                 i++;
                 network_mode = argv[i];
@@ -12718,9 +13125,13 @@ jobs_cleanup:
         } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
             i++;
             cli_secret_key = argv[i];
-        } else if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--account") == 0) {
+            if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
+                fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
+                        (i + 1 < argc) ? argv[i + 1] : "");
+                return 1;
+            }
             i++;
-            cli_account_index = atoi(argv[i]);
         } else if ((strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--vcpu") == 0) && i + 1 < argc) {
             i++;
             vcpu = atoi(argv[i]);
@@ -12937,15 +13348,13 @@ jobs_cleanup:
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
     if (http_code != 200) {
-        fprintf(stderr, "Error: HTTP %ld\n", http_code);
-        if (response.data) {
-            fprintf(stderr, "%s\n", response.data);
-        }
+        print_http_error(http_code, response.data);
         curl_easy_cleanup(curl);
         curl_slist_free_all(headers);
         free(json_payload);
         free(response.data);
         curl_global_cleanup();
+        free_credentials(creds);
         return 1;
     }
 
@@ -12968,12 +13377,14 @@ jobs_cleanup:
             fprintf(stderr, "job %s\n", job_id);
             // Free initial response, poll for final result
             free(response.data);
+            response.data = NULL;
             final_data = poll_job_status(creds, job_id);
         }
     }
 
-    // Parse and print final response; its exit status is un's
-    int rc = 0;
+    // Parse and print final response; its exit status is un's.
+    // If polling failed (final_data == NULL), exit non-zero!
+    int rc = 1;
     if (final_data) {
         rc = parse_and_print_response(final_data, save_artifacts, artifact_dir, filename);
         if (final_data != response.data) {
@@ -12987,7 +13398,7 @@ jobs_cleanup:
     curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
     free(json_payload);
-    if (final_data == response.data) {
+    if (response.data) {
         free(response.data);
     }
     curl_global_cleanup();

@@ -33,6 +33,9 @@ extern int is_safe_artifact_filename(const char *name);
 extern int parse_and_print_response(const char *json_response, int save_artifacts,
                                     const char *artifact_dir, const char *source_file);
 extern char *build_key_buy_credit_url(const char *portal_url, const char *public_key);
+extern int parse_account_index(const char *str, int *out_index);
+extern char *extract_json_string(const char *json, const char *key);
+extern char *escape_json_string(const char *str);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -318,15 +321,17 @@ static int read_full_http_request(int fd, char **out_buf, size_t *out_len) {
     return 0;
 }
 
-static void send_http_reply(int fd, int status, const char *reason, const char *body) {
+static void send_http_reply_hdr(int fd, int status, const char *reason,
+                                const char *extra_hdr, const char *body) {
     size_t body_len = body ? strlen(body) : 0;
-    char hdr[256];
+    char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %d %s\r\n"
                         "Content-Type: application/json\r\n"
+                        "%s"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n\r\n",
-                        status, reason, body_len);
+                        status, reason, extra_hdr ? extra_hdr : "", body_len);
     if (hlen > 0) {
         if (write(fd, hdr, (size_t)hlen) < 0) { /* ignore */ }
     }
@@ -335,7 +340,34 @@ static void send_http_reply(int fd, int status, const char *reason, const char *
     }
 }
 
+static void send_http_reply(int fd, int status, const char *reason, const char *body) {
+    send_http_reply_hdr(fd, status, reason, NULL, body);
+}
+
+static int extract_http_header(const char *req, const char *name, char *out, size_t out_cap) {
+    const char *sep = strstr(req, "\r\n\r\n");
+    if (!sep) return 0;
+    size_t nlen = strlen(name);
+    const char *p = req;
+    while (p < sep) {
+        const char *nl = strstr(p, "\r\n");
+        if (!nl || nl > sep) nl = sep;
+        if ((size_t)(nl - p) > nlen + 1 && strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+            const char *v = p + nlen + 1;
+            while (v < nl && (*v == ' ' || *v == '\t')) v++;
+            size_t vlen = (size_t)(nl - v);
+            if (vlen >= out_cap) vlen = out_cap - 1;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return 1;
+        }
+        p = nl + 2;
+    }
+    return 0;
+}
+
 static void run_mock_server(int listen_fd) {
+    int poll_429_count = 0;
     for (;;) {
         int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) {
@@ -421,9 +453,81 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK", "{\"stdout\":\"sess-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/execute") == 0) {
             send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-svc-1\",\"status\":\"pending\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-busy/execute") == 0) {
+            send_http_reply(cfd, 409, "Conflict",
+                            "{\"error\":\"service_busy\",\"message\":\"Service is currently deploying\"}");
+        } else if (strcmp(method, "GET") == 0 && strncmp(path, "/services/svc-err/logs", 22) == 0) {
+            send_http_reply(cfd, 500, "Internal Server Error",
+                            "{\"error\":\"log_store_down\",\"message\":\"Log backend unavailable\"}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs/job-svc-1") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"job_id\":\"job-svc-1\",\"status\":\"completed\",\"stdout\":\"svc-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs/job-poll-403") == 0) {
+            send_http_reply(cfd, 403, "Forbidden", "{\"error\":\"forbidden\",\"message\":\"Job access denied\"}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs/job-poll-429") == 0) {
+            poll_429_count++;
+            if (poll_429_count == 1) {
+                send_http_reply_hdr(cfd, 429, "Too Many Requests", "Retry-After: 0\r\n",
+                                    "{\"error\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}");
+            } else {
+                send_http_reply(cfd, 200, "OK",
+                                "{\"job_id\":\"job-poll-429\",\"status\":\"completed\",\"stdout\":\"after-429\\n\",\"stderr\":\"\",\"exit_code\":0}");
+            }
+        } else if (strcmp(method, "DELETE") == 0 && strcmp(path, "/jobs/job-cancel-1") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"status\":\"cancelled\",\"raw_json_leak_marker\":true}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/execute/async") == 0) {
+            send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-async-1\",\"status\":\"pending\"}");
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/execute") == 0) {
+            if (strstr(body, "TRIGGER_402") != NULL) {
+                send_http_reply(cfd, 402, "Payment Required",
+                                "{\"error\":\"out_of_credit\",\"message\":\"Insufficient credit balance\",\"balance\":\"0.00\",\"buy_credit_url\":\"https://unsandbox.com/buy-credit?key=test\"}");
+            } else if (strstr(body, "TRIGGER_503") != NULL) {
+                send_http_reply(cfd, 503, "Service Unavailable",
+                                "{\"error\":\"pool_overloaded\",\"message\":\"All runners busy\"}");
+            } else if (strstr(body, "TRIGGER_POLL_403") != NULL) {
+                send_http_reply(cfd, 200, "OK", "{\"job_id\":\"job-poll-403\",\"status\":\"pending\"}");
+            } else if (strstr(body, "TRIGGER_POLL_429") != NULL) {
+                send_http_reply(cfd, 200, "OK", "{\"job_id\":\"job-poll-429\",\"status\":\"pending\"}");
+            } else {
+                send_http_reply(cfd, 200, "OK", "{\"stdout\":\"ok\\n\",\"stderr\":\"\",\"exit_code\":0}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/keys/validate") == 0) {
+            char auth[256] = {0}, ts[64] = {0}, sig[128] = {0};
+            extract_http_header(req, "Authorization", auth, sizeof(auth));
+            extract_http_header(req, "X-Timestamp", ts, sizeof(ts));
+            extract_http_header(req, "X-Signature", sig, sizeof(sig));
+            if (strstr(auth, "unsb-pk-crlf-0000") != NULL) {
+                /* Verify HMAC was computed using sk WITHOUT trailing \r */
+                char msg[256];
+                snprintf(msg, sizeof(msg), "%s:POST:/keys/validate:", ts);
+                char *expected = unsandbox_hmac_sign("unsb-sk-crlf-secret0", msg);
+                int match = (expected && strcmp(expected, sig) == 0);
+                free(expected);
+                if (match) {
+                    send_http_reply(cfd, 200, "OK",
+                                    "{\"valid\":true,\"status\":\"active\",\"billing\":\"credit\",\"balance\":\"9.99\",\"concurrency\":2}");
+                } else {
+                    send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"Invalid HMAC signature (CR leak?)\"}");
+                }
+            } else if (strstr(auth, "unsb-pk-crlf-1111") != NULL) {
+                char msg[256];
+                snprintf(msg, sizeof(msg), "%s:POST:/keys/validate:", ts);
+                char *expected = unsandbox_hmac_sign("unsb-sk-crlf-secret1", msg);
+                int match = (expected && strcmp(expected, sig) == 0);
+                free(expected);
+                if (match) {
+                    send_http_reply(cfd, 200, "OK",
+                                    "{\"valid\":true,\"status\":\"active\",\"billing\":\"free\",\"concurrency\":1}");
+                } else {
+                    send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"Invalid HMAC signature (account 1)\"}");
+                }
+            } else if (strstr(auth, "unsb-pk-expired") != NULL) {
+                send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"API key has expired\"}");
+            } else if (strstr(auth, "unsb-pk-suspended") != NULL) {
+                send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"API key is suspended\"}");
+            } else {
+                send_http_reply(cfd, 200, "OK", "{\"valid\":true,\"status\":\"active\",\"billing\":\"free\"}");
+            }
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/env/export") == 0) {
             send_http_reply(cfd, 200, "OK", "{\"env\":\"FOO=bar\\n\"}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/sessions/sess-1/snapshot") == 0) {
@@ -439,6 +543,9 @@ static void run_mock_server(int listen_fd) {
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/owned") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"images\":[{\"id\":\"img-owned-1\",\"name\":\"n1\",\"visibility\":\"private\"}]}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images") == 0) {
+            send_http_reply(cfd, 503, "Service Unavailable",
+                            "{\"error\":\"image_store_busy\",\"message\":\"Image registry maintenance\"}");
         } else {
             send_http_reply(cfd, 404, "Not Found", "{\"error\":\"mock route mismatch\"}");
         }
@@ -446,6 +553,78 @@ static void run_mock_server(int listen_fd) {
         free(req);
         close(cfd);
     }
+}
+
+/* Helper to run the CLI binary capturing stdout and stderr separately */
+static int run_cli_capture(const char *const argv[], const char *home_dir,
+                           const char *api_url, const char *pk, const char *sk,
+                           const char *env_account,
+                           char *out_buf, size_t out_cap,
+                           char *err_buf, size_t err_cap) {
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) != 0) return -1;
+    if (pipe(err_pipe) != 0) { close(out_pipe[0]); close(out_pipe[1]); return -1; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        if (home_dir) setenv("HOME", home_dir, 1);
+        if (api_url) {
+            setenv("UNSANDBOX_API_URL", api_url, 1);
+            setenv("UNSANDBOX_PORTAL_URL", api_url, 1);
+        }
+        if (pk) setenv("UNSANDBOX_PUBLIC_KEY", pk, 1); else unsetenv("UNSANDBOX_PUBLIC_KEY");
+        if (sk) setenv("UNSANDBOX_SECRET_KEY", sk, 1); else unsetenv("UNSANDBOX_SECRET_KEY");
+        if (env_account) setenv("UNSANDBOX_ACCOUNT", env_account, 1); else unsetenv("UNSANDBOX_ACCOUNT");
+
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    size_t olen = 0, elen = 0;
+    if (out_buf && out_cap > 0) out_buf[0] = '\0';
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+    char tmp[1024];
+    ssize_t n;
+    while ((n = read(out_pipe[0], tmp, sizeof(tmp))) > 0) {
+        if (out_buf && olen + 1 < out_cap) {
+            size_t copy = (size_t)n;
+            if (olen + copy >= out_cap) copy = out_cap - 1 - olen;
+            memcpy(out_buf + olen, tmp, copy);
+            olen += copy;
+            out_buf[olen] = '\0';
+        }
+    }
+    while ((n = read(err_pipe[0], tmp, sizeof(tmp))) > 0) {
+        if (err_buf && elen + 1 < err_cap) {
+            size_t copy = (size_t)n;
+            if (elen + copy >= err_cap) copy = err_cap - 1 - elen;
+            memcpy(err_buf + elen, tmp, copy);
+            elen += copy;
+            err_buf[elen] = '\0';
+        }
+    }
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
 }
 
 static void test_http_and_library_contracts(void) {
@@ -602,8 +781,250 @@ static void test_http_and_library_contracts(void) {
           "#057 unsandbox_image_list(\"owned\") calls GET /images/owned");
     unsandbox_free_image_list(owned);
 
+    /* Library route fixes: unsandbox_execute_async -> POST /execute/async */
+    char *async_jid = unsandbox_execute_async("python", "print(1)", pk, sk);
+    CHECK(async_jid != NULL && strcmp(async_jid, "job-async-1") == 0,
+          "unsandbox_execute_async calls POST /execute/async");
+    free(async_jid);
+
+    /* Library unsandbox_cancel_job captures body (no stdout leak) */
+    CHECK(unsandbox_cancel_job("job-cancel-1", pk, sk) == 0,
+          "unsandbox_cancel_job returns 0 on HTTP 200");
+
+    /* CLI tests against the local mock server */
+    const char *cli_bin = (access("./un", X_OK) == 0) ? "./un" : "../un";
+    if (access(cli_bin, X_OK) == 0) {
+        char home_tmpl[] = "/tmp/un_audit_home_XXXXXX";
+        char *home_dir = mkdtemp(home_tmpl);
+        CHECK(home_dir != NULL, "created temp HOME for CRLF CSV and CLI tests");
+        if (home_dir) {
+            char unsb_dir[256], csv_path[512];
+            snprintf(unsb_dir, sizeof(unsb_dir), "%s/.unsandbox", home_dir);
+            mkdir(unsb_dir, 0700);
+            snprintf(csv_path, sizeof(csv_path), "%s/accounts.csv", unsb_dir);
+            FILE *cf = fopen(csv_path, "wb");
+            if (cf) {
+                /* CRLF line endings + blank CRLF line + comment CRLF line + 3rd comment column */
+                const char *crlf_csv =
+                    "\r\n"
+                    "# Windows CRLF accounts file\r\n"
+                    "unsb-pk-crlf-0000,unsb-sk-crlf-secret0\r\n"
+                    "unsb-pk-crlf-1111,unsb-sk-crlf-secret1,work account\r\n";
+                fwrite(crlf_csv, 1, strlen(crlf_csv), cf);
+                fclose(cf);
+            }
+
+            char out[4096], err[4096];
+
+            /* 1. CRLF accounts.csv account 0 -> valid HMAC (no trailing \r in sk) + balance printed */
+            const char *cmd_crlf0[] = { cli_bin, "key", NULL };
+            int rc = run_cli_capture(cmd_crlf0, home_dir, api_url, NULL, NULL, NULL,
+                                     out, sizeof(out), err, sizeof(err));
+            CHECK(rc == 0 && strstr(out, "Valid") != NULL && strstr(out, "Billing: credit") != NULL &&
+                  strstr(out, "Credit: $9.99") != NULL,
+                  "CRLF accounts.csv strips \\r cleanly for HMAC auth and prints balance");
+
+            /* 2. CRLF accounts.csv --account 1 */
+            const char *cmd_crlf1[] = { cli_bin, "key", "--account", "1", NULL };
+            rc = run_cli_capture(cmd_crlf1, home_dir, api_url, NULL, NULL, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc == 0 && strstr(out, "Valid") != NULL && strstr(out, "unsb-pk-crlf-1111") != NULL,
+                  "CRLF accounts.csv --account 1 strips \\r and comment column cleanly");
+
+            /* 3. Partial -p without -k MUST fail loudly instead of falling through to account 0 */
+            const char *cmd_part_cli[] = { cli_bin, "key", "-p", "unsb-pk-only-one", NULL };
+            rc = run_cli_capture(cmd_part_cli, home_dir, api_url, NULL, NULL, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "must be provided together") != NULL &&
+                  strstr(out, "unsb-pk-crlf-0000") == NULL,
+                  "partial -p without -k fails loudly instead of falling through to account 0");
+
+            /* 4. Partial UNSANDBOX_PUBLIC_KEY without UNSANDBOX_SECRET_KEY MUST fail loudly */
+            rc = run_cli_capture(cmd_crlf0, home_dir, api_url, "unsb-pk-only-env", NULL, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "must be set together") != NULL &&
+                  strstr(out, "unsb-pk-crlf-0000") == NULL,
+                  "partial UNSANDBOX_PUBLIC_KEY without secret fails loudly instead of falling through");
+
+            /* 5. Invalid non-numeric --account and negative --account rejected */
+            const char *cmd_bad_acct[] = { cli_bin, "key", "--account", "abc", NULL };
+            rc = run_cli_capture(cmd_bad_acct, home_dir, api_url, NULL, NULL, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "--account") != NULL,
+                  "non-numeric --account abc is rejected instead of atoi() -> 0");
+
+            const char *cmd_neg_acct[] = { cli_bin, "key", "--account", "-1", NULL };
+            rc = run_cli_capture(cmd_neg_acct, home_dir, api_url, NULL, NULL, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "--account") != NULL,
+                  "negative --account -1 is rejected");
+
+            /* 6. Invalid UNSANDBOX_ACCOUNT=abc rejected */
+            rc = run_cli_capture(cmd_crlf0, home_dir, api_url, NULL, NULL, "abc",
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "UNSANDBOX_ACCOUNT") != NULL,
+                  "invalid UNSANDBOX_ACCOUNT=abc is rejected instead of atoi() -> 0");
+
+            /* 7. un jobs --cancel does NOT dump raw JSON to stdout */
+            const char *cmd_cancel[] = { cli_bin, "jobs", "--cancel", "job-cancel-1", NULL };
+            rc = run_cli_capture(cmd_cancel, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc == 0 && strstr(out, "Job job-cancel-1 cancelled") != NULL &&
+                  strstr(out, "raw_json_leak_marker") == NULL,
+                  "un jobs --cancel suppresses raw JSON from stdout via CURLOPT_WRITEFUNCTION");
+
+            /* 8. HTTP 402 out_of_credit prints message, balance, buy_credit_url and exits non-zero */
+            const char *cmd_402[] = { cli_bin, "-s", "bash", "TRIGGER_402", NULL };
+            rc = run_cli_capture(cmd_402, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Insufficient credit balance") != NULL &&
+                  strstr(err, "$0.00") != NULL &&
+                  strstr(err, "https://unsandbox.com/buy-credit?key=test") != NULL,
+                  "HTTP 402 prints message, balance, and buy_credit_url and exits non-zero");
+
+            /* 9. HTTP 409 service_busy prints API message (not hardcoded unfreeze error) */
+            const char *cmd_409[] = { cli_bin, "service", "--execute", "svc-busy", "echo hi", NULL };
+            rc = run_cli_capture(cmd_409, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Service is currently deploying") != NULL &&
+                  strstr(err, "Unfreeze it first") == NULL,
+                  "HTTP 409 prints API message/error instead of hardcoded unfreeze text");
+
+            /* 10. HTTP 503 prints structured error and exits non-zero */
+            const char *cmd_503[] = { cli_bin, "-s", "bash", "TRIGGER_503", NULL };
+            rc = run_cli_capture(cmd_503, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "503") != NULL && strstr(err, "All runners busy") != NULL,
+                  "HTTP 503 prints structured error message and exits non-zero");
+
+            /* 11. poll_job_status() returning NULL in default execute exits non-zero */
+            const char *cmd_poll_fail[] = { cli_bin, "-s", "bash", "TRIGGER_POLL_403", NULL };
+            rc = run_cli_capture(cmd_poll_fail, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Job access denied") != NULL,
+                  "default execute exits non-zero when poll_job_status() returns NULL");
+
+            /* 12. poll_job_status() retries on HTTP 429 honoring Retry-After */
+            const char *cmd_poll_429[] = { cli_bin, "-s", "bash", "TRIGGER_POLL_429", NULL };
+            rc = run_cli_capture(cmd_poll_429, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc == 0 && strstr(out, "after-429") != NULL && strstr(err, "429") != NULL,
+                  "poll_job_status() backs off on HTTP 429 (Retry-After) and completes");
+
+            /* 13. get_service_logs checks HTTP status code and reports error */
+            const char *cmd_logs_err[] = { cli_bin, "service", "--logs", "svc-err", NULL };
+            rc = run_cli_capture(cmd_logs_err, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Log backend unavailable") != NULL,
+                  "un service --logs checks HTTP status code and exits non-zero with error");
+
+            /* 14. un image --list reports non-2xx HTTP error and exits non-zero */
+            const char *cmd_img_err[] = { cli_bin, "image", "--list", NULL };
+            rc = run_cli_capture(cmd_img_err, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Image registry maintenance") != NULL,
+                  "un image --list reports HTTP 503 error message and exits non-zero");
+
+            /* 15. un key detects "API key has expired" and "API key is suspended" */
+            const char *cmd_key_exp[] = { cli_bin, "key", NULL };
+            rc = run_cli_capture(cmd_key_exp, home_dir, api_url, "unsb-pk-expired-0001", sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(out, "Expired") != NULL && strstr(out, "/buy-credit?key=") != NULL,
+                  "un key detects 'API key has expired' and prints /buy-credit?key= link");
+
+            rc = run_cli_capture(cmd_key_exp, home_dir, api_url, "unsb-pk-suspended-0001", sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(out, "Suspended") != NULL,
+                  "un key detects 'API key is suspended'");
+
+            unlink(csv_path);
+            rmdir(unsb_dir);
+            rmdir(home_dir);
+        }
+    } else {
+        FAIL("CLI binary ./un not found for CLI contract tests");
+    }
+
     kill(srv_pid, SIGTERM);
     waitpid(srv_pid, NULL, 0);
+}
+
+static void test_json_parser_and_escaping(void) {
+    printf("\nTesting JSON string parser (backslashes, \\uXXXX) and escape_json_string()...\n");
+
+    /* Trailing escaped backslash: "foo\\" must end at closing quote, NOT bleed into "b" */
+    const char *j1 = "{\"a\":\"foo\\\\\",\"b\":\"bar\"}";
+    char *a1 = extract_json_string(j1, "a");
+    char *b1 = extract_json_string(j1, "b");
+    CHECK(a1 != NULL && strcmp(a1, "foo\\") == 0 && b1 != NULL && strcmp(b1, "bar") == 0,
+          "extract_json_string handles trailing escaped backslash (\"foo\\\\\")");
+    free(a1);
+    free(b1);
+
+    /* Four backslashes before closing quote */
+    const char *j2 = "{\"a\":\"foo\\\\\\\\\",\"b\":\"ok\"}";
+    char *a2 = extract_json_string(j2, "a");
+    CHECK(a2 != NULL && strcmp(a2, "foo\\\\") == 0,
+          "extract_json_string handles even run of 4 backslashes (\"foo\\\\\\\\\")");
+    free(a2);
+
+    /* Escaped quote preceded by escaped backslash: "say \"hi\\\"" */
+    const char *j3 = "{\"a\":\"say \\\"hi\\\\\\\"\",\"b\":\"ok\"}";
+    char *a3 = extract_json_string(j3, "a");
+    CHECK(a3 != NULL && strcmp(a3, "say \"hi\\\"") == 0,
+          "extract_json_string handles mixed escaped backslashes and escaped quotes");
+    free(a3);
+
+    /* Empty string */
+    char *empty = extract_json_string("{\"a\":\"\",\"b\":\"x\"}", "a");
+    CHECK(empty != NULL && strcmp(empty, "") == 0,
+          "extract_json_string handles empty string \"\"");
+    free(empty);
+
+    /* \uXXXX decoding: ASCII, 2-byte UTF-8, 3-byte UTF-8, and UTF-16 surrogate pair */
+    const char *ju = "{\"u\":\"\\u003cscript\\u003e\\u0026\\u00e9\\u2603\\uD83D\\uDE00\"}";
+    char *u = extract_json_string(ju, "u");
+    const char *expected_u = "<script>&\xC3\xA9\xE2\x98\x83\xF0\x9F\x98\x80";
+    CHECK(u != NULL && strcmp(u, expected_u) == 0,
+          "extract_json_string decodes \\uXXXX (ASCII, 2-byte, 3-byte, surrogate pair UTF-8)");
+    free(u);
+
+    /* escape_json_string 6x control-char expansion sizing and round-trip */
+    char raw_ctrl[64];
+    for (int i = 0; i < 31; i++) raw_ctrl[i] = (char)(i + 1);
+    raw_ctrl[31] = '"';
+    raw_ctrl[32] = '\\';
+    raw_ctrl[33] = '\0';
+    char *esc = escape_json_string(raw_ctrl);
+    CHECK(esc != NULL && strstr(esc, "\\u0001") != NULL && strstr(esc, "\\\"") != NULL &&
+          strstr(esc, "\\\\") != NULL,
+          "escape_json_string safely escapes control chars (6x) + quotes + backslashes");
+    if (esc) {
+        char wrapped[512];
+        snprintf(wrapped, sizeof(wrapped), "{\"k\":\"%s\"}", esc);
+        char *roundtrip = extract_json_string(wrapped, "k");
+        CHECK(roundtrip != NULL && strcmp(roundtrip, raw_ctrl) == 0,
+              "escape_json_string -> extract_json_string round-trips all control chars & backslashes");
+        free(roundtrip);
+        free(esc);
+    }
+}
+
+static void test_account_index_parsing(void) {
+    printf("\nTesting parse_account_index()...\n");
+
+    int idx = -1;
+    CHECK(parse_account_index("0", &idx) == 0 && idx == 0, "accepts '0'");
+    CHECK(parse_account_index("1", &idx) == 0 && idx == 1, "accepts '1'");
+    CHECK(parse_account_index("42", &idx) == 0 && idx == 42, "accepts '42'");
+    CHECK(parse_account_index(NULL, &idx) != 0, "rejects NULL");
+    CHECK(parse_account_index("", &idx) != 0, "rejects empty string");
+    CHECK(parse_account_index("-1", &idx) != 0, "rejects negative '-1'");
+    CHECK(parse_account_index("+1", &idx) != 0, "rejects '+1'");
+    CHECK(parse_account_index("abc", &idx) != 0, "rejects non-numeric 'abc'");
+    CHECK(parse_account_index("1abc", &idx) != 0, "rejects trailing garbage '1abc'");
+    CHECK(parse_account_index(" 1", &idx) != 0, "rejects leading space ' 1'");
+    CHECK(parse_account_index("99999999999999999999999", &idx) != 0, "rejects overflow");
 }
 
 int main(void) {
@@ -615,6 +1036,8 @@ int main(void) {
     test_artifact_sanitization();
     test_read_file_non_seekable();
     test_base64_decode_safety();
+    test_json_parser_and_escaping();
+    test_account_index_parsing();
     test_http_and_library_contracts();
 
     printf("\n=====================================\n");
