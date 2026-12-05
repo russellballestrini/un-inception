@@ -8667,11 +8667,31 @@ static void format_free_allowance(const char *fa, char *buf, size_t cap) {
     for (int i = 0; i < 4; i++)
         for (const char **k = sets[i]; *k && !v[i]; k++) v[i] = json_top_text(fa, *k);
 
+    char sec_used_buf[32] = "", sec_limit_buf[32] = "";
+    if (!v[0]) {
+        char *su = json_top_text(fa, "slot_seconds_used_today");
+        if (su) {
+            long secs = strtol(su, NULL, 10);
+            snprintf(sec_used_buf, sizeof(sec_used_buf), "%ld", secs / 60);
+            free(su);
+        }
+    }
+    if (!v[1]) {
+        char *sl = json_top_text(fa, "slot_seconds_per_day");
+        if (sl) {
+            long secs = strtol(sl, NULL, 10);
+            snprintf(sec_limit_buf, sizeof(sec_limit_buf), "%ld", secs / 60);
+            free(sl);
+        }
+    }
+    const char *used_m = v[0] ? v[0] : (sec_used_buf[0] ? sec_used_buf : NULL);
+    const char *limit_m = v[1] ? v[1] : (sec_limit_buf[0] ? sec_limit_buf : NULL);
+
     buf[0] = '\0';
     size_t off = 0;
-    if (v[0] || v[1])
+    if (used_m || limit_m)
         off += (size_t)snprintf(buf + off, cap - off, "%s/%s min today",
-                                v[0] ? v[0] : "0", v[1] ? v[1] : "N/A");
+                                used_m ? used_m : "0", limit_m ? limit_m : "N/A");
     if (v[2] && off < cap)
         snprintf(buf + off, cap - off, "%s%s%s%s jobs today", off ? ", " : "",
                  v[2], v[3] ? "/" : "", v[3] ? v[3] : "");
