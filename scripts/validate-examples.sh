@@ -412,11 +412,13 @@ validate_example() {
         # so curl sends the exact bytes signed by generate_hmac_signature.
         local body
         if [[ -n "$input_files_json" && "$input_files_json" != "[]" ]]; then
+            # SDK examples import input_files and call https://api.unsandbox.com,
+            # so they require semitrusted outbound network access.
             body=$(printf '%s' "$input_files_json" | UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -c \
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
-                '{language: $lang, code: $code, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
+                '{language: $lang, code: $code, network: "semitrusted", env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
         else
             body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -cn \
                 --arg lang "$api_lang" \
