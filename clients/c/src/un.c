@@ -1646,6 +1646,189 @@ static const char* skip_json_object(const char *pos) {
 }
 
 // ============================================================================
+// Top-Level JSON Field Helpers
+// ============================================================================
+
+static const char* json_skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+// Pointer just past the JSON value starting at p (string, object, array or
+// scalar token). Strings inside objects/arrays are skipped so their braces
+// never count.
+static const char* json_skip_value(const char *p) {
+    if (!p || !*p) return p;
+    if (*p == '"') {
+        p = scan_json_string_end(p + 1);
+        return *p ? p + 1 : p;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = scan_json_string_end(p + 1);
+                if (!*p) return p;
+            } else if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                if (--depth == 0) return p + 1;
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    return p;
+}
+
+// Raw value of a key in the top-level JSON object only (depth 1), so a key
+// nested in an array or sub-object never shadows it. Returns a pointer to the
+// value's first char and stores its token length in *len; NULL when absent.
+static const char* json_top_value(const char *json, const char *key, size_t *len) {
+    const char *p = json_skip_ws(json);
+    if (!p || *p != '{' || !key) return NULL;
+    size_t klen = strlen(key);
+    p = json_skip_ws(p + 1);
+    while (*p == '"') {
+        const char *ks = p + 1;
+        const char *ke = scan_json_string_end(ks);
+        if (!*ke) return NULL;
+        p = json_skip_ws(ke + 1);
+        if (*p != ':') return NULL;
+        const char *v = json_skip_ws(p + 1);
+        const char *ve = json_skip_value(v);
+        if ((size_t)(ke - ks) == klen && strncmp(ks, key, klen) == 0) {
+            if (len) *len = (size_t)(ve - v);
+            return v;
+        }
+        p = json_skip_ws(ve);
+        if (*p != ',') return NULL;
+        p = json_skip_ws(p + 1);
+    }
+    return NULL;
+}
+
+// Top-level field as display text (caller frees): strings unescaped, numbers
+// and booleans as their literal token. NULL when absent, null, or an
+// object/array.
+static char* json_top_text(const char *json, const char *key) {
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v || n == 0 || *v == '{' || *v == '[') return NULL;
+    if (n == 4 && strncmp(v, "null", 4) == 0) return NULL;
+    if (*v == '"') {
+        // Reuse extract_json_string's unescaping on a one-field object.
+        char *tmp = malloc(n + 8);
+        if (!tmp) return NULL;
+        snprintf(tmp, n + 8, "{\"v\":%.*s}", (int)n, v);
+        char *s = extract_json_string(tmp, "v");
+        free(tmp);
+        return s;
+    }
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    memcpy(s, v, n);
+    s[n] = '\0';
+    return s;
+}
+
+// Top-level object/array field copied out as its own JSON text (caller frees).
+static char* json_top_raw(const char *json, const char *key) {
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v || n == 0) return NULL;
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    memcpy(s, v, n);
+    s[n] = '\0';
+    return s;
+}
+
+// Iterate the elements of a JSON array. *cursor starts at the '['; each call
+// returns the next element (copied, caller frees) or NULL when done.
+static char* json_array_next(const char **cursor) {
+    const char *p = json_skip_ws(*cursor);
+    if (!p || !*p) return NULL;
+    if (*p == '[' || *p == ',') p = json_skip_ws(p + 1);
+    if (!*p || *p == ']') { *cursor = p; return NULL; }
+    const char *e = json_skip_value(p);
+    size_t n = (size_t)(e - p);
+    *cursor = json_skip_ws(e);
+    if (n == 0) return NULL;
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    memcpy(s, p, n);
+    s[n] = '\0';
+    return s;
+}
+
+// A path segment (service id or name) safe to splice into both the request
+// URL and the signed path: no '/', '?', '#', '%', whitespace or control chars,
+// so what we sign is exactly what the server routes.
+static int is_safe_path_segment(const char *s) {
+    if (!s || !*s || strlen(s) > 200) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!(isalnum(*p) || *p == '-' || *p == '_' || *p == '.')) return 0;
+    }
+    return 1;
+}
+
+// HMAC-signed request to the API base. body NULL = no body (GET/DELETE);
+// any body is JSON and always goes with Content-Type: application/json.
+// Returns the HTTP status (0 on transport failure, error printed); *out gets
+// the response body (caller frees).
+static long api_signed_json(const UnsandboxCredentials *creds, const char *method,
+                            const char *path, const char *body, char **out) {
+    *out = NULL;
+    CURL *curl = curl_easy_init();
+    if (!curl) return 0;
+
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+
+    size_t ulen = strlen(API_BASE) + strlen(path) + 1;
+    char *url = malloc(ulen);
+    if (!url) {
+        free(response.data);
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+    snprintf(url, ulen, "%s%s", API_BASE, path);
+
+    struct curl_slist *headers = NULL;
+    if (body) headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, method, path, body);
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    if (strcmp(method, "GET") != 0) curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+    if (body) curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    free(url);
+
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return 0;
+    }
+    *out = response.data;
+    return http_code;
+}
+
+// ============================================================================
 // Thread-Local Error Storage (for Library API)
 // ============================================================================
 
@@ -5287,6 +5470,315 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
 }
 
 // ============================================================================
+// Live Service Fork & Frozen-Service Cron
+// ============================================================================
+
+// Comma-separated port list: digits and commas only, each port 1-65535.
+static int valid_ports_list(const char *ports) {
+    if (!ports || !*ports) return 0;
+    const char *p = ports;
+    while (*p) {
+        long v = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            if (v > 65535) return 0;
+            p++;
+            digits++;
+        }
+        if (digits == 0 || v < 1) return 0;
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;
+        } else if (*p) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Body for POST /services/{id}/fork carrying only the fields given.
+// vcpu 0 = omit; start -1 = omit, 0 = "start": false, 1 = "start": true.
+static char* build_fork_body(const char *name, const char *ports, int vcpu,
+                             const char *network, int start) {
+    JsonBuilder jb;
+    jb_init(&jb);
+    int first = 1;
+    jb_append_char(&jb, '{');
+    if (name && *name) jb_append_kv_str(&jb, &first, "name", name);
+    if (ports && *ports) jb_append_ports_array(&jb, &first, "ports", ports);
+    if (vcpu > 0) jb_append_kv_int(&jb, &first, "vcpu", vcpu);
+    if (network && *network) jb_append_kv_str(&jb, &first, "network", network);
+    if (start >= 0) jb_append_kv_bool(&jb, &first, "start", start);
+    jb_append_char(&jb, '}');
+    return jb_finish(&jb);
+}
+
+// Body for PUT /services/{id}/cron: one entry, schedule and command
+// JSON-escaped. max_unattended < 0 = omit.
+static char* build_cron_set_body(const char *schedule, const char *command, int max_unattended) {
+    JsonBuilder jb;
+    jb_init(&jb);
+    int first = 1;
+    jb_append_raw(&jb, "{\"entries\":[{");
+    jb_append_kv_str(&jb, &first, "schedule", schedule);
+    jb_append_kv_str(&jb, &first, "command", command);
+    jb_append_raw(&jb, "}]");
+    if (max_unattended >= 0) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
+    jb_append_char(&jb, '}');
+    return jb_finish(&jb);
+}
+
+// Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service.
+static char* build_cron_sync_body(int max_unattended) {
+    JsonBuilder jb;
+    jb_init(&jb);
+    jb_append_raw(&jb, "{\"sync_crontab\":true");
+    if (max_unattended >= 0) jb_append_fmt(&jb, ",\"max_unattended\":%d", max_unattended);
+    jb_append_char(&jb, '}');
+    return jb_finish(&jb);
+}
+
+// Shared failure output for fork/cron calls. Returns the exit code.
+static int service_call_failed(long http_code, const char *body, const char *service_id) {
+    if (http_code == 0) return 1;
+    if (http_code == 404) {
+        char *msg = body ? extract_json_string(body, "message") : NULL;
+        if (!msg && body) msg = extract_json_string(body, "error");
+        fprintf(stderr, "Error: Service not found: %s\n", service_id);
+        if (msg && *msg) fprintf(stderr, "  %s\n", msg);
+        free(msg);
+        return 1;
+    }
+    print_http_error(http_code, body);
+    return 1;
+}
+
+static void print_field_line(const char *json, const char *label, const char *key, const char *alt_key) {
+    char *v = json_top_text(json, key);
+    if (!v && alt_key) v = json_top_text(json, alt_key);
+    if (v && *v) printf("%s%s\n", label, v);
+    free(v);
+}
+
+// POST /services/{id}/fork. Prints the new service, or raw JSON with json_output.
+__attribute__((unused))
+static int fork_service(const UnsandboxCredentials *creds, const char *service_id,
+                        const char *name, const char *ports, int vcpu,
+                        const char *network, int start, int json_output) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: Invalid service id '%s'\n", service_id ? service_id : "");
+        return 2;
+    }
+    char *body = build_fork_body(name, ports, vcpu, network, start);
+    if (!body) {
+        fprintf(stderr, "Error: Out of memory\n");
+        return 1;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "/services/%s/fork", service_id);
+
+    if (!json_output) fprintf(stderr, "Forking service %s...\n", service_id);
+    char *resp = NULL;
+    long code = api_signed_json(creds, "POST", path, body, &resp);
+    free(body);
+
+    if (code < 200 || code >= 300) {
+        int rc = service_call_failed(code, resp, service_id);
+        free(resp);
+        return rc;
+    }
+
+    const char *r = resp ? resp : "";
+    if (json_output) {
+        printf("%s\n", r);
+        free(resp);
+        return 0;
+    }
+
+    // Accept the service at top level or wrapped in {"service": {...}}.
+    char *svc = json_top_raw(r, "service");
+    const char *s = (svc && svc[0] == '{') ? svc : r;
+
+    printf("\033[32mService forked\033[0m\n");
+    print_field_line(s, "Service ID: ", "id", "service_id");
+    print_field_line(s, "Name: ", "name", NULL);
+    char *from = json_top_text(s, "forked_from");
+    if (!from) from = json_top_text(r, "forked_from");
+    printf("Forked from: %s\n", from ? from : service_id);
+    free(from);
+    print_field_line(s, "State: ", "state", "status");
+    print_field_line(s, "URL: ", "url", NULL);
+    char *ms = json_top_text(s, "fork_ms");
+    if (!ms) ms = json_top_text(r, "fork_ms");
+    if (ms) printf("Fork time: %s ms\n", ms);
+    free(ms);
+
+    free(svc);
+    free(resp);
+    return 0;
+}
+
+// Human-readable cron state (GET answer, or the PUT echo).
+static void print_cron_state(const char *json, const char *service_id) {
+    char *inner = json_top_raw(json, "cron");
+    const char *c = (inner && inner[0] == '{') ? inner : json;
+
+    printf("Cron for %s\n", service_id);
+
+    char *paused = json_top_text(c, "paused");
+    if (paused) {
+        printf("  Paused: %s", strcmp(paused, "true") == 0 ? "yes" : "no");
+        char *why = json_top_text(c, "pause_reason");
+        if (!why) why = json_top_text(c, "paused_reason");
+        if (why && *why && strcmp(paused, "true") == 0) printf(" (%s)", why);
+        free(why);
+        printf("\n");
+    }
+    free(paused);
+
+    char *runs = json_top_text(c, "unattended_runs");
+    char *max = json_top_text(c, "max_unattended");
+    if (runs || max)
+        printf("  Unattended runs: %s/%s\n", runs ? runs : "0", max ? max : "N/A");
+    free(runs);
+    free(max);
+
+    char *next = json_top_text(c, "next_run_at");
+    if (!next) next = json_top_text(c, "next_run");
+    printf("  Next run: %s\n", next ? next : "N/A");
+    free(next);
+
+    char *entries = json_top_raw(c, "entries");
+    int n = 0;
+    if (entries && entries[0] == '[') {
+        const char *cur = entries;
+        char *e;
+        while ((e = json_array_next(&cur)) != NULL) {
+            if (n == 0) printf("  Entries:\n");
+            char *sched = json_top_text(e, "schedule");
+            char *cmd = json_top_text(e, "command");
+            char *enext = json_top_text(e, "next_run_at");
+            printf("    %-16s %s", sched ? sched : "?", cmd ? cmd : "");
+            if (enext) printf("   (next %s)", enext);
+            printf("\n");
+            free(sched);
+            free(cmd);
+            free(enext);
+            free(e);
+            n++;
+        }
+    }
+    if (n == 0) printf("  Entries: none\n");
+    free(entries);
+
+    char *recent = json_top_raw(c, "recent_runs");
+    if (!recent) recent = json_top_raw(c, "runs");
+    if (recent && recent[0] == '[') {
+        const char *cur = recent;
+        char *e;
+        int shown = 0;
+        while ((e = json_array_next(&cur)) != NULL) {
+            if (shown == 0) printf("  Recent runs:\n");
+            char *at = json_top_text(e, "started_at");
+            if (!at) at = json_top_text(e, "ran_at");
+            if (!at) at = json_top_text(e, "at");
+            char *ex = json_top_text(e, "exit_code");
+            char *st = json_top_text(e, "status");
+            char *dur = json_top_text(e, "duration_ms");
+            char *cmd = json_top_text(e, "command");
+            printf("    %s", at ? at : "?");
+            if (st) printf("  %s", st);
+            if (ex) printf("  exit %s", ex);
+            if (dur) printf("  %sms", dur);
+            if (cmd) printf("  %s", cmd);
+            printf("\n");
+            free(at); free(ex); free(st); free(dur); free(cmd);
+            free(e);
+            shown++;
+        }
+    }
+    free(recent);
+    free(inner);
+}
+
+// GET /services/{id}/cron
+__attribute__((unused))
+static int cron_show(const UnsandboxCredentials *creds, const char *service_id, int json_output) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: Invalid service id '%s'\n", service_id ? service_id : "");
+        return 2;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    char *resp = NULL;
+    long code = api_signed_json(creds, "GET", path, NULL, &resp);
+    if (code != 200) {
+        int rc = service_call_failed(code, resp, service_id);
+        free(resp);
+        return rc;
+    }
+    if (json_output) printf("%s\n", resp ? resp : "");
+    else print_cron_state(resp ? resp : "", service_id);
+    free(resp);
+    return 0;
+}
+
+// PUT /services/{id}/cron with a prepared body (--cron-set / --cron-sync).
+__attribute__((unused))
+static int cron_put(const UnsandboxCredentials *creds, const char *service_id,
+                    const char *body, int json_output) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: Invalid service id '%s'\n", service_id ? service_id : "");
+        return 2;
+    }
+    if (!body) {
+        fprintf(stderr, "Error: Out of memory\n");
+        return 1;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    char *resp = NULL;
+    long code = api_signed_json(creds, "PUT", path, body, &resp);
+    if (code < 200 || code >= 300) {
+        int rc = service_call_failed(code, resp, service_id);
+        free(resp);
+        return rc;
+    }
+    if (json_output) {
+        printf("%s\n", resp ? resp : "");
+    } else {
+        printf("\033[32mCron updated\033[0m\n");
+        if (resp && json_top_value(resp, "entries", NULL)) print_cron_state(resp, service_id);
+        else if (resp && json_top_value(resp, "cron", NULL)) print_cron_state(resp, service_id);
+    }
+    free(resp);
+    return 0;
+}
+
+// DELETE /services/{id}/cron
+__attribute__((unused))
+static int cron_clear(const UnsandboxCredentials *creds, const char *service_id, int json_output) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: Invalid service id '%s'\n", service_id ? service_id : "");
+        return 2;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    char *resp = NULL;
+    long code = api_signed_json(creds, "DELETE", path, NULL, &resp);
+    if (code < 200 || code >= 300) {
+        int rc = service_call_failed(code, resp, service_id);
+        free(resp);
+        return rc;
+    }
+    if (json_output) printf("%s\n", resp && *resp ? resp : "{}");
+    else printf("\033[32mCron cleared for %s\033[0m\n", service_id);
+    free(resp);
+    return 0;
+}
+
+// ============================================================================
 // Environment Secrets Vault Functions
 // ============================================================================
 
@@ -7749,6 +8241,237 @@ static int rewrite_accounts_csv(const char *path, const char *public_key, const 
     return ok;
 }
 
+// Wipe then free a buffer that held a secret.
+static void secure_free(char *s) {
+    if (!s) return;
+    volatile char *v = s;
+    while (*v) *v++ = '\0';
+    free(s);
+}
+
+// A key token we are willing to write as a CSV field: expected prefix, then
+// only [A-Za-z0-9-] (no comma, quote, whitespace or newline can sneak in).
+static int valid_key_token(const char *s, const char *prefix) {
+    if (!s || strncmp(s, prefix, strlen(prefix)) != 0 || strlen(s) > 200) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!(isalnum(*p) || *p == '-')) return 0;
+    }
+    return 1;
+}
+
+// Make "public_key,secret_key" row 0 of accounts.csv so it is the active
+// account at once. Lines with the same public key are dropped; every other
+// line (comments included) keeps its order below. The directory is created
+// 0700, the file written to a 0600 temp file, fsynced, then renamed over.
+// Returns 1 on success.
+static int accounts_csv_prepend(const char *path, const char *public_key, const char *secret_key) {
+    char *dir = strdup(path);
+    if (!dir) return 0;
+    char *slash = strrchr(dir, '/');
+    if (!slash) { free(dir); return 0; }
+    *slash = '\0';
+
+    mode_t old_umask = umask(077);
+    int ok = 0;
+    char *out = NULL;
+    size_t out_len = 0;
+    char *tmp = NULL;
+    FILE *mem = NULL;
+    FILE *f = NULL;
+    struct stat st;
+
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "Error: cannot create %s: %s\n", dir, strerror(errno));
+        goto done;
+    }
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "Error: %s is not a directory\n", dir);
+        goto done;
+    }
+    chmod(dir, 0700);
+
+    mem = open_memstream(&out, &out_len);
+    if (!mem) goto done;
+    fprintf(mem, "%s,%s\n", public_key, secret_key);
+
+    f = fopen(path, "r");
+    if (!f && errno != ENOENT) {
+        fprintf(stderr, "Error: cannot read %s: %s\n", path, strerror(errno));
+        goto done;
+    }
+    if (f) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n;
+        size_t pk_len = strlen(public_key);
+        while ((n = getline(&line, &cap, f)) != -1) {
+            const char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            const char *fe = p + strcspn(p, ",\r\n");
+            while (fe > p && (fe[-1] == ' ' || fe[-1] == '\t')) fe--;
+            if (*p != '#' && (size_t)(fe - p) == pk_len && strncmp(p, public_key, pk_len) == 0)
+                continue;  // stale copy of this key
+            fwrite(line, 1, (size_t)n, mem);
+            if (line[n - 1] != '\n') fputc('\n', mem);
+        }
+        // getline buffers held secrets: wipe before free
+        if (line) { memset(line, 0, cap); free(line); }
+        fclose(f);
+        f = NULL;
+    }
+    if (fclose(mem) != 0) { mem = NULL; goto done; }
+    mem = NULL;
+
+    tmp = malloc(strlen(path) + 16);
+    if (!tmp) goto done;
+    sprintf(tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        fprintf(stderr, "Error: cannot create temp file in %s: %s\n", dir, strerror(errno));
+        free(tmp);
+        tmp = NULL;
+        goto done;
+    }
+    ok = (fchmod(fd, 0600) == 0);
+    if (ok) ok = (write(fd, out, out_len) == (ssize_t)out_len);
+    if (ok) ok = (fsync(fd) == 0);
+    if (close(fd) != 0) ok = 0;
+    if (ok && rename(tmp, path) != 0) {
+        fprintf(stderr, "Error: cannot replace %s: %s\n", path, strerror(errno));
+        ok = 0;
+    }
+    if (!ok) unlink(tmp);
+    if (ok) chmod(path, 0600);
+
+done:
+    if (f) fclose(f);
+    if (mem) fclose(mem);
+    if (out) { memset(out, 0, out_len); free(out); }
+    free(tmp);
+    free(dir);
+    umask(old_umask);
+    return ok;
+}
+
+// un key --free [--email ADDR]: mint a free key (POST <portal>/api/keys/free,
+// no auth) and make it row 0 of ~/.unsandbox/accounts.csv. The secret goes
+// only to that file, never to stdout.
+__attribute__((unused))
+static int key_free_bootstrap(const char *email) {
+    JsonBuilder jb;
+    jb_init(&jb);
+    int first = 1;
+    jb_append_char(&jb, '{');
+    if (email && *email) jb_append_kv_str(&jb, &first, "email", email);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        fprintf(stderr, "Error: Out of memory\n");
+        return 1;
+    }
+
+    CURL *curl = curl_easy_init();
+    if (!curl) { free(body); return 1; }
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        free(body);
+        return 1;
+    }
+
+    char url[600];
+    snprintf(url, sizeof(url), "%s/api/keys/free", PORTAL_BASE);
+
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    free(body);
+
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return 1;
+    }
+    const char *r = response.data ? response.data : "";
+
+    if (http_code == 400 || http_code == 429) {
+        char *msg = extract_json_string(r, "message");
+        char *err = extract_json_string(r, "error");
+        char *buy = extract_json_string(r, "buy_credit_url");
+        fprintf(stderr, "Error: %s\n", msg && *msg ? msg : err && *err ? err : "free key refused");
+        if (buy && *buy) fprintf(stderr, "Buy credit: %s\n", buy);
+        free(msg);
+        free(err);
+        free(buy);
+        free(response.data);
+        return 1;
+    }
+    if (http_code != 201 && http_code != 200) {
+        print_http_error(http_code, r);
+        free(response.data);
+        return 4;
+    }
+
+    char *pk = extract_json_string(r, "public_key");
+    char *sk = extract_json_string(r, "secret_key");
+    char *rk = extract_json_string(r, "recovery_key");
+    // The response body carries the secret: wipe it now that it is parsed.
+    secure_free(response.data);
+
+    int rc = 0;
+    if (!valid_key_token(pk, "unsb-pk-") || !valid_key_token(sk, "unsb-sk-")) {
+        fprintf(stderr, "Error: API returned no usable key pair\n");
+        if (rk && *rk) fprintf(stderr, "Recovery Key: %s\n", rk);
+        rc = 4;
+        goto out;
+    }
+
+    char *csv = get_accounts_csv_path();
+    int saved = csv && accounts_csv_prepend(csv, pk, sk);
+
+    printf("\033[32mFree key created\033[0m\n");
+    printf("Public Key: %s\n", pk);
+    if (rk && *rk) {
+        printf("Recovery Key: %s\n", rk);
+        printf("  \033[33mSave this recovery key now: it is shown once and rotates a lost secret.\033[0m\n");
+    }
+    if (saved) {
+        printf("Saved as row 0 of %s (secret stored there, not shown).\n", csv);
+        const char *env_pk = getenv("UNSANDBOX_PUBLIC_KEY");
+        const char *env_acct = getenv("UNSANDBOX_ACCOUNT");
+        if (env_pk && *env_pk)
+            printf("Note: UNSANDBOX_PUBLIC_KEY is set and takes priority over accounts.csv; unset it to use this key.\n");
+        else if (env_acct && *env_acct && strcmp(env_acct, "0") != 0)
+            printf("Note: UNSANDBOX_ACCOUNT=%s selects another row; unset it to use this key.\n", env_acct);
+        printf("Next: un -s python 'print(42)'\n");
+    } else {
+        fprintf(stderr, "Error: could not write %s; the secret was not saved.\n", csv ? csv : "~/.unsandbox/accounts.csv");
+        fprintf(stderr, "  Use the recovery key above to rotate a new secret (POST %s/keys/recover).\n", API_BASE);
+        rc = 1;
+    }
+    free(csv);
+
+out:
+    free(pk);
+    secure_free(sk);
+    free(rk);
+    return rc;
+}
+
 // POST /keys/self/rotate-secret with body {} (fresh signature each call).
 // Returns HTTP status (0 on transport failure); *body receives the response (caller frees).
 static long rotate_secret_post(const UnsandboxCredentials *creds, const char *otp,
@@ -7931,6 +8654,42 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
 // Key Validation Support
 // ============================================================================
 
+// "Free allowance: <used>/<limit> min today, <jobs>[/<limit>] jobs today"
+// from a free_allowance object; empty when it carries nothing we know.
+static void format_free_allowance(const char *fa, char *buf, size_t cap) {
+    static const char *min_used_keys[] = {"minutes_used", "minutes_used_today", NULL};
+    static const char *min_limit_keys[] = {"minutes_limit", "daily_minutes", "daily_limit",
+                                           "minutes_per_day", "compute_minutes_per_day", NULL};
+    static const char *jobs_keys[] = {"jobs_today", "jobs_used", NULL};
+    static const char *jobs_limit_keys[] = {"jobs_per_day", "jobs_limit", "daily_jobs", NULL};
+    char *v[4] = {NULL, NULL, NULL, NULL};
+    const char **sets[4] = {min_used_keys, min_limit_keys, jobs_keys, jobs_limit_keys};
+    for (int i = 0; i < 4; i++)
+        for (const char **k = sets[i]; *k && !v[i]; k++) v[i] = json_top_text(fa, *k);
+
+    buf[0] = '\0';
+    size_t off = 0;
+    if (v[0] || v[1])
+        off += (size_t)snprintf(buf + off, cap - off, "%s/%s min today",
+                                v[0] ? v[0] : "0", v[1] ? v[1] : "N/A");
+    if (v[2] && off < cap)
+        snprintf(buf + off, cap - off, "%s%s%s%s jobs today", off ? ", " : "",
+                 v[2], v[3] ? "/" : "", v[3] ? v[3] : "");
+    for (int i = 0; i < 4; i++) free(v[i]);
+}
+
+// GET /keys/self (HMAC-signed). Body on 200, NULL on any failure: callers
+// then keep what POST /keys/validate already gave them.
+static char* fetch_key_self(const UnsandboxCredentials *creds) {
+    char *resp = NULL;
+    long code = api_signed_json(creds, "GET", "/keys/self", NULL, &resp);
+    if (code != 200 || !resp || json_skip_ws(resp)[0] != '{') {
+        free(resp);
+        return NULL;
+    }
+    return resp;
+}
+
 static int validate_api_key(const UnsandboxCredentials *creds) {
     if (!creds || !creds->public_key || !creds->secret_key) {
         fprintf(stderr, "Error: Both public and secret keys required for validation\n");
@@ -8073,6 +8832,30 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         if (!credit_usd) credit_usd = extract_json_number_str(body, "balance");
     }
 
+    // Free keys: today's allowance. Credit keys whose validate answer lacked a
+    // balance: the balance. Both come from GET /keys/self; if that call fails
+    // we print what /keys/validate gave us.
+    char allowance[128] = "";
+    int is_free = strcmp(billing, "free") == 0;
+    int need_balance = strcmp(billing, "credit") == 0 && !credit_usd;
+    if (is_free) {
+        char *fa = json_top_raw(body, "free_allowance");
+        if (fa) format_free_allowance(fa, allowance, sizeof(allowance));
+        free(fa);
+    }
+    if ((is_free && !allowance[0]) || need_balance) {
+        char *self = fetch_key_self(creds);
+        if (self) {
+            if (need_balance) credit_usd = json_top_text(self, "credit_balance_usd");
+            if (is_free) {
+                char *fa = json_top_raw(self, "free_allowance");
+                if (fa) format_free_allowance(fa, allowance, sizeof(allowance));
+                free(fa);
+            }
+            free(self);
+        }
+    }
+
     char expires[32] = "N/A", remaining[64] = "N/A";
     long long vt = extract_json_number(body, "valid_through");
     if (vt >= 0) {
@@ -8093,6 +8876,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     printf("Billing: %s\n", billing);
     printf("Concurrency: %s\n", concurrency);
     if (credit_usd) printf("Credit: $%s\n", credit_usd);
+    if (allowance[0]) printf("Free allowance: %s\n", allowance);
     printf("Status: %s\n", state);
     printf("Expires: %s\n", expires);
     printf("Time Remaining: %s\n", remaining);
@@ -8116,7 +8900,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "       %s languages [--json]\n", prog);
     fprintf(stderr, "       %s jobs [options]\n", prog);
     fprintf(stderr, "       %s paas <command> [options]\n", prog);
-    fprintf(stderr, "       %s key\n\n", prog);
+    fprintf(stderr, "       %s key [--free [--email ADDR] | --buy-credit | --rotate]\n\n", prog);
     fprintf(stderr, "Commands:\n");
     fprintf(stderr, "  (default)        Execute source file in sandbox\n");
     fprintf(stderr, "  session          Open interactive shell/REPL session\n");
@@ -8126,7 +8910,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  languages        List available languages (--json for JSON output)\n");
     fprintf(stderr, "  jobs             List, inspect, or cancel async jobs\n");
     fprintf(stderr, "  paas             PaaS platform management (logs, etc.)\n");
-    fprintf(stderr, "  key              Check API key validity and expiration\n");
+    fprintf(stderr, "  key              Check API key validity, billing and balance (--free mints a key)\n");
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  -s, --shell LANG Specify language (default: bash if arg is not a file)\n");
     fprintf(stderr, "  -e KEY=VALUE     Set environment variable (can use multiple times)\n");
@@ -8190,6 +8974,20 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --restore SNAPSHOT Restore service from snapshot\n");
     fprintf(stderr, "  --snapshot-name N  Name for the snapshot\n");
     fprintf(stderr, "  --hot              Take snapshot without freezing (live snapshot)\n");
+    fprintf(stderr, "  --json             Raw JSON output (for --fork and --cron*)\n");
+    fprintf(stderr, "\nService fork (live copy of a running service):\n");
+    fprintf(stderr, "  --fork ID          Fork service ID into a new service\n");
+    fprintf(stderr, "    --name NAME        Name for the fork\n");
+    fprintf(stderr, "    --ports PORTS      Comma-separated ports for the fork\n");
+    fprintf(stderr, "    -v, --vcpu N       vCPU count for the fork (1-8)\n");
+    fprintf(stderr, "    -n, --network MODE zerotrust or semitrusted\n");
+    fprintf(stderr, "    --no-start         Create the fork without starting it\n");
+    fprintf(stderr, "\nService cron (runs scheduled commands, even while frozen):\n");
+    fprintf(stderr, "  --cron ID                          Show entries, next run, unattended runs, paused, recent runs\n");
+    fprintf(stderr, "  --cron-set ID \"SCHEDULE\" \"COMMAND\"  Replace entries with one schedule + command\n");
+    fprintf(stderr, "  --cron-sync ID                     Load entries from /etc/crontabs/root in the service\n");
+    fprintf(stderr, "  --cron-clear ID                    Remove all cron entries\n");
+    fprintf(stderr, "  --max-unattended N                 Runs allowed with nobody attached (--cron-set/--cron-sync)\n");
     fprintf(stderr, "\nService environment vault:\n");
     fprintf(stderr, "  env status ID      Show vault status (exists, count, updated)\n");
     fprintf(stderr, "  env set ID         Set vault from --env-file FILE or stdin\n");
@@ -8219,6 +9017,12 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --clone ID         Clone an image\n");
     fprintf(stderr, "  --name NAME        Name for spawned service or cloned image\n");
     fprintf(stderr, "  --ports PORTS      Ports for spawned service\n");
+    fprintf(stderr, "\nKey options:\n");
+    fprintf(stderr, "  (none)             Validate key: Billing, Concurrency, Credit balance or Free allowance, expiry\n");
+    fprintf(stderr, "  --free             Get a free key; saved as row 0 of ~/.unsandbox/accounts.csv (no key needed)\n");
+    fprintf(stderr, "  --email ADDR       Optional email for --free (for recovery; no mail is sent)\n");
+    fprintf(stderr, "  --buy-credit       Open %s/buy-credit?key=<public_key>\n", PORTAL_BASE);
+    fprintf(stderr, "  --rotate [--otp CODE]  Rotate this key's secret, update accounts.csv\n");
     fprintf(stderr, "\nAvailable shells/REPLs:\n");
     fprintf(stderr, "  Shells: bash, dash, sh, zsh, fish, ksh, tcsh, csh, elvish, xonsh, ash\n");
     fprintf(stderr, "  REPLs:  python3, bpython, ipython, node, ruby, irb, lua, php, perl\n");
@@ -8262,6 +9066,12 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  %s service --destroy abc123        # destroy a service\n", prog);
     fprintf(stderr, "  %s service --redeploy abc123 --bootstrap-file ./script.sh\n", prog);
     fprintf(stderr, "  %s service --redeploy abc123       # uses stored encrypted bootstrap\n", prog);
+    fprintf(stderr, "  %s service --fork myapp --name myapp-staging  # live fork of a running service\n", prog);
+    fprintf(stderr, "  %s service --fork myapp --vcpu 2 -n semitrusted --no-start\n", prog);
+    fprintf(stderr, "  %s service --cron myapp            # show cron schedule + recent runs\n", prog);
+    fprintf(stderr, "  %s service --cron-set myapp \"*/15 * * * *\" \"/app/backup.sh\" --max-unattended 96\n", prog);
+    fprintf(stderr, "  %s service --cron-sync myapp       # import /etc/crontabs/root\n", prog);
+    fprintf(stderr, "  %s service --cron-clear myapp      # remove all cron entries\n", prog);
     fprintf(stderr, "  %s service --execute maldoror 'journalctl -u myapp -n 50'\n", prog);
     fprintf(stderr, "  %s service -f data.txt --execute myapp 'cat /tmp/input/data.txt'  # upload then run\n", prog);
     fprintf(stderr, "  %s service --dump-bootstrap maldoror  # print bootstrap to stdout\n", prog);
@@ -8293,6 +9103,8 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  %s paas logs --follow                    # follow all logs in real-time\n", prog);
     fprintf(stderr, "  %s paas logs --follow -l warning         # follow warnings+ in real-time\n", prog);
     fprintf(stderr, "  %s key                             # check API key validity\n", prog);
+    fprintf(stderr, "  %s key --free                      # get a free key, ready to run at once\n", prog);
+    fprintf(stderr, "  %s key --free --email me@example.com  # free key tied to an email\n", prog);
     fprintf(stderr, "  %s key --buy-credit                # open portal to buy credit\n", prog);
     fprintf(stderr, "  %s key --rotate                    # rotate secret (sudo OTP), update accounts.csv\n", prog);
     fprintf(stderr, "  %s key --rotate --otp CODE         # finish a rotation started without a terminal\n", prog);
@@ -8614,6 +9426,98 @@ int unsandbox_service_resize(const char *service_id, int vcpu,
     int result = resize_service(creds, service_id, vcpu);
     free_credentials(creds);
     return result;
+}
+
+// Signed JSON call for the library API: raw body on 2xx, else NULL with
+// unsandbox_last_error() set.
+static char *lib_signed_json(const char *public_key, const char *secret_key,
+                             const char *method, const char *service_id,
+                             const char *suffix, const char *body) {
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id");
+        return NULL;
+    }
+    UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
+    if (!creds) {
+        set_last_error("No credentials available");
+        return NULL;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "/services/%s%s", service_id, suffix);
+    char *resp = NULL;
+    long code = api_signed_json(creds, method, path, body, &resp);
+    free_credentials(creds);
+    if (code < 200 || code >= 300) {
+        char *msg = resp ? extract_json_string(resp, "message") : NULL;
+        if (!msg && resp) msg = extract_json_string(resp, "error");
+        set_last_error("%s %s failed: HTTP %ld%s%s", method, path, code,
+                       msg ? ": " : "", msg ? msg : "");
+        free(msg);
+        free(resp);
+        return NULL;
+    }
+    if (!resp) resp = strdup("{}");
+    return resp;
+}
+
+char *unsandbox_service_fork(const char *service_id,
+                             const char *name, const char *ports, int vcpu,
+                             const char *network, int start,
+                             const char *public_key, const char *secret_key) {
+    if (ports && *ports && !valid_ports_list(ports)) {
+        set_last_error("Invalid ports list");
+        return NULL;
+    }
+    char *body = build_fork_body(name, ports, vcpu, network, start);
+    if (!body) {
+        set_last_error("Out of memory");
+        return NULL;
+    }
+    char *resp = lib_signed_json(public_key, secret_key, "POST", service_id, "/fork", body);
+    free(body);
+    return resp;
+}
+
+char *unsandbox_service_cron_get(const char *service_id,
+                                 const char *public_key, const char *secret_key) {
+    return lib_signed_json(public_key, secret_key, "GET", service_id, "/cron", NULL);
+}
+
+char *unsandbox_service_cron_set(const char *service_id, const char *schedule,
+                                 const char *command, int max_unattended,
+                                 const char *public_key, const char *secret_key) {
+    if (!schedule || !*schedule || !command || !*command) {
+        set_last_error("Schedule and command are required");
+        return NULL;
+    }
+    char *body = build_cron_set_body(schedule, command, max_unattended);
+    if (!body) {
+        set_last_error("Out of memory");
+        return NULL;
+    }
+    char *resp = lib_signed_json(public_key, secret_key, "PUT", service_id, "/cron", body);
+    free(body);
+    return resp;
+}
+
+char *unsandbox_service_cron_sync(const char *service_id, int max_unattended,
+                                  const char *public_key, const char *secret_key) {
+    char *body = build_cron_sync_body(max_unattended);
+    if (!body) {
+        set_last_error("Out of memory");
+        return NULL;
+    }
+    char *resp = lib_signed_json(public_key, secret_key, "PUT", service_id, "/cron", body);
+    free(body);
+    return resp;
+}
+
+int unsandbox_service_cron_clear(const char *service_id,
+                                 const char *public_key, const char *secret_key) {
+    char *resp = lib_signed_json(public_key, secret_key, "DELETE", service_id, "/cron", NULL);
+    if (!resp) return -1;
+    free(resp);
+    return 0;
 }
 
 /* ============================================================================
@@ -11309,6 +12213,8 @@ int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "key") == 0) {
         int do_buy_credit = 0;
         int do_rotate = 0;
+        int do_free = 0;
+        const char *free_email = NULL;
         const char *rotate_otp = NULL;
 
         // Parse options
@@ -11333,7 +12239,39 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(argv[i], "--otp") == 0 && i + 1 < argc) {
                 i++;
                 rotate_otp = argv[i];
+            } else if (strcmp(argv[i], "--free") == 0) {
+                do_free = 1;
+            } else if (strcmp(argv[i], "--email") == 0) {
+                if (i + 1 >= argc || !argv[i + 1][0]) {
+                    fprintf(stderr, "Error: --email requires an address\n");
+                    return 1;
+                }
+                i++;
+                free_email = argv[i];
+            } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                print_usage(argv[0]);
+                return 0;
+            } else {
+                fprintf(stderr, "Error: Unknown option for key: %s\n", argv[i]);
+                return 1;
             }
+        }
+
+        if (free_email && !do_free) {
+            fprintf(stderr, "Error: --email only applies to --free\n");
+            return 1;
+        }
+
+        // --free [--email ADDR]: mint a free key; needs no existing credentials
+        if (do_free) {
+            if (do_buy_credit || do_rotate) {
+                fprintf(stderr, "Error: --free cannot be combined with --buy-credit or --rotate\n");
+                return 1;
+            }
+            curl_global_init(CURL_GLOBAL_DEFAULT);
+            int ret = key_free_bootstrap(free_email);
+            curl_global_cleanup();
+            return ret;
         }
 
         // Get credentials (priority: flags > env > file with --account)
@@ -11861,6 +12799,16 @@ int main(int argc, char *argv[]) {
         int do_remove_domain = 0;
         int do_set_domains = 0;
         int create_unfreeze_on_demand = 0;  // For --unfreeze-on-demand flag on create
+        int do_fork = 0;
+        int fork_start = -1;               // --no-start sends "start": false
+        int do_cron = 0;
+        int do_cron_set = 0;
+        int do_cron_sync = 0;
+        int do_cron_clear = 0;
+        const char *cron_schedule = NULL;
+        const char *cron_command = NULL;
+        int max_unattended = -1;           // -1 = omit
+        int service_json = 0;              // --json: raw JSON for --fork / --cron*
 
         // Environment variables for service create
         char *service_env_content = NULL;  // Accumulated env vars (KEY=VALUE\n...)
@@ -11895,9 +12843,45 @@ int main(int argc, char *argv[]) {
                     return 1;
                 }
                 i++;
-            } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+            } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--network") == 0) && i + 1 < argc) {
                 i++;
                 network_mode = argv[i];
+            } else if (strcmp(argv[i], "--fork") == 0 && i + 1 < argc) {
+                do_fork = 1;
+                i++;
+                service_id = argv[i];
+            } else if (strcmp(argv[i], "--no-start") == 0) {
+                fork_start = 0;
+            } else if (strcmp(argv[i], "--json") == 0) {
+                service_json = 1;
+            } else if (strcmp(argv[i], "--cron") == 0 && i + 1 < argc) {
+                do_cron = 1;
+                i++;
+                service_id = argv[i];
+            } else if (strcmp(argv[i], "--cron-set") == 0) {
+                if (i + 3 >= argc) {
+                    fprintf(stderr, "Error: usage: %s service --cron-set ID \"SCHEDULE\" \"COMMAND\" [--max-unattended N]\n", argv[0]);
+                    return 1;
+                }
+                do_cron_set = 1;
+                service_id = argv[++i];
+                cron_schedule = argv[++i];
+                cron_command = argv[++i];
+            } else if (strcmp(argv[i], "--cron-sync") == 0 && i + 1 < argc) {
+                do_cron_sync = 1;
+                i++;
+                service_id = argv[i];
+            } else if (strcmp(argv[i], "--cron-clear") == 0 && i + 1 < argc) {
+                do_cron_clear = 1;
+                i++;
+                service_id = argv[i];
+            } else if (strcmp(argv[i], "--max-unattended") == 0) {
+                if (i + 1 >= argc || parse_account_index(argv[i + 1], &max_unattended) != 0) {
+                    fprintf(stderr, "Error: --max-unattended requires a non-negative integer (got '%s')\n",
+                            (i + 1 < argc) ? argv[i + 1] : "");
+                    return 1;
+                }
+                i++;
             } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
                 i++;
                 service_name = argv[i];
@@ -12140,6 +13124,35 @@ int main(int argc, char *argv[]) {
             return 0;
         }
 
+        // Fork / cron: check arguments before touching credentials or the network
+        int fork_cron_actions = do_fork + do_cron + do_cron_set + do_cron_sync + do_cron_clear;
+        if (fork_cron_actions > 1) {
+            fprintf(stderr, "Error: use only one of --fork, --cron, --cron-set, --cron-sync, --cron-clear\n");
+            return 1;
+        }
+        if (max_unattended >= 0 && !do_cron_set && !do_cron_sync) {
+            fprintf(stderr, "Error: --max-unattended applies to --cron-set or --cron-sync\n");
+            return 1;
+        }
+        if (fork_start == 0 && !do_fork) {
+            fprintf(stderr, "Error: --no-start applies to --fork\n");
+            return 1;
+        }
+        if (do_fork) {
+            if (network_mode && strcmp(network_mode, "zerotrust") != 0 && strcmp(network_mode, "semitrusted") != 0) {
+                fprintf(stderr, "Error: --network must be zerotrust or semitrusted\n");
+                return 1;
+            }
+            if (service_ports && !valid_ports_list(service_ports)) {
+                fprintf(stderr, "Error: --ports must be comma-separated port numbers 1-65535 (got '%s')\n", service_ports);
+                return 1;
+            }
+        }
+        if (do_cron_set && (!cron_schedule[0] || !cron_command[0])) {
+            fprintf(stderr, "Error: --cron-set needs a non-empty schedule and command\n");
+            return 1;
+        }
+
         // Get credentials (priority: env > flags > file)
         UnsandboxCredentials *creds = get_credentials(cli_public_key, cli_secret_key, cli_account_index);
         if (!creds || !creds->public_key || strlen(creds->public_key) == 0) {
@@ -12186,6 +13199,33 @@ int main(int argc, char *argv[]) {
             } else {
                 fprintf(stderr, "Error: Unknown env subcommand '%s'. Use: status, set, export, delete\n", env_subcommand);
                 ret = 1;
+            }
+            free(service_env_content);
+            curl_global_cleanup();
+            free_credentials(creds);
+            return ret;
+        }
+
+        if (fork_cron_actions) {
+            if (do_fork) {
+                ret = fork_service(creds, service_id, service_name, service_ports, vcpu,
+                                   network_mode, fork_start, service_json);
+            } else if (do_cron) {
+                ret = cron_show(creds, service_id, service_json);
+            } else if (do_cron_set) {
+                char *body = build_cron_set_body(cron_schedule, cron_command, max_unattended);
+                ret = cron_put(creds, service_id, body, service_json);
+                free(body);
+            } else if (do_cron_sync) {
+                char *body = build_cron_sync_body(max_unattended);
+                ret = cron_put(creds, service_id, body, service_json);
+                free(body);
+            } else {
+                ret = cron_clear(creds, service_id, service_json);
+            }
+            for (int i = 0; i < service_input_file_count; i++) {
+                free(service_input_files[i].filename);
+                free(service_input_files[i].content_base64);
             }
             free(service_env_content);
             curl_global_cleanup();

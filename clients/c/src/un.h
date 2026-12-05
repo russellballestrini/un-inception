@@ -315,6 +315,35 @@ int unsandbox_service_resize(
     const char *service_id, int vcpu,
     const char *public_key, const char *secret_key);
 
+/* Live fork: POST /services/{id}/fork. Optional fields: name/ports/network
+ * NULL to omit, vcpu 0 to omit, start -1 to omit (0 = create without starting).
+ * Returns the raw JSON response (caller frees) or NULL (see unsandbox_last_error). */
+char *unsandbox_service_fork(
+    const char *service_id,
+    const char *name, const char *ports, int vcpu,
+    const char *network,        /* "zerotrust" or "semitrusted" */
+    int start,
+    const char *public_key, const char *secret_key);
+
+/* Frozen-service cron. Return raw JSON (caller frees) or NULL on error.
+ * max_unattended -1 = omit. */
+char *unsandbox_service_cron_get(
+    const char *service_id,
+    const char *public_key, const char *secret_key);
+
+char *unsandbox_service_cron_set(
+    const char *service_id, const char *schedule, const char *command,
+    int max_unattended,
+    const char *public_key, const char *secret_key);
+
+char *unsandbox_service_cron_sync(   /* re-read /etc/crontabs/root in the service */
+    const char *service_id, int max_unattended,
+    const char *public_key, const char *secret_key);
+
+int unsandbox_service_cron_clear(    /* 0 on success, -1 on error */
+    const char *service_id,
+    const char *public_key, const char *secret_key);
+
 /* ============================================================================
  * Snapshot Functions (8)
  * ============================================================================ */
