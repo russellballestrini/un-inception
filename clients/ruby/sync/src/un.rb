@@ -269,7 +269,7 @@ module Un
     def list_jobs(public_key: nil, secret_key: nil)
       pk, sk = resolve_credentials(public_key, secret_key)
       response = make_request('GET', '/jobs', pk, sk)
-      response['jobs'] || []
+      response.is_a?(Array) ? response : (response['jobs'] || [])
     end
 
     # Get list of supported programming languages
@@ -3448,7 +3448,7 @@ module Un
     # key --buy-credit: open our portal's buy credit page
     def cli_key_buy_credit(options)
       pk, = resolve_credentials(options[:public_key], options[:secret_key])
-      url = "#{PORTAL_BASE}/buy-credit?key=#{pk}"
+      url = "#{PORTAL_BASE}/buy-credit?key=#{URI.encode_www_form_component(pk)}"
       puts 'Opening buy credit page in browser...'
       puts "If browser doesn't open, visit: #{url}"
       opener = if RUBY_PLATFORM =~ /darwin/ then 'open'
@@ -3525,7 +3525,7 @@ module Un
         when 'expired'
           puts 'Expired'
           puts "Public Key: #{pk}"
-          puts "To buy credit: Visit #{PORTAL_BASE}/buy-credit?key=#{pk}"
+          puts "To buy credit: Visit #{PORTAL_BASE}/buy-credit?key=#{URI.encode_www_form_component(pk)}"
         when 'suspended'
           puts 'Suspended'
           puts "Public Key: #{pk}"
