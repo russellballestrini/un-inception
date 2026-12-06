@@ -30,14 +30,76 @@
 #   8. Key validation
 #   9. QR code generation (native library)
 #
-# Usage: test-sdk.sh LANGUAGE
+# Usage:
+#   test-sdk.sh LANGUAGE   Language-specific tests only (exec_basic,
+#                          languages_contains_LANG, sdk_exists,
+#                          exec_sdk_inception, qr_generate). Creates no services.
+#   test-sdk.sh --shared   Language-independent tests, run ONCE per pipeline
+#                          (exec_env, exec_file, exec_network, languages_list,
+#                          session_list/info, service lifecycle, snapshot_list,
+#                          image_list, key_validate). Results: test-results-shared/
+#
+# Language-independent tests used to run in every language job, which meant
+# 46 jobs each holding a service open at once against a single CI key and
+# hitting HTTP 429 concurrency_limit_reached. They exercise build/un (C), not
+# the SDK under test, so running them once loses no coverage.
 
 # Don't use set -e - we need to continue on test failures to generate report
 # set -e
 
-LANG=${1:-python}
+MODE="lang"
+if [ "$1" = "--shared" ] || [ "$1" = "shared" ]; then
+    MODE="shared"
+    LANG="shared"
+else
+    LANG=${1:-python}
+fi
 RESULTS_DIR="test-results-$LANG"
 mkdir -p "$RESULTS_DIR"
+
+# Service created by the shared lifecycle test. The EXIT trap destroys it if
+# we exit early (job timeout, cancel, crash) so it doesn't hold a slot.
+SERVICE_ID=""
+cleanup_service() {
+    if [ -n "$SERVICE_ID" ] && [ -x build/un ]; then
+        echo "Cleanup: destroying service $SERVICE_ID"
+        timeout 60 build/un service --destroy "$SERVICE_ID" >/dev/null 2>&1 || true
+        SERVICE_ID=""
+    fi
+}
+trap cleanup_service EXIT
+# Turn INT/TERM (GitLab cancel/timeout) into a normal exit so the EXIT trap runs
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Jittered exponential backoff that honors server "Retry after N" hints.
+# Sleeps 50-100% of the current delay (so parallel jobs fall out of lockstep),
+# but never less than the server's retry-after, plus up to 50% jitter on top.
+#   backoff_sleep DELAY OUTPUT_FILE
+backoff_sleep() {
+    local delay="$1"
+    local output_file="$2"
+    local sleep_for=$(( delay / 2 + RANDOM % (delay / 2 + 1) ))
+    local retry_after
+    retry_after=$(grep -oiE 'retry[ _-]after"?[: ]*[0-9]+' "$output_file" 2>/dev/null \
+        | grep -oE '[0-9]+' | head -1)
+    if [ -n "$retry_after" ] && [ "$retry_after" -gt 0 ] 2>/dev/null; then
+        # Bound absurd hints so a bad header can't stall a job forever
+        [ "$retry_after" -gt 300 ] && retry_after=300
+        local hinted=$(( retry_after + RANDOM % (retry_after / 2 + 1) ))
+        [ "$hinted" -gt "$sleep_for" ] && sleep_for=$hinted
+    fi
+    [ "$sleep_for" -lt 1 ] && sleep_for=1
+    echo -n "(sleep ${sleep_for}s)... "
+    sleep "$sleep_for"
+}
+
+# Next exponential backoff delay: double, cap at 60s
+next_delay() {
+    local d=$(( $1 * 2 ))
+    [ "$d" -gt 60 ] && d=60
+    echo "$d"
+}
 
 # Map API language name to SDK file path
 get_sdk_file() {
@@ -198,10 +260,14 @@ get_qr_file() {
     esac
 }
 
-SDK_FILE=$(get_sdk_file "$LANG")
-
-echo "=== Functional Tests: $LANG ==="
-echo "SDK: $SDK_FILE"
+if [ "$MODE" = "shared" ]; then
+    SDK_FILE=""
+    echo "=== Functional Tests: shared (language-independent) ==="
+else
+    SDK_FILE=$(get_sdk_file "$LANG")
+    echo "=== Functional Tests: $LANG ==="
+    echo "SDK: $SDK_FILE"
+fi
 echo ""
 
 # Check if un CLI exists
@@ -211,7 +277,7 @@ if [ ! -x "build/un" ]; then
 fi
 
 # Check if SDK file exists
-if [ ! -f "$SDK_FILE" ]; then
+if [ "$MODE" = "lang" ] && [ ! -f "$SDK_FILE" ]; then
     echo "SKIP: SDK file not found: $SDK_FILE"
     cat > "$RESULTS_DIR/test-results.xml" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -309,12 +375,8 @@ run_test() {
             TOTAL_RETRIES=$((TOTAL_RETRIES + 1))
             if [ $attempt -lt $max_retries ]; then
                 echo -n "($error_type retry $attempt/$max_retries)... "
-                sleep $retry_delay
-                # Exponential backoff, cap at 30 seconds
-                retry_delay=$((retry_delay * 2))
-                if [ $retry_delay -gt 30 ]; then
-                    retry_delay=30
-                fi
+                backoff_sleep "$retry_delay" "$output_file"
+                retry_delay=$(next_delay "$retry_delay")
                 continue
             fi
         else
@@ -353,20 +415,20 @@ run_test() {
     return 0  # Always return success to continue test execution
 }
 
-echo "Running functional tests..."
+echo "Running functional tests (mode: $MODE)..."
 echo ""
 
 HELLO_CODE=$(get_hello_code "$LANG")
+
+if [ "$MODE" = "shared" ]; then
+# ----------------------------------------------------------------------------
+# SHARED MODE: language-independent tests, run once per pipeline (test-shared)
+# ----------------------------------------------------------------------------
 
 # ============================================================================
 # SECTION 1: Execute Endpoint Tests
 # ============================================================================
 echo "--- Execute Endpoint ---"
-
-# Test 1.1: Basic code execution
-run_test "exec_basic" \
-    "build/un -s '$LANG' '$HELLO_CODE'" \
-    "test-ok"
 
 # Test 1.2: Execute with environment variable
 run_test "exec_env" \
@@ -383,12 +445,6 @@ run_test "exec_network" \
     "build/un -n semitrusted -s python 'import socket; print(\"network-ok\")'" \
     "network-ok"
 
-# Test 1.5: Execute SDK file in sandbox (inception)
-# Runs the SDK file inside unsandbox - must exit 0 and print genuine usage/help output
-run_test "exec_sdk_inception" \
-    "build/un -n semitrusted '$SDK_FILE'" \
-    "usage|help|unsandbox|version"
-
 echo ""
 
 # ============================================================================
@@ -400,11 +456,6 @@ echo "--- Languages Endpoint ---"
 run_test "languages_list" \
     "build/un languages" \
     "python"
-
-# Test 2.2: Verify our language is in the list
-run_test "languages_contains_$LANG" \
-    "build/un languages" \
-    "$LANG"
 
 echo ""
 
@@ -446,7 +497,7 @@ run_test "service_list" \
 SERVICE_NAME="test-$LANG-$$"
 SERVICE_ID=""
 service_attempt=0
-service_max_retries=5
+service_max_retries=10
 service_retry_delay=2
 
 echo -n "Test: service_create... "
@@ -492,11 +543,8 @@ while [ $service_attempt -lt $service_max_retries ]; do
         TOTAL_RETRIES=$((TOTAL_RETRIES + 1))
         if [ $service_attempt -lt $service_max_retries ]; then
             echo -n "($svc_error_type retry $service_attempt/$service_max_retries)... "
-            sleep $service_retry_delay
-            service_retry_delay=$((service_retry_delay * 2))
-            if [ $service_retry_delay -gt 10 ]; then
-                service_retry_delay=10
-            fi
+            backoff_sleep "$service_retry_delay" "$RESULTS_DIR/service_create.txt"
+            service_retry_delay=$(next_delay "$service_retry_delay")
             continue
         fi
     fi
@@ -532,6 +580,9 @@ if [ -n "$SERVICE_ID" ]; then
     run_test "service_destroy" \
         "build/un service --destroy '$SERVICE_ID'" \
         "destroy|deleted|success|not found|Not found|$SERVICE_ID"
+    # Destroy verified - nothing left for the EXIT trap. If it failed, keep
+    # SERVICE_ID so the trap makes one more attempt.
+    [ "${TEST_RESULTS[service_destroy]}" = "pass" ] && SERVICE_ID=""
 else
     # SCIENTIFIC INTEGRITY: If we couldn't create a service after retries, that's a FAIL
     TEST_RESULTS["service_create"]="fail"
@@ -582,6 +633,43 @@ run_test "key_validate" \
 
 echo ""
 
+else
+# ----------------------------------------------------------------------------
+# LANGUAGE MODE: tests that depend on $LANG / the SDK under test. No services.
+# sdk_runs was removed: it ran the exact same command and pattern as
+# exec_sdk_inception, costing a second semitrusted execution per language.
+# ----------------------------------------------------------------------------
+
+# ============================================================================
+# SECTION 1: Execute Endpoint Tests
+# ============================================================================
+echo "--- Execute Endpoint ---"
+
+# Test 1.1: Basic code execution
+run_test "exec_basic" \
+    "build/un -s '$LANG' '$HELLO_CODE'" \
+    "test-ok"
+
+# Test 1.5: Execute SDK file in sandbox (inception)
+# Runs the SDK file inside unsandbox - must exit 0 and print genuine usage/help output
+run_test "exec_sdk_inception" \
+    "build/un -n semitrusted '$SDK_FILE'" \
+    "usage|help|unsandbox|version"
+
+echo ""
+
+# ============================================================================
+# SECTION 2: Languages Endpoint Tests
+# ============================================================================
+echo "--- Languages Endpoint ---"
+
+# Test 2.2: Verify our language is in the list
+run_test "languages_contains_$LANG" \
+    "build/un languages" \
+    "$LANG"
+
+echo ""
+
 # ============================================================================
 # SECTION 8: SDK-Specific Inception Tests
 # ============================================================================
@@ -591,12 +679,6 @@ echo "--- SDK Inception ($LANG) ---"
 run_test "sdk_exists" \
     "test -f '$SDK_FILE' && wc -l < '$SDK_FILE'" \
     "[0-9]+"
-
-# Test 8.2: Run SDK file directly (auto-detect language from extension)
-# Must exit 0 and print genuine usage/help/version output (no soft passes)
-run_test "sdk_runs" \
-    "build/un -n semitrusted '$SDK_FILE'" \
-    "usage|help|unsandbox|version"
 
 echo ""
 
@@ -620,6 +702,8 @@ else
 fi
 
 echo ""
+
+fi
 
 # ============================================================================
 # Results Summary
