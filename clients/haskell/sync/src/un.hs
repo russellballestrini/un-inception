@@ -34,9 +34,6 @@
 -- https://www.foxhop.net
 -- https://www.unturf.com/software
 
-
-#!/usr/bin/env runhaskell
-
 {-
 Haskell UN CLI - Unsandbox CLI Client
 

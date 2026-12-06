@@ -775,8 +775,14 @@ fi
 # banner with no error signature (see run_inception_test).
 if [ "$SDK_PRESENT" = true ]; then
     INCEPTION_FILE=$(get_inception_file "$LANG")
-    run_inception_test "exec_sdk_inception" \
-        "build/un -n semitrusted '$INCEPTION_FILE'"
+    if [ "$LANG" = "dotnet" ]; then
+        # .cs auto-detects as Mono csharp; pass dotnet file contents inline with -s dotnet
+        run_inception_test "exec_sdk_inception" \
+            'build/un -n semitrusted -s dotnet "$(cat "$INCEPTION_FILE")"'
+    else
+        run_inception_test "exec_sdk_inception" \
+            "build/un -n semitrusted '$INCEPTION_FILE'"
+    fi
 else
     skip_test "exec_sdk_inception" "no SDK in clients/ for $LANG"
 fi

@@ -3520,6 +3520,11 @@ def cli_main():
         parser = _build_parser(subcommands=False)
     args = parser.parse_args(argv)
 
+    # Show help before credential lookup when invoked with no command/source
+    if not args.command and not args.source and not args.shell:
+        parser.print_help()
+        sys.exit(2)
+
     # Resolve credentials
     try:
         public_key, secret_key = _resolve_credentials(

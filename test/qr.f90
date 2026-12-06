@@ -19,10 +19,10 @@ program qrcode_test
       type(c_ptr), value :: handle
       character(kind=c_char), dimension(*), intent(in) :: symbol
     end function
-    integer(c_int) function dlclose(handle) bind(C, name='dlclose')
-      import :: c_ptr, c_int
+    subroutine dlclose(handle) bind(C, name='dlclose')
+      import :: c_ptr
       type(c_ptr), value :: handle
-    end function
+    end subroutine
   end interface
 
   abstract interface

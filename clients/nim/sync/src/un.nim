@@ -1859,11 +1859,6 @@ proc main() =
       i.inc
     i.inc
 
-  let credsCsv = credentialsCsvPath(argPublicKey, argSecretKey, accountIndex)
-  let resolved = resolveCredentials(argPublicKey, argSecretKey, accountIndex)
-  var publicKey = resolved.pk
-  var secretKey = resolved.sk
-
   let args = cliParams
 
   if args.len < 1:
@@ -1912,6 +1907,11 @@ proc main() =
     stderr.writeLine("  -k SECRET_KEY       Explicit secret key")
     stderr.writeLine("  --account N         Use row N from accounts.csv (bypasses env vars)")
     quit(1)
+
+  let credsCsv = credentialsCsvPath(argPublicKey, argSecretKey, accountIndex)
+  let resolved = resolveCredentials(argPublicKey, argSecretKey, accountIndex)
+  var publicKey = resolved.pk
+  var secretKey = resolved.sk
 
   if args[0] == "languages":
     var jsonOutput = false

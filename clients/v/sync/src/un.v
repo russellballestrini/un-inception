@@ -48,7 +48,7 @@ import crypto.hmac
 import crypto.sha256
 import net.http
 import time
-import json as vjson
+import json2 as vjson
 
 const api_base = resolve_api_base()
 const portal_base = resolve_portal_base()
@@ -1119,7 +1119,7 @@ fn write_paas_cursor() {
 }
 
 fn print_paas_error(status int, body string) {
-	e := vjson.decode(PaasError, body) or { PaasError{} }
+	e := vjson.decode[PaasError](body) or { PaasError{} }
 	if e.err != '' {
 		eprintln('Error: HTTP ${status} — ${e.err}')
 	} else {
@@ -1143,7 +1143,7 @@ fn fetch_paas_logs(source string, lines int, since string, grep string, json_out
 		return 0
 	}
 	if body.contains('"sources"') {
-		all := vjson.decode(PaasLogsAll, body) or {
+		all := vjson.decode[PaasLogsAll](body) or {
 			eprintln('Error: Invalid response format')
 			return 1
 		}
@@ -1155,7 +1155,7 @@ fn fetch_paas_logs(source string, lines int, since string, grep string, json_out
 			}
 		}
 	} else {
-		one := vjson.decode(PaasLogsSingle, body) or {
+		one := vjson.decode[PaasLogsSingle](body) or {
 			eprintln('Error: Invalid response format')
 			return 1
 		}
@@ -1175,7 +1175,7 @@ fn paas_sse_line(line string, source string) bool {
 	if data == '' || data == ':keepalive' {
 		return false
 	}
-	ev := vjson.decode(PaasLogLine, data) or {
+	ev := vjson.decode[PaasLogLine](data) or {
 		println(data)
 		return true
 	}

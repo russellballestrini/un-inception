@@ -55,8 +55,6 @@
 //   4. Config file: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT)
 //   5. ./accounts.csv row 0
 
-#!/usr/bin/env -S clang -x objective-c -framework Foundation -o /tmp/un_objc && /tmp/un_objc
-
 #import <Foundation/Foundation.h>
 #if defined(__APPLE__) || __has_include(<CommonCrypto/CommonHMAC.h>)
 #import <CommonCrypto/CommonHMAC.h>

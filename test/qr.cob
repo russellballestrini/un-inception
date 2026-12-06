@@ -4,9 +4,11 @@
        DATA DIVISION.
        WORKING-STORAGE SECTION.
        01 QR-PTR          USAGE POINTER.
-       01 QR-VERSION      PIC S9(9) COMP-5.
-       01 QR-WIDTH        PIC S9(9) COMP-5.
-       01 QR-DATA-PTR     USAGE POINTER.
+       01 QR-STRUCT       BASED.
+          05 QR-VERSION   PIC S9(9) COMP-5.
+          05 QR-WIDTH     PIC S9(9) COMP-5.
+          05 QR-DATA-PTR  USAGE POINTER.
+       01 WS-WIDTH-DISP   PIC Z(8)9.
        01 WS-TEXT          PIC X(20) VALUE "unsandbox-qr-ok"
                            & X"00".
        01 WS-ZERO         PIC S9(9) COMP-5 VALUE 0.
@@ -24,9 +26,10 @@
                RETURNING QR-PTR.
 
            IF QR-PTR NOT = NULL
-               SET ADDRESS OF QR-VERSION TO QR-PTR
-               SET ADDRESS OF QR-WIDTH TO QR-PTR
-               DISPLAY "QR:unsandbox-qr-ok:ROWS:" QR-WIDTH
+               SET ADDRESS OF QR-STRUCT TO QR-PTR
+               MOVE QR-WIDTH TO WS-WIDTH-DISP
+               DISPLAY "QR:unsandbox-qr-ok:ROWS:"
+                   FUNCTION TRIM(WS-WIDTH-DISP)
                CALL "QRcode_free" USING BY VALUE QR-PTR
            ELSE
                DISPLAY "QR encode failed"
