@@ -75,6 +75,18 @@ fi
 LANG_COUNT=$(echo $LANGS | wc -w)
 echo "Testing $LANG_COUNT languages: $LANGS"
 
+# Concurrency lanes. All jobs share one API key with a fixed concurrency
+# budget (8 slots). Each language job runs its tests serially, so it holds at
+# most one slot; lanes cap concurrent language jobs, and test-shared takes one
+# more slot. Default 6 + 1 = 7, leaving headroom under 8. Override with the
+# INCEPTION_LANES CI variable (set it to key concurrency minus 1, or less).
+INCEPTION_LANES="${INCEPTION_LANES:-6}"
+if ! [[ "$INCEPTION_LANES" =~ ^[0-9]+$ ]] || [ "$INCEPTION_LANES" -lt 1 ]; then
+    echo "ERROR: INCEPTION_LANES must be a positive integer (got '$INCEPTION_LANES')"
+    exit 1
+fi
+echo "Concurrency lanes: $INCEPTION_LANES (+1 for test-shared)"
+
 # Generate child pipeline config
 cat > test-matrix.yml << 'EOF'
 # Dynamically generated child pipeline - inception tests
@@ -111,22 +123,39 @@ cleanup-services:
     - bash scripts/cleanup-test-resources.sh
   allow_failure: true
 
-test:
+# Language-independent API tests (exec flags, languages, sessions, service
+# lifecycle, snapshots, images, key) run ONCE here instead of once per language.
+test-shared:
   stage: test
   needs:
     - build-cli
     - cleanup-services
-  parallel:
-    matrix:
-EOF
+  resource_group: inception-shared
+  script:
+    - bash scripts/test-sdk.sh --shared
+  artifacts:
+    reports:
+      junit: "test-results-shared/test-results.xml"
+    paths:
+      - "test-results-shared/"
+    expire_in: 30 days
+    when: always
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
 
-# Add each language as a parallel job
-for LANG in $LANGS; do
-    echo "      - SDK_LANG: $LANG" >> test-matrix.yml
-done
-
-# Complete the test job template
-cat >> test-matrix.yml << 'EOF'
+# Per-language template. Each language job is pinned to a literal lane
+# resource_group, so at most INCEPTION_LANES language jobs hold API slots at
+# once (plus test-shared). Retry only on infrastructure failures: real test
+# failures stay red and don't re-burst the shared key.
+.sdk-test:
+  stage: test
+  needs:
+    - build-cli
+    - cleanup-services
   script:
     - bash scripts/test-sdk.sh "$SDK_LANG"
   artifacts:
@@ -136,11 +165,33 @@ cat >> test-matrix.yml << 'EOF'
       - "test-results-$SDK_LANG/"
     expire_in: 30 days
     when: always
-  retry: 1
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
 EOF
 
+# One explicit job per language, round-robin across lanes. Job names keep the
+# "test: [LANG]" shape that parallel:matrix produced, because perf-report
+# finds test jobs by that prefix and parses LANG out of it.
+i=0
+for LANG in $LANGS; do
+    LANE=$((i % INCEPTION_LANES))
+    cat >> test-matrix.yml << EOF
+
+"test: [$LANG]":
+  extends: .sdk-test
+  variables:
+    SDK_LANG: "$LANG"
+  resource_group: inception-lane-$LANE
+EOF
+    i=$((i + 1))
+done
+
 echo ""
-echo "Generated test-matrix.yml with $LANG_COUNT parallel jobs:"
+echo "Generated test-matrix.yml with $LANG_COUNT language jobs across $INCEPTION_LANES lanes + test-shared:"
 cat test-matrix.yml
 
 # ----------------------------------------------------------------------
@@ -149,8 +200,10 @@ cat test-matrix.yml
 # `${{ fromJson(needs.generate-matrix.outputs.matrix) }}` it. No-op on
 # gitlab (no $GITHUB_OUTPUT defined there).
 if [ -n "$GITHUB_OUTPUT" ]; then
-    # Build a JSON array of {SDK_LANG: <name>} objects from $LANGS.
-    JSON=$(printf '%s\n' $LANGS | jq -R . | jq -sc 'map({SDK_LANG: .})')
+    # Build a JSON array of {SDK_LANG: <name>} objects from $LANGS, plus a
+    # "shared" entry: test-sdk.sh treats SDK_LANG=shared as --shared, so the
+    # language-independent tests still run once on Actions too.
+    JSON=$(printf '%s\n' $LANGS shared | jq -R . | jq -sc 'map({SDK_LANG: .})')
     echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
     echo "Emitted matrix output for Actions runner: $JSON"
 fi
