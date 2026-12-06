@@ -760,32 +760,106 @@ unsigned char* base64_decode(const char *data, size_t input_length, size_t *outp
     return decoded;
 }
 
-// Detect language from shebang line
-const char* detect_language_from_shebang(const char *code) {
-    if (code[0] != '#' || code[1] != '!') return NULL;
+// Map an interpreter basename (e.g. "python3", "perl6", "Rscript") to an API
+// language. Exact names are checked first so the most specific interpreter
+// wins ("perl6" -> raku before "perl"); then trailing version suffixes are
+// stripped ("python3.12" -> python, "tclsh8.6" -> tcl, "lua5.4" -> lua).
+static const char* shebang_interpreter_language(const char *name, size_t len) {
+    static const struct { const char *interp; const char *lang; } map[] = {
+        {"perl6", "raku"}, {"raku", "raku"}, {"rakudo", "raku"},
+        {"perl", "perl"},
+        {"python", "python"}, {"python2", "python"}, {"python3", "python"},
+        {"pypy", "python"}, {"pypy3", "python"},
+        {"node", "javascript"}, {"nodejs", "javascript"},
+        {"tsx", "typescript"}, {"ts-node", "typescript"},
+        {"deno", "deno"},
+        {"lumbda", "lumbda"}, {"lumbda-py", "lumbda"}, {"lumbda-asm", "lumbda"},
+        {"pwsh", "powershell"}, {"powershell", "powershell"},
+        {"Rscript", "r"},
+        {"escript", "erlang"},
+        {"elixir", "elixir"},
+        {"ruby", "ruby"},
+        {"php", "php"},
+        {"lua", "lua"}, {"luajit", "lua"},
+        {"bash", "bash"}, {"sh", "bash"},
+        {"tclsh", "tcl"}, {"wish", "tcl"},
+        {"guile", "scheme"}, {"scheme", "scheme"},
+        {"sbcl", "commonlisp"}, {"clisp", "commonlisp"},
+        {"clojure", "clojure"}, {"bb", "clojure"},
+        {"crystal", "crystal"},
+        {"groovy", "groovy"},
+        {"awk", "awk"}, {"gawk", "awk"}, {"mawk", "awk"}, {"nawk", "awk"},
+        {"julia", "julia"},
+        {"dart", "dart"},
+        {"kotlin", "kotlin"},
+        {"swipl", "prolog"},
+        {"gforth", "forth"},
+        {"ocaml", "ocaml"},
+        {"runhaskell", "haskell"}, {"runghc", "haskell"},
+        {NULL, NULL}
+    };
 
-    if (strstr(code, "/python") || strstr(code, "/python3") || strstr(code, "/python2")) return "python";
-    if (strstr(code, "/node") || strstr(code, "/nodejs")) return "javascript";
-    if (strstr(code, "/ruby")) return "ruby";
-    if (strstr(code, "/perl")) return "perl";
-    if (strstr(code, "/php")) return "php";
-    if (strstr(code, "/bash") || strstr(code, "/sh")) return "bash";
-    if (strstr(code, "/lua")) return "lua";
-    if (strstr(code, "/tclsh") || strstr(code, "/wish")) return "tcl";
-    if (strstr(code, "/raku") || strstr(code, "/perl6")) return "raku";
-    if (strstr(code, "/julia")) return "julia";
-    if (strstr(code, "/Rscript")) return "r";
-    if (strstr(code, "/groovy")) return "groovy";
-    if (strstr(code, "/scala")) return "scala";
-    if (strstr(code, "/swift")) return "swift";
-    if (strstr(code, "/racket")) return "racket";
-    if (strstr(code, "/scheme") || strstr(code, "/guile")) return "scheme";
-    if (strstr(code, "/clisp") || strstr(code, "/sbcl")) return "commonlisp";
-    if (strstr(code, "/ocaml")) return "ocaml";
-    if (strstr(code, "/elixir")) return "elixir";
-    if (strstr(code, "/awk") || strstr(code, "/gawk")) return "awk";
-
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            // Strip version suffix: digits, dots, dashes ("gforth-0.7" -> "gforth")
+            size_t stripped = len;
+            while (stripped > 0 && (isdigit((unsigned char)name[stripped - 1]) ||
+                                    name[stripped - 1] == '.' || name[stripped - 1] == '-'))
+                stripped--;
+            if (stripped == len || stripped == 0) break;
+            len = stripped;
+        }
+        for (int i = 0; map[i].interp; i++) {
+            if (strlen(map[i].interp) == len && strncmp(map[i].interp, name, len) == 0)
+                return map[i].lang;
+        }
+    }
     return NULL;
+}
+
+// Detect language from shebang line. Only line 1 is inspected, and only when
+// it starts with "#!". Handles direct paths ("#!/usr/bin/python3") and env
+// style ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+const char* detect_language_from_shebang(const char *code) {
+    if (!code || code[0] != '#' || code[1] != '!') return NULL;
+
+    const char *p = code + 2;
+    const char *eol = p;
+    while (*eol && *eol != '\n' && *eol != '\r') eol++;
+
+    int via_env = 0;
+    for (;;) {
+        // Next whitespace-delimited token on line 1
+        while (p < eol && (*p == ' ' || *p == '\t')) p++;
+        if (p >= eol) return NULL;
+        const char *tok = p;
+        while (p < eol && *p != ' ' && *p != '\t') p++;
+        size_t tok_len = (size_t)(p - tok);
+
+        if (via_env) {
+            if (tok[0] == '-') {
+                // "-S" may be glued to its command: "-Sdeno"
+                if (tok_len > 2 && tok[1] == 'S') { tok += 2; tok_len -= 2; }
+                else continue;
+            } else if (memchr(tok, '=', tok_len)) {
+                continue;  // env VAR=value assignment
+            }
+        }
+
+        // Basename of the interpreter path
+        const char *base = tok;
+        for (const char *c = tok; c < tok + tok_len; c++) {
+            if (*c == '/') base = c + 1;
+        }
+        size_t base_len = (size_t)(tok + tok_len - base);
+        if (base_len == 0) return NULL;
+
+        if (!via_env && base_len == 3 && strncmp(base, "env", 3) == 0) {
+            via_env = 1;
+            continue;
+        }
+        return shebang_interpreter_language(base, base_len);
+    }
 }
 
 // Detect language from file extension
@@ -793,47 +867,58 @@ const char* detect_language_from_extension(const char *filename) {
     const char *ext = strrchr(filename, '.');
     if (!ext) return NULL;
     ext++;
+    // A dot in a directory name ("pkg.d/run") is not an extension
+    if (strchr(ext, '/')) return NULL;
 
-    if (strcmp(ext, "py") == 0) return "python";
-    if (strcmp(ext, "js") == 0) return "javascript";
-    if (strcmp(ext, "ts") == 0) return "typescript";
-    if (strcmp(ext, "rb") == 0) return "ruby";
-    if (strcmp(ext, "php") == 0) return "php";
-    if (strcmp(ext, "pl") == 0) return "perl";
-    if (strcmp(ext, "sh") == 0) return "bash";
-    if (strcmp(ext, "r") == 0 || strcmp(ext, "R") == 0) return "r";
-    if (strcmp(ext, "lua") == 0) return "lua";
-    if (strcmp(ext, "go") == 0) return "go";
-    if (strcmp(ext, "rs") == 0) return "rust";
-    if (strcmp(ext, "c") == 0) return "c";
-    if (strcmp(ext, "cpp") == 0 || strcmp(ext, "cc") == 0 || strcmp(ext, "cxx") == 0) return "cpp";
-    if (strcmp(ext, "java") == 0) return "java";
-    if (strcmp(ext, "kt") == 0) return "kotlin";
-    if (strcmp(ext, "m") == 0) return "objc";
-    if (strcmp(ext, "cs") == 0) return "csharp";
-    if (strcmp(ext, "fs") == 0) return "fsharp";
-    if (strcmp(ext, "hs") == 0) return "haskell";
-    if (strcmp(ext, "ml") == 0) return "ocaml";
-    if (strcmp(ext, "clj") == 0) return "clojure";
-    if (strcmp(ext, "scm") == 0 || strcmp(ext, "ss") == 0) return "scheme";
-    if (strcmp(ext, "erl") == 0) return "erlang";
-    if (strcmp(ext, "ex") == 0 || strcmp(ext, "exs") == 0) return "elixir";
-    if (strcmp(ext, "jl") == 0) return "julia";
-    if (strcmp(ext, "d") == 0) return "d";
-    if (strcmp(ext, "nim") == 0) return "nim";
-    if (strcmp(ext, "zig") == 0) return "zig";
-    if (strcmp(ext, "v") == 0) return "v";
-    if (strcmp(ext, "cr") == 0) return "crystal";
-    if (strcmp(ext, "dart") == 0) return "dart";
-    if (strcmp(ext, "groovy") == 0) return "groovy";
-    if (strcmp(ext, "f90") == 0 || strcmp(ext, "f95") == 0) return "fortran";
-    if (strcmp(ext, "lisp") == 0 || strcmp(ext, "lsp") == 0) return "commonlisp";
-    if (strcmp(ext, "cob") == 0) return "cobol";
-    if (strcmp(ext, "tcl") == 0) return "tcl";
-    if (strcmp(ext, "awk") == 0) return "awk";
-    if (strcmp(ext, "raku") == 0) return "raku";
-    if (strcmp(ext, "pro") == 0 || strcmp(ext, "p") == 0) return "prolog";
-    if (strcmp(ext, "4th") == 0 || strcmp(ext, "forth") == 0 || strcmp(ext, "fth") == 0) return "forth";
+    static const struct { const char *ext; const char *lang; } map[] = {
+        {"py", "python"},
+        {"js", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"},
+        {"ts", "typescript"},
+        {"rb", "ruby"},
+        {"php", "php"},
+        {"pl", "perl"}, {"pm", "perl"},
+        {"raku", "raku"}, {"rakumod", "raku"}, {"p6", "raku"}, {"pl6", "raku"},
+        {"sh", "bash"}, {"bash", "bash"},
+        {"r", "r"}, {"R", "r"},
+        {"lua", "lua"},
+        {"go", "go"},
+        {"rs", "rust"},
+        {"c", "c"},
+        {"cpp", "cpp"}, {"cc", "cpp"}, {"cxx", "cpp"},
+        {"java", "java"},
+        {"kt", "kotlin"}, {"kts", "kotlin"},
+        {"m", "objc"},
+        {"cs", "csharp"},
+        {"fs", "fsharp"}, {"fsx", "fsharp"},
+        {"hs", "haskell"},
+        {"ml", "ocaml"},
+        {"clj", "clojure"},
+        {"scm", "scheme"}, {"ss", "scheme"},
+        {"erl", "erlang"},
+        {"ex", "elixir"}, {"exs", "elixir"},
+        {"jl", "julia"},
+        {"d", "d"},
+        {"nim", "nim"},
+        {"zig", "zig"},
+        {"v", "v"},
+        {"cr", "crystal"},
+        {"dart", "dart"},
+        {"groovy", "groovy"},
+        {"f", "fortran"}, {"f90", "fortran"}, {"f95", "fortran"},
+        {"f03", "fortran"}, {"f08", "fortran"},
+        {"lisp", "commonlisp"}, {"cl", "commonlisp"},
+        {"lsp", "lumbda"},
+        {"cob", "cobol"}, {"cbl", "cobol"},
+        {"tcl", "tcl"},
+        {"awk", "awk"},
+        {"pro", "prolog"}, {"p", "prolog"},
+        {"4th", "forth"}, {"forth", "forth"}, {"fth", "forth"},
+        {"ps1", "powershell"},
+        {NULL, NULL}
+    };
+    for (int i = 0; map[i].ext; i++) {
+        if (strcmp(ext, map[i].ext) == 0) return map[i].lang;
+    }
 
     return NULL;
 }
@@ -1785,6 +1870,122 @@ static char* json_array_next(const char **cursor) {
     memcpy(s, p, n);
     s[n] = '\0';
     return s;
+}
+
+// GET /jobs returns a bare top-level JSON array ([{"job_id":...}, ...]);
+// older servers wrapped it as {"jobs": [...]}. Returns a pointer to the
+// list's opening '[' inside json, or NULL when the body has neither shape.
+const char* find_jobs_array(const char *json) {
+    const char *p = json_skip_ws(json);
+    if (!p) return NULL;
+    if (*p == '[') return p;
+    size_t n = 0;
+    const char *v = json_top_value(p, "jobs", &n);
+    return (v && n > 0 && *v == '[') ? v : NULL;
+}
+
+// Number of objects in the job list of a GET /jobs body (either shape);
+// -1 when no job list is present.
+int count_jobs_in_response(const char *json) {
+    const char *cursor = find_jobs_array(json);
+    if (!cursor) return -1;
+    int count = 0;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') count++;
+        free(elem);
+    }
+    return count;
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+// days_from_civil), so ISO timestamps convert without timegm().
+static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// Timestamp field as Unix seconds: accepts a JSON number or an ISO-8601
+// string ("2026-12-06T12:34:56Z", optional fraction and +HH:MM offset).
+// Returns 0 when absent, null, or unparseable.
+int64_t json_time_field(const char *json, const char *key) {
+    long long num = 0;
+    if (json_number_field(json, key, &num)) return (int64_t)num;
+    char *s = extract_json_string(json, key);
+    if (!s) return 0;
+    int Y, M, D, h = 0, mi = 0, sec = 0, used = 0;
+    int64_t out = 0;
+    if (sscanf(s, "%4d-%2d-%2d%n", &Y, &M, &D, &used) == 3 &&
+        M >= 1 && M <= 12 && D >= 1 && D <= 31) {
+        const char *t = s + used;
+        if (*t == 'T' || *t == ' ') {
+            int u2 = 0;
+            if (sscanf(t + 1, "%2d:%2d:%2d%n", &h, &mi, &sec, &u2) == 3) t += 1 + u2;
+        }
+        while (*t == '.' || isdigit((unsigned char)*t)) t++;
+        int64_t off = 0;
+        if (*t == '+' || *t == '-') {
+            int oh = 0, om = 0;
+            if (sscanf(t + 1, "%2d:%2d", &oh, &om) >= 1)
+                off = (*t == '+' ? 1 : -1) * (int64_t)(oh * 3600 + om * 60);
+        }
+        out = days_from_civil(Y, M, D) * 86400 + h * 3600 + mi * 60 + sec - off;
+    }
+    free(s);
+    return out;
+}
+
+// Print a GET /jobs body for `un jobs`: raw JSON with json_output, else a
+// table (or "No jobs found" for an empty list). Returns 0 on success, 1 when
+// the body holds no job list (reported on stderr, never as "No jobs found").
+int print_jobs_list(const char *body, int json_output) {
+    const char *arr = body ? find_jobs_array(body) : NULL;
+    if (json_output) {
+        const char *b = body ? body : "";
+        size_t n = strlen(b);
+        fputs(b, stdout);
+        if (n == 0 || b[n - 1] != '\n') putchar('\n');
+        return arr ? 0 : 1;
+    }
+    if (!arr) {
+        fprintf(stderr, "Error: Unexpected /jobs response: %s\n", body ? body : "(empty)");
+        return 1;
+    }
+    if (count_jobs_in_response(body) <= 0) {
+        printf("No jobs found\n");
+        return 0;
+    }
+    printf("%-38s %-12s %-14s %s\n", "JOB ID", "STATUS", "LANGUAGE", "CREATED");
+    printf("%-38s %-12s %-14s %s\n", "------", "------", "--------", "-------");
+    const char *cursor = arr;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') {
+            char *jid = extract_json_string(elem, "job_id");
+            if (!jid) jid = extract_json_string(elem, "id");
+            char *jstatus = extract_json_string(elem, "status");
+            char *jlang = extract_json_string(elem, "language");
+            char *created = extract_json_string(elem, "created_at");
+            if (created) {
+                printf("%-38s %-12s %-14s %s\n", jid ? jid : "?",
+                       jstatus ? jstatus : "?", jlang ? jlang : "?", created);
+            } else {
+                printf("%-38s %-12s %-14s %lld\n", jid ? jid : "?",
+                       jstatus ? jstatus : "?", jlang ? jlang : "?",
+                       (long long)json_time_field(elem, "created_at"));
+            }
+            free(jid);
+            free(jstatus);
+            free(jlang);
+            free(created);
+        }
+        free(elem);
+    }
+    return 0;
 }
 
 // A path segment (service id or name) safe to splice into both the request
@@ -9507,6 +9708,10 @@ const char *unsandbox_detect_language(const char *filename) {
     return detect_language_from_extension(filename);
 }
 
+const char *unsandbox_detect_language_from_shebang(const char *code) {
+    return detect_language_from_shebang(code);
+}
+
 char *unsandbox_hmac_sign(const char *secret_key, const char *message) {
     if (!secret_key || !message) return NULL;
     return hmac_sha256_hex(secret_key, strlen(secret_key), message, strlen(message));
@@ -10520,6 +10725,50 @@ int unsandbox_cancel_job(
     return 0;
 }
 
+// Parse a GET /jobs body into a job list. Accepts the bare array the API
+// returns ([...]) and the legacy {"jobs": [...]} wrapper. An empty array
+// yields count 0; a body with no job list is an error (NULL + last_error),
+// never a silent empty list.
+unsandbox_job_list_t *parse_job_list_json(const char *json) {
+    const char *arr = json ? find_jobs_array(json) : NULL;
+    if (!arr) {
+        set_last_error("Unexpected /jobs response: no job list");
+        return NULL;
+    }
+    unsandbox_job_list_t *list = calloc(1, sizeof(unsandbox_job_list_t));
+    if (!list) {
+        set_last_error("Out of memory");
+        return NULL;
+    }
+    int count = count_jobs_in_response(json);
+    if (count <= 0) return list;
+
+    list->jobs = calloc((size_t)count, sizeof(unsandbox_job_t));
+    if (!list->jobs) {
+        set_last_error("Out of memory");
+        free(list);
+        return NULL;
+    }
+
+    const char *cursor = arr;
+    char *elem;
+    while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') {
+            // Fields come from this element only, never a later job's.
+            unsandbox_job_t *j = &list->jobs[list->count++];
+            j->id = extract_json_string(elem, "job_id");
+            if (!j->id) j->id = extract_json_string(elem, "id");
+            j->language = extract_json_string(elem, "language");
+            j->status = extract_json_string(elem, "status");
+            j->created_at = json_time_field(elem, "created_at");
+            j->completed_at = json_time_field(elem, "completed_at");
+            j->error_message = extract_json_string(elem, "error");
+        }
+        free(elem);
+    }
+    return list;
+}
+
 unsandbox_job_list_t *unsandbox_list_jobs(
     const char *public_key, const char *secret_key) {
 
@@ -10570,43 +10819,7 @@ unsandbox_job_list_t *unsandbox_list_jobs(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "jobs");
-    unsandbox_job_list_t *list = calloc(1, sizeof(unsandbox_job_list_t));
-    if (!list) {
-        set_last_error("Out of memory");
-        free(response.data);
-        return NULL;
-    }
-
-    if (count > 0) {
-        list->jobs = calloc(count, sizeof(unsandbox_job_t));
-        if (!list->jobs) {
-            set_last_error("Out of memory");
-            free(list);
-            free(response.data);
-            return NULL;
-        }
-        list->count = count;
-
-        const char *jobs_start = strstr(response.data, "\"jobs\":[");
-        if (jobs_start) {
-            const char *pos = jobs_start + 8;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->jobs[i].id = extract_json_string(pos, "job_id");
-                list->jobs[i].language = extract_json_string(pos, "language");
-                list->jobs[i].status = extract_json_string(pos, "status");
-                list->jobs[i].created_at = extract_json_number(pos, "created_at");
-                list->jobs[i].completed_at = extract_json_number(pos, "completed_at");
-                list->jobs[i].error_message = extract_json_string(pos, "error");
-
-                pos = skip_json_object(pos);
-            }
-        }
-    }
-
+    unsandbox_job_list_t *list = parse_job_list_json(response.data);
     free(response.data);
     return list;
 }
@@ -13909,6 +14122,7 @@ int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "jobs") == 0) {
         const char *get_id = NULL;
         const char *cancel_id = NULL;
+        int json_output = 0;
 
         // Parse options
         for (int i = 2; i < argc; i++) {
@@ -13933,6 +14147,8 @@ int main(int argc, char *argv[]) {
                 cancel_id = argv[i];
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
                 // --list is default, no-op
+            } else if (strcmp(argv[i], "--json") == 0) {
+                json_output = 1;
             } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                 fprintf(stderr, "Usage: %s jobs [options]\n\n", argv[0]);
                 fprintf(stderr, "Commands:\n");
@@ -13940,6 +14156,7 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "  -l, --list         List all jobs\n");
                 fprintf(stderr, "  --get ID           Get job status and result\n");
                 fprintf(stderr, "  --cancel ID        Cancel a running job\n");
+                fprintf(stderr, "  --json             Print the raw JSON response (list)\n");
                 return 0;
             }
         }
@@ -14107,35 +14324,7 @@ int main(int argc, char *argv[]) {
                 free(resp.data);
                 ret = 1;
             } else {
-                int count = count_json_array_objects(resp.data, "jobs");
-                if (count <= 0) {
-                    printf("No jobs found\n");
-                } else {
-                    printf("%-38s %-12s %-14s %s\n", "JOB ID", "STATUS", "LANGUAGE", "CREATED");
-                    printf("%-38s %-12s %-14s %s\n", "------", "------", "--------", "-------");
-
-                    const char *jobs_start = strstr(resp.data, "\"jobs\":[");
-                    if (jobs_start) {
-                        const char *pos = jobs_start + 8;
-                        for (int i = 0; i < count && pos; i++) {
-                            pos = strchr(pos, '{');
-                            if (!pos) break;
-                            char *jid = extract_json_string(pos, "job_id");
-                            char *jstatus = extract_json_string(pos, "status");
-                            char *jlang = extract_json_string(pos, "language");
-                            int64_t created = extract_json_number(pos, "created_at");
-                            printf("%-38s %-12s %-14s %ld\n",
-                                jid ? jid : "?",
-                                jstatus ? jstatus : "?",
-                                jlang ? jlang : "?",
-                                (long)created);
-                            free(jid);
-                            free(jstatus);
-                            free(jlang);
-                            pos = skip_json_object(pos);
-                        }
-                    }
-                }
+                if (print_jobs_list(resp.data, json_output) != 0) ret = 1;
                 free(resp.data);
             }
         }

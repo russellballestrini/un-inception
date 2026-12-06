@@ -48,5 +48,6 @@ clients/c/un
 clients/c/examples/fibonacci
 clients/c/examples/hello_world
 clients/c/tests/test_library
+clients/c/tests/test_jobs_list
 build/
 .claude/

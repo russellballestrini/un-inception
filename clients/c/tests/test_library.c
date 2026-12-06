@@ -70,6 +70,46 @@ void test_detect_language(void) {
         {"app.kt", "kotlin"},
         {"lib.ex", "elixir"},
         {"main.hs", "haskell"},
+        /* Uniform coverage of all 44 API languages */
+        {"prog.lsp", "lumbda"},
+        {"prog.lisp", "commonlisp"},
+        {"prog.cl", "commonlisp"},
+        {"script.ps1", "powershell"},
+        {"mod.mjs", "javascript"},
+        {"mod.cjs", "javascript"},
+        {"HELLO.cbl", "cobol"},
+        {"hello.cob", "cobol"},
+        {"old.f", "fortran"},
+        {"new.f90", "fortran"},
+        {"new.f95", "fortran"},
+        {"new.f03", "fortran"},
+        {"new.f08", "fortran"},
+        {"script.fsx", "fsharp"},
+        {"prog.fs", "fsharp"},
+        {"prog.4th", "forth"},
+        {"prog.fth", "forth"},
+        {"run.bash", "bash"},
+        {"hello.raku", "raku"},
+        {"hello.p6", "raku"},
+        {"hello.pl6", "raku"},
+        {"core.clj", "clojure"},
+        {"app.cr", "crystal"},
+        {"build.groovy", "groovy"},
+        {"sum.awk", "awk"},
+        {"fib.jl", "julia"},
+        {"rules.pro", "prolog"},
+        {"main.dart", "dart"},
+        {"main.zig", "zig"},
+        {"main.nim", "nim"},
+        {"main.v", "v"},
+        {"app.d", "d"},
+        {"main.m", "objc"},
+        {"Main.cs", "csharp"},
+        {"main.ml", "ocaml"},
+        {"init.scm", "scheme"},
+        {"app.erl", "erlang"},
+        {"main.tcl", "tcl"},
+        {"plot.R", "r"},
         {NULL, NULL}
     };
 
@@ -105,6 +145,20 @@ void test_detect_language(void) {
         FAIL(msg);
     }
 
+    /* Unsupported languages are not detected */
+    const char *removed[] = {"App.scala", "main.swift", "main.rkt", "dir.d/run", NULL};
+    for (int i = 0; removed[i]; i++) {
+        const char *lang = unsandbox_detect_language(removed[i]);
+        char msg[120];
+        if (lang == NULL) {
+            snprintf(msg, sizeof(msg), "detect_language('%s') returns NULL", removed[i]);
+            PASS(msg);
+        } else {
+            snprintf(msg, sizeof(msg), "detect_language('%s') expected NULL, got '%s'", removed[i], lang);
+            FAIL(msg);
+        }
+    }
+
     /* Test no extension */
     const char *noext = unsandbox_detect_language("Makefile");
     if (noext == NULL) {
@@ -113,6 +167,117 @@ void test_detect_language(void) {
         char msg[100];
         snprintf(msg, sizeof(msg), "detect_language('Makefile') expected NULL, got '%s'", noext);
         FAIL(msg);
+    }
+}
+
+/* ============================================================================
+ * Test: unsandbox_detect_language_from_shebang()
+ * ============================================================================ */
+
+void test_detect_shebang(void) {
+    printf("\nTesting unsandbox_detect_language_from_shebang()...\n");
+
+    struct { const char *code; const char *expected; const char *label; } tests[] = {
+        /* Direct paths */
+        {"#!/usr/bin/python3\nprint(1)\n", "python", "direct python3"},
+        {"#!/bin/bash\necho hi\n", "bash", "direct bash"},
+        {"#!/bin/sh\necho hi\n", "bash", "direct sh"},
+        {"#! /usr/bin/perl -w\n", "perl", "space after #!, perl -w"},
+        {"#!/usr/local/bin/python3.12\n", "python", "versioned python3.12"},
+        {"#!/usr/bin/tclsh8.6\n", "tcl", "versioned tclsh8.6"},
+        {"#!/usr/bin/lua5.4\n", "lua", "versioned lua5.4"},
+        /* env style */
+        {"#!/usr/bin/env python3\n", "python", "env python3"},
+        {"#!/usr/bin/env python\r\nprint(1)\r\n", "python", "env python CRLF"},
+        {"#!/usr/bin/env node\n", "javascript", "env node"},
+        {"#!/usr/bin/env nodejs\n", "javascript", "env nodejs"},
+        {"#!/usr/bin/env -S deno run --allow-net\n", "deno", "env -S deno run"},
+        {"#!/usr/bin/env -Sdeno run\n", "deno", "env -Sdeno"},
+        {"#!/usr/bin/env tsx\n", "typescript", "env tsx"},
+        {"#!/usr/bin/env ts-node\n", "typescript", "env ts-node"},
+        {"#!/usr/bin/env lumbda\n", "lumbda", "env lumbda"},
+        {"#!/usr/bin/env lumbda-py\n", "lumbda", "env lumbda-py"},
+        {"#!/usr/bin/env lumbda-asm\n", "lumbda", "env lumbda-asm"},
+        {"#!/usr/bin/env pwsh\n", "powershell", "env pwsh"},
+        {"#!/usr/bin/env Rscript\n", "r", "env Rscript"},
+        {"#!/usr/bin/env escript\n", "erlang", "env escript"},
+        {"#!/usr/bin/env elixir\n", "elixir", "env elixir"},
+        {"#!/usr/bin/env ruby\n", "ruby", "env ruby"},
+        {"#!/usr/bin/env php\n", "php", "env php"},
+        {"#!/usr/bin/env lua\n", "lua", "env lua"},
+        {"#!/usr/bin/env bash\n", "bash", "env bash"},
+        {"#!/usr/bin/env guile\n", "scheme", "env guile"},
+        {"#!/usr/bin/env sbcl --script\n", "commonlisp", "env sbcl --script"},
+        {"#!/usr/bin/env clisp\n", "commonlisp", "env clisp"},
+        {"#!/usr/bin/env clojure\n", "clojure", "env clojure"},
+        {"#!/usr/bin/env bb\n", "clojure", "env bb"},
+        {"#!/usr/bin/env crystal\n", "crystal", "env crystal"},
+        {"#!/usr/bin/env groovy\n", "groovy", "env groovy"},
+        {"#!/usr/bin/awk -f\n", "awk", "direct awk -f"},
+        {"#!/usr/bin/env gawk -f\n", "awk", "env gawk -f"},
+        {"#!/usr/bin/env julia\n", "julia", "env julia"},
+        {"#!/usr/bin/env dart\n", "dart", "env dart"},
+        {"#!/usr/bin/env kotlin\n", "kotlin", "env kotlin"},
+        {"#!/usr/bin/env swipl\n", "prolog", "env swipl"},
+        {"#!/usr/bin/env gforth\n", "forth", "env gforth"},
+        {"#!/usr/bin/env ocaml\n", "ocaml", "env ocaml"},
+        {"#!/usr/bin/env runhaskell\n", "haskell", "env runhaskell"},
+        {"#!/usr/bin/env FOO=1 python3\n", "python", "env VAR=val python3"},
+        /* Most specific interpreter wins */
+        {"#!/usr/bin/env perl6\n", "raku", "env perl6 -> raku (not perl)"},
+        {"#!/usr/bin/perl6\n", "raku", "direct perl6 -> raku"},
+        {"#!/usr/bin/env raku\n", "raku", "env raku"},
+        {"#!/usr/bin/env perl\n", "perl", "env perl"},
+        {NULL, NULL, NULL}
+    };
+
+    for (int i = 0; tests[i].code; i++) {
+        const char *lang = unsandbox_detect_language_from_shebang(tests[i].code);
+        char msg[160];
+        if (lang && strcmp(lang, tests[i].expected) == 0) {
+            snprintf(msg, sizeof(msg), "shebang %s -> '%s'", tests[i].label, tests[i].expected);
+            PASS(msg);
+        } else {
+            snprintf(msg, sizeof(msg), "shebang %s expected '%s', got '%s'",
+                     tests[i].label, tests[i].expected, lang ? lang : "NULL");
+            FAIL(msg);
+        }
+    }
+
+    struct { const char *code; const char *label; } none[] = {
+        /* Line 1 only: interpreter names later in the file must not match */
+        {"print('hi')\n#!/usr/bin/python3\n", "shebang on line 2 ignored"},
+        {"#!/usr/bin/env\nnode\n", "env with no command on line 1"},
+        {"#!/bin/frobnicate\n# uses /usr/bin/python3 and /bin/bash\n", "unknown interpreter, names on line 2 ignored"},
+        {"#!/usr/bin/env xyz\r/usr/bin/python3\n", "CR ends line 1"},
+        {"# /usr/bin/python3\n", "comment without #!"},
+        /* Unsupported interpreters are not detected */
+        {"#!/usr/bin/env scala\n", "scala unsupported"},
+        {"#!/usr/bin/env swift\n", "swift unsupported"},
+        {"#!/usr/bin/env racket\n", "racket unsupported"},
+        /* No substring matching: "/shellcheck" is not sh, "/nodemon" is not node */
+        {"#!/usr/bin/shellcheck\n", "shellcheck is not sh"},
+        {"#!/usr/bin/env nodemon\n", "nodemon is not node"},
+        {"#!", "bare #!"},
+        {"", "empty code"},
+        {NULL, NULL}
+    };
+    for (int i = 0; none[i].label; i++) {
+        const char *lang = unsandbox_detect_language_from_shebang(none[i].code);
+        char msg[160];
+        if (lang == NULL) {
+            snprintf(msg, sizeof(msg), "shebang %s -> NULL", none[i].label);
+            PASS(msg);
+        } else {
+            snprintf(msg, sizeof(msg), "shebang %s expected NULL, got '%s'", none[i].label, lang);
+            FAIL(msg);
+        }
+    }
+
+    if (unsandbox_detect_language_from_shebang(NULL) == NULL) {
+        PASS("shebang NULL code -> NULL");
+    } else {
+        FAIL("shebang NULL code should return NULL");
     }
 }
 
@@ -269,6 +434,7 @@ int main(void) {
 
     test_version();
     test_detect_language();
+    test_detect_shebang();
     test_hmac_sign();
     test_memory();
 

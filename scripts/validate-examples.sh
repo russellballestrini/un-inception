@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across all supported languages (44) through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 # validate-examples.sh - Core script that FINDS and VALIDATES all SDK examples
@@ -129,34 +129,66 @@ debug() {
 }
 
 # Helper: Get language from file extension
+# Mirrors detect_language_from_extension() in clients/c/src/un.c so all 44
+# API languages are detected the same way everywhere.
 detect_language() {
     local file=$1
-    local ext="${file##*.}"
+    local base="${file##*/}"
+    [[ "$base" == *.* ]] || { echo ""; return; }
+    local ext="${base##*.}"
 
     case "$ext" in
-        py|python) echo "python" ;;
-        js|javascript) echo "javascript" ;;
-        go|golang) echo "go" ;;
-        rs|rust) echo "rust" ;;
-        java) echo "java" ;;
-        rb|ruby) echo "ruby" ;;
+        py) echo "python" ;;
+        js|mjs|cjs) echo "javascript" ;;
+        ts) echo "typescript" ;;
+        rb) echo "ruby" ;;
         php) echo "php" ;;
-        ts|typescript) echo "typescript" ;;
-        cpp|cc|c\+\+) echo "cpp" ;;
-        c) echo "c" ;;
+        pl|pm) echo "perl" ;;
+        raku|rakumod|p6|pl6) echo "raku" ;;
         sh|bash) echo "bash" ;;
-        pl|perl) echo "perl" ;;
+        r|R) echo "r" ;;
+        lua) echo "lua" ;;
+        go) echo "go" ;;
+        rs) echo "rust" ;;
+        c) echo "c" ;;
+        cpp|cc|cxx) echo "cpp" ;;
+        java) echo "java" ;;
+        kt|kts) echo "kotlin" ;;
+        m) echo "objc" ;;
+        cs) echo "csharp" ;;
+        fs|fsx) echo "fsharp" ;;
+        hs) echo "haskell" ;;
+        ml) echo "ocaml" ;;
+        clj) echo "clojure" ;;
+        scm|ss) echo "scheme" ;;
+        erl) echo "erlang" ;;
+        ex|exs) echo "elixir" ;;
+        jl) echo "julia" ;;
+        d) echo "d" ;;
+        nim) echo "nim" ;;
+        zig) echo "zig" ;;
+        v) echo "v" ;;
+        cr) echo "crystal" ;;
+        dart) echo "dart" ;;
+        groovy) echo "groovy" ;;
+        f|f90|f95|f03|f08) echo "fortran" ;;
+        lisp|cl) echo "commonlisp" ;;
+        lsp) echo "lumbda" ;;
+        cob|cbl) echo "cobol" ;;
+        tcl) echo "tcl" ;;
+        awk) echo "awk" ;;
+        pro|p) echo "prolog" ;;
+        4th|forth|fth) echo "forth" ;;
+        ps1) echo "powershell" ;;
         *) echo "" ;;
     esac
 }
 
 # Helper: Map language name to API parameter
+# detect_language already returns API names (the API calls C++ "cpp").
 get_api_language() {
     local lang=$1
-    case "$lang" in
-        cpp) echo "c++" ;;
-        *) echo "$lang" ;;
-    esac
+    echo "$lang"
 }
 
 # Helper: Extract expected output from file comments
