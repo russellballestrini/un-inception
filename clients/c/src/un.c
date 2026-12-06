@@ -100,6 +100,66 @@ void append_query_param(char *url, size_t cap, int *off, const char *key, const 
     url[*off] = '\0';
 }
 
+// ============================================================================
+// Curl safety defaults
+// ============================================================================
+// Every handle gets a bounded connect timeout, an overall transfer timeout,
+// and redirects disabled. Following a redirect would replay our HMAC
+// Authorization / X-Signature headers to whatever host the Location names.
+// Call sites that legitimately run long (SSE log streams, sync /execute with
+// a TTL, service execute with timeout_ms) override CURLOPT_TIMEOUT afterwards.
+#define UN_CURL_CONNECT_TIMEOUT_S 15L
+#define UN_CURL_API_TIMEOUT_S     300L   // standard API calls
+#define UN_CURL_LONG_TIMEOUT_S    900L   // create/snapshot/restore/clone/redeploy/uploads
+
+// Returns CURLE_OK when every option applied, else the first failing code.
+// timeout_s == 0 means "no overall timeout" (streaming); negative is clamped to 0.
+CURLcode apply_curl_defaults(CURL *curl, long timeout_s) {
+    if (!curl) return CURLE_BAD_FUNCTION_ARGUMENT;
+    if (timeout_s < 0) timeout_s = 0;
+    CURLcode rc;
+    if ((rc = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, UN_CURL_CONNECT_TIMEOUT_S)) != CURLE_OK) return rc;
+    if ((rc = curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s)) != CURLE_OK) return rc;
+    if ((rc = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L)) != CURLE_OK) return rc;
+    if ((rc = curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 0L)) != CURLE_OK) return rc;
+    return CURLE_OK;
+}
+
+// curl_easy_init() + apply_curl_defaults(). Returns NULL on init failure.
+CURL *un_curl_init(long timeout_s) {
+    CURL *curl = curl_easy_init();
+    if (curl) apply_curl_defaults(curl, timeout_s);
+    return curl;
+}
+
+// Parse a "Retry-After: <seconds>" header line (case-insensitive name).
+// Returns 1 and stores seconds (clamped to 86400) in *out on success; 0 if the
+// line is not a Retry-After header or carries a non-numeric (HTTP-date) value.
+int parse_retry_after_header(const char *line, size_t len, long *out) {
+    if (!line || !out || len < 12) return 0;
+    if (strncasecmp(line, "Retry-After:", 12) != 0) return 0;
+    size_t i = 12;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i >= len || !isdigit((unsigned char)line[i])) return 0;
+    long val = 0;
+    while (i < len && isdigit((unsigned char)line[i])) {
+        if (val <= 86400) val = val * 10 + (line[i] - '0');
+        i++;
+    }
+    if (val > 86400) val = 86400;
+    *out = val;
+    return 1;
+}
+
+// CURLOPT_HEADERFUNCTION that records Retry-After into a long (-1 = absent).
+static size_t retry_after_header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
+    size_t total = size * nitems;
+    long *ra = (long *)userdata;
+    long v;
+    if (ra && parse_retry_after_header(buffer, total, &v)) *ra = v;
+    return total;
+}
+
 static const char* api_execute_url(void) {
     static char *url = NULL;
     if (!url) {
@@ -1622,7 +1682,9 @@ static void print_upgrade_hint(const char *body) {
 }
 
 // Format and print structured HTTP error responses (especially 402, 409, 429, 503).
-static void print_http_error(long http_code, const char *body) {
+// retry_after_hdr: seconds from the Retry-After response header, or -1 if absent.
+// The header wins over a body "retry_after" field when both are present.
+void print_http_error_ex(long http_code, const char *body, long retry_after_hdr) {
     const char *b = body ? body : "";
     char *error = extract_json_string(b, "error");
     char *message = extract_json_string(b, "message");
@@ -1687,7 +1749,9 @@ static void print_http_error(long http_code, const char *body) {
             fprintf(stderr, "Error: Too many requests (HTTP 429). Please wait and try again.\n");
         }
         long long retry_after = 0;
-        if (json_number_field(b, "retry_after", &retry_after) && retry_after > 0) {
+        if (retry_after_hdr >= 0) {
+            fprintf(stderr, "  Retry after %ld seconds.\n", retry_after_hdr);
+        } else if (json_number_field(b, "retry_after", &retry_after) && retry_after > 0) {
             fprintf(stderr, "  Retry after %lld seconds.\n", retry_after);
         }
     } else if (http_code == 503) {
@@ -1698,6 +1762,7 @@ static void print_http_error(long http_code, const char *body) {
         } else {
             fprintf(stderr, "Error: Service temporarily unavailable (HTTP 503). Please try again shortly.\n");
         }
+        if (retry_after_hdr >= 0) fprintf(stderr, "  Retry after %ld seconds.\n", retry_after_hdr);
     } else {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (message && message[0]) {
@@ -1713,6 +1778,10 @@ static void print_http_error(long http_code, const char *body) {
 
     free(error);
     free(message);
+}
+
+static void print_http_error(long http_code, const char *body) {
+    print_http_error_ex(http_code, body, -1);
 }
 
 // ============================================================================
@@ -2020,7 +2089,7 @@ static int is_safe_path_segment(const char *s) {
 static long api_signed_json(const UnsandboxCredentials *creds, const char *method,
                             const char *path, const char *body, char **out) {
     *out = NULL;
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
 
     struct ResponseBuffer response = {0};
@@ -2365,7 +2434,7 @@ static size_t poll_header_callback(char *buffer, size_t size, size_t nitems, voi
 // Poll job status with exponential backoff and transient error resilience
 // Returns the final response JSON (caller must free), or NULL on error
 static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     char url[512];
@@ -2768,7 +2837,7 @@ struct SessionInfo {
 
 // Find session ID by container name (for reconnect by container name)
 static char* find_session_by_container(const UnsandboxCredentials *creds, const char *container_name) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -2858,7 +2927,7 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
     fprintf(stderr, "Terminating session %s...", session_id);
     fflush(stderr);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         free(session_id);
         return 1;
@@ -2929,7 +2998,7 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
 
 // Freeze a session
 static int freeze_session(const UnsandboxCredentials *creds, const char *session_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -2994,7 +3063,7 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
 
 // Unfreeze a session
 static int unfreeze_session(const UnsandboxCredentials *creds, const char *session_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -3051,7 +3120,7 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
 
 // Boost a session's resources (increase vCPU, memory is derived: vcpu * 2048MB)
 static int boost_session(const UnsandboxCredentials *creds, const char *session_id, int vcpu) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -3112,7 +3181,7 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
 
 // Remove boost from a session (return to base resources)
 static int unboost_session(const UnsandboxCredentials *creds, const char *session_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -3171,7 +3240,7 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
 // List active sessions
 __attribute__((unused))
 static int list_sessions(const UnsandboxCredentials *creds) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -3441,7 +3510,7 @@ static int list_languages_cli(const UnsandboxCredentials *creds, int json_output
     }
 
     // Cache miss or invalid - fetch from API
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -3531,7 +3600,7 @@ static int list_languages_cli(const UnsandboxCredentials *creds, int json_output
 // input_file_count: number of input files
 static struct SessionInfo create_session(const UnsandboxCredentials *creds, const char *network_mode, int audit, const char *shell, const char *multiplexer, int vcpu, struct InputFile *input_files, int input_file_count) {
     struct SessionInfo info = {NULL, NULL};
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return info;
 
     struct ResponseBuffer response = {0};
@@ -3585,6 +3654,9 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    long session_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &session_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
 
@@ -3640,6 +3712,13 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
             } else {
                 fprintf(stderr, "\n  \033[1;31mError:\033[0m %s\n", message ? message : error);
             }
+            long long body_ra = 0;
+            if (session_retry_after >= 0) {
+                fprintf(stderr, "  Retry after %ld seconds.\n", session_retry_after);
+            } else if (json_number_field(response.data, "retry_after", &body_ra) && body_ra > 0) {
+                fprintf(stderr, "  Retry after %lld seconds.\n", body_ra);
+            }
+            print_upgrade_hint(response.data);
         } else if (http_code == 401) {
             fprintf(stderr, "\n\n");
             fprintf(stderr, "  \033[1;31mAuthentication failed\033[0m\n\n");
@@ -3656,9 +3735,12 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
                 fprintf(stderr, "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY to valid keys.\n");
             }
             fprintf(stderr, "\n");
-        } else if (http_code == 402 || http_code == 409 || http_code == 503) {
+        } else if (http_code == 402 || http_code == 403 || http_code == 409 ||
+                   http_code == 429 || http_code == 503) {
+            // print_http_error_ex adds Retry-After and the buy-credit hint
+            // for 402/403/429.
             fprintf(stderr, "\n");
-            print_http_error(http_code, response.data);
+            print_http_error_ex(http_code, response.data, session_retry_after);
         } else if (error || message) {
             fprintf(stderr, "\n  \033[1;31mError:\033[0m %s\n", message ? message : error);
         } else {
@@ -3678,7 +3760,7 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
 // artifact_dir: directory to save artifacts (NULL for current dir)
 // container_name: used to postfix artifact filenames (e.g., bash_history-sandbox-abc123)
 static void terminate_session(const UnsandboxCredentials *creds, const char *session_id, int save_artifacts, const char *artifact_dir, int audit_history, const char *container_name) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return;
 
     struct ResponseBuffer response = {0};
@@ -4113,7 +4195,7 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 // Get bootstrap logs for a service
 // mode: 0 = tail (last 9000 lines), 1 = all logs
 static char* get_service_logs(const UnsandboxCredentials *creds, const char *service_id, int all_logs) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -4302,7 +4384,7 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
                            const char *source, int lines,
                            const char *since, const char *grep,
                            int json_output, const char *level) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -4479,7 +4561,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
     stream_last_recv_time = 0;
 
     while (!stream_interrupted) {
-        CURL *curl = curl_easy_init();
+        CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
         if (!curl) { sigaction(SIGINT, &old_sa, NULL); return 1; }
 
         // Fresh HMAC headers each connection (timestamps expire)
@@ -4579,7 +4661,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 // input_file_count: number of input files
 // golden_image: optional LXD image alias to use instead of default (for testing)
 static char* create_service(const UnsandboxCredentials *creds, const char *name, const char *ports, const char *domains, const char *bootstrap, const char *bootstrap_content, const char *network_mode, int vcpu, const char *service_type, struct InputFile *input_files, int input_file_count, const char *golden_image, int unfreeze_on_demand) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -4720,7 +4802,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
 // List all services
 __attribute__((unused))
 static int list_services(const UnsandboxCredentials *creds) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -4855,7 +4937,7 @@ static int list_services(const UnsandboxCredentials *creds) {
 // Get service info
 __attribute__((unused))
 static int get_service_info(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -4952,7 +5034,7 @@ static int get_service_info(const UnsandboxCredentials *creds, const char *servi
 
 // Freeze a service
 static int freeze_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5013,7 +5095,7 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
 // ghost reaper set aside, or one rebuilt from the container's own record.
 __attribute__((unused))
 static int adopt_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5066,7 +5148,7 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
 }
 
 static int unfreeze_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5152,7 +5234,7 @@ static int handle_sudo_challenge(const char *response_data,
     }
 
     // Retry the request with sudo headers
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         if (challenge_id) free(challenge_id);
         return 1;
@@ -5230,7 +5312,7 @@ static int handle_sudo_challenge(const char *response_data,
 
 // Destroy a service
 static int destroy_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5293,7 +5375,7 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
 
 // Lock a service to prevent deletion
 static int lock_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5353,7 +5435,7 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
 
 // Unlock a service to allow deletion
 static int unlock_service(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5422,7 +5504,7 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
 // domains: comma-separated domain list
 __attribute__((unused))
 static int update_service_domains(const UnsandboxCredentials *creds, const char *service_id, const char *action, const char *domains) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5504,6 +5586,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
 
     if (http_code == 403) {
         fprintf(stderr, "Error: Not authorized to modify this service\n");
+        print_upgrade_hint(response.data);  // custom domains may be plan-gated
         free(response.data);
         return 1;
     }
@@ -5536,7 +5619,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
 
 // Set unfreeze_on_demand for a service
 static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char *service_id, int enabled) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5600,7 +5683,7 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
 // Set show_freeze_page for a service (controls whether frozen services show payment page or JSON error)
 __attribute__((unused))
 static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *service_id, int enabled) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -5663,7 +5746,7 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
 
 // Resize a service (change vCPU/memory live)
 static int resize_service(const UnsandboxCredentials *creds, const char *service_id, int vcpu) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6051,7 +6134,7 @@ static int cron_clear(const UnsandboxCredentials *creds, const char *service_id,
 // Returns: 0 on success, 1 on error
 __attribute__((unused))
 static int service_env_status(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6152,7 +6235,7 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6231,7 +6314,7 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
 __attribute__((unused))
 static int service_env_export(const UnsandboxCredentials *creds, const char *service_id) {
     // HMAC auth proves ownership - no additional confirmation needed
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6308,7 +6391,7 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
 // Delete environment vault for a service (DELETE /services/:id/env)
 // Returns: 0 on success, 1 on error
 static int service_env_delete(const UnsandboxCredentials *creds, const char *service_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6402,7 +6485,7 @@ static char* read_env_stdin(void) {
 // Redeploy a service (re-run bootstrap script)
 // Bootstrap scripts should be idempotent for proper upgrade behavior
 static int redeploy_service(const UnsandboxCredentials *creds, const char *service_id, const char *bootstrap, struct InputFile *input_files, int input_file_count) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6527,7 +6610,7 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
 // Optional input_files: files to upload before executing (written to /tmp/input/)
 __attribute__((unused))
 static int execute_service(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms, struct InputFile *input_files, int input_file_count) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6637,7 +6720,7 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
 // Execute a command in a service and capture output (returns malloc'd string or NULL)
 __attribute__((unused))
 static char* execute_service_capture(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -6712,7 +6795,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
         usleep(500000);
         poll_count++;
 
-        curl = curl_easy_init();
+        curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
         if (!curl) {
             free(job_id);
             return NULL;
@@ -6777,7 +6860,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
 // List all snapshots
 __attribute__((unused))
 static int list_snapshots(const UnsandboxCredentials *creds) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6813,6 +6896,7 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
 
     if (http_code == 403) {
         fprintf(stderr, "Error: Snapshots not available for free tier\n");
+        print_upgrade_hint(response.data);
         free(response.data);
         return 1;
     }
@@ -6902,7 +6986,7 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
 // Get snapshot info
 __attribute__((unused))
 static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snapshot_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -6995,7 +7079,7 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
 
 // Delete a snapshot
 static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7059,7 +7143,7 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 
 // Lock a snapshot to prevent deletion
 static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7120,7 +7204,7 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
 
 // Unlock a snapshot to allow deletion
 static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7188,7 +7272,7 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 // Create snapshot of a session
 __attribute__((unused))
 static int create_session_snapshot(const UnsandboxCredentials *creds, const char *session_id, const char *name, int hot) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7252,6 +7336,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
     if (http_code == 403) {
         fprintf(stderr, " failed\n");
         fprintf(stderr, "Error: Snapshots not available for free tier\n");
+        print_upgrade_hint(response.data);
         free(response.data);
         return 1;
     }
@@ -7286,7 +7371,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
 // Create snapshot of a service
 __attribute__((unused))
 static int create_service_snapshot(const UnsandboxCredentials *creds, const char *service_id, const char *name, int hot) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7350,6 +7435,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
     if (http_code == 403) {
         fprintf(stderr, " failed\n");
         fprintf(stderr, "Error: Snapshots not available for free tier\n");
+        print_upgrade_hint(response.data);
         free(response.data);
         return 1;
     }
@@ -7383,7 +7469,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
 
 // Restore session from snapshot
 static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id, const char *type) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7452,7 +7538,7 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
 __attribute__((unused))
 static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id, const char *clone_type,
                          const char *name, const char *shell, const char *ports) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7523,6 +7609,7 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
     if (http_code == 403) {
         fprintf(stderr, " failed\n");
         fprintf(stderr, "Error: Snapshots not available for free tier\n");
+        print_upgrade_hint(response.data);
         free(response.data);
         return 1;
     }
@@ -7582,7 +7669,7 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -7654,7 +7741,7 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -7708,7 +7795,7 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -7756,7 +7843,7 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7815,7 +7902,7 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7873,7 +7960,7 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -7933,7 +8020,7 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -8008,7 +8095,7 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -8083,7 +8170,7 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -8158,7 +8245,7 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -8207,7 +8294,7 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -8283,7 +8370,7 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -8362,7 +8449,7 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return NULL;
 
     struct ResponseBuffer response = {0};
@@ -8635,7 +8722,7 @@ static int key_free_bootstrap(const char *email) {
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) { free(body); return 1; }
     struct ResponseBuffer response = {0};
     if (!response_buffer_init(&response)) {
@@ -8742,7 +8829,7 @@ out:
 // the response body (caller frees).
 static long portal_json_request(const char *url, const char *body, char **out) {
     *out = NULL;
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
     struct ResponseBuffer response = {0};
     if (!response_buffer_init(&response)) {
@@ -9004,7 +9091,7 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
                                const char *challenge, char **body) {
     const char *path = "/keys/self/rotate-secret";
     *body = NULL;
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
 
     struct ResponseBuffer response = {0};
@@ -9277,7 +9364,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         return 1;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
     struct ResponseBuffer response = {0};
@@ -9759,7 +9846,7 @@ char *unsandbox_hmac_sign(const char *secret_key, const char *message) {
 }
 
 int unsandbox_health_check(void) {
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return -1;
 
     char health_url[600];
@@ -10217,7 +10304,7 @@ char *unsandbox_logs_fetch(
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) { set_last_error("No credentials"); return NULL; }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) { free_credentials(creds); set_last_error("curl init failed"); return NULL; }
 
     struct ResponseBuffer response = {0};
@@ -10323,7 +10410,7 @@ int unsandbox_logs_stream(
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) { set_last_error("No credentials"); return 1; }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) { free_credentials(creds); set_last_error("curl init failed"); return 1; }
 
     char path[256];
@@ -10425,7 +10512,7 @@ unsandbox_result_t *unsandbox_execute(
     }
 
     // Initialize curl
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free(json_payload);
@@ -10527,7 +10614,7 @@ char *unsandbox_execute_async(
         return NULL;
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free(json_payload);
@@ -10635,7 +10722,7 @@ unsandbox_job_t *unsandbox_get_job(
     char url[256];
     snprintf(url, sizeof(url), "%s/jobs/%s", API_BASE, job_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -10713,7 +10800,7 @@ int unsandbox_cancel_job(
     char url[256];
     snprintf(url, sizeof(url), "%s/jobs/%s", API_BASE, job_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -10822,7 +10909,7 @@ unsandbox_job_list_t *unsandbox_list_jobs(
     char url[256];
     snprintf(url, sizeof(url), "%s/jobs", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -10877,7 +10964,7 @@ unsandbox_languages_t *unsandbox_get_languages(
     char url[256];
     snprintf(url, sizeof(url), "%s/languages", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -10998,7 +11085,7 @@ unsandbox_session_list_t *unsandbox_session_list(
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11096,7 +11183,7 @@ unsandbox_session_t *unsandbox_session_get(
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions/%s", API_BASE, session_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11190,7 +11277,7 @@ unsandbox_session_t *unsandbox_session_create(
     char url[256];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11288,7 +11375,7 @@ unsandbox_result_t *unsandbox_session_execute(
     char path[128];
     snprintf(path, sizeof(path), "/sessions/%s/execute", session_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free(payload);
@@ -11368,7 +11455,7 @@ unsandbox_service_list_t *unsandbox_service_list(
     char url[256];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11471,7 +11558,7 @@ unsandbox_service_t *unsandbox_service_get(
     char url[256];
     snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11588,7 +11675,7 @@ unsandbox_result_t *unsandbox_service_execute(
     char path[128];
     snprintf(path, sizeof(path), "/services/%s/execute", service_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free(payload);
@@ -11672,7 +11759,7 @@ char *unsandbox_service_env_get(
     char url[256];
     snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11735,7 +11822,7 @@ char *unsandbox_service_env_export(
     char url[256];
     snprintf(url, sizeof(url), "%s/services/%s/env/export", API_BASE, service_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11801,7 +11888,7 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
     char url[256];
     snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11900,7 +11987,7 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
     char url[256];
     snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -11998,7 +12085,7 @@ char *unsandbox_snapshot_session(
     snprintf(url, sizeof(url), "%s/sessions/%s/snapshot", API_BASE, session_id);
     snprintf(path, sizeof(path), "/sessions/%s/snapshot", session_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -12084,7 +12171,7 @@ char *unsandbox_snapshot_service(
     snprintf(url, sizeof(url), "%s/services/%s/snapshot", API_BASE, service_id);
     snprintf(path, sizeof(path), "/services/%s/snapshot", service_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -12180,7 +12267,7 @@ char *unsandbox_snapshot_clone(
     snprintf(url, sizeof(url), "%s/snapshots/%s/clone", API_BASE, snapshot_id);
     snprintf(path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -12258,7 +12345,7 @@ unsandbox_image_list_t *unsandbox_image_list(
         snprintf(path, sizeof(path), "/images");
     }
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -12359,7 +12446,7 @@ unsandbox_image_t *unsandbox_image_get(
     char url[256];
     snprintf(url, sizeof(url), "%s/images/%s", API_BASE, image_id);
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         set_last_error("Failed to initialize curl");
         free_credentials(creds);
@@ -14221,7 +14308,7 @@ int main(int argc, char *argv[]) {
             snprintf(path, sizeof(path), "/jobs/%s", cancel_id);
             snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
-            CURL *curl = curl_easy_init();
+            CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
             struct ResponseBuffer resp = {0};
@@ -14264,7 +14351,7 @@ int main(int argc, char *argv[]) {
             snprintf(path, sizeof(path), "/jobs/%s", get_id);
             snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
-            CURL *curl = curl_easy_init();
+            CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
             struct ResponseBuffer resp = {0};
@@ -14282,6 +14369,9 @@ int main(int argc, char *argv[]) {
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
+            long jobs_retry_after = -1;
+            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+            curl_easy_setopt(curl, CURLOPT_HEADERDATA, &jobs_retry_after);
 
             CURLcode cres = curl_easy_perform(curl);
             long hcode = 0;
@@ -14290,7 +14380,12 @@ int main(int argc, char *argv[]) {
             curl_easy_cleanup(curl);
 
             if (cres != CURLE_OK || hcode != 200) {
-                fprintf(stderr, "Error: Failed to get job %s (HTTP %ld)\n", get_id, hcode);
+                if (cres != CURLE_OK) {
+                    fprintf(stderr, "Error: Failed to get job %s: %s\n", get_id, curl_easy_strerror(cres));
+                } else {
+                    fprintf(stderr, "Error: Failed to get job %s\n", get_id);
+                    print_http_error_ex(hcode, resp.data, jobs_retry_after);
+                }
                 free(resp.data);
                 ret = 1;
             } else {
@@ -14335,7 +14430,7 @@ int main(int argc, char *argv[]) {
             char url[256];
             snprintf(url, sizeof(url), "%s/jobs", API_BASE);
 
-            CURL *curl = curl_easy_init();
+            CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
             if (!curl) { ret = 1; goto jobs_cleanup; }
 
             struct ResponseBuffer resp = {0};
@@ -14353,6 +14448,9 @@ int main(int argc, char *argv[]) {
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
+            long jobs_retry_after = -1;
+            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+            curl_easy_setopt(curl, CURLOPT_HEADERDATA, &jobs_retry_after);
 
             CURLcode cres = curl_easy_perform(curl);
             long hcode = 0;
@@ -14361,7 +14459,12 @@ int main(int argc, char *argv[]) {
             curl_easy_cleanup(curl);
 
             if (cres != CURLE_OK || hcode != 200) {
-                fprintf(stderr, "Error: Failed to list jobs (HTTP %ld)\n", hcode);
+                if (cres != CURLE_OK) {
+                    fprintf(stderr, "Error: Failed to list jobs: %s\n", curl_easy_strerror(cres));
+                } else {
+                    fprintf(stderr, "Error: Failed to list jobs\n");
+                    print_http_error_ex(hcode, resp.data, jobs_retry_after);
+                }
                 free(resp.data);
                 ret = 1;
             } else {
@@ -14982,7 +15085,7 @@ jobs_cleanup:
 
     // Initialize libcurl
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    CURL *curl = curl_easy_init();
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
         fprintf(stderr, "Error: failed to initialize curl\n");
         free(json_payload);
@@ -15013,6 +15116,9 @@ jobs_cleanup:
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
+    long exec_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &exec_retry_after);
 
     // Set timeout based on TTL (or default to 120 seconds)
     long curl_timeout = (ttl > 0) ? (ttl + 30) : 120;  // Add 30s buffer
@@ -15036,7 +15142,7 @@ jobs_cleanup:
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
     if (http_code != 200) {
-        print_http_error(http_code, response.data);
+        print_http_error_ex(http_code, response.data, exec_retry_after);
         curl_easy_cleanup(curl);
         curl_slist_free_all(headers);
         free(json_payload);
