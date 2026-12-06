@@ -106,8 +106,9 @@ except Exception as e:
         print("Executing file operations in sandbox...")
         result = execute_code("python", code, public_key, secret_key)
 
-        # Check for errors
-        if result.get("status") == "completed":
+        # Check for errors (sync /execute returns exit_code without status)
+        status = result.get("status")
+        if status == "completed" or (status is None and result.get("exit_code") == 0):
             print("\n=== STDOUT ===")
             print(result.get("stdout", ""))
             if result.get("stderr"):

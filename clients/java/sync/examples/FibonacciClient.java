@@ -49,10 +49,13 @@ public class FibonacciClient {
             System.out.println("Calculating fibonacci(10)...");
             Map<String, Object> result = Un.executeCode("python", code, publicKey, secretKey);
 
-            // Check for errors
+            // Check for errors (sync /execute returns exit_code without status)
             String status = (String) result.get("status");
-            if ("completed".equals(status)) {
-                System.out.println("Result status: " + status);
+            Object exitCode = result.get("exit_code");
+            boolean ok = "completed".equals(status) ||
+                (status == null && exitCode instanceof Number && ((Number) exitCode).intValue() == 0);
+            if (ok) {
+                System.out.println("Result status: " + (status != null ? status : "completed"));
                 String stdout = (String) result.get("stdout");
                 if (stdout != null) {
                     System.out.println("Output: " + stdout.trim());

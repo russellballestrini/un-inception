@@ -61,9 +61,12 @@ public class HttpRequestClient {
             System.out.println("Executing HTTP request in sandbox...");
             Map<String, Object> result = Un.executeCode("python", code, publicKey, secretKey);
 
-            // Check for errors
+            // Check for errors (sync /execute returns exit_code without status)
             String status = (String) result.get("status");
-            if ("completed".equals(status)) {
+            Object exitCode = result.get("exit_code");
+            boolean ok = "completed".equals(status) ||
+                (status == null && exitCode instanceof Number && ((Number) exitCode).intValue() == 0);
+            if (ok) {
                 System.out.println("\n=== STDOUT ===");
                 String stdout = (String) result.get("stdout");
                 if (stdout != null) {

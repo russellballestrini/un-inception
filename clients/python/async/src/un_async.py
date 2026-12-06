@@ -634,6 +634,8 @@ async def list_jobs(
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     response = await _make_request("GET", "/jobs", public_key, secret_key)
+    if isinstance(response, list):
+        return response
     return response.get("jobs", [])
 
 
