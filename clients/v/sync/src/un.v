@@ -76,20 +76,71 @@ fn resolve_portal_base() string {
 fn detect_language(filename string) !string {
 	ext := os.file_ext(filename)
 	lang_map := {
-		'.py':  'python'
-		'.js':  'javascript'
-		'.ts':  'typescript'
-		'.go':  'go'
-		'.rs':  'rust'
-		'.c':   'c'
-		'.cpp': 'cpp'
-		'.d':   'd'
-		'.zig': 'zig'
-		'.nim': 'nim'
-		'.v':   'v'
-		'.rb':  'ruby'
-		'.php': 'php'
-		'.sh':  'bash'
+		'.py':      'python'
+		'.js':      'javascript'
+		'.mjs':     'javascript'
+		'.cjs':     'javascript'
+		'.ts':      'typescript'
+		'.rb':      'ruby'
+		'.php':     'php'
+		'.pl':      'perl'
+		'.pm':      'perl'
+		'.raku':    'raku'
+		'.rakumod': 'raku'
+		'.p6':      'raku'
+		'.pl6':     'raku'
+		'.sh':      'bash'
+		'.bash':    'bash'
+		'.r':       'r'
+		'.R':       'r'
+		'.lua':     'lua'
+		'.go':      'go'
+		'.rs':      'rust'
+		'.c':       'c'
+		'.cpp':     'cpp'
+		'.cc':      'cpp'
+		'.cxx':     'cpp'
+		'.java':    'java'
+		'.kt':      'kotlin'
+		'.kts':     'kotlin'
+		'.m':       'objc'
+		'.cs':      'csharp'
+		'.fs':      'fsharp'
+		'.fsx':     'fsharp'
+		'.hs':      'haskell'
+		'.ml':      'ocaml'
+		'.clj':     'clojure'
+		'.scm':     'scheme'
+		'.ss':      'scheme'
+		'.erl':     'erlang'
+		'.ex':      'elixir'
+		'.exs':     'elixir'
+		'.jl':      'julia'
+		'.d':       'd'
+		'.nim':     'nim'
+		'.zig':     'zig'
+		'.v':       'v'
+		'.cr':      'crystal'
+		'.dart':    'dart'
+		'.groovy':  'groovy'
+		'.f':       'fortran'
+		'.f90':     'fortran'
+		'.f95':     'fortran'
+		'.f03':     'fortran'
+		'.f08':     'fortran'
+		'.lisp':    'commonlisp'
+		'.cl':      'commonlisp'
+		'.lsp':     'lumbda'
+		'.cob':     'cobol'
+		'.cbl':     'cobol'
+		'.tcl':     'tcl'
+		'.awk':     'awk'
+		'.pro':     'prolog'
+		'.p':       'prolog'
+		'.4th':     'forth'
+		'.forth':   'forth'
+		'.fth':     'forth'
+		'.ps1':     'powershell'
 	}
 
 	if lang := lang_map[ext] {
@@ -149,8 +200,71 @@ fn signed_shell_prefix(method string, path string, body string, secret_key strin
 	return 'TIMESTAMP=${ts}; SIGNATURE=${sig}; '
 }
 
+// Every exec_curl / exec_curl_body call appends -w so our status code arrives
+// on the last output line; 402/429 are reported and exit non-zero. No -L is
+// ever passed: redirects are not followed, so HMAC headers cannot leak.
+const curl_status_suffix = " -w '\\n%{http_code}'"
+
+fn split_curl_status(output string) (string, int) {
+	idx := output.last_index('\n') or { return output, 0 }
+	return output[..idx], output[idx + 1..].trim_space().int()
+}
+
+// Print 402 (payment) / 429 (rate limit) errors like our C print_http_error.
+// Returns true when status was 402 or 429.
+fn print_payment_rate_error(status int, body string) bool {
+	if status != 402 && status != 429 {
+		return false
+	}
+	// Tolerate pretty-printed JSON ("key": value) in the field helpers.
+	j := body.replace('": ', '":')
+	err_code := extract_json_string(j, 'error')
+	message := extract_json_string(j, 'message')
+	detail := if message != '' { message } else { err_code }
+	mut buy_url := extract_json_string(j, 'buy_credit_url')
+	if buy_url == '' {
+		buy_url = extract_json_string(j, 'card_url') // nested fund.card_url
+	}
+	if buy_url == '' {
+		buy_url = extract_json_string(j, 'topup_url')
+	}
+	if status == 402 {
+		if err_code == 'out_of_credit' {
+			eprintln('Error: Out of credit (HTTP 402)')
+		} else if err_code == 'deep_freeze' {
+			eprintln('Error: Account in deep freeze (HTTP 402)')
+		} else {
+			eprintln('Error: Payment required (HTTP 402)')
+		}
+		if detail != '' {
+			eprintln('  ${detail}')
+		}
+	} else {
+		if detail != '' {
+			eprintln('Error: Rate limit exceeded (HTTP 429): ${detail}')
+		} else {
+			eprintln('Error: Too many requests (HTTP 429). Please wait and try again.')
+		}
+		mut retry := extract_json_bare(j, 'retry_after_s').int()
+		if retry <= 0 {
+			retry = extract_json_bare(j, 'retry_after').int()
+		}
+		if retry > 0 {
+			eprintln('  Retry after ${retry} seconds.')
+		}
+	}
+	if buy_url != '' {
+		eprintln('  Buy credit: ${buy_url}')
+	}
+	return true
+}
+
 fn exec_curl(cmd string) string {
-	return check_curl_output(os.execute(cmd).output)
+	body, status := split_curl_status(os.execute(cmd + curl_status_suffix).output)
+	if print_payment_rate_error(status, body) {
+		exit(1)
+	}
+	return check_curl_output(body)
 }
 
 fn check_curl_output(output string) string {
@@ -198,7 +312,11 @@ fn curl_body(cmd string, body string) os.Result {
 }
 
 fn exec_curl_body(cmd string, body string) string {
-	return check_curl_output(curl_body(cmd, body).output)
+	resp_body, status := split_curl_status(curl_body(cmd + curl_status_suffix, body).output)
+	if print_payment_rate_error(status, resp_body) {
+		exit(1)
+	}
+	return check_curl_output(resp_body)
 }
 
 fn extract_json_string(json string, key string) string {
@@ -290,6 +408,9 @@ fn exec_curl_delete_with_sudo(endpoint string, public_key string, secret_key str
 	response_body := if lines.len > 1 { lines[..lines.len - 1].join('\n') } else { '' }
 
 	status := status_line.int()
+	if print_payment_rate_error(status, response_body) {
+		exit(1)
+	}
 	if status == 428 {
 		if handle_sudo_challenge(response_body, 'DELETE', endpoint, '', public_key, secret_key) {
 			return 200
@@ -315,6 +436,9 @@ fn exec_curl_post_with_sudo(endpoint string, body string, public_key string, sec
 	response_body := if lines.len > 1 { lines[..lines.len - 1].join('\n') } else { '' }
 
 	status := status_line.int()
+	if print_payment_rate_error(status, response_body) {
+		exit(1)
+	}
 	if status == 428 {
 		if handle_sudo_challenge(response_body, 'POST', endpoint, body, public_key, secret_key) {
 			return 200
@@ -358,7 +482,11 @@ fn build_env_content(envs []string, env_file string) string {
 fn exec_curl_put(endpoint string, body string, public_key string, secret_key string) bool {
 	sig_prefix := signed_shell_prefix('PUT', endpoint, body, secret_key)
 	cmd := "${sig_prefix}curl -s -X PUT '${api_base}${endpoint}' -H 'Content-Type: text/plain' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
-	result := curl_body(cmd, body)
+	result := curl_body(cmd + curl_status_suffix, body)
+	resp_body, status := split_curl_status(result.output)
+	if print_payment_rate_error(status, resp_body) {
+		exit(1)
+	}
 	return result.exit_code == 0
 }
 
@@ -453,6 +581,9 @@ fn cmd_key(buy_credit bool, api_key string) {
 	code := res.output[nl + 1..].trim_space()
 	// Tolerate pretty-printed JSON ("key": value) in the field helpers.
 	result := res.output[..nl].replace('": ', '":')
+	if print_payment_rate_error(code.int(), result) {
+		exit(1)
+	}
 
 	mut state := 'invalid'
 	mut reason := ''
@@ -1073,9 +1204,10 @@ fn logs_fetch_raw(source string, lines int, since string, grep string, level str
 	header.add_custom('X-Signature', sig) or {}
 	header.add_custom('User-Agent', 'un-cli/2.0') or {}
 	resp := http.fetch(http.FetchConfig{
-		url:    url
-		method: .get
-		header: header
+		url:            url
+		method:         .get
+		header:         header
+		allow_redirect: false // never follow: HMAC headers must not leak cross-origin
 	}) or { return 0, '${err}' }
 	return resp.status_code, resp.body
 }
@@ -1846,10 +1978,11 @@ fn post_rotate_secret(pub_key string, secret_key string, otp string, challenge s
 		header.add_custom('X-Sudo-Challenge', challenge) or {}
 	}
 	resp := http.fetch(http.FetchConfig{
-		url:    '${api_base}${path}'
-		method: .post
-		header: header
-		data:   body
+		url:            '${api_base}${path}'
+		method:         .post
+		header:         header
+		data:           body
+		allow_redirect: false // never follow: HMAC headers must not leak cross-origin
 	}) or {
 		eprintln('Error: ${err}')
 		exit(4)

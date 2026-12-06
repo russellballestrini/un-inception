@@ -140,6 +140,36 @@
            & "} | $S | cut -c1-64 | sed ""s/../0x& /g""); x=; "
            & "for c in $ih; do x=""$x\\$((c>>6))$((c>>3&7))$((c&7))""; "
            & "done; { printf ""$op""; printf ""$x""; } | $S | cut -c1-64".
+      *> HTTP 402/429 reporter (POSIX sh, mirrors C print_http_error).
+      *> Usage: printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ CODE [HDRFILE]
+      *> Reads the JSON body on stdin. For 402/429 it prints the formatted
+      *> error to stderr and exits 1; for any other code it exits 0.
+      *> HDRFILE (optional, from curl -D) supplies the Retry-After header.
+       01  WS-PAYERR-SH        PIC X(1536)
+           VALUE "b=$(cat); case ""$1"" in 402|429) ;; *) exit 0;; esac; "
+           & "J() { printf %s ""$b"" | jq -r ""$1"" 2>/dev/null; }; "
+           & "m=$(J '.message // .error // empty'); "
+           & "u=$(J '.buy_credit_url // .fund.card_url? // .topup_url "
+           & "// empty'); "
+           & "if [ ""$1"" = 402 ]; then "
+           & "case $(J '.error // empty') in "
+           & "out_of_credit) t='Out of credit';; "
+           & "deep_freeze) t='Account in deep freeze';; "
+           & "*) t='Payment required';; esac; "
+           & "echo ""Error: $t (HTTP 402)"" >&2; "
+           & "[ -z ""$m"" ] || echo ""  $m"" >&2; "
+           & "else if [ -n ""$m"" ]; then "
+           & "echo ""Error: Rate limit exceeded (HTTP 429): $m"" >&2; "
+           & "else echo 'Error: Too many requests (HTTP 429). "
+           & "Please wait and try again.' >&2; fi; r=; "
+           & "[ -n ""$2"" ] && [ -f ""$2"" ] && r=$(tr -d '\r' < ""$2"" | "
+           & "sed -n 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:"
+           & "[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' | tail -n 1); "
+           & "[ -n ""$r"" ] || r=$(J '(.retry_after_s // .retry_after "
+           & "// 0) | tonumber? // 0 | floor'); "
+           & "[ ""${r:-0}"" -gt 0 ] 2>/dev/null && "
+           & "echo ""  Retry after $r seconds."" >&2; fi; "
+           & "[ -z ""$u"" ] || echo ""  Buy credit: $u"" >&2; exit 1".
 
        PROCEDURE DIVISION.
        MAIN-PROCEDURE.
@@ -331,6 +361,8 @@
            DISPLAY WS-SECRET-KEY UPON ENVIRONMENT-VALUE.
            DISPLAY "UNSB_HMAC" UPON ENVIRONMENT-NAME.
            DISPLAY WS-HMAC-SH UPON ENVIRONMENT-VALUE.
+           DISPLAY "UNSB_PAYERR" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-PAYERR-SH UPON ENVIRONMENT-VALUE.
 
            IF WS-PUBLIC-KEY = SPACES
                DISPLAY "Error: Could not resolve credentials"
@@ -509,23 +541,71 @@
                MOVE WS-FILENAME(WS-DOT-POS:WS-I) TO WS-EXTENSION
 
                EVALUATE WS-EXTENSION
-                   WHEN ".jl"     MOVE "julia"      TO WS-LANGUAGE
-                   WHEN ".r"      MOVE "r"          TO WS-LANGUAGE
-                   WHEN ".cr"     MOVE "crystal"    TO WS-LANGUAGE
-                   WHEN ".f90"    MOVE "fortran"    TO WS-LANGUAGE
-                   WHEN ".cob"    MOVE "cobol"      TO WS-LANGUAGE
-                   WHEN ".pro"    MOVE "prolog"     TO WS-LANGUAGE
-                   WHEN ".forth"  MOVE "forth"      TO WS-LANGUAGE
-                   WHEN ".4th"    MOVE "forth"      TO WS-LANGUAGE
-                   WHEN ".py"     MOVE "python"     TO WS-LANGUAGE
-                   WHEN ".js"     MOVE "javascript" TO WS-LANGUAGE
-                   WHEN ".rb"     MOVE "ruby"       TO WS-LANGUAGE
-                   WHEN ".go"     MOVE "go"         TO WS-LANGUAGE
-                   WHEN ".rs"     MOVE "rust"       TO WS-LANGUAGE
-                   WHEN ".c"      MOVE "c"          TO WS-LANGUAGE
-                   WHEN ".cpp"    MOVE "cpp"        TO WS-LANGUAGE
-                   WHEN ".java"   MOVE "java"       TO WS-LANGUAGE
-                   WHEN ".sh"     MOVE "bash"       TO WS-LANGUAGE
+                   WHEN ".py"      MOVE "python"     TO WS-LANGUAGE
+                   WHEN ".js"      MOVE "javascript" TO WS-LANGUAGE
+                   WHEN ".mjs"     MOVE "javascript" TO WS-LANGUAGE
+                   WHEN ".cjs"     MOVE "javascript" TO WS-LANGUAGE
+                   WHEN ".ts"      MOVE "typescript" TO WS-LANGUAGE
+                   WHEN ".rb"      MOVE "ruby"       TO WS-LANGUAGE
+                   WHEN ".php"     MOVE "php"        TO WS-LANGUAGE
+                   WHEN ".pl"      MOVE "perl"       TO WS-LANGUAGE
+                   WHEN ".pm"      MOVE "perl"       TO WS-LANGUAGE
+                   WHEN ".raku"    MOVE "raku"       TO WS-LANGUAGE
+                   WHEN ".rakumod" MOVE "raku"       TO WS-LANGUAGE
+                   WHEN ".p6"      MOVE "raku"       TO WS-LANGUAGE
+                   WHEN ".pl6"     MOVE "raku"       TO WS-LANGUAGE
+                   WHEN ".sh"      MOVE "bash"       TO WS-LANGUAGE
+                   WHEN ".bash"    MOVE "bash"       TO WS-LANGUAGE
+                   WHEN ".r"       MOVE "r"          TO WS-LANGUAGE
+                   WHEN ".R"       MOVE "r"          TO WS-LANGUAGE
+                   WHEN ".lua"     MOVE "lua"        TO WS-LANGUAGE
+                   WHEN ".go"      MOVE "go"         TO WS-LANGUAGE
+                   WHEN ".rs"      MOVE "rust"       TO WS-LANGUAGE
+                   WHEN ".c"       MOVE "c"          TO WS-LANGUAGE
+                   WHEN ".cpp"     MOVE "cpp"        TO WS-LANGUAGE
+                   WHEN ".cc"      MOVE "cpp"        TO WS-LANGUAGE
+                   WHEN ".cxx"     MOVE "cpp"        TO WS-LANGUAGE
+                   WHEN ".java"    MOVE "java"       TO WS-LANGUAGE
+                   WHEN ".kt"      MOVE "kotlin"     TO WS-LANGUAGE
+                   WHEN ".kts"     MOVE "kotlin"     TO WS-LANGUAGE
+                   WHEN ".m"       MOVE "objc"       TO WS-LANGUAGE
+                   WHEN ".cs"      MOVE "csharp"     TO WS-LANGUAGE
+                   WHEN ".fs"      MOVE "fsharp"     TO WS-LANGUAGE
+                   WHEN ".fsx"     MOVE "fsharp"     TO WS-LANGUAGE
+                   WHEN ".hs"      MOVE "haskell"    TO WS-LANGUAGE
+                   WHEN ".ml"      MOVE "ocaml"      TO WS-LANGUAGE
+                   WHEN ".clj"     MOVE "clojure"    TO WS-LANGUAGE
+                   WHEN ".scm"     MOVE "scheme"     TO WS-LANGUAGE
+                   WHEN ".ss"      MOVE "scheme"     TO WS-LANGUAGE
+                   WHEN ".erl"     MOVE "erlang"     TO WS-LANGUAGE
+                   WHEN ".ex"      MOVE "elixir"     TO WS-LANGUAGE
+                   WHEN ".exs"     MOVE "elixir"     TO WS-LANGUAGE
+                   WHEN ".jl"      MOVE "julia"      TO WS-LANGUAGE
+                   WHEN ".d"       MOVE "d"          TO WS-LANGUAGE
+                   WHEN ".nim"     MOVE "nim"        TO WS-LANGUAGE
+                   WHEN ".zig"     MOVE "zig"        TO WS-LANGUAGE
+                   WHEN ".v"       MOVE "v"          TO WS-LANGUAGE
+                   WHEN ".cr"      MOVE "crystal"    TO WS-LANGUAGE
+                   WHEN ".dart"    MOVE "dart"       TO WS-LANGUAGE
+                   WHEN ".groovy"  MOVE "groovy"     TO WS-LANGUAGE
+                   WHEN ".f"       MOVE "fortran"    TO WS-LANGUAGE
+                   WHEN ".f90"     MOVE "fortran"    TO WS-LANGUAGE
+                   WHEN ".f95"     MOVE "fortran"    TO WS-LANGUAGE
+                   WHEN ".f03"     MOVE "fortran"    TO WS-LANGUAGE
+                   WHEN ".f08"     MOVE "fortran"    TO WS-LANGUAGE
+                   WHEN ".lisp"    MOVE "commonlisp" TO WS-LANGUAGE
+                   WHEN ".cl"      MOVE "commonlisp" TO WS-LANGUAGE
+                   WHEN ".lsp"     MOVE "lumbda"     TO WS-LANGUAGE
+                   WHEN ".cob"     MOVE "cobol"      TO WS-LANGUAGE
+                   WHEN ".cbl"     MOVE "cobol"      TO WS-LANGUAGE
+                   WHEN ".tcl"     MOVE "tcl"        TO WS-LANGUAGE
+                   WHEN ".awk"     MOVE "awk"        TO WS-LANGUAGE
+                   WHEN ".pro"     MOVE "prolog"     TO WS-LANGUAGE
+                   WHEN ".p"       MOVE "prolog"     TO WS-LANGUAGE
+                   WHEN ".4th"     MOVE "forth"      TO WS-LANGUAGE
+                   WHEN ".forth"   MOVE "forth"      TO WS-LANGUAGE
+                   WHEN ".fth"     MOVE "forth"      TO WS-LANGUAGE
+                   WHEN ".ps1"     MOVE "powershell" TO WS-LANGUAGE
                    WHEN OTHER     MOVE "unknown"    TO WS-LANGUAGE
                END-EVALUATE
            END-IF.
@@ -542,7 +622,8 @@
                "'); "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -w '\n%{http_code}' -X POST "
+               "HF=$(mktemp); "
+               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST "
                "$UN_API/execute "
                "-H 'Content-Type: application/json' "
                "-H 'Authorization: Bearer "
@@ -554,6 +635,9 @@
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "BODY=$(echo ""$RESP"" | sed '$d'); "
                "echo ""$BODY"" > /tmp/unsandbox_resp.json; "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" "
+               "< /tmp/unsandbox_resp.json || { rm -f ""$HF"" "
+               "/tmp/unsandbox_resp.json; exit 1; }; rm -f ""$HF""; "
                "if echo ""$BODY"" | grep -q '""timestamp""' && "
                "(echo ""$HTTP_CODE"" | grep -q '401' || "
                "echo ""$BODY"" | grep -qi 'expired' || "
@@ -578,6 +662,10 @@
 
            CALL "SYSTEM" USING WS-CURL-CMD
                RETURNING WS-EXIT-CODE.
+      *> SYSTEM hands back the raw wait status (exit code * 256)
+           IF WS-EXIT-CODE > 255
+               DIVIDE WS-EXIT-CODE BY 256 GIVING WS-EXIT-CODE
+           END-IF.
 
            MOVE WS-EXIT-CODE TO RETURN-CODE.
 
@@ -803,7 +891,9 @@
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
                "echo -e '\\x1b[32mService destroyed: "
                FUNCTION TRIM(WS-ID) "\\x1b[0m'; "
-               "else echo ""$BODY"" | jq . 2>/dev/null || "
+               "else printf %s ""$BODY"" | "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" || exit 1; "
+               "echo ""$BODY"" | jq . 2>/dev/null || "
                "echo ""$BODY""; exit 1; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1362,8 +1452,9 @@
                "; reason=""status $st"";; 401) reason=$(printf '%s' ""$resp"
                """ | jq -r '.error // ""unauthorized""'); case ""$reason"" in"
                " :expired|expired) st=expired;; :suspended|suspended) st"
-               "=suspended;; *) st=invalid;; esac;; *) echo ""Error: HTTP"
-               " $code"" >&2; exit 4;; esac"
+               "=suspended;; *) st=invalid;; esac;; *) printf '%s' ""$res"
+               "p"" | sh -c ""$UNSB_PAYERR"" _ ""$code"" || exit 4; echo """
+               "Error: HTTP $code"" >&2; exit 4;; esac"
                X"0A"
                "case ""$st"" in active) ;; expired) printf '\033[31mExpire"
                "d\033[0m\nPublic Key: %s\n\033[33mTo buy credit: Visit "
@@ -1706,7 +1797,9 @@
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
                "echo -e '\\x1b[32mImage deleted: "
                FUNCTION TRIM(WS-ID) "\\x1b[0m'; "
-               "else echo ""$BODY"" | jq . 2>/dev/null || "
+               "else printf %s ""$BODY"" | "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" || exit 1; "
+               "echo ""$BODY"" | jq . 2>/dev/null || "
                "echo ""$BODY""; exit 1; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1791,7 +1884,9 @@
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
                "echo -e '\\x1b[32mImage unlocked: "
                FUNCTION TRIM(WS-ID) "\\x1b[0m'; "
-               "else echo ""$RESP_BODY"" | jq . 2>/dev/null || "
+               "else printf %s ""$RESP_BODY"" | "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" || exit 1; "
+               "echo ""$RESP_BODY"" | jq . 2>/dev/null || "
                "echo ""$RESP_BODY""; exit 1; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.

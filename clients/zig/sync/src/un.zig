@@ -271,6 +271,49 @@ const CurlResult = struct {
     status: i32,
 };
 
+/// Errors surfaced by library calls for HTTP 402 / 429 (details go to stderr).
+pub const ApiError = error{ PaymentRequired, RateLimited };
+
+/// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
+/// retry_after_header is the Retry-After response header in seconds, if captured.
+pub fn printPaymentRateError(status: i32, body: []const u8, retry_after_header: ?i64) void {
+    if (status != 402 and status != 429) return;
+    const err_field = jsonStringField(body, "error") orelse "";
+    const message = jsonStringField(body, "message") orelse "";
+    // buy_credit_url, else fund.card_url, else topup_url
+    const buy_url = jsonStringField(body, "buy_credit_url") orelse
+        jsonStringField(body, "card_url") orelse
+        jsonStringField(body, "topup_url") orelse "";
+
+    if (status == 402) {
+        if (mem.eql(u8, err_field, "out_of_credit")) {
+            std.debug.print("Error: Out of credit (HTTP 402)\n", .{});
+        } else if (mem.eql(u8, err_field, "deep_freeze")) {
+            std.debug.print("Error: Account in deep freeze (HTTP 402)\n", .{});
+        } else {
+            std.debug.print("Error: Payment required (HTTP 402)\n", .{});
+        }
+        if (message.len > 0) {
+            std.debug.print("  {s}\n", .{message});
+        } else if (err_field.len > 0) {
+            std.debug.print("  {s}\n", .{err_field});
+        }
+    } else {
+        if (message.len > 0) {
+            std.debug.print("Error: Rate limit exceeded (HTTP 429): {s}\n", .{message});
+        } else if (err_field.len > 0) {
+            std.debug.print("Error: Rate limit exceeded (HTTP 429): {s}\n", .{err_field});
+        } else {
+            std.debug.print("Error: Too many requests (HTTP 429). Please wait and try again.\n", .{});
+        }
+        var retry_after: i64 = retry_after_header orelse 0;
+        if (retry_after <= 0) retry_after = jsonNumberField(body, "retry_after_s") orelse 0;
+        if (retry_after <= 0) retry_after = jsonNumberField(body, "retry_after") orelse 0;
+        if (retry_after > 0) std.debug.print("  Retry after {d} seconds.\n", .{retry_after});
+    }
+    if (buy_url.len > 0) std.debug.print("  Buy credit: {s}\n", .{buy_url});
+}
+
 /// Quote a value for a POSIX shell: wrap it in single quotes, '\'' for each
 /// quote inside. Request bodies reach curl through `sh -c`; unquoted, a ' in
 /// code or a name would change the bytes sent but not the bytes signed.
@@ -326,6 +369,11 @@ fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint
     const status_str = if (split) |i| run.stdout[i + 1 ..] else run.stdout;
     const trimmed_status = mem.trim(u8, status_str, &std.ascii.whitespace);
     const status = std.fmt.parseInt(i32, trimmed_status, 10) catch 0;
+
+    if (status == 402 or status == 429) {
+        printPaymentRateError(status, response_body, null);
+        setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
+    }
 
     return CurlResult{
         .body = response_body,
@@ -386,7 +434,10 @@ fn execDestructiveCurl(allocator: std.mem.Allocator, method: []const u8, endpoin
         std.debug.print("{s}{s}{s}\n", .{ GREEN, success_msg, RESET });
         return true;
     } else {
-        std.debug.print("{s}\n", .{result.body});
+        // 402 / 429 were already reported by execCurlWithStatus.
+        if (result.status != 402 and result.status != 429) {
+            std.debug.print("{s}\n", .{result.body});
+        }
         allocator.free(result.body);
         return false;
     }
@@ -422,6 +473,11 @@ pub const SDK_VERSION = "4.2.0";
 // Generic API request helper
 fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, "");
+    // 402 / 429 details were already printed to stderr by execCurlWithStatus.
+    if (result.status == 402 or result.status == 429) {
+        allocator.free(result.body);
+        return if (result.status == 402) ApiError.PaymentRequired else ApiError.RateLimited;
+    }
     return result.body;
 }
 
@@ -503,20 +559,69 @@ pub fn detectLanguage(filename: []const u8) ?[]const u8 {
     const lang_map = [_]struct { ext: []const u8, lang: []const u8 }{
         .{ .ext = ".py", .lang = "python" },
         .{ .ext = ".js", .lang = "javascript" },
+        .{ .ext = ".mjs", .lang = "javascript" },
+        .{ .ext = ".cjs", .lang = "javascript" },
         .{ .ext = ".ts", .lang = "typescript" },
+        .{ .ext = ".rb", .lang = "ruby" },
+        .{ .ext = ".php", .lang = "php" },
+        .{ .ext = ".pl", .lang = "perl" },
+        .{ .ext = ".pm", .lang = "perl" },
+        .{ .ext = ".raku", .lang = "raku" },
+        .{ .ext = ".rakumod", .lang = "raku" },
+        .{ .ext = ".p6", .lang = "raku" },
+        .{ .ext = ".pl6", .lang = "raku" },
+        .{ .ext = ".sh", .lang = "bash" },
+        .{ .ext = ".bash", .lang = "bash" },
+        .{ .ext = ".r", .lang = "r" },
+        .{ .ext = ".R", .lang = "r" },
+        .{ .ext = ".lua", .lang = "lua" },
         .{ .ext = ".go", .lang = "go" },
         .{ .ext = ".rs", .lang = "rust" },
         .{ .ext = ".c", .lang = "c" },
         .{ .ext = ".cpp", .lang = "cpp" },
         .{ .ext = ".cc", .lang = "cpp" },
+        .{ .ext = ".cxx", .lang = "cpp" },
+        .{ .ext = ".java", .lang = "java" },
+        .{ .ext = ".kt", .lang = "kotlin" },
+        .{ .ext = ".kts", .lang = "kotlin" },
+        .{ .ext = ".m", .lang = "objc" },
+        .{ .ext = ".cs", .lang = "csharp" },
+        .{ .ext = ".fs", .lang = "fsharp" },
+        .{ .ext = ".fsx", .lang = "fsharp" },
+        .{ .ext = ".hs", .lang = "haskell" },
+        .{ .ext = ".ml", .lang = "ocaml" },
+        .{ .ext = ".clj", .lang = "clojure" },
+        .{ .ext = ".scm", .lang = "scheme" },
+        .{ .ext = ".ss", .lang = "scheme" },
+        .{ .ext = ".erl", .lang = "erlang" },
+        .{ .ext = ".ex", .lang = "elixir" },
+        .{ .ext = ".exs", .lang = "elixir" },
+        .{ .ext = ".jl", .lang = "julia" },
         .{ .ext = ".d", .lang = "d" },
-        .{ .ext = ".zig", .lang = "zig" },
-        .{ .ext = ".rb", .lang = "ruby" },
-        .{ .ext = ".php", .lang = "php" },
-        .{ .ext = ".sh", .lang = "bash" },
-        .{ .ext = ".lua", .lang = "lua" },
         .{ .ext = ".nim", .lang = "nim" },
+        .{ .ext = ".zig", .lang = "zig" },
         .{ .ext = ".v", .lang = "v" },
+        .{ .ext = ".cr", .lang = "crystal" },
+        .{ .ext = ".dart", .lang = "dart" },
+        .{ .ext = ".groovy", .lang = "groovy" },
+        .{ .ext = ".f", .lang = "fortran" },
+        .{ .ext = ".f90", .lang = "fortran" },
+        .{ .ext = ".f95", .lang = "fortran" },
+        .{ .ext = ".f03", .lang = "fortran" },
+        .{ .ext = ".f08", .lang = "fortran" },
+        .{ .ext = ".lisp", .lang = "commonlisp" },
+        .{ .ext = ".cl", .lang = "commonlisp" },
+        .{ .ext = ".lsp", .lang = "lumbda" },
+        .{ .ext = ".cob", .lang = "cobol" },
+        .{ .ext = ".cbl", .lang = "cobol" },
+        .{ .ext = ".tcl", .lang = "tcl" },
+        .{ .ext = ".awk", .lang = "awk" },
+        .{ .ext = ".pro", .lang = "prolog" },
+        .{ .ext = ".p", .lang = "prolog" },
+        .{ .ext = ".4th", .lang = "forth" },
+        .{ .ext = ".forth", .lang = "forth" },
+        .{ .ext = ".fth", .lang = "forth" },
+        .{ .ext = ".ps1", .lang = "powershell" },
     };
 
     const idx = mem.lastIndexOfScalar(u8, filename, '.') orelse return null;
@@ -2569,18 +2674,8 @@ pub fn main() !u8 {
     const filename = source_file.?;
 
     // Detect language
-    const ext = fs.path.extension(filename);
-    const lang = blk: {
-        if (mem.eql(u8, ext, ".py")) break :blk "python";
-        if (mem.eql(u8, ext, ".js")) break :blk "javascript";
-        if (mem.eql(u8, ext, ".go")) break :blk "go";
-        if (mem.eql(u8, ext, ".rs")) break :blk "rust";
-        if (mem.eql(u8, ext, ".c")) break :blk "c";
-        if (mem.eql(u8, ext, ".cpp")) break :blk "cpp";
-        if (mem.eql(u8, ext, ".d")) break :blk "d";
-        if (mem.eql(u8, ext, ".zig")) break :blk "zig";
-        if (mem.eql(u8, ext, ".nim")) break :blk "nim";
-        if (mem.eql(u8, ext, ".v")) break :blk "v";
+    // Same extension table as the library's detectLanguage (C parity).
+    const lang = detectLanguage(filename) orelse {
         std.debug.print("\x1b[31mError: Cannot detect language\x1b[0m\n", .{});
         return 1;
     };
@@ -2622,10 +2717,19 @@ pub fn main() !u8 {
     const auth_headers = try buildAuthCmd(allocator, "POST", "/execute", json_content, public_key, secret_key);
     defer allocator.free(auth_headers);
     const response_file = "/tmp/unsandbox_response.json";
-    const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/execute' -H 'Content-Type: application/json' {s} -d @{s} -o {s}", .{ apiBase(), auth_headers, json_file, response_file });
+    const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/execute' -H 'Content-Type: application/json' {s} -d @{s} -o {s} -w '%{{http_code}}'", .{ apiBase(), auth_headers, json_file, response_file });
     defer allocator.free(cmd);
 
-    _ = runShell(cmd);
+    // Body goes to response_file; stdout carries only the HTTP status (-w).
+    var http_status: i32 = 0;
+    if (std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &[_][]const u8{ "sh", "-c", cmd },
+    })) |run| {
+        defer allocator.free(run.stdout);
+        defer allocator.free(run.stderr);
+        http_status = std.fmt.parseInt(i32, mem.trim(u8, run.stdout, &std.ascii.whitespace), 10) catch 0;
+    } else |_| {}
 
     // Read response to check for clock drift errors
     const response_content = fs.cwd().readFileAlloc(allocator, response_file, 10 * 1024 * 1024) catch |err| {
@@ -2648,6 +2752,13 @@ pub fn main() !u8 {
         std.debug.print("\x1b[33m  Linux:   sudo ntpdate -s time.nist.gov\x1b[0m\n", .{});
         std.debug.print("\x1b[33m  macOS:   sudo sntp -sS time.apple.com\x1b[0m\n", .{});
         std.debug.print("\x1b[33m  Windows: w32tm /resync\x1b[0m\n", .{});
+        std.fs.cwd().deleteFile(json_file) catch {};
+        std.fs.cwd().deleteFile(response_file) catch {};
+        return 1;
+    }
+
+    if (http_status == 402 or http_status == 429) {
+        printPaymentRateError(http_status, response_content, null);
         std.fs.cwd().deleteFile(json_file) catch {};
         std.fs.cwd().deleteFile(response_file) catch {};
         return 1;

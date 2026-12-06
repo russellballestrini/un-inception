@@ -128,11 +128,23 @@ const string YELLOW = "\033[33m";
 const string RESET = "\033[0m";
 
 map<string, string> lang_map = {
-    {".py", "python"}, {".js", "javascript"}, {".ts", "typescript"},
-    {".rb", "ruby"}, {".php", "php"}, {".pl", "perl"}, {".lua", "lua"},
-    {".sh", "bash"}, {".go", "go"}, {".rs", "rust"}, {".c", "c"},
-    {".cpp", "cpp"}, {".cc", "cpp"}, {".d", "d"}, {".zig", "zig"},
-    {".nim", "nim"}, {".v", "v"}
+    {".py", "python"}, {".js", "javascript"}, {".mjs", "javascript"}, {".cjs", "javascript"},
+    {".ts", "typescript"}, {".rb", "ruby"}, {".php", "php"}, {".pl", "perl"}, {".pm", "perl"},
+    {".raku", "raku"}, {".rakumod", "raku"}, {".p6", "raku"}, {".pl6", "raku"},
+    {".sh", "bash"}, {".bash", "bash"}, {".r", "r"}, {".R", "r"}, {".lua", "lua"},
+    {".go", "go"}, {".rs", "rust"}, {".c", "c"},
+    {".cpp", "cpp"}, {".cc", "cpp"}, {".cxx", "cpp"}, {".java", "java"},
+    {".kt", "kotlin"}, {".kts", "kotlin"}, {".m", "objc"}, {".cs", "csharp"},
+    {".fs", "fsharp"}, {".fsx", "fsharp"}, {".hs", "haskell"}, {".ml", "ocaml"},
+    {".clj", "clojure"}, {".scm", "scheme"}, {".ss", "scheme"}, {".erl", "erlang"},
+    {".ex", "elixir"}, {".exs", "elixir"}, {".jl", "julia"}, {".d", "d"},
+    {".nim", "nim"}, {".zig", "zig"}, {".v", "v"}, {".cr", "crystal"},
+    {".dart", "dart"}, {".groovy", "groovy"},
+    {".f", "fortran"}, {".f90", "fortran"}, {".f95", "fortran"}, {".f03", "fortran"}, {".f08", "fortran"},
+    {".lisp", "commonlisp"}, {".cl", "commonlisp"}, {".lsp", "lumbda"},
+    {".cob", "cobol"}, {".cbl", "cobol"}, {".tcl", "tcl"}, {".awk", "awk"},
+    {".pro", "prolog"}, {".p", "prolog"},
+    {".4th", "forth"}, {".forth", "forth"}, {".fth", "forth"}, {".ps1", "powershell"}
 };
 
 string detect_language(const string& filename) {
@@ -219,8 +231,84 @@ string base64_encode(const string& input) {
     return output;
 }
 
+// Minimal JSON scan: string value of the first "key": "..." in body ("" if absent).
+static string json_scan_string(const string& body, const string& key) {
+    string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    while (pos != string::npos) {
+        size_t i = pos + needle.size();
+        while (i < body.size() && isspace((unsigned char)body[i])) i++;
+        if (i < body.size() && body[i] == ':') {
+            i++;
+            while (i < body.size() && isspace((unsigned char)body[i])) i++;
+            if (i < body.size() && body[i] == '"') {
+                string out;
+                for (i++; i < body.size() && body[i] != '"'; i++) {
+                    if (body[i] == '\\' && i + 1 < body.size()) {
+                        char e = body[++i];
+                        out += (e == 'n') ? '\n' : (e == 't') ? '\t' : e;
+                    } else {
+                        out += body[i];
+                    }
+                }
+                return out;
+            }
+            return "";
+        }
+        pos = body.find(needle, pos + 1);
+    }
+    return "";
+}
+
+// Minimal JSON scan: integer value of "key": N (0 if absent / not a number).
+static long long json_scan_number(const string& body, const string& key) {
+    string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == string::npos) return 0;
+    size_t i = pos + needle.size();
+    while (i < body.size() && isspace((unsigned char)body[i])) i++;
+    if (i >= body.size() || body[i] != ':') return 0;
+    i++;
+    while (i < body.size() && isspace((unsigned char)body[i])) i++;
+    return atoll(body.c_str() + i);
+}
+
+// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
+// retry_after_header is the Retry-After response header value in seconds (0 if unknown).
+void print_payment_rate_error(int status, const string& body, long long retry_after_header = 0) {
+    if (status != 402 && status != 429) return;
+    string error = json_scan_string(body, "error");
+    string message = json_scan_string(body, "message");
+    string buy_url = json_scan_string(body, "buy_credit_url");
+    if (buy_url.empty()) buy_url = json_scan_string(body, "card_url");  // fund.card_url
+    if (buy_url.empty()) buy_url = json_scan_string(body, "topup_url");
+
+    if (status == 402) {
+        if (error == "out_of_credit") cerr << "Error: Out of credit (HTTP 402)" << endl;
+        else if (error == "deep_freeze") cerr << "Error: Account in deep freeze (HTTP 402)" << endl;
+        else cerr << "Error: Payment required (HTTP 402)" << endl;
+        if (!message.empty()) cerr << "  " << message << endl;
+        else if (!error.empty()) cerr << "  " << error << endl;
+    } else {
+        if (!message.empty()) cerr << "Error: Rate limit exceeded (HTTP 429): " << message << endl;
+        else if (!error.empty()) cerr << "Error: Rate limit exceeded (HTTP 429): " << error << endl;
+        else cerr << "Error: Too many requests (HTTP 429). Please wait and try again." << endl;
+        long long retry_after = retry_after_header;
+        if (retry_after <= 0) retry_after = json_scan_number(body, "retry_after_s");
+        if (retry_after <= 0) retry_after = json_scan_number(body, "retry_after");
+        if (retry_after > 0) cerr << "  Retry after " << retry_after << " seconds." << endl;
+    }
+    if (!buy_url.empty()) cerr << "  Buy credit: " << buy_url << endl;
+}
+
+// Marker appended (via curl -w) by exec_curl so it can see the HTTP status.
+static const string UN_STATUS_MARKER = "\n__UN_STATUS__";
+
 string exec_curl(const string& cmd) {
-    FILE* pipe = popen(cmd.c_str(), "r");
+    // Capture the HTTP status for API curl calls that don't already set -w.
+    bool track_status = cmd.rfind("curl ", 0) == 0 && cmd.find(" -w ") == string::npos;
+    string run_cmd = track_status ? cmd + " -w '\\n__UN_STATUS__%{http_code}'" : cmd;
+    FILE* pipe = popen(run_cmd.c_str(), "r");
     if (!pipe) return "";
     char buffer[4096];
     string result;
@@ -228,6 +316,18 @@ string exec_curl(const string& cmd) {
         result += buffer;
     }
     pclose(pipe);
+
+    if (track_status) {
+        size_t m = result.rfind(UN_STATUS_MARKER);
+        if (m != string::npos) {
+            int status = atoi(result.c_str() + m + UN_STATUS_MARKER.size());
+            result.erase(m);
+            if (status == 402 || status == 429) {
+                print_payment_rate_error(status, result);
+                exit(1);
+            }
+        }
+    }
 
     // Check for timestamp authentication errors
     if (result.find("timestamp") != string::npos &&
@@ -276,6 +376,10 @@ pair<string, int> exec_curl_with_status(const string& cmd) {
             status = 0;
         }
         string body = result.substr(0, start > 0 ? start - 1 : 0);
+        if (status == 402 || status == 429) {
+            print_payment_rate_error(status, body);
+            exit(1);
+        }
         return {body, status};
     }
     return {result, 0};
