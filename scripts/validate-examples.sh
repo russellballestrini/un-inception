@@ -414,7 +414,7 @@ validate_example() {
         local req_network="zerotrust"
         # Only request semitrusted egress for examples that actually call the SDK
         # or make outbound network requests (standalone scripts stay zerotrust).
-        if printf '%s' "$code" | grep -qE 'from un(_async)? import|import[[:space:]]+.*un_async|Un\.(execute|waitFor|list|get)|https?://'; then
+        if printf '%s' "$code" | grep -qE 'from un(_async)? import|un_async\.js|/tmp/input/un|Un\.(execute|waitFor|list|get)|https?://'; then
             req_network="semitrusted"
         fi
         if [[ -n "$input_files_json" && "$input_files_json" != "[]" ]]; then
