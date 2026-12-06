@@ -1501,6 +1501,27 @@ static int json_number_field(const char *json, const char *key, long long *out) 
     return 0;
 }
 
+static char* json_top_raw(const char *json, const char *key);
+static char* json_top_text(const char *json, const char *key);
+
+// 402 out_of_credit, 403 credit_required, 429 free_cap_reached /
+// concurrency_limit_reached: when the body names a place to buy credit
+// (buy_credit_url, else fund.card_url), say how on one stderr line.
+static void print_upgrade_hint(const char *body) {
+    if (!body || !*body) return;
+    char *url = json_top_text(body, "buy_credit_url");
+    if (!url || !*url) {
+        free(url);
+        url = NULL;
+        char *fund = json_top_raw(body, "fund");
+        if (fund) url = json_top_text(fund, "card_url");
+        free(fund);
+    }
+    if (url && *url)
+        fprintf(stderr, "Hint: add credit with 'un key --buy 20 --coin CARD' or open %s\n", url);
+    free(url);
+}
+
 // Format and print structured HTTP error responses (especially 402, 409, 429, 503).
 static void print_http_error(long http_code, const char *body) {
     const char *b = body ? body : "";
@@ -1588,6 +1609,8 @@ static void print_http_error(long http_code, const char *body) {
             fprintf(stderr, "%s\n", b);
         }
     }
+
+    if (http_code == 402 || http_code == 403 || http_code == 429) print_upgrade_hint(b);
 
     free(error);
     free(message);
@@ -8472,6 +8495,267 @@ out:
     return rc;
 }
 
+// Unauthenticated JSON request to an absolute portal URL. body NULL = GET.
+// Returns the HTTP status (0 on transport failure, error printed); *out gets
+// the response body (caller frees).
+static long portal_json_request(const char *url, const char *body, char **out) {
+    *out = NULL;
+    CURL *curl = curl_easy_init();
+    if (!curl) return 0;
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        return 0;
+    }
+    struct curl_slist *headers = NULL;
+    if (body) headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    if (body) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+    }
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return 0;
+    }
+    *out = response.data;
+    return http_code;
+}
+
+// Coins POST /api/invoices accepts, with each one's minimum in USD.
+static const struct { const char *coin; int min_usd; } key_buy_coins[] = {
+    {"CARD", 20}, {"BTC", 20}, {"LTC", 10}, {"XMR", 10}, {"DOGE", 10}, {NULL, 0}
+};
+
+// Uppercase coin into out (cap bytes); its minimum in USD, or 0 when unknown.
+static int key_buy_coin_min(const char *coin, char *out, size_t cap) {
+    if (!coin || !*coin || strlen(coin) >= cap) return 0;
+    size_t i = 0;
+    for (; coin[i]; i++) out[i] = (char)toupper((unsigned char)coin[i]);
+    out[i] = '\0';
+    for (int k = 0; key_buy_coins[k].coin; k++)
+        if (strcmp(out, key_buy_coins[k].coin) == 0) return key_buy_coins[k].min_usd;
+    return 0;
+}
+
+// Positive whole USD amount (digits only, at most 1,000,000); 0 when invalid.
+static int key_buy_parse_amount(const char *s) {
+    if (!s || !*s) return 0;
+    long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 1000000) return 0;
+    }
+    return (int)v;
+}
+
+// Invoice field as display text: top level first, else anywhere in the body.
+static char* invoice_field(const char *json, const char *key) {
+    char *v = json_top_text(json, key);
+    if (!v) v = extract_json_string(json, key);
+    return v;
+}
+
+static char* invoice_status_url(const char *status_url);
+
+static void print_invoice_line(const char *json, const char *label, const char *key, const char *alt) {
+    char *v = invoice_field(json, key);
+    if (!v && alt) v = invoice_field(json, alt);
+    if (v && *v && strcmp(key, "status_url") == 0) {
+        char *abs = invoice_status_url(v);
+        if (abs) { free(v); v = abs; }
+    }
+    if (v && *v) printf("%s: %s\n", label, v);
+    free(v);
+}
+
+// Absolute status URL: portal-relative paths get PORTAL_BASE; only http(s).
+static char* invoice_status_url(const char *status_url) {
+    if (!status_url || !*status_url) return NULL;
+    for (const unsigned char *p = (const unsigned char *)status_url; *p; p++)
+        if (*p <= 0x20 || *p == 0x7F) return NULL;
+    if (status_url[0] == '/') {
+        size_t n = strlen(PORTAL_BASE) + strlen(status_url) + 1;
+        char *u = malloc(n);
+        if (u) snprintf(u, n, "%s%s", PORTAL_BASE, status_url);
+        return u;
+    }
+    if (strncmp(status_url, "https://", 8) == 0 || strncmp(status_url, "http://", 7) == 0)
+        return strdup(status_url);
+    return NULL;
+}
+
+// Poll GET status_url every interval seconds (up to 30 min), printing each
+// status change. 0 on completed, 1 on expired/failed/timeout.
+static int key_buy_poll(const char *status_url, int interval, int json_output) {
+    char *url = invoice_status_url(status_url);
+    if (!url) {
+        fprintf(stderr, "Error: invoice has no usable status_url to poll\n");
+        return 1;
+    }
+    if (interval < 1) interval = 15;
+    if (interval > 300) interval = 300;
+    time_t deadline = time(NULL) + 30 * 60;
+    char last[64] = "";
+    int rc = 1;
+    int timed_out = 1;
+    FILE *tty = json_output ? stderr : stdout;
+
+    fprintf(tty, "Polling %s every %ds (up to 30 min)...\n", url, interval);
+    fflush(tty);
+    for (;;) {
+        char *resp = NULL;
+        long code = portal_json_request(url, NULL, &resp);
+        if (code >= 200 && code < 300 && resp) {
+            char *status = invoice_field(resp, "status");
+            if (status && strcmp(status, last) != 0) {
+                fprintf(tty, "%s%s\n", last[0] ? "  -> " : "Status: ", status);
+                fflush(tty);
+                snprintf(last, sizeof(last), "%s", status);
+            }
+            int done = 0;
+            if (status && strcmp(status, "completed") == 0) { rc = 0; done = 1; }
+            else if (status && (strcmp(status, "expired") == 0 || strcmp(status, "failed") == 0)) done = 1;
+            if (done) {
+                timed_out = 0;
+                if (json_output) printf("%s\n", resp);
+                else if (rc == 0) printf("\033[32mPayment completed\033[0m: credit added. Check with: un key\n");
+                else fprintf(stderr, "Error: invoice %s\n", status);
+                free(status);
+                free(resp);
+                break;
+            }
+            free(status);
+        } else if (code == 404 || code == 410) {
+            print_http_error(code, resp);
+            free(resp);
+            timed_out = 0;
+            break;
+        } else if (code != 0) {
+            // 429 / 5xx and friends: transient, keep polling until the deadline.
+            fprintf(stderr, "Status check returned HTTP %ld, retrying...\n", code);
+        }
+        free(resp);
+        if (time(NULL) + interval > deadline) break;
+        sleep((unsigned)interval);
+    }
+    if (timed_out) fprintf(stderr, "Error: invoice not completed after 30 minutes; check %s\n", url);
+    free(url);
+    return rc;
+}
+
+// un key --buy <amount_usd> [--coin CARD|LTC|XMR|DOGE|BTC] [--poll] [--json]:
+// POST <portal>/api/invoices (no auth: the public key only names whose credit
+// to fund). Never touches the secret key.
+__attribute__((unused))
+static int key_buy_credit(const char *amount_arg, const char *coin_arg, const char *public_key,
+                          int poll, int json_output) {
+    char coin[8];
+    int min_usd = key_buy_coin_min(coin_arg ? coin_arg : "CARD", coin, sizeof(coin));
+    if (!min_usd) {
+        fprintf(stderr, "Error: --coin must be one of CARD, LTC, XMR, DOGE, BTC (got '%s')\n",
+                coin_arg ? coin_arg : "");
+        return 1;
+    }
+    int amount = key_buy_parse_amount(amount_arg);
+    if (amount <= 0) {
+        fprintf(stderr, "Error: --buy needs a positive whole USD amount (got '%s')\n",
+                amount_arg ? amount_arg : "");
+        return 1;
+    }
+    if (amount < min_usd) {
+        fprintf(stderr, "Error: minimum purchase with %s is $%d (got $%d)\n", coin, min_usd, amount);
+        return 1;
+    }
+    int has_pk = public_key && *public_key;
+    if (strcmp(coin, "CARD") == 0 && !has_pk) {
+        fprintf(stderr, "Error: --coin CARD needs a public key to credit.\n");
+        fprintf(stderr, "  Run 'un key --free' first to mint a key, then 'un key --buy 20 --coin CARD'\n");
+        return 1;
+    }
+
+    JsonBuilder jb;
+    jb_init(&jb);
+    int first = 1;
+    jb_append_char(&jb, '{');
+    jb_append_kv_int(&jb, &first, "amount_usd", amount);
+    jb_append_kv_str(&jb, &first, "payment_method", coin);
+    if (has_pk) jb_append_kv_str(&jb, &first, "public_key", public_key);
+    jb_append_char(&jb, '}');
+    char *body = jb_finish(&jb);
+    if (!body) {
+        fprintf(stderr, "Error: Out of memory\n");
+        return 1;
+    }
+
+    char url[600];
+    snprintf(url, sizeof(url), "%s/api/invoices", PORTAL_BASE);
+    char *resp = NULL;
+    long code = portal_json_request(url, body, &resp);
+    free(body);
+    if (code == 0) return 1;
+    const char *r = resp ? resp : "";
+
+    if (code < 200 || code >= 300) {
+        if (json_output && *r) printf("%s\n", r);
+        print_http_error(code, r);
+        free(resp);
+        return 1;
+    }
+
+    if (json_output && !poll) {
+        printf("%s\n", r);
+        free(resp);
+        return 0;
+    }
+    if (!json_output) {
+        print_invoice_line(r, "Invoice", "invoice_id", "id");
+        if (strcmp(coin, "CARD") == 0) {
+            print_invoice_line(r, "Checkout URL", "checkout_url", NULL);
+            print_invoice_line(r, "Handoff", "handoff_message", NULL);
+            print_invoice_line(r, "Status URL", "status_url", NULL);
+        } else {
+            char *amt = invoice_field(r, "amount_crypto");
+            if (amt && *amt) printf("Send: %s %s\n", amt, coin);
+            free(amt);
+            print_invoice_line(r, "Address", "payment_address", NULL);
+            print_invoice_line(r, "URI", "payment_uri", NULL);
+            print_invoice_line(r, "Status URL", "status_url", NULL);
+            print_invoice_line(r, "Page", "payment_page_url", NULL);
+        }
+    } else {
+        // --json --poll: our invoice now, final status JSON when polling ends.
+        printf("%s\n", r);
+    }
+    fflush(stdout);
+
+    int rc = 0;
+    if (poll) {
+        long long iv = 15;
+        if (!json_number_field(r, "poll_interval_seconds", &iv) || iv <= 0) iv = 15;
+        char *status_url = invoice_field(r, "status_url");
+        rc = key_buy_poll(status_url, (int)(iv > 300 ? 300 : iv), json_output);
+        free(status_url);
+    }
+    free(resp);
+    return rc;
+}
+
 // POST /keys/self/rotate-secret with body {} (fresh signature each call).
 // Returns HTTP status (0 on transport failure); *body receives the response (caller frees).
 static long rotate_secret_post(const UnsandboxCredentials *creds, const char *otp,
@@ -8698,6 +8982,41 @@ static void format_free_allowance(const char *fa, char *buf, size_t cap) {
     for (int i = 0; i < 4; i++) free(v[i]);
 }
 
+// "execute, sessions, services, ..." from a features object: every key whose
+// value is true (or a non-zero number), in order; "execute only" when that is
+// all; "none" when nothing is enabled.
+static void format_features(const char *features, char *buf, size_t cap) {
+    buf[0] = '\0';
+    size_t off = 0;
+    int count = 0, only_execute = 1;
+    const char *p = json_skip_ws(features);
+    if (!p || *p != '{') return;
+    p = json_skip_ws(p + 1);
+    while (*p == '"') {
+        const char *ks = p + 1;
+        const char *ke = scan_json_string_end(ks);
+        if (!*ke) break;
+        p = json_skip_ws(ke + 1);
+        if (*p != ':') break;
+        const char *v = json_skip_ws(p + 1);
+        const char *ve = json_skip_value(v);
+        int on = strncmp(v, "true", 4) == 0 ||
+                 ((*v >= '1' && *v <= '9') || (*v == '-' && v[1] >= '1' && v[1] <= '9'));
+        if (on && off + 2 < cap) {
+            int klen = (int)(ke - ks);
+            off += (size_t)snprintf(buf + off, cap - off, "%s%.*s", count ? ", " : "", klen, ks);
+            if (off >= cap) off = cap - 1;
+            if (klen != 7 || strncmp(ks, "execute", 7) != 0) only_execute = 0;
+            count++;
+        }
+        p = json_skip_ws(ve);
+        if (*p != ',') break;
+        p = json_skip_ws(p + 1);
+    }
+    if (count == 0) snprintf(buf, cap, "none");
+    else if (count == 1 && only_execute) snprintf(buf, cap, "execute only");
+}
+
 // GET /keys/self (HMAC-signed). Body on 200, NULL on any failure: callers
 // then keep what POST /keys/validate already gave them.
 static char* fetch_key_self(const UnsandboxCredentials *creds) {
@@ -8853,8 +9172,9 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     }
 
     // Free keys: today's allowance. Credit keys whose validate answer lacked a
-    // balance: the balance. Both come from GET /keys/self; if that call fails
-    // we print what /keys/validate gave us.
+    // balance: the balance. Plus concurrency_max, features, paid and
+    // credit_balance_micros. /keys/validate answers first; GET /keys/self
+    // fills the rest, and if that call fails we print what we have.
     char allowance[128] = "";
     int is_free = strcmp(billing, "free") == 0;
     int need_balance = strcmp(billing, "credit") == 0 && !credit_usd;
@@ -8863,18 +9183,35 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         if (fa) format_free_allowance(fa, allowance, sizeof(allowance));
         free(fa);
     }
-    if ((is_free && !allowance[0]) || need_balance) {
-        char *self = fetch_key_self(creds);
-        if (self) {
-            if (need_balance) credit_usd = json_top_text(self, "credit_balance_usd");
-            if (is_free) {
-                char *fa = json_top_raw(self, "free_allowance");
-                if (fa) format_free_allowance(fa, allowance, sizeof(allowance));
-                free(fa);
-            }
-            free(self);
+    long long conc_max = 0, micros = 0;
+    int has_conc_max = json_number_field(body, "concurrency_max", &conc_max);
+    int has_micros = json_number_field(body, "credit_balance_micros", &micros);
+    int paid = extract_json_bool(body, "paid");
+    char features[256] = "";
+    char *feat = json_top_raw(body, "features");
+    if (feat && *feat == '{') format_features(feat, features, sizeof(features));
+    free(feat);
+
+    char *self = fetch_key_self(creds);
+    if (self) {
+        if (need_balance) credit_usd = json_top_text(self, "credit_balance_usd");
+        if (is_free && !allowance[0]) {
+            char *fa = json_top_raw(self, "free_allowance");
+            if (fa) format_free_allowance(fa, allowance, sizeof(allowance));
+            free(fa);
         }
+        if (!has_conc_max) has_conc_max = json_number_field(self, "concurrency_max", &conc_max);
+        if (!has_micros) has_micros = json_number_field(self, "credit_balance_micros", &micros);
+        if (paid < 0) paid = extract_json_bool(self, "paid");
+        if (!features[0]) {
+            feat = json_top_raw(self, "features");
+            if (feat && *feat == '{') format_features(feat, features, sizeof(features));
+            free(feat);
+        }
+        free(self);
     }
+    int show_upgrade = paid == 0 || is_free;
+    int low_balance = !show_upgrade && has_micros && micros < 2000000;
 
     char expires[32] = "N/A", remaining[64] = "N/A";
     long long vt = extract_json_number(body, "valid_through");
@@ -8895,11 +9232,21 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     printf("Public Key: %s\n", pk);
     printf("Billing: %s\n", billing);
     printf("Concurrency: %s\n", concurrency);
+    if (has_conc_max) printf("Concurrency max: %lld\n", conc_max);
     if (credit_usd) printf("Credit: $%s\n", credit_usd);
     if (allowance[0]) printf("Free allowance: %s\n", allowance);
+    if (features[0]) printf("Features: %s\n", features);
     printf("Status: %s\n", state);
     printf("Expires: %s\n", expires);
     printf("Time Remaining: %s\n", remaining);
+    if (show_upgrade) {
+        char *buy_url = build_key_buy_credit_url(PORTAL_BASE, pk);
+        if (buy_url) printf("Upgrade: un key --buy 20 --coin CARD  (or %s)\n", buy_url);
+        else printf("Upgrade: un key --buy 20 --coin CARD  (or %s/buy-credit)\n", PORTAL_BASE);
+        free(buy_url);
+    } else if (low_balance) {
+        printf("Low balance: un key --buy 20 --coin CARD\n");
+    }
 
     free(credit_usd);
     free(state);
@@ -8920,7 +9267,8 @@ void print_usage(const char *prog) {
     fprintf(stderr, "       %s languages [--json]\n", prog);
     fprintf(stderr, "       %s jobs [options]\n", prog);
     fprintf(stderr, "       %s paas <command> [options]\n", prog);
-    fprintf(stderr, "       %s key [--free [--email ADDR] | --buy-credit | --rotate]\n\n", prog);
+    fprintf(stderr, "       %s key [--free [--email ADDR] | --buy-credit | --rotate]\n", prog);
+    fprintf(stderr, "       %s key --buy AMOUNT_USD [--coin CARD|LTC|XMR|DOGE|BTC] [--poll] [--json]\n\n", prog);
     fprintf(stderr, "Commands:\n");
     fprintf(stderr, "  (default)        Execute source file in sandbox\n");
     fprintf(stderr, "  session          Open interactive shell/REPL session\n");
@@ -9042,6 +9390,12 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --free             Get a free key; saved as row 0 of ~/.unsandbox/accounts.csv (no key needed)\n");
     fprintf(stderr, "  --email ADDR       Optional email for --free (for recovery; no mail is sent)\n");
     fprintf(stderr, "  --buy-credit       Open %s/buy-credit?key=<public_key>\n", PORTAL_BASE);
+    fprintf(stderr, "  --buy AMOUNT       Buy credit: POST %s/api/invoices (whole USD;\n", PORTAL_BASE);
+    fprintf(stderr, "                     min $20 CARD/BTC, $10 LTC/XMR/DOGE)\n");
+    fprintf(stderr, "  --topup AMOUNT     Same as --buy\n");
+    fprintf(stderr, "  --coin COIN        Payment method for --buy: CARD (default), LTC, XMR, DOGE, BTC\n");
+    fprintf(stderr, "  --poll             With --buy: wait until our invoice completes (every 15s, up to 30 min)\n");
+    fprintf(stderr, "  --json             With --buy: print raw JSON\n");
     fprintf(stderr, "  --rotate [--otp CODE]  Rotate this key's secret, update accounts.csv\n");
     fprintf(stderr, "\nAvailable shells/REPLs:\n");
     fprintf(stderr, "  Shells: bash, dash, sh, zsh, fish, ksh, tcsh, csh, elvish, xonsh, ash\n");
@@ -9126,6 +9480,8 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  %s key --free                      # get a free key, ready to run at once\n", prog);
     fprintf(stderr, "  %s key --free --email me@example.com  # free key tied to an email\n", prog);
     fprintf(stderr, "  %s key --buy-credit                # open portal to buy credit\n", prog);
+    fprintf(stderr, "  %s key --buy 20                    # $20 card checkout link for this key\n", prog);
+    fprintf(stderr, "  %s key --buy 10 --coin LTC --poll  # pay $10 in LTC, wait for confirmation\n", prog);
     fprintf(stderr, "  %s key --rotate                    # rotate secret (sudo OTP), update accounts.csv\n", prog);
     fprintf(stderr, "  %s key --rotate --otp CODE         # finish a rotation started without a terminal\n", prog);
     fprintf(stderr, "\nAuthentication:\n");
@@ -12236,6 +12592,10 @@ int main(int argc, char *argv[]) {
         int do_free = 0;
         const char *free_email = NULL;
         const char *rotate_otp = NULL;
+        const char *buy_amount = NULL;
+        const char *buy_coin = NULL;
+        int buy_poll = 0;
+        int buy_json = 0;
 
         // Parse options
         for (int i = 2; i < argc; i++) {
@@ -12254,6 +12614,24 @@ int main(int argc, char *argv[]) {
                 i++;
             } else if (strcmp(argv[i], "--buy-credit") == 0) {
                 do_buy_credit = 1;
+            } else if (strcmp(argv[i], "--buy") == 0 || strcmp(argv[i], "--topup") == 0) {
+                if (i + 1 >= argc || !argv[i + 1][0]) {
+                    fprintf(stderr, "Error: %s requires an amount in USD (e.g. %s 20)\n", argv[i], argv[i]);
+                    return 1;
+                }
+                i++;
+                buy_amount = argv[i];
+            } else if (strcmp(argv[i], "--coin") == 0) {
+                if (i + 1 >= argc || !argv[i + 1][0]) {
+                    fprintf(stderr, "Error: --coin requires CARD, LTC, XMR, DOGE or BTC\n");
+                    return 1;
+                }
+                i++;
+                buy_coin = argv[i];
+            } else if (strcmp(argv[i], "--poll") == 0) {
+                buy_poll = 1;
+            } else if (strcmp(argv[i], "--json") == 0) {
+                buy_json = 1;
             } else if (strcmp(argv[i], "--rotate") == 0) {
                 do_rotate = 1;
             } else if (strcmp(argv[i], "--otp") == 0 && i + 1 < argc) {
@@ -12280,6 +12658,26 @@ int main(int argc, char *argv[]) {
         if (free_email && !do_free) {
             fprintf(stderr, "Error: --email only applies to --free\n");
             return 1;
+        }
+        if (!buy_amount && (buy_coin || buy_poll || buy_json)) {
+            fprintf(stderr, "Error: --coin, --poll and --json only apply to --buy/--topup\n");
+            return 1;
+        }
+        if (buy_amount && (do_free || do_buy_credit || do_rotate)) {
+            fprintf(stderr, "Error: --buy cannot be combined with --free, --buy-credit or --rotate\n");
+            return 1;
+        }
+
+        // --buy AMOUNT [--coin COIN] [--poll] [--json]: invoice via the portal.
+        // Only the public key is used (CARD needs one; crypto may go without).
+        if (buy_amount) {
+            UnsandboxCredentials *bc = get_credentials(cli_public_key, cli_secret_key, cli_account_index);
+            const char *pk = (bc && bc->public_key && bc->public_key[0]) ? bc->public_key : NULL;
+            curl_global_init(CURL_GLOBAL_DEFAULT);
+            int ret = key_buy_credit(buy_amount, buy_coin, pk, buy_poll, buy_json);
+            curl_global_cleanup();
+            free_credentials(bc);
+            return ret;
         }
 
         // --free [--email ADDR]: mint a free key; needs no existing credentials
