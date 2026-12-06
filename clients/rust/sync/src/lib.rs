@@ -563,9 +563,24 @@ struct ExecuteResponse {
     execution_time_ms: u64,
 }
 
+/// GET /jobs body: our API returns a bare JSON array; a `{"jobs": [...]}`
+/// object is also accepted.
 #[derive(Debug, Deserialize)]
-struct JobsListResponse {
-    jobs: Vec<Job>,
+#[serde(untagged)]
+enum JobsListResponse {
+    Bare(Vec<Job>),
+    Wrapped {
+        #[serde(default)]
+        jobs: Vec<Job>,
+    },
+}
+
+impl JobsListResponse {
+    fn into_jobs(self) -> Vec<Job> {
+        match self {
+            JobsListResponse::Bare(jobs) | JobsListResponse::Wrapped { jobs } => jobs,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1389,7 +1404,7 @@ pub fn cancel_job(job_id: &str, creds: &Credentials) -> Result<()> {
 /// Vector of Job summaries
 pub fn list_jobs(creds: &Credentials) -> Result<Vec<Job>> {
     let response: JobsListResponse = make_request("GET", "/jobs", creds, None::<&()>)?;
-    Ok(response.jobs)
+    Ok(response.into_jobs())
 }
 
 /// Get list of supported programming languages.
@@ -4866,7 +4881,7 @@ fn cmd_key(opts: &CliOptions) -> i32 {
 
     if opts.key_buy_credit {
         // key --buy-credit: open our portal's buy credit page
-        let url = format!("{}/buy-credit?key={}", portal_base(), creds.public_key);
+        let url = format!("{}/buy-credit?key={}", portal_base(), pct_encode(&creds.public_key));
         println!("Opening buy credit page in browser...");
         println!("If browser doesn't open, visit: {}", url);
         let opener = if cfg!(target_os = "macos") {
@@ -4926,7 +4941,7 @@ fn cmd_key(opts: &CliOptions) -> i32 {
         "expired" => {
             println!("Expired");
             println!("Public Key: {}", pk);
-            println!("To buy credit: Visit {}/buy-credit?key={}", portal_base(), pk);
+            println!("To buy credit: Visit {}/buy-credit?key={}", portal_base(), pct_encode(pk));
             return EXIT_AUTH_ERROR;
         }
         "suspended" => {

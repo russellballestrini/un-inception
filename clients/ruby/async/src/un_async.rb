@@ -357,7 +357,7 @@ module UnAsync
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
         response = make_request_sync('GET', '/jobs', pk, sk)
-        response['jobs'] || []
+        response.is_a?(Array) ? response : (response['jobs'] || [])
       end
     end
 

@@ -474,9 +474,24 @@ struct ExecuteResponse {
     execution_time_ms: u64,
 }
 
+/// GET /jobs body: our API returns a bare JSON array; a `{"jobs": [...]}`
+/// object is also accepted.
 #[derive(Debug, Deserialize)]
-struct JobsListResponse {
-    jobs: Vec<Job>,
+#[serde(untagged)]
+enum JobsListResponse {
+    Bare(Vec<Job>),
+    Wrapped {
+        #[serde(default)]
+        jobs: Vec<Job>,
+    },
+}
+
+impl JobsListResponse {
+    fn into_jobs(self) -> Vec<Job> {
+        match self {
+            JobsListResponse::Bare(jobs) | JobsListResponse::Wrapped { jobs } => jobs,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1197,7 +1212,7 @@ pub async fn cancel_job(job_id: &str, creds: &Credentials) -> Result<()> {
 /// Vector of Job summaries
 pub async fn list_jobs(creds: &Credentials) -> Result<Vec<Job>> {
     let response: JobsListResponse = make_request("GET", "/jobs", creds, None::<&()>).await?;
-    Ok(response.jobs)
+    Ok(response.into_jobs())
 }
 
 /// Get list of supported programming languages.

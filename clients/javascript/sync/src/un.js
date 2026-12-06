@@ -830,7 +830,7 @@ async function cancelJob(jobId, publicKey, secretKey) {
 async function listJobs(publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const response = await makeRequest('GET', '/jobs', publicKey, secretKey);
-  return response.jobs || [];
+  return Array.isArray(response) ? response : (response.jobs || []);
 }
 
 /**
@@ -3166,7 +3166,7 @@ function keyBilling(data) {
  */
 async function handleKeyBuyCredit(opts) {
   const [pk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
-  const url = `${PORTAL_BASE}/buy-credit?key=${pk}`;
+  const url = `${PORTAL_BASE}/buy-credit?key=${encodeURIComponent(pk)}`;
   console.log('Opening buy credit page in browser...');
   console.log(`If browser doesn't open, visit: ${url}`);
   try {
@@ -3229,7 +3229,7 @@ function printKeyResult(status, data, pk) {
     if (state === 'expired') {
       console.log('Expired');
       console.log(`Public Key: ${pk}`);
-      console.log(`To buy credit: Visit ${PORTAL_BASE}/buy-credit?key=${pk}`);
+      console.log(`To buy credit: Visit ${PORTAL_BASE}/buy-credit?key=${encodeURIComponent(pk)}`);
     } else if (state === 'suspended') {
       console.log('Suspended');
       console.log(`Public Key: ${pk}`);

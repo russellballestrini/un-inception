@@ -95,9 +95,15 @@ except Exception as e:
         print("Executing JSON processing in sandbox...")
         result = execute_code("python", code, public_key, secret_key)
 
-        # Check for errors (sync /execute returns exit_code without status)
+        # Check for errors (sync /execute returns exit_code without status).
+        # A non-zero exit_code is a failure even when status says "completed".
         status = result.get("status")
-        if status == "completed" or (status is None and result.get("exit_code") == 0):
+        exit_code = result.get("exit_code")
+        if exit_code is not None:
+            ok = exit_code == 0 and status in (None, "completed")
+        else:
+            ok = status == "completed"
+        if ok:
             print("\n=== STDOUT ===")
             print(result.get("stdout", ""))
             if result.get("stderr"):

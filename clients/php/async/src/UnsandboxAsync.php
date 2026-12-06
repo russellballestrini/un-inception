@@ -364,7 +364,7 @@ class UnsandboxAsync {
     public function listJobs(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         return $this->makeRequest('GET', '/jobs', $publicKey, $secretKey)->then(function (array $response) {
-            return $response['jobs'] ?? [];
+            return $response === array_values($response) ? $response : ($response['jobs'] ?? []);
         });
     }
 

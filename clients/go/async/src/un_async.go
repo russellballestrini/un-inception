@@ -319,8 +319,9 @@ func validatePathSegment(value, label string) (string, error) {
 	return url.PathEscape(value), nil
 }
 
-// makeRequest makes an authenticated HTTP request to the API (synchronous, internal use)
-func makeRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+// makeRequestRaw makes an authenticated HTTP request to the API (synchronous, internal use)
+// and returns the raw response body
+func makeRequestRaw(method, path string, creds *Credentials, data interface{}) ([]byte, error) {
 	if creds == nil {
 		return nil, fmt.Errorf("credentials are required")
 	}
@@ -365,12 +366,43 @@ func makeRequest(method, path string, creds *Credentials, data interface{}) (map
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	return respBody, nil
+}
+
+// makeRequest makes an authenticated HTTP request and decodes a JSON object response
+func makeRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	respBody, err := makeRequestRaw(method, path, creds, data)
+	if err != nil {
+		return nil, err
+	}
+
 	var result map[string]interface{}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
-
 	return result, nil
+}
+
+// decodeJobsList decodes a GET /jobs body. Our API returns a bare JSON
+// array; an object of the form {"jobs": [...]} is also accepted.
+func decodeJobsList(body []byte) ([]map[string]interface{}, error) {
+	var bare []map[string]interface{}
+	if err := json.Unmarshal(body, &bare); err == nil {
+		if bare == nil {
+			bare = []map[string]interface{}{}
+		}
+		return bare, nil
+	}
+	var wrapped struct {
+		Jobs []map[string]interface{} `json:"jobs"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	if wrapped.Jobs == nil {
+		wrapped.Jobs = []map[string]interface{}{}
+	}
+	return wrapped.Jobs, nil
 }
 
 // getLanguagesCachePath returns path to languages cache file
@@ -661,23 +693,14 @@ func ListJobs(creds *Credentials) <-chan JobListResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("GET", "/jobs", creds, nil)
+		body, err := makeRequestRaw("GET", "/jobs", creds, nil)
 		if err != nil {
 			resultChan <- JobListResult{Err: err}
 			return
 		}
 
-		var jobs []map[string]interface{}
-		if jobsInterface, ok := response["jobs"].([]interface{}); ok {
-			jobs = make([]map[string]interface{}, len(jobsInterface))
-			for i, job := range jobsInterface {
-				if m, ok := job.(map[string]interface{}); ok {
-					jobs[i] = m
-				}
-			}
-		}
-
-		resultChan <- JobListResult{Jobs: jobs}
+		jobs, err := decodeJobsList(body)
+		resultChan <- JobListResult{Jobs: jobs, Err: err}
 	}()
 
 	return resultChan

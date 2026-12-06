@@ -316,8 +316,9 @@ func writePrivateAtomic(targetPath string, content []byte) error {
 	return nil
 }
 
-// makeRequestContext makes an authenticated HTTP request to the API with context support
-func makeRequestContext(ctx context.Context, method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+// makeRequestRawContext makes an authenticated HTTP request to the API with context support
+// and returns the raw response body
+func makeRequestRawContext(ctx context.Context, method, path string, creds *Credentials, data interface{}) ([]byte, error) {
 	if creds == nil {
 		return nil, fmt.Errorf("credentials are required")
 	}
@@ -365,12 +366,43 @@ func makeRequestContext(ctx context.Context, method, path string, creds *Credent
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
+	return respBody, nil
+}
+
+// makeRequestContext makes an authenticated HTTP request and decodes a JSON object response
+func makeRequestContext(ctx context.Context, method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	respBody, err := makeRequestRawContext(ctx, method, path, creds, data)
+	if err != nil {
+		return nil, err
+	}
+
 	var result map[string]interface{}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
-
 	return result, nil
+}
+
+// decodeJobsList decodes a GET /jobs body. Our API returns a bare JSON
+// array; an object of the form {"jobs": [...]} is also accepted.
+func decodeJobsList(body []byte) ([]map[string]interface{}, error) {
+	var bare []map[string]interface{}
+	if err := json.Unmarshal(body, &bare); err == nil {
+		if bare == nil {
+			bare = []map[string]interface{}{}
+		}
+		return bare, nil
+	}
+	var wrapped struct {
+		Jobs []map[string]interface{} `json:"jobs"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	if wrapped.Jobs == nil {
+		wrapped.Jobs = []map[string]interface{}{}
+	}
+	return wrapped.Jobs, nil
 }
 
 // makeRequest makes an authenticated HTTP request to the API
@@ -690,22 +722,11 @@ func CancelJob(creds *Credentials, jobID string) (map[string]interface{}, error)
 
 // ListJobs lists all jobs for the authenticated account
 func ListJobs(creds *Credentials) ([]map[string]interface{}, error) {
-	response, err := makeRequest("GET", "/jobs", creds, nil)
+	body, err := makeRequestRawContext(context.Background(), "GET", "/jobs", creds, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	if jobs, ok := response["jobs"].([]interface{}); ok {
-		result := make([]map[string]interface{}, len(jobs))
-		for i, job := range jobs {
-			if m, ok := job.(map[string]interface{}); ok {
-				result[i] = m
-			}
-		}
-		return result, nil
-	}
-
-	return []map[string]interface{}{}, nil
+	return decodeJobsList(body)
 }
 
 // GetLanguages gets list of supported programming languages
@@ -3727,17 +3748,17 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 // runKeyBuyCredit handles `un key --buy-credit`: open our portal's
 // buy credit page (CLI_SPEC.md "`un key --buy-credit`").
 func runKeyBuyCredit(creds *Credentials) int {
-	url := PortalBase + "/buy-credit?key=" + creds.PublicKey
+	link := PortalBase + "/buy-credit?key=" + url.QueryEscape(creds.PublicKey)
 	fmt.Println("Opening buy credit page in browser...")
-	fmt.Printf("If browser doesn't open, visit: %s\n", url)
+	fmt.Printf("If browser doesn't open, visit: %s\n", link)
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", url)
+		cmd = exec.Command("open", link)
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", url)
+		cmd = exec.Command("cmd", "/c", "start", link)
 	default:
-		cmd = exec.Command("xdg-open", url)
+		cmd = exec.Command("xdg-open", link)
 	}
 	_ = cmd.Run()
 	return ExitSuccess
@@ -3800,7 +3821,7 @@ func runKey(creds *Credentials) int {
 	case "expired":
 		fmt.Println("Expired")
 		fmt.Printf("Public Key: %s\n", pk)
-		fmt.Println("To buy credit: Visit " + PortalBase + "/buy-credit?key=" + pk)
+		fmt.Println("To buy credit: Visit " + PortalBase + "/buy-credit?key=" + url.QueryEscape(pk))
 		return ExitAuthError
 	case "suspended":
 		fmt.Println("Suspended")

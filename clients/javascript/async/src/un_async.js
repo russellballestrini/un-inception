@@ -694,7 +694,7 @@ async function cancelJob(jobId, publicKey, secretKey) {
 async function listJobs(publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const response = await makeRequest('GET', '/jobs', publicKey, secretKey);
-  return response.jobs || [];
+  return Array.isArray(response) ? response : (response.jobs || []);
 }
 
 /**

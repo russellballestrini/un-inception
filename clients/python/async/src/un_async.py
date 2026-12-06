@@ -3681,7 +3681,7 @@ def _key_billing(result: dict) -> str:
 def _handle_key_buy_credit(public_key: str, secret_key: str):
     """un key --buy-credit: open our portal's buy credit page."""
     public_key, _ = _resolve_credentials(public_key, secret_key)
-    url = f"{PORTAL_BASE}/buy-credit?key={public_key}"
+    url = f"{PORTAL_BASE}/buy-credit?key={quote(public_key, safe='')}"
     print("Opening buy credit page in browser...")
     print(f"If browser doesn't open, visit: {url}")
     try:
@@ -3729,7 +3729,7 @@ async def _handle_key_command(public_key: str, secret_key: str):
         if state == "expired":
             print("Expired")
             print(f"Public Key: {public_key}")
-            print(f"To buy credit: Visit {PORTAL_BASE}/buy-credit?key={public_key}")
+            print(f"To buy credit: Visit {PORTAL_BASE}/buy-credit?key={quote(public_key, safe='')}")
         elif state == "suspended":
             print("Suspended")
             print(f"Public Key: {public_key}")

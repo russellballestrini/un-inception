@@ -400,6 +400,17 @@ public class Un {
         String secretKey,
         Map<String, Object> data
     ) throws IOException {
+        return parseJson(makeRequestRaw(method, path, publicKey, secretKey, data));
+    }
+
+    /** Make an authenticated request and return the raw (unparsed) response body. */
+    private static String makeRequestRaw(
+        String method,
+        String path,
+        String publicKey,
+        String secretKey,
+        Map<String, Object> data
+    ) throws IOException {
         String url = API_BASE + path;
         long timestamp = System.currentTimeMillis() / 1000;
         // A GET carries no body, so it signs none; every other method signs what it sends
@@ -469,7 +480,7 @@ public class Un {
             );
         }
 
-        return parseJson(responseBody);
+        return responseBody;
     }
 
     // ========================================================================
@@ -616,6 +627,37 @@ public class Un {
     // ========================================================================
     // Simple JSON Serialization/Deserialization
     // ========================================================================
+
+    /**
+     * Parse any JSON value (object, array, scalar). Empty input yields an empty map.
+     */
+    private static Object parseJsonValue(String json) {
+        if (json == null || json.trim().isEmpty()) {
+            return new HashMap<String, Object>();
+        }
+        return parseValue(json.trim(), new int[]{0});
+    }
+
+    /**
+     * Extract a job list from a GET /jobs body. Our API returns a bare JSON
+     * array; an object of the form {"jobs": [...]} is also accepted.
+     */
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> jobsFromResponse(Object parsed) {
+        Object jobs = parsed;
+        if (parsed instanceof Map) {
+            jobs = ((Map<String, Object>) parsed).get("jobs");
+        }
+        List<Map<String, Object>> result = new ArrayList<>();
+        if (jobs instanceof List) {
+            for (Object item : (List<?>) jobs) {
+                if (item instanceof Map) {
+                    result.add((Map<String, Object>) item);
+                }
+            }
+        }
+        return result;
+    }
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> parseJson(String json) {
@@ -1239,24 +1281,13 @@ public class Un {
      * @throws CredentialsException if credentials cannot be found
      * @throws ApiException if API returns an error
      */
-    @SuppressWarnings("unchecked")
     public static List<Map<String, Object>> listJobs(
         String publicKey,
         String secretKey
     ) throws IOException {
         String[] creds = resolveCredentials(publicKey, secretKey);
-        Map<String, Object> response = makeRequest("GET", "/jobs", creds[0], creds[1], null);
-        Object jobs = response.get("jobs");
-        if (jobs instanceof List) {
-            List<Map<String, Object>> result = new ArrayList<>();
-            for (Object item : (List<?>) jobs) {
-                if (item instanceof Map) {
-                    result.add((Map<String, Object>) item);
-                }
-            }
-            return result;
-        }
-        return new ArrayList<>();
+        String body = makeRequestRaw("GET", "/jobs", creds[0], creds[1], null);
+        return jobsFromResponse(parseJsonValue(body));
     }
 
     /**

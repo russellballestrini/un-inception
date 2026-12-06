@@ -332,7 +332,7 @@ class Unsandbox {
     public function listJobs(?string $publicKey = null, ?string $secretKey = null): array {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         $response = $this->makeRequest('GET', '/jobs', $publicKey, $secretKey);
-        return $response['jobs'] ?? [];
+        return $response === array_values($response) ? $response : ($response['jobs'] ?? []);
     }
 
     /**
