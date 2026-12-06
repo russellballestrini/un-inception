@@ -129,19 +129,22 @@ const String reset = '\x1B[0m';
 const int languagesCacheTtl = 3600; // 1 hour in seconds
 
 const Map<String, String> extMap = {
-  '.py': 'python', '.js': 'javascript', '.ts': 'typescript',
-  '.rb': 'ruby', '.php': 'php', '.pl': 'perl', '.lua': 'lua',
-  '.sh': 'bash', '.go': 'go', '.rs': 'rust', '.c': 'c',
+  '.py': 'python', '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
+  '.ts': 'typescript', '.rb': 'ruby', '.php': 'php', '.pl': 'perl', '.pm': 'perl',
+  '.raku': 'raku', '.rakumod': 'raku', '.p6': 'raku', '.pl6': 'raku',
+  '.sh': 'bash', '.bash': 'bash', '.r': 'r', '.R': 'r', '.lua': 'lua',
+  '.go': 'go', '.rs': 'rust', '.c': 'c',
   '.cpp': 'cpp', '.cc': 'cpp', '.cxx': 'cpp',
-  '.java': 'java', '.kt': 'kotlin', '.cs': 'csharp', '.fs': 'fsharp',
-  '.hs': 'haskell', '.ml': 'ocaml', '.clj': 'clojure', '.scm': 'scheme',
-  '.lisp': 'commonlisp', '.erl': 'erlang', '.ex': 'elixir', '.exs': 'elixir',
-  '.jl': 'julia', '.r': 'r', '.R': 'r', '.cr': 'crystal',
-  '.d': 'd', '.nim': 'nim', '.zig': 'zig', '.v': 'v',
-  '.dart': 'dart', '.groovy': 'groovy', '.scala': 'scala',
-  '.f90': 'fortran', '.f95': 'fortran', '.cob': 'cobol',
-  '.pro': 'prolog', '.forth': 'forth', '.4th': 'forth',
-  '.tcl': 'tcl', '.raku': 'raku', '.m': 'objc',
+  '.java': 'java', '.kt': 'kotlin', '.kts': 'kotlin', '.m': 'objc', '.cs': 'csharp',
+  '.fs': 'fsharp', '.fsx': 'fsharp', '.hs': 'haskell', '.ml': 'ocaml', '.clj': 'clojure',
+  '.scm': 'scheme', '.ss': 'scheme', '.erl': 'erlang', '.ex': 'elixir', '.exs': 'elixir',
+  '.jl': 'julia', '.d': 'd', '.nim': 'nim', '.zig': 'zig', '.v': 'v', '.cr': 'crystal',
+  '.dart': 'dart', '.groovy': 'groovy',
+  '.f': 'fortran', '.f90': 'fortran', '.f95': 'fortran', '.f03': 'fortran', '.f08': 'fortran',
+  '.lisp': 'commonlisp', '.cl': 'commonlisp', '.lsp': 'lumbda',
+  '.cob': 'cobol', '.cbl': 'cobol', '.tcl': 'tcl', '.awk': 'awk',
+  '.pro': 'prolog', '.p': 'prolog', '.4th': 'forth', '.forth': 'forth', '.fth': 'forth',
+  '.ps1': 'powershell',
 };
 
 class Args {
@@ -295,7 +298,7 @@ String detectLanguage(String filename) {
   if (dotIndex == -1) {
     throw Exception('Cannot detect language: no file extension');
   }
-  final ext = filename.substring(dotIndex).toLowerCase();
+  final ext = filename.substring(dotIndex);
   final lang = extMap[ext];
   if (lang == null) {
     throw Exception('Unsupported file extension: $ext');
@@ -366,9 +369,71 @@ Future<void> saveLanguagesCache(Map<String, dynamic> response) async {
   }
 }
 
+/// Print a 402 (payment) or 429 (rate limit) API error to stderr, matching
+/// our C print_http_error. Returns true when [status] was 402 or 429.
+bool printPaymentRateError(int status, String body, [String? retryAfterHeader]) {
+  if (status != 402 && status != 429) return false;
+  Map<String, dynamic> j = {};
+  try {
+    final d = jsonDecode(body);
+    if (d is Map<String, dynamic>) j = d;
+  } catch (_) {}
+  String? str(dynamic v) => (v is String && v.isNotEmpty) ? v : null;
+  final error = str(j['error']);
+  final message = str(j['message']);
+  final fund = j['fund'];
+  final buyUrl = str(j['buy_credit_url']) ??
+      (fund is Map ? str(fund['card_url']) : null) ??
+      str(j['topup_url']);
+  if (status == 402) {
+    if (error == 'out_of_credit') {
+      stderr.writeln('Error: Out of credit (HTTP 402)');
+    } else if (error == 'deep_freeze') {
+      stderr.writeln('Error: Account in deep freeze (HTTP 402)');
+    } else {
+      stderr.writeln('Error: Payment required (HTTP 402)');
+    }
+    final detail = message ?? error;
+    if (detail != null) stderr.writeln('  $detail');
+    if (buyUrl != null) stderr.writeln('  Buy credit: $buyUrl');
+  } else {
+    final detail = message ?? error;
+    if (detail != null) {
+      stderr.writeln('Error: Rate limit exceeded (HTTP 429): $detail');
+    } else {
+      stderr.writeln('Error: Too many requests (HTTP 429). Please wait and try again.');
+    }
+    int retry = int.tryParse(retryAfterHeader?.trim() ?? '') ?? 0;
+    if (retry <= 0) {
+      final ra = j['retry_after_s'] ?? j['retry_after'];
+      if (ra is num) retry = ra.toInt();
+    }
+    if (retry > 0) stderr.writeln('  Retry after $retry seconds.');
+    if (buyUrl != null) stderr.writeln('  Buy credit: $buyUrl');
+  }
+  return true;
+}
+
+/// Read the Retry-After value from a curl -D header dump (last response wins).
+String? _retryAfterFromHeaderFile(File headerFile) {
+  try {
+    String? value;
+    for (final line in headerFile.readAsLinesSync()) {
+      final idx = line.indexOf(':');
+      if (idx > 0 && line.substring(0, idx).trim().toLowerCase() == 'retry-after') {
+        value = line.substring(idx + 1).trim();
+      }
+    }
+    return value;
+  } catch (_) {
+    return null;
+  }
+}
+
 Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, String? jsonData, String publicKey, String? secretKey, {String? baseUrl}) async {
   final base = baseUrl ?? apiBase;
   final tempFile = await File('${Directory.systemTemp.path}/un_request_${DateTime.now().millisecondsSinceEpoch}.json').create();
+  final headerFile = File('${tempFile.path}.headers');
 
   try {
     final body = jsonData ?? '';
@@ -376,7 +441,9 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
       await tempFile.writeAsString(jsonData);
     }
 
-    final args = ['curl', '-s', '-X', method, '$base$endpoint',
+    // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
+    final args = ['curl', '-s', '-w', '\n%{http_code}', '-D', headerFile.path,
+                  '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
     // Add HMAC authentication headers if secretKey is provided
@@ -405,7 +472,14 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
       throw Exception('curl failed: ${result.stderr}');
     }
 
-    final response = result.stdout as String;
+    final output = result.stdout as String;
+    final nl = output.lastIndexOf('\n');
+    final statusCode = nl >= 0 ? (int.tryParse(output.substring(nl + 1).trim()) ?? 0) : 0;
+    final response = nl >= 0 ? output.substring(0, nl) : output;
+
+    if (printPaymentRateError(statusCode, response, _retryAfterFromHeaderFile(headerFile))) {
+      exit(1);
+    }
 
     // Check for timestamp authentication errors
     if (response.toLowerCase().contains('timestamp') &&
@@ -422,6 +496,7 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
     return jsonDecode(response) as Map<String, dynamic>;
   } finally {
     await tempFile.delete();
+    if (await headerFile.exists()) await headerFile.delete();
   }
 }
 
@@ -429,6 +504,7 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
 Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, String? jsonData, String publicKey, String? secretKey, {String? baseUrl, String? sudoOtp, String? sudoChallenge}) async {
   final base = baseUrl ?? apiBase;
   final tempFile = await File('${Directory.systemTemp.path}/un_request_${DateTime.now().millisecondsSinceEpoch}.json').create();
+  final headerFile = File('${tempFile.path}.headers');
 
   try {
     final body = jsonData ?? '';
@@ -436,7 +512,9 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
       await tempFile.writeAsString(jsonData);
     }
 
-    final args = ['curl', '-s', '-w', '%{http_code}', '-X', method, '$base$endpoint',
+    // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
+    final args = ['curl', '-s', '-w', '%{http_code}', '-D', headerFile.path,
+                  '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
     // Add HMAC authentication headers if secretKey is provided
@@ -482,9 +560,14 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
       responseBody = output.substring(0, output.length - 3);
     }
 
+    if (printPaymentRateError(statusCode, responseBody, _retryAfterFromHeaderFile(headerFile))) {
+      exit(1);
+    }
+
     return (statusCode, responseBody);
   } finally {
     await tempFile.delete();
+    if (await headerFile.exists()) await headerFile.delete();
   }
 }
 
@@ -562,6 +645,9 @@ Future<Map<String, dynamic>?> apiRequestTextCurl(String endpoint, String method,
     if (output.length >= 3) {
       final statusCode = int.tryParse(output.substring(output.length - 3)) ?? 0;
       final responseBody = output.substring(0, output.length - 3);
+      if (printPaymentRateError(statusCode, responseBody)) {
+        exit(1);
+      }
       if (statusCode >= 200 && statusCode < 300) {
         if (responseBody.isNotEmpty) {
           try {
@@ -1466,6 +1552,8 @@ void _writeLogCursor() {
 
 Future<HttpClientResponse> _logsOpen(HttpClient client, String publicKey, String? secretKey, String path, String url, bool stream) async {
   final req = await client.getUrl(Uri.parse(url));
+  // Never follow redirects: HMAC headers must not leak cross-origin
+  req.followRedirects = false;
   req.headers.set('User-Agent', 'un-cli/2.0');
   req.headers.set('Authorization', 'Bearer $publicKey');
   if (stream) req.headers.set('Accept', 'text/event-stream');
@@ -1759,6 +1847,8 @@ Future<List<dynamic>> rotatePost(String publicKey, String secretKey, String? otp
   final client = HttpClient();
   try {
     final req = await client.postUrl(Uri.parse('$apiBase$path'));
+    // Never follow redirects: HMAC headers must not leak cross-origin
+    req.followRedirects = false;
     req.headers.set('Authorization', 'Bearer $publicKey');
     req.headers.set('X-Timestamp', timestamp);
     req.headers.set('X-Signature', signature);

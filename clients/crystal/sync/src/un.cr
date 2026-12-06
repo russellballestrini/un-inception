@@ -46,19 +46,22 @@ require "openssl/hmac"
 
 # Extension to language mapping
 EXT_MAP = {
-  ".jl" => "julia", ".r" => "r", ".cr" => "crystal",
-  ".f90" => "fortran", ".cob" => "cobol", ".pro" => "prolog",
-  ".forth" => "forth", ".4th" => "forth", ".py" => "python",
-  ".js" => "javascript", ".ts" => "typescript", ".rb" => "ruby",
-  ".php" => "php", ".pl" => "perl", ".lua" => "lua", ".sh" => "bash",
-  ".go" => "go", ".rs" => "rust", ".c" => "c", ".cpp" => "cpp",
-  ".cc" => "cpp", ".cxx" => "cpp", ".java" => "java", ".kt" => "kotlin",
-  ".cs" => "csharp", ".fs" => "fsharp", ".hs" => "haskell",
-  ".ml" => "ocaml", ".clj" => "clojure", ".scm" => "scheme",
-  ".lisp" => "commonlisp", ".erl" => "erlang", ".ex" => "elixir",
-  ".exs" => "elixir", ".d" => "d", ".nim" => "nim", ".zig" => "zig",
-  ".v" => "v", ".dart" => "dart", ".groovy" => "groovy",
-  ".scala" => "scala", ".tcl" => "tcl", ".raku" => "raku", ".m" => "objc"
+  ".py" => "python", ".js" => "javascript", ".mjs" => "javascript", ".cjs" => "javascript",
+  ".ts" => "typescript", ".rb" => "ruby", ".php" => "php", ".pl" => "perl", ".pm" => "perl",
+  ".raku" => "raku", ".rakumod" => "raku", ".p6" => "raku", ".pl6" => "raku",
+  ".sh" => "bash", ".bash" => "bash", ".r" => "r", ".R" => "r", ".lua" => "lua",
+  ".go" => "go", ".rs" => "rust", ".c" => "c",
+  ".cpp" => "cpp", ".cc" => "cpp", ".cxx" => "cpp",
+  ".java" => "java", ".kt" => "kotlin", ".kts" => "kotlin", ".m" => "objc", ".cs" => "csharp",
+  ".fs" => "fsharp", ".fsx" => "fsharp", ".hs" => "haskell", ".ml" => "ocaml", ".clj" => "clojure",
+  ".scm" => "scheme", ".ss" => "scheme", ".erl" => "erlang", ".ex" => "elixir", ".exs" => "elixir",
+  ".jl" => "julia", ".d" => "d", ".nim" => "nim", ".zig" => "zig", ".v" => "v", ".cr" => "crystal",
+  ".dart" => "dart", ".groovy" => "groovy",
+  ".f" => "fortran", ".f90" => "fortran", ".f95" => "fortran", ".f03" => "fortran", ".f08" => "fortran",
+  ".lisp" => "commonlisp", ".cl" => "commonlisp", ".lsp" => "lumbda",
+  ".cob" => "cobol", ".cbl" => "cobol", ".tcl" => "tcl", ".awk" => "awk",
+  ".pro" => "prolog", ".p" => "prolog", ".4th" => "forth", ".forth" => "forth", ".fth" => "forth",
+  ".ps1" => "powershell",
 }
 
 # ANSI color codes
@@ -76,7 +79,7 @@ MAX_ENV_CONTENT_SIZE = 65536
 LANGUAGES_CACHE_TTL = 3600  # 1 hour in seconds
 
 def detect_language(filename : String) : String
-  ext = File.extname(filename).downcase
+  ext = File.extname(filename)
   EXT_MAP.fetch(ext, "unknown")
 end
 
@@ -212,6 +215,69 @@ def extract_challenge_id(response_body : String) : String?
   end
 end
 
+def json_str_field(h : Hash(String, JSON::Any)?, key : String) : String?
+  return nil unless h
+  v = h[key]?.try(&.as_s?)
+  v && !v.empty? ? v : nil
+end
+
+def json_int_field(h : Hash(String, JSON::Any)?, key : String) : Int64?
+  return nil unless h
+  v = h[key]?
+  return nil unless v
+  v.as_i64? || v.as_f?.try(&.to_i64)
+end
+
+# Print 402 (payment) / 429 (rate limit) errors like our C print_http_error.
+# Returns true when status was 402 or 429.
+def print_payment_rate_error(status : Int32, body : String, retry_after_header : String? = nil) : Bool
+  return false unless status == 402 || status == 429
+  j = begin
+    JSON.parse(body).as_h?
+  rescue
+    nil
+  end
+  error = json_str_field(j, "error")
+  message = json_str_field(j, "message")
+  detail = message || error
+  fund = j ? j["fund"]?.try(&.as_h?) : nil
+  buy_url = json_str_field(j, "buy_credit_url") || json_str_field(fund, "card_url") || json_str_field(j, "topup_url")
+  if status == 402
+    if error == "out_of_credit"
+      STDERR.puts "Error: Out of credit (HTTP 402)"
+    elsif error == "deep_freeze"
+      STDERR.puts "Error: Account in deep freeze (HTTP 402)"
+    else
+      STDERR.puts "Error: Payment required (HTTP 402)"
+    end
+    STDERR.puts "  #{detail}" if detail
+  else
+    if detail
+      STDERR.puts "Error: Rate limit exceeded (HTTP 429): #{detail}"
+    else
+      STDERR.puts "Error: Too many requests (HTTP 429). Please wait and try again."
+    end
+    retry_s = retry_after_header.try(&.strip.to_i64?) || 0_i64
+    retry_s = json_int_field(j, "retry_after_s") || json_int_field(j, "retry_after") || 0_i64 if retry_s <= 0
+    STDERR.puts "  Retry after #{retry_s} seconds." if retry_s > 0
+  end
+  STDERR.puts "  Buy credit: #{buy_url}" if buy_url
+  true
+end
+
+# Crystal's HTTP::Client never follows redirects, so HMAC headers cannot leak
+# cross-origin; a 3xx is surfaced as an error instead of being followed.
+# 402/429 are reported via print_payment_rate_error. Both exit non-zero.
+def check_http_response(response : HTTP::Client::Response)
+  code = response.status_code
+  if code >= 300 && code < 400
+    location = response.headers["Location"]? || "(none)"
+    STDERR.puts "#{RED}Error: Unexpected redirect (HTTP #{code}) to #{location}; not followed#{RESET}"
+    exit 1
+  end
+  exit 1 if print_payment_rate_error(code, response.body, response.headers["Retry-After"]?)
+end
+
 def handle_sudo_challenge(response_body : String, public_key : String, secret_key : String?, method : String, endpoint : String, body : String?) : JSON::Any
   challenge_id = extract_challenge_id(response_body)
 
@@ -267,6 +333,7 @@ def handle_sudo_challenge(response_body : String, public_key : String, secret_ke
       exit 1
     end
 
+    check_http_response(response)
     if response.status_code >= 200 && response.status_code < 300
       STDERR.puts "#{GREEN}Operation completed successfully#{RESET}"
       JSON.parse(response.body)
@@ -329,6 +396,7 @@ def api_request_with_sudo(endpoint : String, public_key : String, secret_key : S
       exit 1
     end
 
+    check_http_response(response)
     {response.status_code, JSON.parse(response.body)}
   rescue ex
     error_msg = ex.message || ""
@@ -385,6 +453,7 @@ def api_request(endpoint : String, public_key : String, secret_key : String?, me
       exit 1
     end
 
+    check_http_response(response)
     JSON.parse(response.body)
   rescue ex
     error_msg = ex.message || ""
@@ -423,6 +492,7 @@ def api_request_text(endpoint : String, public_key : String, secret_key : String
 
   begin
     response = HTTP::Client.put(url, headers: headers, body: body)
+    check_http_response(response)
     return response.status_code >= 200 && response.status_code < 300
   rescue
     return false
@@ -971,6 +1041,7 @@ def cmd_key(args)
     STDERR.puts "#{RED}Error: Failed to validate key: #{ex.message}#{RESET}"
     exit 1
   end
+  check_http_response(response)
   result = (JSON.parse(response.body) rescue JSON.parse("{}"))
   result = JSON.parse("{}") unless result.as_h?
 

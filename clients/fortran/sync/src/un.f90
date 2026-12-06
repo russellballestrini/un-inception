@@ -137,6 +137,28 @@ module unsandbox_sdk
         'ih=$( { printf "$ip"; cat; } | $S | cut -c1-64 | sed "s/../0x& /g"); ' // &
         'x=; for c in $ih; do x="$x\\$((c>>6))$((c>>3&7))$((c&7))"; done; ' // &
         '{ printf "$op"; printf "$x"; } | $S | cut -c1-64'
+
+    ! HTTP 402/429 reporter (POSIX sh, mirrors C print_http_error). Exported as
+    ! UNSB_PAYERR. Usage: printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ CODE [HDRFILE]
+    ! Reads the JSON body on stdin; for 402/429 prints the formatted error to
+    ! stderr and exits 1, otherwise exits 0. HDRFILE (curl -D) gives Retry-After.
+    character(len=*), parameter :: PAYERR_SH = &
+        'b=$(cat); case "$1" in 402|429) ;; *) exit 0;; esac; ' // &
+        'J() { printf %s "$b" | jq -r "$1" 2>/dev/null; }; ' // &
+        'm=$(J ''.message // .error // empty''); ' // &
+        'u=$(J ''.buy_credit_url // .fund.card_url? // .topup_url // empty''); ' // &
+        'if [ "$1" = 402 ]; then case $(J ''.error // empty'') in ' // &
+        'out_of_credit) t=''Out of credit'';; deep_freeze) t=''Account in deep freeze'';; ' // &
+        '*) t=''Payment required'';; esac; echo "Error: $t (HTTP 402)" >&2; ' // &
+        '[ -z "$m" ] || echo "  $m" >&2; ' // &
+        'else if [ -n "$m" ]; then echo "Error: Rate limit exceeded (HTTP 429): $m" >&2; ' // &
+        'else echo ''Error: Too many requests (HTTP 429). Please wait and try again.'' >&2; fi; ' // &
+        'r=; [ -n "$2" ] && [ -f "$2" ] && r=$(tr -d ''\r'' < "$2" | ' // &
+        'sed -n ''s/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p'' ' // &
+        '| tail -n 1); ' // &
+        '[ -n "$r" ] || r=$(J ''(.retry_after_s // .retry_after // 0) | tonumber? // 0 | floor''); ' // &
+        '[ "${r:-0}" -gt 0 ] 2>/dev/null && echo "  Retry after $r seconds." >&2; fi; ' // &
+        '[ -z "$u" ] || echo "  Buy credit: $u" >&2; exit 1'
     character(len=*), parameter, public :: PORTAL_BASE = 'https://unsandbox.com'
     integer, parameter, public :: DEFAULT_TTL = 60
     integer, parameter, public :: DEFAULT_TIMEOUT = 300
@@ -354,13 +376,14 @@ contains
     !--------------------------------------------------------------------------
     ! Subroutine: export_signing_env
     ! Description: Hand the secret and the signing helper to child shells via
-    !              the environment (UNSB_SK, UNSB_HMAC). See HMAC_SH.
+    !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR). See HMAC_SH.
     !--------------------------------------------------------------------------
     subroutine export_signing_env(secret_key)
         character(len=*), intent(in) :: secret_key
 
         call set_env('UNSB_SK', trim(secret_key))
         call set_env('UNSB_HMAC', HMAC_SH)
+        call set_env('UNSB_PAYERR', PAYERR_SH)
     end subroutine export_signing_env
 
     !--------------------------------------------------------------------------
@@ -533,12 +556,24 @@ contains
         select case (trim(ext))
             case ('.py')
                 language = 'python'
-            case ('.js')
+            case ('.js', '.mjs', '.cjs')
                 language = 'javascript'
             case ('.ts')
                 language = 'typescript'
             case ('.rb')
                 language = 'ruby'
+            case ('.php')
+                language = 'php'
+            case ('.pl', '.pm')
+                language = 'perl'
+            case ('.raku', '.rakumod', '.p6', '.pl6')
+                language = 'raku'
+            case ('.sh', '.bash')
+                language = 'bash'
+            case ('.r', '.R')
+                language = 'r'
+            case ('.lua')
+                language = 'lua'
             case ('.go')
                 language = 'go'
             case ('.rs')
@@ -549,52 +584,28 @@ contains
                 language = 'cpp'
             case ('.java')
                 language = 'java'
-            case ('.kt')
+            case ('.kt', '.kts')
                 language = 'kotlin'
+            case ('.m')
+                language = 'objc'
             case ('.cs')
                 language = 'csharp'
-            case ('.fs')
+            case ('.fs', '.fsx')
                 language = 'fsharp'
-            case ('.sh')
-                language = 'bash'
-            case ('.pl')
-                language = 'perl'
-            case ('.lua')
-                language = 'lua'
-            case ('.php')
-                language = 'php'
             case ('.hs')
                 language = 'haskell'
             case ('.ml')
                 language = 'ocaml'
             case ('.clj')
                 language = 'clojure'
-            case ('.scm')
+            case ('.scm', '.ss')
                 language = 'scheme'
-            case ('.lisp')
-                language = 'commonlisp'
             case ('.erl')
                 language = 'erlang'
             case ('.ex', '.exs')
                 language = 'elixir'
             case ('.jl')
                 language = 'julia'
-            case ('.r', '.R')
-                language = 'r'
-            case ('.cr')
-                language = 'crystal'
-            case ('.f90', '.f95')
-                language = 'fortran'
-            case ('.cob')
-                language = 'cobol'
-            case ('.pro')
-                language = 'prolog'
-            case ('.forth', '.4th')
-                language = 'forth'
-            case ('.tcl')
-                language = 'tcl'
-            case ('.raku')
-                language = 'raku'
             case ('.d')
                 language = 'd'
             case ('.nim')
@@ -603,16 +614,30 @@ contains
                 language = 'zig'
             case ('.v')
                 language = 'v'
-            case ('.groovy')
-                language = 'groovy'
-            case ('.scala')
-                language = 'scala'
+            case ('.cr')
+                language = 'crystal'
             case ('.dart')
                 language = 'dart'
+            case ('.groovy')
+                language = 'groovy'
+            case ('.f', '.f90', '.f95', '.f03', '.f08')
+                language = 'fortran'
+            case ('.lisp', '.cl')
+                language = 'commonlisp'
+            case ('.lsp')
+                language = 'lumbda'
+            case ('.cob', '.cbl')
+                language = 'cobol'
+            case ('.tcl')
+                language = 'tcl'
             case ('.awk')
                 language = 'awk'
-            case ('.m')
-                language = 'objc'
+            case ('.pro', '.p')
+                language = 'prolog'
+            case ('.4th', '.forth', '.fth')
+                language = 'forth'
+            case ('.ps1')
+                language = 'powershell'
             case default
                 status = 1
         end select
@@ -703,13 +728,15 @@ contains
             trim(os_jq), '}'' < "$TMPFILE"); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'RESP=$(curl -s -X POST ', trim(api_base_url()), '/execute ', &
+            'RESP=$(curl -s -w "\n%{http_code}" -X POST ', trim(api_base_url()), '/execute ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
             '--data-binary "$BODY"); ', &
-            'rm -f "$TMPFILE"; ', &
+            'rm -f "$TMPFILE"; CODE=$(printf "%s\n" "$RESP" | tail -n 1); ', &
+            'RESP=$(printf "%s\n" "$RESP" | sed ''$d''); ', &
+            'printf %s "$RESP" | sh -c "$UNSB_PAYERR" _ "$CODE" || exit 1; ', &
             'echo "$RESP" | jq -r ".stdout // empty"; ', &
             'echo "$RESP" | jq -r ".stderr // empty" >&2; ', &
             'echo "$RESP" | jq -r ".exit_code // 0"'
@@ -755,7 +782,7 @@ contains
             return
         end if
 
-        write(cmd, '(20A)') &
+        write(cmd, '(40A)') &
             'TMPFILE=$(mktemp); ', &
             'cat > "$TMPFILE" << ''CODEEOF''', char(10), trim(code), char(10), 'CODEEOF', char(10), &
             'BODY=$(jq -Rs ''{language: "', trim(language), '", code: .', trim(os_jq), '}'' < "$TMPFILE"); ', &
@@ -1313,12 +1340,14 @@ contains
             'TS=$(date +%s); ', &
             'BODY=$(jq -Rs ''{language: "', trim(language), '", code: .', os_jq(), '}'' < "', trim(fname), '"); ', &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X POST $UN_API/execute ', &
+            'HF=$(mktemp); CODE=$(curl -s -D "$HF" -w "%{http_code}" -X POST $UN_API/execute ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary "$BODY" -o /tmp/unsandbox_resp.json; ', &
+            '--data-binary "$BODY" -o /tmp/unsandbox_resp.json); ', &
+            'sh -c "$UNSB_PAYERR" _ "$CODE" "$HF" < /tmp/unsandbox_resp.json || ', &
+            '{ rm -f "$HF" /tmp/unsandbox_resp.json; exit 1; }; rm -f "$HF"; ', &
             'RESP=$(cat /tmp/unsandbox_resp.json); ', &
             'if echo "$RESP" | grep -q "timestamp" && ', &
             '(echo "$RESP" | grep -Eq "(401|expired|invalid)"); then ', &
@@ -1786,7 +1815,7 @@ contains
                 'echo -e "\x1b[32mService unfreeze_on_demand set to $ENABLED: ', trim(service_id), '\x1b[0m"'
             call execute_command_line(trim(full_cmd), wait=.true.)
         else if (trim(operation) == 'dump-bootstrap' .and. len_trim(service_id) > 0) then
-            write(full_cmd, '(30A)') &
+            write(full_cmd, '(40A)') &
                 'echo "Fetching bootstrap script from ', trim(service_id), '..." >&2; ', &
                 'BODY=''{"command":"cat /tmp/bootstrap.sh"}''; ', &
                 'TS=$(date +%s); ', &
@@ -1946,7 +1975,7 @@ contains
             call execute_command_line(trim(full_cmd), wait=.true.)
         else if (trim(operation) == 'delete' .and. len_trim(snapshot_id) > 0) then
             ! Delete snapshot (with sudo)
-            write(full_cmd, '(30A)') &
+            write(full_cmd, '(40A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/snapshots/', trim(snapshot_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'RESP=$(curl -s -w "\n%{http_code}" -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
@@ -1981,7 +2010,7 @@ contains
             call execute_command_line(trim(full_cmd), wait=.true.)
         else if (trim(operation) == 'unlock' .and. len_trim(snapshot_id) > 0) then
             ! Unlock snapshot (with sudo)
-            write(full_cmd, '(30A)') &
+            write(full_cmd, '(40A)') &
                 'TS=$(date +%s); ', &
                 'BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &

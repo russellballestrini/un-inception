@@ -140,10 +140,23 @@ immutable int LANGUAGES_CACHE_TTL = 3600; // 1 hour in seconds
 
 string detectLanguage(string filename) {
     string[string] langMap = [
-        ".py": "python", ".js": "javascript", ".ts": "typescript",
-        ".go": "go", ".rs": "rust", ".c": "c", ".cpp": "cpp",
-        ".d": "d", ".zig": "zig", ".nim": "nim", ".v": "v",
-        ".rb": "ruby", ".php": "php", ".sh": "bash"
+        ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+        ".ts": "typescript", ".rb": "ruby", ".php": "php", ".pl": "perl", ".pm": "perl",
+        ".raku": "raku", ".rakumod": "raku", ".p6": "raku", ".pl6": "raku",
+        ".sh": "bash", ".bash": "bash", ".r": "r", ".R": "r", ".lua": "lua",
+        ".go": "go", ".rs": "rust", ".c": "c",
+        ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".java": "java",
+        ".kt": "kotlin", ".kts": "kotlin", ".m": "objc", ".cs": "csharp",
+        ".fs": "fsharp", ".fsx": "fsharp", ".hs": "haskell", ".ml": "ocaml",
+        ".clj": "clojure", ".scm": "scheme", ".ss": "scheme", ".erl": "erlang",
+        ".ex": "elixir", ".exs": "elixir", ".jl": "julia", ".d": "d",
+        ".nim": "nim", ".zig": "zig", ".v": "v", ".cr": "crystal",
+        ".dart": "dart", ".groovy": "groovy",
+        ".f": "fortran", ".f90": "fortran", ".f95": "fortran", ".f03": "fortran", ".f08": "fortran",
+        ".lisp": "commonlisp", ".cl": "commonlisp", ".lsp": "lumbda",
+        ".cob": "cobol", ".cbl": "cobol", ".tcl": "tcl", ".awk": "awk",
+        ".pro": "prolog", ".p": "prolog",
+        ".4th": "forth", ".forth": "forth", ".fth": "forth", ".ps1": "powershell"
     ];
 
     string ext = extension(filename);
@@ -350,9 +363,72 @@ string buildAuthHeaders(string method, string path, string body, string publicKe
                   publicKey, timestamp, signature);
 }
 
+// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
+// retryAfterHeader is the Retry-After response header in seconds (0 if unknown).
+void printPaymentRateError(int status, string body_, long retryAfterHeader = 0) {
+    if (status != 402 && status != 429) return;
+    JSONValue root;
+    try { root = parseJSON(body_); } catch (Exception) {}
+
+    long jNumber(JSONValue v, string key) {
+        if (v.type != JSONType.object) return 0;
+        auto p = key in v.object;
+        if (p is null) return 0;
+        if (p.type == JSONType.integer) return p.integer;
+        if (p.type == JSONType.uinteger) return cast(long) p.uinteger;
+        if (p.type == JSONType.float_) return cast(long) p.floating;
+        return 0;
+    }
+
+    string error = jStr(root, "error");
+    string message = jStr(root, "message");
+    string buyUrl = jStr(root, "buy_credit_url");
+    if (buyUrl.empty && root.type == JSONType.object) {
+        auto fund = "fund" in root.object;
+        if (fund !is null) buyUrl = jStr(*fund, "card_url");
+    }
+    if (buyUrl.empty) buyUrl = jStr(root, "topup_url");
+
+    if (status == 402) {
+        if (error == "out_of_credit") stderr.writeln("Error: Out of credit (HTTP 402)");
+        else if (error == "deep_freeze") stderr.writeln("Error: Account in deep freeze (HTTP 402)");
+        else stderr.writeln("Error: Payment required (HTTP 402)");
+        if (!message.empty) stderr.writefln("  %s", message);
+        else if (!error.empty) stderr.writefln("  %s", error);
+    } else {
+        if (!message.empty) stderr.writefln("Error: Rate limit exceeded (HTTP 429): %s", message);
+        else if (!error.empty) stderr.writefln("Error: Rate limit exceeded (HTTP 429): %s", error);
+        else stderr.writeln("Error: Too many requests (HTTP 429). Please wait and try again.");
+        long retryAfter = retryAfterHeader;
+        if (retryAfter <= 0) retryAfter = jNumber(root, "retry_after_s");
+        if (retryAfter <= 0) retryAfter = jNumber(root, "retry_after");
+        if (retryAfter > 0) stderr.writefln("  Retry after %d seconds.", retryAfter);
+    }
+    if (!buyUrl.empty) stderr.writefln("  Buy credit: %s", buyUrl);
+}
+
+// Marker appended (via curl -w) by execCurl so it can see the HTTP status.
+immutable string UN_STATUS_MARK = "\n__UN_STATUS__";
+
 string execCurl(string cmd) {
-    auto result = runShell(cmd);
+    // Capture the HTTP status for API curl calls that don't already set -w.
+    bool trackStatus = cmd.startsWith("curl ") && !cmd.canFind(" -w ");
+    auto result = runShell(trackStatus ? cmd ~ " -w '\\n__UN_STATUS__%{http_code}'" : cmd);
     string output = result.output;
+
+    if (trackStatus) {
+        auto idx = output.lastIndexOf(UN_STATUS_MARK);
+        if (idx >= 0) {
+            size_t m = cast(size_t) idx;
+            int status = 0;
+            try { status = to!int(output[m + UN_STATUS_MARK.length .. $].strip()); } catch (Exception) {}
+            output = output[0 .. m];
+            if (status == 402 || status == 429) {
+                printPaymentRateError(status, output);
+                exit(1);
+            }
+        }
+    }
 
     // Check for timestamp authentication errors
     import std.algorithm : canFind;
@@ -404,6 +480,11 @@ CurlResult execCurlWithStatus(string cmd) {
         status = to!int(statusStr);
     } catch (Exception e) {
         status = 0;
+    }
+
+    if (status == 402 || status == 429) {
+        printPaymentRateError(status, bodyStr);
+        exit(1);
     }
 
     return CurlResult(bodyStr, status);
@@ -1080,6 +1161,7 @@ string jStr(JSONValue v, string key) {
 }
 
 void printPaasError(int status, string body_) {
+    if (status == 402 || status == 429) { printPaymentRateError(status, body_); return; }
     string msg;
     try { msg = jStr(parseJSON(body_), "error"); } catch (Exception) {}
     if (!msg.empty) stderr.writefln("Error: HTTP %d — %s", status, msg);

@@ -65,11 +65,23 @@ let PORTAL_BASE = block:
   let v = getEnv("UNSANDBOX_PORTAL_URL", "").strip(leading = false, chars = {'/'})
   if v.len > 0: v else: "https://unsandbox.com"
 
+# Mirrors C detect_language_from_extension (clients/c/src/un.c)
 let langMap = {
-  ".py": "python", ".js": "javascript", ".ts": "typescript",
-  ".go": "go", ".rs": "rust", ".c": "c", ".cpp": "cpp",
-  ".d": "d", ".zig": "zig", ".nim": "nim", ".v": "v",
-  ".rb": "ruby", ".php": "php", ".sh": "bash"
+  ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+  ".ts": "typescript", ".rb": "ruby", ".php": "php", ".pl": "perl", ".pm": "perl",
+  ".raku": "raku", ".rakumod": "raku", ".p6": "raku", ".pl6": "raku",
+  ".sh": "bash", ".bash": "bash", ".r": "r", ".R": "r", ".lua": "lua",
+  ".go": "go", ".rs": "rust", ".c": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
+  ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".m": "objc", ".cs": "csharp",
+  ".fs": "fsharp", ".fsx": "fsharp", ".hs": "haskell", ".ml": "ocaml",
+  ".clj": "clojure", ".scm": "scheme", ".ss": "scheme", ".erl": "erlang",
+  ".ex": "elixir", ".exs": "elixir", ".jl": "julia", ".d": "d", ".nim": "nim",
+  ".zig": "zig", ".v": "v", ".cr": "crystal", ".dart": "dart", ".groovy": "groovy",
+  ".f": "fortran", ".f90": "fortran", ".f95": "fortran", ".f03": "fortran", ".f08": "fortran",
+  ".lisp": "commonlisp", ".cl": "commonlisp", ".lsp": "lumbda",
+  ".cob": "cobol", ".cbl": "cobol", ".tcl": "tcl", ".awk": "awk",
+  ".pro": "prolog", ".p": "prolog", ".4th": "forth", ".forth": "forth", ".fth": "forth",
+  ".ps1": "powershell"
 }.toTable
 
 proc detectLanguage(filename: string): string =
@@ -266,8 +278,76 @@ proc buildAuthHeaders(meth: string, path: string, body: string, publicKey: strin
 
   return fmt"-H 'Authorization: Bearer {publicKey}' -H 'X-Timestamp: {timestamp}' -H 'X-Signature: {signature}'"
 
+proc jsonInt(n: JsonNode): int =
+  if n.isNil: 0
+  elif n.kind == JInt: n.getInt()
+  elif n.kind == JFloat: int(n.getFloat())
+  else: 0
+
+proc printPaymentRateError(status: int, body: string, retryAfterHeader = "") =
+  ## HTTP 402 / 429 report on stderr (mirrors C print_http_error).
+  var j: JsonNode = nil
+  try:
+    j = parseJson(body)
+  except CatchableError:
+    j = nil
+  let err = j{"error"}.getStr()
+  var msg = j{"message"}.getStr()
+  if msg == "": msg = err
+  var buyUrl = j{"buy_credit_url"}.getStr()
+  if buyUrl == "": buyUrl = j{"fund", "card_url"}.getStr()
+  if buyUrl == "": buyUrl = j{"topup_url"}.getStr()
+  if status == 402:
+    let title = case err
+      of "out_of_credit": "Out of credit"
+      of "deep_freeze": "Account in deep freeze"
+      else: "Payment required"
+    stderr.writeLine("Error: " & title & " (HTTP 402)")
+    if msg != "": stderr.writeLine("  " & msg)
+  elif status == 429:
+    if msg != "":
+      stderr.writeLine("Error: Rate limit exceeded (HTTP 429): " & msg)
+    else:
+      stderr.writeLine("Error: Too many requests (HTTP 429). Please wait and try again.")
+    var retryAfter = 0
+    try:
+      retryAfter = parseInt(retryAfterHeader.strip())
+    except ValueError:
+      retryAfter = 0
+    if retryAfter <= 0: retryAfter = jsonInt(j{"retry_after_s"})
+    if retryAfter <= 0: retryAfter = jsonInt(j{"retry_after"})
+    if retryAfter > 0: stderr.writeLine("  Retry after " & $retryAfter & " seconds.")
+  else:
+    return
+  if buyUrl != "": stderr.writeLine("  Buy credit: " & buyUrl)
+
+const CURL_STATUS_MARK = "__UNSB_CURL_STATUS__"
+
 proc execCurl(cmd: string): string =
-  result = execProcess(cmd)
+  # Every caller passes one plain curl invocation, so append a status
+  # trailer (-w) and a header dump (-D, for Retry-After) to it. 402/429
+  # are reported via printPaymentRateError and exit non-zero.
+  let hdrFile = getTempDir() / ("un_nim_hdr_" & $getCurrentProcessId() & ".txt")
+  let raw = execProcess(cmd & " -D " & quoteShell(hdrFile) &
+                        " -w '\\n" & CURL_STATUS_MARK & "%{http_code}'")
+  result = raw
+  var status = 0
+  let idx = raw.rfind("\n" & CURL_STATUS_MARK)
+  if idx >= 0:
+    status = try: parseInt(raw[idx + 1 + CURL_STATUS_MARK.len .. ^1].strip()) except ValueError: 0
+    result = raw[0 ..< idx]
+  var retryAfter = ""
+  if fileExists(hdrFile):
+    try:
+      for line in readFile(hdrFile).splitLines():
+        if line.toLowerAscii().startsWith("retry-after:"):
+          retryAfter = line.split(':', 1)[1].strip()
+      removeFile(hdrFile)
+    except CatchableError:
+      discard
+  if status == 402 or status == 429:
+    printPaymentRateError(status, result, retryAfter)
+    quit(1)
 
   # Check for timestamp authentication errors
   if result.contains("timestamp") and
@@ -424,6 +504,9 @@ proc execCurlDeleteWithSudo(endpoint, publicKey, secretKey: string): int =
 
   try:
     let status = parseInt(statusLine)
+    if status == 402 or status == 429:
+      printPaymentRateError(status, responseBody)
+      quit(1)
     if status == 428:
       if handleSudoChallenge(responseBody, "DELETE", endpoint, "", publicKey, secretKey):
         return 200
@@ -448,6 +531,9 @@ proc execCurlPostWithSudo(endpoint, body, publicKey, secretKey: string): int =
 
   try:
     let status = parseInt(statusLine)
+    if status == 402 or status == 429:
+      printPaymentRateError(status, responseBody)
+      quit(1)
     if status == 428:
       if handleSudoChallenge(responseBody, "POST", endpoint, body, publicKey, secretKey):
         return 200
