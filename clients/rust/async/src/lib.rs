@@ -85,6 +85,17 @@ fn api_base() -> String {
         .to_string()
 }
 
+/// Portal base URL: UNSANDBOX_PORTAL_URL, default https://unsandbox.com, trailing slash stripped.
+/// Serves /buy-credit?key= (buy credit) and /api/invoices (credit invoices).
+fn portal_base() -> String {
+    env::var("UNSANDBOX_PORTAL_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://unsandbox.com".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// Languages cache TTL in seconds (1 hour)
 const LANGUAGES_CACHE_TTL: u64 = 3600;
 
@@ -2006,6 +2017,212 @@ pub async fn execute_in_service(
         "timeout": 30000
     });
     make_request("POST", &path, creds, Some(&body)).await
+}
+
+// =============================================================================
+// Service Fork & Cron API Functions
+// =============================================================================
+
+/// Optional fields for [`service_fork`]. `None`/empty fields are omitted.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceForkOptions {
+    /// Name for the fork
+    pub name: Option<String>,
+    /// Ports for the fork
+    pub ports: Option<Vec<u16>>,
+    /// vCPU count (1-8)
+    pub vcpu: Option<u32>,
+    /// Network mode: "zerotrust" or "semitrusted"
+    pub network: Option<String>,
+    /// Start the fork (false = create without starting)
+    pub start: Option<bool>,
+}
+
+/// Body for POST /services/{id}/fork carrying only the fields given.
+fn service_fork_body(opts: &ServiceForkOptions) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    if let Some(name) = opts.name.as_deref().filter(|s| !s.is_empty()) {
+        body.insert("name".into(), serde_json::json!(name));
+    }
+    if let Some(ports) = opts.ports.as_ref().filter(|p| !p.is_empty()) {
+        body.insert("ports".into(), serde_json::json!(ports));
+    }
+    if let Some(vcpu) = opts.vcpu.filter(|v| *v > 0) {
+        body.insert("vcpu".into(), serde_json::json!(vcpu));
+    }
+    if let Some(network) = opts.network.as_deref().filter(|s| !s.is_empty()) {
+        body.insert("network".into(), serde_json::json!(network));
+    }
+    if let Some(start) = opts.start {
+        body.insert("start".into(), serde_json::json!(start));
+    }
+    serde_json::Value::Object(body)
+}
+
+/// Body for PUT /services/{id}/cron: one entry (+ max_unattended when given).
+fn service_cron_set_body(schedule: &str, command: &str, max_unattended: Option<u32>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "entries": [{"schedule": schedule, "command": command}]
+    });
+    if let Some(n) = max_unattended {
+        body["max_unattended"] = serde_json::json!(n);
+    }
+    body
+}
+
+/// Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service.
+fn service_cron_sync_body(max_unattended: Option<u32>) -> serde_json::Value {
+    let mut body = serde_json::json!({"sync_crontab": true});
+    if let Some(n) = max_unattended {
+        body["max_unattended"] = serde_json::json!(n);
+    }
+    body
+}
+
+// =============================================================================
+// Billing Helpers (buy credit, invoices)
+// =============================================================================
+
+/// Supported invoice payment methods and their minimum amount in USD.
+const INVOICE_MINIMUMS: &[(&str, f64)] = &[
+    ("CARD", 20.0),
+    ("BTC", 20.0),
+    ("LTC", 10.0),
+    ("XMR", 10.0),
+    ("DOGE", 10.0),
+];
+
+/// Buy-credit page URL: `{portal}/buy-credit?key={percent-encoded public_key}`,
+/// or `{portal}/buy-credit` when `public_key` is empty. Portal base is
+/// UNSANDBOX_PORTAL_URL (default https://unsandbox.com, trailing slash stripped).
+pub fn buy_credit_url(public_key: &str) -> String {
+    if public_key.is_empty() {
+        format!("{}/buy-credit", portal_base())
+    } else {
+        format!("{}/buy-credit?key={}", portal_base(), pct_encode(public_key))
+    }
+}
+
+/// Validate an invoice request; returns the uppercased payment method.
+fn validate_invoice(amount_usd: f64, payment_method: &str, public_key: Option<&str>) -> Result<String> {
+    let method = payment_method.trim().to_uppercase();
+    let method = if method.is_empty() { "CARD".to_string() } else { method };
+    let minimum = INVOICE_MINIMUMS
+        .iter()
+        .find(|(m, _)| *m == method)
+        .map(|(_, min)| *min)
+        .ok_or_else(|| UnsandboxError::InvalidInput {
+            label: "payment_method (supported: CARD, BTC, LTC, XMR, DOGE)",
+            value: payment_method.to_string(),
+        })?;
+    if !(amount_usd >= minimum) {
+        return Err(UnsandboxError::InvalidInput {
+            label: "amount_usd (minimum: CARD/BTC 20, LTC/XMR/DOGE 10)",
+            value: format!("{} {}", amount_usd, method),
+        });
+    }
+    if method == "CARD" && public_key.map_or(true, |k| k.is_empty()) {
+        return Err(UnsandboxError::InvalidInput {
+            label: "public_key (required for CARD payments)",
+            value: String::new(),
+        });
+    }
+    Ok(method)
+}
+
+/// Body for POST {portal}/api/invoices.
+fn invoice_body(amount_usd: f64, method: &str, public_key: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "amount_usd": amount_usd,
+        "payment_method": method,
+    });
+    if let Some(pk) = public_key.filter(|k| !k.is_empty()) {
+        body["public_key"] = serde_json::json!(pk);
+    }
+    body
+}
+
+/// Fork a running service into a new service (POST /services/{id}/fork).
+///
+/// # Examples
+/// ```ignore
+/// let opts = ServiceForkOptions { name: Some("myapp-copy".into()), ..Default::default() };
+/// let fork = service_fork("svc-123", &opts, &creds).await?;
+/// ```
+pub async fn service_fork(service_id: &str, opts: &ServiceForkOptions, creds: &Credentials) -> Result<serde_json::Value> {
+    let path = format!("/services/{}/fork", validate_path_segment(service_id, "service_id")?);
+    make_request("POST", &path, creds, Some(&service_fork_body(opts))).await
+}
+
+/// Get a service's cron state: entries, next run, unattended runs, paused,
+/// recent runs (GET /services/{id}/cron).
+pub async fn service_cron_get(service_id: &str, creds: &Credentials) -> Result<serde_json::Value> {
+    let path = format!("/services/{}/cron", validate_path_segment(service_id, "service_id")?);
+    make_request("GET", &path, creds, None::<&()>).await
+}
+
+/// Replace a service's cron entries with one schedule + command
+/// (PUT /services/{id}/cron).
+pub async fn service_cron_set(
+    service_id: &str,
+    schedule: &str,
+    command: &str,
+    max_unattended: Option<u32>,
+    creds: &Credentials,
+) -> Result<serde_json::Value> {
+    let path = format!("/services/{}/cron", validate_path_segment(service_id, "service_id")?);
+    if schedule.is_empty() {
+        return Err(UnsandboxError::InvalidInput { label: "schedule", value: String::new() });
+    }
+    if command.is_empty() {
+        return Err(UnsandboxError::InvalidInput { label: "command", value: String::new() });
+    }
+    make_request("PUT", &path, creds, Some(&service_cron_set_body(schedule, command, max_unattended))).await
+}
+
+/// Load cron entries from /etc/crontabs/root in the service
+/// (PUT /services/{id}/cron with `sync_crontab: true`).
+pub async fn service_cron_sync(
+    service_id: &str,
+    max_unattended: Option<u32>,
+    creds: &Credentials,
+) -> Result<serde_json::Value> {
+    let path = format!("/services/{}/cron", validate_path_segment(service_id, "service_id")?);
+    make_request("PUT", &path, creds, Some(&service_cron_sync_body(max_unattended))).await
+}
+
+/// Remove all cron entries from a service (DELETE /services/{id}/cron).
+pub async fn service_cron_clear(service_id: &str, creds: &Credentials) -> Result<serde_json::Value> {
+    let path = format!("/services/{}/cron", validate_path_segment(service_id, "service_id")?);
+    make_request("DELETE", &path, creds, None::<&()>).await
+}
+
+/// Get the authenticated key's account state (GET /keys/self): paid, billing,
+/// balance_usd, concurrency_max, features, free_allowance, buy_credit_url, fund, ...
+pub async fn keys_self(creds: &Credentials) -> Result<serde_json::Value> {
+    make_request("GET", "/keys/self", creds, None::<&()>).await
+}
+
+/// Create a credit invoice on our portal (POST {portal}/api/invoices, no HMAC auth).
+///
+/// `payment_method` defaults to CARD when empty; supported: CARD, BTC, LTC, XMR,
+/// DOGE. Minimums: CARD/BTC 20 USD, LTC/XMR/DOGE 10 USD. CARD requires `public_key`.
+pub async fn create_invoice(amount_usd: f64, payment_method: &str, public_key: Option<&str>) -> Result<serde_json::Value> {
+    let method = validate_invoice(amount_usd, payment_method, public_key)?;
+    let body = invoice_body(amount_usd, &method, public_key);
+    let client = Client::builder().timeout(Duration::from_secs(120)).build()?;
+    let response = client
+        .post(format!("{}/api/invoices", portal_base()))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "un-rust-async/2.0")
+        .body(serde_json::to_string(&body)?)
+        .send().await?;
+    let status = response.status().as_u16();
+    let text = response.text().await?;
+    if !(200..300).contains(&status) {
+        return Err(UnsandboxError::ApiError { status, message: text });
+    }
+    Ok(serde_json::from_str(&text)?)
 }
 
 // =============================================================================
