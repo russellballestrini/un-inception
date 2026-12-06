@@ -74,15 +74,29 @@ static const char* portal_base(void) {
 }
 
 // Append "&key=<percent-encoded value>" (or '?' when first) to url at *off.
-static void append_query_param(char *url, size_t cap, int *off, const char *key, const char *val) {
-    if (!val || !val[0] || *off < 0 || (size_t)*off >= cap) return;
-    *off += snprintf(url + *off, cap - *off, "%c%s=", strchr(url, '?') ? '&' : '?', key);
-    for (const unsigned char *c = (const unsigned char *)val; *c && (size_t)*off + 4 < cap; c++) {
-        if (isalnum(*c) || *c == '-' || *c == '_' || *c == '.' || *c == '~')
-            url[(*off)++] = (char)*c;
-        else
-            *off += snprintf(url + *off, cap - *off, "%%%02X", *c);
+void append_query_param(char *url, size_t cap, int *off, const char *key, const char *val) {
+    if (!val || !val[0] || !cap || *off < 0 || (size_t)*off >= cap) return;
+    int n = snprintf(url + *off, cap - (size_t)*off, "%c%s=", strchr(url, '?') ? '&' : '?', key);
+    if (n < 0) return;
+    if ((size_t)*off + (size_t)n >= cap) {
+        *off = (int)(cap - 1);
+        url[*off] = '\0';
+        return;
     }
+    *off += n;
+    for (const unsigned char *c = (const unsigned char *)val; *c && (size_t)*off + 4 < cap; c++) {
+        if (isalnum(*c) || *c == '-' || *c == '_' || *c == '.' || *c == '~') {
+            url[(*off)++] = (char)*c;
+        } else {
+            int m = snprintf(url + *off, cap - (size_t)*off, "%%%02X", *c);
+            if (m < 0 || (size_t)*off + (size_t)m >= cap) {
+                *off = (int)(cap - 1);
+                break;
+            }
+            *off += m;
+        }
+    }
+    if ((size_t)*off >= cap) *off = (int)(cap - 1);
     url[*off] = '\0';
 }
 
@@ -1629,14 +1643,14 @@ static void print_http_error(long http_code, const char *body) {
         char *bal = extract_json_string(b, "credit_balance_usd");
         if (!bal) bal = extract_json_string(b, "balance");
         if (!bal) bal = extract_json_number_str(b, "balance");
-        if (bal && bal[0]) {
-            fprintf(stderr, "  Balance: %s%s\n", bal[0] == '$' ? "" : "$", bal);
+        if (bal) {
+            if (bal[0]) fprintf(stderr, "  Balance: %s%s\n", bal[0] == '$' ? "" : "$", bal);
             free(bal);
         }
         char *buy_url = extract_json_string(b, "buy_credit_url");
         if (!buy_url) buy_url = extract_json_string(b, "topup_url");
-        if (buy_url && buy_url[0]) {
-            fprintf(stderr, "  Buy credit: %s\n", buy_url);
+        if (buy_url) {
+            if (buy_url[0]) fprintf(stderr, "  Buy credit: %s\n", buy_url);
             free(buy_url);
         }
     } else if (http_code == 409) {
@@ -2530,7 +2544,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
 // ============================================================================
 
 static struct termios orig_termios;
-static int shell_running = 0;
+static volatile sig_atomic_t shell_running = 0;
+static volatile sig_atomic_t shell_resized = 0;
 static struct lws *shell_wsi = NULL;
 
 // Terminal size
@@ -2565,7 +2580,7 @@ static void disable_raw_mode(void) {
 // Signal handler for terminal resize
 static void handle_sigwinch(int sig) {
     (void)sig;
-    // Flag set - resize sent in main loop
+    shell_resized = 1;
 }
 
 // Signal handler for interrupt
@@ -2628,6 +2643,7 @@ static void shell_state_clear_send_buf(struct shell_state *state) {
 static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                               void *user, void *in, size_t len) {
     struct shell_state *state = (struct shell_state *)user;
+    if (!state) return 0;
 
     switch (reason) {
     case LWS_CALLBACK_CLIENT_ESTABLISHED:
@@ -2740,7 +2756,7 @@ static int shell_ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 }
 
 static const struct lws_protocols shell_protocols[] = {
-    {"unsandbox-shell", shell_ws_callback, sizeof(struct shell_state), 4096, 0, NULL, 0},
+    {"unsandbox-shell", shell_ws_callback, 0, 4096, 0, NULL, 0},
     {NULL, NULL, 0, 0, 0, NULL, 0}
 };
 
@@ -3581,6 +3597,7 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
 
     if (res != CURLE_OK) {
         fprintf(stderr, " curl error: %s\n", curl_easy_strerror(res));
+        free(payload);
         free(response.data);
         return info;
     }
@@ -3853,6 +3870,16 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     // LCCSCF_IP_LOW_LATENCY sets TCP_NODELAY to disable Nagle's algorithm
     ccinfo.ssl_connection = (ws_ssl ? LCCSCF_USE_SSL : 0) | LCCSCF_IP_LOW_LATENCY;
 
+    // Caller-owned shell_state prevents heap UAF when lws_service() frees wsi on close
+    struct shell_state state;
+    memset(&state, 0, sizeof(state));
+    state.session_id = session_id;
+    // Send initial Enter to force tmux/screen repaint (fixes blank screen on connect)
+    if (multiplexer && strlen(multiplexer) > 0) {
+        state.need_initial_enter = 1;
+    }
+    ccinfo.userdata = &state;
+
     shell_wsi = lws_client_connect_via_info(&ccinfo);
     if (!shell_wsi) {
         fprintf(stderr, "\r\nError: Failed to connect to WebSocket\r\n");
@@ -3862,18 +3889,20 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
         return 1;
     }
 
-    // Get user data from wsi
-    struct shell_state *state = (struct shell_state *)lws_wsi_user(shell_wsi);
-    state->session_id = session_id;
-    // Send initial Enter to force tmux/screen repaint (fixes blank screen on connect)
-    if (multiplexer && strlen(multiplexer) > 0) {
-        state->need_initial_enter = 1;
-    }
-
     shell_running = 1;
+    shell_resized = 0;
 
     // Main event loop - poll ONLY on stdin, service websocket separately
     while (shell_running) {
+        if (shell_resized) {
+            shell_resized = 0;
+            if (state.connected && shell_wsi) {
+                state.need_resize = 1;
+                lws_callback_on_writable(shell_wsi);
+                lws_cancel_service(context);
+            }
+        }
+
         // Poll stdin with very short timeout (1ms)
         struct pollfd pfd;
         pfd.fd = STDIN_FILENO;
@@ -3882,8 +3911,8 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
         if (poll(&pfd, 1, 1) > 0 && (pfd.revents & POLLIN)) {
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0 && state->connected) {
-                if (shell_state_enqueue_stdin(state, buf, (size_t)n) == 0) {
+            if (n > 0 && state.connected) {
+                if (shell_state_enqueue_stdin(&state, buf, (size_t)n) == 0) {
                     lws_callback_on_writable(shell_wsi);
                     // Wake up lws_service if it's sleeping
                     lws_cancel_service(context);
@@ -3897,8 +3926,8 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
 
     // Cleanup
     disable_raw_mode();
-    int was_detached = state->detached;
-    shell_state_clear_send_buf(state);
+    int was_detached = state.detached;
+    shell_state_clear_send_buf(&state);
     lws_context_destroy(context);
 
     if (was_detached) {
@@ -3996,6 +4025,14 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
     ccinfo.protocol = shell_protocols[0].name;
     ccinfo.ssl_connection = (ws_ssl ? LCCSCF_USE_SSL : 0) | LCCSCF_IP_LOW_LATENCY;
 
+    // Caller-owned shell_state prevents heap UAF when lws_service() frees wsi on close
+    struct shell_state state;
+    memset(&state, 0, sizeof(state));
+    state.session_id = session_id;
+    // Always send initial Enter on reconnect (fixes tmux/screen blank screen)
+    state.need_initial_enter = 1;
+    ccinfo.userdata = &state;
+
     shell_wsi = lws_client_connect_via_info(&ccinfo);
     if (!shell_wsi) {
         fprintf(stderr, " failed\nError: Failed to connect (session may have expired)\n");
@@ -4007,16 +4044,20 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 
     fprintf(stderr, " done\n");
 
-    // Get user data from wsi
-    struct shell_state *state = (struct shell_state *)lws_wsi_user(shell_wsi);
-    state->session_id = session_id;
-    // Always send initial Enter on reconnect (fixes tmux/screen blank screen)
-    state->need_initial_enter = 1;
-
     shell_running = 1;
+    shell_resized = 0;
 
     // Main event loop
     while (shell_running) {
+        if (shell_resized) {
+            shell_resized = 0;
+            if (state.connected && shell_wsi) {
+                state.need_resize = 1;
+                lws_callback_on_writable(shell_wsi);
+                lws_cancel_service(context);
+            }
+        }
+
         struct pollfd pfd;
         pfd.fd = STDIN_FILENO;
         pfd.events = POLLIN;
@@ -4024,8 +4065,8 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
         if (poll(&pfd, 1, 1) > 0 && (pfd.revents & POLLIN)) {
             char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0 && state->connected) {
-                if (shell_state_enqueue_stdin(state, buf, (size_t)n) == 0) {
+            if (n > 0 && state.connected) {
+                if (shell_state_enqueue_stdin(&state, buf, (size_t)n) == 0) {
                     lws_callback_on_writable(shell_wsi);
                     lws_cancel_service(context);
                 }
@@ -4037,7 +4078,7 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 
     // Cleanup
     disable_raw_mode();
-    shell_state_clear_send_buf(state);
+    shell_state_clear_send_buf(&state);
     lws_context_destroy(context);
 
     fprintf(stderr, "\r\nSession ended.\r\n");
@@ -4183,7 +4224,7 @@ static void write_log_cursor(void) {
 }
 
 // Volatile flag for SIGINT handling during SSE streaming (forward declaration)
-static volatile int stream_interrupted = 0;
+static volatile sig_atomic_t stream_interrupted = 0;
 // Track last received log time for reconnect deduplication
 static volatile time_t stream_last_recv_time = 0;
 

@@ -1027,6 +1027,31 @@ static void test_account_index_parsing(void) {
     CHECK(parse_account_index("99999999999999999999999", &idx) != 0, "rejects overflow");
 }
 
+extern void append_query_param(char *url, size_t cap, int *off, const char *key, const char *val);
+
+static void test_append_query_param_bounds(void) {
+    printf("\nTesting append_query_param() bounds clamping...\n");
+
+    struct {
+        char buf[12];
+        unsigned char canary[8];
+    } guard;
+
+    memset(guard.canary, 0xA5, sizeof(guard.canary));
+    strcpy(guard.buf, "http://x");
+    int off = (int)strlen(guard.buf);
+
+    /* Key alone overflows cap=12 -> must clamp cleanly without touching canary */
+    append_query_param(guard.buf, sizeof(guard.buf), &off, "very_long_key_name", "value");
+    CHECK(off >= 0 && (size_t)off < sizeof(guard.buf), "off stays strictly < cap on key truncation");
+    CHECK(guard.buf[sizeof(guard.buf) - 1] == '\0', "buffer remains NUL-terminated on truncation");
+    int canary_ok = 1;
+    for (size_t i = 0; i < sizeof(guard.canary); i++) {
+        if (guard.canary[i] != 0xA5) canary_ok = 0;
+    }
+    CHECK(canary_ok, "canary bytes immediately past cap remain untouched (no OOB write)");
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1038,6 +1063,7 @@ int main(void) {
     test_base64_decode_safety();
     test_json_parser_and_escaping();
     test_account_index_parsing();
+    test_append_query_param_bounds();
     test_http_and_library_contracts();
 
     printf("\n=====================================\n");
