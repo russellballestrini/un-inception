@@ -1327,6 +1327,119 @@ func ResizeService(creds *Credentials, serviceID string, vcpu int) (map[string]i
 }
 
 // ============================================================================
+// Service Fork & Cron
+// ============================================================================
+
+// ServiceForkOptions holds optional fields for ServiceFork. Zero values are
+// omitted from the request body (Start nil = omit).
+type ServiceForkOptions struct {
+	Name    string // Name for the fork
+	Ports   []int  // Ports for the fork
+	Vcpu    int    // vCPU count (1-8), 0 = omit
+	Network string // "zerotrust" or "semitrusted"
+	Start   *bool  // nil = server default, false = create without starting
+}
+
+// serviceForkBody builds the POST /services/{id}/fork body, omitting empty fields.
+func serviceForkBody(opts *ServiceForkOptions) map[string]interface{} {
+	data := map[string]interface{}{}
+	if opts == nil {
+		return data
+	}
+	if opts.Name != "" {
+		data["name"] = opts.Name
+	}
+	if len(opts.Ports) > 0 {
+		data["ports"] = opts.Ports
+	}
+	if opts.Vcpu > 0 {
+		data["vcpu"] = opts.Vcpu
+	}
+	if opts.Network != "" {
+		data["network"] = opts.Network
+	}
+	if opts.Start != nil {
+		data["start"] = *opts.Start
+	}
+	return data
+}
+
+// serviceCronSetBody builds the PUT /services/{id}/cron body for one entry.
+// maxUnattended < 0 omits the field.
+func serviceCronSetBody(schedule, command string, maxUnattended int) map[string]interface{} {
+	data := map[string]interface{}{
+		"entries": []map[string]interface{}{
+			{"schedule": schedule, "command": command},
+		},
+	}
+	if maxUnattended >= 0 {
+		data["max_unattended"] = maxUnattended
+	}
+	return data
+}
+
+// serviceCronSyncBody builds the PUT /services/{id}/cron body that re-reads
+// /etc/crontabs/root in the service. maxUnattended < 0 omits the field.
+func serviceCronSyncBody(maxUnattended int) map[string]interface{} {
+	data := map[string]interface{}{"sync_crontab": true}
+	if maxUnattended >= 0 {
+		data["max_unattended"] = maxUnattended
+	}
+	return data
+}
+
+// ServiceFork creates a live copy of a running service (POST /services/{id}/fork).
+func ServiceFork(creds *Credentials, serviceID string, opts *ServiceForkOptions) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("POST", fmt.Sprintf("/services/%s/fork", id), creds, serviceForkBody(opts))
+}
+
+// ServiceCronGet returns a service's cron entries, next run, unattended runs,
+// paused state and recent runs (GET /services/{id}/cron).
+func ServiceCronGet(creds *Credentials, serviceID string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("GET", fmt.Sprintf("/services/%s/cron", id), creds, nil)
+}
+
+// ServiceCronSet replaces a service's cron entries with one schedule + command
+// (PUT /services/{id}/cron). maxUnattended < 0 omits max_unattended.
+func ServiceCronSet(creds *Credentials, serviceID, schedule, command string, maxUnattended int) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	if schedule == "" || command == "" {
+		return nil, fmt.Errorf("schedule and command are required")
+	}
+	return makeRequest("PUT", fmt.Sprintf("/services/%s/cron", id), creds, serviceCronSetBody(schedule, command, maxUnattended))
+}
+
+// ServiceCronSync loads cron entries from /etc/crontabs/root in the service
+// (PUT /services/{id}/cron). maxUnattended < 0 omits max_unattended.
+func ServiceCronSync(creds *Credentials, serviceID string, maxUnattended int) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("PUT", fmt.Sprintf("/services/%s/cron", id), creds, serviceCronSyncBody(maxUnattended))
+}
+
+// ServiceCronClear removes all cron entries from a service (DELETE /services/{id}/cron).
+func ServiceCronClear(creds *Credentials, serviceID string) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("DELETE", fmt.Sprintf("/services/%s/cron", id), creds, nil)
+}
+
+// ============================================================================
 // Additional Snapshot Operations
 // ============================================================================
 
@@ -1786,6 +1899,114 @@ var PortalBase = func() string {
 	}
 	return "https://unsandbox.com"
 }()
+
+// ============================================================================
+// Billing: key self, buy credit, invoices
+// ============================================================================
+
+// invoiceMinimums maps supported payment methods to their minimum amount (USD).
+var invoiceMinimums = map[string]float64{
+	"CARD": 20,
+	"BTC":  20,
+	"LTC":  10,
+	"XMR":  10,
+	"DOGE": 10,
+}
+
+// pctEncode percent-encodes s, passing RFC 3986 unreserved characters through.
+func pctEncode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// BuyCreditURL returns {PortalBase}/buy-credit?key={percent-encoded publicKey},
+// or {PortalBase}/buy-credit when publicKey is empty.
+func BuyCreditURL(publicKey string) string {
+	if publicKey == "" {
+		return PortalBase + "/buy-credit"
+	}
+	return PortalBase + "/buy-credit?key=" + pctEncode(publicKey)
+}
+
+// KeysSelf returns the authenticated key's account state (GET /keys/self):
+// paid, billing, balance_usd, concurrency_max, features, free_allowance,
+// buy_credit_url, fund, ...
+func KeysSelf(creds *Credentials) (map[string]interface{}, error) {
+	return makeRequest("GET", "/keys/self", creds, nil)
+}
+
+// validateInvoice normalizes and checks an invoice request; returns the
+// uppercased payment method.
+func validateInvoice(amountUSD float64, paymentMethod, publicKey string) (string, error) {
+	method := strings.ToUpper(strings.TrimSpace(paymentMethod))
+	if method == "" {
+		method = "CARD"
+	}
+	minimum, ok := invoiceMinimums[method]
+	if !ok {
+		return "", fmt.Errorf("unsupported payment method %q (supported: CARD, BTC, LTC, XMR, DOGE)", paymentMethod)
+	}
+	if amountUSD < minimum {
+		return "", fmt.Errorf("minimum amount for %s is $%g", method, minimum)
+	}
+	if method == "CARD" && publicKey == "" {
+		return "", fmt.Errorf("public key is required for CARD payments")
+	}
+	return method, nil
+}
+
+// CreateInvoice creates a credit invoice on our portal (POST {PortalBase}/api/invoices,
+// unauthenticated). paymentMethod defaults to CARD; supported: CARD, BTC, LTC,
+// XMR, DOGE. Minimums: CARD/BTC $20, LTC/XMR/DOGE $10. CARD requires publicKey.
+func CreateInvoice(amountUSD float64, paymentMethod, publicKey string) (map[string]interface{}, error) {
+	method, err := validateInvoice(amountUSD, paymentMethod, publicKey)
+	if err != nil {
+		return nil, err
+	}
+	data := map[string]interface{}{
+		"amount_usd":     amountUSD,
+		"payment_method": method,
+	}
+	if publicKey != "" {
+		data["public_key"] = publicKey
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest("POST", PortalBase+"/api/invoices", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "un-go/2.0")
+	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	var result map[string]interface{}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	return result, nil
+}
 
 // LogsFetchOptions contains options for fetching logs.
 type LogsFetchOptions struct {
@@ -3748,7 +3969,7 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 // runKeyBuyCredit handles `un key --buy-credit`: open our portal's
 // buy credit page (CLI_SPEC.md "`un key --buy-credit`").
 func runKeyBuyCredit(creds *Credentials) int {
-	link := PortalBase + "/buy-credit?key=" + url.QueryEscape(creds.PublicKey)
+	link := BuyCreditURL(creds.PublicKey)
 	fmt.Println("Opening buy credit page in browser...")
 	fmt.Printf("If browser doesn't open, visit: %s\n", link)
 	var cmd *exec.Cmd
@@ -3821,7 +4042,7 @@ func runKey(creds *Credentials) int {
 	case "expired":
 		fmt.Println("Expired")
 		fmt.Printf("Public Key: %s\n", pk)
-		fmt.Println("To buy credit: Visit " + PortalBase + "/buy-credit?key=" + url.QueryEscape(pk))
+		fmt.Println("To buy credit: Visit " + BuyCreditURL(pk))
 		return ExitAuthError
 	case "suspended":
 		fmt.Println("Suspended")

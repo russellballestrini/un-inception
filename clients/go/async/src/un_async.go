@@ -1682,6 +1682,139 @@ func ExecuteInService(creds *Credentials, serviceID, command string) <-chan Serv
 }
 
 // ============================================================================
+// Service Fork & Cron
+// ============================================================================
+
+// ServiceForkOptions holds optional fields for ServiceFork. Zero values are
+// omitted from the request body (Start nil = omit).
+type ServiceForkOptions struct {
+	Name    string // Name for the fork
+	Ports   []int  // Ports for the fork
+	Vcpu    int    // vCPU count (1-8), 0 = omit
+	Network string // "zerotrust" or "semitrusted"
+	Start   *bool  // nil = server default, false = create without starting
+}
+
+// serviceForkBody builds the POST /services/{id}/fork body, omitting empty fields.
+func serviceForkBody(opts *ServiceForkOptions) map[string]interface{} {
+	data := map[string]interface{}{}
+	if opts == nil {
+		return data
+	}
+	if opts.Name != "" {
+		data["name"] = opts.Name
+	}
+	if len(opts.Ports) > 0 {
+		data["ports"] = opts.Ports
+	}
+	if opts.Vcpu > 0 {
+		data["vcpu"] = opts.Vcpu
+	}
+	if opts.Network != "" {
+		data["network"] = opts.Network
+	}
+	if opts.Start != nil {
+		data["start"] = *opts.Start
+	}
+	return data
+}
+
+// serviceCronSetBody builds the PUT /services/{id}/cron body for one entry.
+// maxUnattended < 0 omits the field.
+func serviceCronSetBody(schedule, command string, maxUnattended int) map[string]interface{} {
+	data := map[string]interface{}{
+		"entries": []map[string]interface{}{
+			{"schedule": schedule, "command": command},
+		},
+	}
+	if maxUnattended >= 0 {
+		data["max_unattended"] = maxUnattended
+	}
+	return data
+}
+
+// serviceCronSyncBody builds the PUT /services/{id}/cron body that re-reads
+// /etc/crontabs/root in the service. maxUnattended < 0 omits the field.
+func serviceCronSyncBody(maxUnattended int) map[string]interface{} {
+	data := map[string]interface{}{"sync_crontab": true}
+	if maxUnattended >= 0 {
+		data["max_unattended"] = maxUnattended
+	}
+	return data
+}
+
+// ServiceFork creates a live copy of a running service (POST /services/{id}/fork).
+// Returns a channel that receives exactly one ServiceResult then closes.
+func ServiceFork(creds *Credentials, serviceID string, opts *ServiceForkOptions) <-chan ServiceResult {
+	return serviceRequestAsync(creds, serviceID, "POST", "/fork", func() (map[string]interface{}, error) {
+		return serviceForkBody(opts), nil
+	})
+}
+
+// ServiceCronGet returns a service's cron entries, next run, unattended runs,
+// paused state and recent runs (GET /services/{id}/cron).
+// Returns a channel that receives exactly one ServiceResult then closes.
+func ServiceCronGet(creds *Credentials, serviceID string) <-chan ServiceResult {
+	return serviceRequestAsync(creds, serviceID, "GET", "/cron", nil)
+}
+
+// ServiceCronSet replaces a service's cron entries with one schedule + command
+// (PUT /services/{id}/cron). maxUnattended < 0 omits max_unattended.
+// Returns a channel that receives exactly one ServiceResult then closes.
+func ServiceCronSet(creds *Credentials, serviceID, schedule, command string, maxUnattended int) <-chan ServiceResult {
+	return serviceRequestAsync(creds, serviceID, "PUT", "/cron", func() (map[string]interface{}, error) {
+		if schedule == "" || command == "" {
+			return nil, fmt.Errorf("schedule and command are required")
+		}
+		return serviceCronSetBody(schedule, command, maxUnattended), nil
+	})
+}
+
+// ServiceCronSync loads cron entries from /etc/crontabs/root in the service
+// (PUT /services/{id}/cron). maxUnattended < 0 omits max_unattended.
+// Returns a channel that receives exactly one ServiceResult then closes.
+func ServiceCronSync(creds *Credentials, serviceID string, maxUnattended int) <-chan ServiceResult {
+	return serviceRequestAsync(creds, serviceID, "PUT", "/cron", func() (map[string]interface{}, error) {
+		return serviceCronSyncBody(maxUnattended), nil
+	})
+}
+
+// ServiceCronClear removes all cron entries from a service (DELETE /services/{id}/cron).
+// Returns a channel that receives exactly one ServiceResult then closes.
+func ServiceCronClear(creds *Credentials, serviceID string) <-chan ServiceResult {
+	return serviceRequestAsync(creds, serviceID, "DELETE", "/cron", nil)
+}
+
+// serviceRequestAsync runs {method} /services/{id}{suffix} in a goroutine.
+// body (may be nil) builds the request body or returns a validation error.
+func serviceRequestAsync(creds *Credentials, serviceID, method, suffix string, body func() (map[string]interface{}, error)) <-chan ServiceResult {
+	resultChan := make(chan ServiceResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		var data interface{}
+		if body != nil {
+			b, err := body()
+			if err != nil {
+				resultChan <- ServiceResult{Err: err}
+				return
+			}
+			data = b
+		}
+		response, err := makeRequest(method, fmt.Sprintf("/services/%s%s", id, suffix), creds, data)
+		resultChan <- ServiceResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
+// ============================================================================
 // Additional Snapshot Operations
 // ============================================================================
 
@@ -1802,6 +1935,160 @@ func ValidateKeys(creds *Credentials) <-chan ValidateKeysResult {
 
 		response, err := makeRequest("POST", "/keys/validate", creds, map[string]interface{}{})
 		resultChan <- ValidateKeysResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
+// ============================================================================
+// Billing: key self, buy credit, invoices
+// ============================================================================
+
+// invoiceMinimums maps supported payment methods to their minimum amount (USD).
+var invoiceMinimums = map[string]float64{
+	"CARD": 20,
+	"BTC":  20,
+	"LTC":  10,
+	"XMR":  10,
+	"DOGE": 10,
+}
+
+// pctEncode percent-encodes s, passing RFC 3986 unreserved characters through.
+func pctEncode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+// BuyCreditURL returns {PortalBase}/buy-credit?key={percent-encoded publicKey},
+// or {PortalBase}/buy-credit when publicKey is empty.
+func BuyCreditURL(publicKey string) string {
+	if publicKey == "" {
+		return PortalBase + "/buy-credit"
+	}
+	return PortalBase + "/buy-credit?key=" + pctEncode(publicKey)
+}
+
+// PortalBase is the portal endpoint (/buy-credit, /api/invoices), overridable
+// via UNSANDBOX_PORTAL_URL (trailing slash stripped).
+var PortalBase = func() string {
+	if v := os.Getenv("UNSANDBOX_PORTAL_URL"); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return "https://unsandbox.com"
+}()
+
+// KeysSelfResult contains the result of GET /keys/self.
+type KeysSelfResult struct {
+	Data map[string]interface{}
+	Err  error
+}
+
+// InvoiceResult contains the result of CreateInvoice.
+type InvoiceResult struct {
+	Data map[string]interface{}
+	Err  error
+}
+
+// KeysSelf returns the authenticated key's account state (GET /keys/self):
+// paid, billing, balance_usd, concurrency_max, features, free_allowance,
+// buy_credit_url, fund, ...
+// Returns a channel that receives exactly one KeysSelfResult then closes.
+func KeysSelf(creds *Credentials) <-chan KeysSelfResult {
+	resultChan := make(chan KeysSelfResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		response, err := makeRequest("GET", "/keys/self", creds, nil)
+		resultChan <- KeysSelfResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
+// validateInvoice normalizes and checks an invoice request; returns the
+// uppercased payment method.
+func validateInvoice(amountUSD float64, paymentMethod, publicKey string) (string, error) {
+	method := strings.ToUpper(strings.TrimSpace(paymentMethod))
+	if method == "" {
+		method = "CARD"
+	}
+	minimum, ok := invoiceMinimums[method]
+	if !ok {
+		return "", fmt.Errorf("unsupported payment method %q (supported: CARD, BTC, LTC, XMR, DOGE)", paymentMethod)
+	}
+	if amountUSD < minimum {
+		return "", fmt.Errorf("minimum amount for %s is $%g", method, minimum)
+	}
+	if method == "CARD" && publicKey == "" {
+		return "", fmt.Errorf("public key is required for CARD payments")
+	}
+	return method, nil
+}
+
+// createInvoiceSync posts the invoice to our portal and parses the response.
+func createInvoiceSync(amountUSD float64, paymentMethod, publicKey string) (map[string]interface{}, error) {
+	method, err := validateInvoice(amountUSD, paymentMethod, publicKey)
+	if err != nil {
+		return nil, err
+	}
+	data := map[string]interface{}{
+		"amount_usd":     amountUSD,
+		"payment_method": method,
+	}
+	if publicKey != "" {
+		data["public_key"] = publicKey
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest("POST", PortalBase+"/api/invoices", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "un-go/2.0")
+	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	var result map[string]interface{}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+	return result, nil
+}
+
+// CreateInvoice creates a credit invoice on our portal (POST {PortalBase}/api/invoices,
+// unauthenticated). paymentMethod defaults to CARD; supported: CARD, BTC, LTC,
+// XMR, DOGE. Minimums: CARD/BTC $20, LTC/XMR/DOGE $10. CARD requires publicKey.
+// Returns a channel that receives exactly one InvoiceResult then closes.
+func CreateInvoice(amountUSD float64, paymentMethod, publicKey string) <-chan InvoiceResult {
+	resultChan := make(chan InvoiceResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		response, err := createInvoiceSync(amountUSD, paymentMethod, publicKey)
+		resultChan <- InvoiceResult{Data: response, Err: err}
 	}()
 
 	return resultChan

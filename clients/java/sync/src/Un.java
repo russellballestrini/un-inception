@@ -2286,6 +2286,245 @@ public class Un {
     }
 
     // ========================================================================
+    // Service Fork & Cron / Billing helpers (shared request-body builders)
+    // ========================================================================
+
+    /** Body for POST /services/{id}/fork carrying only the fields given (null/empty omitted). */
+    private static Map<String, Object> serviceForkBody(
+        String name, List<Integer> ports, Integer vcpu, String network, Boolean start
+    ) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        if (name != null && !name.isEmpty()) data.put("name", name);
+        if (ports != null && !ports.isEmpty()) data.put("ports", new ArrayList<Object>(ports));
+        if (vcpu != null && vcpu > 0) data.put("vcpu", vcpu);
+        if (network != null && !network.isEmpty()) data.put("network", network);
+        if (start != null) data.put("start", start);
+        return data;
+    }
+
+    /** Body for PUT /services/{id}/cron: one entry (+ max_unattended when non-null). */
+    private static Map<String, Object> serviceCronSetBody(String schedule, String command, Integer maxUnattended) {
+        if (schedule == null || schedule.isEmpty() || command == null || command.isEmpty()) {
+            throw new IllegalArgumentException("Schedule and command are required");
+        }
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("schedule", schedule);
+        entry.put("command", command);
+        List<Object> entries = new ArrayList<>();
+        entries.add(entry);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("entries", entries);
+        if (maxUnattended != null) data.put("max_unattended", maxUnattended);
+        return data;
+    }
+
+    /** Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service. */
+    private static Map<String, Object> serviceCronSyncBody(Integer maxUnattended) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("sync_crontab", true);
+        if (maxUnattended != null) data.put("max_unattended", maxUnattended);
+        return data;
+    }
+
+    /** Percent-encode a value (RFC 3986 unreserved characters pass through). */
+    private static String pctEncode(String value) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '.' || c == '~') {
+                sb.append((char) c);
+            } else {
+                sb.append(String.format("%%%02X", c));
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Buy-credit page URL: {portal}/buy-credit?key={percent-encoded publicKey}, or
+     * {portal}/buy-credit when publicKey is null/empty. Portal base is
+     * UNSANDBOX_PORTAL_URL (default https://unsandbox.com, trailing slash stripped).
+     *
+     * @param publicKey Public key to prefill (may be null)
+     * @return Buy-credit URL
+     */
+    public static String buyCreditUrl(String publicKey) {
+        if (publicKey == null || publicKey.isEmpty()) {
+            return PORTAL_BASE + "/buy-credit";
+        }
+        return PORTAL_BASE + "/buy-credit?key=" + pctEncode(publicKey);
+    }
+
+    /**
+     * Validate an invoice request and build its body.
+     * Supported methods: CARD, BTC, LTC, XMR, DOGE (default CARD).
+     * Minimums: CARD/BTC 20 USD, LTC/XMR/DOGE 10 USD. CARD requires a public key.
+     */
+    private static Map<String, Object> invoiceBody(double amountUsd, String paymentMethod, String publicKey) {
+        String method = paymentMethod == null ? "" : paymentMethod.trim().toUpperCase(Locale.ROOT);
+        if (method.isEmpty()) method = "CARD";
+        double minimum;
+        switch (method) {
+            case "CARD":
+            case "BTC":
+                minimum = 20;
+                break;
+            case "LTC":
+            case "XMR":
+            case "DOGE":
+                minimum = 10;
+                break;
+            default:
+                throw new IllegalArgumentException(
+                    "Unsupported payment method '" + paymentMethod + "' (supported: CARD, BTC, LTC, XMR, DOGE)");
+        }
+        if (!(amountUsd >= minimum)) {
+            throw new IllegalArgumentException(
+                "Minimum amount for " + method + " is $" + (int) minimum);
+        }
+        boolean hasKey = publicKey != null && !publicKey.isEmpty();
+        if (method.equals("CARD") && !hasKey) {
+            throw new IllegalArgumentException("Public key is required for CARD payments");
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("amount_usd", amountUsd);
+        data.put("payment_method", method);
+        if (hasKey) data.put("public_key", publicKey);
+        return data;
+    }
+
+    // ========================================================================
+    // Service Fork & Cron API
+    // ========================================================================
+
+    /**
+     * Fork a running service into a new service (POST /services/{id}/fork).
+     *
+     * @param serviceId Service ID to fork
+     * @param name Name for the fork (null = omit)
+     * @param ports Ports for the fork (null/empty = omit)
+     * @param vcpu vCPU count 1-8 (null = omit)
+     * @param network "zerotrust" or "semitrusted" (null = omit)
+     * @param start false to create without starting (null = omit)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return Response map describing the new service
+     * @throws IOException on network errors
+     */
+    public static Map<String, Object> serviceFork(
+        String serviceId, String name, List<Integer> ports, Integer vcpu,
+        String network, Boolean start, String publicKey, String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("POST", "/services/" + sid + "/fork", creds[0], creds[1],
+            serviceForkBody(name, ports, vcpu, network, start));
+    }
+
+    /**
+     * Get a service's cron state: entries, next run, unattended runs, paused,
+     * recent runs (GET /services/{id}/cron).
+     */
+    public static Map<String, Object> serviceCronGet(
+        String serviceId, String publicKey, String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("GET", "/services/" + sid + "/cron", creds[0], creds[1], null);
+    }
+
+    /**
+     * Replace a service's cron entries with one schedule + command
+     * (PUT /services/{id}/cron).
+     *
+     * @param maxUnattended Runs allowed with nobody attached (null = omit)
+     */
+    public static Map<String, Object> serviceCronSet(
+        String serviceId, String schedule, String command, Integer maxUnattended,
+        String publicKey, String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        Map<String, Object> body = serviceCronSetBody(schedule, command, maxUnattended);
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("PUT", "/services/" + sid + "/cron", creds[0], creds[1], body);
+    }
+
+    /**
+     * Load cron entries from /etc/crontabs/root in the service
+     * (PUT /services/{id}/cron with sync_crontab: true).
+     *
+     * @param maxUnattended Runs allowed with nobody attached (null = omit)
+     */
+    public static Map<String, Object> serviceCronSync(
+        String serviceId, Integer maxUnattended, String publicKey, String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("PUT", "/services/" + sid + "/cron", creds[0], creds[1],
+            serviceCronSyncBody(maxUnattended));
+    }
+
+    /** Remove all cron entries from a service (DELETE /services/{id}/cron). */
+    public static Map<String, Object> serviceCronClear(
+        String serviceId, String publicKey, String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("DELETE", "/services/" + sid + "/cron", creds[0], creds[1], null);
+    }
+
+    // ========================================================================
+    // Key Self & Billing API
+    // ========================================================================
+
+    /**
+     * Get the authenticated key's account state (GET /keys/self): paid, billing,
+     * balance_usd, concurrency_max, features, free_allowance, buy_credit_url, fund, ...
+     */
+    public static Map<String, Object> keysSelf(String publicKey, String secretKey) throws IOException {
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("GET", "/keys/self", creds[0], creds[1], null);
+    }
+
+    /**
+     * Create a credit invoice on our portal (POST {portal}/api/invoices, no HMAC auth).
+     *
+     * @param amountUsd Amount in USD (CARD/BTC minimum 20, LTC/XMR/DOGE minimum 10)
+     * @param paymentMethod CARD (default when null/empty), BTC, LTC, XMR, or DOGE
+     * @param publicKey Public key to credit (required for CARD)
+     * @return Parsed invoice response
+     * @throws IllegalArgumentException on invalid method, amount, or missing key
+     * @throws IOException on network errors
+     */
+    public static Map<String, Object> createInvoice(
+        double amountUsd, String paymentMethod, String publicKey
+    ) throws IOException {
+        String body = mapToJson(invoiceBody(amountUsd, paymentMethod, publicKey));
+        HttpURLConnection conn = (HttpURLConnection) new URL(PORTAL_BASE + "/api/invoices").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
+        conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setDoOutput(true);
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        int code = conn.getResponseCode();
+        InputStream in = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+        String responseBody = "";
+        if (in != null) {
+            try (InputStream is = in) {
+                responseBody = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+        if (code < 200 || code >= 300) {
+            throw new ApiException("API request failed with status " + code, code, responseBody);
+        }
+        return parseJson(responseBody);
+    }
+
+    // ========================================================================
     // Additional Snapshot API Methods
     // ========================================================================
 
@@ -4447,7 +4686,7 @@ public class Un {
 
     /** un key --buy-credit: open our portal's buy credit page. */
     private static void handleKeyBuyCredit(String publicKey) {
-        String url = PORTAL_BASE + "/buy-credit?key=" + publicKey;
+        String url = buyCreditUrl(publicKey);
         System.out.println("Opening buy credit page in browser...");
         System.out.println("If browser doesn't open, visit: " + url);
         String os = System.getProperty("os.name", "").toLowerCase();
@@ -4499,7 +4738,7 @@ public class Un {
         if (state.equals("expired")) {
             System.out.println("Expired");
             System.out.println("Public Key: " + publicKey);
-            System.out.println("To buy credit: Visit " + PORTAL_BASE + "/buy-credit?key=" + publicKey);
+            System.out.println("To buy credit: Visit " + buyCreditUrl(publicKey));
             System.exit(3);
         } else if (state.equals("suspended")) {
             System.out.println("Suspended");

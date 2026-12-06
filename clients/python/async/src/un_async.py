@@ -1845,6 +1845,251 @@ async def resize_service(
 
 
 # =============================================================================
+# Service Fork & Cron, Key Self, Buy Credit & Invoices (parity with un.c / un.h)
+# =============================================================================
+
+# Coins POST {portal}/api/invoices accepts, with each one's minimum in USD.
+INVOICE_COIN_MINIMUMS: Dict[str, int] = {"CARD": 20, "BTC": 20, "LTC": 10, "XMR": 10, "DOGE": 10}
+_INVOICE_MAX_USD = 1000000
+
+
+def _portal_base_url(portal_base: Optional[str] = None) -> str:
+    """Portal base: explicit arg, else UNSANDBOX_PORTAL_URL, else https://unsandbox.com.
+    Must be http(s)://, no whitespace/quotes/angle brackets; trailing slashes stripped."""
+    base = portal_base or os.environ.get("UNSANDBOX_PORTAL_URL") or "https://unsandbox.com"
+    if not isinstance(base, str) or not (base.startswith("https://") or base.startswith("http://")):
+        raise ValueError(f"Invalid portal URL: {base!r} (must start with http:// or https://)")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in "'\"<>" for ch in base):
+        raise ValueError(f"Invalid portal URL: {base!r}")
+    return base.rstrip("/")
+
+
+def buy_credit_url(public_key: Optional[str] = None, portal_base: Optional[str] = None) -> str:
+    """
+    Build the portal buy-credit URL for a public key (pure helper, no network).
+
+    Returns "{portal_base}/buy-credit?key={percent-encoded public_key}", or
+    "{portal_base}/buy-credit" when public_key is empty. portal_base defaults to
+    UNSANDBOX_PORTAL_URL, else https://unsandbox.com.
+    """
+    base = _portal_base_url(portal_base)
+    if not public_key:
+        return f"{base}/buy-credit"
+    return f"{base}/buy-credit?key={quote(str(public_key), safe='')}"
+
+
+def _fork_ports(ports) -> List[int]:
+    """Ports as a list of ints from a list/tuple or a comma-separated string."""
+    if isinstance(ports, str):
+        items = [p.strip() for p in ports.split(",") if p.strip()]
+    else:
+        items = list(ports)
+    out: List[int] = []
+    for p in items:
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid ports list: {ports!r}")
+        if isinstance(p, bool) or n < 1 or n > 65535:
+            raise ValueError(f"Invalid ports list: {ports!r}")
+        out.append(n)
+    return out
+
+
+def _fork_body(name=None, ports=None, vcpu=None, network=None, start=None) -> Dict[str, Any]:
+    """Body for POST /services/{id}/fork carrying only the fields given."""
+    body: Dict[str, Any] = {}
+    if name:
+        body["name"] = name
+    if ports:
+        body["ports"] = _fork_ports(ports)
+    if vcpu is not None and int(vcpu) > 0:
+        body["vcpu"] = int(vcpu)
+    if network:
+        body["network"] = network
+    if start is not None:
+        body["start"] = bool(start)
+    return body
+
+
+def _cron_set_body(schedule, command=None, max_unattended=None) -> Dict[str, Any]:
+    """Body for PUT /services/{id}/cron. schedule may be a list of
+    {"schedule", "command"} entries instead of a single schedule string."""
+    if isinstance(schedule, (list, tuple)):
+        entries = []
+        for e in schedule:
+            s, c = (e.get("schedule"), e.get("command")) if isinstance(e, dict) else (None, None)
+            if not s or not c:
+                raise ValueError("Schedule and command are required")
+            entries.append({"schedule": s, "command": c})
+        if not entries:
+            raise ValueError("Schedule and command are required")
+    else:
+        if not schedule or not command:
+            raise ValueError("Schedule and command are required")
+        entries = [{"schedule": schedule, "command": command}]
+    body: Dict[str, Any] = {"entries": entries}
+    if max_unattended is not None and int(max_unattended) >= 0:
+        body["max_unattended"] = int(max_unattended)
+    return body
+
+
+def _cron_sync_body(max_unattended=None) -> Dict[str, Any]:
+    """Body for PUT /services/{id}/cron that re-reads /etc/crontabs/root in the service."""
+    body: Dict[str, Any] = {"sync_crontab": True}
+    if max_unattended is not None and int(max_unattended) >= 0:
+        body["max_unattended"] = int(max_unattended)
+    return body
+
+
+def _invoice_public_key(public_key: Optional[str]) -> Optional[str]:
+    """Explicit public key, else the resolved one when credentials exist, else None."""
+    if public_key:
+        return public_key
+    try:
+        return _resolve_credentials()[0]
+    except Exception:
+        return os.environ.get("UNSANDBOX_PUBLIC_KEY") or None
+
+
+def _invoice_body(amount_usd, payment_method: str, public_key: Optional[str]) -> Dict[str, Any]:
+    """Validate an invoice request (coin, whole-USD amount, minimum, CARD key) and build its body."""
+    coin = str(payment_method or "CARD").strip().upper()
+    min_usd = INVOICE_COIN_MINIMUMS.get(coin)
+    if not min_usd:
+        raise ValueError(
+            f"payment_method must be one of CARD, LTC, XMR, DOGE, BTC (got {payment_method!r})"
+        )
+    if isinstance(amount_usd, bool):
+        raise ValueError(f"amount_usd must be a positive whole USD amount (got {amount_usd!r})")
+    if isinstance(amount_usd, float) and amount_usd.is_integer():
+        amount_usd = int(amount_usd)
+    elif isinstance(amount_usd, str) and amount_usd.strip().isdigit():
+        amount_usd = int(amount_usd.strip())
+    if not isinstance(amount_usd, int) or amount_usd <= 0 or amount_usd > _INVOICE_MAX_USD:
+        raise ValueError(f"amount_usd must be a positive whole USD amount (got {amount_usd!r})")
+    if amount_usd < min_usd:
+        raise ValueError(f"minimum purchase with {coin} is ${min_usd} (got ${amount_usd})")
+    if coin == "CARD" and not public_key:
+        raise ValueError("payment_method CARD needs a public key to credit")
+    body: Dict[str, Any] = {"amount_usd": amount_usd, "payment_method": coin}
+    if public_key:
+        body["public_key"] = public_key
+    return body
+
+async def service_fork(
+    service_id: str,
+    name: Optional[str] = None,
+    ports=None,
+    vcpu: Optional[int] = None,
+    network: Optional[str] = None,
+    start: Optional[bool] = None,
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Fork a running service into a new service (POST /services/{id}/fork).
+
+    Args:
+        service_id: Service ID to fork
+        name: Optional name for the fork
+        ports: Optional ports (list of ints or comma-separated string)
+        vcpu: Optional vCPU count (1-8)
+        network: Optional network mode ("zerotrust" or "semitrusted")
+        start: Optional; False creates the fork without starting it
+        public_key: Optional API key
+        secret_key: Optional API secret
+
+    Returns:
+        Response dict describing the new service (id, forked_from, fork_ms, ...)
+    """
+    body = _fork_body(name, ports, vcpu, network, start)
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request(
+        "POST",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/fork",
+        public_key,
+        secret_key,
+        body,
+    )
+
+
+async def service_cron_get(
+    service_id: str,
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Get a service's cron entries (GET /services/{id}/cron)."""
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request(
+        "GET",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        public_key,
+        secret_key,
+    )
+
+
+async def service_cron_set(
+    service_id: str,
+    schedule,
+    command: Optional[str] = None,
+    max_unattended: Optional[int] = None,
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Set a service's cron entries (PUT /services/{id}/cron).
+
+    Body: {"entries": [{"schedule": schedule, "command": command}]} plus
+    "max_unattended" when given. schedule may instead be a list of
+    {"schedule": ..., "command": ...} dicts (command is then ignored).
+    """
+    body = _cron_set_body(schedule, command, max_unattended)
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request(
+        "PUT",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        public_key,
+        secret_key,
+        body,
+    )
+
+
+async def service_cron_sync(
+    service_id: str,
+    max_unattended: Optional[int] = None,
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Load cron entries from /etc/crontabs/root in the service
+    (PUT /services/{id}/cron with {"sync_crontab": true})."""
+    body = _cron_sync_body(max_unattended)
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request(
+        "PUT",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        public_key,
+        secret_key,
+        body,
+    )
+
+
+async def service_cron_clear(
+    service_id: str,
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Remove all of a service's cron entries (DELETE /services/{id}/cron)."""
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request(
+        "DELETE",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/cron",
+        public_key,
+        secret_key,
+    )
+
+
+# =============================================================================
 # Additional Snapshot Functions
 # =============================================================================
 
@@ -2345,6 +2590,57 @@ async def validate_keys(
     }
 
     response = await _http("POST", url, headers=headers, data=body, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+async def keys_self(
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Get our key's account details (GET /keys/self, HMAC-signed).
+
+    Returns the parsed JSON object: paid, billing, balance_usd,
+    concurrency_max, features, free_allowance, buy_credit_url, fund, ...
+    """
+    public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    return await _make_request("GET", "/keys/self", public_key, secret_key)
+
+
+async def create_invoice(
+    amount_usd: int,
+    payment_method: str = "CARD",
+    public_key: Optional[str] = None,
+    portal_base: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Create a credit invoice: POST {portal_base}/api/invoices (portal host, no HMAC;
+    the public key only names whose credit to fund, the secret key is never sent).
+
+    Args:
+        amount_usd: Whole USD amount (min $20 CARD/BTC, $10 LTC/XMR/DOGE)
+        payment_method: CARD (default), BTC, LTC, XMR or DOGE (case-insensitive)
+        public_key: Key to credit; defaults to the resolved public key when available
+                    (required for CARD)
+        portal_base: Portal URL; defaults to UNSANDBOX_PORTAL_URL, else https://unsandbox.com
+
+    Returns:
+        Parsed JSON (id/invoice_id, checkout_url or payment_address, status_url,
+        handoff_message, ...)
+
+    Raises:
+        ValueError: Unsupported coin, invalid amount, below minimum, or CARD without key
+    """
+    base = _portal_base_url(portal_base)
+    body = _invoice_body(amount_usd, payment_method, _invoice_public_key(public_key))
+    response = await _http(
+        "POST",
+        f"{base}/api/invoices",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        data=json.dumps(body),
+        timeout=60,
+    )
     response.raise_for_status()
     return response.json()
 
@@ -3681,7 +3977,7 @@ def _key_billing(result: dict) -> str:
 def _handle_key_buy_credit(public_key: str, secret_key: str):
     """un key --buy-credit: open our portal's buy credit page."""
     public_key, _ = _resolve_credentials(public_key, secret_key)
-    url = f"{PORTAL_BASE}/buy-credit?key={quote(public_key, safe='')}"
+    url = buy_credit_url(public_key, PORTAL_BASE)
     print("Opening buy credit page in browser...")
     print(f"If browser doesn't open, visit: {url}")
     try:
@@ -3729,7 +4025,7 @@ async def _handle_key_command(public_key: str, secret_key: str):
         if state == "expired":
             print("Expired")
             print(f"Public Key: {public_key}")
-            print(f"To buy credit: Visit {PORTAL_BASE}/buy-credit?key={quote(public_key, safe='')}")
+            print(f"To buy credit: Visit {buy_credit_url(public_key, PORTAL_BASE)}")
         elif state == "suspended":
             print("Suspended")
             print(f"Public Key: {public_key}")

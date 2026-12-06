@@ -40,6 +40,14 @@ from .un import (
     list_snapshots,
     restore_snapshot,
     delete_snapshot,
+    service_fork,
+    service_cron_get,
+    service_cron_set,
+    service_cron_sync,
+    service_cron_clear,
+    keys_self,
+    buy_credit_url,
+    create_invoice,
     CredentialsError,
 )
 
@@ -58,5 +66,13 @@ __all__ = [
     "list_snapshots",
     "restore_snapshot",
     "delete_snapshot",
+    "service_fork",
+    "service_cron_get",
+    "service_cron_set",
+    "service_cron_sync",
+    "service_cron_clear",
+    "keys_self",
+    "buy_credit_url",
+    "create_invoice",
     "CredentialsError",
 ]

@@ -69,6 +69,12 @@ module Un
   # Portal base URL (platform logs, key renewal)
   PORTAL_BASE = (ENV['UNSANDBOX_PORTAL_URL'].to_s.empty? ? 'https://unsandbox.com' : ENV['UNSANDBOX_PORTAL_URL']).sub(%r{/+\z}, '')
 
+  # Coins POST {portal}/api/invoices accepts, with each one's minimum in USD
+  INVOICE_COIN_MINIMUMS = { 'CARD' => 20, 'BTC' => 20, 'LTC' => 10, 'XMR' => 10, 'DOGE' => 10 }.freeze
+
+  # Largest whole-USD invoice amount accepted
+  INVOICE_MAX_USD = 1_000_000
+
   # Polling delays in milliseconds for exponential backoff
   POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000].freeze
 
@@ -1347,6 +1353,134 @@ module Un
     end
 
     # ============================================================================
+    # Service Fork & Cron (parity with un.c / un.h)
+    # ============================================================================
+
+    # Fork a running service into a new service (POST /services/{id}/fork)
+    #
+    # Only the fields given are sent.
+    #
+    # @param service_id [String] Service ID to fork
+    # @param name [String, nil] Name for the fork
+    # @param ports [Array<Integer>, String, nil] Ports (array or "80,443")
+    # @param vcpu [Integer, nil] vCPU count (1-8)
+    # @param network [String, nil] Network mode ("zerotrust" or "semitrusted")
+    # @param start [Boolean, nil] false creates the fork without starting it
+    # @return [Hash] New service (id, forked_from, fork_ms, ...)
+    #
+    # @example
+    #     Un.service_fork('myapp', name: 'myapp-staging')
+    def service_fork(service_id, name: nil, ports: nil, vcpu: nil, network: nil, start: nil,
+                     public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
+      body = build_fork_body(name: name, ports: ports, vcpu: vcpu, network: network, start: start)
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('POST', "/services/#{sid}/fork", pk, sk, body)
+    end
+
+    # Get a service's cron entries (GET /services/{id}/cron)
+    #
+    # @return [Hash] Cron state and entries
+    def service_cron_get(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('GET', "/services/#{sid}/cron", pk, sk)
+    end
+
+    # Set a service's cron entries (PUT /services/{id}/cron)
+    #
+    # Body: {"entries": [{"schedule", "command"}]} plus "max_unattended" when given.
+    # schedule may instead be an Array of {schedule:, command:} hashes (command ignored).
+    #
+    # @param service_id [String] Service ID
+    # @param schedule [String, Array<Hash>] Cron schedule (e.g. "*/5 * * * *") or entries
+    # @param command [String, nil] Command to run
+    # @param max_unattended [Integer, nil] Optional max_unattended
+    # @return [Hash] Updated cron state
+    def service_cron_set(service_id, schedule, command = nil, max_unattended = nil,
+                         public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
+      body = build_cron_set_body(schedule, command, max_unattended)
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('PUT', "/services/#{sid}/cron", pk, sk, body)
+    end
+
+    # Load cron entries from /etc/crontabs/root in the service
+    # (PUT /services/{id}/cron with {"sync_crontab": true})
+    #
+    # @return [Hash] Updated cron state
+    def service_cron_sync(service_id, max_unattended = nil, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
+      body = with_max_unattended({ 'sync_crontab' => true }, max_unattended)
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('PUT', "/services/#{sid}/cron", pk, sk, body)
+    end
+
+    # Remove all of a service's cron entries (DELETE /services/{id}/cron)
+    #
+    # @return [Hash] Response hash
+    def service_cron_clear(service_id, public_key: nil, secret_key: nil)
+      sid = validate_path_segment(service_id, 'service_id')
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('DELETE', "/services/#{sid}/cron", pk, sk)
+    end
+
+    # Body for POST /services/{id}/fork carrying only the fields given
+    def build_fork_body(name: nil, ports: nil, vcpu: nil, network: nil, start: nil)
+      body = {}
+      body['name'] = name if name && !name.to_s.empty?
+      unless ports.nil? || (ports.respond_to?(:empty?) && ports.empty?)
+        body['ports'] = parse_fork_ports(ports)
+      end
+      body['vcpu'] = vcpu.to_i if vcpu && vcpu.to_i > 0
+      body['network'] = network if network && !network.to_s.empty?
+      body['start'] = start ? true : false unless start.nil?
+      body
+    end
+
+    # Ports as an Array of Integers from an Array or a comma-separated String
+    def parse_fork_ports(ports)
+      items = ports.is_a?(Array) ? ports : ports.to_s.split(',').map(&:strip).reject(&:empty?)
+      items.map do |p|
+        unless p.is_a?(Integer) || p.to_s.strip =~ /\A\d+\z/
+          raise ArgumentError, "Invalid ports list: #{ports.inspect}"
+        end
+        n = p.to_s.strip.to_i
+        raise ArgumentError, "Invalid ports list: #{ports.inspect}" if n < 1 || n > 65_535
+
+        n
+      end
+    end
+
+    # Body for PUT /services/{id}/cron (single entry or Array of entries)
+    def build_cron_set_body(schedule, command = nil, max_unattended = nil)
+      entries = if schedule.is_a?(Array)
+                  schedule.map do |e|
+                    s = e.is_a?(Hash) ? (e[:schedule] || e['schedule']) : nil
+                    c = e.is_a?(Hash) ? (e[:command] || e['command']) : nil
+                    raise ArgumentError, 'Schedule and command are required' if s.to_s.empty? || c.to_s.empty?
+
+                    { 'schedule' => s, 'command' => c }
+                  end
+                else
+                  if schedule.to_s.empty? || command.to_s.empty?
+                    raise ArgumentError, 'Schedule and command are required'
+                  end
+
+                  [{ 'schedule' => schedule, 'command' => command }]
+                end
+      raise ArgumentError, 'Schedule and command are required' if entries.empty?
+
+      with_max_unattended({ 'entries' => entries }, max_unattended)
+    end
+
+    # Add "max_unattended" to a cron body when given (>= 0)
+    def with_max_unattended(body, max_unattended)
+      body['max_unattended'] = max_unattended.to_i if !max_unattended.nil? && max_unattended.to_i >= 0
+      body
+    end
+
+    # ============================================================================
     # Key Validation
     # ============================================================================
 
@@ -1365,6 +1499,124 @@ module Un
       pk, sk = resolve_credentials(public_key, secret_key)
       # Note: This endpoint is on the portal, not API, but we use same auth
       make_request('POST', '/keys/validate', pk, sk, {})
+    end
+
+    # ============================================================================
+    # Key Self, Buy Credit & Invoices (parity with un.c)
+    # ============================================================================
+
+    # Get our key's account details (GET /keys/self, HMAC-signed)
+    #
+    # @return [Hash] paid, billing, balance_usd, concurrency_max, features,
+    #   free_allowance, buy_credit_url, fund, ...
+    def keys_self(public_key: nil, secret_key: nil)
+      pk, sk = resolve_credentials(public_key, secret_key)
+      make_request('GET', '/keys/self', pk, sk)
+    end
+
+    # Portal base: explicit arg, else UNSANDBOX_PORTAL_URL, else https://unsandbox.com
+    #
+    # @raise [ArgumentError] If not http(s):// or contains unsafe characters
+    def portal_base_url(portal_base = nil)
+      base = portal_base.to_s
+      base = ENV['UNSANDBOX_PORTAL_URL'].to_s if base.empty?
+      base = 'https://unsandbox.com' if base.empty?
+      if base !~ %r{\Ahttps?://} || base =~ /[\x00-\x20\x7f'"<>]/
+        raise ArgumentError, "Invalid portal URL: #{base.inspect} (must start with http:// or https://)"
+      end
+
+      base.sub(%r{/+\z}, '')
+    end
+
+    # Build the portal buy-credit URL for a public key (pure helper, no network)
+    #
+    # @param public_key [String, nil] Public key (percent-encoded into ?key=)
+    # @param portal_base [String, nil] Portal URL (default UNSANDBOX_PORTAL_URL or https://unsandbox.com)
+    # @return [String] "{portal}/buy-credit?key=..." or "{portal}/buy-credit" when key is empty
+    def buy_credit_url(public_key = nil, portal_base = nil)
+      base = portal_base_url(portal_base)
+      return "#{base}/buy-credit" if public_key.nil? || public_key.to_s.empty?
+
+      key = public_key.to_s.b.gsub(/[^A-Za-z0-9\-_.~]/n) { |c| format('%%%02X', c.ord) }
+      "#{base}/buy-credit?key=#{key}"
+    end
+
+    # Create a credit invoice: POST {portal}/api/invoices (portal host, no HMAC;
+    # the public key only names whose credit to fund, the secret key is never sent)
+    #
+    # @param amount_usd [Integer] Whole USD (min $20 CARD/BTC, $10 LTC/XMR/DOGE)
+    # @param payment_method [String] CARD (default), BTC, LTC, XMR or DOGE
+    # @param public_key [String, nil] Key to credit (defaults to resolved key; required for CARD)
+    # @param portal_base [String, nil] Portal URL
+    # @return [Hash] id/invoice_id, checkout_url or payment_address, status_url, handoff_message, ...
+    # @raise [ArgumentError] Unsupported coin, invalid amount, below minimum, or CARD without key
+    def create_invoice(amount_usd, payment_method = 'CARD', public_key: nil, portal_base: nil)
+      base = portal_base_url(portal_base)
+      body = build_invoice_body(amount_usd, payment_method, invoice_public_key(public_key))
+      portal_post_json("#{base}/api/invoices", body)
+    end
+
+    # Validate an invoice request and build its body
+    def build_invoice_body(amount_usd, payment_method, public_key)
+      coin = (payment_method.nil? || payment_method.to_s.strip.empty? ? 'CARD' : payment_method.to_s.strip.upcase)
+      min_usd = INVOICE_COIN_MINIMUMS[coin]
+      unless min_usd
+        raise ArgumentError, "payment_method must be one of CARD, LTC, XMR, DOGE, BTC (got #{payment_method.inspect})"
+      end
+
+      amount = amount_usd
+      amount = amount.strip.to_i if amount.is_a?(String) && amount.strip =~ /\A\d+\z/
+      amount = amount.to_i if amount.is_a?(Float) && amount == amount.floor
+      if !amount.is_a?(Integer) || amount <= 0 || amount > INVOICE_MAX_USD
+        raise ArgumentError, "amount_usd must be a positive whole USD amount (got #{amount_usd.inspect})"
+      end
+      raise ArgumentError, "minimum purchase with #{coin} is $#{min_usd} (got $#{amount})" if amount < min_usd
+
+      has_pk = !public_key.nil? && !public_key.to_s.empty?
+      raise ArgumentError, 'payment_method CARD needs a public key to credit' if coin == 'CARD' && !has_pk
+
+      body = { 'amount_usd' => amount, 'payment_method' => coin }
+      body['public_key'] = public_key.to_s if has_pk
+      body
+    end
+
+    # Explicit public key, else the resolved one when credentials exist, else nil
+    def invoice_public_key(public_key)
+      return public_key if public_key && !public_key.to_s.empty?
+
+      pk, = resolve_credentials
+      pk
+    rescue StandardError
+      env = ENV['UNSANDBOX_PUBLIC_KEY'].to_s
+      env.empty? ? nil : env
+    end
+
+    # Unauthenticated JSON POST to the portal; parsed JSON on 2xx
+    def portal_post_json(url, data)
+      uri = URI.parse(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.open_timeout = 60
+      http.read_timeout = 60
+      headers = { 'Content-Type' => 'application/json', 'Accept' => 'application/json' }
+      response = http.post(uri.request_uri, JSON.generate(data), headers)
+      unless response.is_a?(Net::HTTPSuccess)
+        raise APIError.new(
+          "Portal request failed: #{response.code} #{response.message}",
+          status_code: response.code.to_i,
+          response_body: response.body
+        )
+      end
+
+      JSON.parse(response.body)
+    rescue JSON::ParserError => e
+      raise APIError, "Invalid JSON response: #{e.message}"
+    rescue Net::OpenTimeout, Net::ReadTimeout => e
+      raise APIError, "Request timeout: #{e.message}"
+    rescue StandardError => e
+      raise APIError, "Request failed: #{e.message}" unless e.is_a?(APIError)
+
+      raise
     end
 
     # Generate images from text prompt using AI.
@@ -3448,7 +3700,7 @@ module Un
     # key --buy-credit: open our portal's buy credit page
     def cli_key_buy_credit(options)
       pk, = resolve_credentials(options[:public_key], options[:secret_key])
-      url = "#{PORTAL_BASE}/buy-credit?key=#{URI.encode_www_form_component(pk)}"
+      url = buy_credit_url(pk, PORTAL_BASE)
       puts 'Opening buy credit page in browser...'
       puts "If browser doesn't open, visit: #{url}"
       opener = if RUBY_PLATFORM =~ /darwin/ then 'open'
@@ -3525,7 +3777,7 @@ module Un
         when 'expired'
           puts 'Expired'
           puts "Public Key: #{pk}"
-          puts "To buy credit: Visit #{PORTAL_BASE}/buy-credit?key=#{URI.encode_www_form_component(pk)}"
+          puts "To buy credit: Visit #{buy_credit_url(pk, PORTAL_BASE)}"
         when 'suspended'
           puts 'Suspended'
           puts "Public Key: #{pk}"

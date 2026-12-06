@@ -1330,6 +1330,110 @@ async function executeInService(serviceId, command, timeout = 30000, publicKey, 
 }
 
 // ============================================================================
+// Service Fork & Cron (parity with un.c / un.h)
+// ============================================================================
+
+/** Ports as an array of ints from an array or a comma-separated string. */
+function forkPorts(ports) {
+  const items = Array.isArray(ports)
+    ? ports
+    : String(ports).split(',').map((p) => p.trim()).filter((p) => p !== '');
+  return items.map((p) => {
+    const n = typeof p === 'number' ? p : (/^\d+$/.test(String(p).trim()) ? parseInt(String(p).trim(), 10) : NaN);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      throw new Error(`Invalid ports list: ${JSON.stringify(ports)}`);
+    }
+    return n;
+  });
+}
+
+/** Body for POST /services/{id}/fork carrying only the fields given. */
+function buildForkBody(opts = {}) {
+  const body = {};
+  if (opts.name) body.name = opts.name;
+  if (opts.ports !== undefined && opts.ports !== null && opts.ports !== '' &&
+      !(Array.isArray(opts.ports) && opts.ports.length === 0)) {
+    body.ports = forkPorts(opts.ports);
+  }
+  if (opts.vcpu !== undefined && opts.vcpu !== null && parseInt(opts.vcpu, 10) > 0) body.vcpu = parseInt(opts.vcpu, 10);
+  if (opts.network) body.network = opts.network;
+  if (opts.start !== undefined && opts.start !== null) body.start = Boolean(opts.start);
+  return body;
+}
+
+/** Append max_unattended to a cron body when given (>= 0). */
+function withMaxUnattended(body, maxUnattended) {
+  if (maxUnattended !== undefined && maxUnattended !== null && parseInt(maxUnattended, 10) >= 0) {
+    body.max_unattended = parseInt(maxUnattended, 10);
+  }
+  return body;
+}
+
+/**
+ * Body for PUT /services/{id}/cron. schedule may be an array of
+ * {schedule, command} entries instead of a single schedule string.
+ */
+function buildCronSetBody(schedule, command, maxUnattended) {
+  let entries;
+  if (Array.isArray(schedule)) {
+    entries = schedule.map((e) => {
+      if (!e || !e.schedule || !e.command) throw new Error('Schedule and command are required');
+      return { schedule: e.schedule, command: e.command };
+    });
+    if (entries.length === 0) throw new Error('Schedule and command are required');
+  } else {
+    if (!schedule || !command) throw new Error('Schedule and command are required');
+    entries = [{ schedule, command }];
+  }
+  return withMaxUnattended({ entries }, maxUnattended);
+}
+
+/**
+ * Fork a running service into a new service (POST /services/{id}/fork).
+ *
+ * Args:
+ *   serviceId: Service ID to fork
+ *   opts: { name, ports (array of ints or "80,443"), vcpu, network, start (false = don't start) }
+ *
+ * Returns: Promise<Object> (new service: id, forked_from, fork_ms, ...)
+ */
+async function serviceFork(serviceId, opts = {}, publicKey, secretKey) {
+  const body = buildForkBody(opts || {});
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/fork`, publicKey, secretKey, body);
+}
+
+/** Get a service's cron entries (GET /services/{id}/cron). */
+async function serviceCronGet(serviceId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('GET', `/services/${validatePathSegment(serviceId, 'serviceId')}/cron`, publicKey, secretKey);
+}
+
+/**
+ * Set a service's cron entries (PUT /services/{id}/cron).
+ * Body: {"entries": [{"schedule", "command"}]} plus "max_unattended" when given.
+ * schedule may be an array of {schedule, command} entries (command then ignored).
+ */
+async function serviceCronSet(serviceId, schedule, command, maxUnattended = null, publicKey, secretKey) {
+  const body = buildCronSetBody(schedule, command, maxUnattended);
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('PUT', `/services/${validatePathSegment(serviceId, 'serviceId')}/cron`, publicKey, secretKey, body);
+}
+
+/** Load cron entries from /etc/crontabs/root in the service (PUT {"sync_crontab": true}). */
+async function serviceCronSync(serviceId, maxUnattended = null, publicKey, secretKey) {
+  const body = withMaxUnattended({ sync_crontab: true }, maxUnattended);
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('PUT', `/services/${validatePathSegment(serviceId, 'serviceId')}/cron`, publicKey, secretKey, body);
+}
+
+/** Remove all of a service's cron entries (DELETE /services/{id}/cron). */
+async function serviceCronClear(serviceId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}/cron`, publicKey, secretKey);
+}
+
+// ============================================================================
 // Additional Snapshot Functions
 // ============================================================================
 
@@ -1396,6 +1500,114 @@ async function validateKeys(publicKey, secretKey) {
   // Note: This endpoint is on the portal (unsandbox.com), not the API
   // For SDK purposes, we'll call the API endpoint if available
   return makeRequest('POST', '/keys/validate', publicKey, secretKey, {});
+}
+
+// ============================================================================
+// Key Self, Buy Credit & Invoices (parity with un.c)
+// ============================================================================
+
+/** Coins POST {portal}/api/invoices accepts, with each one's minimum in USD. */
+const INVOICE_COIN_MINIMUMS = Object.freeze({ CARD: 20, BTC: 20, LTC: 10, XMR: 10, DOGE: 10 });
+const INVOICE_MAX_USD = 1000000;
+
+/**
+ * Portal base: explicit arg, else UNSANDBOX_PORTAL_URL, else https://unsandbox.com.
+ * Must be http(s)://; trailing slashes stripped.
+ */
+function portalBaseUrl(portalBase) {
+  const base = portalBase || (IS_NODE && process.env.UNSANDBOX_PORTAL_URL) || 'https://unsandbox.com';
+  if (typeof base !== 'string' || !/^https?:\/\//.test(base) || /[\x00-\x20\x7f'"<>]/.test(base)) {
+    throw new Error(`Invalid portal URL: ${JSON.stringify(base)} (must start with http:// or https://)`);
+  }
+  return base.replace(/\/+$/, '');
+}
+
+/** Percent-encode everything but RFC 3986 unreserved characters (matches un.c). */
+function percentEncode(value) {
+  return encodeURIComponent(String(value)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/**
+ * Build the portal buy-credit URL for a public key (pure helper, no network).
+ *
+ * Returns "{portalBase}/buy-credit?key={percent-encoded key}", or
+ * "{portalBase}/buy-credit" when publicKey is empty.
+ */
+function buyCreditUrl(publicKey, portalBase) {
+  const base = portalBaseUrl(portalBase);
+  if (!publicKey) return `${base}/buy-credit`;
+  return `${base}/buy-credit?key=${percentEncode(publicKey)}`;
+}
+
+/**
+ * Get our key's account details (GET /keys/self, HMAC-signed).
+ *
+ * Returns: Promise<Object> (paid, billing, balance_usd, concurrency_max, features,
+ *          free_allowance, buy_credit_url, fund, ...)
+ */
+async function keysSelf(publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('GET', '/keys/self', publicKey, secretKey);
+}
+
+/** Validate an invoice request and build its body (throws on bad coin/amount/key). */
+function buildInvoiceBody(amountUsd, paymentMethod, publicKey) {
+  const coin = String(paymentMethod || 'CARD').trim().toUpperCase();
+  const minUsd = Object.prototype.hasOwnProperty.call(INVOICE_COIN_MINIMUMS, coin) ? INVOICE_COIN_MINIMUMS[coin] : 0;
+  if (!minUsd) {
+    throw new Error(`paymentMethod must be one of CARD, LTC, XMR, DOGE, BTC (got ${JSON.stringify(paymentMethod)})`);
+  }
+  let amount = amountUsd;
+  if (typeof amount === 'string' && /^\d+$/.test(amount.trim())) amount = parseInt(amount.trim(), 10);
+  if (typeof amount !== 'number' || !Number.isInteger(amount) || amount <= 0 || amount > INVOICE_MAX_USD) {
+    throw new Error(`amountUsd must be a positive whole USD amount (got ${JSON.stringify(amountUsd)})`);
+  }
+  if (amount < minUsd) {
+    throw new Error(`minimum purchase with ${coin} is $${minUsd} (got $${amount})`);
+  }
+  if (coin === 'CARD' && !publicKey) {
+    throw new Error('paymentMethod CARD needs a public key to credit');
+  }
+  const body = { amount_usd: amount, payment_method: coin };
+  if (publicKey) body.public_key = publicKey;
+  return body;
+}
+
+/**
+ * Create a credit invoice: POST {portalBase}/api/invoices (portal host, no HMAC;
+ * the public key only names whose credit to fund, the secret key is never sent).
+ *
+ * Args:
+ *   amountUsd: Whole USD amount (min $20 CARD/BTC, $10 LTC/XMR/DOGE)
+ *   paymentMethod: CARD (default), BTC, LTC, XMR or DOGE (case-insensitive)
+ *   publicKey: Key to credit; defaults to the resolved public key when available (required for CARD)
+ *   portalBase: Portal URL; defaults to UNSANDBOX_PORTAL_URL, else https://unsandbox.com
+ *
+ * Returns: Promise<Object> (id/invoice_id, checkout_url or payment_address, status_url, handoff_message, ...)
+ */
+async function createInvoice(amountUsd, paymentMethod = 'CARD', publicKey = null, portalBase = null) {
+  const base = portalBaseUrl(portalBase);
+  let pk = publicKey;
+  if (!pk) {
+    try {
+      [pk] = resolveCredentials();
+    } catch (e) {
+      pk = (IS_NODE && process.env.UNSANDBOX_PUBLIC_KEY) || null;
+    }
+  }
+  const body = buildInvoiceBody(amountUsd, paymentMethod, pk);
+  const response = await fetch(`${base}/api/invoices`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify(body),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(`HTTP ${response.status}: ${text}`);
+  }
+  return response.json();
 }
 
 // ============================================================================
@@ -1476,8 +1688,18 @@ export {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
+  // Service fork & cron
+  serviceFork,
+  serviceCronGet,
+  serviceCronSet,
+  serviceCronSync,
+  serviceCronClear,
   // Key validation
   validateKeys,
+  keysSelf,
+  buyCreditUrl,
+  createInvoice,
+  INVOICE_COIN_MINIMUMS,
   // Image generation
   image,
   // Errors
@@ -1536,8 +1758,18 @@ export default {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
+  // Service fork & cron
+  serviceFork,
+  serviceCronGet,
+  serviceCronSet,
+  serviceCronSync,
+  serviceCronClear,
   // Key validation
   validateKeys,
+  keysSelf,
+  buyCreditUrl,
+  createInvoice,
+  INVOICE_COIN_MINIMUMS,
   // Image generation
   image,
   // Errors

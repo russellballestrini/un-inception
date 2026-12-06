@@ -1106,6 +1106,166 @@ class UnsandboxAsync {
     }
 
     // =========================================================================
+    // Service Fork & Cron (parity with un.c / un.h)
+    // =========================================================================
+
+    /**
+     * Fork a running service into a new service (POST /services/{id}/fork).
+     *
+     * Only the options given are sent.
+     *
+     * @param string $serviceId Service ID to fork
+     * @param array $opts Options: name (string), ports (int[] or "80,443"), vcpu (int),
+     *                    network (string), start (bool; false creates the fork without starting it)
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to New service (id, forked_from, fork_ms, ...)
+     * @throws \InvalidArgumentException Invalid service ID or ports list
+     */
+    public function serviceFork(string $serviceId, array $opts = [], ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        $body = self::buildForkBody($opts);
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/services/{$sid}/fork", $publicKey, $secretKey, $body);
+    }
+
+    /**
+     * Get a service's cron entries (GET /services/{id}/cron).
+     *
+     * @return PromiseInterface Resolves to Cron state and entries
+     */
+    public function serviceCronGet(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('GET', "/services/{$sid}/cron", $publicKey, $secretKey);
+    }
+
+    /**
+     * Set a service's cron entries (PUT /services/{id}/cron).
+     *
+     * Body: {"entries": [{"schedule", "command"}]} plus "max_unattended" when given.
+     * $schedule may instead be a list of ['schedule' => ..., 'command' => ...] entries
+     * ($command is then ignored).
+     *
+     * @param string $serviceId Service ID
+     * @param string|array $schedule Cron schedule (e.g. "*\/5 * * * *") or list of entries
+     * @param string|null $command Command to run
+     * @param int|null $maxUnattended Optional max_unattended
+     * @return PromiseInterface Resolves to Updated cron state
+     * @throws \InvalidArgumentException Missing schedule or command
+     */
+    public function serviceCronSet(string $serviceId, $schedule, ?string $command = null, ?int $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        $body = self::buildCronSetBody($schedule, $command, $maxUnattended);
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('PUT', "/services/{$sid}/cron", $publicKey, $secretKey, $body);
+    }
+
+    /**
+     * Load cron entries from /etc/crontabs/root in the service
+     * (PUT /services/{id}/cron with {"sync_crontab": true}).
+     *
+     * @return PromiseInterface Resolves to Updated cron state
+     */
+    public function serviceCronSync(string $serviceId, ?int $maxUnattended = null, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        $body = self::withMaxUnattended(['sync_crontab' => true], $maxUnattended);
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('PUT', "/services/{$sid}/cron", $publicKey, $secretKey, $body);
+    }
+
+    /**
+     * Remove all of a service's cron entries (DELETE /services/{id}/cron).
+     *
+     * @return PromiseInterface Resolves to Response
+     */
+    public function serviceCronClear(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('DELETE', "/services/{$sid}/cron", $publicKey, $secretKey);
+    }
+
+    /**
+     * Body for POST /services/{id}/fork carrying only the options given.
+     */
+    public static function buildForkBody(array $opts): array {
+        $body = [];
+        if (isset($opts['name']) && $opts['name'] !== '') {
+            $body['name'] = (string)$opts['name'];
+        }
+        if (isset($opts['ports']) && $opts['ports'] !== '' && $opts['ports'] !== []) {
+            $body['ports'] = self::parseForkPorts($opts['ports']);
+        }
+        if (isset($opts['vcpu']) && (int)$opts['vcpu'] > 0) {
+            $body['vcpu'] = (int)$opts['vcpu'];
+        }
+        if (isset($opts['network']) && $opts['network'] !== '') {
+            $body['network'] = (string)$opts['network'];
+        }
+        if (array_key_exists('start', $opts) && $opts['start'] !== null) {
+            $body['start'] = (bool)$opts['start'];
+        }
+        return $body;
+    }
+
+    /**
+     * Ports as a list of ints from an array or a comma-separated string.
+     */
+    private static function parseForkPorts($ports): array {
+        $items = is_array($ports)
+            ? array_values($ports)
+            : array_values(array_filter(array_map('trim', explode(',', (string)$ports)), function ($p) { return $p !== ''; }));
+        $out = [];
+        foreach ($items as $p) {
+            if (!is_int($p) && !(is_string($p) && preg_match('/^\d+$/', trim($p)))) {
+                throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
+            }
+            $n = (int)$p;
+            if ($n < 1 || $n > 65535) {
+                throw new \InvalidArgumentException('Invalid ports list: ' . json_encode($ports));
+            }
+            $out[] = $n;
+        }
+        return $out;
+    }
+
+    /**
+     * Body for PUT /services/{id}/cron (single entry or list of entries).
+     */
+    public static function buildCronSetBody($schedule, ?string $command = null, ?int $maxUnattended = null): array {
+        $entries = [];
+        if (is_array($schedule)) {
+            foreach ($schedule as $e) {
+                $s = is_array($e) ? ($e['schedule'] ?? '') : '';
+                $c = is_array($e) ? ($e['command'] ?? '') : '';
+                if ((string)$s === '' || (string)$c === '') {
+                    throw new \InvalidArgumentException('Schedule and command are required');
+                }
+                $entries[] = ['schedule' => (string)$s, 'command' => (string)$c];
+            }
+        } else {
+            if ((string)$schedule === '' || (string)$command === '') {
+                throw new \InvalidArgumentException('Schedule and command are required');
+            }
+            $entries[] = ['schedule' => (string)$schedule, 'command' => (string)$command];
+        }
+        if ($entries === []) {
+            throw new \InvalidArgumentException('Schedule and command are required');
+        }
+        return self::withMaxUnattended(['entries' => $entries], $maxUnattended);
+    }
+
+    /**
+     * Add "max_unattended" to a cron body when given (>= 0).
+     */
+    private static function withMaxUnattended(array $body, ?int $maxUnattended): array {
+        if ($maxUnattended !== null && $maxUnattended >= 0) {
+            $body['max_unattended'] = $maxUnattended;
+        }
+        return $body;
+    }
+
+    // =========================================================================
     // Key Validation
     // =========================================================================
 
@@ -1119,6 +1279,154 @@ class UnsandboxAsync {
     public function validateKeys(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         return $this->makeRequest('POST', '/keys/validate', $publicKey, $secretKey, []);
+    }
+
+    // =========================================================================
+    // Key Self, Buy Credit & Invoices (parity with un.c)
+    // =========================================================================
+
+    /** Coins POST {portal}/api/invoices accepts, with each one's minimum in USD. */
+    public const INVOICE_COIN_MINIMUMS = ['CARD' => 20, 'BTC' => 20, 'LTC' => 10, 'XMR' => 10, 'DOGE' => 10];
+
+    /** Largest whole-USD invoice amount accepted. */
+    public const INVOICE_MAX_USD = 1000000;
+
+    /**
+     * Get our key's account details (GET /keys/self, HMAC-signed).
+     *
+     * @return PromiseInterface Resolves to paid, billing, balance_usd, concurrency_max, features,
+     *               free_allowance, buy_credit_url, fund, ...
+     */
+    public function keysSelf(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('GET', '/keys/self', $publicKey, $secretKey);
+    }
+
+    /**
+     * Portal base: explicit arg, else UNSANDBOX_PORTAL_URL, else https://unsandbox.com.
+     *
+     * @throws \InvalidArgumentException Not http(s):// or contains unsafe characters
+     */
+    private static function portalBaseUrl(?string $portalBase = null): string {
+        $base = (string)$portalBase;
+        if ($base === '') {
+            $env = getenv('UNSANDBOX_PORTAL_URL');
+            $base = ($env !== false && $env !== '') ? $env : 'https://unsandbox.com';
+        }
+        if (!preg_match('#^https?://#', $base) || preg_match('/[\x00-\x20\x7f\'"<>]/', $base)) {
+            throw new \InvalidArgumentException('Invalid portal URL: ' . json_encode($base) . ' (must start with http:// or https://)');
+        }
+        return rtrim($base, '/');
+    }
+
+    /**
+     * Build the portal buy-credit URL for a public key (pure helper, no network).
+     *
+     * @param string|null $publicKey Public key (percent-encoded into ?key=)
+     * @param string|null $portalBase Portal URL (default UNSANDBOX_PORTAL_URL or https://unsandbox.com)
+     * @return string "{portal}/buy-credit?key=..." or "{portal}/buy-credit" when key is empty
+     */
+    public static function buyCreditUrl(?string $publicKey = null, ?string $portalBase = null): string {
+        $base = self::portalBaseUrl($portalBase);
+        if ($publicKey === null || $publicKey === '') {
+            return $base . '/buy-credit';
+        }
+        return $base . '/buy-credit?key=' . rawurlencode($publicKey);
+    }
+
+    /**
+     * Validate an invoice request and build its body.
+     *
+     * @throws \InvalidArgumentException Unsupported coin, invalid amount, below minimum, or CARD without key
+     */
+    public static function buildInvoiceBody($amountUsd, ?string $paymentMethod, ?string $publicKey): array {
+        $coin = strtoupper(trim((string)$paymentMethod));
+        if ($coin === '') {
+            $coin = 'CARD';
+        }
+        $minUsd = self::INVOICE_COIN_MINIMUMS[$coin] ?? 0;
+        if ($minUsd === 0) {
+            throw new \InvalidArgumentException('paymentMethod must be one of CARD, LTC, XMR, DOGE, BTC (got ' . json_encode($paymentMethod) . ')');
+        }
+        $amount = $amountUsd;
+        if (is_string($amount) && preg_match('/^\d+$/', trim($amount))) {
+            $amount = (int)trim($amount);
+        } elseif (is_float($amount) && floor($amount) === $amount) {
+            $amount = (int)$amount;
+        }
+        if (!is_int($amount) || $amount <= 0 || $amount > self::INVOICE_MAX_USD) {
+            throw new \InvalidArgumentException('amountUsd must be a positive whole USD amount (got ' . json_encode($amountUsd) . ')');
+        }
+        if ($amount < $minUsd) {
+            throw new \InvalidArgumentException("minimum purchase with {$coin} is \${$minUsd} (got \${$amount})");
+        }
+        $hasPk = $publicKey !== null && $publicKey !== '';
+        if ($coin === 'CARD' && !$hasPk) {
+            throw new \InvalidArgumentException('paymentMethod CARD needs a public key to credit');
+        }
+        $body = ['amount_usd' => $amount, 'payment_method' => $coin];
+        if ($hasPk) {
+            $body['public_key'] = $publicKey;
+        }
+        return $body;
+    }
+
+    /**
+     * Explicit public key, else the resolved one when credentials exist, else null.
+     */
+    private function invoicePublicKey(?string $publicKey): ?string {
+        if ($publicKey !== null && $publicKey !== '') {
+            return $publicKey;
+        }
+        try {
+            [$pk] = $this->resolveCredentials(null, null);
+            return $pk;
+        } catch (\Throwable $e) {
+            $env = getenv('UNSANDBOX_PUBLIC_KEY');
+            return ($env !== false && $env !== '') ? $env : null;
+        }
+    }
+
+    /**
+     * Create a credit invoice: POST {portal}/api/invoices (portal host, no HMAC;
+     * the public key only names whose credit to fund, the secret key is never sent).
+     *
+     * @param int $amountUsd Whole USD (min $20 CARD/BTC, $10 LTC/XMR/DOGE)
+     * @param string $paymentMethod CARD (default), BTC, LTC, XMR or DOGE (case-insensitive)
+     * @param string|null $publicKey Key to credit (defaults to resolved key; required for CARD)
+     * @param string|null $portalBase Portal URL (default UNSANDBOX_PORTAL_URL or https://unsandbox.com)
+     * @return PromiseInterface Resolves to id/invoice_id, checkout_url or payment_address, status_url, handoff_message, ...
+     * @throws \InvalidArgumentException Unsupported coin, invalid amount, below minimum, or CARD without key
+     */
+    public function createInvoice($amountUsd, string $paymentMethod = 'CARD', ?string $publicKey = null, ?string $portalBase = null): PromiseInterface {
+        $base = self::portalBaseUrl($portalBase);
+        $body = self::buildInvoiceBody($amountUsd, $paymentMethod, $this->invoicePublicKey($publicKey));
+        $options = [
+            'headers' => ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
+            'body' => json_encode($body),
+            'timeout' => 60,
+            'allow_redirects' => false,
+        ];
+        return $this->httpClient->requestAsync('POST', $base . '/api/invoices', $options)->then(
+            function ($response) {
+                $decoded = json_decode((string)$response->getBody(), true);
+                if (!is_array($decoded)) {
+                    throw new AsyncApiException("Invalid JSON response: " . json_last_error_msg());
+                }
+                return $decoded;
+            },
+            function ($exception) {
+                if ($exception instanceof RequestException) {
+                    $response = $exception->getResponse();
+                    if ($response !== null) {
+                        $decoded = json_decode((string)$response->getBody(), true);
+                        $errorMessage = (is_array($decoded) ? ($decoded['error'] ?? $decoded['message'] ?? null) : null) ?? "HTTP " . $response->getStatusCode();
+                        throw new AsyncApiException($errorMessage, $response->getStatusCode(), is_array($decoded) ? $decoded : null, $exception);
+                    }
+                }
+                throw new AsyncApiException($exception->getMessage(), 0, null, $exception);
+            }
+        );
     }
 
     // =========================================================================
