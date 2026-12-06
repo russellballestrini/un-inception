@@ -2053,13 +2053,6 @@ fn main() {
 		}
 	}
 
-	creds_csv := credentials_csv_path(account_index, explicit_pub_key)
-	pub_key, sec_key := resolve_credentials(account_index, explicit_pub_key)
-	// Inject resolved credentials into env so get_public_key/get_secret_key pick them up
-	os.setenv('UNSANDBOX_PUBLIC_KEY', pub_key, true)
-	os.setenv('UNSANDBOX_SECRET_KEY', sec_key, true)
-	mut api_key := pub_key
-
 	if args.len < 2 {
 		eprintln('Usage: ${args[0]} [options] <source_file>')
 		eprintln('       ${args[0]} session [options]')
@@ -2091,6 +2084,13 @@ fn main() {
 		eprintln('  image --clone ID --name NAME  Clone an image')
 		exit(1)
 	}
+
+	creds_csv := credentials_csv_path(account_index, explicit_pub_key)
+	pub_key, sec_key := resolve_credentials(account_index, explicit_pub_key)
+	// Inject resolved credentials into env so get_public_key/get_secret_key pick them up
+	os.setenv('UNSANDBOX_PUBLIC_KEY', pub_key, true)
+	os.setenv('UNSANDBOX_SECRET_KEY', sec_key, true)
+	mut api_key := pub_key
 
 	if args[1] == 'session' {
 		mut list := false

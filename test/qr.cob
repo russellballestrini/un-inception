@@ -17,7 +17,7 @@
 
        PROCEDURE DIVISION.
        MAIN-LOGIC.
-           CALL "QRcode_encodeString"
+           CALL STATIC "QRcode_encodeString"
                USING BY REFERENCE WS-TEXT
                      BY VALUE WS-ZERO
                      BY VALUE WS-ONE
@@ -30,7 +30,7 @@
                MOVE QR-WIDTH TO WS-WIDTH-DISP
                DISPLAY "QR:unsandbox-qr-ok:ROWS:"
                    FUNCTION TRIM(WS-WIDTH-DISP)
-               CALL "QRcode_free" USING BY VALUE QR-PTR
+               CALL STATIC "QRcode_free" USING BY VALUE QR-PTR
            ELSE
                DISPLAY "QR encode failed"
            END-IF.
