@@ -23,6 +23,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+#include <curl/curl.h>
+
 #include "un.h"
 
 /* Non-static helpers defined in un.c */
@@ -36,6 +38,10 @@ extern char *build_key_buy_credit_url(const char *portal_url, const char *public
 extern int parse_account_index(const char *str, int *out_index);
 extern char *extract_json_string(const char *json, const char *key);
 extern char *escape_json_string(const char *str);
+extern CURLcode apply_curl_defaults(CURL *curl, long timeout_s);
+extern CURL *un_curl_init(long timeout_s);
+extern int parse_retry_after_header(const char *line, size_t len, long *out);
+extern void print_http_error_ex(long http_code, const char *body, long retry_after_hdr);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -473,6 +479,17 @@ static void run_mock_server(int listen_fd) {
                 send_http_reply(cfd, 200, "OK",
                                 "{\"job_id\":\"job-poll-429\",\"status\":\"completed\",\"stdout\":\"after-429\\n\",\"stderr\":\"\",\"exit_code\":0}");
             }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/redirect-probe") == 0) {
+            send_http_reply_hdr(cfd, 302, "Found", "Location: /redirect-target\r\n",
+                                "{\"error\":\"moved\"}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/redirect-target") == 0) {
+            send_http_reply(cfd, 200, "OK", "{\"leaked\":true}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs/job-get-429") == 0) {
+            send_http_reply_hdr(cfd, 429, "Too Many Requests", "Retry-After: 7\r\n",
+                                "{\"error\":\"rate_limit_exceeded\",\"message\":\"Slow down jobs\",\"retry_after\":99}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/jobs") == 0) {
+            send_http_reply(cfd, 403, "Forbidden",
+                            "{\"error\":\"credit_required\",\"message\":\"Jobs listing requires credit\",\"buy_credit_url\":\"https://unsandbox.com/buy-credit?key=jobs\"}");
         } else if (strcmp(method, "DELETE") == 0 && strcmp(path, "/jobs/job-cancel-1") == 0) {
             send_http_reply(cfd, 200, "OK", "{\"status\":\"cancelled\",\"raw_json_leak_marker\":true}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/execute/async") == 0) {
@@ -481,6 +498,9 @@ static void run_mock_server(int listen_fd) {
             if (strstr(body, "TRIGGER_402") != NULL) {
                 send_http_reply(cfd, 402, "Payment Required",
                                 "{\"error\":\"out_of_credit\",\"message\":\"Insufficient credit balance\",\"balance\":\"0.00\",\"buy_credit_url\":\"https://unsandbox.com/buy-credit?key=test\"}");
+            } else if (strstr(body, "TRIGGER_EXEC_429") != NULL) {
+                send_http_reply_hdr(cfd, 429, "Too Many Requests", "Retry-After: 11\r\n",
+                                    "{\"error\":\"free_cap_reached\",\"message\":\"Free cap reached\",\"retry_after\":99,\"buy_credit_url\":\"https://unsandbox.com/buy-credit?key=exec\"}");
             } else if (strstr(body, "TRIGGER_503") != NULL) {
                 send_http_reply(cfd, 503, "Service Unavailable",
                                 "{\"error\":\"pool_overloaded\",\"message\":\"All runners busy\"}");
@@ -553,6 +573,12 @@ static void run_mock_server(int listen_fd) {
         free(req);
         close(cfd);
     }
+}
+
+static size_t discard_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
 }
 
 /* Helper to run the CLI binary capturing stdout and stderr separately */
@@ -925,6 +951,33 @@ static void test_http_and_library_contracts(void) {
             CHECK(rc != 0 && strstr(err, "Image registry maintenance") != NULL,
                   "un image --list reports HTTP 503 error message and exits non-zero");
 
+            /* 16. POST /execute 429 honors Retry-After header over body retry_after + hint */
+            const char *cmd_exec_429[] = { cli_bin, "-s", "bash", "TRIGGER_EXEC_429", NULL };
+            rc = run_cli_capture(cmd_exec_429, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Free cap reached") != NULL &&
+                  strstr(err, "Retry after 11 seconds") != NULL &&
+                  strstr(err, "Retry after 99") == NULL &&
+                  strstr(err, "buy-credit?key=exec") != NULL,
+                  "POST /execute 429 prints Retry-After header (not body value) and upgrade hint");
+
+            /* 17. un jobs --get uses print_http_error (message + Retry-After) */
+            const char *cmd_jobs_get[] = { cli_bin, "jobs", "--get", "job-get-429", NULL };
+            rc = run_cli_capture(cmd_jobs_get, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Slow down jobs") != NULL &&
+                  strstr(err, "Retry after 7 seconds") != NULL,
+                  "un jobs --get 429 prints API message and Retry-After via print_http_error");
+
+            /* 18. un jobs --list uses print_http_error (403 credit gating + hint) */
+            const char *cmd_jobs_list[] = { cli_bin, "jobs", "--list", NULL };
+            rc = run_cli_capture(cmd_jobs_list, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "Jobs listing requires credit") != NULL &&
+                  strstr(err, "Hint: add credit") != NULL &&
+                  strstr(err, "buy-credit?key=jobs") != NULL,
+                  "un jobs --list 403 prints API message and upgrade hint");
+
             /* 15. un key detects "API key has expired" and "API key is suspended" */
             const char *cmd_key_exp[] = { cli_bin, "key", NULL };
             rc = run_cli_capture(cmd_key_exp, home_dir, api_url, "unsb-pk-expired-0001", sk, NULL,
@@ -945,8 +998,116 @@ static void test_http_and_library_contracts(void) {
         FAIL("CLI binary ./un not found for CLI contract tests");
     }
 
+    /* Curl defaults: redirects are NOT followed (HMAC headers never replayed) */
+    {
+        char probe_url[128];
+        snprintf(probe_url, sizeof(probe_url), "%s/redirect-probe", api_url);
+        CURL *c = un_curl_init(30L);
+        CHECK(c != NULL, "un_curl_init() returns a usable handle");
+        if (c) {
+            struct curl_slist *h = curl_slist_append(NULL, "Authorization: Bearer unsb-pk-redirect-probe");
+            curl_easy_setopt(c, CURLOPT_URL, probe_url);
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, discard_write_cb);
+            CURLcode r = curl_easy_perform(c);
+            long code = 0, redirects = -1;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_getinfo(c, CURLINFO_REDIRECT_COUNT, &redirects);
+            CHECK(r == CURLE_OK && code == 302 && redirects == 0,
+                  "un_curl_init() handle does not follow 302 redirects (no HMAC header leak)");
+            curl_slist_free_all(h);
+            curl_easy_cleanup(c);
+        }
+    }
+
     kill(srv_pid, SIGTERM);
     waitpid(srv_pid, NULL, 0);
+}
+
+/* ============================================================================
+ * Curl defaults, Retry-After parsing, and 402/403/429 error UX
+ * ============================================================================ */
+
+/* Run print_http_error_ex with stderr redirected into buf. */
+static void capture_http_error(long code, const char *body, long ra, char *buf, size_t cap) {
+    buf[0] = '\0';
+    fflush(stderr);
+    FILE *tmp = tmpfile();
+    if (!tmp) return;
+    int saved = dup(STDERR_FILENO);
+    dup2(fileno(tmp), STDERR_FILENO);
+    print_http_error_ex(code, body, ra);
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    rewind(tmp);
+    size_t n = fread(buf, 1, cap - 1, tmp);
+    buf[n] = '\0';
+    fclose(tmp);
+}
+
+static void test_curl_defaults_and_error_ux(void) {
+    printf("\nTesting curl defaults, Retry-After parsing, and 402/403/429 error UX...\n");
+
+    CHECK(apply_curl_defaults(NULL, 300L) == CURLE_BAD_FUNCTION_ARGUMENT,
+          "apply_curl_defaults(NULL) rejects a NULL handle");
+    CURL *c = curl_easy_init();
+    CHECK(c != NULL && apply_curl_defaults(c, 300L) == CURLE_OK,
+          "apply_curl_defaults() sets connect/overall timeout + no-redirect cleanly");
+    CHECK(c != NULL && apply_curl_defaults(c, 0L) == CURLE_OK,
+          "apply_curl_defaults() accepts timeout 0 (streaming, no overall cap)");
+    CHECK(c != NULL && apply_curl_defaults(c, -5L) == CURLE_OK,
+          "apply_curl_defaults() clamps negative timeout instead of failing");
+    if (c) curl_easy_cleanup(c);
+
+    long v = -1;
+    const char *h1 = "Retry-After: 42\r\n";
+    CHECK(parse_retry_after_header(h1, strlen(h1), &v) == 1 && v == 42,
+          "parse_retry_after_header parses 'Retry-After: 42'");
+    const char *h2 = "retry-after:\t5\r\n";
+    v = -1;
+    CHECK(parse_retry_after_header(h2, strlen(h2), &v) == 1 && v == 5,
+          "parse_retry_after_header is case-insensitive and skips tabs");
+    const char *h3 = "Retry-After: 999999999999999999999\r\n";
+    v = -1;
+    CHECK(parse_retry_after_header(h3, strlen(h3), &v) == 1 && v == 86400,
+          "parse_retry_after_header clamps huge values to 86400 without overflow");
+    const char *h4 = "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n";
+    v = -1;
+    CHECK(parse_retry_after_header(h4, strlen(h4), &v) == 0 && v == -1,
+          "parse_retry_after_header rejects HTTP-date form (leaves out untouched)");
+    const char *h5 = "Content-Type: application/json\r\n";
+    CHECK(parse_retry_after_header(h5, strlen(h5), &v) == 0,
+          "parse_retry_after_header ignores unrelated headers");
+    /* Length bound: only the first 13 bytes are visible -> "Retry-After: " with no digits */
+    const char *h6 = "Retry-After: 7";
+    CHECK(parse_retry_after_header(h6, 13, &v) == 0,
+          "parse_retry_after_header never reads past len");
+    CHECK(parse_retry_after_header(NULL, 20, &v) == 0, "parse_retry_after_header(NULL) is safe");
+
+    char err[2048];
+    capture_http_error(429, "{\"error\":\"concurrency_limit_reached\",\"retry_after\":99}", 7,
+                       err, sizeof(err));
+    CHECK(strstr(err, "Retry after 7 seconds") != NULL && strstr(err, "99") == NULL,
+          "429: Retry-After header wins over body retry_after");
+    capture_http_error(429, "{\"error\":\"rate_limit_exceeded\",\"retry_after\":12}", -1,
+                       err, sizeof(err));
+    CHECK(strstr(err, "Retry after 12 seconds") != NULL,
+          "429: falls back to body retry_after when header absent");
+    capture_http_error(503, "{\"error\":\"pool_overloaded\"}", 30, err, sizeof(err));
+    CHECK(strstr(err, "HTTP 503") != NULL && strstr(err, "Retry after 30 seconds") != NULL,
+          "503: prints Retry-After header when present");
+    capture_http_error(403, "{\"error\":\"credit_required\",\"buy_credit_url\":\"https://unsandbox.com/buy-credit?key=k\"}",
+                       -1, err, sizeof(err));
+    CHECK(strstr(err, "Hint: add credit") != NULL && strstr(err, "buy-credit?key=k") != NULL,
+          "403 credit_required prints upgrade hint with buy_credit_url");
+    capture_http_error(403, "{\"error\":\"forbidden\"}", -1, err, sizeof(err));
+    CHECK(strstr(err, "Hint:") == NULL,
+          "403 without a purchase URL prints no upgrade hint");
+    capture_http_error(429, "{\"error\":\"free_cap_reached\",\"fund\":{\"card_url\":\"https://unsandbox.com/fund\"}}",
+                       -1, err, sizeof(err));
+    CHECK(strstr(err, "Hint: add credit") != NULL && strstr(err, "https://unsandbox.com/fund") != NULL,
+          "429 free_cap_reached falls back to fund.card_url for the hint");
 }
 
 static void test_json_parser_and_escaping(void) {
@@ -1064,6 +1225,7 @@ int main(void) {
     test_json_parser_and_escaping();
     test_account_index_parsing();
     test_append_query_param_bounds();
+    test_curl_defaults_and_error_ux();
     test_http_and_library_contracts();
 
     printf("\n=====================================\n");
