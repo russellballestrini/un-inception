@@ -66,16 +66,28 @@
 (defparameter *languages-cache-ttl* 3600) ;; 1 hour in seconds
 
 (defparameter *ext-map*
-  '((".hs" . "haskell") (".ml" . "ocaml") (".clj" . "clojure")
-    (".scm" . "scheme") (".lisp" . "commonlisp") (".erl" . "erlang")
-    (".ex" . "elixir") (".exs" . "elixir") (".py" . "python")
-    (".js" . "javascript") (".ts" . "typescript") (".rb" . "ruby")
-    (".go" . "go") (".rs" . "rust") (".c" . "c") (".cpp" . "cpp")
-    (".cc" . "cpp") (".java" . "java") (".kt" . "kotlin")
-    (".cs" . "csharp") (".fs" . "fsharp") (".jl" . "julia")
-    (".r" . "r") (".cr" . "crystal") (".d" . "d") (".nim" . "nim")
-    (".zig" . "zig") (".v" . "v") (".dart" . "dart") (".sh" . "bash")
-    (".pl" . "perl") (".lua" . "lua") (".php" . "php")))
+  '((".py" . "python") (".js" . "javascript") (".mjs" . "javascript")
+    (".cjs" . "javascript") (".ts" . "typescript") (".rb" . "ruby")
+    (".php" . "php") (".pl" . "perl") (".pm" . "perl")
+    (".raku" . "raku") (".rakumod" . "raku") (".p6" . "raku")
+    (".pl6" . "raku") (".sh" . "bash") (".bash" . "bash")
+    (".r" . "r") (".R" . "r") (".lua" . "lua")
+    (".go" . "go") (".rs" . "rust") (".c" . "c")
+    (".cpp" . "cpp") (".cc" . "cpp") (".cxx" . "cpp")
+    (".java" . "java") (".kt" . "kotlin") (".kts" . "kotlin")
+    (".m" . "objc") (".cs" . "csharp") (".fs" . "fsharp")
+    (".fsx" . "fsharp") (".hs" . "haskell") (".ml" . "ocaml")
+    (".clj" . "clojure") (".scm" . "scheme") (".ss" . "scheme")
+    (".erl" . "erlang") (".ex" . "elixir") (".exs" . "elixir")
+    (".jl" . "julia") (".d" . "d") (".nim" . "nim")
+    (".zig" . "zig") (".v" . "v") (".cr" . "crystal")
+    (".dart" . "dart") (".groovy" . "groovy") (".f" . "fortran")
+    (".f90" . "fortran") (".f95" . "fortran") (".f03" . "fortran")
+    (".f08" . "fortran") (".lisp" . "commonlisp") (".cl" . "commonlisp")
+    (".lsp" . "lumbda") (".cob" . "cobol") (".cbl" . "cobol")
+    (".tcl" . "tcl") (".awk" . "awk") (".pro" . "prolog")
+    (".p" . "prolog") (".4th" . "forth") (".forth" . "forth")
+    (".fth" . "forth") (".ps1" . "powershell")))
 
 (defun get-extension (filename)
   (let ((dot-pos (position #\. filename :from-end t)))
@@ -131,12 +143,99 @@
       (write-string data stream))
     tmp-file))
 
+;; HTTP 402 (payment / credit required) and 429 (rate limited) surface as a
+;; structured condition so library callers can react; our CLI prints it cleanly.
+(define-condition unsandbox-api-error (error)
+  ((status :initarg :status :reader api-error-status)
+   (message :initarg :message :reader api-error-message)
+   (url :initarg :url :initform nil :reader api-error-url)
+   (retry-after :initarg :retry-after :initform nil :reader api-error-retry-after))
+  (:report (lambda (c stream)
+             (format stream "HTTP ~a: ~a" (api-error-status c) (api-error-message c))
+             (when (api-error-url c)
+               (format stream " (top up credit: ~a)" (api-error-url c)))
+             (when (api-error-retry-after c)
+               (format stream " (retry after ~as)" (api-error-retry-after c))))))
+
+(defun print-api-error (e)
+  "CLI rendering of an unsandbox-api-error on stderr."
+  (format *error-output* "Error: ~a~%" (api-error-message e))
+  (when (api-error-url e)
+    (format *error-output* "Top up credit: ~a~%" (api-error-url e)))
+  (when (api-error-retry-after e)
+    (format *error-output* "Retry after ~as~%" (api-error-retry-after e))))
+
+(defun make-private-temp-path (kind)
+  "Create an empty 0600 file with an unguessable name (never a planted symlink)."
+  (let ((dir (let ((d (uiop:getenv "TMPDIR"))) (if (and d (plusp (length d))) (string-right-trim "/" d) "/tmp")))
+        (state (make-random-state t)))
+    (loop
+      (let ((path (format nil "~a/un_lisp_~a_~a_~36r~36r" dir kind (sb-posix:getpid)
+                          (random most-positive-fixnum state) (random most-positive-fixnum state))))
+        (handler-case
+            (progn
+              (sb-posix:close (sb-posix:open path (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o600))
+              (return path))
+          (sb-posix:syscall-error () nil))))))
+
+(defun parse-curl-headers (text)
+  "From a curl -D dump return (status . retry-after-string) of the final response."
+  (let ((status 0) (retry nil))
+    (dolist (raw (uiop:split-string text :separator '(#\Newline)))
+      (let ((line (string-trim '(#\Space #\Tab #\Return) raw)))
+        (cond
+          ((and (> (length line) 5) (string-equal "HTTP/" line :end2 5))
+           (let ((sp (position #\Space line)))
+             (setf status (or (and sp (ignore-errors (parse-integer line :start (1+ sp) :junk-allowed t))) 0)
+                   retry nil)))
+          ((and (> (length line) 12) (string-equal "retry-after:" line :end2 12))
+           (setf retry (string-trim '(#\Space #\Tab) (subseq line 12)))))))
+    (cons status retry)))
+
+(defun ceiling-seconds (v)
+  "Whole seconds (rounded up) from a JSON number (integer or numeric token string)."
+  (cond
+    ((integerp v) v)
+    ((stringp v)
+     (let* ((dot (position #\. v))
+            (whole (ignore-errors (parse-integer v :end dot)))
+            (frac (and dot (find-if (lambda (c) (and (digit-char-p c) (char/= c #\0))) v :start (1+ dot)))))
+       (when whole (if frac (1+ whole) whole))))
+    (t nil)))
+
+(defun check-api-http-error (status retry-header body)
+  "Signal unsandbox-api-error on HTTP 402 / 429 instead of treating the body as success."
+  (when (member status '(402 429))
+    (let* ((json (json-parse (or body "")))
+           (nonempty (lambda (v) (and (stringp v) (plusp (length v)) v)))
+           (msg (or (funcall nonempty (json-get json "message"))
+                    (funcall nonempty (json-get json "error"))
+                    (format nil "HTTP ~a" status)))
+           (url (or (funcall nonempty (json-get json "buy_credit_url"))
+                    (funcall nonempty (json-get (json-get json "fund") "card_url"))
+                    (funcall nonempty (json-get json "topup_url"))))
+           (retry (when (= status 429)
+                    (or (and retry-header (every #'digit-char-p retry-header) (plusp (length retry-header))
+                             (parse-integer retry-header))
+                        (ceiling-seconds (json-get json "retry_after_s"))))))
+      (error 'unsandbox-api-error :status status :message msg :url url :retry-after retry))))
+
 (defun run-curl (args)
-  (with-output-to-string (out)
-    (let ((process (uiop:launch-program args :output :stream :error-output nil)))
-      (loop for line = (read-line (uiop:process-info-output process) nil)
-            while line do (format out "~a~%" line))
-      (uiop:wait-process process))))
+  "Run curl (never following redirects); signals unsandbox-api-error on 402/429."
+  (let* ((hdr-file (make-private-temp-path "hdr"))
+         (output
+           (unwind-protect
+                (let ((output (with-output-to-string (out)
+                                (let ((process (uiop:launch-program (append args (list "-D" hdr-file))
+                                                                    :output :stream :error-output nil)))
+                                  (loop for line = (read-line (uiop:process-info-output process) nil)
+                                        while line do (format out "~a~%" line))
+                                  (uiop:wait-process process)))))
+                  (let ((hdr (parse-curl-headers (or (ignore-errors (read-file hdr-file)) ""))))
+                    (check-api-http-error (car hdr) (cdr hdr) output))
+                  output)
+             (when (probe-file hdr-file) (delete-file hdr-file)))))
+    output))
 
 (defun check-clock-drift (response)
   "Check if response indicates clock drift error"
@@ -1732,4 +1831,7 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
           (t
             (execute-cmd (first args)))))))
 
-(main)
+(handler-case (main)
+  (unsandbox-api-error (e)
+    (print-api-error e)
+    (uiop:quit 1)))

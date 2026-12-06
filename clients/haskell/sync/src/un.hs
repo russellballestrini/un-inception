@@ -56,13 +56,13 @@ import System.Environment (getArgs, getEnv, lookupEnv)
 import System.Exit (exitWith, ExitCode(..), exitFailure)
 import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode)
-import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice)
-import System.Directory (createDirectoryIfMissing, setPermissions, getPermissions, setOwnerExecutable)
+import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose)
+import System.Directory (createDirectoryIfMissing, setPermissions, getPermissions, setOwnerExecutable, removeFile, getTemporaryDirectory)
 import Data.List (isPrefixOf, intercalate)
 import Data.Char (isDigit, ord, toLower)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
-import Control.Exception (try, catch)
+import Control.Exception (try, catch, Exception, throwIO)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
@@ -145,17 +145,28 @@ reset = "\x1b[0m"
 extToLang :: String -> Maybe String
 extToLang ext = lookup ext extMap
   where
-    extMap = [ (".hs", "haskell"), (".ml", "ocaml"), (".clj", "clojure")
-             , (".scm", "scheme"), (".lisp", "commonlisp"), (".erl", "erlang")
-             , (".ex", "elixir"), (".exs", "elixir"), (".py", "python")
-             , (".js", "javascript"), (".ts", "typescript"), (".rb", "ruby")
-             , (".go", "go"), (".rs", "rust"), (".c", "c"), (".cpp", "cpp")
-             , (".cc", "cpp"), (".cxx", "cpp"), (".java", "java")
-             , (".kt", "kotlin"), (".cs", "csharp"), (".fs", "fsharp")
-             , (".jl", "julia"), (".r", "r"), (".cr", "crystal")
-             , (".d", "d"), (".nim", "nim"), (".zig", "zig"), (".v", "v")
-             , (".dart", "dart"), (".groovy", "groovy"), (".scala", "scala")
-             , (".sh", "bash"), (".pl", "perl"), (".lua", "lua"), (".php", "php")
+    extMap = [ (".py", "python"), (".js", "javascript"), (".mjs", "javascript")
+             , (".cjs", "javascript"), (".ts", "typescript"), (".rb", "ruby")
+             , (".php", "php"), (".pl", "perl"), (".pm", "perl")
+             , (".raku", "raku"), (".rakumod", "raku"), (".p6", "raku")
+             , (".pl6", "raku"), (".sh", "bash"), (".bash", "bash")
+             , (".r", "r"), (".R", "r"), (".lua", "lua")
+             , (".go", "go"), (".rs", "rust"), (".c", "c")
+             , (".cpp", "cpp"), (".cc", "cpp"), (".cxx", "cpp")
+             , (".java", "java"), (".kt", "kotlin"), (".kts", "kotlin")
+             , (".m", "objc"), (".cs", "csharp"), (".fs", "fsharp")
+             , (".fsx", "fsharp"), (".hs", "haskell"), (".ml", "ocaml")
+             , (".clj", "clojure"), (".scm", "scheme"), (".ss", "scheme")
+             , (".erl", "erlang"), (".ex", "elixir"), (".exs", "elixir")
+             , (".jl", "julia"), (".d", "d"), (".nim", "nim")
+             , (".zig", "zig"), (".v", "v"), (".cr", "crystal")
+             , (".dart", "dart"), (".groovy", "groovy"), (".f", "fortran")
+             , (".f90", "fortran"), (".f95", "fortran"), (".f03", "fortran")
+             , (".f08", "fortran"), (".lisp", "commonlisp"), (".cl", "commonlisp")
+             , (".lsp", "lumbda"), (".cob", "cobol"), (".cbl", "cobol")
+             , (".tcl", "tcl"), (".awk", "awk"), (".pro", "prolog")
+             , (".p", "prolog"), (".4th", "forth"), (".forth", "forth")
+             , (".fth", "forth"), (".ps1", "powershell")
              ]
 
 -- Escape JSON string
@@ -952,7 +963,13 @@ osMissing = do
 
 -- Main
 main :: IO ()
-main = do
+main = runMain `catch` \e -> do
+  -- 402 / 429: clean message, top-up link and retry hint, then exit non-zero
+  mapM_ (\l -> hPutStrLn stderr (red ++ l ++ reset)) (apiErrorLines e)
+  exitWith (ExitFailure 1)
+
+runMain :: IO ()
+runMain = do
   rawArgs <- getArgs
   osArgs <- stripOsArg rawArgs
   args <- stripAccountArg osArgs
@@ -1347,6 +1364,81 @@ checkClockDriftError response = do
     tails [] = [[]]
     tails s@(_:xs) = s : tails xs
 
+-- ============================================================================
+-- HTTP status handling: 402 (credit required) and 429 (rate limited)
+-- ============================================================================
+
+-- | Raised by every API call on HTTP 402 (payment / credit required) and
+-- 429 (rate limited). Library callers can catch it; our CLI prints it cleanly.
+data ApiError = ApiError
+  { apiErrorStatus     :: Int          -- ^ HTTP status code
+  , apiErrorMessage    :: String       -- ^ API message (else error, else "HTTP <status>")
+  , apiErrorUrl        :: Maybe String -- ^ buy_credit_url / fund.card_url / topup_url
+  , apiErrorRetryAfter :: Maybe Int    -- ^ 429: Retry-After header, else ceil(retry_after_s)
+  } deriving Show
+
+instance Exception ApiError
+
+-- | Human stderr lines for an ApiError (CLI paths)
+apiErrorLines :: ApiError -> [String]
+apiErrorLines e =
+  ["Error: " ++ apiErrorMessage e]
+  ++ maybe [] (\u -> ["Top up credit: " ++ u]) (apiErrorUrl e)
+  ++ (case apiErrorRetryAfter e of
+        Just n | apiErrorStatus e == 429 -> ["Retry after " ++ show n ++ "s"]
+        _ -> [])
+
+-- | Throw ApiError on HTTP 402 / 429; any other status passes through.
+-- Takes the status, response body and raw response headers (curl -D dump).
+checkHttpLimits :: Int -> String -> String -> IO ()
+checkHttpLimits status body headers =
+  when (status == 402 || status == 429) $ throwIO ApiError
+    { apiErrorStatus = status
+    , apiErrorMessage = maybe ("HTTP " ++ show status) id (firstField ["message", "error"])
+      -- card_url lives under "fund"; our flat extractor finds it there
+    , apiErrorUrl = firstField ["buy_credit_url", "card_url", "topup_url"]
+    , apiErrorRetryAfter =
+        if status /= 429 then Nothing
+        else case retryHeader of
+          Just n -> Just n
+          Nothing -> fmap ceiling (extractJsonString body "retry_after_s" >>= readDouble)
+    }
+  where
+    firstField keys =
+      case [ v | k <- keys, Just v <- [extractJsonString body k], any (`notElem` " \t\r\n") v ] of
+        (v:_) -> Just v
+        [] -> Nothing
+    readDouble str = case reads str :: [(Double, String)] of
+      [(d, _)] -> Just d
+      _ -> Nothing
+    retryValues = [ v' | l <- lines headers
+                       , let (k, v) = break (== ':') l
+                       , map toLower k == "retry-after"
+                       , let v' = filter (`notElem` " \t\r") (drop 1 v)
+                       , not (null v'), all isDigit v' ]
+    retryHeader = if null retryValues then Nothing else Just (read (last retryValues))
+
+-- | Run curl with args, capturing the HTTP status (-w) and response headers
+-- (-D into a private temp file, removed afterwards). Throws ApiError on
+-- 402 / 429. Never follows redirects (no -L).
+-- Returns (curl exit code, HTTP status, body, curl stderr).
+curlRun :: [String] -> IO (ExitCode, Int, String, String)
+curlRun args = do
+  tmpDir <- getTemporaryDirectory
+  (hdrPath, h) <- openTempFile tmpDir "un_hs_resp.hdr"
+  hClose h
+  (exitCode, out, err) <- readProcessWithExitCode "curl"
+    (["-s", "-D", hdrPath, "-w", "\n%{http_code}"] ++ args) ""
+  hdrs <- BSC.readFile hdrPath
+  removeFile hdrPath
+  let (revCode, revRest) = break (== '\n') (reverse out)
+      body = reverse (drop 1 revRest)
+      status = case filter isDigit (reverse revCode) of
+        ds@(_:_) -> read ds
+        [] -> 0
+  checkHttpLimits status body (BSC.unpack hdrs)
+  return (exitCode, status, body, err)
+
 -- HTTP helpers using curl
 curlPost :: String -> String -> String -> IO (ExitCode, String, String)
 curlPost apiKey url body = do
@@ -1354,62 +1446,60 @@ curlPost apiKey url body = do
   -- Extract path from URL
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "POST" path body
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "POST"
+  (exitCode, _, out, err) <- curlRun
+    ([ "-X", "POST"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body]) ""
+     ] ++ authHeaders ++ ["-d", body])
   -- Check for clock drift error
-  checkClockDriftError stdout
-  return (exitCode, stdout, stderr)
+  checkClockDriftError out
+  return (exitCode, out, err)
 
 curlGet :: String -> String -> IO (ExitCode, String, String)
 curlGet apiKey url = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "GET" path ""
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", url ] ++ authHeaders) ""
+  (exitCode, _, out, err) <- curlRun ([ url ] ++ authHeaders)
   -- Check for clock drift error
-  checkClockDriftError stdout
-  return (exitCode, stdout, stderr)
+  checkClockDriftError out
+  return (exitCode, out, err)
 
 curlDelete :: String -> String -> IO (ExitCode, String, String)
 curlDelete apiKey url = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "DELETE" path ""
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "DELETE", url ] ++ authHeaders) ""
+  (exitCode, _, out, err) <- curlRun ([ "-X", "DELETE", url ] ++ authHeaders)
   -- Check for clock drift error
-  checkClockDriftError stdout
-  return (exitCode, stdout, stderr)
+  checkClockDriftError out
+  return (exitCode, out, err)
 
 curlPatch :: String -> String -> String -> IO (ExitCode, String, String)
 curlPatch apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PATCH" path body
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "PATCH"
+  (exitCode, _, out, err) <- curlRun
+    ([ "-X", "PATCH"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body]) ""
-  checkClockDriftError stdout
-  return (exitCode, stdout, stderr)
+     ] ++ authHeaders ++ ["-d", body])
+  checkClockDriftError out
+  return (exitCode, out, err)
 
 curlPut :: String -> String -> String -> IO (ExitCode, String, String)
 curlPut apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PUT" path body
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "PUT"
+  (exitCode, _, out, err) <- curlRun
+    ([ "-X", "PUT"
      , url
      , "-H", "Content-Type: text/plain"
-     ] ++ authHeaders ++ ["-d", body]) ""
-  checkClockDriftError stdout
-  return (exitCode, stdout, stderr)
+     ] ++ authHeaders ++ ["-d", body])
+  checkClockDriftError out
+  return (exitCode, out, err)
 
 -- Result type for sudo challenge operations
 data SudoResult = SudoSuccess String | SudoError String | SudoCancelled
@@ -1442,12 +1532,11 @@ handleSudoChallenge response method endpoint body = do
                           Nothing -> []
 
       let baseArgs = case method of
-            "DELETE" -> ["-s", "-X", "DELETE", apiBase ++ endpoint]
-            "POST" -> ["-s", "-X", "POST", apiBase ++ endpoint, "-H", "Content-Type: application/json", "-d", body]
-            _ -> ["-s", apiBase ++ endpoint]
+            "DELETE" -> ["-X", "DELETE", apiBase ++ endpoint]
+            "POST" -> ["-X", "POST", apiBase ++ endpoint, "-H", "Content-Type: application/json", "-d", body]
+            _ -> [apiBase ++ endpoint]
 
-      (exitCode, retryStdout, _) <- readProcessWithExitCode "curl"
-        (baseArgs ++ authHeaders ++ sudoHeaders) ""
+      (exitCode, _, retryStdout, _) <- curlRun (baseArgs ++ authHeaders ++ sudoHeaders)
 
       if exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
         then return $ SudoSuccess retryStdout
@@ -1460,16 +1549,7 @@ curlDeleteWithSudo apiKey url = do
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "DELETE" path ""
 
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "DELETE", "-w", "\n%{http_code}", url ] ++ authHeaders) ""
-
-  -- Split response and status code
-  let allLines = lines stdout
-  let (bodyLines, statusLines) = splitAt (length allLines - 1) allLines
-  let body = intercalate "\n" bodyLines
-  let httpCode = case statusLines of
-        [s] -> read (filter (`elem` "0123456789") s) :: Int
-        _ -> 200
+  (_, httpCode, body, _) <- curlRun ([ "-X", "DELETE", url ] ++ authHeaders)
 
   checkClockDriftError body
 
@@ -1484,19 +1564,11 @@ curlPostWithSudo apiKey url body = do
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "POST" path body
 
-  (exitCode, stdout, stderr) <- readProcessWithExitCode "curl"
-    ([ "-s", "-X", "POST", "-w", "\n%{http_code}"
+  (_, httpCode, bodyStr, _) <- curlRun
+    ([ "-X", "POST"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body]) ""
-
-  -- Split response and status code
-  let allLines = lines stdout
-  let (bodyLines, statusLines) = splitAt (length allLines - 1) allLines
-  let bodyStr = intercalate "\n" bodyLines
-  let httpCode = case statusLines of
-        [s] -> read (filter (`elem` "0123456789") s) :: Int
-        _ -> 200
+     ] ++ authHeaders ++ ["-d", body])
 
   checkClockDriftError bodyStr
 

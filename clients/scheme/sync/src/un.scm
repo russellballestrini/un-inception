@@ -69,16 +69,28 @@
 (define languages-cache-ttl 3600) ;; 1 hour in seconds
 
 (define ext-map
-  '((".hs" . "haskell") (".ml" . "ocaml") (".clj" . "clojure")
-    (".scm" . "scheme") (".lisp" . "commonlisp") (".erl" . "erlang")
-    (".ex" . "elixir") (".exs" . "elixir") (".py" . "python")
-    (".js" . "javascript") (".ts" . "typescript") (".rb" . "ruby")
-    (".go" . "go") (".rs" . "rust") (".c" . "c") (".cpp" . "cpp")
-    (".cc" . "cpp") (".java" . "java") (".kt" . "kotlin")
-    (".cs" . "csharp") (".fs" . "fsharp") (".jl" . "julia")
-    (".r" . "r") (".cr" . "crystal") (".d" . "d") (".nim" . "nim")
-    (".zig" . "zig") (".v" . "v") (".dart" . "dart") (".sh" . "bash")
-    (".pl" . "perl") (".lua" . "lua") (".php" . "php")))
+  '((".py" . "python") (".js" . "javascript") (".mjs" . "javascript")
+    (".cjs" . "javascript") (".ts" . "typescript") (".rb" . "ruby")
+    (".php" . "php") (".pl" . "perl") (".pm" . "perl")
+    (".raku" . "raku") (".rakumod" . "raku") (".p6" . "raku")
+    (".pl6" . "raku") (".sh" . "bash") (".bash" . "bash")
+    (".r" . "r") (".R" . "r") (".lua" . "lua")
+    (".go" . "go") (".rs" . "rust") (".c" . "c")
+    (".cpp" . "cpp") (".cc" . "cpp") (".cxx" . "cpp")
+    (".java" . "java") (".kt" . "kotlin") (".kts" . "kotlin")
+    (".m" . "objc") (".cs" . "csharp") (".fs" . "fsharp")
+    (".fsx" . "fsharp") (".hs" . "haskell") (".ml" . "ocaml")
+    (".clj" . "clojure") (".scm" . "scheme") (".ss" . "scheme")
+    (".erl" . "erlang") (".ex" . "elixir") (".exs" . "elixir")
+    (".jl" . "julia") (".d" . "d") (".nim" . "nim")
+    (".zig" . "zig") (".v" . "v") (".cr" . "crystal")
+    (".dart" . "dart") (".groovy" . "groovy") (".f" . "fortran")
+    (".f90" . "fortran") (".f95" . "fortran") (".f03" . "fortran")
+    (".f08" . "fortran") (".lisp" . "commonlisp") (".cl" . "commonlisp")
+    (".lsp" . "lumbda") (".cob" . "cobol") (".cbl" . "cobol")
+    (".tcl" . "tcl") (".awk" . "awk") (".pro" . "prolog")
+    (".p" . "prolog") (".4th" . "forth") (".forth" . "forth")
+    (".fth" . "forth") (".ps1" . "powershell")))
 
 (define (get-extension filename)
   (let ((dot-pos (string-rindex filename #\.)))
@@ -136,6 +148,81 @@
       (lambda (port) (display data port)))
     tmp-file))
 
+;; HTTP 402 (payment / credit required) and 429 (rate limited) are thrown as
+;; (throw 'unsandbox-api-error status message url retry-after) so library
+;; callers can catch them; our CLI prints them cleanly and exits non-zero.
+(define (sh-quote str)
+  (string-append "'" (regexp-substitute/global #f "'" str 'pre "'\\''" 'post) "'"))
+
+(define (make-private-temp-path kind)
+  "Create an empty 0600 file with an unguessable name (mkstemp, never a planted symlink)."
+  (let* ((d (getenv "TMPDIR"))
+         (dir (if (and d (> (string-length d) 0)) (string-trim-right d #\/) "/tmp"))
+         (port (mkstemp! (string-copy (string-append dir "/un_scm_" kind "_XXXXXX"))))
+         (path (port-filename port)))
+    (close-port port)
+    path))
+
+(define (parse-curl-headers text)
+  "From a curl -D dump return (status . retry-after-string) of the final response."
+  (let loop ((lines (string-split text #\newline)) (status 0) (retry #f))
+    (if (null? lines)
+        (cons status retry)
+        (let ((line (string-trim-both (car lines))))
+          (cond
+            ((string-prefix-ci? "HTTP/" line)
+             (let* ((parts (string-tokenize line))
+                    (code (and (> (length parts) 1) (string->number (cadr parts)))))
+               (loop (cdr lines) (if (integer? code) code 0) #f)))
+            ((string-prefix-ci? "retry-after:" line)
+             (loop (cdr lines) status (string-trim-both (substring line 12))))
+            (else (loop (cdr lines) status retry)))))))
+
+(define (check-api-http-error status retry-header body)
+  "Throw 'unsandbox-api-error on HTTP 402 / 429 instead of treating the body as success."
+  (when (memv status '(402 429))
+    (let* ((json (json-parse (or body "")))
+           (nonempty (lambda (v) (and (string? v) (> (string-length v) 0) v)))
+           (msg (or (nonempty (json-get json "message"))
+                    (nonempty (json-get json "error"))
+                    (format #f "HTTP ~a" status)))
+           (url (or (nonempty (json-get json "buy_credit_url"))
+                    (nonempty (json-get (json-get json "fund") "card_url"))
+                    (nonempty (json-get json "topup_url"))))
+           (ra-s (json-get json "retry_after_s"))
+           (retry (and (= status 429)
+                       (or (and retry-header
+                                (> (string-length retry-header) 0)
+                                (string-every char-numeric? retry-header)
+                                (string->number retry-header))
+                           (and (real? ra-s) (inexact->exact (ceiling ra-s)))))))
+      (throw 'unsandbox-api-error status msg url retry))))
+
+(define (print-api-error status msg url retry)
+  "CLI rendering of an unsandbox-api-error on stderr."
+  (format (current-error-port) "Error: ~a\n" msg)
+  (when url (format (current-error-port) "Top up credit: ~a\n" url))
+  (when retry (format (current-error-port) "Retry after ~as\n" retry)))
+
+(define (run-curl-cmd cmd . cleanup)
+  "Run a curl shell command (never following redirects) and return its stdout.
+   Response headers land in a private temp file so 402/429 can be detected;
+   CLEANUP files are removed before an unsandbox-api-error is thrown."
+  (let* ((hdr-file (make-private-temp-path "hdr"))
+         (port (open-input-pipe (string-append cmd " -D " (sh-quote hdr-file))))
+         (output (let loop ((lines '()))
+                   (let ((line (read-line port)))
+                     (if (eof-object? line)
+                         (string-join (reverse lines) "\n")
+                         (loop (cons line lines)))))))
+    (close-pipe port)
+    (let ((hdr (parse-curl-headers (catch #t (lambda () (read-file hdr-file)) (lambda args "")))))
+      (catch #t (lambda () (delete-file hdr-file)) (lambda args #f))
+      (when (memv (car hdr) '(402 429))
+        (for-each (lambda (f) (catch #t (lambda () (delete-file f)) (lambda args #f))) cleanup))
+      (check-api-http-error (car hdr) (cdr hdr) output)
+      output)))
+
 (define (curl-post api-key endpoint json-data)
   (let* ((tmp-file (write-temp-file json-data))
          (keys (get-api-keys))
@@ -146,13 +233,7 @@
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
                             " -d @" tmp-file))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
@@ -175,13 +256,7 @@
          (auth-headers (build-auth-headers public-key secret-key "GET" endpoint ""))
          (cmd (string-append "curl -s " api-base endpoint
                             " " (string-join auth-headers " ")))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd)))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -203,13 +278,7 @@
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
          (cmd (string-append "curl -s -X DELETE " api-base endpoint
                             " " (string-join auth-headers " ")))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd)))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -260,13 +329,7 @@
                                 " " sudo-challenge-header
                                 " " content-header
                                 " " body-part))
-             (port (open-input-pipe cmd))
-             (output (let loop ((lines '()))
-                       (let ((line (read-line port)))
-                         (if (eof-object? line)
-                             (string-join (reverse lines) "\n")
-                             (loop (cons line lines)))))))
-        (close-pipe port)
+             (output (run-curl-cmd cmd)))
         (let* ((parsed (parse-http-response-with-code output))
                (resp-body (car parsed))
                (http-code (cdr parsed)))
@@ -285,13 +348,7 @@
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
          (cmd (string-append "curl -s -w '\\n%{http_code}' -X DELETE " api-base endpoint
                             " " (string-join auth-headers " ")))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd)))
     (let* ((parsed (parse-http-response-with-code output))
            (body (car parsed))
            (http-code (cdr parsed)))
@@ -317,13 +374,7 @@
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
                             " -d @" tmp-file))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     (let* ((parsed (parse-http-response-with-code output))
            (body (car parsed))
@@ -349,13 +400,7 @@
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
                             " -d @" tmp-file))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
@@ -382,13 +427,7 @@
                             " -H 'Content-Type: text/plain' "
                             (string-join auth-headers " ")
                             " --data-binary @" tmp-file))
-         (port (open-input-pipe cmd))
-         (output (let loop ((lines '()))
-                   (let ((line (read-line port)))
-                     (if (eof-object? line)
-                         (string-join (reverse lines) "\n")
-                         (loop (cons line lines)))))))
-    (close-pipe port)
+         (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     output))
 
@@ -1939,4 +1978,8 @@
        (loop (cdr in) out))
       (else (loop (cdr in) (cons (car in) out))))))
 
-(main (strip-os-flag (strip-account-flag (cdr (command-line)))))
+(catch 'unsandbox-api-error
+  (lambda () (main (strip-os-flag (strip-account-flag (cdr (command-line))))))
+  (lambda (key status msg url retry)
+    (print-api-error status msg url retry)
+    (exit 1)))

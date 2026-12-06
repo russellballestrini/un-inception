@@ -57,27 +57,71 @@
 
 \ Extension to language mapping (simple linear search)
 : ext-lang ( addr len -- addr len | 0 0 )
-    2dup s\" .jl" compare 0= if 2drop s\" julia" exit then
-    2dup s\" .r" compare 0= if 2drop s\" r" exit then
-    2dup s\" .cr" compare 0= if 2drop s\" crystal" exit then
-    2dup s\" .f90" compare 0= if 2drop s\" fortran" exit then
-    2dup s\" .cob" compare 0= if 2drop s\" cobol" exit then
-    2dup s\" .pro" compare 0= if 2drop s\" prolog" exit then
-    2dup s\" .forth" compare 0= if 2drop s\" forth" exit then
-    2dup s\" .4th" compare 0= if 2drop s\" forth" exit then
     2dup s\" .py" compare 0= if 2drop s\" python" exit then
     2dup s\" .js" compare 0= if 2drop s\" javascript" exit then
+    2dup s\" .mjs" compare 0= if 2drop s\" javascript" exit then
+    2dup s\" .cjs" compare 0= if 2drop s\" javascript" exit then
     2dup s\" .ts" compare 0= if 2drop s\" typescript" exit then
     2dup s\" .rb" compare 0= if 2drop s\" ruby" exit then
     2dup s\" .php" compare 0= if 2drop s\" php" exit then
     2dup s\" .pl" compare 0= if 2drop s\" perl" exit then
-    2dup s\" .lua" compare 0= if 2drop s\" lua" exit then
+    2dup s\" .pm" compare 0= if 2drop s\" perl" exit then
+    2dup s\" .raku" compare 0= if 2drop s\" raku" exit then
+    2dup s\" .rakumod" compare 0= if 2drop s\" raku" exit then
+    2dup s\" .p6" compare 0= if 2drop s\" raku" exit then
+    2dup s\" .pl6" compare 0= if 2drop s\" raku" exit then
     2dup s\" .sh" compare 0= if 2drop s\" bash" exit then
+    2dup s\" .bash" compare 0= if 2drop s\" bash" exit then
+    2dup s\" .r" compare 0= if 2drop s\" r" exit then
+    2dup s\" .R" compare 0= if 2drop s\" r" exit then
+    2dup s\" .lua" compare 0= if 2drop s\" lua" exit then
     2dup s\" .go" compare 0= if 2drop s\" go" exit then
     2dup s\" .rs" compare 0= if 2drop s\" rust" exit then
     2dup s\" .c" compare 0= if 2drop s\" c" exit then
     2dup s\" .cpp" compare 0= if 2drop s\" cpp" exit then
+    2dup s\" .cc" compare 0= if 2drop s\" cpp" exit then
+    2dup s\" .cxx" compare 0= if 2drop s\" cpp" exit then
     2dup s\" .java" compare 0= if 2drop s\" java" exit then
+    2dup s\" .kt" compare 0= if 2drop s\" kotlin" exit then
+    2dup s\" .kts" compare 0= if 2drop s\" kotlin" exit then
+    2dup s\" .m" compare 0= if 2drop s\" objc" exit then
+    2dup s\" .cs" compare 0= if 2drop s\" csharp" exit then
+    2dup s\" .fs" compare 0= if 2drop s\" fsharp" exit then
+    2dup s\" .fsx" compare 0= if 2drop s\" fsharp" exit then
+    2dup s\" .hs" compare 0= if 2drop s\" haskell" exit then
+    2dup s\" .ml" compare 0= if 2drop s\" ocaml" exit then
+    2dup s\" .clj" compare 0= if 2drop s\" clojure" exit then
+    2dup s\" .scm" compare 0= if 2drop s\" scheme" exit then
+    2dup s\" .ss" compare 0= if 2drop s\" scheme" exit then
+    2dup s\" .erl" compare 0= if 2drop s\" erlang" exit then
+    2dup s\" .ex" compare 0= if 2drop s\" elixir" exit then
+    2dup s\" .exs" compare 0= if 2drop s\" elixir" exit then
+    2dup s\" .jl" compare 0= if 2drop s\" julia" exit then
+    2dup s\" .d" compare 0= if 2drop s\" d" exit then
+    2dup s\" .nim" compare 0= if 2drop s\" nim" exit then
+    2dup s\" .zig" compare 0= if 2drop s\" zig" exit then
+    2dup s\" .v" compare 0= if 2drop s\" v" exit then
+    2dup s\" .cr" compare 0= if 2drop s\" crystal" exit then
+    2dup s\" .dart" compare 0= if 2drop s\" dart" exit then
+    2dup s\" .groovy" compare 0= if 2drop s\" groovy" exit then
+    2dup s\" .f" compare 0= if 2drop s\" fortran" exit then
+    2dup s\" .f90" compare 0= if 2drop s\" fortran" exit then
+    2dup s\" .f95" compare 0= if 2drop s\" fortran" exit then
+    2dup s\" .f03" compare 0= if 2drop s\" fortran" exit then
+    2dup s\" .f08" compare 0= if 2drop s\" fortran" exit then
+    2dup s\" .lisp" compare 0= if 2drop s\" commonlisp" exit then
+    2dup s\" .cl" compare 0= if 2drop s\" commonlisp" exit then
+    2dup s\" .lsp" compare 0= if 2drop s\" lumbda" exit then
+    2dup s\" .cob" compare 0= if 2drop s\" cobol" exit then
+    2dup s\" .cbl" compare 0= if 2drop s\" cobol" exit then
+    2dup s\" .tcl" compare 0= if 2drop s\" tcl" exit then
+    2dup s\" .awk" compare 0= if 2drop s\" awk" exit then
+    2dup s\" .pro" compare 0= if 2drop s\" prolog" exit then
+    2dup s\" .p" compare 0= if 2drop s\" prolog" exit then
+    2dup s\" .4th" compare 0= if 2drop s\" forth" exit then
+    2dup s\" .forth" compare 0= if 2drop s\" forth" exit then
+    2dup s\" .fth" compare 0= if 2drop s\" forth" exit then
+    2dup s\" .ps1" compare 0= if 2drop s\" powershell" exit then
     2drop 0 0
 ;
 
@@ -156,7 +200,7 @@ variable csv-pk-len
 32768 constant SCR-MAX
 create scr-buf SCR-MAX allot
 variable scr-len
-create scr-cmd SCR-MAX 64 + allot
+create scr-cmd SCR-MAX 2048 + allot
 variable scr-cmd-len
 -77 constant script-fid
 : scr+ ( addr len -- )
@@ -179,9 +223,23 @@ warnings !
 : cmd+ ( addr len -- )
     >r scr-cmd scr-cmd-len @ + r@ move r> scr-cmd-len +!
 ;
+\ bash curl wrapper prepended to every request script: on HTTP 402 / 429 it
+\ prints our API message, the top-up link (buy_credit_url / fund.card_url /
+\ topup_url) and Retry-After / retry_after_s to stderr, then exits non-zero
+\ (USR1 to the script shell, so $(curl ...) and pipelines fail too).
+\ Never passes -L: signed requests are not replayed to redirect targets.
+: curl-fn ( -- )
+    s\" trap 'exit 1' USR1\n" cmd+
+    s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl -D \"$h\" \"$@\" >\"$b\"; rc=$?; " cmd+
+    s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); if [ \"$st\" != 402 ] && [ \"$st\" != 429 ]; then cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; fi; f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; " cmd+
+    s\" p=$a; done; msg=$(jq -r '.message // .error // empty' \"$f\" 2>/dev/null); url=$(jq -r '.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty' \"$f\" 2>/dev/null); " cmd+
+    s\" ra=$(awk '{sub(/\\r$/,\"\")} tolower($1)==\"retry-after:\"{v=$2} END{print v}' \"$h\"); case $ra in ''|*[!0-9]*) ra=$(jq -r '.retry_after_s | numbers | ceil' \"$f\" 2>/dev/null);; esac; " cmd+
+    s\" echo \"Error: ${msg:-HTTP $st}\" >&2; [ -n \"$url\" ] && echo \"Top up credit: $url\" >&2; [ \"$st\" = 429 ] && [ -n \"$ra\" ] && echo \"Retry after ${ra}s\" >&2; rm -f \"$h\" \"$b\"; kill -USR1 $$; return 22; }\n" cmd+
+;
 : script-cmd ( -- addr len )
     0 scr-cmd-len !
     s\" exec bash -c \"$(cat <<'UNSB_EOF'\n" cmd+
+    curl-fn
     scr-buf scr-len @ cmd+
     s\" \nUNSB_EOF\n)\"" cmd+
     scr-cmd scr-cmd-len @
@@ -798,7 +856,7 @@ warnings !
 \ Key rotation: un key --rotate [--otp CODE]  (see clients/CLI_SPEC.md)
 \ Credentials resolve inside bash (--account N > env vars > accounts.csv) and
 \ never touch argv or a file; the OTP travels over a pipe to bash's stdin.
-8192 constant ROT-MAX
+12288 constant ROT-MAX
 create rot-buf ROT-MAX allot
 variable rot-len
 : rot+ ( addr len -- )
@@ -828,6 +886,13 @@ variable rot-len
     s\" if command -v sha256sum >/dev/null 2>&1; then S=sha256sum; else S=\"shasum -a 256\"; fi\n" rot+
     s\" CF=\"$D/rotate-$(printf %s \"$UN_PK\" | $S | cut -c1-16).challenge\"\n" rot+
     s\" RB=$(mktemp) || exit 1; trap '\\''rm -f \"$RB\"'\\'' EXIT\n" rot+
+    s\" trap '\\''exit 1'\\'' USR1\n" rot+
+    s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl -D \"$h\" \"$@\" >\"$b\"; rc=$?; " rot+
+    s\" st=$(awk '\\''{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}'\\'' \"$h\"); if [ \"$st\" != 402 ] && [ \"$st\" != 429 ]; then cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; fi; f=$b; for a in \"$@\"; " rot+
+    s\" do [ \"$p\" = -o ] && f=$a; p=$a; done; msg=$(jq -r '\\''.message // .error // empty'\\'' \"$f\" 2>/dev/null); " rot+
+    s\" url=$(jq -r '\\''.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty'\\'' \"$f\" 2>/dev/null); ra=$(awk '\\''{sub(/\\r$/,\"\")} tolower($1)==\"retry-after:\"{v=$2} END{print v}'\\'' \"$h\"); " rot+
+    s\" case $ra in '\\'''\\''|*[!0-9]*) ra=$(jq -r '\\''.retry_after_s | numbers | ceil'\\'' \"$f\" 2>/dev/null);; esac; echo \"Error: ${msg:-HTTP $st}\" >&2; [ -n \"$url\" ] && echo \"Top up credit: $url\" >&2; " rot+
+    s\" [ \"$st\" = 429 ] && [ -n \"$ra\" ] && echo \"Retry after ${ra}s\" >&2; rm -f \"$h\" \"$b\"; kill -USR1 $$; return 22; }\n" rot+
     s\" hmac() { local k=$1 i c ip= op= ih= x\n" rot+
     s\"   for ((i=0;i<64;i++)); do if ((i<${#k})); then printf -v c %d \"'\\''${k:i:1}\"; else c=0; fi\n" rot+
     s\"     printf -v ip '\\''%s\\\\x%02x'\\'' \"$ip\" $((c^54)); printf -v op '\\''%s\\\\x%02x'\\'' \"$op\" $((c^92)); done\n" rot+

@@ -50,27 +50,70 @@ languages_cache_file(Path) :-
     atomic_list_concat([Home, '/.unsandbox/languages.json'], Path).
 
 % Extension to language mapping
-ext_lang('.jl', 'julia').
-ext_lang('.r', 'r').
-ext_lang('.cr', 'crystal').
-ext_lang('.f90', 'fortran').
-ext_lang('.cob', 'cobol').
-ext_lang('.pro', 'prolog').
-ext_lang('.forth', 'forth').
-ext_lang('.4th', 'forth').
 ext_lang('.py', 'python').
 ext_lang('.js', 'javascript').
+ext_lang('.mjs', 'javascript').
+ext_lang('.cjs', 'javascript').
 ext_lang('.ts', 'typescript').
 ext_lang('.rb', 'ruby').
 ext_lang('.php', 'php').
 ext_lang('.pl', 'perl').
-ext_lang('.lua', 'lua').
+ext_lang('.pm', 'perl').
+ext_lang('.raku', 'raku').
+ext_lang('.rakumod', 'raku').
+ext_lang('.p6', 'raku').
+ext_lang('.pl6', 'raku').
 ext_lang('.sh', 'bash').
+ext_lang('.bash', 'bash').
+ext_lang('.r', 'r').
+ext_lang('.lua', 'lua').
 ext_lang('.go', 'go').
 ext_lang('.rs', 'rust').
 ext_lang('.c', 'c').
 ext_lang('.cpp', 'cpp').
+ext_lang('.cc', 'cpp').
+ext_lang('.cxx', 'cpp').
 ext_lang('.java', 'java').
+ext_lang('.kt', 'kotlin').
+ext_lang('.kts', 'kotlin').
+ext_lang('.m', 'objc').
+ext_lang('.cs', 'csharp').
+ext_lang('.fs', 'fsharp').
+ext_lang('.fsx', 'fsharp').
+ext_lang('.hs', 'haskell').
+ext_lang('.ml', 'ocaml').
+ext_lang('.clj', 'clojure').
+ext_lang('.scm', 'scheme').
+ext_lang('.ss', 'scheme').
+ext_lang('.erl', 'erlang').
+ext_lang('.ex', 'elixir').
+ext_lang('.exs', 'elixir').
+ext_lang('.jl', 'julia').
+ext_lang('.d', 'd').
+ext_lang('.nim', 'nim').
+ext_lang('.zig', 'zig').
+ext_lang('.v', 'v').
+ext_lang('.cr', 'crystal').
+ext_lang('.dart', 'dart').
+ext_lang('.groovy', 'groovy').
+ext_lang('.f', 'fortran').
+ext_lang('.f90', 'fortran').
+ext_lang('.f95', 'fortran').
+ext_lang('.f03', 'fortran').
+ext_lang('.f08', 'fortran').
+ext_lang('.lisp', 'commonlisp').
+ext_lang('.cl', 'commonlisp').
+ext_lang('.lsp', 'lumbda').
+ext_lang('.cob', 'cobol').
+ext_lang('.cbl', 'cobol').
+ext_lang('.tcl', 'tcl').
+ext_lang('.awk', 'awk').
+ext_lang('.pro', 'prolog').
+ext_lang('.p', 'prolog').
+ext_lang('.4th', 'forth').
+ext_lang('.forth', 'forth').
+ext_lang('.fth', 'forth').
+ext_lang('.ps1', 'powershell').
 
 % Detect language from filename
 detect_language(Filename, Language) :-
@@ -234,6 +277,10 @@ rotate_key(Args) :-
 % bash prelude defining hmac KEY MSG -> hex HMAC-SHA256 (RFC 2104), built from
 % plain SHA-256 over stdin with bash builtins: our secret never reaches an argv
 % (openssl -hmac would put it there) and never touches a file.
+% It also wraps curl: on HTTP 402 / 429 our API message, the top-up link
+% (buy_credit_url / fund.card_url / topup_url) and Retry-After / retry_after_s
+% go to stderr and the script exits 1 (USR1 to the script shell, so
+% $(curl ...) and pipelines fail too). Never -L: no redirect replays.
 hmac_prelude(Prelude) :-
     atomic_list_concat([
     'if command -v sha256sum >/dev/null 2>&1; then S=sha256sum; else S="shasum -a 256"; fi',
@@ -244,7 +291,15 @@ hmac_prelude(Prelude) :-
     '    printf -v ip \'%s\\\\x%02x\' "$ip" $((c^54)); printf -v op \'%s\\\\x%02x\' "$op" $((c^92)); done',
     '  ih=$( { printf "$ip"; printf %s "$2"; } | $S | cut -c1-64)',
     '  for ((i=0;i<64;i+=2)); do x="$x\\\\x${ih:i:2}"; done',
-    '  { printf "$op"; printf "$x"; } | $S | cut -c1-64; }'
+    '  { printf "$op"; printf "$x"; } | $S | cut -c1-64; }',
+    'trap \'exit 1\' USR1',
+    'curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl -D "$h" "$@" >"$b"; rc=$?;',
+    '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); if [ "$st" != 402 ] && [ "$st" != 429 ]; then cat "$b"; rm -f "$h" "$b"; return $rc; fi; f=$b;',
+    '  for a in "$@"; do [ "$p" = -o ] && f=$a; p=$a; done; msg=$(jq -r \'.message // .error // empty\' "$f" 2>/dev/null);',
+    '  url=$(jq -r \'.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty\' "$f" 2>/dev/null);',
+    '  ra=$(awk \'{sub(/\\r$/,"")} tolower($1)=="retry-after:"{v=$2} END{print v}\' "$h");',
+    '  case $ra in \'\'|*[!0-9]*) ra=$(jq -r \'.retry_after_s | numbers | ceil\' "$f" 2>/dev/null);; esac; echo "Error: ${msg:-HTTP $st}" >&2;',
+    '  [ -n "$url" ] && echo "Top up credit: $url" >&2; [ "$st" = 429 ] && [ -n "$ra" ] && echo "Retry after ${ra}s" >&2; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
     ], '\n', Prelude).
 
 % Run a request command under bash with our hmac helper. Our secret reaches
