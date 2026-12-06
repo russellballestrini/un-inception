@@ -50,7 +50,9 @@ lint_sdk() {
         echo "  [FAIL] $name"
         echo "    $OUTPUT" | head -5
         FAILED=$((FAILED + 1))
-        DETAILS="$DETAILS\n    <testcase name=\"$name\" classname=\"lint\"><failure message=\"Lint failed\">$OUTPUT</failure></testcase>"
+        local ESC_OUTPUT
+        ESC_OUTPUT=$(printf '%s' "$OUTPUT" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')
+        DETAILS="$DETAILS\n    <testcase name=\"$name\" classname=\"lint\"><failure message=\"Lint failed\">$ESC_OUTPUT</failure></testcase>"
     fi
 }
 
@@ -120,7 +122,8 @@ if command -v perl &>/dev/null; then
         echo "  [FAIL] perl-sync"
         echo "    $PERL_OUTPUT" | head -3
         FAILED=$((FAILED + 1))
-        DETAILS="$DETAILS\n    <testcase name=\"perl-sync\" classname=\"lint\"><failure message=\"Lint failed\">$PERL_OUTPUT</failure></testcase>"
+        ESC_PERL=$(printf '%s' "$PERL_OUTPUT" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')
+        DETAILS="$DETAILS\n    <testcase name=\"perl-sync\" classname=\"lint\"><failure message=\"Lint failed\">$ESC_PERL</failure></testcase>"
     fi
 else
     echo "  [SKIP] Perl not installed"
@@ -143,7 +146,7 @@ lint_sdk "bash-sync" "bash -n '$CLIENTS_DIR/bash/sync/src/un.sh'" "$CLIENTS_DIR/
 # C SDK (compile check)
 echo "C SDK:"
 if command -v gcc &>/dev/null && [ -f "$CLIENTS_DIR/c/src/un.c" ]; then
-    lint_sdk "c-cli" "gcc -fsyntax-only -DUNSANDBOX_CLI '$CLIENTS_DIR/c/src/un.c' 2>&1 | grep -v 'warning:' || true" "$CLIENTS_DIR/c/src/un.c"
+    lint_sdk "c-cli" "gcc -fsyntax-only -DUNSANDBOX_CLI '$CLIENTS_DIR/c/src/un.c'" "$CLIENTS_DIR/c/src/un.c"
 else
     echo "  [SKIP] GCC not installed"
 fi

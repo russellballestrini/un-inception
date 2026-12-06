@@ -93,18 +93,20 @@ declare -A LANG_MAP=(
     [ml]="ocaml"
     [m]="objc"
     [d]="d"
-    [v]="vlang"
+    [v]="v"
     [zig]="zig"
     [f90]="fortran"
     [cob]="cobol"
     [scm]="scheme"
-    [lisp]="lisp"
+    [lisp]="commonlisp"
+    [lsp]="lumbda"
     [tcl]="tcl"
     [awk]="awk"
     [pro]="prolog"
     [forth]="forth"
     [ps1]="powershell"
     [raku]="raku"
+    [swift]="swift"
 )
 
 # Map directory names from clients/ to language names (clients/ already has language names)
@@ -121,8 +123,10 @@ declare -A DIR_MAP=(
     [rust]="rust"
     [java]="java"
     [csharp]="csharp"
+    [dotnet]="dotnet"
     [cpp]="cpp"
     [c]="c"
+    [deno]="deno"
     [haskell]="haskell"
     [kotlin]="kotlin"
     [elixir]="elixir"
@@ -137,24 +141,28 @@ declare -A DIR_MAP=(
     [fsharp]="fsharp"
     [ocaml]="ocaml"
     [objc]="objc"
+    [objective-c]="objc"
     [d]="d"
-    [vlang]="vlang"
+    [v]="v"
     [zig]="zig"
     [fortran]="fortran"
     [cobol]="cobol"
     [scheme]="scheme"
-    [lisp]="lisp"
+    [lisp]="commonlisp"
+    [commonlisp]="commonlisp"
+    [lumbda]="lumbda"
     [tcl]="tcl"
     [awk]="awk"
     [prolog]="prolog"
     [forth]="forth"
     [powershell]="powershell"
     [raku]="raku"
+    [swift]="swift"
 )
 
 # Also check for changes in test files, scripts, or core infra
 # VERSION and Makefile changes are release-level - test everything
-if echo "$CHANGED_FILES" | grep -qE '^(VERSION|Makefile|tests?/|scripts/|\.gitlab-ci\.yml)'; then
+if echo "$CHANGED_FILES" | grep -qE '^(VERSION|Makefile|tests?/|scripts/|\.gitlab-ci\.yml|\.unforge/)'; then
     # If core infrastructure changed, test ALL SDKs
     echo '{"changed_langs": ["all"], "reason": "Core infrastructure changed", "test_all": true}'
     exit 0

@@ -13,7 +13,7 @@ hexkey:	openssl -macopt hexkey: takes the key as an argument
 -e[[:space:]]+UNSANDBOX_SECRET_KEY=	-e KEY=VALUE puts the secret in argv
 /tmp/unsandbox_curl_response	fixed /tmp response file can hold a rotated secret'
 
-FILES=$(ls un.* Un.* clients/*/sync/src/* scripts/*.sh .gitlab-ci.yml 2>/dev/null | grep -v '^scripts/lint-secret-argv.sh$')
+FILES=$(ls un.* Un.* clients/c/src/* clients/*/sync/src/* clients/*/async/src/* scripts/*.sh scripts/science/*.sh .gitlab-ci.yml .unforge/workflows/*.yml 2>/dev/null | grep -v '^scripts/lint-secret-argv.sh$')
 
 fail=0
 while IFS=$'\t' read -r pat why; do

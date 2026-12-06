@@ -31,7 +31,7 @@ manual-cleanup:
 # ============================================================================
 # MANUAL TRIGGER: Run Full Test Matrix On Demand
 # ============================================================================
-# Click the play button in GitLab UI to run the full 42-language matrix
+# Click the play button in GitLab UI to run the full 44-language matrix
 # without needing to create a tag. Useful for load testing & pool churn.
 #
 # Shows as a play button ▶️ on every pipeline - click to burn the pool!
@@ -39,7 +39,7 @@ manual-burn-pool:
   stage: test
   script:
     - echo "=== MANUAL POOL BURN ==="
-    - echo "Generating full 42-language test matrix..."
+    - echo "Generating full 44-language test matrix..."
     - |
       # Create changes.json to satisfy generate-matrix.sh
       echo '{"test_all": true, "changed_langs": []}' > changes.json
