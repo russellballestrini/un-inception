@@ -411,20 +411,26 @@ validate_example() {
         # too long") and our secret via env (never argv). Use -c + --data-binary
         # so curl sends the exact bytes signed by generate_hmac_signature.
         local body
+        local req_network="zerotrust"
+        # Only request semitrusted egress for examples that actually call the SDK
+        # or make outbound network requests (standalone scripts stay zerotrust).
+        if printf '%s' "$code" | grep -qE 'from un(_async)? import|import[[:space:]]+.*un_async|Un\.(execute|waitFor|list|get)|https?://'; then
+            req_network="semitrusted"
+        fi
         if [[ -n "$input_files_json" && "$input_files_json" != "[]" ]]; then
-            # SDK examples import input_files and call https://api.unsandbox.com,
-            # so they require semitrusted outbound network access.
             body=$(printf '%s' "$input_files_json" | UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -c \
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
-                '{language: $lang, code: $code, network_mode: "semitrusted", env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
+                --arg net "$req_network" \
+                '{language: $lang, code: $code, network_mode: $net, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
         else
             body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -cn \
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
-                '{language: $lang, code: $code, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}}')
+                --arg net "$req_network" \
+                '{language: $lang, code: $code, network_mode: $net, env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}}')
         fi
 
         # Execute via API with retry on transient errors (429/5xx/timeouts)
@@ -455,8 +461,15 @@ validate_example() {
                 2>"$err_file")
             curl_exit=$?
 
-            # Retry on curl failure (timeouts/connection issues) or HTTP 429/5xx
-            if [[ $curl_exit -ne 0 || "$http_code" == "429" || "$http_code" =~ ^5[0-9][0-9]$ ]]; then
+            # Retry on curl failure (timeouts/connection issues), HTTP 429/5xx,
+            # or HTTP 200 transient API internal error without exit_code
+            local transient_internal=0
+            if [[ $curl_exit -eq 0 && "$http_code" == "200" ]]; then
+                if jq -e '(type == "object") and (has("exit_code") | not) and ((.error // "") | test("internal error"; "i"))' "$resp_file" >/dev/null 2>&1; then
+                    transient_internal=1
+                fi
+            fi
+            if [[ $curl_exit -ne 0 || "$http_code" == "429" || "$http_code" =~ ^5[0-9][0-9]$ || $transient_internal -eq 1 ]]; then
                 attempt=$((attempt + 1))
                 if [[ $attempt -lt $max_retries ]]; then
                     debug "Transient API failure (curl=$curl_exit, http=$http_code), retrying in ${retry_delay}s"
