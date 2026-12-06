@@ -9,12 +9,13 @@
 #   make test-functional  # Functional mode only
 #   make test-os      # --os flag request bodies (offline, mock API)
 #   make test-key     # un key output + --buy-credit (offline, mock API)
+#   make test-jobs    # GET /jobs list parsing: bare array + {"jobs":[...]} (offline)
 #   make clean        # Remove build artifacts
 #
 # Dependencies:
 #   apt install build-essential libcurl4-openssl-dev libwebsockets-dev libssl-dev
 
-.PHONY: all build test test-cli test-library test-audit test-integration test-functional test-os test-exit test-key clean help examples
+.PHONY: all build test test-cli test-library test-audit test-jobs test-integration test-functional test-os test-exit test-key clean help examples
 
 # Paths
 ROOT_DIR := $(shell cd ../.. && pwd)
@@ -102,7 +103,7 @@ deps:
 # TEST
 # ============================================================================
 
-test: build $(TEST_DIR)/test_library $(TEST_DIR)/test_audit_fixes
+test: build $(TEST_DIR)/test_library $(TEST_DIR)/test_audit_fixes $(TEST_DIR)/test_jobs_list
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing un.c functions"
@@ -110,6 +111,7 @@ test: build $(TEST_DIR)/test_library $(TEST_DIR)/test_audit_fixes
 	@echo ""
 	@./$(TEST_DIR)/test_library
 	@$(MAKE) --no-print-directory test-audit
+	@$(MAKE) --no-print-directory test-jobs
 	@$(MAKE) --no-print-directory test-cli
 
 test-cli: cli
@@ -122,6 +124,7 @@ test-cli: cli
 	@$(MAKE) --no-print-directory test-os
 	@$(MAKE) --no-print-directory test-key
 	@$(MAKE) --no-print-directory test-exit
+	@bash $(TEST_DIR)/test_jobs_cli.sh
 
 test-audit: build $(TEST_DIR)/test_audit_fixes
 	@echo ""
@@ -130,6 +133,10 @@ test-audit: build $(TEST_DIR)/test_audit_fixes
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
 	@./$(TEST_DIR)/test_audit_fixes
+
+test-jobs: build $(TEST_DIR)/test_jobs_list
+	@echo ""
+	@./$(TEST_DIR)/test_jobs_list
 
 test-library: build $(TEST_DIR)/test_library
 	@./$(TEST_DIR)/test_library
@@ -171,6 +178,12 @@ $(TEST_DIR)/test_audit_fixes: $(TEST_DIR)/test_audit_fixes.c $(SRC) $(HEADER)
 	$(CC) $(CFLAGS_LIB) -o $@ $< $(SRC) $(LDFLAGS)
 	@echo "$(GREEN)✓$(NC) Audit fixes test binary ready"
 
+$(TEST_DIR)/test_jobs_list: $(TEST_DIR)/test_jobs_list.c $(SRC) $(HEADER)
+	@mkdir -p $(TEST_DIR)
+	@echo "Building /jobs list parsing test suite..."
+	$(CC) $(CFLAGS_LIB) -o $@ $< $(SRC) $(LDFLAGS)
+	@echo "$(GREEN)✓$(NC) /jobs list test binary ready"
+
 $(TEST_DIR)/test_functional: $(TEST_DIR)/test_functional.c $(SRC) $(HEADER)
 	@mkdir -p $(TEST_DIR)
 	@echo "Building functional test suite..."
@@ -185,6 +198,7 @@ clean:
 	rm -f $(CLI)
 	rm -f $(TEST_DIR)/test_library
 	rm -f $(TEST_DIR)/test_audit_fixes
+	rm -f $(TEST_DIR)/test_jobs_list
 	rm -f $(TEST_DIR)/test_functional
 	rm -f $(EXAMPLES_DIR)/hello_world
 	rm -f $(EXAMPLES_DIR)/fibonacci

@@ -1872,6 +1872,122 @@ static char* json_array_next(const char **cursor) {
     return s;
 }
 
+// GET /jobs returns a bare top-level JSON array ([{"job_id":...}, ...]);
+// older servers wrapped it as {"jobs": [...]}. Returns a pointer to the
+// list's opening '[' inside json, or NULL when the body has neither shape.
+const char* find_jobs_array(const char *json) {
+    const char *p = json_skip_ws(json);
+    if (!p) return NULL;
+    if (*p == '[') return p;
+    size_t n = 0;
+    const char *v = json_top_value(p, "jobs", &n);
+    return (v && n > 0 && *v == '[') ? v : NULL;
+}
+
+// Number of objects in the job list of a GET /jobs body (either shape);
+// -1 when no job list is present.
+int count_jobs_in_response(const char *json) {
+    const char *cursor = find_jobs_array(json);
+    if (!cursor) return -1;
+    int count = 0;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') count++;
+        free(elem);
+    }
+    return count;
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+// days_from_civil), so ISO timestamps convert without timegm().
+static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// Timestamp field as Unix seconds: accepts a JSON number or an ISO-8601
+// string ("2026-12-06T12:34:56Z", optional fraction and +HH:MM offset).
+// Returns 0 when absent, null, or unparseable.
+int64_t json_time_field(const char *json, const char *key) {
+    long long num = 0;
+    if (json_number_field(json, key, &num)) return (int64_t)num;
+    char *s = extract_json_string(json, key);
+    if (!s) return 0;
+    int Y, M, D, h = 0, mi = 0, sec = 0, used = 0;
+    int64_t out = 0;
+    if (sscanf(s, "%4d-%2d-%2d%n", &Y, &M, &D, &used) == 3 &&
+        M >= 1 && M <= 12 && D >= 1 && D <= 31) {
+        const char *t = s + used;
+        if (*t == 'T' || *t == ' ') {
+            int u2 = 0;
+            if (sscanf(t + 1, "%2d:%2d:%2d%n", &h, &mi, &sec, &u2) == 3) t += 1 + u2;
+        }
+        while (*t == '.' || isdigit((unsigned char)*t)) t++;
+        int64_t off = 0;
+        if (*t == '+' || *t == '-') {
+            int oh = 0, om = 0;
+            if (sscanf(t + 1, "%2d:%2d", &oh, &om) >= 1)
+                off = (*t == '+' ? 1 : -1) * (int64_t)(oh * 3600 + om * 60);
+        }
+        out = days_from_civil(Y, M, D) * 86400 + h * 3600 + mi * 60 + sec - off;
+    }
+    free(s);
+    return out;
+}
+
+// Print a GET /jobs body for `un jobs`: raw JSON with json_output, else a
+// table (or "No jobs found" for an empty list). Returns 0 on success, 1 when
+// the body holds no job list (reported on stderr, never as "No jobs found").
+int print_jobs_list(const char *body, int json_output) {
+    const char *arr = body ? find_jobs_array(body) : NULL;
+    if (json_output) {
+        const char *b = body ? body : "";
+        size_t n = strlen(b);
+        fputs(b, stdout);
+        if (n == 0 || b[n - 1] != '\n') putchar('\n');
+        return arr ? 0 : 1;
+    }
+    if (!arr) {
+        fprintf(stderr, "Error: Unexpected /jobs response: %s\n", body ? body : "(empty)");
+        return 1;
+    }
+    if (count_jobs_in_response(body) <= 0) {
+        printf("No jobs found\n");
+        return 0;
+    }
+    printf("%-38s %-12s %-14s %s\n", "JOB ID", "STATUS", "LANGUAGE", "CREATED");
+    printf("%-38s %-12s %-14s %s\n", "------", "------", "--------", "-------");
+    const char *cursor = arr;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') {
+            char *jid = extract_json_string(elem, "job_id");
+            if (!jid) jid = extract_json_string(elem, "id");
+            char *jstatus = extract_json_string(elem, "status");
+            char *jlang = extract_json_string(elem, "language");
+            char *created = extract_json_string(elem, "created_at");
+            if (created) {
+                printf("%-38s %-12s %-14s %s\n", jid ? jid : "?",
+                       jstatus ? jstatus : "?", jlang ? jlang : "?", created);
+            } else {
+                printf("%-38s %-12s %-14s %lld\n", jid ? jid : "?",
+                       jstatus ? jstatus : "?", jlang ? jlang : "?",
+                       (long long)json_time_field(elem, "created_at"));
+            }
+            free(jid);
+            free(jstatus);
+            free(jlang);
+            free(created);
+        }
+        free(elem);
+    }
+    return 0;
+}
+
 // A path segment (service id or name) safe to splice into both the request
 // URL and the signed path: no '/', '?', '#', '%', whitespace or control chars,
 // so what we sign is exactly what the server routes.
@@ -10609,6 +10725,50 @@ int unsandbox_cancel_job(
     return 0;
 }
 
+// Parse a GET /jobs body into a job list. Accepts the bare array the API
+// returns ([...]) and the legacy {"jobs": [...]} wrapper. An empty array
+// yields count 0; a body with no job list is an error (NULL + last_error),
+// never a silent empty list.
+unsandbox_job_list_t *parse_job_list_json(const char *json) {
+    const char *arr = json ? find_jobs_array(json) : NULL;
+    if (!arr) {
+        set_last_error("Unexpected /jobs response: no job list");
+        return NULL;
+    }
+    unsandbox_job_list_t *list = calloc(1, sizeof(unsandbox_job_list_t));
+    if (!list) {
+        set_last_error("Out of memory");
+        return NULL;
+    }
+    int count = count_jobs_in_response(json);
+    if (count <= 0) return list;
+
+    list->jobs = calloc((size_t)count, sizeof(unsandbox_job_t));
+    if (!list->jobs) {
+        set_last_error("Out of memory");
+        free(list);
+        return NULL;
+    }
+
+    const char *cursor = arr;
+    char *elem;
+    while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') {
+            // Fields come from this element only, never a later job's.
+            unsandbox_job_t *j = &list->jobs[list->count++];
+            j->id = extract_json_string(elem, "job_id");
+            if (!j->id) j->id = extract_json_string(elem, "id");
+            j->language = extract_json_string(elem, "language");
+            j->status = extract_json_string(elem, "status");
+            j->created_at = json_time_field(elem, "created_at");
+            j->completed_at = json_time_field(elem, "completed_at");
+            j->error_message = extract_json_string(elem, "error");
+        }
+        free(elem);
+    }
+    return list;
+}
+
 unsandbox_job_list_t *unsandbox_list_jobs(
     const char *public_key, const char *secret_key) {
 
@@ -10659,43 +10819,7 @@ unsandbox_job_list_t *unsandbox_list_jobs(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "jobs");
-    unsandbox_job_list_t *list = calloc(1, sizeof(unsandbox_job_list_t));
-    if (!list) {
-        set_last_error("Out of memory");
-        free(response.data);
-        return NULL;
-    }
-
-    if (count > 0) {
-        list->jobs = calloc(count, sizeof(unsandbox_job_t));
-        if (!list->jobs) {
-            set_last_error("Out of memory");
-            free(list);
-            free(response.data);
-            return NULL;
-        }
-        list->count = count;
-
-        const char *jobs_start = strstr(response.data, "\"jobs\":[");
-        if (jobs_start) {
-            const char *pos = jobs_start + 8;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->jobs[i].id = extract_json_string(pos, "job_id");
-                list->jobs[i].language = extract_json_string(pos, "language");
-                list->jobs[i].status = extract_json_string(pos, "status");
-                list->jobs[i].created_at = extract_json_number(pos, "created_at");
-                list->jobs[i].completed_at = extract_json_number(pos, "completed_at");
-                list->jobs[i].error_message = extract_json_string(pos, "error");
-
-                pos = skip_json_object(pos);
-            }
-        }
-    }
-
+    unsandbox_job_list_t *list = parse_job_list_json(response.data);
     free(response.data);
     return list;
 }
@@ -13998,6 +14122,7 @@ int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "jobs") == 0) {
         const char *get_id = NULL;
         const char *cancel_id = NULL;
+        int json_output = 0;
 
         // Parse options
         for (int i = 2; i < argc; i++) {
@@ -14022,6 +14147,8 @@ int main(int argc, char *argv[]) {
                 cancel_id = argv[i];
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
                 // --list is default, no-op
+            } else if (strcmp(argv[i], "--json") == 0) {
+                json_output = 1;
             } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                 fprintf(stderr, "Usage: %s jobs [options]\n\n", argv[0]);
                 fprintf(stderr, "Commands:\n");
@@ -14029,6 +14156,7 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "  -l, --list         List all jobs\n");
                 fprintf(stderr, "  --get ID           Get job status and result\n");
                 fprintf(stderr, "  --cancel ID        Cancel a running job\n");
+                fprintf(stderr, "  --json             Print the raw JSON response (list)\n");
                 return 0;
             }
         }
@@ -14196,35 +14324,7 @@ int main(int argc, char *argv[]) {
                 free(resp.data);
                 ret = 1;
             } else {
-                int count = count_json_array_objects(resp.data, "jobs");
-                if (count <= 0) {
-                    printf("No jobs found\n");
-                } else {
-                    printf("%-38s %-12s %-14s %s\n", "JOB ID", "STATUS", "LANGUAGE", "CREATED");
-                    printf("%-38s %-12s %-14s %s\n", "------", "------", "--------", "-------");
-
-                    const char *jobs_start = strstr(resp.data, "\"jobs\":[");
-                    if (jobs_start) {
-                        const char *pos = jobs_start + 8;
-                        for (int i = 0; i < count && pos; i++) {
-                            pos = strchr(pos, '{');
-                            if (!pos) break;
-                            char *jid = extract_json_string(pos, "job_id");
-                            char *jstatus = extract_json_string(pos, "status");
-                            char *jlang = extract_json_string(pos, "language");
-                            int64_t created = extract_json_number(pos, "created_at");
-                            printf("%-38s %-12s %-14s %ld\n",
-                                jid ? jid : "?",
-                                jstatus ? jstatus : "?",
-                                jlang ? jlang : "?",
-                                (long)created);
-                            free(jid);
-                            free(jstatus);
-                            free(jlang);
-                            pos = skip_json_object(pos);
-                        }
-                    }
-                }
+                if (print_jobs_list(resp.data, json_output) != 0) ret = 1;
                 free(resp.data);
             }
         }
