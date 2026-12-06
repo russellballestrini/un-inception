@@ -122,9 +122,21 @@ pub enum UnsandboxError {
     #[error("HTTP request failed: {0}")]
     HttpError(#[from] reqwest::Error),
 
-    /// API returned an error response
-    #[error("API error (HTTP {status}): {message}")]
-    ApiError { status: u16, message: String },
+    /// API returned an error response.
+    ///
+    /// `message` is our API's human-readable `message` (fallback `error`, then
+    /// raw body / HTTP status text). `body` keeps our raw response body.
+    /// `upgrade_url` is set when our API offers a credit top-up link
+    /// (`buy_credit_url`, `fund.card_url`, `topup_url`); `retry_after` holds
+    /// seconds from a `Retry-After` header or `retry_after_s` body field.
+    #[error("{}", format_api_error(.status, .message, .upgrade_url, .retry_after))]
+    ApiError {
+        status: u16,
+        message: String,
+        body: String,
+        upgrade_url: Option<String>,
+        retry_after: Option<u64>,
+    },
 
     /// JSON serialization/deserialization failed
     #[error("JSON error: {0}")]
@@ -153,6 +165,127 @@ pub enum UnsandboxError {
 
 /// Result type for unsandbox SDK operations
 pub type Result<T> = std::result::Result<T, UnsandboxError>;
+
+impl UnsandboxError {
+    /// HTTP status for API errors, None otherwise.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            UnsandboxError::ApiError { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Credit top-up URL offered by our API (402 / credit-related 403 / 429).
+    pub fn upgrade_url(&self) -> Option<&str> {
+        match self {
+            UnsandboxError::ApiError { upgrade_url, .. } => upgrade_url.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Seconds our API asked us to wait before retrying (mainly 429).
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            UnsandboxError::ApiError { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    /// True for 402, or a 403 that signals missing credit / payment.
+    pub fn is_payment_required(&self) -> bool {
+        match self {
+            UnsandboxError::ApiError { status: 402, .. } => true,
+            UnsandboxError::ApiError { status: 403, body, upgrade_url, .. } => {
+                upgrade_url.is_some() || body_mentions_credit(body)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Render an API error with optional top-up / retry hint lines.
+fn format_api_error(status: &u16, message: &str, upgrade_url: &Option<String>, retry_after: &Option<u64>) -> String {
+    let (status, retry_after) = (*status, *retry_after);
+    let mut out = format!("API error (HTTP {}): {}", status, message);
+    if let Some(url) = upgrade_url {
+        out.push_str(&format!("\nTop up credit: {}", url));
+    }
+    if status == 429 {
+        if let Some(secs) = retry_after {
+            out.push_str(&format!("\nRetry after {}s", secs));
+        }
+    }
+    out
+}
+
+/// Does an error body's `error` / `code` / `message` mention credit or payment?
+fn body_mentions_credit(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return false };
+    ["error", "code", "message"].iter().any(|k| {
+        v.get(*k).and_then(|x| x.as_str()).map_or(false, |t| {
+            let t = t.to_lowercase();
+            t.contains("credit") || t.contains("payment") || t.contains("insufficient")
+        })
+    })
+}
+
+/// Parse a `Retry-After` header given in seconds.
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Build an ApiError from status, raw body, and optional Retry-After header.
+fn api_error(status: u16, body: String, retry_after_hdr: Option<u64>) -> UnsandboxError {
+    let json = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let field = |v: &serde_json::Value, k: &str| -> Option<String> {
+        v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(String::from)
+    };
+    let message = json
+        .as_ref()
+        .and_then(|v| field(v, "message").or_else(|| field(v, "error")))
+        .unwrap_or_else(|| {
+            let t = body.trim();
+            if t.is_empty() || json.is_some() {
+                reqwest::StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|c| c.canonical_reason())
+                    .unwrap_or("request failed")
+                    .to_string()
+            } else {
+                t.to_string()
+            }
+        });
+    let upgrade_url = json.as_ref().and_then(|v| {
+        field(v, "buy_credit_url")
+            .or_else(|| v.get("fund").and_then(|f| field(f, "card_url")))
+            .or_else(|| field(v, "topup_url"))
+    });
+    let retry_after = retry_after_hdr.or_else(|| {
+        json.as_ref().and_then(|v| {
+            let r = v.get("retry_after_s")?;
+            r.as_u64()
+                .or_else(|| r.as_f64().filter(|f| *f >= 0.0).map(|f| f.ceil() as u64))
+                .or_else(|| r.as_str().and_then(|t| t.trim().parse().ok()))
+        })
+    });
+    UnsandboxError::ApiError { status, message, body, upgrade_url, retry_after }
+}
+
+/// Max consecutive 429 responses tolerated by polling loops before giving up.
+const MAX_RATE_LIMIT_RETRIES: u32 = 10;
+
+/// Seconds to wait after a 429: Retry-After / retry_after_s, else
+/// exponential backoff from 2s; always capped at 60s.
+fn rate_limit_delay(err: &UnsandboxError, attempt: u32) -> u64 {
+    let backoff = 2u64.saturating_mul(1u64 << attempt.min(5));
+    err.retry_after().unwrap_or(backoff).clamp(1, 60)
+}
 
 // =============================================================================
 // Credentials
@@ -560,35 +693,33 @@ struct EnvExportResponse {
 
 /// Language extension mapping
 fn get_language_map() -> HashMap<&'static str, &'static str> {
+    // Mirrors detect_language_from_extension in clients/c/src/un.c (case-sensitive).
     [
         ("py", "python"),
-        ("js", "javascript"),
+        ("js", "javascript"), ("mjs", "javascript"), ("cjs", "javascript"),
         ("ts", "typescript"),
         ("rb", "ruby"),
         ("php", "php"),
-        ("pl", "perl"),
-        ("sh", "bash"),
-        ("r", "r"),
+        ("pl", "perl"), ("pm", "perl"),
+        ("raku", "raku"), ("rakumod", "raku"), ("p6", "raku"), ("pl6", "raku"),
+        ("sh", "bash"), ("bash", "bash"),
+        ("r", "r"), ("R", "r"),
         ("lua", "lua"),
         ("go", "go"),
         ("rs", "rust"),
         ("c", "c"),
-        ("cpp", "cpp"),
-        ("cc", "cpp"),
-        ("cxx", "cpp"),
+        ("cpp", "cpp"), ("cc", "cpp"), ("cxx", "cpp"),
         ("java", "java"),
-        ("kt", "kotlin"),
+        ("kt", "kotlin"), ("kts", "kotlin"),
         ("m", "objc"),
         ("cs", "csharp"),
-        ("fs", "fsharp"),
+        ("fs", "fsharp"), ("fsx", "fsharp"),
         ("hs", "haskell"),
         ("ml", "ocaml"),
         ("clj", "clojure"),
-        ("scm", "scheme"),
-        ("ss", "scheme"),
+        ("scm", "scheme"), ("ss", "scheme"),
         ("erl", "erlang"),
-        ("ex", "elixir"),
-        ("exs", "elixir"),
+        ("ex", "elixir"), ("exs", "elixir"),
         ("jl", "julia"),
         ("d", "d"),
         ("nim", "nim"),
@@ -597,18 +728,16 @@ fn get_language_map() -> HashMap<&'static str, &'static str> {
         ("cr", "crystal"),
         ("dart", "dart"),
         ("groovy", "groovy"),
-        ("f90", "fortran"),
-        ("f95", "fortran"),
-        ("lisp", "commonlisp"),
-        ("lsp", "commonlisp"),
-        ("cob", "cobol"),
+        ("f", "fortran"), ("f90", "fortran"), ("f95", "fortran"),
+        ("f03", "fortran"), ("f08", "fortran"),
+        ("lisp", "commonlisp"), ("cl", "commonlisp"),
+        ("lsp", "lumbda"),
+        ("cob", "cobol"), ("cbl", "cobol"),
         ("tcl", "tcl"),
-        ("raku", "raku"),
-        ("pro", "prolog"),
-        ("p", "prolog"),
-        ("4th", "forth"),
-        ("forth", "forth"),
-        ("fth", "forth"),
+        ("awk", "awk"),
+        ("pro", "prolog"), ("p", "prolog"),
+        ("4th", "forth"), ("forth", "forth"), ("fth", "forth"),
+        ("ps1", "powershell"),
     ]
     .into_iter()
     .collect()
@@ -635,11 +764,10 @@ fn get_language_map() -> HashMap<&'static str, &'static str> {
 /// ```
 pub fn detect_language(filename: &str) -> Option<&'static str> {
     let ext = filename.rsplit('.').next()?;
-    if ext == filename {
-        return None; // No extension found
+    if ext == filename || ext.contains('/') {
+        return None; // No extension (a dot in a directory name is not one)
     }
-    let ext_lower = ext.to_lowercase();
-    get_language_map().get(ext_lower.as_str()).copied()
+    get_language_map().get(ext).copied()
 }
 
 // =============================================================================
@@ -919,7 +1047,7 @@ async fn make_request<T: for<'de> Deserialize<'de>>(
     creds: &Credentials,
     body: Option<&impl Serialize>,
 ) -> Result<T> {
-    let client = Client::builder()
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;
 
@@ -955,13 +1083,11 @@ async fn make_request<T: for<'de> Deserialize<'de>>(
 
     let response = request.send().await?;
     let status = response.status().as_u16();
+    let retry_hdr = retry_after_header(response.headers());
     let response_text = response.text().await?;
 
     if status < 200 || status >= 300 {
-        return Err(UnsandboxError::ApiError {
-            status,
-            message: response_text,
-        });
+        return Err(api_error(status, response_text, retry_hdr));
     }
 
     let result: T = serde_json::from_str(&response_text)?;
@@ -984,7 +1110,8 @@ async fn load_languages_cache() -> Option<Vec<String>> {
     let cache: LanguagesCache = serde_json::from_str(&content).ok()?;
 
     let now = get_timestamp();
-    if now - cache.timestamp < LANGUAGES_CACHE_TTL {
+    // checked_sub: a future (clock-skewed) cache timestamp counts as stale
+    if now.checked_sub(cache.timestamp).map_or(false, |age| age < LANGUAGES_CACHE_TTL) {
         Some(cache.languages)
     } else {
         None
@@ -1174,6 +1301,7 @@ pub async fn wait_for_job(
     let timeout_secs = timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
     let start = std::time::Instant::now();
     let mut poll_count = 0;
+    let mut rate_limited: u32 = 0;
 
     loop {
         // Check timeout
@@ -1186,7 +1314,22 @@ pub async fn wait_for_job(
         sleep(Duration::from_millis(POLL_DELAYS_MS[delay_idx])).await;
         poll_count += 1;
 
-        let status = get_job(job_id, creds).await?;
+        let status = match get_job(job_id, creds).await {
+            Ok(s) => {
+                rate_limited = 0;
+                s
+            }
+            Err(e) if e.status() == Some(429) => {
+                // Rate limited: honour Retry-After, bounded consecutive retries
+                rate_limited += 1;
+                if rate_limited > MAX_RATE_LIMIT_RETRIES {
+                    return Err(e);
+                }
+                sleep(Duration::from_secs(rate_limit_delay(&e, rate_limited - 1))).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
         match status.status.as_str() {
             "completed" | "failed" | "timeout" | "cancelled" => {
@@ -1910,7 +2053,7 @@ pub async fn set_service_env(
         .join("\n");
 
     // Use PUT with text/plain content type
-    let client = Client::builder()
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;
 
@@ -1931,11 +2074,9 @@ pub async fn set_service_env(
 
     let status = response.status().as_u16();
     if status < 200 || status >= 300 {
+        let retry_hdr = retry_after_header(response.headers());
         let response_text = response.text().await?;
-        return Err(UnsandboxError::ApiError {
-            status,
-            message: response_text,
-        });
+        return Err(api_error(status, response_text, retry_hdr));
     }
 
     Ok(())
@@ -2210,7 +2351,7 @@ pub async fn keys_self(creds: &Credentials) -> Result<serde_json::Value> {
 pub async fn create_invoice(amount_usd: f64, payment_method: &str, public_key: Option<&str>) -> Result<serde_json::Value> {
     let method = validate_invoice(amount_usd, payment_method, public_key)?;
     let body = invoice_body(amount_usd, &method, public_key);
-    let client = Client::builder().timeout(Duration::from_secs(120)).build()?;
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()?;
     let response = client
         .post(format!("{}/api/invoices", portal_base()))
         .header("Content-Type", "application/json")
@@ -2218,9 +2359,10 @@ pub async fn create_invoice(amount_usd: f64, payment_method: &str, public_key: O
         .body(serde_json::to_string(&body)?)
         .send().await?;
     let status = response.status().as_u16();
+    let retry_hdr = retry_after_header(response.headers());
     let text = response.text().await?;
     if !(200..300).contains(&status) {
-        return Err(UnsandboxError::ApiError { status, message: text });
+        return Err(api_error(status, text, retry_hdr));
     }
     Ok(serde_json::from_str(&text)?)
 }
@@ -2249,7 +2391,7 @@ pub async fn create_invoice(amount_usd: f64, payment_method: &str, public_key: O
 /// ```
 pub async fn validate_keys(creds: &Credentials) -> Result<KeysValid> {
     // Note: This endpoint is on the portal, not the API
-    let client = Client::builder()
+    let client = Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
 
@@ -2271,13 +2413,11 @@ pub async fn validate_keys(creds: &Credentials) -> Result<KeysValid> {
         .await?;
 
     let status = response.status().as_u16();
+    let retry_hdr = retry_after_header(response.headers());
     let response_text = response.text().await?;
 
     if status < 200 || status >= 300 {
-        return Err(UnsandboxError::ApiError {
-            status,
-            message: response_text,
-        });
+        return Err(api_error(status, response_text, retry_hdr));
     }
 
     let result: KeysValid = serde_json::from_str(&response_text)?;
@@ -3758,6 +3898,55 @@ mod tests {
         assert_eq!(detect_language("Makefile"), None);
         assert_eq!(detect_language("unknown"), None);
         assert_eq!(detect_language("file.unknown_ext"), None);
+    }
+
+    #[test]
+    fn test_detect_language_matches_c_table() {
+        assert_eq!(detect_language("a.mjs"), Some("javascript"));
+        assert_eq!(detect_language("a.cjs"), Some("javascript"));
+        assert_eq!(detect_language("a.pm"), Some("perl"));
+        assert_eq!(detect_language("a.rakumod"), Some("raku"));
+        assert_eq!(detect_language("a.p6"), Some("raku"));
+        assert_eq!(detect_language("a.pl6"), Some("raku"));
+        assert_eq!(detect_language("a.bash"), Some("bash"));
+        assert_eq!(detect_language("a.R"), Some("r"));
+        assert_eq!(detect_language("a.kts"), Some("kotlin"));
+        assert_eq!(detect_language("a.fsx"), Some("fsharp"));
+        assert_eq!(detect_language("a.f"), Some("fortran"));
+        assert_eq!(detect_language("a.f03"), Some("fortran"));
+        assert_eq!(detect_language("a.f08"), Some("fortran"));
+        assert_eq!(detect_language("a.cl"), Some("commonlisp"));
+        assert_eq!(detect_language("a.lsp"), Some("lumbda"));
+        assert_eq!(detect_language("a.cbl"), Some("cobol"));
+        assert_eq!(detect_language("a.awk"), Some("awk"));
+        assert_eq!(detect_language("a.ps1"), Some("powershell"));
+        assert_eq!(detect_language("pkg.d/run"), None);
+    }
+
+    #[test]
+    fn test_api_error_parses_upgrade_hint() {
+        let body = r#"{"error":"insufficient_credit","message":"Out of credit","fund":{"card_url":"https://x/fund"}}"#;
+        let e = api_error(402, body.to_string(), None);
+        assert_eq!(e.status(), Some(402));
+        assert_eq!(e.upgrade_url(), Some("https://x/fund"));
+        assert!(e.is_payment_required());
+        let text = e.to_string();
+        assert!(text.contains("Out of credit"));
+        assert!(text.contains("Top up credit: https://x/fund"));
+
+        let e = api_error(403, r#"{"error":"insufficient credit"}"#.to_string(), None);
+        assert!(e.is_payment_required());
+        let e = api_error(403, r#"{"error":"forbidden"}"#.to_string(), None);
+        assert!(!e.is_payment_required());
+
+        let e = api_error(429, r#"{"error":"rate_limited","retry_after_s":7}"#.to_string(), None);
+        assert_eq!(e.retry_after(), Some(7));
+        assert!(e.to_string().contains("Retry after 7s"));
+        let e = api_error(429, String::new(), Some(3));
+        assert_eq!(e.retry_after(), Some(3));
+        assert_eq!(rate_limit_delay(&e, 0), 3);
+        let e = api_error(429, r#"{"retry_after_s":999}"#.to_string(), None);
+        assert_eq!(rate_limit_delay(&e, 0), 60);
     }
 
     #[test]

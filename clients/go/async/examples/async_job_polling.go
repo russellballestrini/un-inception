@@ -15,51 +15,101 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /*
-Async Job Polling example - standalone version
+Async Job Polling example - async Go SDK
 
-This example demonstrates the async job polling pattern:
-1. Submit a job (returns immediately with job ID)
-2. Poll for completion
-3. Retrieve results
+Demonstrates our async job pattern against our real API:
+1. Submit a job with ExecuteAsync (returns a job ID)
+2. Poll with GetJob until a terminal status
+3. Print our result
 
-To run:
-    go run async_job_polling.go
+WaitForJob does steps 2-3 for you (with backoff and bounded 429 retry);
+this example polls by hand to show each status transition.
 
-Expected output:
-    Submitting async job...
-    Job submitted with ID: job-example-123
-    Polling for completion...
-    Poll 1: status=queued
-    Poll 2: status=running
-    Poll 3: status=completed
-    Job completed!
-    Status: completed
-    Output: Calculation result: 55
+Credentials resolve from UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY or
+~/.unsandbox/accounts.csv. Exits 1 on any error.
+
+To run (from clients/go/async/examples):
+
+	go run async_job_polling.go
+
+Expected output (job ID and poll count vary):
+
+	Submitting async job...
+	Job submitted with ID: <job id>
+	Polling for completion...
+	Poll 1: status=running
+	Poll 2: status=completed
+	Job completed!
+	Status: completed
+	Output: Calculation result: 55
 */
 package main
 
 import (
 	"fmt"
+	"os"
 	"time"
+
+	un_async "github.com/unsandbox/un-go-async/src"
 )
 
+const code = `
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+print(f"Calculation result: {fib(10)}")
+`
+
+func fail(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "Error: "+format+"\n", args...)
+	os.Exit(1)
+}
+
 func main() {
-	fmt.Println("Submitting async job...")
-
-	// Simulate job submission
-	jobID := "job-example-123"
-	fmt.Printf("Job submitted with ID: %s\n", jobID)
-
-	// Simulate polling
-	fmt.Println("Polling for completion...")
-	statuses := []string{"queued", "running", "completed"}
-	for i, status := range statuses {
-		time.Sleep(100 * time.Millisecond)
-		fmt.Printf("Poll %d: status=%s\n", i+1, status)
+	creds, err := un_async.ResolveCredentials("", "")
+	if err != nil {
+		fail("%v", err)
 	}
 
-	// Simulate result
+	fmt.Println("Submitting async job...")
+	submitted := <-un_async.ExecuteAsync(creds, "python", code)
+	if submitted.Err != nil {
+		fail("%v", submitted.Err)
+	}
+	fmt.Printf("Job submitted with ID: %s\n", submitted.JobID)
+
+	fmt.Println("Polling for completion...")
+	deadline := time.Now().Add(5 * time.Minute)
+	var job map[string]interface{}
+	for poll := 1; ; poll++ {
+		if time.Now().After(deadline) {
+			fail("timed out waiting for job %s", submitted.JobID)
+		}
+		time.Sleep(500 * time.Millisecond)
+
+		res := <-un_async.GetJob(creds, submitted.JobID)
+		if res.Err != nil {
+			fail("%v", res.Err)
+		}
+		status, _ := res.Data["status"].(string)
+		fmt.Printf("Poll %d: status=%s\n", poll, status)
+		if status == "completed" || status == "failed" || status == "timeout" || status == "cancelled" {
+			job = res.Data
+			break
+		}
+	}
+
+	status, _ := job["status"].(string)
 	fmt.Println("Job completed!")
-	fmt.Println("Status: completed")
-	fmt.Println("Output: Calculation result: 55")
+	fmt.Printf("Status: %s\n", status)
+	stdout, _ := job["stdout"].(string)
+	if stdout == "" {
+		// Some job payloads nest output under "result"
+		if r, ok := job["result"].(map[string]interface{}); ok {
+			stdout, _ = r["stdout"].(string)
+		}
+	}
+	fmt.Printf("Output: %s", stdout)
+	if status != "completed" {
+		fail("job finished with status %s", status)
+	}
 }

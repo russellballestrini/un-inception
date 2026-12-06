@@ -1,47 +1,61 @@
 // PUBLIC DOMAIN - NO LICENSE, NO WARRANTY
 //
-// Fibonacci example - standalone version
+// Fibonacci example - real API call via our un-sync crate
 //
-// This example demonstrates executing a recursive algorithm.
-// Shows how to run complex computations (simulated).
+// Runs a recursive Fibonacci program on unsandbox.com and checks results.
+// Credentials resolve through our SDK's 4-tier lookup. Keys are never printed.
 //
 // To run:
-//     rustc fibonacci.rs && ./fibonacci
+//     cargo run --example fibonacci
 //
 // Expected output:
 //     Executing Fibonacci code...
 //     Result status: completed
 //     Output:
 //     fib(0) = 0
-//     fib(1) = 1
-//     fib(2) = 1
-//     fib(3) = 2
-//     fib(4) = 3
-//     fib(5) = 5
-//     fib(6) = 8
-//     fib(7) = 13
-//     fib(8) = 21
-//     fib(9) = 34
+//     ...
 //     fib(10) = 55
-//     Execution time: 150ms
+//     Execution time: <N>ms
 
-fn fib(n: u32) -> u32 {
-    if n <= 1 {
-        n
-    } else {
-        fib(n - 1) + fib(n - 2)
-    }
-}
+use std::process::exit;
+
+const CODE: &str = r#"
+def fib(n):
+    return n if n <= 1 else fib(n - 1) + fib(n - 2)
+
+for i in range(11):
+    print(f"fib({i}) = {fib(i)}")
+"#;
 
 fn main() {
-    // Execute the fibonacci calculation (simulated API call)
+    let creds = match un::resolve_credentials(None, None, None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            exit(1);
+        }
+    };
+
     println!("Executing Fibonacci code...");
-    println!("Result status: completed");
+    let result = match un::execute_code("python", CODE, &creds) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            exit(1);
+        }
+    };
+
+    println!("Result status: {}", result.status);
     println!("Output:");
+    print!("{}", result.output);
+    println!("Execution time: {}ms", result.execution_time_ms);
 
-    for i in 0..=10 {
-        println!("fib({}) = {}", i, fib(i));
+    if result.status != "completed" || result.exit_code != 0 {
+        eprintln!("Error: execution did not complete (exit code {})", result.exit_code);
+        exit(1);
     }
-
-    println!("Execution time: 150ms");
+    if !result.output.contains("fib(10) = 55") {
+        eprintln!("Error: expected 'fib(10) = 55' in output");
+        exit(1);
+    }
 }

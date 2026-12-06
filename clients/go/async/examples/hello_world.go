@@ -15,63 +15,60 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /*
-Hello World example - standalone version
+Hello World example - async Go SDK
 
-This example demonstrates the async execution pattern with Go.
-Shows goroutines and channels for non-blocking operations.
+Executes Python code through our async SDK: ExecuteCode returns a channel
+immediately and our result arrives once our API responds.
 
-To run:
-    go run hello_world.go
+Credentials resolve from UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY or
+~/.unsandbox/accounts.csv. Exits 1 on any error.
+
+To run (from clients/go/async/examples):
+
+	go run hello_world.go
 
 Expected output:
-    Executing code asynchronously...
-    Waiting for result on channel...
-    Result status: completed
-    Output: Hello from async unsandbox!
+
+	Executing code asynchronously...
+	Waiting for result on channel...
+	Output: Hello from async unsandbox!
 */
 package main
 
 import (
 	"fmt"
+	"os"
+
+	un_async "github.com/unsandbox/un-go-async/src"
 )
 
-// Simulated result type
-type Result struct {
-	Status string
-	Stdout string
-	Stderr string
-}
-
-// Simulated async execution using goroutine and channel
-func executeAsync(language, code string) <-chan Result {
-	resultChan := make(chan Result, 1)
-
-	go func() {
-		// In real SDK, this would call the API
-		// Here we simulate the expected response
-		resultChan <- Result{
-			Status: "completed",
-			Stdout: "Hello from async unsandbox!\n",
-			Stderr: "",
-		}
-	}()
-
-	return resultChan
-}
-
 func main() {
+	creds, err := un_async.ResolveCredentials("", "")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
 	code := `print("Hello from async unsandbox!")`
 
 	fmt.Println("Executing code asynchronously...")
-	resultChan := executeAsync("python", code)
+	resultChan := un_async.ExecuteCode(creds, "python", code)
 
 	fmt.Println("Waiting for result on channel...")
 	result := <-resultChan
+	if result.Err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", result.Err)
+		os.Exit(1)
+	}
 
-	if result.Status == "completed" {
-		fmt.Printf("Result status: %s\n", result.Status)
-		fmt.Printf("Output: %s", result.Stdout)
-	} else {
-		fmt.Printf("Execution failed with status: %s\n", result.Status)
+	stdout, _ := result.Data["stdout"].(string)
+	stderr, _ := result.Data["stderr"].(string)
+	fmt.Printf("Output: %s", stdout)
+	if stderr != "" {
+		fmt.Fprintf(os.Stderr, "Stderr: %s", stderr)
+	}
+	if exitCode, ok := result.Data["exit_code"].(float64); ok && exitCode != 0 {
+		fmt.Fprintf(os.Stderr, "Error: exit code %d\n", int(exitCode))
+		os.Exit(1)
 	}
 }

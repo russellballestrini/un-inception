@@ -55,17 +55,119 @@ class CredentialsException extends \Exception {}
 
 /**
  * Exception thrown when an API request fails.
+ *
+ * Carries HTTP status, API message, upgrade (top-up) URL and retry hint so
+ * callers can react to 402/403 credit errors and 429 rate limits.
  */
 class ApiException extends \Exception {
     private ?array $response;
+    private int $status = 0;
+    private ?string $upgradeUrl = null;
+    private ?int $retryAfter = null;
 
-    public function __construct(string $message, int $code = 0, ?array $response = null, ?\Throwable $previous = null) {
+    private const STATUS_TEXT = [
+        400 => 'Bad Request', 401 => 'Unauthorized', 402 => 'Payment Required',
+        403 => 'Forbidden', 404 => 'Not Found', 405 => 'Method Not Allowed',
+        408 => 'Request Timeout', 409 => 'Conflict', 413 => 'Payload Too Large',
+        422 => 'Unprocessable Entity', 428 => 'Precondition Required',
+        429 => 'Too Many Requests', 500 => 'Internal Server Error',
+        502 => 'Bad Gateway', 503 => 'Service Unavailable', 504 => 'Gateway Timeout',
+    ];
+
+    public function __construct(string $message, int $code = 0, ?array $response = null, ?\Throwable $previous = null, ?string $upgradeUrl = null, ?int $retryAfter = null) {
         parent::__construct($message, $code, $previous);
         $this->response = $response;
+        $this->status = $code;
+        $this->upgradeUrl = $upgradeUrl ?? ($response !== null ? self::extractUpgradeUrl($response) : null);
+        $this->retryAfter = $retryAfter ?? ($response !== null ? self::extractRetryAfter($response) : null);
+    }
+
+    /**
+     * Build an exception from an HTTP error response (body need not be JSON).
+     */
+    public static function fromHttp(int $status, string $body, ?int $retryAfterHeader = null): ApiException {
+        $decoded = trim($body) === '' ? null : json_decode($body, true);
+        $data = is_array($decoded) ? $decoded : null;
+        $message = null;
+        if ($data !== null) {
+            foreach (['message', 'error'] as $k) {
+                if (isset($data[$k]) && is_string($data[$k]) && $data[$k] !== '') {
+                    $message = $data[$k];
+                    break;
+                }
+            }
+        }
+        if ($message === null) {
+            $message = 'HTTP ' . $status . (isset(self::STATUS_TEXT[$status]) ? ' ' . self::STATUS_TEXT[$status] : '');
+        }
+        return new ApiException($message, $status, $data, null, null, $retryAfterHeader);
+    }
+
+    /** First of buy_credit_url, fund.card_url, topup_url. */
+    public static function extractUpgradeUrl(?array $r): ?string {
+        if ($r === null) return null;
+        if (isset($r['buy_credit_url']) && is_string($r['buy_credit_url']) && $r['buy_credit_url'] !== '') return $r['buy_credit_url'];
+        if (isset($r['fund']) && is_array($r['fund']) && isset($r['fund']['card_url']) && is_string($r['fund']['card_url']) && $r['fund']['card_url'] !== '') return $r['fund']['card_url'];
+        if (isset($r['topup_url']) && is_string($r['topup_url']) && $r['topup_url'] !== '') return $r['topup_url'];
+        return null;
+    }
+
+    public static function extractRetryAfter(?array $r): ?int {
+        if ($r === null || !isset($r['retry_after_s']) || !is_numeric($r['retry_after_s'])) return null;
+        return max(0, (int)ceil((float)$r['retry_after_s']));
+    }
+
+    /** True when a body looks like a credit/payment failure. */
+    public static function bodyIsCreditRelated(?array $r): bool {
+        if ($r === null) return false;
+        if (self::extractUpgradeUrl($r) !== null) return true;
+        foreach (['error', 'code', 'message'] as $k) {
+            if (isset($r[$k]) && is_string($r[$k])) {
+                $v = strtolower($r[$k]);
+                if (strpos($v, 'credit') !== false || strpos($v, 'payment') !== false || strpos($v, 'insufficient') !== false) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public function getResponse(): ?array {
         return $this->response;
+    }
+
+    public function getStatus(): int {
+        return $this->status;
+    }
+
+    public function getUpgradeUrl(): ?string {
+        return $this->upgradeUrl;
+    }
+
+    public function getRetryAfter(): ?int {
+        return $this->retryAfter;
+    }
+
+    public function isCreditRequired(): bool {
+        return $this->status === 402 || ($this->status === 403 && self::bodyIsCreditRelated($this->response));
+    }
+
+    public function isRateLimited(): bool {
+        return $this->status === 429;
+    }
+
+    /**
+     * Hint lines for CLI stderr (upgrade link / retry hint), empty when none apply.
+     */
+    public function hintLines(): array {
+        $lines = [];
+        if (($this->isCreditRequired() || $this->isRateLimited()) && $this->upgradeUrl !== null) {
+            $lines[] = 'Top up credit: ' . $this->upgradeUrl;
+        }
+        if ($this->isRateLimited() && $this->retryAfter !== null) {
+            $lines[] = 'Retry after ' . $this->retryAfter . 's';
+        }
+        return $lines;
     }
 }
 
@@ -82,40 +184,38 @@ class Unsandbox {
     public const OS_CHOICES = ['linux', 'freebsd'];
     private const LANGUAGES_CACHE_TTL = 3600; // 1 hour
     private const POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000];
+    /** Max consecutive HTTP 429 responses tolerated while polling */
+    private const MAX_RATE_LIMIT_RETRIES = 10;
 
     /**
      * Language detection mapping (file extension -> language)
      */
     private const LANGUAGE_MAP = [
         'py' => 'python',
-        'js' => 'javascript',
+        'js' => 'javascript', 'mjs' => 'javascript', 'cjs' => 'javascript',
         'ts' => 'typescript',
         'rb' => 'ruby',
         'php' => 'php',
-        'pl' => 'perl',
-        'sh' => 'bash',
-        'r' => 'r',
-        'R' => 'r',
+        'pl' => 'perl', 'pm' => 'perl',
+        'raku' => 'raku', 'rakumod' => 'raku', 'p6' => 'raku', 'pl6' => 'raku',
+        'sh' => 'bash', 'bash' => 'bash',
+        'r' => 'r', // extensions are lowercased before lookup, so .R matches too
         'lua' => 'lua',
         'go' => 'go',
         'rs' => 'rust',
         'c' => 'c',
-        'cpp' => 'cpp',
-        'cc' => 'cpp',
-        'cxx' => 'cpp',
+        'cpp' => 'cpp', 'cc' => 'cpp', 'cxx' => 'cpp',
         'java' => 'java',
-        'kt' => 'kotlin',
+        'kt' => 'kotlin', 'kts' => 'kotlin',
         'm' => 'objc',
         'cs' => 'csharp',
-        'fs' => 'fsharp',
+        'fs' => 'fsharp', 'fsx' => 'fsharp',
         'hs' => 'haskell',
         'ml' => 'ocaml',
         'clj' => 'clojure',
-        'scm' => 'scheme',
-        'ss' => 'scheme',
+        'scm' => 'scheme', 'ss' => 'scheme',
         'erl' => 'erlang',
-        'ex' => 'elixir',
-        'exs' => 'elixir',
+        'ex' => 'elixir', 'exs' => 'elixir',
         'jl' => 'julia',
         'd' => 'd',
         'nim' => 'nim',
@@ -124,18 +224,15 @@ class Unsandbox {
         'cr' => 'crystal',
         'dart' => 'dart',
         'groovy' => 'groovy',
-        'f90' => 'fortran',
-        'f95' => 'fortran',
-        'lisp' => 'commonlisp',
-        'lsp' => 'commonlisp',
-        'cob' => 'cobol',
+        'f' => 'fortran', 'f90' => 'fortran', 'f95' => 'fortran', 'f03' => 'fortran', 'f08' => 'fortran',
+        'lisp' => 'commonlisp', 'cl' => 'commonlisp',
+        'lsp' => 'lumbda',
+        'cob' => 'cobol', 'cbl' => 'cobol',
         'tcl' => 'tcl',
-        'raku' => 'raku',
-        'pro' => 'prolog',
-        'p' => 'prolog',
-        '4th' => 'forth',
-        'forth' => 'forth',
-        'fth' => 'forth',
+        'awk' => 'awk',
+        'pro' => 'prolog', 'p' => 'prolog',
+        '4th' => 'forth', 'forth' => 'forth', 'fth' => 'forth',
+        'ps1' => 'powershell',
     ];
 
     private ?string $defaultPublicKey = null;
@@ -280,6 +377,7 @@ class Unsandbox {
     public function waitForJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null, int $timeout = 3600): array {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         $pollCount = 0;
+        $rateLimited = 0;
         $startTime = time();
 
         while (true) {
@@ -293,7 +391,18 @@ class Unsandbox {
             usleep(self::POLL_DELAYS_MS[$delayIdx] * 1000);
             $pollCount++;
 
-            $response = $this->getJob($jobId, $publicKey, $secretKey);
+            try {
+                $response = $this->getJob($jobId, $publicKey, $secretKey);
+            } catch (ApiException $e) {
+                if (!$e->isRateLimited() || ++$rateLimited > self::MAX_RATE_LIMIT_RETRIES) {
+                    throw $e;
+                }
+                // 429: honor Retry-After / retry_after_s, else exponential backoff (cap 60s)
+                $wait = $e->getRetryAfter() ?? min(60, 2 ** $rateLimited);
+                sleep(max(1, min(60, $wait)));
+                continue;
+            }
+            $rateLimited = 0;
             $status = $response['status'] ?? null;
 
             if (in_array($status, ['completed', 'failed', 'timeout', 'cancelled'], true)) {
@@ -374,7 +483,7 @@ class Unsandbox {
         }
 
         $parts = explode('.', $filename);
-        $ext = end($parts);
+        $ext = strtolower((string)end($parts));
 
         return self::LANGUAGE_MAP[$ext] ?? null;
     }
@@ -1806,19 +1915,15 @@ class Unsandbox {
         curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
         curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json', 'Accept: application/json']);
         curl_setopt($ch, CURLOPT_TIMEOUT, 60);
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
 
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
         }
-        $decoded = json_decode($response, true);
         if ($httpCode < 200 || $httpCode >= 300) {
-            $errorMessage = (is_array($decoded) ? ($decoded['error'] ?? $decoded['message'] ?? null) : null) ?? "HTTP {$httpCode}";
-            throw new ApiException($errorMessage, $httpCode, is_array($decoded) ? $decoded : null);
+            throw ApiException::fromHttp((int)$httpCode, (string)$response, $retryAfter);
         }
+        $decoded = json_decode($response, true);
         if (!is_array($decoded)) {
             throw new ApiException("Invalid JSON response: " . json_last_error_msg());
         }
@@ -1930,7 +2035,7 @@ class Unsandbox {
         ];
         $ch = curl_init(self::portalBase() . $path . $query);
         $body = '';
-        $opts = [CURLOPT_USERAGENT => 'un-php/2.0', CURLOPT_CONNECTTIMEOUT => 30];
+        $opts = [CURLOPT_USERAGENT => 'un-php/2.0', CURLOPT_CONNECTTIMEOUT => 30, CURLOPT_FOLLOWLOCATION => false];
         if ($onData !== null) {
             $headers[] = 'Accept: text/event-stream';
             $opts[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_1_1;
@@ -2010,8 +2115,8 @@ class Unsandbox {
             self::logsQuery(['lines' => $lines, 'since' => $since, 'grep' => $grep, 'level' => $level]),
             $publicKey, $secretKey);
         if ($err !== null) throw new ApiException("Network error: {$err}");
+        if ($code !== 200) throw ApiException::fromHttp($code, (string)$body);
         $decoded = json_decode($body, true);
-        if ($code !== 200) throw new ApiException("HTTP {$code}", $code, is_array($decoded) ? $decoded : null);
         if (!is_array($decoded)) throw new ApiException('Invalid JSON response');
         return $decoded;
     }
@@ -2048,9 +2153,12 @@ class Unsandbox {
                 fflush(STDOUT);
             }
         });
-        [$code, , $err] = $this->portalLogsGet(self::logsPath($source, true),
+        [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source, true),
             self::logsQuery(['grep' => $grep, 'level' => $level]), $publicKey, $secretKey, $parser);
-        if ($code !== 200) throw new ApiException($err !== null ? "Network error: {$err}" : "HTTP {$code}", $code);
+        if ($code !== 200) {
+            if ($err !== null && $code === 0) throw new ApiException("Network error: {$err}");
+            throw ApiException::fromHttp($code, (string)$body);
+        }
     }
 
     private const PAAS_LOGS_HELP = <<<'HELP'
@@ -2098,9 +2206,9 @@ HELP;
     }
 
     private static function httpErrorText(int $code, string $body): string {
-        $d = json_decode($body, true);
-        $err = is_array($d) ? ($d['error'] ?? null) : null;
-        return "Error: HTTP {$code}" . ($err !== null ? " \u{2014} {$err}" : '');
+        $e = ApiException::fromHttp($code, $body);
+        $lines = array_merge(["Error: HTTP {$code} \u{2014} " . $e->getMessage()], $e->hintLines());
+        return implode("\n", $lines);
     }
 
     /**
@@ -2197,7 +2305,8 @@ HELP;
                 self::logsQuery(['grep' => $grep, 'level' => $level, 'since' => $since]),
                 $publicKey, $secretKey, $parser);
             if ($code === 401 || $code === 403) {
-                fwrite(STDERR, "Error: HTTP {$code} (auth failed)\n");
+                // credit-required 403 shows API message + upgrade link; otherwise API message
+                fwrite(STDERR, self::httpErrorText($code, (string)$body) . "\n");
                 return 1;
             }
             if ($code !== 0 && $code !== 200 && $code < 500) {
@@ -2236,6 +2345,7 @@ HELP;
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT => 10,
+            CURLOPT_FOLLOWLOCATION => false,
         ]);
 
         $response = curl_exec($ch);
@@ -2498,6 +2608,64 @@ HELP;
     }
 
     /**
+     * Run a prepared cURL handle with redirects disabled (so HMAC headers never
+     * leak to another host) and capture any Retry-After header.
+     *
+     * @return array [response|false, httpCode, curlError, retryAfterSeconds|null]
+     */
+    private static function curlExecCapture($ch): array {
+        $retryAfter = null;
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($h, $line) use (&$retryAfter) {
+            $p = strpos($line, ':');
+            if ($p !== false && strtolower(trim(substr($line, 0, $p))) === 'retry-after') {
+                $retryAfter = self::parseRetryAfter(trim(substr($line, $p + 1)));
+            }
+            return strlen($line);
+        });
+        $response = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_error($ch);
+        curl_close($ch);
+        return [$response, $httpCode, $error, $retryAfter];
+    }
+
+    /**
+     * Parse a Retry-After header value (delta seconds or HTTP-date).
+     */
+    private static function parseRetryAfter(string $v): ?int {
+        if ($v === '') return null;
+        if (ctype_digit($v)) return (int)$v;
+        $t = strtotime($v);
+        return $t === false ? null : max(0, $t - time());
+    }
+
+    /**
+     * Turn a raw HTTP response into an array. Errors are checked before any
+     * JSON decoding so non-JSON error bodies still yield a clean ApiException;
+     * 204 / empty bodies yield []. Redirects are never followed, so 3xx is an error too.
+     */
+    private static function decodeApiResponse(string $response, int $httpCode, ?int $retryAfter = null): array {
+        if ($httpCode >= 300) {
+            throw ApiException::fromHttp($httpCode, $response, $retryAfter);
+        }
+        if ($httpCode === 204 || trim($response) === '') {
+            return [];
+        }
+        $decoded = json_decode($response, true);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            throw new ApiException("Invalid JSON response (HTTP {$httpCode}): " . json_last_error_msg(), $httpCode);
+        }
+        if ($decoded === null) {
+            return [];
+        }
+        if (!is_array($decoded)) {
+            throw new ApiException("Unexpected JSON response (HTTP {$httpCode}): expected object or array", $httpCode);
+        }
+        return $decoded;
+    }
+
+    /**
      * Make an authenticated HTTP request to the API.
      *
      * @param string $method HTTP method (GET, POST, DELETE)
@@ -2555,26 +2723,13 @@ HELP;
                 break;
         }
 
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
 
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
         }
 
-        $decoded = json_decode($response, true);
-        if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-            throw new ApiException("Invalid JSON response: " . json_last_error_msg());
-        }
-
-        if ($httpCode >= 400) {
-            $errorMessage = $decoded['error'] ?? $decoded['message'] ?? "HTTP {$httpCode}";
-            throw new ApiException($errorMessage, $httpCode, $decoded);
-        }
-
-        return $decoded;
+        return self::decodeApiResponse((string)$response, (int)$httpCode, $retryAfter);
     }
 
     /**
@@ -2640,10 +2795,7 @@ HELP;
                 break;
         }
 
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
 
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
@@ -2714,27 +2866,14 @@ HELP;
                     break;
             }
 
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $error = curl_error($ch);
-            curl_close($ch);
+            [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
 
             if ($response === false) {
                 throw new ApiException("cURL error: {$error}");
             }
         }
 
-        $decoded = json_decode($response, true);
-        if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-            throw new ApiException("Invalid JSON response: " . json_last_error_msg());
-        }
-
-        if ($httpCode >= 400) {
-            $errorMessage = $decoded['error'] ?? $decoded['message'] ?? "HTTP {$httpCode}";
-            throw new ApiException($errorMessage, $httpCode, $decoded);
-        }
-
-        return $decoded;
+        return self::decodeApiResponse((string)$response, (int)$httpCode, $retryAfter);
     }
 
     /**
@@ -2770,26 +2909,13 @@ HELP;
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
 
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
 
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
         }
 
-        $decoded = json_decode($response, true);
-        if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-            throw new ApiException("Invalid JSON response: " . json_last_error_msg());
-        }
-
-        if ($httpCode >= 400) {
-            $errorMessage = $decoded['error'] ?? $decoded['message'] ?? "HTTP {$httpCode}";
-            throw new ApiException($errorMessage, $httpCode, $decoded);
-        }
-
-        return $decoded;
+        return self::decodeApiResponse((string)$response, (int)$httpCode, $retryAfter);
     }
 
     /**
@@ -2938,6 +3064,9 @@ HELP;
             exit(3);
         } catch (ApiException $e) {
             $this->cliError("API error: " . $e->getMessage());
+            foreach ($e->hintLines() as $line) {
+                fwrite(STDERR, $line . "\n");
+            }
             exit(4);
         } catch (\Exception $e) {
             $this->cliError("Error: " . $e->getMessage());
@@ -3998,7 +4127,7 @@ HELP;
                 $i++;
                 $opts['visibility'] = $args[$i] ?? null;
                 // Check if next arg is the mode (not a flag)
-                if (isset($args[$i + 1]) && !str_starts_with($args[$i + 1], '-')) {
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
                     $i++;
                     $opts['visibilityMode'] = $args[$i];
                 }
@@ -4130,6 +4259,7 @@ HELP;
             }
             $code = $e->getCode();
             $result = $e->getResponse() ?? [];
+            $keyErr = $e;
         }
         if (!is_array($result)) {
             $result = [];
@@ -4143,7 +4273,12 @@ HELP;
             $map = [':expired' => 'expired', 'expired' => 'expired', ':suspended' => 'suspended', 'suspended' => 'suspended'];
             $state = $map[$reason] ?? 'invalid';
         } else {
-            fwrite(STDERR, "Error: HTTP {$code} " . ($result['error'] ?? $result['message'] ?? '') . "\n");
+            fwrite(STDERR, "Error: HTTP {$code} " . ($result['message'] ?? $result['error'] ?? '') . "\n");
+            if (isset($keyErr)) {
+                foreach ($keyErr->hintLines() as $line) {
+                    fwrite(STDERR, $line . "\n");
+                }
+            }
             exit(4);
         }
 
@@ -4280,10 +4415,7 @@ HELP;
         curl_setopt($ch, CURLOPT_TIMEOUT, 120);
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-        $response = curl_exec($ch);
-        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$response, $httpCode, $error] = self::curlExecCapture($ch);
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
         }

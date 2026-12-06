@@ -15,67 +15,84 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /*
-Concurrent Execution example - standalone version
+Concurrent Execution example - async Go SDK
 
-This example demonstrates running multiple operations concurrently.
-Shows goroutines, channels, and sync.WaitGroup for parallel execution.
+Runs several executions against our API at once. Each ExecuteCode call
+returns a channel immediately, so all requests are in flight together;
+we then collect results in order.
 
-To run:
-    go run concurrent_execution.go
+Credentials resolve from UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY or
+~/.unsandbox/accounts.csv. Exits 1 if any execution fails.
+
+To run (from clients/go/async/examples):
+
+	go run concurrent_execution.go
 
 Expected output:
-    Starting 3 concurrent executions...
-    [Python] Status: completed, Output: Python says hello!
-    [JavaScript] Status: completed, Output: JavaScript says hello!
-    [Ruby] Status: completed, Output: Ruby says hello!
-    All 3 executions completed successfully!
+
+	Starting 3 concurrent executions...
+	[Python] Output: Python says hello!
+	[JavaScript] Output: JavaScript says hello!
+	[Ruby] Output: Ruby says hello!
+	All 3 executions completed successfully!
 */
 package main
 
 import (
 	"fmt"
-	"sync"
-	"time"
+	"os"
+
+	un_async "github.com/unsandbox/un-go-async/src"
 )
 
 type execution struct {
-	name   string
-	output string
+	name     string
+	language string
+	code     string
 }
 
 func main() {
-	// Define multiple executions
+	creds, err := un_async.ResolveCredentials("", "")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
 	executions := []execution{
-		{"Python", "Python says hello!\n"},
-		{"JavaScript", "JavaScript says hello!\n"},
-		{"Ruby", "Ruby says hello!\n"},
+		{"Python", "python", `print("Python says hello!")`},
+		{"JavaScript", "javascript", `console.log("JavaScript says hello!")`},
+		{"Ruby", "ruby", `puts "Ruby says hello!"`},
 	}
 
 	fmt.Printf("Starting %d concurrent executions...\n", len(executions))
 
-	// Use WaitGroup to wait for all executions
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	successCount := 0
-
-	for _, exec := range executions {
-		wg.Add(1)
-		go func(e execution) {
-			defer wg.Done()
-
-			// Simulate API call delay
-			time.Sleep(50 * time.Millisecond)
-
-			mu.Lock()
-			defer mu.Unlock()
-
-			fmt.Printf("[%s] Status: completed, Output: %s", e.name, e.output)
-			successCount++
-		}(exec)
+	// Launch all requests first; each runs in its own goroutine inside our SDK
+	chans := make([]<-chan un_async.ExecuteResult, len(executions))
+	for i, e := range executions {
+		chans[i] = un_async.ExecuteCode(creds, e.language, e.code)
 	}
 
-	// Wait for all executions to complete
-	wg.Wait()
+	failures := 0
+	for i, e := range executions {
+		result := <-chans[i]
+		if result.Err != nil {
+			fmt.Fprintf(os.Stderr, "[%s] Error: %v\n", e.name, result.Err)
+			failures++
+			continue
+		}
+		stdout, _ := result.Data["stdout"].(string)
+		if exitCode, ok := result.Data["exit_code"].(float64); ok && exitCode != 0 {
+			stderr, _ := result.Data["stderr"].(string)
+			fmt.Fprintf(os.Stderr, "[%s] Error: exit code %d: %s\n", e.name, int(exitCode), stderr)
+			failures++
+			continue
+		}
+		fmt.Printf("[%s] Output: %s", e.name, stdout)
+	}
 
-	fmt.Printf("All %d executions completed successfully!\n", successCount)
+	if failures > 0 {
+		fmt.Fprintf(os.Stderr, "%d of %d executions failed\n", failures, len(executions))
+		os.Exit(1)
+	}
+	fmt.Printf("All %d executions completed successfully!\n", len(executions))
 }
