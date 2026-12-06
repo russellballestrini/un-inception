@@ -25,9 +25,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ============================================================================
@@ -52,6 +54,27 @@ func TestDetectLanguage(t *testing.T) {
 		{"script.sh", "bash"},
 		{"script.lua", "lua"},
 		{"script.php", "php"},
+		{"script.mjs", "javascript"},
+		{"script.cjs", "javascript"},
+		{"script.pm", "perl"},
+		{"script.rakumod", "raku"},
+		{"script.p6", "raku"},
+		{"script.pl6", "raku"},
+		{"script.bash", "bash"},
+		{"script.R", "r"},
+		{"script.kts", "kotlin"},
+		{"script.fsx", "fsharp"},
+		{"script.f", "fortran"},
+		{"script.f03", "fortran"},
+		{"script.f08", "fortran"},
+		{"script.cl", "commonlisp"},
+		{"script.lsp", "lumbda"},
+		{"script.cbl", "cobol"},
+		{"script.awk", "awk"},
+		{"script.p", "prolog"},
+		{"script.ps1", "powershell"},
+		{"SCRIPT.PY", ""}, // case-sensitive, matching un.c
+		{"pkg.d/run", ""}, // dot in directory is not an extension
 		{"script.unknown", ""},
 		{"script", ""},
 	}
@@ -450,5 +473,77 @@ func TestSetServiceEnvPutsJSONMap(t *testing.T) {
 	mac.Write([]byte(ts + ":PUT:/services/unsb-service-abc/env:" + string(capture.body)))
 	if want := hex.EncodeToString(mac.Sum(nil)); capture.header.Get("X-Signature") != want {
 		t.Errorf("X-Signature = %q, want %q", capture.header.Get("X-Signature"), want)
+	}
+}
+
+func TestNewAPIErrorPaymentRequired(t *testing.T) {
+	body := []byte(`{"error":"insufficient_credit","message":"Out of credit","fund":{"card_url":"https://unsandbox.com/fund"}}`)
+	e := newAPIError(402, nil, body)
+	if e.StatusCode != 402 || e.Message != "Out of credit" || !e.CreditRequired {
+		t.Fatalf("unexpected APIError: %+v", e)
+	}
+	if e.UpgradeURL != "https://unsandbox.com/fund" {
+		t.Errorf("UpgradeURL = %q", e.UpgradeURL)
+	}
+	hint := apiErrorHint(e)
+	if !strings.Contains(hint, "Error: Out of credit") || !strings.Contains(hint, "Top up credit: https://unsandbox.com/fund") {
+		t.Errorf("hint = %q", hint)
+	}
+}
+
+func TestNewAPIError403Credit(t *testing.T) {
+	e := newAPIError(403, nil, []byte(`{"error":"payment_required","buy_credit_url":"https://x/buy","topup_url":"https://x/top"}`))
+	if !e.CreditRequired || e.UpgradeURL != "https://x/buy" {
+		t.Errorf("unexpected APIError: %+v", e)
+	}
+	plain := newAPIError(403, nil, []byte(`{"error":"forbidden","message":"Not your service"}`))
+	if plain.CreditRequired || apiErrorHint(plain) != "" {
+		t.Errorf("plain 403 should not be credit-required: %+v", plain)
+	}
+	if plain.Error() != "HTTP 403: Not your service" {
+		t.Errorf("Error() = %q", plain.Error())
+	}
+}
+
+func TestNewAPIError429RetryAfter(t *testing.T) {
+	h := http.Header{}
+	h.Set("Retry-After", "7")
+	e := newAPIError(429, h, []byte(`{"error":"rate_limited","retry_after_s":3}`))
+	if e.RetryAfter != 7 {
+		t.Errorf("RetryAfter = %d, want 7 (header wins)", e.RetryAfter)
+	}
+	if !strings.Contains(apiErrorHint(e), "Retry after 7s") {
+		t.Errorf("hint = %q", apiErrorHint(e))
+	}
+	e2 := newAPIError(429, nil, []byte(`{"retry_after_s":3}`))
+	if e2.RetryAfter != 3 || e2.Message != "Too Many Requests" {
+		t.Errorf("unexpected APIError: %+v", e2)
+	}
+	if got := rateLimitWait(e2, 1); got.Seconds() != 3 {
+		t.Errorf("rateLimitWait = %v", got)
+	}
+	if got := rateLimitWait(&APIError{StatusCode: 429}, 10); got.Seconds() != 60 {
+		t.Errorf("rateLimitWait cap = %v, want 60s", got)
+	}
+}
+
+func TestNoRedirectClient(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("redirect was followed; Authorization=%q", r.Header.Get("Authorization"))
+	}))
+	defer target.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer src.Close()
+	req, _ := http.NewRequest("GET", src.URL, nil)
+	req.Header.Set("Authorization", "Bearer unsb-pk-test")
+	resp, err := noRedirectClient(5 * time.Second).Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Errorf("status = %d, want 302", resp.StatusCode)
 	}
 }

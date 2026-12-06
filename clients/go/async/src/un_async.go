@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,35 +53,31 @@ var (
 
 	// LanguageMap maps file extensions to programming languages
 	LanguageMap = map[string]string{
-		"py":     "python",
-		"js":     "javascript",
-		"ts":     "typescript",
-		"rb":     "ruby",
-		"php":    "php",
-		"pl":     "perl",
-		"sh":     "bash",
-		"r":      "r",
-		"R":      "r",
-		"lua":    "lua",
-		"go":     "go",
-		"rs":     "rust",
-		"c":      "c",
-		"cpp":    "cpp",
-		"cc":     "cpp",
-		"cxx":    "cpp",
-		"java":   "java",
-		"kt":     "kotlin",
-		"m":      "objc",
-		"cs":     "csharp",
-		"fs":     "fsharp",
-		"hs":     "haskell",
-		"ml":     "ocaml",
-		"clj":    "clojure",
-		"scm":    "scheme",
-		"ss":     "scheme",
-		"erl":    "erlang",
-		"ex":     "elixir",
-		"exs":    "elixir",
+		"py": "python",
+		"js": "javascript", "mjs": "javascript", "cjs": "javascript",
+		"ts":  "typescript",
+		"rb":  "ruby",
+		"php": "php",
+		"pl":  "perl", "pm": "perl",
+		"raku": "raku", "rakumod": "raku", "p6": "raku", "pl6": "raku",
+		"sh": "bash", "bash": "bash",
+		"r": "r", "R": "r",
+		"lua": "lua",
+		"go":  "go",
+		"rs":  "rust",
+		"c":   "c",
+		"cpp": "cpp", "cc": "cpp", "cxx": "cpp",
+		"java": "java",
+		"kt":   "kotlin", "kts": "kotlin",
+		"m":  "objc",
+		"cs": "csharp",
+		"fs": "fsharp", "fsx": "fsharp",
+		"hs":  "haskell",
+		"ml":  "ocaml",
+		"clj": "clojure",
+		"scm": "scheme", "ss": "scheme",
+		"erl": "erlang",
+		"ex":  "elixir", "exs": "elixir",
 		"jl":     "julia",
 		"d":      "d",
 		"nim":    "nim",
@@ -89,18 +86,15 @@ var (
 		"cr":     "crystal",
 		"dart":   "dart",
 		"groovy": "groovy",
-		"f90":    "fortran",
-		"f95":    "fortran",
-		"lisp":   "commonlisp",
-		"lsp":    "commonlisp",
-		"cob":    "cobol",
-		"tcl":    "tcl",
-		"raku":   "raku",
-		"pro":    "prolog",
-		"p":      "prolog",
-		"4th":    "forth",
-		"forth":  "forth",
-		"fth":    "forth",
+		"f":      "fortran", "f90": "fortran", "f95": "fortran", "f03": "fortran", "f08": "fortran",
+		"lisp": "commonlisp", "cl": "commonlisp",
+		"lsp": "lumbda",
+		"cob": "cobol", "cbl": "cobol",
+		"tcl": "tcl",
+		"awk": "awk",
+		"pro": "prolog", "p": "prolog",
+		"4th": "forth", "forth": "forth", "fth": "forth",
+		"ps1": "powershell",
 	}
 )
 
@@ -111,6 +105,152 @@ type CredentialsError struct {
 
 func (e *CredentialsError) Error() string {
 	return e.Message
+}
+
+// MaxRateLimitRetries bounds consecutive HTTP 429 responses tolerated by
+// poll loops (WaitForJob) before giving up with an error.
+const MaxRateLimitRetries = 10
+
+// APIError carries details from a non-2xx API response so callers can
+// react to payment (402/403) and rate-limit (429) conditions.
+type APIError struct {
+	StatusCode     int    // HTTP status code
+	Message        string // API "message" (fallback "error", then status text)
+	Body           []byte // raw response body
+	UpgradeURL     string // first of buy_credit_url, fund.card_url, topup_url
+	RetryAfter     int    // seconds from Retry-After header or retry_after_s (0 = unknown)
+	CreditRequired bool   // 402, or 403 indicating credit/payment is needed
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// noRedirectClient returns an http.Client that never follows redirects,
+// so our HMAC auth headers are never replayed to another host.
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// newAPIError builds an APIError from status, headers and body.
+func newAPIError(status int, header http.Header, body []byte) *APIError {
+	e := &APIError{StatusCode: status, Body: body}
+	var data map[string]interface{}
+	_ = json.Unmarshal(body, &data)
+	str := func(m map[string]interface{}, k string) string {
+		if m == nil {
+			return ""
+		}
+		if v, ok := m[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	e.Message = str(data, "message")
+	if e.Message == "" {
+		e.Message = str(data, "error")
+	}
+	if e.Message == "" && data == nil {
+		if raw := strings.TrimSpace(string(body)); raw != "" && len(raw) <= 500 {
+			e.Message = raw
+		}
+	}
+	if e.Message == "" {
+		e.Message = http.StatusText(status)
+	}
+	if e.Message == "" {
+		e.Message = "request failed"
+	}
+
+	e.UpgradeURL = str(data, "buy_credit_url")
+	if e.UpgradeURL == "" {
+		if fund, ok := data["fund"].(map[string]interface{}); ok {
+			e.UpgradeURL = str(fund, "card_url")
+		}
+	}
+	if e.UpgradeURL == "" {
+		e.UpgradeURL = str(data, "topup_url")
+	}
+
+	if header != nil {
+		if ra := strings.TrimSpace(header.Get("Retry-After")); ra != "" {
+			if n, err := strconv.Atoi(ra); err == nil && n > 0 {
+				e.RetryAfter = n
+			} else if t, err := http.ParseTime(ra); err == nil {
+				if d := int(time.Until(t).Seconds()); d > 0 {
+					e.RetryAfter = d
+				}
+			}
+		}
+	}
+	if e.RetryAfter == 0 && data != nil {
+		if v, ok := data["retry_after_s"].(float64); ok && v > 0 {
+			e.RetryAfter = int(v + 0.999)
+		}
+	}
+
+	switch status {
+	case 402:
+		e.CreditRequired = true
+	case 403:
+		hint := strings.ToLower(str(data, "error") + " " + str(data, "code"))
+		if e.UpgradeURL != "" || strings.Contains(hint, "credit") ||
+			strings.Contains(hint, "payment") || strings.Contains(hint, "insufficient") {
+			e.CreditRequired = true
+		}
+	}
+	return e
+}
+
+// rateLimitWait returns how long to sleep after our Nth consecutive 429:
+// Retry-After when known, else exponential backoff from 2s, capped at 60s.
+func rateLimitWait(e *APIError, attempt int) time.Duration {
+	secs := 0
+	if e != nil && e.RetryAfter > 0 {
+		secs = e.RetryAfter
+	} else {
+		secs = 2
+		for i := 1; i < attempt && secs < 60; i++ {
+			secs *= 2
+		}
+	}
+	if secs > 60 {
+		secs = 60
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// apiErrorHint formats a user-facing hint for payment / rate-limit errors.
+// Returns "" when err carries no such condition.
+func apiErrorHint(err error) string {
+	var ae *APIError
+	if !errors.As(err, &ae) || (!ae.CreditRequired && ae.StatusCode != 429) {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Error: %s\n", ae.Message)
+	if ae.UpgradeURL != "" {
+		fmt.Fprintf(&b, "Top up credit: %s\n", ae.UpgradeURL)
+	}
+	if ae.StatusCode == 429 && ae.RetryAfter > 0 {
+		fmt.Fprintf(&b, "Retry after %ds\n", ae.RetryAfter)
+	}
+	return b.String()
+}
+
+// cliErrorFrom prints err to stderr (with top-up / retry hints for
+// 402/403/429 responses) and returns our exit code.
+func cliErrorFrom(err error, code int) int {
+	if hint := apiErrorHint(err); hint != "" {
+		fmt.Fprint(os.Stderr, hint)
+		return code
+	}
+	return cliErrorFrom(err, code)
 }
 
 // Credentials holds the public and secret API keys
@@ -350,7 +490,7 @@ func makeRequestRaw(method, path string, creds *Credentials, data interface{}) (
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "un-go-async/2.0")
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := noRedirectClient(120 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -363,7 +503,7 @@ func makeRequestRaw(method, path string, creds *Credentials, data interface{}) (
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, newAPIError(resp.StatusCode, resp.Header, respBody)
 	}
 
 	return respBody, nil
@@ -625,6 +765,8 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 		}
 
 		pollCount := 0
+		rateLimited := 0
+		var extraWait time.Duration
 		var deadline time.Time
 		if timeout > 0 {
 			deadline = time.Now().Add(timeout)
@@ -642,14 +784,32 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 			if delayIdx >= len(PollDelaysMs) {
 				delayIdx = len(PollDelaysMs) - 1
 			}
-			time.Sleep(time.Duration(PollDelaysMs[delayIdx]) * time.Millisecond)
+			wait := time.Duration(PollDelaysMs[delayIdx]) * time.Millisecond
+			if extraWait > 0 {
+				wait = extraWait
+				extraWait = 0
+			}
+			time.Sleep(wait)
 			pollCount++
 
 			response, err := makeRequest("GET", fmt.Sprintf("/jobs/%s", id), creds, nil)
 			if err != nil {
+				// Bounded retry on 429: honor Retry-After, give up after
+				// MaxRateLimitRetries consecutive rate-limit responses.
+				var ae *APIError
+				if errors.As(err, &ae) && ae.StatusCode == 429 {
+					rateLimited++
+					if rateLimited >= MaxRateLimitRetries {
+						resultChan <- JobResult{Err: fmt.Errorf("job %s: giving up after %d consecutive 429 responses: %w", id, rateLimited, err)}
+						return
+					}
+					extraWait = rateLimitWait(ae, rateLimited)
+					continue
+				}
 				resultChan <- JobResult{Err: err}
 				return
 			}
+			rateLimited = 0
 
 			if status, ok := response["status"].(string); ok {
 				if status == "completed" || status == "failed" || status == "timeout" || status == "cancelled" {
@@ -766,20 +926,14 @@ func DetectLanguage(filename string) string {
 		return ""
 	}
 
-	parts := strings.Split(filename, ".")
-	ext := parts[len(parts)-1]
-
-	// Try exact match first (for case-sensitive extensions like .R)
-	if lang, ok := LanguageMap[ext]; ok {
-		return lang
+	ext := filename[strings.LastIndex(filename, ".")+1:]
+	// A dot in a directory name ("pkg.d/run") is not an extension
+	if strings.Contains(ext, "/") {
+		return ""
 	}
 
-	// Try lowercase match
-	if lang, ok := LanguageMap[strings.ToLower(ext)]; ok {
-		return lang
-	}
-
-	return ""
+	// Exact, case-sensitive match (mirrors un.c detect_language_from_extension)
+	return LanguageMap[ext]
 }
 
 // SessionSnapshot creates a snapshot of a session.
@@ -2058,7 +2212,7 @@ func createInvoiceSync(amountUSD float64, paymentMethod, publicKey string) (map[
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "un-go/2.0")
-	resp, err := (&http.Client{Timeout: 120 * time.Second}).Do(req)
+	resp, err := noRedirectClient(120 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -2068,7 +2222,7 @@ func createInvoiceSync(amountUSD float64, paymentMethod, publicKey string) (map[
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, newAPIError(resp.StatusCode, resp.Header, respBody)
 	}
 	var result map[string]interface{}
 	if err := json.Unmarshal(respBody, &result); err != nil {
@@ -2542,7 +2696,7 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 	resultChan := executeRequest(creds, data)
 	result := <-resultChan
 	if result.Err != nil {
-		return cliError(result.Err.Error(), ExitAPIError)
+		return cliErrorFrom(result.Err, ExitAPIError)
 	}
 
 	// Print output
@@ -2583,7 +2737,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := ListSessions(creds)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		formatList(result.Sessions, []string{"session_id", "status", "shell", "created_at"})
 		return ExitSuccess
@@ -2594,7 +2748,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := GetSession(creds, fs.attach)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		// Print connection info
 		fmt.Printf("Session: %s\n", fs.attach)
@@ -2609,7 +2763,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := DeleteSession(creds, fs.kill)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Session %s terminated\n", fs.kill)
 		return ExitSuccess
@@ -2620,7 +2774,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := FreezeSession(creds, fs.freeze)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Session %s frozen\n", fs.freeze)
 		return ExitSuccess
@@ -2631,7 +2785,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UnfreezeSession(creds, fs.unfreeze)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Session %s unfrozen\n", fs.unfreeze)
 		return ExitSuccess
@@ -2646,7 +2800,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := BoostSession(creds, fs.boost, vcpu)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Session %s boosted to %d vCPUs\n", fs.boost, vcpu)
 		return ExitSuccess
@@ -2657,7 +2811,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UnboostSession(creds, fs.unboost)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Session %s unboost\n", fs.unboost)
 		return ExitSuccess
@@ -2668,7 +2822,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := SessionSnapshot(creds, fs.snapshot, fs.snapshotName, fs.hot)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Snapshot created: %s\n", result.SnapshotID)
 		return ExitSuccess
@@ -2695,7 +2849,7 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 	resultChan := CreateSession(creds, sessionOpts)
 	result := <-resultChan
 	if result.Err != nil {
-		return cliError(result.Err.Error(), ExitAPIError)
+		return cliErrorFrom(result.Err, ExitAPIError)
 	}
 
 	fmt.Printf("Session created: %v\n", result.Data["session_id"])
@@ -2808,7 +2962,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := ListServices(creds)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		formatList(result.Services, []string{"service_id", "name", "status", "created_at"})
 		return ExitSuccess
@@ -2819,7 +2973,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := GetService(creds, fs.info)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
 		fmt.Println(string(jsonOut))
@@ -2831,7 +2985,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := GetServiceLogs(creds, fs.logs, true)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		if content, ok := result.Data["log"].(string); ok {
 			fmt.Print(content)
@@ -2846,7 +3000,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := GetServiceLogs(creds, fs.tail, false)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		if content, ok := result.Data["log"].(string); ok {
 			fmt.Print(content)
@@ -2861,7 +3015,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := FreezeService(creds, fs.freeze)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s frozen\n", fs.freeze)
 		return ExitSuccess
@@ -2872,7 +3026,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UnfreezeService(creds, fs.unfreeze)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s unfrozen\n", fs.unfreeze)
 		return ExitSuccess
@@ -2883,7 +3037,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := DeleteService(creds, fs.destroy)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s destroyed\n", fs.destroy)
 		return ExitSuccess
@@ -2894,7 +3048,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := LockService(creds, fs.lock)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s locked\n", fs.lock)
 		return ExitSuccess
@@ -2905,7 +3059,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UnlockService(creds, fs.unlock)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s unlocked\n", fs.unlock)
 		return ExitSuccess
@@ -2919,7 +3073,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UpdateService(creds, fs.resize, &ServiceUpdateOptions{VCPU: opts.VCPU})
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s resized to %d vCPUs\n", fs.resize, opts.VCPU)
 		return ExitSuccess
@@ -2930,7 +3084,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := RedeployService(creds, fs.redeploy, fs.bootstrap)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Service %s redeployed\n", fs.redeploy)
 		return ExitSuccess
@@ -2941,7 +3095,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := ExecuteInService(creds, fs.execute, fs.executeCmd)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		if stdout, ok := result.Data["stdout"].(string); ok {
 			fmt.Print(stdout)
@@ -2957,7 +3111,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := ServiceSnapshot(creds, fs.snapshot, fs.snapshotName)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Snapshot created: %s\n", result.SnapshotID)
 		return ExitSuccess
@@ -2970,7 +3124,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		}
 		ports, err := parsePorts(fs.ports)
 		if err != nil {
-			return cliError(err.Error(), ExitInvalidArgs)
+			return cliErrorFrom(err, ExitInvalidArgs)
 		}
 
 		bootstrap := fs.bootstrap
@@ -2994,7 +3148,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := CreateService(creds, fs.name, ports, bootstrap, serviceOpts)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 
 		fmt.Printf("Service created: %v\n", result.Data["service_id"])
@@ -3177,7 +3331,7 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		resultChan := GetServiceEnv(creds, fs.envID)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
 		fmt.Println(string(jsonOut))
@@ -3212,7 +3366,7 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		resultChan := SetServiceEnv(creds, fs.envID, env)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Println("Environment variables set")
 
@@ -3220,7 +3374,7 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		resultChan := ExportServiceEnv(creds, fs.envID)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		if content, ok := result.Data["content"].(string); ok {
 			fmt.Print(content)
@@ -3230,7 +3384,7 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		resultChan := DeleteServiceEnv(creds, fs.envID, nil)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Println("Environment vault deleted")
 
@@ -3256,7 +3410,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := ListSnapshots(creds)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		formatList(result.Snapshots, []string{"snapshot_id", "name", "type", "created_at"})
 		return ExitSuccess
@@ -3267,7 +3421,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := GetSnapshot(creds, fs.info)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
 		fmt.Println(string(jsonOut))
@@ -3279,7 +3433,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := DeleteSnapshot(creds, fs.deleteID)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Snapshot %s deleted\n", fs.deleteID)
 		return ExitSuccess
@@ -3290,7 +3444,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := LockSnapshot(creds, fs.lock)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Snapshot %s locked\n", fs.lock)
 		return ExitSuccess
@@ -3301,7 +3455,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := UnlockSnapshot(creds, fs.unlock)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		fmt.Printf("Snapshot %s unlocked\n", fs.unlock)
 		return ExitSuccess
@@ -3319,7 +3473,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		if fs.ports != "" {
 			ports, err := parsePorts(fs.ports)
 			if err != nil {
-				return cliError(err.Error(), ExitInvalidArgs)
+				return cliErrorFrom(err, ExitInvalidArgs)
 			}
 			cloneOpts.Ports = ports
 		}
@@ -3332,7 +3486,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		resultChan := CloneSnapshot(creds, fs.clone, cloneType, cloneOpts)
 		result := <-resultChan
 		if result.Err != nil {
-			return cliError(result.Err.Error(), ExitAPIError)
+			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 		jsonOut, _ := json.MarshalIndent(result.Data, "", "  ")
 		fmt.Println(string(jsonOut))
@@ -3419,7 +3573,7 @@ func runKey(creds *Credentials) int {
 	resultChan := ValidateKeys(creds)
 	result := <-resultChan
 	if result.Err != nil {
-		return cliError(result.Err.Error(), ExitAuthError)
+		return cliErrorFrom(result.Err, ExitAuthError)
 	}
 
 	fmt.Println("API key is valid")

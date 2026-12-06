@@ -67,17 +67,119 @@ class AsyncCredentialsException extends \Exception {}
 
 /**
  * Exception thrown when an API request fails.
+ *
+ * Carries HTTP status, API message, upgrade (top-up) URL and retry hint so
+ * callers can react to 402/403 credit errors and 429 rate limits.
  */
 class AsyncApiException extends \Exception {
     private ?array $response;
+    private int $status = 0;
+    private ?string $upgradeUrl = null;
+    private ?int $retryAfter = null;
 
-    public function __construct(string $message, int $code = 0, ?array $response = null, ?\Throwable $previous = null) {
+    private const STATUS_TEXT = [
+        400 => 'Bad Request', 401 => 'Unauthorized', 402 => 'Payment Required',
+        403 => 'Forbidden', 404 => 'Not Found', 405 => 'Method Not Allowed',
+        408 => 'Request Timeout', 409 => 'Conflict', 413 => 'Payload Too Large',
+        422 => 'Unprocessable Entity', 428 => 'Precondition Required',
+        429 => 'Too Many Requests', 500 => 'Internal Server Error',
+        502 => 'Bad Gateway', 503 => 'Service Unavailable', 504 => 'Gateway Timeout',
+    ];
+
+    public function __construct(string $message, int $code = 0, ?array $response = null, ?\Throwable $previous = null, ?string $upgradeUrl = null, ?int $retryAfter = null) {
         parent::__construct($message, $code, $previous);
         $this->response = $response;
+        $this->status = $code;
+        $this->upgradeUrl = $upgradeUrl ?? ($response !== null ? self::extractUpgradeUrl($response) : null);
+        $this->retryAfter = $retryAfter ?? ($response !== null ? self::extractRetryAfter($response) : null);
+    }
+
+    /**
+     * Build an exception from an HTTP error response (body need not be JSON).
+     */
+    public static function fromHttp(int $status, string $body, ?int $retryAfterHeader = null): AsyncApiException {
+        $decoded = trim($body) === '' ? null : json_decode($body, true);
+        $data = is_array($decoded) ? $decoded : null;
+        $message = null;
+        if ($data !== null) {
+            foreach (['message', 'error'] as $k) {
+                if (isset($data[$k]) && is_string($data[$k]) && $data[$k] !== '') {
+                    $message = $data[$k];
+                    break;
+                }
+            }
+        }
+        if ($message === null) {
+            $message = 'HTTP ' . $status . (isset(self::STATUS_TEXT[$status]) ? ' ' . self::STATUS_TEXT[$status] : '');
+        }
+        return new AsyncApiException($message, $status, $data, null, null, $retryAfterHeader);
+    }
+
+    /** First of buy_credit_url, fund.card_url, topup_url. */
+    public static function extractUpgradeUrl(?array $r): ?string {
+        if ($r === null) return null;
+        if (isset($r['buy_credit_url']) && is_string($r['buy_credit_url']) && $r['buy_credit_url'] !== '') return $r['buy_credit_url'];
+        if (isset($r['fund']) && is_array($r['fund']) && isset($r['fund']['card_url']) && is_string($r['fund']['card_url']) && $r['fund']['card_url'] !== '') return $r['fund']['card_url'];
+        if (isset($r['topup_url']) && is_string($r['topup_url']) && $r['topup_url'] !== '') return $r['topup_url'];
+        return null;
+    }
+
+    public static function extractRetryAfter(?array $r): ?int {
+        if ($r === null || !isset($r['retry_after_s']) || !is_numeric($r['retry_after_s'])) return null;
+        return max(0, (int)ceil((float)$r['retry_after_s']));
+    }
+
+    /** True when a body looks like a credit/payment failure. */
+    public static function bodyIsCreditRelated(?array $r): bool {
+        if ($r === null) return false;
+        if (self::extractUpgradeUrl($r) !== null) return true;
+        foreach (['error', 'code', 'message'] as $k) {
+            if (isset($r[$k]) && is_string($r[$k])) {
+                $v = strtolower($r[$k]);
+                if (strpos($v, 'credit') !== false || strpos($v, 'payment') !== false || strpos($v, 'insufficient') !== false) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public function getResponse(): ?array {
         return $this->response;
+    }
+
+    public function getStatus(): int {
+        return $this->status;
+    }
+
+    public function getUpgradeUrl(): ?string {
+        return $this->upgradeUrl;
+    }
+
+    public function getRetryAfter(): ?int {
+        return $this->retryAfter;
+    }
+
+    public function isCreditRequired(): bool {
+        return $this->status === 402 || ($this->status === 403 && self::bodyIsCreditRelated($this->response));
+    }
+
+    public function isRateLimited(): bool {
+        return $this->status === 429;
+    }
+
+    /**
+     * Hint lines for CLI stderr (upgrade link / retry hint), empty when none apply.
+     */
+    public function hintLines(): array {
+        $lines = [];
+        if (($this->isCreditRequired() || $this->isRateLimited()) && $this->upgradeUrl !== null) {
+            $lines[] = 'Top up credit: ' . $this->upgradeUrl;
+        }
+        if ($this->isRateLimited() && $this->retryAfter !== null) {
+            $lines[] = 'Retry after ' . $this->retryAfter . 's';
+        }
+        return $lines;
     }
 }
 
@@ -94,40 +196,38 @@ class UnsandboxAsync {
     public const OS_CHOICES = ['linux', 'freebsd'];
     private const LANGUAGES_CACHE_TTL = 3600; // 1 hour
     private const POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000];
+    /** Max consecutive HTTP 429 responses tolerated while polling */
+    private const MAX_RATE_LIMIT_RETRIES = 10;
 
     /**
      * Language detection mapping (file extension -> language)
      */
     private const LANGUAGE_MAP = [
         'py' => 'python',
-        'js' => 'javascript',
+        'js' => 'javascript', 'mjs' => 'javascript', 'cjs' => 'javascript',
         'ts' => 'typescript',
         'rb' => 'ruby',
         'php' => 'php',
-        'pl' => 'perl',
-        'sh' => 'bash',
-        'r' => 'r',
-        'R' => 'r',
+        'pl' => 'perl', 'pm' => 'perl',
+        'raku' => 'raku', 'rakumod' => 'raku', 'p6' => 'raku', 'pl6' => 'raku',
+        'sh' => 'bash', 'bash' => 'bash',
+        'r' => 'r', // extensions are lowercased before lookup, so .R matches too
         'lua' => 'lua',
         'go' => 'go',
         'rs' => 'rust',
         'c' => 'c',
-        'cpp' => 'cpp',
-        'cc' => 'cpp',
-        'cxx' => 'cpp',
+        'cpp' => 'cpp', 'cc' => 'cpp', 'cxx' => 'cpp',
         'java' => 'java',
-        'kt' => 'kotlin',
+        'kt' => 'kotlin', 'kts' => 'kotlin',
         'm' => 'objc',
         'cs' => 'csharp',
-        'fs' => 'fsharp',
+        'fs' => 'fsharp', 'fsx' => 'fsharp',
         'hs' => 'haskell',
         'ml' => 'ocaml',
         'clj' => 'clojure',
-        'scm' => 'scheme',
-        'ss' => 'scheme',
+        'scm' => 'scheme', 'ss' => 'scheme',
         'erl' => 'erlang',
-        'ex' => 'elixir',
-        'exs' => 'elixir',
+        'ex' => 'elixir', 'exs' => 'elixir',
         'jl' => 'julia',
         'd' => 'd',
         'nim' => 'nim',
@@ -136,18 +236,15 @@ class UnsandboxAsync {
         'cr' => 'crystal',
         'dart' => 'dart',
         'groovy' => 'groovy',
-        'f90' => 'fortran',
-        'f95' => 'fortran',
-        'lisp' => 'commonlisp',
-        'lsp' => 'commonlisp',
-        'cob' => 'cobol',
+        'f' => 'fortran', 'f90' => 'fortran', 'f95' => 'fortran', 'f03' => 'fortran', 'f08' => 'fortran',
+        'lisp' => 'commonlisp', 'cl' => 'commonlisp',
+        'lsp' => 'lumbda',
+        'cob' => 'cobol', 'cbl' => 'cobol',
         'tcl' => 'tcl',
-        'raku' => 'raku',
-        'pro' => 'prolog',
-        'p' => 'prolog',
-        '4th' => 'forth',
-        'forth' => 'forth',
-        'fth' => 'forth',
+        'awk' => 'awk',
+        'pro' => 'prolog', 'p' => 'prolog',
+        '4th' => 'forth', 'forth' => 'forth', 'fth' => 'forth',
+        'ps1' => 'powershell',
     ];
 
     private Client $httpClient;
@@ -176,6 +273,8 @@ class UnsandboxAsync {
         $this->httpClient = $httpClient ?? new Client([
             'base_uri' => self::apiBase(),
             'timeout' => 120,
+            // never follow redirects: HMAC headers must not leak to another host
+            'allow_redirects' => false,
         ]);
     }
 
@@ -299,7 +398,7 @@ class UnsandboxAsync {
     public function waitForJob(string $jobId, ?string $publicKey = null, ?string $secretKey = null, int $timeout = 3600): PromiseInterface {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        return $this->pollJob($jobId, $publicKey, $secretKey, 0, time(), $timeout);
+        return $this->pollJob($jobId, $publicKey, $secretKey, 0, time(), $timeout, 0);
     }
 
     /**
@@ -311,9 +410,10 @@ class UnsandboxAsync {
      * @param int $pollCount Current poll iteration
      * @param int $startTime Timestamp when polling started
      * @param int $timeout Maximum wait time
+     * @param int $rateLimited Consecutive HTTP 429 responses so far
      * @return PromiseInterface Resolves to final job result
      */
-    private function pollJob(string $jobId, string $publicKey, string $secretKey, int $pollCount, int $startTime, int $timeout): PromiseInterface {
+    private function pollJob(string $jobId, string $publicKey, string $secretKey, int $pollCount, int $startTime, int $timeout, int $rateLimited = 0): PromiseInterface {
         // Check timeout
         if ((time() - $startTime) >= $timeout) {
             return Create::rejectionFor(new AsyncApiException("Timeout waiting for job {$jobId}"));
@@ -335,7 +435,17 @@ class UnsandboxAsync {
                 }
 
                 // Still running, continue polling
-                return $this->pollJob($jobId, $publicKey, $secretKey, $pollCount + 1, $startTime, $timeout);
+                return $this->pollJob($jobId, $publicKey, $secretKey, $pollCount + 1, $startTime, $timeout, 0);
+            },
+            function ($e) use ($jobId, $publicKey, $secretKey, $pollCount, $startTime, $timeout, $rateLimited) {
+                $e = self::toApiException($e);
+                if (!$e->isRateLimited() || $rateLimited + 1 > self::MAX_RATE_LIMIT_RETRIES) {
+                    throw $e;
+                }
+                // 429: honor Retry-After / retry_after_s, else exponential backoff (cap 60s)
+                $wait = $e->getRetryAfter() ?? min(60, 2 ** ($rateLimited + 1));
+                sleep(max(1, min(60, $wait)));
+                return $this->pollJob($jobId, $publicKey, $secretKey, $pollCount, $startTime, $timeout, $rateLimited + 1);
             }
         );
     }
@@ -405,7 +515,7 @@ class UnsandboxAsync {
         }
 
         $parts = explode('.', $filename);
-        $ext = end($parts);
+        $ext = strtolower((string)end($parts));
 
         return self::LANGUAGE_MAP[$ext] ?? null;
     }
@@ -1409,6 +1519,10 @@ class UnsandboxAsync {
         ];
         return $this->httpClient->requestAsync('POST', $base . '/api/invoices', $options)->then(
             function ($response) {
+                $status = (int)$response->getStatusCode();
+                if ($status >= 300) {
+                    throw self::httpErrorFromResponse($response);
+                }
                 $decoded = json_decode((string)$response->getBody(), true);
                 if (!is_array($decoded)) {
                     throw new AsyncApiException("Invalid JSON response: " . json_last_error_msg());
@@ -1416,15 +1530,7 @@ class UnsandboxAsync {
                 return $decoded;
             },
             function ($exception) {
-                if ($exception instanceof RequestException) {
-                    $response = $exception->getResponse();
-                    if ($response !== null) {
-                        $decoded = json_decode((string)$response->getBody(), true);
-                        $errorMessage = (is_array($decoded) ? ($decoded['error'] ?? $decoded['message'] ?? null) : null) ?? "HTTP " . $response->getStatusCode();
-                        throw new AsyncApiException($errorMessage, $response->getStatusCode(), is_array($decoded) ? $decoded : null, $exception);
-                    }
-                }
-                throw new AsyncApiException($exception->getMessage(), 0, null, $exception);
+                throw self::toApiException($exception);
             }
         );
     }
@@ -1648,6 +1754,73 @@ class UnsandboxAsync {
     }
 
     /**
+     * Build an AsyncApiException from a PSR-7 error response, carrying any
+     * Retry-After header (delta seconds or HTTP-date).
+     */
+    private static function httpErrorFromResponse($response, ?\Throwable $previous = null): AsyncApiException {
+        $retryAfter = null;
+        $h = trim((string)$response->getHeaderLine('Retry-After'));
+        if ($h !== '') {
+            if (ctype_digit($h)) {
+                $retryAfter = (int)$h;
+            } else {
+                $t = strtotime($h);
+                $retryAfter = $t === false ? null : max(0, $t - time());
+            }
+        }
+        $e = AsyncApiException::fromHttp((int)$response->getStatusCode(), (string)$response->getBody(), $retryAfter);
+        if ($previous === null) {
+            return $e;
+        }
+        return new AsyncApiException($e->getMessage(), $e->getStatus(), $e->getResponse(), $previous, $e->getUpgradeUrl(), $e->getRetryAfter());
+    }
+
+    /**
+     * Map a Guzzle rejection to AsyncApiException (non-JSON error bodies give a clean message).
+     */
+    private static function toApiException($exception): AsyncApiException {
+        if ($exception instanceof AsyncApiException) {
+            return $exception;
+        }
+        if ($exception instanceof RequestException) {
+            $response = $exception->getResponse();
+            if ($response !== null) {
+                return self::httpErrorFromResponse($response, $exception);
+            }
+        }
+        if ($exception instanceof \Throwable) {
+            return new AsyncApiException($exception->getMessage(), 0, null, $exception);
+        }
+        return new AsyncApiException(is_string($exception) ? $exception : 'Request failed');
+    }
+
+    /**
+     * Decode a successful response. Status is checked before JSON decoding;
+     * 3xx (redirects are never followed) and 4xx/5xx raise, 204 / empty body yields [].
+     */
+    private static function decodeHttpResponse($response): array {
+        $status = (int)$response->getStatusCode();
+        if ($status >= 300) {
+            throw self::httpErrorFromResponse($response);
+        }
+        $body = (string)$response->getBody();
+        if ($status === 204 || trim($body) === '') {
+            return [];
+        }
+        $decoded = json_decode($body, true);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            throw new AsyncApiException("Invalid JSON response (HTTP {$status}): " . json_last_error_msg(), $status);
+        }
+        if ($decoded === null) {
+            return [];
+        }
+        if (!is_array($decoded)) {
+            throw new AsyncApiException("Unexpected JSON response (HTTP {$status}): expected object or array", $status);
+        }
+        return $decoded;
+    }
+
+    /**
      * Make an authenticated HTTP request to the API asynchronously.
      *
      * @param string $method HTTP method (GET, POST, DELETE)
@@ -1673,6 +1846,7 @@ class UnsandboxAsync {
 
         $options = [
             'headers' => $headers,
+            'allow_redirects' => false,
         ];
 
         if ($data !== null) {
@@ -1681,24 +1855,10 @@ class UnsandboxAsync {
 
         return $this->httpClient->requestAsync($method, $path, $options)->then(
             function ($response) {
-                $body = (string)$response->getBody();
-                $decoded = json_decode($body, true);
-                if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-                    throw new AsyncApiException("Invalid JSON response: " . json_last_error_msg());
-                }
-                return $decoded;
+                return self::decodeHttpResponse($response);
             },
             function ($exception) {
-                if ($exception instanceof RequestException) {
-                    $response = $exception->getResponse();
-                    if ($response !== null) {
-                        $body = (string)$response->getBody();
-                        $decoded = json_decode($body, true);
-                        $errorMessage = $decoded['error'] ?? $decoded['message'] ?? "HTTP " . $response->getStatusCode();
-                        throw new AsyncApiException($errorMessage, $response->getStatusCode(), $decoded, $exception);
-                    }
-                }
-                throw new AsyncApiException($exception->getMessage(), 0, null, $exception);
+                throw self::toApiException($exception);
             }
         );
     }
@@ -1729,28 +1889,15 @@ class UnsandboxAsync {
         $options = [
             'headers' => $headers,
             'body' => $body,
+            'allow_redirects' => false,
         ];
 
         return $this->httpClient->requestAsync($method, $path, $options)->then(
             function ($response) {
-                $body = (string)$response->getBody();
-                $decoded = json_decode($body, true);
-                if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-                    throw new AsyncApiException("Invalid JSON response: " . json_last_error_msg());
-                }
-                return $decoded;
+                return self::decodeHttpResponse($response);
             },
             function ($exception) {
-                if ($exception instanceof RequestException) {
-                    $response = $exception->getResponse();
-                    if ($response !== null) {
-                        $body = (string)$response->getBody();
-                        $decoded = json_decode($body, true);
-                        $errorMessage = $decoded['error'] ?? $decoded['message'] ?? "HTTP " . $response->getStatusCode();
-                        throw new AsyncApiException($errorMessage, $response->getStatusCode(), $decoded, $exception);
-                    }
-                }
-                throw new AsyncApiException($exception->getMessage(), 0, null, $exception);
+                throw self::toApiException($exception);
             }
         );
     }
@@ -1885,6 +2032,9 @@ class UnsandboxAsync {
             exit(3);
         } catch (AsyncApiException $e) {
             $this->cliError("API error: " . $e->getMessage());
+            foreach ($e->hintLines() as $line) {
+                fwrite(STDERR, $line . "\n");
+            }
             exit(4);
         } catch (\Exception $e) {
             $this->cliError("Error: " . $e->getMessage());

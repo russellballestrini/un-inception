@@ -143,15 +143,40 @@ public class UnsandboxAsync {
 
     /**
      * Exception thrown when an API request fails.
+     *
+     * <p>Carries our API's own error message, an upgrade (top up credit) URL when
+     * our API supplies one, and a retry hint (seconds) for 429 responses.
      */
     public static class ApiException extends RuntimeException {
         private final int statusCode;
         private final String responseBody;
+        private final String apiMessage;
+        private final String upgradeUrl;
+        private final int retryAfterSeconds;
+        private final boolean creditRequired;
 
         public ApiException(String message, int statusCode, String responseBody) {
+            this(message, statusCode, responseBody, null);
+        }
+
+        public ApiException(String message, int statusCode, String responseBody, String retryAfterHeader) {
             super(message);
             this.statusCode = statusCode;
             this.responseBody = responseBody;
+            Map<String, Object> json = parseErrorBody(responseBody);
+            this.apiMessage = extractApiMessage(json);
+            this.upgradeUrl = extractUpgradeUrl(json);
+            this.retryAfterSeconds = extractRetryAfter(retryAfterHeader, json);
+            this.creditRequired = creditRequiredFor(statusCode, json);
+        }
+
+        /** Build an exception from an HTTP error response, surfacing our API message. */
+        public static ApiException fromResponse(int statusCode, String responseBody, String retryAfterHeader) {
+            Map<String, Object> json = parseErrorBody(responseBody);
+            String msg = extractApiMessage(json);
+            String text = "API request failed with status " + statusCode
+                + (msg != null ? ": " + msg : "");
+            return new ApiException(text, statusCode, responseBody, retryAfterHeader);
         }
 
         public int getStatusCode() {
@@ -161,6 +186,140 @@ public class UnsandboxAsync {
         public String getResponseBody() {
             return responseBody;
         }
+
+        /** Our API's message (body "message", else "error"), or null. */
+        public String getApiMessage() {
+            return apiMessage;
+        }
+
+        /** Top-up URL (buy_credit_url, fund.card_url, or topup_url), or null. */
+        public String getUpgradeUrl() {
+            return upgradeUrl;
+        }
+
+        /** Retry hint in seconds (Retry-After header or body retry_after_s), or -1 when unknown. */
+        public int getRetryAfterSeconds() {
+            return retryAfterSeconds;
+        }
+
+        /** True for 402, and for 403 responses that ask for credit/payment. */
+        public boolean isCreditRequired() {
+            return creditRequired;
+        }
+
+        /** True for HTTP 429 (rate limited / concurrency limit). */
+        public boolean isRateLimited() {
+            return statusCode == 429;
+        }
+
+        /** Human-readable CLI hint: "Error: msg" plus top-up and retry lines when known. */
+        public String formatHint() {
+            return formatErrorHint(statusCode, apiMessage, upgradeUrl, retryAfterSeconds);
+        }
+    }
+
+    /** Parse an error body as a JSON object; empty map on anything else. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseErrorBody(String body) {
+        if (body == null || body.trim().isEmpty() || !body.trim().startsWith("{")) {
+            return new HashMap<>();
+        }
+        try {
+            Object v = parseJsonValue(body);
+            return v instanceof Map ? (Map<String, Object>) v : new HashMap<>();
+        } catch (Exception e) {
+            return new HashMap<>();
+        }
+    }
+
+    private static String nonEmptyString(Object v) {
+        if (v instanceof String && !((String) v).isEmpty()) {
+            return (String) v;
+        }
+        return null;
+    }
+
+    private static String extractApiMessage(Map<String, Object> json) {
+        String msg = nonEmptyString(json.get("message"));
+        return msg != null ? msg : nonEmptyString(json.get("error"));
+    }
+
+    private static String extractUpgradeUrl(Map<String, Object> json) {
+        String url = nonEmptyString(json.get("buy_credit_url"));
+        if (url == null && json.get("fund") instanceof Map) {
+            url = nonEmptyString(((Map<?, ?>) json.get("fund")).get("card_url"));
+        }
+        return url != null ? url : nonEmptyString(json.get("topup_url"));
+    }
+
+    private static int extractRetryAfter(String header, Map<String, Object> json) {
+        if (header != null) {
+            try {
+                int v = Integer.parseInt(header.trim());
+                if (v >= 0) return v;
+            } catch (NumberFormatException e) {
+                // HTTP-date form: fall through to body hint
+            }
+        }
+        Object v = json.get("retry_after_s");
+        if (v instanceof Number) {
+            return Math.max(0, (int) Math.ceil(((Number) v).doubleValue()));
+        }
+        if (v instanceof String) {
+            try {
+                return Math.max(0, (int) Math.ceil(Double.parseDouble((String) v)));
+            } catch (NumberFormatException e) {
+                // ignore
+            }
+        }
+        return -1;
+    }
+
+    private static boolean creditRequiredFor(int status, Map<String, Object> json) {
+        if (status == 402) return true;
+        if (status != 403) return false;
+        if (extractUpgradeUrl(json) != null) return true;
+        for (String k : new String[] {"error", "code"}) {
+            Object v = json.get(k);
+            if (v == null) continue;
+            String s = v.toString().toLowerCase(Locale.ROOT);
+            if (s.contains("credit") || s.contains("payment") || s.contains("insufficient")) return true;
+        }
+        return false;
+    }
+
+    private static String formatErrorHint(int status, String apiMessage, String upgradeUrl, int retryAfter) {
+        StringBuilder sb = new StringBuilder("Error: ");
+        sb.append(apiMessage != null ? apiMessage : "HTTP " + status);
+        if (upgradeUrl != null) sb.append("\nTop up credit: ").append(upgradeUrl);
+        if (status == 429 && retryAfter >= 0) sb.append("\nRetry after ").append(retryAfter).append("s");
+        return sb.toString();
+    }
+
+    /** Read a whole response stream as UTF-8, newlines preserved; "" for null. */
+    private static String readBody(InputStream in) throws IOException {
+        if (in == null) return "";
+        try (InputStream is = in) {
+            return new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Find an ApiException in a cause chain (CompletionException / ExecutionException wrappers). */
+    private static ApiException findApiException(Throwable t) {
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (t instanceof ApiException) return (ApiException) t;
+        }
+        return null;
+    }
+
+    /** Max consecutive 429 responses tolerated by poll loops before giving up. */
+    private static final int MAX_RATE_LIMIT_RETRIES = 10;
+
+    /** Sleep before retrying a 429: Retry-After hint, else 2s doubling backoff, capped at 60s. */
+    private static long rateLimitDelayMs(ApiException e, int attempt) {
+        int hinted = e.getRetryAfterSeconds();
+        long secs = hinted >= 0 ? hinted : Math.min(60L, 2L << Math.min(attempt, 5));
+        return Math.min(60L, Math.max(1L, secs)) * 1000L;
     }
 
     // ========================================================================
@@ -343,6 +502,8 @@ public class UnsandboxAsync {
         String signature = signRequest(secretKey, timestamp, method, path, sendsBody ? body : null);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        // Never follow redirects: HMAC headers must not leak to another host
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
         conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
         conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
@@ -352,40 +513,28 @@ public class UnsandboxAsync {
         conn.setRequestProperty("X-Signature", signature);
         conn.setRequestProperty("Content-Type", "application/json");
 
-        // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
-        if (sendsBody) {
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-
-        int responseCode = conn.getResponseCode();
+        int responseCode;
         String responseBody;
-
-        InputStream inputStream = (responseCode >= 200 && responseCode < 300)
-            ? conn.getInputStream()
-            : conn.getErrorStream();
-
-        if (inputStream == null) {
-            responseBody = "";
-        } else {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
+        String retryAfter;
+        try {
+            // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
+            if (sendsBody) {
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
                 }
-                responseBody = sb.toString();
             }
+            responseCode = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((responseCode >= 200 && responseCode < 300)
+                ? conn.getInputStream()
+                : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
 
         if (responseCode < 200 || responseCode >= 300) {
-            throw new ApiException(
-                "API request failed with status " + responseCode,
-                responseCode,
-                responseBody
-            );
+            throw ApiException.fromResponse(responseCode, responseBody, retryAfter);
         }
 
         return responseBody;
@@ -753,16 +902,26 @@ public class UnsandboxAsync {
     // Language Detection
     // ========================================================================
 
+    // Mirrors clients/c/src/un.c detect_language_from_extension exactly
     private static final Map<String, String> LANGUAGE_MAP = new HashMap<>();
     static {
         LANGUAGE_MAP.put("py", "python");
         LANGUAGE_MAP.put("js", "javascript");
+        LANGUAGE_MAP.put("mjs", "javascript");
+        LANGUAGE_MAP.put("cjs", "javascript");
         LANGUAGE_MAP.put("ts", "typescript");
         LANGUAGE_MAP.put("rb", "ruby");
         LANGUAGE_MAP.put("php", "php");
         LANGUAGE_MAP.put("pl", "perl");
+        LANGUAGE_MAP.put("pm", "perl");
+        LANGUAGE_MAP.put("raku", "raku");
+        LANGUAGE_MAP.put("rakumod", "raku");
+        LANGUAGE_MAP.put("p6", "raku");
+        LANGUAGE_MAP.put("pl6", "raku");
         LANGUAGE_MAP.put("sh", "bash");
+        LANGUAGE_MAP.put("bash", "bash");
         LANGUAGE_MAP.put("r", "r");
+        LANGUAGE_MAP.put("R", "r");
         LANGUAGE_MAP.put("lua", "lua");
         LANGUAGE_MAP.put("go", "go");
         LANGUAGE_MAP.put("rs", "rust");
@@ -772,9 +931,11 @@ public class UnsandboxAsync {
         LANGUAGE_MAP.put("cxx", "cpp");
         LANGUAGE_MAP.put("java", "java");
         LANGUAGE_MAP.put("kt", "kotlin");
+        LANGUAGE_MAP.put("kts", "kotlin");
         LANGUAGE_MAP.put("m", "objc");
         LANGUAGE_MAP.put("cs", "csharp");
         LANGUAGE_MAP.put("fs", "fsharp");
+        LANGUAGE_MAP.put("fsx", "fsharp");
         LANGUAGE_MAP.put("hs", "haskell");
         LANGUAGE_MAP.put("ml", "ocaml");
         LANGUAGE_MAP.put("clj", "clojure");
@@ -791,18 +952,24 @@ public class UnsandboxAsync {
         LANGUAGE_MAP.put("cr", "crystal");
         LANGUAGE_MAP.put("dart", "dart");
         LANGUAGE_MAP.put("groovy", "groovy");
+        LANGUAGE_MAP.put("f", "fortran");
         LANGUAGE_MAP.put("f90", "fortran");
         LANGUAGE_MAP.put("f95", "fortran");
+        LANGUAGE_MAP.put("f03", "fortran");
+        LANGUAGE_MAP.put("f08", "fortran");
         LANGUAGE_MAP.put("lisp", "commonlisp");
-        LANGUAGE_MAP.put("lsp", "commonlisp");
+        LANGUAGE_MAP.put("cl", "commonlisp");
+        LANGUAGE_MAP.put("lsp", "lumbda");
         LANGUAGE_MAP.put("cob", "cobol");
+        LANGUAGE_MAP.put("cbl", "cobol");
         LANGUAGE_MAP.put("tcl", "tcl");
-        LANGUAGE_MAP.put("raku", "raku");
+        LANGUAGE_MAP.put("awk", "awk");
         LANGUAGE_MAP.put("pro", "prolog");
         LANGUAGE_MAP.put("p", "prolog");
         LANGUAGE_MAP.put("4th", "forth");
         LANGUAGE_MAP.put("forth", "forth");
         LANGUAGE_MAP.put("fth", "forth");
+        LANGUAGE_MAP.put("ps1", "powershell");
     }
 
     /**
@@ -815,8 +982,13 @@ public class UnsandboxAsync {
         if (filename == null || !filename.contains(".")) {
             return null;
         }
-        String ext = filename.substring(filename.lastIndexOf('.') + 1).toLowerCase();
-        return LANGUAGE_MAP.get(ext);
+        String ext = filename.substring(filename.lastIndexOf('.') + 1);
+        // A dot in a directory name ("pkg.d/run") is not an extension
+        if (ext.indexOf('/') >= 0) {
+            return null;
+        }
+        String lang = LANGUAGE_MAP.get(ext);
+        return lang != null ? lang : LANGUAGE_MAP.get(ext.toLowerCase(Locale.ROOT));
     }
 
     /**
@@ -992,7 +1164,7 @@ public class UnsandboxAsync {
         CompletableFuture<Map<String, Object>> result = new CompletableFuture<>();
         long startTime = System.currentTimeMillis();
 
-        pollJob(result, jobId, pk, sk, 0, startTime, timeoutMs);
+        pollJob(result, jobId, pk, sk, 0, startTime, timeoutMs, 0, 0L);
 
         return result;
     }
@@ -1004,10 +1176,12 @@ public class UnsandboxAsync {
         String secretKey,
         int pollCount,
         long startTime,
-        long timeoutMs
+        long timeoutMs,
+        int rateLimited,
+        long overrideDelayMs
     ) {
         int delayIdx = Math.min(pollCount, POLL_DELAYS_MS.length - 1);
-        int delayMs = POLL_DELAYS_MS[delayIdx];
+        long delayMs = overrideDelayMs > 0 ? overrideDelayMs : POLL_DELAYS_MS[delayIdx];
 
         scheduler.schedule(() -> {
             // Check timeout
@@ -1019,6 +1193,13 @@ public class UnsandboxAsync {
             getJob(jobId, publicKey, secretKey)
                 .whenComplete((response, error) -> {
                     if (error != null) {
+                        // 429: honor Retry-After, bounded; every other error propagates unchanged
+                        ApiException api = findApiException(error);
+                        if (api != null && api.isRateLimited() && rateLimited < MAX_RATE_LIMIT_RETRIES) {
+                            pollJob(result, jobId, publicKey, secretKey, pollCount, startTime, timeoutMs,
+                                rateLimited + 1, rateLimitDelayMs(api, rateLimited));
+                            return;
+                        }
                         result.completeExceptionally(error);
                         return;
                     }
@@ -1034,7 +1215,7 @@ public class UnsandboxAsync {
                     }
 
                     // Still running, schedule next poll
-                    pollJob(result, jobId, publicKey, secretKey, pollCount + 1, startTime, timeoutMs);
+                    pollJob(result, jobId, publicKey, secretKey, pollCount + 1, startTime, timeoutMs, 0, 0L);
                 });
         }, delayMs, TimeUnit.MILLISECONDS);
     }
@@ -2130,24 +2311,27 @@ public class UnsandboxAsync {
     /** POST {portal}/api/invoices with a prepared JSON body (no HMAC auth). */
     private static Map<String, Object> createInvoiceSync(String body) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(PORTAL_BASE + "/api/invoices").openConnection();
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
         conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setDoOutput(true);
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body.getBytes(StandardCharsets.UTF_8));
-        }
-        int code = conn.getResponseCode();
-        InputStream in = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        String responseBody = "";
-        if (in != null) {
-            try (InputStream is = in) {
-                responseBody = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        int code;
+        String responseBody;
+        String retryAfter;
+        try {
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
             }
+            code = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
         if (code < 200 || code >= 300) {
-            throw new ApiException("API request failed with status " + code, code, responseBody);
+            throw ApiException.fromResponse(code, responseBody, retryAfter);
         }
         return parseJson(responseBody);
     }
@@ -2331,6 +2515,7 @@ public class UnsandboxAsync {
         try {
             response = java.net.http.HttpClient.newBuilder()
                 .connectTimeout(java.time.Duration.ofMillis(DEFAULT_TIMEOUT_MS))
+                .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
                 .build()
                 .send(request, java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
@@ -2342,11 +2527,8 @@ public class UnsandboxAsync {
         String responseBody = response.body();
 
         if (responseCode < 200 || responseCode >= 300) {
-            throw new ApiException(
-                "API request failed with status " + responseCode,
-                responseCode,
-                responseBody
-            );
+            throw ApiException.fromResponse(responseCode, responseBody,
+                response.headers().firstValue("Retry-After").orElse(null));
         }
 
         return parseJson(responseBody);
@@ -2391,6 +2573,12 @@ public class UnsandboxAsync {
         try {
             cliMain(args);
         } catch (Exception e) {
+            ApiException api = findApiException(e);
+            if (api != null) {
+                // 402/403 credit and 429 limits: our API message, top-up URL, retry hint
+                System.err.println(api.formatHint());
+                System.exit(1);
+            }
             System.err.println("Error: " + e.getMessage());
             System.exit(1);
         }

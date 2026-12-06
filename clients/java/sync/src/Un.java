@@ -112,15 +112,40 @@ public class Un {
 
     /**
      * Exception thrown when an API request fails.
+     *
+     * <p>Carries our API's own error message, an upgrade (top up credit) URL when
+     * our API supplies one, and a retry hint (seconds) for 429 responses.
      */
     public static class ApiException extends RuntimeException {
         private final int statusCode;
         private final String responseBody;
+        private final String apiMessage;
+        private final String upgradeUrl;
+        private final int retryAfterSeconds;
+        private final boolean creditRequired;
 
         public ApiException(String message, int statusCode, String responseBody) {
+            this(message, statusCode, responseBody, null);
+        }
+
+        public ApiException(String message, int statusCode, String responseBody, String retryAfterHeader) {
             super(message);
             this.statusCode = statusCode;
             this.responseBody = responseBody;
+            Map<String, Object> json = parseErrorBody(responseBody);
+            this.apiMessage = extractApiMessage(json);
+            this.upgradeUrl = extractUpgradeUrl(json);
+            this.retryAfterSeconds = extractRetryAfter(retryAfterHeader, json);
+            this.creditRequired = creditRequiredFor(statusCode, json);
+        }
+
+        /** Build an exception from an HTTP error response, surfacing our API message. */
+        public static ApiException fromResponse(int statusCode, String responseBody, String retryAfterHeader) {
+            Map<String, Object> json = parseErrorBody(responseBody);
+            String msg = extractApiMessage(json);
+            String text = "API request failed with status " + statusCode
+                + (msg != null ? ": " + msg : "");
+            return new ApiException(text, statusCode, responseBody, retryAfterHeader);
         }
 
         public int getStatusCode() {
@@ -130,6 +155,132 @@ public class Un {
         public String getResponseBody() {
             return responseBody;
         }
+
+        /** Our API's message (body "message", else "error"), or null. */
+        public String getApiMessage() {
+            return apiMessage;
+        }
+
+        /** Top-up URL (buy_credit_url, fund.card_url, or topup_url), or null. */
+        public String getUpgradeUrl() {
+            return upgradeUrl;
+        }
+
+        /** Retry hint in seconds (Retry-After header or body retry_after_s), or -1 when unknown. */
+        public int getRetryAfterSeconds() {
+            return retryAfterSeconds;
+        }
+
+        /** True for 402, and for 403 responses that ask for credit/payment. */
+        public boolean isCreditRequired() {
+            return creditRequired;
+        }
+
+        /** True for HTTP 429 (rate limited / concurrency limit). */
+        public boolean isRateLimited() {
+            return statusCode == 429;
+        }
+
+        /** Human-readable CLI hint: "Error: msg" plus top-up and retry lines when known. */
+        public String formatHint() {
+            return formatErrorHint(statusCode, apiMessage, upgradeUrl, retryAfterSeconds);
+        }
+    }
+
+    /** Parse an error body as a JSON object; empty map on anything else. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseErrorBody(String body) {
+        if (body == null || body.trim().isEmpty() || !body.trim().startsWith("{")) {
+            return new HashMap<>();
+        }
+        try {
+            Object v = parseJsonValue(body);
+            return v instanceof Map ? (Map<String, Object>) v : new HashMap<>();
+        } catch (Exception e) {
+            return new HashMap<>();
+        }
+    }
+
+    private static String nonEmptyString(Object v) {
+        if (v instanceof String && !((String) v).isEmpty()) {
+            return (String) v;
+        }
+        return null;
+    }
+
+    private static String extractApiMessage(Map<String, Object> json) {
+        String msg = nonEmptyString(json.get("message"));
+        return msg != null ? msg : nonEmptyString(json.get("error"));
+    }
+
+    private static String extractUpgradeUrl(Map<String, Object> json) {
+        String url = nonEmptyString(json.get("buy_credit_url"));
+        if (url == null && json.get("fund") instanceof Map) {
+            url = nonEmptyString(((Map<?, ?>) json.get("fund")).get("card_url"));
+        }
+        return url != null ? url : nonEmptyString(json.get("topup_url"));
+    }
+
+    private static int extractRetryAfter(String header, Map<String, Object> json) {
+        if (header != null) {
+            try {
+                int v = Integer.parseInt(header.trim());
+                if (v >= 0) return v;
+            } catch (NumberFormatException e) {
+                // HTTP-date form: fall through to body hint
+            }
+        }
+        Object v = json.get("retry_after_s");
+        if (v instanceof Number) {
+            return Math.max(0, (int) Math.ceil(((Number) v).doubleValue()));
+        }
+        if (v instanceof String) {
+            try {
+                return Math.max(0, (int) Math.ceil(Double.parseDouble((String) v)));
+            } catch (NumberFormatException e) {
+                // ignore
+            }
+        }
+        return -1;
+    }
+
+    private static boolean creditRequiredFor(int status, Map<String, Object> json) {
+        if (status == 402) return true;
+        if (status != 403) return false;
+        if (extractUpgradeUrl(json) != null) return true;
+        for (String k : new String[] {"error", "code"}) {
+            Object v = json.get(k);
+            if (v == null) continue;
+            String s = v.toString().toLowerCase(Locale.ROOT);
+            if (s.contains("credit") || s.contains("payment") || s.contains("insufficient")) return true;
+        }
+        return false;
+    }
+
+    private static String formatErrorHint(int status, String apiMessage, String upgradeUrl, int retryAfter) {
+        StringBuilder sb = new StringBuilder("Error: ");
+        sb.append(apiMessage != null ? apiMessage : "HTTP " + status);
+        if (upgradeUrl != null) sb.append("\nTop up credit: ").append(upgradeUrl);
+        if (status == 429 && retryAfter >= 0) sb.append("\nRetry after ").append(retryAfter).append("s");
+        return sb.toString();
+    }
+
+    /** Read a whole response stream as UTF-8, newlines preserved; "" for null. */
+    private static String readBody(InputStream in) throws IOException {
+        if (in == null) return "";
+        try (InputStream is = in) {
+            return new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Max consecutive 429 responses tolerated by poll loops before giving up. */
+    private static final int MAX_RATE_LIMIT_RETRIES = 10;
+
+    /** Sleep before retrying a 429: Retry-After hint, else 2s doubling backoff, capped at 60s. */
+    private static long rateLimitDelayMs(ApiException e, int attempt) {
+        int hinted = e.getRetryAfterSeconds();
+        long secs = hinted >= 0 ? hinted : Math.min(60L, 2L << Math.min(attempt, 5));
+        return Math.min(60L, Math.max(1L, secs)) * 1000L;
     }
 
     /**
@@ -420,6 +571,8 @@ public class Un {
         String signature = signRequest(secretKey, timestamp, method, path, sendsBody ? body : null);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        // Never follow redirects: HMAC headers must not leak to another host
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
         conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
         conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
@@ -429,32 +582,24 @@ public class Un {
         conn.setRequestProperty("X-Signature", signature);
         conn.setRequestProperty("Content-Type", "application/json");
 
-        // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
-        if (sendsBody) {
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-
-        int responseCode = conn.getResponseCode();
+        int responseCode;
         String responseBody;
-
-        InputStream inputStream = (responseCode >= 200 && responseCode < 300)
-            ? conn.getInputStream()
-            : conn.getErrorStream();
-
-        if (inputStream == null) {
-            responseBody = "";
-        } else {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
+        String retryAfter;
+        try {
+            // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
+            if (sendsBody) {
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
                 }
-                responseBody = sb.toString();
             }
+            responseCode = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((responseCode >= 200 && responseCode < 300)
+                ? conn.getInputStream()
+                : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
 
         if (responseCode == 428) {
@@ -473,11 +618,7 @@ public class Un {
         }
 
         if (responseCode < 200 || responseCode >= 300) {
-            throw new ApiException(
-                "API request failed with status " + responseCode,
-                responseCode,
-                responseBody
-            );
+            throw ApiException.fromResponse(responseCode, responseBody, retryAfter);
         }
 
         return responseBody;
@@ -508,6 +649,8 @@ public class Un {
         String signature = signRequest(secretKey, timestamp, method, path, sendsBody ? body : null);
 
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        // Never follow redirects: HMAC headers must not leak to another host
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
         conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
         conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
@@ -521,42 +664,28 @@ public class Un {
             conn.setRequestProperty("X-Sudo-Challenge", challengeId);
         }
 
-        // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
-        if (sendsBody) {
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-        } else if ("DELETE".equals(method)) {
-            conn.setRequestMethod("DELETE");
-        }
-
-        int responseCode = conn.getResponseCode();
+        int responseCode;
         String responseBody;
-
-        InputStream inputStream = (responseCode >= 200 && responseCode < 300)
-            ? conn.getInputStream()
-            : conn.getErrorStream();
-
-        if (inputStream == null) {
-            responseBody = "";
-        } else {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
+        String retryAfter;
+        try {
+            // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
+            if (sendsBody) {
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
                 }
-                responseBody = sb.toString();
             }
+            responseCode = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((responseCode >= 200 && responseCode < 300)
+                ? conn.getInputStream()
+                : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
 
         if (responseCode < 200 || responseCode >= 300) {
-            throw new ApiException(
-                "API request failed with status " + responseCode,
-                responseCode,
-                responseBody
-            );
+            throw ApiException.fromResponse(responseCode, responseBody, retryAfter);
         }
 
         return parseJson(responseBody);
@@ -970,16 +1099,26 @@ public class Un {
     // Language Detection
     // ========================================================================
 
+    // Mirrors clients/c/src/un.c detect_language_from_extension exactly
     private static final Map<String, String> LANGUAGE_MAP = new HashMap<>();
     static {
         LANGUAGE_MAP.put("py", "python");
         LANGUAGE_MAP.put("js", "javascript");
+        LANGUAGE_MAP.put("mjs", "javascript");
+        LANGUAGE_MAP.put("cjs", "javascript");
         LANGUAGE_MAP.put("ts", "typescript");
         LANGUAGE_MAP.put("rb", "ruby");
         LANGUAGE_MAP.put("php", "php");
         LANGUAGE_MAP.put("pl", "perl");
+        LANGUAGE_MAP.put("pm", "perl");
+        LANGUAGE_MAP.put("raku", "raku");
+        LANGUAGE_MAP.put("rakumod", "raku");
+        LANGUAGE_MAP.put("p6", "raku");
+        LANGUAGE_MAP.put("pl6", "raku");
         LANGUAGE_MAP.put("sh", "bash");
+        LANGUAGE_MAP.put("bash", "bash");
         LANGUAGE_MAP.put("r", "r");
+        LANGUAGE_MAP.put("R", "r");
         LANGUAGE_MAP.put("lua", "lua");
         LANGUAGE_MAP.put("go", "go");
         LANGUAGE_MAP.put("rs", "rust");
@@ -989,9 +1128,11 @@ public class Un {
         LANGUAGE_MAP.put("cxx", "cpp");
         LANGUAGE_MAP.put("java", "java");
         LANGUAGE_MAP.put("kt", "kotlin");
+        LANGUAGE_MAP.put("kts", "kotlin");
         LANGUAGE_MAP.put("m", "objc");
         LANGUAGE_MAP.put("cs", "csharp");
         LANGUAGE_MAP.put("fs", "fsharp");
+        LANGUAGE_MAP.put("fsx", "fsharp");
         LANGUAGE_MAP.put("hs", "haskell");
         LANGUAGE_MAP.put("ml", "ocaml");
         LANGUAGE_MAP.put("clj", "clojure");
@@ -1008,18 +1149,24 @@ public class Un {
         LANGUAGE_MAP.put("cr", "crystal");
         LANGUAGE_MAP.put("dart", "dart");
         LANGUAGE_MAP.put("groovy", "groovy");
+        LANGUAGE_MAP.put("f", "fortran");
         LANGUAGE_MAP.put("f90", "fortran");
         LANGUAGE_MAP.put("f95", "fortran");
+        LANGUAGE_MAP.put("f03", "fortran");
+        LANGUAGE_MAP.put("f08", "fortran");
         LANGUAGE_MAP.put("lisp", "commonlisp");
-        LANGUAGE_MAP.put("lsp", "commonlisp");
+        LANGUAGE_MAP.put("cl", "commonlisp");
+        LANGUAGE_MAP.put("lsp", "lumbda");
         LANGUAGE_MAP.put("cob", "cobol");
+        LANGUAGE_MAP.put("cbl", "cobol");
         LANGUAGE_MAP.put("tcl", "tcl");
-        LANGUAGE_MAP.put("raku", "raku");
+        LANGUAGE_MAP.put("awk", "awk");
         LANGUAGE_MAP.put("pro", "prolog");
         LANGUAGE_MAP.put("p", "prolog");
         LANGUAGE_MAP.put("4th", "forth");
         LANGUAGE_MAP.put("forth", "forth");
         LANGUAGE_MAP.put("fth", "forth");
+        LANGUAGE_MAP.put("ps1", "powershell");
     }
 
     /**
@@ -1032,8 +1179,13 @@ public class Un {
         if (filename == null || !filename.contains(".")) {
             return null;
         }
-        String ext = filename.substring(filename.lastIndexOf('.') + 1).toLowerCase();
-        return LANGUAGE_MAP.get(ext);
+        String ext = filename.substring(filename.lastIndexOf('.') + 1);
+        // A dot in a directory name ("pkg.d/run") is not an extension
+        if (ext.indexOf('/') >= 0) {
+            return null;
+        }
+        String lang = LANGUAGE_MAP.get(ext);
+        return lang != null ? lang : LANGUAGE_MAP.get(ext.toLowerCase(Locale.ROOT));
     }
 
     /**
@@ -1220,6 +1372,7 @@ public class Un {
 
         long startTime = System.currentTimeMillis();
         int pollCount = 0;
+        int rateLimited = 0;
 
         while (true) {
             // Sleep before polling
@@ -1237,7 +1390,25 @@ public class Un {
                 throw new RuntimeException("Timeout waiting for job " + jobId);
             }
 
-            Map<String, Object> response = getJob(jobId, publicKey, secretKey);
+            Map<String, Object> response;
+            try {
+                response = getJob(jobId, publicKey, secretKey);
+                rateLimited = 0;
+            } catch (ApiException e) {
+                // 429: honor Retry-After, bounded; every other error propagates unchanged
+                if (!e.isRateLimited() || rateLimited >= MAX_RATE_LIMIT_RETRIES) {
+                    throw e;
+                }
+                long waitMs = rateLimitDelayMs(e, rateLimited);
+                rateLimited++;
+                try {
+                    Thread.sleep(waitMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Wait interrupted", ie);
+                }
+                continue;
+            }
             Object statusObj = response.get("status");
             if (statusObj != null) {
                 String status = statusObj.toString();
@@ -2502,24 +2673,27 @@ public class Un {
     ) throws IOException {
         String body = mapToJson(invoiceBody(amountUsd, paymentMethod, publicKey));
         HttpURLConnection conn = (HttpURLConnection) new URL(PORTAL_BASE + "/api/invoices").openConnection();
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
         conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
         conn.setRequestProperty("Content-Type", "application/json");
         conn.setDoOutput(true);
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body.getBytes(StandardCharsets.UTF_8));
-        }
-        int code = conn.getResponseCode();
-        InputStream in = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        String responseBody = "";
-        if (in != null) {
-            try (InputStream is = in) {
-                responseBody = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        int code;
+        String responseBody;
+        String retryAfter;
+        try {
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
             }
+            code = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
         if (code < 200 || code >= 300) {
-            throw new ApiException("API request failed with status " + code, code, responseBody);
+            throw ApiException.fromResponse(code, responseBody, retryAfter);
         }
         return parseJson(responseBody);
     }
@@ -3048,7 +3222,7 @@ public class Un {
         String[] res = logsFetchRaw(creds, source, lines, since, grep, level);
         int code = Integer.parseInt(res[0]);
         if (code != 200) {
-            throw new ApiException("HTTP " + code, code, res[1]);
+            throw ApiException.fromResponse(code, res[1], res[2]);
         }
         return parseJson(res[1]);
     }
@@ -3083,6 +3257,8 @@ public class Un {
     private static HttpURLConnection portalGet(String[] creds, String path, String query, int readTimeout) throws IOException {
         long timestamp = System.currentTimeMillis() / 1000;
         HttpURLConnection conn = (HttpURLConnection) new URL(PORTAL_BASE + path + query).openConnection();
+        // Never follow redirects: HMAC headers must not leak to another host
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod("GET");
         conn.setConnectTimeout(30000);
         conn.setReadTimeout(readTimeout);
@@ -3104,9 +3280,13 @@ public class Un {
     private static String[] logsFetchRaw(String[] creds, String source, int lines, String since, String grep, String level) throws IOException {
         String q = logsQuery("lines", String.valueOf(lines > 0 ? lines : 100), "since", since, "grep", grep, "level", level);
         HttpURLConnection conn = portalGet(creds, logsPath(source, false), q, DEFAULT_TIMEOUT_MS);
-        int code = conn.getResponseCode();
-        String body = readAll(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
-        return new String[] { String.valueOf(code), body };
+        try {
+            int code = conn.getResponseCode();
+            String body = readAll(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+            return new String[] { String.valueOf(code), body, conn.getHeaderField("Retry-After") };
+        } finally {
+            conn.disconnect();
+        }
     }
 
     /**
@@ -3142,17 +3322,26 @@ public class Un {
         String secretKey
     ) throws IOException {
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return logsStreamOnce(creds, source, grep, null, null, callback) == 200;
+        return logsStreamOnce(creds, source, grep, null, null, callback, null) == 200;
     }
 
-    /** One SSE connection; returns HTTP status (0 on a network error). */
-    private static int logsStreamOnce(String[] creds, String source, String grep, String level, String since, LogCallback callback) {
+    /**
+     * One SSE connection; returns HTTP status (0 on a network error). On a non-200
+     * status, errOut (when non-null, length >= 2) receives {body, Retry-After header}.
+     */
+    private static int logsStreamOnce(String[] creds, String source, String grep, String level, String since,
+                                      LogCallback callback, String[] errOut) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = portalGet(creds, logsPath(source, true), logsQuery("grep", grep, "level", level, "since", since), 0);
+            conn = portalGet(creds, logsPath(source, true), logsQuery("grep", grep, "level", level, "since", since), 0);
             conn.setRequestProperty("Accept", "text/event-stream");
             int code = conn.getResponseCode();
             if (code != 200) {
-                readAll(conn.getErrorStream());
+                String errBody = readAll(conn.getErrorStream());
+                if (errOut != null && errOut.length >= 2) {
+                    errOut[0] = errBody;
+                    errOut[1] = conn.getHeaderField("Retry-After");
+                }
                 return code;
             }
             try (BufferedReader reader = new BufferedReader(
@@ -3178,6 +3367,23 @@ public class Un {
             return 200;
         } catch (IOException e) {
             return 0;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Print a logs HTTP error: our API message, plus top-up URL on credit-required
+     * 402/403 and retry hint on 429. A bare 401 with no message reads "authentication failed".
+     */
+    private static void printLogsHttpError(int code, String body, String retryAfter) {
+        ApiException ex = new ApiException("HTTP " + code, code, body != null ? body : "", retryAfter);
+        if (ex.getApiMessage() != null || ex.isCreditRequired() || code == 429) {
+            System.err.println(ex.formatHint().replaceFirst("^Error: ", "Error: HTTP " + code + " \u2014 "));
+        } else if (code == 401) {
+            System.err.println("Error: HTTP 401 (authentication failed)");
+        } else {
+            System.err.println("Error: HTTP " + code);
         }
     }
 
@@ -3187,13 +3393,22 @@ public class Un {
      * (401/403 or another 4xx).
      */
     public static int logsFollow(String[] creds, String source, String grep, String level, LogCallback callback) {
+        return logsFollow(creds, source, grep, level, callback, null);
+    }
+
+    /**
+     * Like {@link #logsFollow(String[], String, String, String, LogCallback)}; on a 4xx
+     * exit, errOut (when non-null, length >= 2) receives {body, Retry-After header}.
+     */
+    public static int logsFollow(String[] creds, String source, String grep, String level, LogCallback callback,
+                                 String[] errOut) {
         int delay = 2;
         final long[] lastRecv = {0};
         String since = null;
         LogCallback cb = (src, l) -> { lastRecv[0] = System.currentTimeMillis() / 1000; callback.onLogLine(src, l); };
         while (true) {
             long start = System.currentTimeMillis() / 1000;
-            int code = logsStreamOnce(creds, source, grep, level, since, cb);
+            int code = logsStreamOnce(creds, source, grep, level, since, cb, errOut);
             if (System.currentTimeMillis() / 1000 - start > 30) delay = 2;
             if (code >= 400 && code < 500) return code;
             try { Thread.sleep(delay * 1000L); } catch (InterruptedException e) { return 0; }
@@ -3307,13 +3522,13 @@ public class Un {
         }
         if (follow) {
             System.err.println("Streaming " + source + " logs... (Ctrl+C to stop)");
+            String[] errOut = new String[2];
             int code = logsFollow(creds, source, grep, level, (src, l) -> {
                 if (src.isEmpty()) System.out.println(l);
                 else System.out.println(String.format("\033[36m%-12s\033[0m %s", src, l));
                 System.out.flush();
-            });
-            if (code == 401 || code == 403) System.err.println("Error: HTTP " + code + " (auth failed)");
-            else if (code != 0) System.err.println("Error: HTTP " + code);
+            }, errOut);
+            if (code != 0) printLogsHttpError(code, errOut[0], errOut[1]);
             return 1;
         }
         if (since == null || since.isEmpty()) {
@@ -3329,14 +3544,7 @@ public class Un {
         }
         int code = Integer.parseInt(res[0]);
         if (code != 200) {
-            String msg = null;
-            try {
-                Object err = parseJson(res[1]).get("error");
-                if (err instanceof String) msg = (String) err;
-            } catch (Exception e) {
-                msg = null;
-            }
-            System.err.println("Error: HTTP " + code + (msg != null ? " \u2014 " + msg : ""));
+            printLogsHttpError(code, res[1], res[2]);
             return 1;
         }
         writeLogCursor();
@@ -3408,10 +3616,17 @@ public class Un {
     public static boolean healthCheck() {
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + "/health").openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            return conn.getResponseCode() == 200;
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                int code = conn.getResponseCode();
+                readBody(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+                return code == 200;
+            } finally {
+                conn.disconnect();
+            }
         } catch (Exception e) {
             return false;
         }
@@ -3572,6 +3787,7 @@ public class Un {
         try {
             response = java.net.http.HttpClient.newBuilder()
                 .connectTimeout(java.time.Duration.ofMillis(DEFAULT_TIMEOUT_MS))
+                .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
                 .build()
                 .send(request, java.net.http.HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
@@ -3583,11 +3799,8 @@ public class Un {
         String responseBody = response.body();
 
         if (responseCode < 200 || responseCode >= 300) {
-            throw new ApiException(
-                "API request failed with status " + responseCode,
-                responseCode,
-                responseBody
-            );
+            throw ApiException.fromResponse(responseCode, responseBody,
+                response.headers().firstValue("Retry-After").orElse(null));
         }
 
         return parseJson(responseBody);
@@ -3603,6 +3816,10 @@ public class Un {
     public static void main(String[] args) {
         try {
             cliMain(args);
+        } catch (ApiException e) {
+            // 402/403 credit and 429 limits: our API message, top-up URL, retry hint
+            System.err.println(e.formatHint());
+            System.exit(1);
         } catch (Exception e) {
             System.err.println("Error: " + e.getMessage());
             System.exit(1);
@@ -4689,7 +4906,7 @@ public class Un {
         String url = buyCreditUrl(publicKey);
         System.out.println("Opening buy credit page in browser...");
         System.out.println("If browser doesn't open, visit: " + url);
-        String os = System.getProperty("os.name", "").toLowerCase();
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         String[] cmd = os.contains("mac") ? new String[] {"open", url}
             : os.contains("win") ? new String[] {"rundll32", "url.dll,FileProtocolHandler", url}
             : new String[] {"xdg-open", url};
@@ -4730,8 +4947,9 @@ public class Un {
                 state = "invalid";
             }
         } else {
-            Object msg = data.get("error") != null ? data.get("error") : data.get("message");
-            System.err.println("Error: HTTP " + code + (msg != null ? " " + msg : ""));
+            // 402/403 credit and 429 limits surface our API message, top-up URL, retry hint
+            System.err.println(formatErrorHint(code, extractApiMessage(data), extractUpgradeUrl(data),
+                extractRetryAfter(null, data)).replaceFirst("^Error: ", "Error: HTTP " + code + " "));
             System.exit(4);
             return;
         }
@@ -4859,33 +5077,30 @@ public class Un {
     private static Object[] signedPost(String publicKey, String secretKey, String path, String body, String otp, String challenge) throws IOException {
         long timestamp = System.currentTimeMillis() / 1000;
         HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + path).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
-        conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
-        conn.setRequestProperty("Authorization", "Bearer " + publicKey);
-        conn.setRequestProperty("X-Timestamp", String.valueOf(timestamp));
-        conn.setRequestProperty("X-Signature", signRequest(secretKey, timestamp, "POST", path, body));
-        conn.setRequestProperty("Content-Type", "application/json");
-        if (otp != null) {
-            conn.setRequestProperty("X-Sudo-OTP", otp);
-            conn.setRequestProperty("X-Sudo-Challenge", challenge != null ? challenge : "");
-        }
-        conn.setDoOutput(true);
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(body.getBytes(StandardCharsets.UTF_8));
-        }
-        int code = conn.getResponseCode();
-        InputStream in = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-        String text = "";
-        if (in != null) {
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    sb.append(line);
-                }
-                text = sb.toString();
+        int code;
+        String text;
+        try {
+            // Never follow redirects: HMAC headers must not leak to another host
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setRequestProperty("Authorization", "Bearer " + publicKey);
+            conn.setRequestProperty("X-Timestamp", String.valueOf(timestamp));
+            conn.setRequestProperty("X-Signature", signRequest(secretKey, timestamp, "POST", path, body));
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (otp != null) {
+                conn.setRequestProperty("X-Sudo-OTP", otp);
+                conn.setRequestProperty("X-Sudo-Challenge", challenge != null ? challenge : "");
             }
+            conn.setDoOutput(true);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            code = conn.getResponseCode();
+            text = readBody((code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
         }
         Map<String, Object> json;
         try {

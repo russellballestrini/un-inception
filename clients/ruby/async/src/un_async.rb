@@ -80,6 +80,9 @@ module UnAsync
   # Polling delays in milliseconds for exponential backoff
   POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000].freeze
 
+  # Max consecutive HTTP 429 responses tolerated in poll loops before failing
+  MAX_RATE_LIMIT_RETRIES = 10
+
   # Languages cache TTL in seconds (1 hour)
   LANGUAGES_CACHE_TTL = 3600
 
@@ -90,16 +93,97 @@ module UnAsync
   class CredentialsError < StandardError; end
 
   # Error raised for API request failures
+  #
+  # Carries HTTP status, our API's human message, an upgrade (top-up) URL
+  # for credit/payment failures, and a retry hint (seconds) for 429s.
   class APIError < StandardError
-    attr_reader :status_code, :response_body
+    attr_reader :status_code, :response_body, :api_message, :upgrade_url, :retry_after
 
     # @param message [String] Error message
     # @param status_code [Integer, nil] HTTP status code
     # @param response_body [String, nil] Response body
-    def initialize(message, status_code: nil, response_body: nil)
+    # @param api_message [String, nil] Message reported by our API
+    # @param upgrade_url [String, nil] Top-up / upgrade link (402, credit 403)
+    # @param retry_after [Integer, nil] Seconds to wait before retrying (429)
+    def initialize(message, status_code: nil, response_body: nil, api_message: nil,
+                   upgrade_url: nil, retry_after: nil)
       super(message)
       @status_code = status_code
       @response_body = response_body
+      @api_message = api_message
+      @upgrade_url = upgrade_url
+      @retry_after = retry_after
+    end
+
+    # Build an APIError from a non-2xx Net::HTTPResponse (or status/body/header)
+    #
+    # @param status [Integer] HTTP status code
+    # @param body [String, nil] Response body
+    # @param reason [String, nil] HTTP reason phrase
+    # @param retry_after_header [String, nil] Retry-After header value
+    # @param prefix [String] Message prefix
+    # @return [APIError]
+    def self.from_http(status, body, reason: nil, retry_after_header: nil, prefix: 'API request failed')
+      status = status.to_i
+      data = begin
+        parsed = JSON.parse(body.to_s)
+        parsed.is_a?(Hash) ? parsed : {}
+      rescue StandardError
+        {}
+      end
+      msg = [data['message'], data['error'], reason].find { |v| v.is_a?(String) && !v.strip.empty? }
+      msg ||= "HTTP #{status}"
+      fund = data['fund'].is_a?(Hash) ? data['fund'] : {}
+      url = [data['buy_credit_url'], fund['card_url'], data['topup_url']].find do |v|
+        v.is_a?(String) && !v.empty?
+      end
+      retry_after = nil
+      if retry_after_header.to_s.strip.match?(/\A\d+\z/)
+        retry_after = retry_after_header.to_s.strip.to_i
+      elsif data['retry_after_s'].is_a?(Numeric)
+        retry_after = data['retry_after_s'].ceil
+      end
+      new("#{prefix}: #{status} #{msg}", status_code: status, response_body: body,
+                                          api_message: msg, upgrade_url: url, retry_after: retry_after)
+    end
+
+    # Build from a Net::HTTPResponse
+    def self.from_response(response, body: nil, prefix: 'API request failed')
+      from_http(response.code, body || response.body, reason: response.message,
+                                                      retry_after_header: response['Retry-After'], prefix: prefix)
+    end
+
+    # True when this failure means our account needs credit / payment
+    def credit_required?
+      return true if status_code == 402
+      return false unless status_code == 403
+      return true if upgrade_url
+
+      data = begin
+        parsed = JSON.parse(response_body.to_s)
+        parsed.is_a?(Hash) ? parsed : {}
+      rescue StandardError
+        {}
+      end
+      text = "#{data['error']} #{data['code']}".downcase
+      %w[credit payment insufficient].any? { |w| text.include?(w) }
+    end
+
+    # True for HTTP 429
+    def rate_limited?
+      status_code == 429
+    end
+
+    # Clean, human stderr lines for CLI paths (402 / credit 403 / 429)
+    #
+    # @return [Array<String>]
+    def cli_lines
+      return ["Error: #{message}"] unless credit_required? || rate_limited?
+
+      lines = ["Error: #{api_message || message}"]
+      lines << "Top up credit: #{upgrade_url}" if upgrade_url
+      lines << "Retry after #{retry_after}s" if rate_limited? && retry_after
+      lines
     end
   end
 
@@ -412,8 +496,11 @@ module UnAsync
     def detect_language(filename)
       return nil if filename.nil? || !filename.include?('.')
 
-      ext = filename.split('.').last&.downcase
-      LANGUAGE_MAP[ext]
+      ext = filename.split('.').last.to_s
+      # A dot in a directory name ("pkg.d/run") is not an extension
+      return nil if ext.include?('/')
+
+      LANGUAGE_MAP[ext] || LANGUAGE_MAP[ext.downcase]
     end
 
     # Create a snapshot of a session
@@ -432,11 +519,12 @@ module UnAsync
     def session_snapshot(session_id, public_key: nil, secret_key: nil, name: nil, ephemeral: false)
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
-        data = { session_id: session_id, hot: ephemeral }
+        xid = validate_path_segment(session_id, 'session_id')
+        data = { hot: ephemeral }
         data[:name] = name if name
 
-        response = make_request_sync('POST', '/snapshots', pk, sk, data)
-        response['snapshot_id']
+        response = make_request_sync('POST', "/sessions/#{xid}/snapshot", pk, sk, data)
+        response['snapshot_id'] || response['id']
       end
     end
 
@@ -455,11 +543,12 @@ module UnAsync
     def service_snapshot(service_id, public_key: nil, secret_key: nil, name: nil)
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
-        data = { service_id: service_id, hot: false }
+        xid = validate_path_segment(service_id, 'service_id')
+        data = { hot: false }
         data[:name] = name if name
 
-        response = make_request_sync('POST', '/snapshots', pk, sk, data)
-        response['snapshot_id']
+        response = make_request_sync('POST', "/services/#{xid}/snapshot", pk, sk, data)
+        response['snapshot_id'] || response['id']
       end
     end
 
@@ -1450,11 +1539,7 @@ module UnAsync
       headers = { 'Content-Type' => 'application/json', 'Accept' => 'application/json' }
       response = http.post(uri.request_uri, JSON.generate(data), headers)
       unless response.is_a?(Net::HTTPSuccess)
-        raise APIError.new(
-          "Portal request failed: #{response.code} #{response.message}",
-          status_code: response.code.to_i,
-          response_body: response.body
-        )
+        raise APIError.from_response(response, prefix: 'Portal request failed')
       end
 
       JSON.parse(response.body)
@@ -1586,16 +1671,34 @@ module UnAsync
 
     private
 
+    # Seconds to wait after a 429: Retry-After / retry_after_s when known,
+    # else exponential backoff from 2s; always capped at 60s
+    def rate_limit_delay(err, attempt)
+      hint = err.respond_to?(:retry_after) ? err.retry_after : nil
+      delay = hint && hint.positive? ? hint : 2**[attempt, 6].min
+      delay.clamp(1, 60)
+    end
+
     # Language detection mapping (file extension -> language)
+    # Mirrors clients/c/src/un.c detect_language_from_extension exactly
     LANGUAGE_MAP = {
       'py' => 'python',
       'js' => 'javascript',
+      'mjs' => 'javascript',
+      'cjs' => 'javascript',
       'ts' => 'typescript',
       'rb' => 'ruby',
       'php' => 'php',
       'pl' => 'perl',
+      'pm' => 'perl',
+      'raku' => 'raku',
+      'rakumod' => 'raku',
+      'p6' => 'raku',
+      'pl6' => 'raku',
       'sh' => 'bash',
+      'bash' => 'bash',
       'r' => 'r',
+      'R' => 'r',
       'lua' => 'lua',
       'go' => 'go',
       'rs' => 'rust',
@@ -1605,9 +1708,11 @@ module UnAsync
       'cxx' => 'cpp',
       'java' => 'java',
       'kt' => 'kotlin',
+      'kts' => 'kotlin',
       'm' => 'objc',
       'cs' => 'csharp',
       'fs' => 'fsharp',
+      'fsx' => 'fsharp',
       'hs' => 'haskell',
       'ml' => 'ocaml',
       'clj' => 'clojure',
@@ -1624,18 +1729,24 @@ module UnAsync
       'cr' => 'crystal',
       'dart' => 'dart',
       'groovy' => 'groovy',
+      'f' => 'fortran',
       'f90' => 'fortran',
       'f95' => 'fortran',
+      'f03' => 'fortran',
+      'f08' => 'fortran',
       'lisp' => 'commonlisp',
-      'lsp' => 'commonlisp',
+      'cl' => 'commonlisp',
+      'lsp' => 'lumbda',
       'cob' => 'cobol',
+      'cbl' => 'cobol',
       'tcl' => 'tcl',
-      'raku' => 'raku',
+      'awk' => 'awk',
       'pro' => 'prolog',
       'p' => 'prolog',
       '4th' => 'forth',
       'forth' => 'forth',
-      'fth' => 'forth'
+      'fth' => 'forth',
+      'ps1' => 'powershell'
     }.freeze
 
     attr_writer :cli_account_index
@@ -1812,11 +1923,7 @@ module UnAsync
                  end
 
       unless response.is_a?(Net::HTTPSuccess)
-        raise APIError.new(
-          "API request failed: #{response.code} #{response.message}",
-          status_code: response.code.to_i,
-          response_body: response.body
-        )
+        raise APIError.from_response(response)
       end
 
       JSON.parse(response.body)
@@ -1865,11 +1972,7 @@ module UnAsync
                  end
 
       unless response.is_a?(Net::HTTPSuccess)
-        raise APIError.new(
-          "API request failed: #{response.code} #{response.message}",
-          status_code: response.code.to_i,
-          response_body: response.body
-        )
+        raise APIError.from_response(response)
       end
 
       JSON.parse(response.body)
@@ -1894,6 +1997,7 @@ module UnAsync
     def wait_for_job_sync(job_id, public_key, secret_key, timeout = 3600)
       jid = validate_path_segment(job_id, 'job_id')
       poll_count = 0
+      rate_limited = 0
       start_time = Time.now
 
       loop do
@@ -1906,7 +2010,18 @@ module UnAsync
         sleep(POLL_DELAYS_MS[delay_idx] / 1000.0)
         poll_count += 1
 
-        response = make_request_sync('GET', "/jobs/#{jid}", public_key, secret_key)
+        begin
+          response = make_request_sync('GET', "/jobs/#{jid}", public_key, secret_key)
+        rescue APIError => e
+          raise unless e.rate_limited?
+
+          rate_limited += 1
+          raise if rate_limited > MAX_RATE_LIMIT_RETRIES
+
+          sleep(rate_limit_delay(e, rate_limited))
+          next
+        end
+        rate_limited = 0
         status = response['status']
 
         return response if %w[completed failed timeout cancelled].include?(status)
@@ -2024,7 +2139,7 @@ module UnAsync
       $stderr.puts "Error: #{e.message}"
       exit(EXIT_AUTH_ERROR)
     rescue APIError => e
-      $stderr.puts "Error: #{e.message}"
+      e.cli_lines.each { |l| $stderr.puts l }
       exit(EXIT_API_ERROR)
     rescue OptionParser::InvalidOption, OptionParser::MissingArgument => e
       $stderr.puts "Error: #{e.message}"
@@ -2904,7 +3019,7 @@ module UnAsync
         puts "Plan: #{result['plan']}" if result['plan']
         puts "Credits: #{result['credits']}" if result['credits']
       rescue APIError => e
-        if e.status_code == 401 || e.status_code == 403
+        if e.status_code == 401 || (e.status_code == 403 && !e.credit_required?)
           puts 'Valid: false'
           puts "Error: #{e.message}"
           exit(EXIT_AUTH_ERROR)
