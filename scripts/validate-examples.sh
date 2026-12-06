@@ -418,7 +418,7 @@ validate_example() {
                 --arg lang "$api_lang" \
                 --arg code "$code" \
                 --arg pk "$UNSANDBOX_PUBLIC_KEY" \
-                '{language: $lang, code: $code, network: "semitrusted", env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
+                '{language: $lang, code: $code, network_mode: "semitrusted", env: {UNSANDBOX_PUBLIC_KEY: $pk, UNSANDBOX_SECRET_KEY: env.UNSB_SK}, input_files: .}')
         else
             body=$(UNSB_SK="$UNSANDBOX_SECRET_KEY" jq -cn \
                 --arg lang "$api_lang" \
