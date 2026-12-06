@@ -101,23 +101,67 @@ constant $GREEN = "\e[32m";
 constant $YELLOW = "\e[33m";
 constant $RESET = "\e[0m";
 
-# Extension to language mapping
+# Extension to language mapping, kept in sync with
+# detect_language_from_extension() in clients/c/src/un.c
 our %EXT_MAP is export = (
-    py => 'python', js => 'javascript', ts => 'typescript',
-    rb => 'ruby', php => 'php', pl => 'perl', lua => 'lua',
-    sh => 'bash', go => 'go', rs => 'rust', c => 'c',
-    cpp => 'cpp', cc => 'cpp', cxx => 'cpp',
-    java => 'java', kt => 'kotlin', cs => 'csharp', fs => 'fsharp',
-    hs => 'haskell', ml => 'ocaml', clj => 'clojure', scm => 'scheme',
-    lisp => 'commonlisp', erl => 'erlang', ex => 'elixir', exs => 'elixir',
-    jl => 'julia', r => 'r', R => 'r', cr => 'crystal',
-    d => 'd', nim => 'nim', zig => 'zig', v => 'vlang',
-    dart => 'dart', groovy => 'groovy', scala => 'scala',
-    f90 => 'fortran', f95 => 'fortran', cob => 'cobol',
-    pro => 'prolog', forth => 'forth', '4th' => 'forth',
-    tcl => 'tcl', raku => 'raku', pl6 => 'raku', p6 => 'raku',
-    m => 'objc', awk => 'awk'
+    py => 'python', js => 'javascript', mjs => 'javascript', cjs => 'javascript',
+    ts => 'typescript', rb => 'ruby', php => 'php',
+    pl => 'perl', pm => 'perl',
+    raku => 'raku', rakumod => 'raku', p6 => 'raku', pl6 => 'raku',
+    sh => 'bash', bash => 'bash', r => 'r', R => 'r', lua => 'lua',
+    go => 'go', rs => 'rust', c => 'c',
+    cpp => 'cpp', cc => 'cpp', cxx => 'cpp', java => 'java',
+    kt => 'kotlin', kts => 'kotlin', m => 'objc', cs => 'csharp',
+    fs => 'fsharp', fsx => 'fsharp', hs => 'haskell', ml => 'ocaml',
+    clj => 'clojure', scm => 'scheme', ss => 'scheme',
+    erl => 'erlang', ex => 'elixir', exs => 'elixir', jl => 'julia',
+    d => 'd', nim => 'nim', zig => 'zig', v => 'v', cr => 'crystal',
+    dart => 'dart', groovy => 'groovy',
+    f => 'fortran', f90 => 'fortran', f95 => 'fortran', f03 => 'fortran', f08 => 'fortran',
+    lisp => 'commonlisp', cl => 'commonlisp', lsp => 'lumbda',
+    cob => 'cobol', cbl => 'cobol', tcl => 'tcl', awk => 'awk',
+    pro => 'prolog', p => 'prolog',
+    '4th' => 'forth', forth => 'forth', fth => 'forth',
+    ps1 => 'powershell'
 );
+
+# Shebang interpreter basename -> language, kept in sync with
+# shebang_interpreter_language() in clients/c/src/un.c
+our %SHEBANG_MAP is export = (
+    perl6 => 'raku', raku => 'raku', rakudo => 'raku',
+    perl => 'perl',
+    python => 'python', python2 => 'python', python3 => 'python',
+    pypy => 'python', pypy3 => 'python',
+    node => 'javascript', nodejs => 'javascript',
+    tsx => 'typescript', 'ts-node' => 'typescript',
+    deno => 'deno',
+    lumbda => 'lumbda', 'lumbda-py' => 'lumbda', 'lumbda-asm' => 'lumbda',
+    pwsh => 'powershell', powershell => 'powershell',
+    Rscript => 'r',
+    escript => 'erlang',
+    elixir => 'elixir',
+    ruby => 'ruby',
+    php => 'php',
+    lua => 'lua', luajit => 'lua',
+    bash => 'bash', sh => 'bash',
+    tclsh => 'tcl', wish => 'tcl',
+    guile => 'scheme', scheme => 'scheme',
+    sbcl => 'commonlisp', clisp => 'commonlisp',
+    clojure => 'clojure', bb => 'clojure',
+    crystal => 'crystal',
+    groovy => 'groovy',
+    awk => 'awk', gawk => 'awk', mawk => 'awk', nawk => 'awk',
+    julia => 'julia',
+    dart => 'dart',
+    kotlin => 'kotlin',
+    swipl => 'prolog',
+    gforth => 'forth',
+    ocaml => 'ocaml',
+    runhaskell => 'haskell', runghc => 'haskell'
+);
+
+# Set by the CLI: a 402 / 403 / 429 prints its details and exits 1
+our $CLI-MODE = False;
 
 # ============================================================================
 # Exceptions
@@ -232,6 +276,44 @@ sub get-credentials(Str :$public-key, Str :$secret-key, Int :$account-index = -1
 # HTTP Client
 # ============================================================================
 
+#| Describe an HTTP error. For 402 / 403 / 429 this surfaces the API message,
+#| the buy-credit URL (buy_credit_url, fund.card_url, topup_url) and
+#| Retry-After / retry_after(_s), matching print_http_error() in clients/c/src/un.c.
+sub describe-http-error(Int $code, Str $body, Str $retry-after = '') returns Str is export {
+    my %d;
+    try { my $j = from-json($body); %d = $j if $j ~~ Associative; }
+    my sub str-of($v) { ($v.defined && $v !~~ Positional && $v !~~ Associative) ?? ~$v !! '' }
+    my $err = str-of(%d<error>);
+    my $msg = str-of(%d<message>);
+    my @lines;
+    if $code == 402 {
+        @lines.push: $err eq 'deep_freeze' ?? 'Account in deep freeze (HTTP 402)'
+                  !! $err eq 'out_of_credit' ?? 'Out of credit (HTTP 402)'
+                  !! 'Payment required (HTTP 402)';
+        if $msg { @lines.push: "  $msg" } elsif $err { @lines.push: "  $err" }
+        my $bal = str-of(%d<credit_balance_usd>) || str-of(%d<balance>);
+        @lines.push: "  Balance: " ~ ($bal.starts-with('$') ?? '' !! '$') ~ $bal if $bal;
+    } elsif $code == 429 {
+        @lines.push: $msg ?? "Rate limit exceeded (HTTP 429): $msg"
+                  !! $err ?? "Rate limit exceeded (HTTP 429): $err"
+                  !! 'Too many requests (HTTP 429). Please wait and try again.';
+        my $ra = str-of(%d<retry_after>) || str-of(%d<retry_after_s>) || $retry-after;
+        @lines.push: "  Retry after $ra seconds." if $ra && $ra ne '0';
+    } elsif $code == 403 {
+        @lines.push: "HTTP 403: " ~ ($msg || $err || 'Forbidden');
+    } else {
+        return "API error ($code): " ~ ($msg || $err || $body);
+    }
+    my $url = str-of(%d<buy_credit_url>);
+    $url ||= str-of(%d<fund><card_url>) if %d<fund> ~~ Associative;
+    $url ||= str-of(%d<topup_url>);
+    if $url {
+        @lines.push: "  Buy credit: $url";
+        @lines.push: "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url";
+    }
+    return @lines.join("\n");
+}
+
 #| Make authenticated API request with HMAC signature
 sub api-request(
     Str $endpoint,
@@ -273,14 +355,38 @@ sub api-request(
     @args.append: '-H', "X-Timestamp: $timestamp";
     @args.append: '-H', "X-Signature: $signature";
 
+    # Status on the last stdout line; headers (for Retry-After) to a temp file
+    my $hdr-file = $*TMPDIR.add("un-raku-{$*PID}-{(^1_000_000_000).pick}.hdr");
+    @args.append: '-w', "\n%\{http_code\}", '-D', $hdr-file.Str;
     @args.append: $url;
 
     my $proc = CORE::<&run>(|@args, :out, :err);
-    my $resp-body = $proc.out.slurp;
+    my $output = $proc.out.slurp;
     my $err = $proc.err.slurp;
+    my $retry-after = '';
+    if $hdr-file.e {
+        for $hdr-file.lines -> $line {
+            $retry-after = ~$0 if $line ~~ /:i ^ 'retry-after:' \s* (\S+)/;
+        }
+        try $hdr-file.unlink;
+    }
 
     if $proc.exitcode != 0 {
         die APIError.new("API request failed: $err", :status-code(0), :response($err));
+    }
+
+    my $nl = $output.rindex("\n");
+    my $status = ($nl.defined ?? $output.substr($nl + 1) !! $output).trim;
+    my $resp-body = $nl.defined ?? $output.substr(0, $nl) !! '';
+    my $status-code = $status ~~ /^\d+$/ ?? $status.Int !! 0;
+
+    if $status-code == 402 | 403 | 429 {
+        my $text = describe-http-error($status-code, $resp-body, $retry-after);
+        if $CLI-MODE {
+            note "{$RED}Error: $text{$RESET}";
+            exit 1;
+        }
+        die APIError.bless(:message($text), :$status-code, :response($resp-body));
     }
 
     # Check for clock drift errors
@@ -1317,17 +1423,43 @@ sub detect-language(Str $filename) returns Str is export {
     # Try reading shebang
     if $filename.IO.e {
         my $first-line = $filename.IO.lines.head;
-        if $first-line.starts-with('#!') {
-            return 'python' if $first-line.contains('python');
-            return 'javascript' if $first-line.contains('node');
-            return 'ruby' if $first-line.contains('ruby');
-            return 'perl' if $first-line.contains('perl');
-            return 'bash' if $first-line.contains('bash') || $first-line.contains('/sh');
-            return 'lua' if $first-line.contains('lua');
-            return 'php' if $first-line.contains('php');
-        }
+        return detect-language-from-shebang($first-line) if $first-line.defined;
     }
 
+    return Nil;
+}
+
+#| Detect language from a "#!" first line, like detect_language_from_shebang()
+#| in clients/c/src/un.c: direct paths ("#!/usr/bin/python3") and env style
+#| ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+#|
+#| Returns: Language name or Nil if undetected
+sub detect-language-from-shebang(Str $code) returns Str is export {
+    return Nil unless $code.defined && $code.starts-with('#!');
+    my $line = ($code.substr(2).split(/\n|\r/, 2)[0]) // '';
+    my $via-env = False;
+    for $line.split(/<[\ \t]>+/, :skip-empty) -> $t {
+        my $tok = $t;
+        if $via-env {
+            if $tok.starts-with('-') {
+                # "-S" may be glued to its command: "-Sdeno"
+                if $tok.chars > 2 && $tok.substr(1, 1) eq 'S' { $tok = $tok.substr(2) } else { next }
+            } elsif $tok.contains('=') {
+                next;  # env VAR=value assignment
+            }
+        }
+        my $base = $tok.split('/').tail;
+        return Nil if $base eq '';
+        if !$via-env && $base eq 'env' {
+            $via-env = True;
+            next;
+        }
+        return %SHEBANG_MAP{$base} if %SHEBANG_MAP{$base}:exists;
+        # Strip a version suffix: "python3.12" -> python, "gforth-0.7" -> gforth
+        my $stripped = $base.subst(/<[0..9.\-]>+ $/, '');
+        return %SHEBANG_MAP{$stripped} if $stripped ne '' && $stripped ne $base && (%SHEBANG_MAP{$stripped}:exists);
+        return Nil;
+    }
     return Nil;
 }
 
@@ -2156,6 +2288,9 @@ sub cmd-key(@args, Int :$account-index = -1) {
         $reason = %result<error> // 'unauthorized';
         $state = $reason eq ':expired' | 'expired' ?? 'expired'
               !! $reason eq ':suspended' | 'suspended' ?? 'suspended' !! 'invalid';
+    } elsif $code eq '402' | '403' | '429' {
+        note "{$RED}Error: {describe-http-error($code.Int, $body)}{$RESET}";
+        exit 4;
     } else {
         my $msg = %result<error> // %result<message>;
         note "{$RED}Error: HTTP $code{$msg.defined ?? " $msg" !! ''}{$RESET}";
@@ -2660,6 +2795,7 @@ sub cmd-paas(@args, Int :$account-index = -1) {
 }
 
 sub MAIN(*@args is copy) is export {
+    $CLI-MODE = True;
     # Pre-parse --account N (global credential flag) before dispatching
     my $account-index = -1;
     my $i = 0;

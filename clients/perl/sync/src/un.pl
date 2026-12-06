@@ -51,6 +51,7 @@ our $PORTAL_BASE = ($ENV{UNSANDBOX_PORTAL_URL} || 'https://unsandbox.com') =~ s{
 
 # Thread-local error storage
 our $LAST_ERROR = "";
+our $CLI_MODE = 0;  # set by the CLI: 402 / 403 / 429 print details and exit 1
 our $ACCOUNT_INDEX = -1;  # -1 means not set; set to N to use accounts.csv row N
 
 # Colors
@@ -61,20 +62,27 @@ my $YELLOW = "\033[33m";
 my $RESET = "\033[0m";
 
 # Extension to language mapping
+# Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 my %EXT_MAP = (
-    '.py' => 'python', '.js' => 'javascript', '.ts' => 'typescript',
-    '.rb' => 'ruby', '.php' => 'php', '.pl' => 'perl', '.lua' => 'lua',
-    '.sh' => 'bash', '.go' => 'go', '.rs' => 'rust', '.c' => 'c',
-    '.cpp' => 'cpp', '.cc' => 'cpp', '.cxx' => 'cpp',
-    '.java' => 'java', '.kt' => 'kotlin', '.cs' => 'csharp', '.fs' => 'fsharp',
-    '.hs' => 'haskell', '.ml' => 'ocaml', '.clj' => 'clojure', '.scm' => 'scheme',
-    '.lisp' => 'commonlisp', '.erl' => 'erlang', '.ex' => 'elixir', '.exs' => 'elixir',
-    '.jl' => 'julia', '.r' => 'r', '.R' => 'r', '.cr' => 'crystal',
-    '.d' => 'd', '.nim' => 'nim', '.zig' => 'zig', '.v' => 'v',
-    '.dart' => 'dart', '.groovy' => 'groovy', '.scala' => 'scala',
-    '.f90' => 'fortran', '.f95' => 'fortran', '.cob' => 'cobol',
-    '.pro' => 'prolog', '.forth' => 'forth', '.4th' => 'forth',
-    '.tcl' => 'tcl', '.raku' => 'raku', '.m' => 'objc'
+    '.py' => 'python', '.js' => 'javascript', '.mjs' => 'javascript', '.cjs' => 'javascript',
+    '.ts' => 'typescript', '.rb' => 'ruby', '.php' => 'php',
+    '.pl' => 'perl', '.pm' => 'perl',
+    '.raku' => 'raku', '.rakumod' => 'raku', '.p6' => 'raku', '.pl6' => 'raku',
+    '.sh' => 'bash', '.bash' => 'bash', '.r' => 'r', '.lua' => 'lua',
+    '.go' => 'go', '.rs' => 'rust', '.c' => 'c',
+    '.cpp' => 'cpp', '.cc' => 'cpp', '.cxx' => 'cpp', '.java' => 'java',
+    '.kt' => 'kotlin', '.kts' => 'kotlin', '.m' => 'objc', '.cs' => 'csharp',
+    '.fs' => 'fsharp', '.fsx' => 'fsharp', '.hs' => 'haskell', '.ml' => 'ocaml',
+    '.clj' => 'clojure', '.scm' => 'scheme', '.ss' => 'scheme',
+    '.erl' => 'erlang', '.ex' => 'elixir', '.exs' => 'elixir', '.jl' => 'julia',
+    '.d' => 'd', '.nim' => 'nim', '.zig' => 'zig', '.v' => 'v', '.cr' => 'crystal',
+    '.dart' => 'dart', '.groovy' => 'groovy',
+    '.f' => 'fortran', '.f90' => 'fortran', '.f95' => 'fortran', '.f03' => 'fortran', '.f08' => 'fortran',
+    '.lisp' => 'commonlisp', '.cl' => 'commonlisp', '.lsp' => 'lumbda',
+    '.cob' => 'cobol', '.cbl' => 'cobol', '.tcl' => 'tcl', '.awk' => 'awk',
+    '.pro' => 'prolog', '.p' => 'prolog',
+    '.4th' => 'forth', '.forth' => 'forth', '.fth' => 'forth',
+    '.ps1' => 'powershell'
 );
 
 # ============================================================================
@@ -168,6 +176,56 @@ sub get_credentials {
 # API Communication
 # ============================================================================
 
+# Describe an HTTP error response. For 402 / 403 / 429 this surfaces the API
+# message, the buy-credit URL (buy_credit_url, fund.card_url, topup_url) and
+# Retry-After / retry_after(_s), matching print_http_error() in clients/c/src/un.c.
+sub describe_http_error {
+    my ($res) = @_;
+    my $code = $res->code;
+    my $content = $res->content // '';
+    my $data = eval { decode_json($content) };
+    $data = {} unless ref($data) eq 'HASH';
+    my $err = defined $data->{error} && !ref($data->{error}) ? $data->{error} : '';
+    my $msg = defined $data->{message} && !ref($data->{message}) ? $data->{message} : '';
+    my @lines;
+    if ($code == 402) {
+        push @lines, $err eq 'deep_freeze' ? "Account in deep freeze (HTTP 402)"
+                   : $err eq 'out_of_credit' ? "Out of credit (HTTP 402)"
+                   : "Payment required (HTTP 402)";
+        push @lines, "  " . ($msg ne '' ? $msg : $err) if $msg ne '' || $err ne '';
+        my $bal = $data->{credit_balance_usd} // $data->{balance};
+        push @lines, "  Balance: " . ($bal =~ /^\$/ ? '' : '$') . $bal if defined $bal && !ref($bal) && $bal ne '';
+    } elsif ($code == 429) {
+        push @lines, $msg ne '' ? "Rate limit exceeded (HTTP 429): $msg"
+                   : $err ne '' ? "Rate limit exceeded (HTTP 429): $err"
+                   : "Too many requests (HTTP 429). Please wait and try again.";
+        my $ra = $data->{retry_after} // $data->{retry_after_s} // $res->header('Retry-After');
+        push @lines, "  Retry after $ra seconds." if defined $ra && !ref($ra) && $ra ne '' && $ra ne '0';
+    } elsif ($code == 403) {
+        push @lines, "HTTP 403: " . ($msg ne '' ? $msg : $err ne '' ? $err : 'Forbidden');
+    } else {
+        return "API error ($code): $content";
+    }
+    my $url = $data->{buy_credit_url};
+    $url = $data->{fund}{card_url} if (!defined $url || $url eq '') && ref($data->{fund}) eq 'HASH';
+    $url = $data->{topup_url} if !defined $url || $url eq '';
+    if (defined $url && !ref($url) && $url ne '') {
+        push @lines, "  Buy credit: $url";
+        push @lines, "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url";
+    }
+    return join("\n", @lines);
+}
+
+# CLI only: a 402 / 403 / 429 is final, so print the details and stop.
+sub _cli_http_exit {
+    my ($res) = @_;
+    return unless $CLI_MODE;
+    my $code = $res->code;
+    return unless $code == 402 || $code == 403 || $code == 429;
+    print STDERR "${RED}Error: $LAST_ERROR${RESET}\n";
+    exit 1;
+}
+
 sub api_request {
     my ($method, $endpoint, $body, %opts) = @_;
     my $extra_headers = delete $opts{extra_headers} || {};
@@ -185,7 +243,7 @@ sub api_request {
         $body_str = ref($body) ? encode_json($body) : $body;
     }
 
-    my $ua = LWP::UserAgent->new(timeout => 300);
+    my $ua = LWP::UserAgent->new(timeout => 300, max_redirect => 0);
     my $url = "$API_BASE$endpoint";
     my $req = HTTP::Request->new($method, $url);
 
@@ -213,7 +271,8 @@ sub api_request {
     my $res = $ua->request($req);
 
     unless ($res->is_success) {
-        set_error("API error (" . $res->code . "): " . $res->content);
+        set_error(describe_http_error($res));
+        _cli_http_exit($res);
         return undef;
     }
 
@@ -231,7 +290,7 @@ sub api_request_with_sudo {
         $body_str = ref($body) ? encode_json($body) : $body;
     }
 
-    my $ua = LWP::UserAgent->new(timeout => 300);
+    my $ua = LWP::UserAgent->new(timeout => 300, max_redirect => 0);
     my $url = "$API_BASE$endpoint";
     my $req = HTTP::Request->new($method, $url);
 
@@ -277,7 +336,8 @@ sub api_request_with_sudo {
     }
 
     unless ($res->is_success) {
-        set_error("API error (" . $res->code . "): " . $res->content);
+        set_error(describe_http_error($res));
+        _cli_http_exit($res);
         return undef;
     }
 
@@ -760,7 +820,7 @@ sub logs_fetch_response {
     my $query = _logs_query(lines => $opts{lines} || 100, since => $opts{since} || '5m',
                             grep => $opts{grep}, level => $opts{level});
     my $req = _portal_request($path, $query, %opts) or do { set_error("No credentials available"); return undef };
-    return LWP::UserAgent->new(timeout => 120)->request($req);
+    return LWP::UserAgent->new(timeout => 120, max_redirect => 0)->request($req);
 }
 
 # Library: fetch logs; returns the decoded JSON (undef + last_error on failure).
@@ -768,7 +828,8 @@ sub logs_fetch {
     my (%opts) = @_;
     my $res = logs_fetch_response(%opts) or return undef;
     unless ($res->is_success) {
-        set_error("API error (" . $res->code . "): " . $res->content);
+        set_error(describe_http_error($res));
+        _cli_http_exit($res);
         return undef;
     }
     return eval { decode_json($res->content) };
@@ -796,7 +857,7 @@ sub logs_stream {
             or do { set_error("No credentials available"); return 1 };
         $req->header('Accept' => 'text/event-stream');
         my $buf = '';
-        my $ua = LWP::UserAgent->new(timeout => 120);
+        my $ua = LWP::UserAgent->new(timeout => 120, max_redirect => 0);
         my $started = time;
         my $res = eval { $ua->request($req, sub {
             my ($chunk, $r) = @_;
@@ -877,7 +938,7 @@ sub validate_keys {
     my (%opts) = @_;
     my ($pk, $sk) = get_credentials(%opts);
 
-    my $ua = LWP::UserAgent->new(timeout => 30);
+    my $ua = LWP::UserAgent->new(timeout => 30, max_redirect => 0);
     my $url = "$API_BASE/keys/validate";
     my $req = HTTP::Request->new('POST', $url);
 
@@ -954,7 +1015,7 @@ sub rotate_secret_request {
     my $endpoint = '/keys/self/rotate-secret';
     my $body = '{}';
     my $timestamp = int(time);
-    my $ua = LWP::UserAgent->new(timeout => 120);
+    my $ua = LWP::UserAgent->new(timeout => 120, max_redirect => 0);
     my $req = HTTP::Request->new('POST', "$API_BASE$endpoint");
     $req->header('Authorization' => "Bearer " . ($pk // ''));
     $req->header('Content-Type' => 'application/json');
@@ -972,7 +1033,7 @@ sub rotate_secret_request {
 
 sub health_check {
     my (%opts) = @_;
-    my $ua = LWP::UserAgent->new(timeout => 10);
+    my $ua = LWP::UserAgent->new(timeout => 10, max_redirect => 0);
     my $res = $ua->get("$API_BASE/health");
     return $res->is_success ? 1 : 0;
 }
@@ -1923,6 +1984,7 @@ HELP
 }
 
 sub main {
+    $Un::CLI_MODE = 1;
     my %options = (
         env => [],
         files => []

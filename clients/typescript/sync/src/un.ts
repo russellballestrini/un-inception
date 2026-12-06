@@ -122,21 +122,142 @@ const GREEN = "\x1b[32m";
 const YELLOW = "\x1b[33m";
 const RESET = "\x1b[0m";
 
+// Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 const EXT_MAP: Record<string, string> = {
-  ".py": "python", ".js": "javascript", ".ts": "typescript",
-  ".rb": "ruby", ".php": "php", ".pl": "perl", ".lua": "lua",
-  ".sh": "bash", ".go": "go", ".rs": "rust", ".c": "c",
-  ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
-  ".java": "java", ".kt": "kotlin", ".cs": "csharp", ".fs": "fsharp",
-  ".hs": "haskell", ".ml": "ocaml", ".clj": "clojure", ".scm": "scheme",
-  ".lisp": "commonlisp", ".erl": "erlang", ".ex": "elixir", ".exs": "elixir",
-  ".jl": "julia", ".r": "r", ".R": "r", ".cr": "crystal",
-  ".d": "d", ".nim": "nim", ".zig": "zig", ".v": "v",
-  ".dart": "dart", ".groovy": "groovy", ".scala": "scala",
-  ".f90": "fortran", ".f95": "fortran", ".cob": "cobol",
-  ".pro": "prolog", ".forth": "forth", ".4th": "forth",
-  ".tcl": "tcl", ".raku": "raku", ".m": "objc",
+  ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+  ".ts": "typescript", ".rb": "ruby", ".php": "php",
+  ".pl": "perl", ".pm": "perl",
+  ".raku": "raku", ".rakumod": "raku", ".p6": "raku", ".pl6": "raku",
+  ".sh": "bash", ".bash": "bash", ".r": "r", ".lua": "lua",
+  ".go": "go", ".rs": "rust", ".c": "c",
+  ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".java": "java",
+  ".kt": "kotlin", ".kts": "kotlin", ".m": "objc", ".cs": "csharp",
+  ".fs": "fsharp", ".fsx": "fsharp", ".hs": "haskell", ".ml": "ocaml",
+  ".clj": "clojure", ".scm": "scheme", ".ss": "scheme",
+  ".erl": "erlang", ".ex": "elixir", ".exs": "elixir", ".jl": "julia",
+  ".d": "d", ".nim": "nim", ".zig": "zig", ".v": "v", ".cr": "crystal",
+  ".dart": "dart", ".groovy": "groovy",
+  ".f": "fortran", ".f90": "fortran", ".f95": "fortran", ".f03": "fortran", ".f08": "fortran",
+  ".lisp": "commonlisp", ".cl": "commonlisp", ".lsp": "lumbda",
+  ".cob": "cobol", ".cbl": "cobol", ".tcl": "tcl", ".awk": "awk",
+  ".pro": "prolog", ".p": "prolog",
+  ".4th": "forth", ".forth": "forth", ".fth": "forth",
+  ".ps1": "powershell",
 };
+
+// Shebang interpreter basename -> language, kept in sync with
+// shebang_interpreter_language() in clients/c/src/un.c
+const SHEBANG_MAP: Record<string, string> = {
+  "perl6": "raku", "raku": "raku", "rakudo": "raku",
+  "perl": "perl",
+  "python": "python", "python2": "python", "python3": "python",
+  "pypy": "python", "pypy3": "python",
+  "node": "javascript", "nodejs": "javascript",
+  "tsx": "typescript", "ts-node": "typescript",
+  "deno": "deno",
+  "lumbda": "lumbda", "lumbda-py": "lumbda", "lumbda-asm": "lumbda",
+  "pwsh": "powershell", "powershell": "powershell",
+  "Rscript": "r",
+  "escript": "erlang",
+  "elixir": "elixir",
+  "ruby": "ruby",
+  "php": "php",
+  "lua": "lua", "luajit": "lua",
+  "bash": "bash", "sh": "bash",
+  "tclsh": "tcl", "wish": "tcl",
+  "guile": "scheme", "scheme": "scheme",
+  "sbcl": "commonlisp", "clisp": "commonlisp",
+  "clojure": "clojure", "bb": "clojure",
+  "crystal": "crystal",
+  "groovy": "groovy",
+  "awk": "awk", "gawk": "awk", "mawk": "awk", "nawk": "awk",
+  "julia": "julia",
+  "dart": "dart",
+  "kotlin": "kotlin",
+  "swipl": "prolog",
+  "gforth": "forth",
+  "ocaml": "ocaml",
+  "runhaskell": "haskell", "runghc": "haskell",
+};
+
+/**
+ * Detect language from a "#!" first line, like detect_language_from_shebang()
+ * in clients/c/src/un.c: direct paths ("#!/usr/bin/python3") and env style
+ * ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+ */
+function detectLanguageFromShebang(code: string): string | null {
+  if (!code.startsWith('#!')) return null;
+  const line = code.slice(2).split(/[\r\n]/, 1)[0];
+  let viaEnv = false;
+  for (let tok of line.split(/[ \t]+/).filter(t => t !== '')) {
+    if (viaEnv) {
+      if (tok.startsWith('-')) {
+        // "-S" may be glued to its command: "-Sdeno"
+        if (tok.length > 2 && tok[1] === 'S') tok = tok.slice(2);
+        else continue;
+      } else if (tok.includes('=')) {
+        continue;  // env VAR=value assignment
+      }
+    }
+    const base = tok.slice(tok.lastIndexOf('/') + 1);
+    if (base === '') return null;
+    if (!viaEnv && base === 'env') {
+      viaEnv = true;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(SHEBANG_MAP, base)) return SHEBANG_MAP[base];
+    // Strip a version suffix: "python3.12" -> python, "gforth-0.7" -> gforth
+    const stripped = base.replace(/[0-9.-]+$/, '');
+    if (stripped !== '' && stripped !== base && Object.prototype.hasOwnProperty.call(SHEBANG_MAP, stripped)) {
+      return SHEBANG_MAP[stripped];
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Print a 402 / 403 / 429 error: API message, buy-credit URL (buy_credit_url,
+ * fund.card_url, topup_url) and Retry-After / retry_after(_s), matching
+ * print_http_error() in clients/c/src/un.c. Returns true when it printed.
+ */
+function printHttpError(status: number | undefined, body: string, retryAfterHeader?: string | string[]): boolean {
+  if (status !== 402 && status !== 403 && status !== 429) return false;
+  let data: any = {};
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+  } catch (e) { /* non-JSON body */ }
+  const str = (v: any): string => (v === undefined || v === null || typeof v === 'object') ? '' : String(v);
+  const err = str(data.error);
+  const msg = str(data.message);
+  if (status === 402) {
+    if (err === 'deep_freeze') console.error(`${RED}Error: Account in deep freeze (HTTP 402)${RESET}`);
+    else if (err === 'out_of_credit') console.error(`${RED}Error: Out of credit (HTTP 402)${RESET}`);
+    else console.error(`${RED}Error: Payment required (HTTP 402)${RESET}`);
+    if (msg) console.error(`  ${msg}`);
+    else if (err) console.error(`  ${err}`);
+    const bal = str(data.credit_balance_usd) || str(data.balance);
+    if (bal) console.error(`  Balance: ${bal.startsWith('$') ? '' : '$'}${bal}`);
+  } else if (status === 429) {
+    if (msg) console.error(`${RED}Error: Rate limit exceeded (HTTP 429): ${msg}${RESET}`);
+    else if (err) console.error(`${RED}Error: Rate limit exceeded (HTTP 429): ${err}${RESET}`);
+    else console.error(`${RED}Error: Too many requests (HTTP 429). Please wait and try again.${RESET}`);
+    const hdr = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+    const ra = str(data.retry_after) || str(data.retry_after_s) || str(hdr);
+    if (ra && ra !== '0') console.error(`  Retry after ${ra} seconds.`);
+  } else {
+    console.error(`${RED}Error: HTTP 403: ${msg || err || 'Forbidden'}${RESET}`);
+  }
+  let url = str(data.buy_credit_url);
+  if (!url && data.fund && typeof data.fund === 'object') url = str(data.fund.card_url);
+  if (!url) url = str(data.topup_url);
+  if (url) {
+    console.error(`  Buy credit: ${url}`);
+    console.error(`Hint: add credit with 'un key --buy 20 --coin CARD' or open ${url}`);
+  }
+  return true;
+}
 
 interface Args {
   command: string | null;
@@ -288,15 +409,8 @@ function detectLanguage(filename: string): string {
   if (!lang) {
     try {
       const firstLine = fs.readFileSync(filename, 'utf-8').split('\n')[0];
-      if (firstLine.startsWith('#!')) {
-        if (firstLine.includes('python')) return 'python';
-        if (firstLine.includes('node')) return 'javascript';
-        if (firstLine.includes('ruby')) return 'ruby';
-        if (firstLine.includes('perl')) return 'perl';
-        if (firstLine.includes('bash') || firstLine.includes('/sh')) return 'bash';
-        if (firstLine.includes('lua')) return 'lua';
-        if (firstLine.includes('php')) return 'php';
-      }
+      const fromShebang = detectLanguageFromShebang(firstLine);
+      if (fromShebang) return fromShebang;
     } catch (e) {}
     console.error(`${RED}Error: Cannot detect language for ${filename}${RESET}`);
     process.exit(1);
@@ -346,7 +460,7 @@ function apiRequest(endpoint: string, method: string = "GET", data: any = null, 
             console.error("  Linux:   sudo ntpdate -s time.nist.gov");
             console.error("  macOS:   sudo sntp -sS time.apple.com");
             console.error("  Windows: w32tm /resync");
-          } else {
+          } else if (!printHttpError(res.statusCode, body, res.headers['retry-after'])) {
             console.error(`${RED}Error: HTTP ${res.statusCode} - ${body}${RESET}`);
           }
           process.exit(1);
@@ -457,7 +571,9 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
                     resolve(retryBody);
                   }
                 } else {
-                  console.error(`${RED}Error: HTTP ${retryRes.statusCode} - ${retryBody}${RESET}`);
+                  if (!printHttpError(retryRes.statusCode, retryBody, retryRes.headers['retry-after'])) {
+                    console.error(`${RED}Error: HTTP ${retryRes.statusCode} - ${retryBody}${RESET}`);
+                  }
                   process.exit(1);
                 }
               });
@@ -490,7 +606,7 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
             console.error("  Linux:   sudo ntpdate -s time.nist.gov");
             console.error("  macOS:   sudo sntp -sS time.apple.com");
             console.error("  Windows: w32tm /resync");
-          } else {
+          } else if (!printHttpError(res.statusCode, responseBody, res.headers['retry-after'])) {
             console.error(`${RED}Error: HTTP ${res.statusCode} - ${responseBody}${RESET}`);
           }
           process.exit(1);
@@ -591,6 +707,7 @@ function apiRequestText(endpoint: string, method: string, body: string, keys: Ap
             resolve({ error: responseBody });
           }
         } else {
+          printHttpError(res.statusCode, responseBody, res.headers['retry-after']);
           resolve({ error: `HTTP ${res.statusCode} - ${responseBody}` });
         }
       });
@@ -1179,7 +1296,9 @@ async function validateKey(keys: ApiKeys, shouldBuyCredit: boolean): Promise<voi
     const map: Record<string, string> = { ':expired': 'expired', 'expired': 'expired', ':suspended': 'suspended', 'suspended': 'suspended' };
     state = map[reason] || 'invalid';
   } else {
-    console.error(`${RED}Error: HTTP ${status} ${data.error || data.message || ''}${RESET}`);
+    if (!printHttpError(status, JSON.stringify(data))) {
+      console.error(`${RED}Error: HTTP ${status} ${data.error || data.message || ''}${RESET}`);
+    }
     process.exit(4);
   }
 

@@ -48,18 +48,27 @@ $API_BASE = $(if ($env:UNSANDBOX_API_URL) { $env:UNSANDBOX_API_URL } else { "htt
 $PORTAL_BASE = $(if ($env:UNSANDBOX_PORTAL_URL) { $env:UNSANDBOX_PORTAL_URL } else { "https://unsandbox.com" }).TrimEnd("/")
 $LANGUAGES_CACHE_TTL = 3600  # 1 hour in seconds
 
+# Extension map: kept in sync with detect_language_from_extension() in clients/c/src/un.c
 $EXT_MAP = @{
-    ".ps1" = "powershell"; ".py" = "python"; ".js" = "javascript"
-    ".ts" = "typescript"; ".rb" = "ruby"; ".php" = "php"; ".pl" = "perl"
-    ".lua" = "lua"; ".sh" = "bash"; ".go" = "go"; ".rs" = "rust"
-    ".c" = "c"; ".cpp" = "cpp"; ".java" = "java"; ".kt" = "kotlin"
-    ".cs" = "csharp"; ".fs" = "fsharp"; ".hs" = "haskell"; ".ml" = "ocaml"
-    ".clj" = "clojure"; ".scm" = "scheme"; ".lisp" = "commonlisp"
-    ".erl" = "erlang"; ".ex" = "elixir"; ".jl" = "julia"; ".r" = "r"
-    ".cr" = "crystal"; ".d" = "d"; ".nim" = "nim"; ".zig" = "zig"
-    ".v" = "v"; ".dart" = "dart"; ".groovy" = "groovy"; ".f90" = "fortran"
-    ".cob" = "cobol"; ".pro" = "prolog"; ".forth" = "forth"; ".tcl" = "tcl"
-    ".raku" = "raku"; ".m" = "objc"; ".awk" = "awk"
+    ".py" = "python"; ".js" = "javascript"; ".mjs" = "javascript"; ".cjs" = "javascript"
+    ".ts" = "typescript"; ".rb" = "ruby"; ".php" = "php"
+    ".pl" = "perl"; ".pm" = "perl"
+    ".raku" = "raku"; ".rakumod" = "raku"; ".p6" = "raku"; ".pl6" = "raku"
+    ".sh" = "bash"; ".bash" = "bash"; ".r" = "r"; ".lua" = "lua"
+    ".go" = "go"; ".rs" = "rust"; ".c" = "c"
+    ".cpp" = "cpp"; ".cc" = "cpp"; ".cxx" = "cpp"; ".java" = "java"
+    ".kt" = "kotlin"; ".kts" = "kotlin"; ".m" = "objc"; ".cs" = "csharp"
+    ".fs" = "fsharp"; ".fsx" = "fsharp"; ".hs" = "haskell"; ".ml" = "ocaml"
+    ".clj" = "clojure"; ".scm" = "scheme"; ".ss" = "scheme"
+    ".erl" = "erlang"; ".ex" = "elixir"; ".exs" = "elixir"; ".jl" = "julia"
+    ".d" = "d"; ".nim" = "nim"; ".zig" = "zig"; ".v" = "v"; ".cr" = "crystal"
+    ".dart" = "dart"; ".groovy" = "groovy"
+    ".f" = "fortran"; ".f90" = "fortran"; ".f95" = "fortran"; ".f03" = "fortran"; ".f08" = "fortran"
+    ".lisp" = "commonlisp"; ".cl" = "commonlisp"; ".lsp" = "lumbda"
+    ".cob" = "cobol"; ".cbl" = "cobol"; ".tcl" = "tcl"; ".awk" = "awk"
+    ".pro" = "prolog"; ".p" = "prolog"
+    ".4th" = "forth"; ".forth" = "forth"; ".fth" = "forth"
+    ".ps1" = "powershell"
 }
 
 $script:AccountIndex = $null
@@ -148,6 +157,99 @@ function Get-ApiKeys {
     exit 1
 }
 
+# HMAC signs the path only: strip any "?query" so query-string endpoints
+# sign identically to clients/c/src/un.c ("timestamp:METHOD:path:body").
+function Get-SignPath {
+    param($Endpoint)
+    return ("$Endpoint" -split '\?', 2)[0]
+}
+
+# HttpClient that never follows redirects, so the signed Authorization /
+# X-Signature headers can never be replayed to another origin.
+function New-UnHttpClient {
+    param([int]$TimeoutSeconds = 120)
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    return $client
+}
+
+# Pull status code, body and Retry-After out of an Invoke-RestMethod error
+# record (works on both PowerShell 7 HttpResponseMessage and 5.1 WebResponse).
+function Get-HttpErrorInfo {
+    param($ErrorRecord)
+    $info = @{ StatusCode = 0; Body = ""; RetryAfter = $null }
+    $resp = $ErrorRecord.Exception.Response
+    if ($resp) {
+        try { $info.StatusCode = [int]$resp.StatusCode } catch {}
+        try {
+            if ($resp.Headers -and $resp.Headers.RetryAfter) {
+                $ra = $resp.Headers.RetryAfter
+                if ($ra.Delta) { $info.RetryAfter = [int]$ra.Delta.TotalSeconds }
+            } elseif ($resp.Headers -and $resp.Headers["Retry-After"]) {
+                $info.RetryAfter = "$($resp.Headers["Retry-After"])"
+            }
+        } catch {}
+        if ($resp -is [System.Net.WebResponse]) {
+            try {
+                $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+                $info.Body = $reader.ReadToEnd()
+            } catch {}
+        }
+    }
+    if (-not $info.Body -and $ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+        $info.Body = $ErrorRecord.ErrorDetails.Message
+    }
+    return $info
+}
+
+# Print API message, buy-credit URL and Retry-After for 402 / 403 / 429
+# responses, matching print_http_error() in clients/c/src/un.c.
+# Returns $true when it printed something.
+function Write-HttpErrorDetail {
+    param([int]$StatusCode, [string]$Body, $RetryAfter = $null)
+    if ($StatusCode -ne 402 -and $StatusCode -ne 403 -and $StatusCode -ne 429) { return $false }
+    $data = $null
+    try { if ($Body) { $data = $Body | ConvertFrom-Json } } catch {}
+    $err = if ($data -and $data.error) { "$($data.error)" } else { "" }
+    $msg = if ($data -and $data.message) { "$($data.message)" } else { "" }
+    if ($StatusCode -eq 402) {
+        if ($err -eq "deep_freeze") { [Console]::Error.WriteLine("Error: Account in deep freeze (HTTP 402)") }
+        elseif ($err -eq "out_of_credit") { [Console]::Error.WriteLine("Error: Out of credit (HTTP 402)") }
+        else { [Console]::Error.WriteLine("Error: Payment required (HTTP 402)") }
+        if ($msg) { [Console]::Error.WriteLine("  $msg") } elseif ($err) { [Console]::Error.WriteLine("  $err") }
+        if ($data) {
+            $bal = if ($null -ne $data.credit_balance_usd) { "$($data.credit_balance_usd)" } elseif ($null -ne $data.balance) { "$($data.balance)" } else { "" }
+            if ($bal) { [Console]::Error.WriteLine("  Balance: " + $(if ($bal.StartsWith('$')) { "" } else { '$' }) + $bal) }
+        }
+    } elseif ($StatusCode -eq 429) {
+        if ($msg) { [Console]::Error.WriteLine("Error: Rate limit exceeded (HTTP 429): $msg") }
+        elseif ($err) { [Console]::Error.WriteLine("Error: Rate limit exceeded (HTTP 429): $err") }
+        else { [Console]::Error.WriteLine("Error: Too many requests (HTTP 429). Please wait and try again.") }
+        $ra = $null
+        if ($data -and $null -ne $data.retry_after) { $ra = $data.retry_after }
+        elseif ($data -and $null -ne $data.retry_after_s) { $ra = $data.retry_after_s }
+        elseif ($null -ne $RetryAfter -and "$RetryAfter" -ne "") { $ra = $RetryAfter }
+        if ($null -ne $ra -and "$ra" -ne "" -and "$ra" -ne "0") { [Console]::Error.WriteLine("  Retry after $ra seconds.") }
+    } else {
+        if ($msg) { [Console]::Error.WriteLine("Error: HTTP 403: $msg") }
+        elseif ($err) { [Console]::Error.WriteLine("Error: HTTP 403: $err") }
+        else { [Console]::Error.WriteLine("Error: HTTP 403 Forbidden") }
+    }
+    $url = $null
+    if ($data) {
+        if ($data.buy_credit_url) { $url = "$($data.buy_credit_url)" }
+        elseif ($data.fund -and $data.fund.card_url) { $url = "$($data.fund.card_url)" }
+        elseif ($data.topup_url) { $url = "$($data.topup_url)" }
+    }
+    if ($url) {
+        [Console]::Error.WriteLine("  Buy credit: $url")
+        [Console]::Error.WriteLine("Hint: add credit with 'un key --buy 20 --coin CARD' or open $url")
+    }
+    return $true
+}
+
 function Invoke-Api {
     param($Endpoint, $Method = "GET", $Body = $null, $BaseUrl = $null)
 
@@ -161,7 +263,8 @@ function Invoke-Api {
     if ($secretKey) {
         $timestamp = [int][double]::Parse((Get-Date -UFormat %s))
         $bodyContent = if ($Body) { $Body } else { "" }
-        $sigInput = "${timestamp}:${Method}:${Endpoint}:${bodyContent}"
+        $signPath = Get-SignPath $Endpoint
+        $sigInput = "${timestamp}:${Method}:${signPath}:${bodyContent}"
 
         $hmac = New-Object System.Security.Cryptography.HMACSHA256
         $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($secretKey)
@@ -177,13 +280,17 @@ function Invoke-Api {
 
     try {
         if ($Body) {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -Body $Body
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
         } else {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0
         }
         return $response
     } catch {
         $errorMsg = $_.Exception.Message
+        $httpErr = Get-HttpErrorInfo $_
+        if (Write-HttpErrorDetail -StatusCode $httpErr.StatusCode -Body $httpErr.Body -RetryAfter $httpErr.RetryAfter) {
+            exit 1
+        }
         if ($errorMsg -match "401" -and $errorMsg -match "timestamp") {
             Write-Host "`e[31mError: Request timestamp expired (must be within 5 minutes of server time)`e[0m" -ForegroundColor Red
             Write-Host "`e[33mYour computer's clock may have drifted.`e[0m" -ForegroundColor Yellow
@@ -212,7 +319,8 @@ function Invoke-ApiInternal {
     if ($secretKey) {
         $timestamp = [int][double]::Parse((Get-Date -UFormat %s))
         $bodyContent = if ($Body) { $Body } else { "" }
-        $sigInput = "${timestamp}:${Method}:${Endpoint}:${bodyContent}"
+        $signPath = Get-SignPath $Endpoint
+        $sigInput = "${timestamp}:${Method}:${signPath}:${bodyContent}"
 
         $hmac = New-Object System.Security.Cryptography.HMACSHA256
         $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($secretKey)
@@ -235,23 +343,20 @@ function Invoke-ApiInternal {
 
     try {
         if ($Body) {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -Body $Body
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
         } else {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0
         }
         return @{ Success = $true; Response = $response; StatusCode = 200 }
     } catch {
         $statusCode = 0
         $responseBody = ""
 
-        if ($_.Exception.Response) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-            $stream = $_.Exception.Response.GetResponseStream()
-            $reader = New-Object System.IO.StreamReader($stream)
-            $responseBody = $reader.ReadToEnd()
-        }
+        $httpErr = Get-HttpErrorInfo $_
+        $statusCode = $httpErr.StatusCode
+        $responseBody = $httpErr.Body
 
-        return @{ Success = $false; StatusCode = $statusCode; ResponseBody = $responseBody; Error = $_.Exception.Message }
+        return @{ Success = $false; StatusCode = $statusCode; ResponseBody = $responseBody; RetryAfter = $httpErr.RetryAfter; Error = $_.Exception.Message }
     }
 }
 
@@ -289,6 +394,7 @@ function Invoke-ApiWithSudo {
     if (-not $result.Success -and $result.StatusCode -eq 428) {
         $retryResult = Invoke-SudoChallenge -ResponseBody $result.ResponseBody -Endpoint $Endpoint -Method $Method -Body $Body
         if (-not $retryResult.Success) {
+            if (Write-HttpErrorDetail -StatusCode $retryResult.StatusCode -Body $retryResult.ResponseBody -RetryAfter $retryResult.RetryAfter) { exit 1 }
             Write-Error "Error: $($retryResult.Error)"
             exit 1
         }
@@ -296,6 +402,7 @@ function Invoke-ApiWithSudo {
     }
 
     if (-not $result.Success) {
+        if (Write-HttpErrorDetail -StatusCode $result.StatusCode -Body $result.ResponseBody -RetryAfter $result.RetryAfter) { exit 1 }
         Write-Error "Error: $($result.Error)"
         exit 1
     }
@@ -316,7 +423,8 @@ function Invoke-ApiText {
     if ($secretKey) {
         $timestamp = [int][double]::Parse((Get-Date -UFormat %s))
         $bodyContent = if ($Body) { $Body } else { "" }
-        $sigInput = "${timestamp}:${Method}:${Endpoint}:${bodyContent}"
+        $signPath = Get-SignPath $Endpoint
+        $sigInput = "${timestamp}:${Method}:${signPath}:${bodyContent}"
 
         $hmac = New-Object System.Security.Cryptography.HMACSHA256
         $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($secretKey)
@@ -331,10 +439,12 @@ function Invoke-ApiText {
     $uri = "$base$Endpoint"
 
     try {
-        $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -Body $Body
+        $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
         return @{ Success = $true; Data = $response }
     } catch {
-        return @{ Success = $false; Error = $_.Exception.Message }
+        $httpErr = Get-HttpErrorInfo $_
+        Write-HttpErrorDetail -StatusCode $httpErr.StatusCode -Body $httpErr.Body -RetryAfter $httpErr.RetryAfter | Out-Null
+        return @{ Success = $false; StatusCode = $httpErr.StatusCode; Error = $_.Exception.Message }
     }
 }
 
@@ -726,8 +836,7 @@ function Invoke-KeyRotate {
         $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($secretKey)
         $hash = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("${timestamp}:POST:${path}:${body}"))
         $signature = [System.BitConverter]::ToString($hash).Replace("-", "").ToLower()
-        $client = New-Object System.Net.Http.HttpClient
-        $client.Timeout = [TimeSpan]::FromSeconds(120)
+        $client = New-UnHttpClient -TimeoutSeconds 120
         $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, "$API_BASE$path")
         $req.Content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, "application/json")
         $req.Content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new("application/json")
@@ -840,8 +949,7 @@ function Invoke-Key {
 
     # POST /keys/validate, signed in-process; read the status even on 401
     $path = "/keys/validate"
-    $client = New-Object System.Net.Http.HttpClient
-    $client.Timeout = [TimeSpan]::FromSeconds(30)
+    $client = New-UnHttpClient -TimeoutSeconds 30
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, "$API_BASE$path")
     $req.Content = New-Object System.Net.Http.StringContent("", [System.Text.Encoding]::UTF8, "application/json")
     $req.Content.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new("application/json")
@@ -873,6 +981,9 @@ function Invoke-Key {
         $reason = if ($null -ne $result.error) { "$($result.error)" } else { "unauthorized" }
         $state = if ($reason -in @(":expired", "expired")) { "expired" } elseif ($reason -in @(":suspended", "suspended")) { "suspended" } else { "invalid" }
     } else {
+        $ra = $null
+        try { if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) { $ra = [int]$resp.Headers.RetryAfter.Delta.TotalSeconds } } catch {}
+        if (Write-HttpErrorDetail -StatusCode $code -Body $text -RetryAfter $ra) { exit 4 }
         $msg = if ($null -ne $result.error) { " $($result.error)" } elseif ($null -ne $result.message) { " $($result.message)" } else { "" }
         [Console]::Error.WriteLine("Error: HTTP $code$msg")
         exit 4
