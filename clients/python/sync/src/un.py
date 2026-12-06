@@ -53,6 +53,307 @@ class DependencyError(Exception):
     pass
 
 
+# ---------------------------------------------------------------------------
+# Typed HTTP errors (mirrors print_http_error / print_upgrade_hint in un.c)
+# ---------------------------------------------------------------------------
+_HTTPErrorBase = requests.exceptions.HTTPError if REQUESTS_AVAILABLE else Exception
+
+# 403 bodies whose `error` means "buy credit", not "bad credentials"
+_CREDIT_REQUIRED_ERRORS = ("credit_required", "out_of_credit", "payment_required", "insufficient_credit")
+
+# Bounded retry of HTTP 429 while polling a job (wait_for_job)
+WAIT_JOB_MAX_429_RETRIES = 10
+WAIT_JOB_429_BACKOFF_CAP = 60.0
+
+
+def _init_http_error_base(err, message: str, response) -> None:
+    """Initialise our transport's HTTP error base class (requests.HTTPError)."""
+    if REQUESTS_AVAILABLE:
+        requests.exceptions.HTTPError.__init__(err, message, response=response)
+    else:
+        Exception.__init__(err, message)
+        err.response = response
+
+
+class UnsandboxAPIError(_HTTPErrorBase):
+    """A non-2xx API response, with its body kept & parsed.
+
+    Attributes: status_code, error, api_message, buy_credit_url, retry_after (seconds),
+    balance, body (raw text), data (parsed JSON dict), response, job_id.
+    Subclasses our transport's HTTP error class (HTTPError), so existing handlers still catch it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 0,
+        error: Optional[str] = None,
+        api_message: Optional[str] = None,
+        buy_credit_url: Optional[str] = None,
+        retry_after: Optional[float] = None,
+        balance: Any = None,
+        body: str = "",
+        data: Optional[Dict[str, Any]] = None,
+        response=None,
+    ):
+        _init_http_error_base(self, message, response)
+        self.message = message
+        self.status_code = status_code
+        self.status = status_code
+        self.error = error
+        self.api_message = api_message
+        self.buy_credit_url = buy_credit_url
+        self.retry_after = retry_after
+        self.balance = balance
+        self.body = body
+        self.data = data or {}
+        self.job_id: Optional[str] = None
+
+    def __str__(self) -> str:
+        if self.job_id:
+            return f"{self.message} (job {self.job_id} may still be running; poll it with get_job)"
+        return self.message
+
+
+class PaymentRequiredError(UnsandboxAPIError):
+    """HTTP 402, or a 403 that says credit is required. See buy_credit_url & balance."""
+
+
+class RateLimitedError(UnsandboxAPIError):
+    """HTTP 429. See retry_after (seconds, from Retry-After or retry_after_s) & buy_credit_url."""
+
+
+def _header_value(headers, name: str) -> Optional[str]:
+    """Case-insensitive header lookup over any mapping."""
+    if not headers:
+        return None
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is None:
+        lname = name.lower()
+        try:
+            for k, v in headers.items():
+                if str(k).lower() == lname:
+                    return v
+        except Exception:
+            return None
+    return value
+
+
+def _parse_retry_after(value) -> Optional[float]:
+    """Seconds to wait from a Retry-After value (delta-seconds or HTTP-date), else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+        return seconds if seconds >= 0 else None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(text)
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            from datetime import timezone
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, when.timestamp() - time.time())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _json_text(value) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
+
+
+def _buy_credit_url_from(data: Dict[str, Any]) -> Optional[str]:
+    """buy_credit_url, else fund.card_url, else topup_url."""
+    url = _json_text(data.get("buy_credit_url"))
+    if not url:
+        fund = data.get("fund")
+        if isinstance(fund, dict):
+            url = _json_text(fund.get("card_url"))
+    if not url:
+        url = _json_text(data.get("topup_url"))
+    return url
+
+
+def _api_error_from_parts(status: int, headers, text: str, response=None) -> UnsandboxAPIError:
+    """Build our typed error for a non-2xx response from its status, headers & body."""
+    text = text or ""
+    try:
+        parsed = json.loads(text) if text.strip() else {}
+    except ValueError:
+        parsed = {}
+    data = parsed if isinstance(parsed, dict) else {}
+    error = _json_text(data.get("error"))
+    api_message = _json_text(data.get("message"))
+    buy_url = _buy_credit_url_from(data)
+    balance = data.get("credit_balance_usd")
+    if balance is None or balance == "":
+        balance = data.get("balance")
+    if isinstance(balance, bool) or balance == "":
+        balance = None
+    retry_after = _parse_retry_after(_header_value(headers, "Retry-After"))
+    if retry_after is None:
+        retry_after = _parse_retry_after(data.get("retry_after_s"))
+    if retry_after is None:
+        retry_after = _parse_retry_after(data.get("retry_after"))
+
+    detail = api_message or error or ""
+    if status == 402 or (status == 403 and (error in _CREDIT_REQUIRED_ERRORS or buy_url)):
+        cls = PaymentRequiredError
+        if status == 402 and error == "deep_freeze":
+            label = "Account in deep freeze"
+        elif error == "out_of_credit":
+            label = "Out of credit"
+        elif status == 403:
+            label = "Credit required"
+        else:
+            label = "Payment required"
+    elif status == 429:
+        cls = RateLimitedError
+        label = "Rate limit exceeded"
+    elif status == 401:
+        cls, label = UnsandboxAPIError, "Authentication failed"
+    elif status == 409:
+        cls, label = UnsandboxAPIError, "Conflict"
+    elif status == 503:
+        cls, label = UnsandboxAPIError, "Service unavailable"
+    elif 300 <= status < 400:
+        cls, label = UnsandboxAPIError, "Unexpected redirect"
+        location = _header_value(headers, "Location")
+        detail = (f"to {location}; " if location else "") + "redirects are not followed so signed credentials stay with our API host"
+    else:
+        cls, label = UnsandboxAPIError, "API error"
+    message = f"{label} (HTTP {status})" + (f": {detail}" if detail else "")
+    return cls(
+        message,
+        status_code=status,
+        error=error,
+        api_message=api_message,
+        buy_credit_url=buy_url,
+        retry_after=retry_after,
+        balance=balance,
+        body=text,
+        data=data,
+        response=response,
+    )
+
+
+def _api_error_from_response(response) -> UnsandboxAPIError:
+    """Build our typed error from a finished response (status_code, headers, text)."""
+    try:
+        text = response.text
+    except Exception:
+        text = ""
+    return _api_error_from_parts(response.status_code, getattr(response, "headers", None), text, response)
+
+
+def _check_response(response) -> None:
+    """Raise our typed error for 3xx (redirects are never followed) & 4xx/5xx."""
+    if response.status_code >= 300:
+        raise _api_error_from_response(response)
+
+
+def _response_json(response):
+    """Parsed JSON body; {} for 204 / empty bodies."""
+    if response.status_code == 204:
+        return {}
+    text = response.text
+    if not text or not text.strip():
+        return {}
+    return response.json()
+
+
+def upgrade_hint(err) -> Optional[str]:
+    """One-line hint naming where to buy credit (402/403/429 bodies with a buy URL), else None."""
+    if not isinstance(err, UnsandboxAPIError) or err.status_code not in (402, 403, 429):
+        return None
+    data = err.data or {}
+    url = _json_text(data.get("buy_credit_url"))
+    if not url:
+        fund = data.get("fund")
+        if isinstance(fund, dict):
+            url = _json_text(fund.get("card_url"))
+    if not url:
+        return None
+    return f"Hint: add credit with 'un.py key --buy-credit' or open {url}"
+
+
+def format_http_error(err) -> str:
+    """Multi-line CLI text for an API error, matching un.c's print_http_error."""
+    if not isinstance(err, UnsandboxAPIError):
+        return f"Error: {err}"
+    status = err.status_code
+    error = err.error
+    message = err.api_message
+    out: List[str] = []
+    if status == 402 or isinstance(err, PaymentRequiredError):
+        if error == "deep_freeze":
+            out.append(f"Error: Account in deep freeze (HTTP {status})")
+        elif error == "out_of_credit":
+            out.append(f"Error: Out of credit (HTTP {status})")
+        elif status == 403:
+            out.append("Error: Credit required (HTTP 403)")
+        else:
+            out.append(f"Error: Payment required (HTTP {status})")
+        if message or error:
+            out.append(f"  {message or error}")
+        if err.balance is not None:
+            bal = str(err.balance)
+            out.append(f"  Balance: {'' if bal.startswith('$') else '$'}{bal}")
+        if err.buy_credit_url:
+            out.append(f"  Buy credit: {err.buy_credit_url}")
+    elif status == 409:
+        if message:
+            out.append(f"Error ({error}): {message}" if error and error != message else f"Error: {message}")
+        elif error:
+            known = {
+                "service_busy": "Service is busy with another operation. Try again shortly.",
+                "invalid_transition": "Invalid state transition for this resource.",
+                "locked": "Resource is locked. Unlock it first.",
+                "name_taken": "Service name is already taken.",
+                "domain_taken": "Custom domain is already in use.",
+            }
+            out.append(f"Error: {known.get(error, f'Conflict ({error})')}")
+        else:
+            out.append("Error: HTTP 409 Conflict")
+            if err.body:
+                out.append(err.body)
+    elif status == 429:
+        if message or error:
+            out.append(f"Error: Rate limit exceeded (HTTP 429): {message or error}")
+        else:
+            out.append("Error: Too many requests (HTTP 429). Please wait and try again.")
+        if err.retry_after:
+            out.append(f"  Retry after {int(err.retry_after + 0.999)} seconds.")
+    elif status == 503:
+        if message or error:
+            out.append(f"Error: Service unavailable (HTTP 503): {message or error}")
+        else:
+            out.append("Error: Service temporarily unavailable (HTTP 503). Please try again shortly.")
+    elif 300 <= status < 400:
+        out.append(f"Error: {err.message}")
+    else:
+        out.append(f"Error: HTTP {status}")
+        if message or error or err.body:
+            out.append(message or error or err.body)
+    hint = upgrade_hint(err)
+    if hint:
+        out.append(hint)
+    if err.job_id:
+        out.append(f"  Job {err.job_id} may still be running.")
+    return "\n".join(out)
+
+
 def _check_requests():
     """Check if requests is available, raise helpful error if not."""
     if not REQUESTS_AVAILABLE:
@@ -305,8 +606,8 @@ def _make_request(
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
 
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 def _make_request_with_sudo(
@@ -407,8 +708,8 @@ def _make_request_with_sudo(
         elif method == "DELETE":
             response = requests.delete(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
 
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 def _get_languages_cache_path() -> Path:
@@ -594,9 +895,11 @@ def wait_for_job(
         ValueError: Invalid response format
         CredentialsError: Missing credentials
         TimeoutError: If timeout is exceeded before job completes
+        RateLimitedError: HTTP 429 persisted past WAIT_JOB_MAX_429_RETRIES retries (.job_id set)
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     poll_count = 0
+    rate_limited = 0  # consecutive HTTP 429 responses
     start_time = time.monotonic()
 
     while True:
@@ -616,7 +919,26 @@ def wait_for_job(
         time.sleep(delay)
         poll_count += 1
 
-        response = get_job(job_id, public_key, secret_key)
+        try:
+            response = get_job(job_id, public_key, secret_key)
+        except RateLimitedError as e:
+            # Transient 429: back off (Retry-After, else exponential) & poll again,
+            # up to WAIT_JOB_MAX_429_RETRIES in a row; then surface it with our job ID.
+            rate_limited += 1
+            if rate_limited > WAIT_JOB_MAX_429_RETRIES:
+                e.job_id = job_id
+                raise
+            backoff = e.retry_after if e.retry_after and e.retry_after > 0 else 2.0 ** rate_limited
+            backoff = min(backoff, WAIT_JOB_429_BACKOFF_CAP)
+            if timeout is not None:
+                left = timeout - (time.monotonic() - start_time)
+                if left <= 0:
+                    e.job_id = job_id
+                    raise
+                backoff = min(backoff, left)
+            time.sleep(backoff)
+            continue
+        rate_limited = 0
         status = response.get("status")
 
         if status in ("completed", "failed", "timeout", "cancelled"):
@@ -713,35 +1035,32 @@ def get_languages(
 
 # Language detection mapping (file extension -> language)
 _LANGUAGE_MAP = {
+    # Matches detect_language_from_extension() in clients/c/src/un.c
     "py": "python",
-    "js": "javascript",
+    "js": "javascript", "mjs": "javascript", "cjs": "javascript",
     "ts": "typescript",
     "rb": "ruby",
     "php": "php",
-    "pl": "perl",
-    "sh": "bash",
+    "pl": "perl", "pm": "perl",
+    "raku": "raku", "rakumod": "raku", "p6": "raku", "pl6": "raku",
+    "sh": "bash", "bash": "bash",
     "r": "r",
-    "R": "r",
     "lua": "lua",
     "go": "go",
     "rs": "rust",
     "c": "c",
-    "cpp": "cpp",
-    "cc": "cpp",
-    "cxx": "cpp",
+    "cpp": "cpp", "cc": "cpp", "cxx": "cpp",
     "java": "java",
-    "kt": "kotlin",
+    "kt": "kotlin", "kts": "kotlin",
     "m": "objc",
     "cs": "csharp",
-    "fs": "fsharp",
+    "fs": "fsharp", "fsx": "fsharp",
     "hs": "haskell",
     "ml": "ocaml",
     "clj": "clojure",
-    "scm": "scheme",
-    "ss": "scheme",
+    "scm": "scheme", "ss": "scheme",
     "erl": "erlang",
-    "ex": "elixir",
-    "exs": "elixir",
+    "ex": "elixir", "exs": "elixir",
     "jl": "julia",
     "d": "d",
     "nim": "nim",
@@ -750,18 +1069,15 @@ _LANGUAGE_MAP = {
     "cr": "crystal",
     "dart": "dart",
     "groovy": "groovy",
-    "f90": "fortran",
-    "f95": "fortran",
-    "lisp": "commonlisp",
-    "lsp": "commonlisp",
-    "cob": "cobol",
+    "f": "fortran", "f90": "fortran", "f95": "fortran", "f03": "fortran", "f08": "fortran",
+    "lisp": "commonlisp", "cl": "commonlisp",
+    "lsp": "lumbda",
+    "cob": "cobol", "cbl": "cobol",
     "tcl": "tcl",
-    "raku": "raku",
-    "pro": "prolog",
-    "p": "prolog",
-    "4th": "forth",
-    "forth": "forth",
-    "fth": "forth",
+    "awk": "awk",
+    "pro": "prolog", "p": "prolog",
+    "4th": "forth", "forth": "forth", "fth": "forth",
+    "ps1": "powershell",
 }
 
 
@@ -785,6 +1101,8 @@ def detect_language(filename: str) -> Optional[str]:
         return None
 
     ext = filename.rsplit(".", 1)[-1].lower()
+    if "/" in ext:  # a dot in a directory name ("pkg.d/run") is not an extension
+        return None
     return _LANGUAGE_MAP.get(ext)
 
 
@@ -2629,8 +2947,8 @@ def validate_keys(
     }
 
     response = requests.post(url, headers=headers, data=body, timeout=30, allow_redirects=False)
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 def keys_self(
@@ -2681,8 +2999,8 @@ def create_invoice(
         timeout=60,
         allow_redirects=False,
     )
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 # =============================================================================
@@ -2815,8 +3133,8 @@ def logs_fetch(
     response = _portal_logs_get(_logs_path(source),
                                 _logs_query(lines=lines, since=since, grep=grep, level=level),
                                 public_key, secret_key)
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 def _sse_entries(response):
@@ -2907,11 +3225,7 @@ def _write_log_cursor() -> None:
 
 
 def _http_error_text(response) -> str:
-    try:
-        err = response.json().get("error")
-    except Exception:
-        err = None
-    return f"Error: HTTP {response.status_code}" + (f" \u2014 {err}" if err else "")
+    return format_http_error(_api_error_from_response(response))
 
 
 _PAAS_LOGS_HELP = """Usage: un.py paas logs [options]
@@ -3050,7 +3364,11 @@ def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
                                       public_key, secret_key, stream=True) as response:
                     status = response.status_code
                     if status in (401, 403):
-                        print(f"Error: HTTP {status} (auth failed)", file=sys.stderr)
+                        err = _api_error_from_response(response)
+                        if isinstance(err, PaymentRequiredError):
+                            print(format_http_error(err), file=sys.stderr)
+                        else:
+                            print(f"Error: HTTP {status} (auth failed)", file=sys.stderr)
                         return 1
                     if status == 200:
                         for src, line in _sse_entries(response):
@@ -3563,6 +3881,9 @@ def cli_main():
     except CredentialsError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(3)
+    except UnsandboxAPIError as e:
+        print(format_http_error(e), file=sys.stderr)
+        sys.exit(3 if e.status_code == 401 else 4)
     except requests.exceptions.HTTPError as e:
         if e.response is not None and e.response.status_code == 401:
             print("Error: Authentication failed", file=sys.stderr)

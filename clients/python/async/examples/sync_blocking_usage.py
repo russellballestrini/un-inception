@@ -14,68 +14,74 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-Sync (blocking) operations demonstration - standalone version
+Sync helpers + async calls with our async SDK (real API call)
 
-This example shows language detection and demonstrates patterns
-that would be used with the async library.
+detect_language() is a plain (non-async) helper in un_async: call it without
+await. API calls such as execute_code() are coroutines: await them. We detect
+a language from a filename, then run code in that language through unsandbox.
 
-Usage:
-    python sync_blocking_usage.py
-
-Expected output:
-    === Language Detection ===
-    script.py -> python
-    app.js -> javascript
-    main.go -> go
-    ...
-    === Pattern Demo ===
-    Sync functions work without await
-    Async functions would need await in real usage
-    Demo complete!
+To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
+    python3 sync_blocking_usage.py
 """
 
+import asyncio
+import os
+import sys
 
-def detect_language(filename):
-    """Detect programming language from filename extension."""
-    ext_map = {
-        'py': 'python',
-        'js': 'javascript',
-        'ts': 'typescript',
-        'go': 'go',
-        'rs': 'rust',
-        'java': 'java',
-        'rb': 'ruby',
-        'php': 'php',
-        'c': 'c',
-        'cpp': 'cpp',
-        'cs': 'csharp',
-        'sh': 'bash',
-        'pl': 'perl',
-        'lua': 'lua',
-    }
-    ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-    return ext_map.get(ext)
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    from un_async import detect_language, execute_code, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un_async SDK: {e}", file=sys.stderr)
+    print("Install with: pip install aiohttp", file=sys.stderr)
+    sys.exit(1)
+
+CASES = {
+    "script.py": "python",
+    "app.js": "javascript",
+    "main.go": "go",
+    "lib.rs": "rust",
+    "Main.java": "java",
+    "run.sh": "bash",
+    "query.awk": "awk",
+    "build.ps1": "powershell",
+    "noext": None,
+}
 
 
-def main():
-    """Demonstrate sync/blocking patterns."""
-    print("=== Language Detection ===")
+async def main() -> int:
+    ok = True
+    print("=== Language Detection (sync helper, no await) ===")
+    for filename, expected in CASES.items():
+        got = detect_language(filename)
+        print(f"{filename} -> {got}")
+        if got != expected:
+            print(f"Error: expected {expected}", file=sys.stderr)
+            ok = False
 
-    test_files = ['script.py', 'app.js', 'main.go', 'Cargo.rs', 'Main.java']
-    for filename in test_files:
-        lang = detect_language(filename)
-        print(f"{filename} -> {lang}")
-
-    print("\n=== Pattern Demo ===")
-    print("Sync functions work without await")
-    print("Async functions would need await in real usage")
-    print("Demo complete!")
-
-    return 0
+    print("\n=== Async API call (await) ===")
+    language = detect_language("hello.py")
+    try:
+        result = await execute_code(language, 'print("detected and executed")')
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    stdout = (result.get("stdout") or "").strip()
+    print(f"{language}: {stdout}")
+    if result.get("exit_code") != 0 or stdout != "detected and executed":
+        print(f"Error: unexpected result: {result}", file=sys.stderr)
+        ok = False
+    print("Demo complete!" if ok else "Demo FAILED")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    import sys
-    sys.exit(main())
+    sys.exit(asyncio.run(main()))

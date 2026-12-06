@@ -46,7 +46,7 @@ try:
 except ImportError as e:
     print(f"Missing dependency: {e}")
     print("Install with: pip install aiohttp")
-    sys.exit(0)  # Exit gracefully for CI
+    sys.exit(1)  # a missing SDK dependency is a failure, not a pass
 
 
 async def run_fibonacci(n: int, label: str, public_key: str, secret_key: str):
@@ -79,9 +79,9 @@ async def main():
         secret_key = os.environ.get("UNSANDBOX_SECRET_KEY")
 
         if not public_key or not secret_key:
-            print("Skipping: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY environment variables required")
-            print("To run: export UNSANDBOX_PUBLIC_KEY=your-key UNSANDBOX_SECRET_KEY=your-key")
-            return 0  # Exit gracefully for CI
+            print("Error: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY environment variables required", file=sys.stderr)
+            print("To run: export UNSANDBOX_PUBLIC_KEY=your-key UNSANDBOX_SECRET_KEY=your-key", file=sys.stderr)
+            return 1  # nothing was verified: fail, never a soft pass
 
         # Create concurrent tasks for different fibonacci values
         print("Starting 3 concurrent fibonacci calculations...")

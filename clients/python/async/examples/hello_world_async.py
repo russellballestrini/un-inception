@@ -14,59 +14,58 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-Hello World example - standalone async version
+Hello World example - async SDK (real API call)
 
-This example demonstrates basic async execution patterns using asyncio.
-Shows how to use async/await for simple asynchronous operations.
+Executes Python code in unsandbox via un_async.execute_code() and verifies
+our output. Exits 1 when our SDK can't be imported, credentials are missing,
+or our output doesn't match.
 
 To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
     python3 hello_world_async.py
-
-Expected output:
-    Executing code asynchronously...
-    Result status: completed
-    Output: Hello from async unsandbox!
 """
+# Expected output: Hello from async unsandbox!
 
 import asyncio
+import os
+import sys
+
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    from un_async import execute_code, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un_async SDK: {e}", file=sys.stderr)
+    print("Install with: pip install aiohttp", file=sys.stderr)
+    sys.exit(1)
+
+EXPECTED = "Hello from async unsandbox!"
 
 
-async def execute_code(language: str, code: str) -> dict:
-    """Simulated async code execution."""
-    # Simulate API call delay
-    await asyncio.sleep(0.05)
-
-    # Return simulated result
-    return {
-        "status": "completed",
-        "stdout": "Hello from async unsandbox!\n",
-        "stderr": "",
-    }
-
-
-async def main():
-    """Execute hello world code asynchronously."""
-
-    # The code to execute
-    code = 'print("Hello from async unsandbox!")'
-
-    # Execute the code asynchronously
+async def main() -> int:
+    """Execute hello world code asynchronously & verify it."""
     print("Executing code asynchronously...")
-    result = await execute_code("python", code)
-
-    # Check for errors
-    if result.get("status") == "completed":
-        print(f"Result status: {result.get('status')}")
-        print(f"Output: {result.get('stdout', '').strip()}")
-        return 0
-    else:
-        print(f"Execution failed with status: {result.get('status')}")
+    try:
+        result = await execute_code("python", f'print("{EXPECTED}")')
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
         return 1
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    stdout = (result.get("stdout") or "").strip()
+    print(f"Result status: {result.get('status')}")
+    print(f"Output: {stdout}")
+    if result.get("exit_code") != 0 or stdout != EXPECTED:
+        print(f"Error: unexpected result: {result}", file=sys.stderr)
+        return 1
+    print(EXPECTED)
+    return 0
 
 
 if __name__ == "__main__":
-    import sys
-    exit_code = asyncio.run(main())
-    sys.exit(exit_code)
+    sys.exit(asyncio.run(main()))

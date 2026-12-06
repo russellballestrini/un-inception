@@ -14,51 +14,57 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-Hello World Client pattern demonstration - standalone version
+Hello World client example - sync SDK (real API call)
 
-This example shows the pattern for executing code via the SDK client.
-The actual SDK call is simulated since the SDK isn't available in sandbox.
+Executes Python code in unsandbox via un.execute_code() and verifies our
+output. Exits 1 when our SDK can't be imported, credentials are missing, or
+our output doesn't match.
 
-Expected output:
-    === SDK Client Pattern Demo ===
-    Step 1: Initialize client with credentials
-    Step 2: Execute code synchronously
-    Step 3: Process result
-    Result status: completed
-    Output: Hello from unsandbox!
-    Demo complete!
+To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
+    python3 hello_world_client.py
 """
+# Expected output: Hello from unsandbox!
+
+import os
+import sys
+
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    from un import execute_code, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un SDK: {e}", file=sys.stderr)
+    print("Install with: pip install requests", file=sys.stderr)
+    sys.exit(1)
+
+EXPECTED = "Hello from unsandbox!"
 
 
-def main():
-    """Demonstrate SDK client usage pattern."""
-    print("=== SDK Client Pattern Demo ===")
+def main() -> int:
+    """Execute code through our SDK client & verify it."""
+    try:
+        result = execute_code("python", f'print("{EXPECTED}")')
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
-    print("Step 1: Initialize client with credentials")
-    print("  public_key = os.environ.get('UNSANDBOX_PUBLIC_KEY')")
-    print("  secret_key = os.environ.get('UNSANDBOX_SECRET_KEY')")
-
-    print("Step 2: Execute code synchronously")
-    print("  result = execute_code('python', code, public_key, secret_key)")
-
-    print("Step 3: Process result")
-    # Simulated result
-    result = {
-        "status": "completed",
-        "stdout": "Hello from unsandbox!\n",
-        "stderr": "",
-        "exit_code": 0
-    }
-
-    print(f"Result status: {result['status']}")
-    print(f"Output: {result['stdout'].strip()}")
-
-    print("Demo complete!")
+    stdout = (result.get("stdout") or "").strip()
+    print(f"Result status: {result.get('status')}")
+    print(f"Exit code: {result.get('exit_code')}")
+    print(f"Output: {stdout}")
+    if result.get("exit_code") != 0 or stdout != EXPECTED:
+        print(f"Error: unexpected result: {result}", file=sys.stderr)
+        return 1
+    print(EXPECTED)
     return 0
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main())

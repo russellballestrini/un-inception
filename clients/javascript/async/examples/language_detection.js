@@ -16,78 +16,69 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /**
- * Language Detection example - standalone version
+ * Language Detection example - async SDK (real API call)
  *
- * Demonstrates language detection from filenames.
- * This is a pure function that maps file extensions to language identifiers.
+ * Uses our SDK's detectLanguage() (a plain function, no await) to map
+ * filenames to languages, then runs detected code through executeCode().
  *
  * To run:
+ *   export UNSANDBOX_PUBLIC_KEY="your-public-key"
+ *   export UNSANDBOX_SECRET_KEY="your-secret-key"
  *   node language_detection.js
  *
  * Expected output:
  *   Testing language detection from filenames...
  *   script.py -> python
  *   app.js -> javascript
- *   main.go -> go
- *   Cargo.rs -> rust
- *   Main.java -> java
- *   test.rb -> ruby
- *   index.ts -> typescript
- *   unknown -> null
+ *   ...
  *   Language detection complete!
  */
 
-// Inline language detection - same logic as SDK
-function detectLanguage(filename) {
-  const ext = filename.split('.').pop()?.toLowerCase();
-  const extMap = {
-    'py': 'python',
-    'js': 'javascript',
-    'ts': 'typescript',
-    'go': 'go',
-    'rs': 'rust',
-    'java': 'java',
-    'rb': 'ruby',
-    'php': 'php',
-    'c': 'c',
-    'cpp': 'cpp',
-    'cs': 'csharp',
-    'sh': 'bash',
-    'pl': 'perl',
-    'lua': 'lua',
-    'r': 'r',
-    'jl': 'julia',
-    'hs': 'haskell',
-    'ex': 'elixir',
-    'erl': 'erlang',
-    'swift': 'swift',
-    'kt': 'kotlin',
-    'scala': 'scala',
-  };
-  return extMap[ext] || null;
-}
+import { detectLanguage, executeCode, CredentialsError } from '../src/un_async.js';
 
-const TEST_FILES = [
-  'script.py',
-  'app.js',
-  'main.go',
-  'Cargo.rs',
-  'Main.java',
-  'test.rb',
-  'index.ts',
-  'unknown',
-];
+const TEST_FILES = {
+  'script.py': 'python',
+  'app.js': 'javascript',
+  'main.go': 'go',
+  'Cargo.rs': 'rust',
+  'Main.java': 'java',
+  'test.rb': 'ruby',
+  'index.ts': 'typescript',
+  'query.awk': 'awk',
+  'build.ps1': 'powershell',
+  'prog.lsp': 'lumbda',
+  'unknown': null,
+};
 
-function main() {
+async function main() {
+  let ok = true;
   console.log('Testing language detection from filenames...');
-
-  for (const filename of TEST_FILES) {
-    const language = detectLanguage(filename);
-    console.log(`${filename} -> ${language}`);
+  for (const [filename, expected] of Object.entries(TEST_FILES)) {
+    const lang = detectLanguage(filename);
+    console.log(`${filename} -> ${lang}`);
+    if (lang !== expected) {
+      console.error(`Error: ${filename}: expected ${expected}, got ${lang}`);
+      ok = false;
+    }
   }
 
+  const language = detectLanguage('hello.js');
+  let result;
+  try {
+    result = await executeCode(language, 'console.log("detected and executed")');
+  } catch (e) {
+    console.error(e instanceof CredentialsError ? `Error: missing credentials: ${e.message}` : `Error: ${e.message}`);
+    return 1;
+  }
+  const output = (result.stdout || '').trim();
+  console.log(`${language}: ${output}`);
+  if (result.exit_code !== 0 || output !== 'detected and executed') {
+    console.error(`Error: unexpected result: ${JSON.stringify(result)}`);
+    ok = false;
+  }
+  if (!ok) return 1;
   console.log('Language detection complete!');
   return 0;
 }
 
-process.exit(main());
+main().then((code) => process.exit(code), (e) => { console.error(`Error: ${e.message}`); process.exit(1); });

@@ -14,71 +14,80 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-Stream Processing example - standalone version
+Stream processing example - async SDK (real API calls)
 
-Demonstrates async generator patterns and streaming data processing.
-Shows how to handle potentially large datasets with async/await.
+Runs three stream-processing jobs concurrently in unsandbox. Each job sums
+a range through a Python generator (stream_generator) & prints its total;
+we verify every total against our local computation.
 
 To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
     python3 stream_processing.py
-
-Expected output:
-    Processing stream of data...
-    [stream-task-1] Processed 10 items, sum: 45
-    [stream-task-2] Processed 10 items, sum: 145
-    [stream-task-3] Processed 10 items, sum: 245
-    Stream processing completed!
 """
 
 import asyncio
+import os
+import sys
+
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    from un_async import execute_code, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un_async SDK: {e}", file=sys.stderr)
+    print("Install with: pip install aiohttp", file=sys.stderr)
+    sys.exit(1)
+
+STREAM_CODE = """
+def stream_generator(start, count):
+    for i in range(start, start + count):
+        yield i
+
+total = 0
+items = 0
+for item in stream_generator({start}, {count}):
+    total += item
+    items += 1
+print(items, total)
+"""
 
 
-async def run_stream_task(task_num: int, start: int, count: int):
-    """Execute stream processing task asynchronously."""
-
-    # Simulate async API call delay
-    await asyncio.sleep(0.05)
-
-    # Simulate stream processing with generator
-    def stream_generator(start, count):
-        for i in range(start, start + count):
-            yield i
-
-    # Process stream
-    total = 0
-    item_count = 0
-    for item in stream_generator(start, count):
-        total += item
-        item_count += 1
-
-    print(f"[stream-task-{task_num}] Processed {item_count} items, sum: {total}")
-    return {"task": task_num, "status": "completed"}
+async def run_stream_task(task_num: int, start: int, count: int) -> bool:
+    """Process one stream inside unsandbox & verify its sum."""
+    result = await execute_code("python", STREAM_CODE.format(start=start, count=count))
+    stdout = (result.get("stdout") or "").strip()
+    expected = f"{count} {sum(range(start, start + count))}"
+    ok = result.get("exit_code") == 0 and stdout == expected
+    items, _, total = stdout.partition(" ")
+    print(f"[stream-task-{task_num}] Processed {items} items, sum: {total}")
+    if not ok:
+        print(f"[stream-task-{task_num}] expected {expected!r}, got {result}", file=sys.stderr)
+    return ok
 
 
-async def main():
+async def main() -> int:
     """Execute multiple stream processing tasks concurrently."""
-
-    # Create concurrent tasks for stream processing
     print("Processing stream of data...")
-    tasks = [
-        run_stream_task(1, 0, 10),
-        run_stream_task(2, 10, 10),
-        run_stream_task(3, 20, 10),
-    ]
-
-    # Wait for all tasks to complete
-    results = await asyncio.gather(*tasks)
-
+    try:
+        results = await asyncio.gather(
+            run_stream_task(1, 0, 10),
+            run_stream_task(2, 10, 10),
+            run_stream_task(3, 20, 10),
+        )
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    if not all(results):
+        return 1
     print("Stream processing completed!")
-
-    # Check results
-    all_completed = all(r.get("status") == "completed" for r in results)
-    return 0 if all_completed else 1
+    return 0
 
 
 if __name__ == "__main__":
-    import sys
-    exit_code = asyncio.run(main())
-    sys.exit(exit_code)
+    sys.exit(asyncio.run(main()))

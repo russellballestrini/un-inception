@@ -14,36 +14,75 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-HTTP Request example - standalone version
+HTTP request example - sync SDK (real API calls)
 
-This example demonstrates making HTTP requests (simulated).
-Shows how to handle HTTP response processing.
+Our sync SDK speaks HTTP through the `requests` library. This example makes
+real requests to our unsandbox API:
+1. health_check()   - unauthenticated GET /health
+2. get_languages()  - HMAC-signed GET /languages
+3. execute_code()   - HMAC-signed POST /execute, parsing a JSON body in a sandbox
+
+Exits 1 on import, credential, or verification errors.
 
 To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
     python3 http_request.py
+"""
 
-Expected output:
-    Executing HTTP request in sandbox...
-    Status Code: 200
-    Response: {"origin": "1.2.3.4"}
+import os
+import sys
+
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    import requests  # noqa: F401  (our sync SDK's HTTP transport)
+    from un import execute_code, get_languages, health_check, last_error, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un SDK / requests: {e}", file=sys.stderr)
+    print("Install with: pip install requests", file=sys.stderr)
+    sys.exit(1)
+
+PARSE_CODE = """
+import json
+response = '{"origin": "1.2.3.4", "status": 200}'
+data = json.loads(response)
+print(f"Status Code: {data['status']}")
+print(f"Origin: {data['origin']}")
 """
 
 
-def main():
-    """Execute simulated HTTP request."""
+def main() -> int:
+    print("Executing HTTP requests against our API...")
+    if not health_check():
+        print(f"Error: {last_error()}", file=sys.stderr)
+        return 1
+    print("GET /health: OK")
 
-    print("Executing HTTP request in sandbox...")
+    try:
+        languages = get_languages()
+        print(f"GET /languages: {len(languages)} languages")
+        if "python" not in languages:
+            print("Error: python missing from /languages", file=sys.stderr)
+            return 1
+        result = execute_code("python", PARSE_CODE)
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
-    # Simulated HTTP response (would normally call API)
-    status_code = 200
-    response_data = '{"origin": "1.2.3.4"}'
-
-    print(f"\n=== STDOUT ===")
-    print(f"Status Code: {status_code}")
-    print(f"Response: {response_data}")
+    stdout = (result.get("stdout") or "").strip()
+    print("\n=== STDOUT ===")
+    print(stdout)
+    if result.get("exit_code") != 0 or "Status Code: 200" not in stdout:
+        print(f"Error: unexpected result: {result}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

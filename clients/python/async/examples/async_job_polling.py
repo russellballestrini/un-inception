@@ -43,7 +43,7 @@ try:
 except ImportError as e:
     print(f"Missing dependency: {e}")
     print("Install with: pip install aiohttp")
-    sys.exit(0)  # Exit gracefully for CI
+    sys.exit(1)  # a missing SDK dependency is a failure, not a pass
 
 
 async def main():

@@ -38,14 +38,7 @@ P.HEADER_IMPORTS = '''# Generated from sync/src/@UNPY@ by scripts/gen_async.py (
 
 import asyncio
 import contextlib
-import hashlib
-import hmac
-import json
-import os
-import time
-from pathlib import Path
-from typing import Optional, Dict, Any, List
-
+@SYNC_IMPORTS@
 try:
     import aiohttp
     AIOHTTP_AVAILABLE = True
@@ -66,22 +59,44 @@ P.CHECK = '''def _check_aiohttp():
 class _Response:
     """A finished HTTP exchange: status, headers & the whole body, read once."""
 
-    def __init__(self, status_code: int, text: str, url: str = "", headers=None):
+    def __init__(
+        self,
+        status_code: int,
+        text: str,
+        url: str = "",
+        headers=None,
+        request_info=None,
+        history=(),
+    ):
         self.status_code = status_code
         self.text = text
         self.url = url
         self.headers = headers or {}
+        self.request_info = request_info
+        self.history = history
 
     def json(self):
         return json.loads(self.text)
 
     def raise_for_status(self):
-        if self.status_code >= 400:
-            error = aiohttp.ClientResponseError(
-                None, (), status=self.status_code, message=self.text[:200], headers=None
-            )
-            error.response = self
-            raise error
+        _check_response(self)
+
+
+def _request_info_for(response):
+    """aiohttp.RequestInfo for an error: the real one when we have it, else synthesised."""
+    req_info = getattr(response, "request_info", None)
+    if req_info is not None:
+        return req_info
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    req_url = URL(getattr(response, "url", "") or API_BASE)
+    return aiohttp.RequestInfo(
+        url=req_url,
+        method="GET",
+        headers=CIMultiDictProxy(CIMultiDict(getattr(response, "headers", None) or {})),
+        real_url=req_url,
+    )
 
 
 async def _http(
@@ -90,20 +105,53 @@ async def _http(
     headers: Optional[Dict[str, str]] = None,
     data=None,
     timeout: float = 120,
+    allow_redirects: bool = False,
 ) -> _Response:
-    """One HTTP request; `data` (bytes/str) is sent exactly as given."""
+    """One HTTP request; `data` (bytes/str) is sent exactly as given.
+
+    Redirects are never followed: a 3xx would replay our HMAC-signed
+    Authorization headers to another origin. _check_response() raises on 3xx.
+    """
     _check_aiohttp()
     if isinstance(data, str):
         data = data.encode("utf-8")
     async with aiohttp.ClientSession() as session:
         try:
             async with session.request(
-                method, url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=timeout)
+                method, url, headers=headers, data=data,
+                timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=False,
             ) as resp:
-                return _Response(resp.status, await resp.text(), str(resp.url), dict(resp.headers))
+                return _Response(
+                    resp.status,
+                    await resp.text(),
+                    str(resp.url),
+                    dict(resp.headers),
+                    request_info=resp.request_info,
+                    history=resp.history,
+                )
         except asyncio.TimeoutError as e:
             raise aiohttp.ServerTimeoutError(f"Timed out after {timeout}s: {method} {url}") from e
 '''
+
+P.INIT_HTTP_ERROR = '''def _init_http_error_base(err, message: str, response) -> None:
+    """Initialise our transport's HTTP error base class (aiohttp.ClientResponseError)."""
+    status = getattr(response, "status_code", 0) if response is not None else 0
+    if AIOHTTP_AVAILABLE:
+        aiohttp.ClientResponseError.__init__(
+            err,
+            _request_info_for(response),
+            tuple(getattr(response, "history", ()) or ()),
+            status=status,
+            message=message,
+            headers=getattr(response, "headers", None),
+        )
+    else:
+        Exception.__init__(err, message)
+    err.response = response
+'''
+
+P.HTTP_ERROR_BASE_OLD = "_HTTPErrorBase = requests.exceptions.HTTPError if REQUESTS_AVAILABLE else Exception\n"
+P.HTTP_ERROR_BASE_NEW = "_HTTPErrorBase = aiohttp.ClientResponseError if AIOHTTP_AVAILABLE else Exception\n"
 
 P.MAKE_REQUEST = '''async def _make_request(
     method: str,
@@ -122,7 +170,7 @@ P.MAKE_REQUEST = '''async def _make_request(
     _check_aiohttp()
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
         raise ValueError(f"Unsupported HTTP method: {method}")
-    url = f"{API_BASE}{path}"
+    url = f"{_validate_base_url(API_BASE, 'API_BASE')}{path}"
     timestamp = int(time.time())
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
@@ -138,8 +186,8 @@ P.MAKE_REQUEST = '''async def _make_request(
     }
 
     response = await _http(method, url, headers=headers, data=payload)
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 
 
 async def _make_request_with_sudo(
@@ -163,7 +211,7 @@ async def _make_request_with_sudo(
     _check_aiohttp()
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
         raise ValueError(f"Unsupported HTTP method: {method}")
-    url = f"{API_BASE}{path}"
+    url = f"{_validate_base_url(API_BASE, 'API_BASE')}{path}"
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
     payload = body.encode("utf-8") if body and method != "GET" else None
@@ -185,6 +233,12 @@ async def _make_request_with_sudo(
             challenge_id = response.json().get("challenge_id", "")
         except (ValueError, KeyError, AttributeError):
             challenge_id = ""
+        challenge_id = str(challenge_id) if challenge_id is not None else ""
+
+        if not sys.stdin or not getattr(sys.stdin, "isatty", lambda: False)():
+            raise RuntimeError(
+                "Sudo OTP confirmation required (HTTP 428), but stdin is not an interactive TTY"
+            )
 
         print("\\033[33mConfirmation required. Check your email for a one-time code.\\033[0m", file=sys.stderr)
         try:
@@ -201,8 +255,8 @@ async def _make_request_with_sudo(
         retry_headers["X-Sudo-Challenge"] = challenge_id
         response = await _http(method, url, headers=retry_headers, data=payload)
 
-    response.raise_for_status()
-    return response.json()
+    _check_response(response)
+    return _response_json(response)
 '''
 
 P.PORTAL = '''async def _portal_logs_get(path: str, query: str, public_key: str, secret_key: str) -> _Response:
@@ -214,7 +268,7 @@ P.PORTAL = '''async def _portal_logs_get(path: str, query: str, public_key: str,
         "X-Timestamp": str(timestamp),
         "X-Signature": _sign_request(secret_key, timestamp, "GET", path, None),
     }
-    return await _http("GET", f"{PORTAL_BASE}{path}{query}", headers=headers, timeout=120)
+    return await _http("GET", f"{_validate_base_url(PORTAL_BASE, 'PORTAL_BASE')}{path}{query}", headers=headers, timeout=120)
 
 
 @contextlib.asynccontextmanager
@@ -230,7 +284,7 @@ async def _portal_logs_stream(path: str, query: str, public_key: str, secret_key
     }
     timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=120)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(f"{PORTAL_BASE}{path}{query}", headers=headers) as resp:
+        async with session.get(f"{_validate_base_url(PORTAL_BASE, 'PORTAL_BASE')}{path}{query}", headers=headers, allow_redirects=False) as resp:
             yield resp
 '''
 
@@ -283,6 +337,10 @@ P.FOLLOW_OLD2 = '''                    if status == 200:
 P.FOLLOW_NEW2 = '''                    if status == 200:
                         async for src, line in _sse_entries(response):
 '''
+P.FOLLOW_OLD4 = '''                        err = _api_error_from_response(response)
+'''
+P.FOLLOW_NEW4 = '''                        err = _api_error_from_parts(status, dict(response.headers), await response.text())
+'''
 P.FOLLOW_OLD3 = '''                    elif status < 500:
                         print(_http_error_text(response), file=sys.stderr)
                         return 1
@@ -328,6 +386,8 @@ P.CLI_MAIN = '''async def _async_main():
         elif args.command == "key":
             if getattr(args, "rotate", False):
                 await _handle_key_rotate(args, public_key, secret_key)
+            elif getattr(args, "buy_credit", False):
+                _handle_key_buy_credit(public_key, secret_key)
             else:
                 await _handle_key_command(public_key, secret_key)
         elif args.command == "languages":
@@ -340,6 +400,9 @@ P.CLI_MAIN = '''async def _async_main():
     except CredentialsError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(3)
+    except UnsandboxAPIError as e:
+        print(format_http_error(e), file=sys.stderr)
+        sys.exit(3 if e.status_code == 401 else 4)
     except aiohttp.ClientResponseError as e:
         if e.status == 401:
             print("Error: Authentication failed", file=sys.stderr)
@@ -370,9 +433,10 @@ old_async = open(async_path).read()
 # ---- 1. header: keep our async file's license comment block, then async imports
 license_block = old_async[: min(i for i in (old_async.find("# Generated from"), old_async.find("import asyncio")) if i >= 0)]
 start = src.index("import hashlib")
+req_try = src.index("try:\n    import requests\n")
 end_marker = "    requests = None  # type: ignore\n"
 end = src.index(end_marker) + len(end_marker)
-src = license_block + P.HEADER_IMPORTS + src[end:]
+src = license_block + P.HEADER_IMPORTS.replace("@SYNC_IMPORTS@\n", src[start:req_try]) + src[end:]
 
 
 # ---- 2. replace whole top-level functions by name
@@ -393,6 +457,7 @@ def replace_functions(text, mapping):
 
 src = replace_functions(src, {
     "_check_requests": P.CHECK,
+    "_init_http_error_base": P.INIT_HTTP_ERROR,
     "_make_request": P.MAKE_REQUEST,
     "_make_request_with_sudo": "",
     "_portal_logs_get": P.PORTAL,
@@ -411,6 +476,8 @@ src = sub_once(src, P.LOGS_STREAM_OLD, P.LOGS_STREAM_NEW)
 src = sub_once(src, P.FOLLOW_OLD, P.FOLLOW_NEW)
 src = sub_once(src, P.FOLLOW_OLD2, P.FOLLOW_NEW2)
 src = sub_once(src, P.FOLLOW_OLD3, P.FOLLOW_NEW3)
+src = sub_once(src, P.FOLLOW_OLD4, P.FOLLOW_NEW4)
+src = sub_once(src, P.HTTP_ERROR_BASE_OLD, P.HTTP_ERROR_BASE_NEW)
 
 # ---- 4. mechanical text swaps
 src = re.sub(r"\brequests\.(get|post|put|patch|delete)\(",
@@ -451,7 +518,16 @@ def asyncify(text):
 
     def is_async_call(n):
         return (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                and n.func.id in async_names and not handed_to_runner(n))
+                and n.func.id in async_names and n.func.id not in not_awaitable
+                and not handed_to_runner(n))
+
+    # async generators & @asynccontextmanager functions are used, not awaited
+    not_awaitable = {
+        fn.name for fn in funcs
+        if isinstance(fn, ast.AsyncFunctionDef) and (
+            any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in own_nodes(fn))
+        )
+    }
 
     async_names = set()
     for fn in funcs:

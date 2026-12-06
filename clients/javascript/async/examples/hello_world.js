@@ -16,48 +16,41 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /**
- * Hello World example - standalone version
+ * Hello World example - async SDK (real API call)
  *
- * This example demonstrates basic async execution patterns.
- * Shows how to use async/await for simple asynchronous operations.
+ * Executes Python code in unsandbox via executeCode() and verifies our output.
+ * Exits 1 when our SDK can't be loaded, credentials are missing, or our
+ * output doesn't match.
  *
  * To run:
+ *   export UNSANDBOX_PUBLIC_KEY="your-public-key"
+ *   export UNSANDBOX_SECRET_KEY="your-secret-key"
  *   node hello_world.js
- *
- * Expected output:
- *   Executing code asynchronously...
- *   Result status: completed
- *   Output: Hello from async unsandbox!
  */
+// Expected output: Hello from async unsandbox!
 
-// Simulated async execution
-async function executeCode(language, code) {
-  // Simulate API call delay
-  await new Promise((resolve) => setTimeout(resolve, 50));
+import { executeCode, CredentialsError } from '../src/un_async.js';
 
-  // Return simulated result
-  return {
-    status: 'completed',
-    stdout: 'Hello from async unsandbox!\n',
-    stderr: '',
-  };
-}
+const EXPECTED = 'Hello from async unsandbox!';
 
 async function main() {
-  // The code to execute
-  const code = 'print("Hello from async unsandbox!")';
-
   console.log('Executing code asynchronously...');
-  const result = await executeCode('python', code);
-
-  if (result.status === 'completed') {
-    console.log(`Result status: ${result.status}`);
-    console.log(`Output: ${(result.stdout || '').trim()}`);
-    return 0;
-  } else {
-    console.log(`Execution failed with status: ${result.status}`);
+  let result;
+  try {
+    result = await executeCode('python', `print("${EXPECTED}")`);
+  } catch (e) {
+    console.error(e instanceof CredentialsError ? `Error: missing credentials: ${e.message}` : `Error: ${e.message}`);
     return 1;
   }
+  const output = (result.stdout || '').trim();
+  console.log(`Result status: ${result.status}`);
+  console.log(`Output: ${output}`);
+  if (result.exit_code !== 0 || output !== EXPECTED) {
+    console.error(`Error: unexpected result: ${JSON.stringify(result)}`);
+    return 1;
+  }
+  console.log(EXPECTED);
+  return 0;
 }
 
-main().then(process.exit);
+main().then((code) => process.exit(code), (e) => { console.error(`Error: ${e.message}`); process.exit(1); });

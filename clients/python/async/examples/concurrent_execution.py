@@ -14,81 +14,74 @@
 #
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
-
 """
-Concurrent execution example - standalone version
+Concurrent execution example - async SDK (real API calls)
 
 This example shows how to:
-1. Execute multiple code snippets concurrently
+1. Execute multiple code snippets concurrently with un_async.execute_code()
 2. Use asyncio.gather() to wait for all results
-3. Handle multiple async operations efficiently
+3. Verify every job exited 0 with our expected output
 
-Usage:
-    python concurrent_execution.py
-
-Expected output:
-    Running 4 concurrent code executions...
-
-    [python_hello] Starting execution...
-    [python_hello] Result: Hello from Python
-    [js_hello] Starting execution...
-    [js_hello] Result: Hello from JavaScript
-    [bash_hello] Starting execution...
-    [bash_hello] Result: Hello from Bash
-    [python_math] Starting execution...
-    [python_math] Result: pi = 3.1416
-
-    === Execution Summary ===
-    python_hello: OK
-    js_hello: OK
-    bash_hello: OK
-    python_math: OK
+To run:
+    export UNSANDBOX_PUBLIC_KEY="your-public-key"
+    export UNSANDBOX_SECRET_KEY="your-secret-key"
+    python3 concurrent_execution.py
 """
 
 import asyncio
-import math
+import os
+import sys
+
+# Add src to path for development
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+try:
+    from un_async import execute_code, CredentialsError
+except ImportError as e:
+    print(f"Error: cannot import un_async SDK: {e}", file=sys.stderr)
+    print("Install with: pip install aiohttp", file=sys.stderr)
+    sys.exit(1)
+
+JOBS = [
+    ("python_hello", "python", 'print("Hello from Python")', "Hello from Python"),
+    ("js_hello", "javascript", 'console.log("Hello from JavaScript")', "Hello from JavaScript"),
+    ("bash_hello", "bash", 'echo "Hello from Bash"', "Hello from Bash"),
+    ("python_math", "python", 'import math; print(f"pi = {math.pi:.4f}")', "pi = 3.1416"),
+]
 
 
-async def run_code(language: str, code: str, name: str):
-    """Execute simulated code and return result with a name."""
+async def run_code(name: str, language: str, code: str, expected: str) -> dict:
+    """Execute code in unsandbox & check its output."""
     print(f"[{name}] Starting execution...")
-
-    # Simulate async API call delay
-    await asyncio.sleep(0.05)
-
-    # Simulated outputs based on the name
-    outputs = {
-        "python_hello": "Hello from Python",
-        "js_hello": "Hello from JavaScript",
-        "bash_hello": "Hello from Bash",
-        "python_math": f"pi = {math.pi:.4f}",
-    }
-
-    output = outputs.get(name, "OK")
-    print(f"[{name}] Result: {output}")
-    return {"name": name, "result": {"stdout": output}}
+    try:
+        result = await execute_code(language, code)
+    except CredentialsError:
+        raise
+    except Exception as e:
+        print(f"[{name}] Error: {e}", file=sys.stderr)
+        return {"name": name, "ok": False}
+    stdout = (result.get("stdout") or "").strip()
+    ok = result.get("exit_code") == 0 and stdout == expected
+    print(f"[{name}] Result: {stdout}")
+    if not ok:
+        print(f"[{name}] Unexpected result: {result}", file=sys.stderr)
+    return {"name": name, "ok": ok}
 
 
-async def main():
+async def main() -> int:
     """Execute multiple code snippets concurrently."""
-    tasks = [
-        run_code("python", 'print("Hello from Python")', "python_hello"),
-        run_code("javascript", 'console.log("Hello from JavaScript")', "js_hello"),
-        run_code("bash", 'echo "Hello from Bash"', "bash_hello"),
-        run_code("python", 'import math; print(f"pi = {math.pi:.4f}")', "python_math"),
-    ]
-
-    print("Running 4 concurrent code executions...\n")
-    results = await asyncio.gather(*tasks)
+    print(f"Running {len(JOBS)} concurrent code executions...\n")
+    try:
+        results = await asyncio.gather(*(run_code(*job) for job in JOBS))
+    except CredentialsError as e:
+        print(f"Error: missing credentials: {e}", file=sys.stderr)
+        return 1
 
     print("\n=== Execution Summary ===")
-    for result in results:
-        print(f"{result['name']}: OK")
-
-    return 0
+    for r in results:
+        print(f"{r['name']}: {'OK' if r['ok'] else 'FAILED'}")
+    return 0 if all(r["ok"] for r in results) else 1
 
 
 if __name__ == "__main__":
-    import sys
-    exit_code = asyncio.run(main())
-    sys.exit(exit_code)
+    sys.exit(asyncio.run(main()))

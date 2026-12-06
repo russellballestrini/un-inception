@@ -16,12 +16,14 @@
 // Code is seeds to sprout on any abandoned technology.
 
 /**
- * Fibonacci example - standalone version
+ * Fibonacci example - async SDK (real API calls)
  *
- * Demonstrates concurrent fibonacci calculations using async/await.
- * Shows how to run multiple concurrent operations with Promise.all().
+ * Runs three fibonacci calculations concurrently in unsandbox with
+ * Promise.all() & executeCode(), checking each against our local fib().
  *
  * To run:
+ *   export UNSANDBOX_PUBLIC_KEY="your-public-key"
+ *   export UNSANDBOX_SECRET_KEY="your-secret-key"
  *   node fibonacci.js
  *
  * Expected output:
@@ -32,34 +34,48 @@
  *   All calculations completed!
  */
 
-// Simulated fibonacci calculation (would normally call API)
+import { executeCode, CredentialsError } from '../src/un_async.js';
+
+/** Our local reference answer. */
 function fib(n) {
   if (n <= 1) return n;
   return fib(n - 1) + fib(n - 2);
 }
 
 async function runFibonacci(n, label) {
-  // Simulate async API call delay
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  const code = `
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
 
-  const result = fib(n);
-  const output = `fib(${n}) = ${result}`;
+print(f"fib(${n}) = {fib(${n})}")
+`;
+  const result = await executeCode('python', code);
+  const output = (result.stdout || '').trim();
+  const expected = `fib(${n}) = ${fib(n)}`;
   console.log(`[${label}] Result: ${output}`);
-  return { label, output };
+  const ok = result.exit_code === 0 && output === expected;
+  if (!ok) console.error(`[${label}] expected "${expected}", got: ${JSON.stringify(result)}`);
+  return ok;
 }
 
 async function main() {
   console.log('Starting 3 concurrent fibonacci calculations...');
-
-  // Run all fibonacci calculations concurrently
-  const results = await Promise.all([
-    runFibonacci(10, 'fib-10'),
-    runFibonacci(15, 'fib-15'),
-    runFibonacci(12, 'fib-12'),
-  ]);
-
+  let results;
+  try {
+    results = await Promise.all([
+      runFibonacci(10, 'fib-10'),
+      runFibonacci(15, 'fib-15'),
+      runFibonacci(12, 'fib-12'),
+    ]);
+  } catch (e) {
+    console.error(e instanceof CredentialsError ? `Error: missing credentials: ${e.message}` : `Error: ${e.message}`);
+    return 1;
+  }
+  if (!results.every(Boolean)) return 1;
   console.log('All calculations completed!');
   return 0;
 }
 
-main().then(process.exit);
+main().then((code) => process.exit(code), (e) => { console.error(`Error: ${e.message}`); process.exit(1); });

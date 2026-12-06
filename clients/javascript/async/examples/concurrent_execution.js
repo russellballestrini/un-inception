@@ -48,14 +48,27 @@ func main() {
   ruby: 'puts "Hello from Ruby!"',
 };
 
+const EXPECTED_OUTPUT = {
+  python: 'Hello from Python!',
+  javascript: 'Hello from JavaScript!',
+  go: 'Hello from Go!',
+  ruby: 'Hello from Ruby!',
+};
+
 async function runCode(language, code) {
   try {
     const result = await executeCode(language, code);
     const output = (result.stdout || '').trim();
-    console.log(`[${language}] Output: ${output}`);
-    return { language, output, success: true };
+    const expected = EXPECTED_OUTPUT[language];
+    const success = result.exit_code === 0 && output === expected;
+    console.log(`[${language}] exit_code=${result.exit_code} Output: ${output}`);
+    if (!success) {
+      console.error(`[${language}] expected exit_code 0 & "${expected}", got: ${JSON.stringify(result)}`);
+    }
+    return { language, output, success };
   } catch (e) {
-    console.log(`[${language}] Error: ${e.message}`);
+    if (e instanceof CredentialsError) throw e;
+    console.error(`[${language}] Error: ${e.message}`);
     return { language, error: e.message, success: false };
   }
 }
@@ -80,9 +93,9 @@ async function main() {
     return successCount === results.length ? 0 : 1;
   } catch (e) {
     if (e instanceof CredentialsError) {
-      console.log(`Credentials error: ${e.message}`);
+      console.error(`Error: missing credentials: ${e.message}`);
     } else {
-      console.log(`Error: ${e.message}`);
+      console.error(`Error: ${e.message}`);
       console.error(e);
     }
     return 1;

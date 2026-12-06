@@ -249,6 +249,224 @@ class SudoChallengeError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Typed HTTP errors (mirrors print_http_error / print_upgrade_hint in un.c)
+// ---------------------------------------------------------------------------
+
+/** 403 bodies whose `error` means "buy credit", not "bad credentials". */
+const CREDIT_REQUIRED_ERRORS = ['credit_required', 'out_of_credit', 'payment_required', 'insufficient_credit'];
+
+/** Bounded retry of HTTP 429 while polling a job (waitForJob). */
+const WAIT_JOB_MAX_429_RETRIES = 10;
+const WAIT_JOB_429_BACKOFF_CAP_MS = 60000;
+
+/**
+ * A non-2xx API response with its body kept & parsed.
+ * Fields: status, statusCode, error, apiMessage, buyCreditUrl, retryAfter (seconds),
+ * balance, body (raw text), data (parsed JSON object), jobId.
+ */
+class UnsandboxAPIError extends Error {
+  constructor(message, fields = {}) {
+    super(message);
+    this.name = 'UnsandboxAPIError';
+    this.status = fields.status || 0;
+    this.statusCode = this.status;
+    this.error = fields.error || null;
+    this.apiMessage = fields.apiMessage || null;
+    this.buyCreditUrl = fields.buyCreditUrl || null;
+    this.retryAfter = fields.retryAfter == null ? null : fields.retryAfter;
+    this.balance = fields.balance == null ? null : fields.balance;
+    this.body = fields.body || '';
+    this.data = fields.data || {};
+    this.jobId = null;
+  }
+}
+
+/** HTTP 402, or a 403 that says credit is required. See buyCreditUrl & balance. */
+class PaymentRequiredError extends UnsandboxAPIError {
+  constructor(message, fields) {
+    super(message, fields);
+    this.name = 'PaymentRequiredError';
+  }
+}
+
+/** HTTP 429. See retryAfter (seconds, from Retry-After or retry_after_s) & buyCreditUrl. */
+class RateLimitedError extends UnsandboxAPIError {
+  constructor(message, fields) {
+    super(message, fields);
+    this.name = 'RateLimitedError';
+  }
+}
+
+function headerValue(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const lname = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lname) return headers[key];
+  }
+  return null;
+}
+
+/** Seconds to wait from a Retry-After value (delta-seconds or HTTP-date), else null. */
+function parseRetryAfter(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^\d+(\.\d+)?$/.test(text)) return parseFloat(text);
+  const when = Date.parse(text);
+  if (Number.isNaN(when)) return null;
+  return Math.max(0, (when - Date.now()) / 1000);
+}
+
+function jsonText(value) {
+  return typeof value === 'string' && value ? value : null;
+}
+
+/** buy_credit_url, else fund.card_url, else topup_url. */
+function buyCreditUrlFrom(data) {
+  let url = jsonText(data.buy_credit_url);
+  if (!url && data.fund && typeof data.fund === 'object') url = jsonText(data.fund.card_url);
+  if (!url) url = jsonText(data.topup_url);
+  return url;
+}
+
+/** Build our typed error for a non-2xx response from its status, headers & body text. */
+function apiErrorFromParts(status, headers, text) {
+  text = text || '';
+  let data = {};
+  try {
+    const parsed = text.trim() ? JSON.parse(text) : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+  } catch (e) { /* not JSON */ }
+  const error = jsonText(data.error);
+  const apiMessage = jsonText(data.message);
+  const buyUrl = buyCreditUrlFrom(data);
+  let balance = data.credit_balance_usd;
+  if (balance === undefined || balance === null || balance === '') balance = data.balance;
+  if (balance === undefined || balance === '' || typeof balance === 'boolean') balance = null;
+  let retryAfter = parseRetryAfter(headerValue(headers, 'Retry-After'));
+  if (retryAfter === null) retryAfter = parseRetryAfter(data.retry_after_s);
+  if (retryAfter === null) retryAfter = parseRetryAfter(data.retry_after);
+
+  let detail = apiMessage || error || '';
+  let Cls = UnsandboxAPIError;
+  let label = 'API error';
+  if (status === 402 || (status === 403 && (CREDIT_REQUIRED_ERRORS.includes(error) || buyUrl))) {
+    Cls = PaymentRequiredError;
+    if (status === 402 && error === 'deep_freeze') label = 'Account in deep freeze';
+    else if (error === 'out_of_credit') label = 'Out of credit';
+    else if (status === 403) label = 'Credit required';
+    else label = 'Payment required';
+  } else if (status === 429) {
+    Cls = RateLimitedError;
+    label = 'Rate limit exceeded';
+  } else if (status === 401) {
+    label = 'Authentication failed';
+  } else if (status === 409) {
+    label = 'Conflict';
+  } else if (status === 503) {
+    label = 'Service unavailable';
+  } else if (status >= 300 && status < 400 || status === 0) {
+    label = 'Unexpected redirect';
+    const location = headerValue(headers, 'Location');
+    detail = (location ? `to ${location}; ` : '') + 'redirects are not followed so signed credentials stay with our API host';
+  }
+  const message = `${label} (HTTP ${status})` + (detail ? `: ${detail}` : '');
+  return new Cls(message, {
+    status, error, apiMessage, buyCreditUrl: buyUrl, retryAfter, balance, body: text, data,
+  });
+}
+
+/** Build our typed error from a fetch Response (reads its body). */
+async function apiErrorFromResponse(response) {
+  let text = '';
+  try { text = await response.text(); } catch (e) { /* body unavailable */ }
+  return apiErrorFromParts(response.status, response.headers, text);
+}
+
+/**
+ * Parse a fetch Response as JSON. Redirects (3xx / opaqueredirect) & 4xx/5xx throw
+ * our typed errors; 204 & empty bodies resolve to {} instead of a JSON.parse error.
+ */
+async function readJsonResponse(response) {
+  if (response.type === 'opaqueredirect' || response.status >= 300 || response.status === 0) {
+    throw await apiErrorFromResponse(response);
+  }
+  if (response.status === 204) return {};
+  const text = await response.text();
+  if (!text || !text.trim()) return {};
+  return JSON.parse(text);
+}
+
+/** One-line hint naming where to buy credit (402/403/429 bodies with a buy URL), else null. */
+function upgradeHint(err) {
+  if (!(err instanceof UnsandboxAPIError) || ![402, 403, 429].includes(err.status)) return null;
+  const data = err.data || {};
+  let url = jsonText(data.buy_credit_url);
+  if (!url && data.fund && typeof data.fund === 'object') url = jsonText(data.fund.card_url);
+  if (!url) return null;
+  return `Hint: add credit with 'un.js key --buy-credit' or open ${url}`;
+}
+
+/** Multi-line CLI text for an API error, matching un.c's print_http_error. */
+function formatHttpError(err) {
+  if (!(err instanceof UnsandboxAPIError)) return `Error: ${err && err.message ? err.message : err}`;
+  const status = err.status;
+  const error = err.error;
+  const message = err.apiMessage;
+  const out = [];
+  if (status === 402 || err instanceof PaymentRequiredError) {
+    if (error === 'deep_freeze') out.push(`Error: Account in deep freeze (HTTP ${status})`);
+    else if (error === 'out_of_credit') out.push(`Error: Out of credit (HTTP ${status})`);
+    else if (status === 403) out.push('Error: Credit required (HTTP 403)');
+    else out.push(`Error: Payment required (HTTP ${status})`);
+    if (message || error) out.push(`  ${message || error}`);
+    if (err.balance !== null) {
+      const bal = String(err.balance);
+      out.push(`  Balance: ${bal.startsWith('$') ? '' : '$'}${bal}`);
+    }
+    if (err.buyCreditUrl) out.push(`  Buy credit: ${err.buyCreditUrl}`);
+  } else if (status === 409) {
+    const known = {
+      service_busy: 'Service is busy with another operation. Try again shortly.',
+      invalid_transition: 'Invalid state transition for this resource.',
+      locked: 'Resource is locked. Unlock it first.',
+      name_taken: 'Service name is already taken.',
+      domain_taken: 'Custom domain is already in use.',
+    };
+    if (message) out.push(error && error !== message ? `Error (${error}): ${message}` : `Error: ${message}`);
+    else if (error) out.push(`Error: ${known[error] || `Conflict (${error})`}`);
+    else {
+      out.push('Error: HTTP 409 Conflict');
+      if (err.body) out.push(err.body);
+    }
+  } else if (status === 429) {
+    if (message || error) out.push(`Error: Rate limit exceeded (HTTP 429): ${message || error}`);
+    else out.push('Error: Too many requests (HTTP 429). Please wait and try again.');
+    if (err.retryAfter) out.push(`  Retry after ${Math.ceil(err.retryAfter)} seconds.`);
+  } else if (status === 503) {
+    if (message || error) out.push(`Error: Service unavailable (HTTP 503): ${message || error}`);
+    else out.push('Error: Service temporarily unavailable (HTTP 503). Please try again shortly.');
+  } else if ((status >= 300 && status < 400) || status === 0) {
+    out.push(`Error: ${err.message}`);
+  } else {
+    out.push(`Error: HTTP ${status}`);
+    if (message || error || err.body) out.push(message || error || err.body);
+  }
+  const hint = upgradeHint(err);
+  if (hint) out.push(hint);
+  if (err.jobId) out.push(`  Job ${err.jobId} may still be running.`);
+  return out.join('\n');
+}
+
+/** Sleep for a transient 429 while polling: Retry-After, else 2^n seconds, capped. */
+function rateLimitBackoffMs(err, attempt) {
+  const seconds = err.retryAfter && err.retryAfter > 0 ? err.retryAfter : 2 ** attempt;
+  return Math.min(seconds * 1000, WAIT_JOB_429_BACKOFF_CAP_MS);
+}
+
 function validatePathSegment(value, label = 'resource ID') {
   if (typeof value !== 'string' || !value || value === '.' || value === '..') {
     throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
@@ -524,6 +742,7 @@ async function makeRequest(method, urlPath, publicKey, secretKey, data) {
   const options = {
     method,
     headers,
+    redirect: 'manual', // never replay signed auth headers to another origin
     signal: AbortSignal.timeout(120000), // 120 seconds timeout
   };
 
@@ -533,12 +752,7 @@ async function makeRequest(method, urlPath, publicKey, secretKey, data) {
 
   const response = await fetch(url, options);
 
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`HTTP ${response.status}: ${text}`);
-  }
-
-  return response.json();
+  return readJsonResponse(response);
 }
 
 /**
@@ -568,6 +782,7 @@ async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) 
   const options = {
     method,
     headers,
+    redirect: 'manual',
     signal: AbortSignal.timeout(120000),
   };
 
@@ -639,6 +854,7 @@ async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) 
     const retryOptions = {
       method,
       headers: retryHeaders,
+      redirect: 'manual',
       signal: AbortSignal.timeout(120000),
     };
 
@@ -649,12 +865,7 @@ async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) 
     response = await fetch(url, retryOptions);
   }
 
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`HTTP ${response.status}: ${text}`);
-  }
-
-  return response.json();
+  return readJsonResponse(response);
 }
 
 /**
@@ -794,6 +1005,7 @@ async function getJob(jobId, publicKey, secretKey) {
 async function waitForJob(jobId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   let pollCount = 0;
+  let rateLimited = 0; // consecutive HTTP 429 responses
 
   while (true) {
     // Sleep before polling
@@ -801,7 +1013,23 @@ async function waitForJob(jobId, publicKey, secretKey) {
     await new Promise((resolve) => setTimeout(resolve, POLL_DELAYS_MS[delayIdx]));
     pollCount++;
 
-    const response = await getJob(jobId, publicKey, secretKey);
+    let response;
+    try {
+      response = await getJob(jobId, publicKey, secretKey);
+    } catch (err) {
+      if (!(err instanceof RateLimitedError)) throw err;
+      // Transient 429: back off (Retry-After, else exponential) & poll again, up to
+      // WAIT_JOB_MAX_429_RETRIES in a row; then surface it with our job ID attached.
+      rateLimited++;
+      if (rateLimited > WAIT_JOB_MAX_429_RETRIES) {
+        err.jobId = jobId;
+        err.message += ` (job ${jobId} may still be running; poll it with getJob)`;
+        throw err;
+      }
+      await sleep(rateLimitBackoffMs(err, rateLimited));
+      continue;
+    }
+    rateLimited = 0;
     const status = response.status;
 
     if (['completed', 'failed', 'timeout', 'cancelled'].includes(status)) {
@@ -860,34 +1088,32 @@ async function getLanguages(publicKey, secretKey) {
  * Language detection mapping (file extension -> language).
  */
 const LANGUAGE_MAP = {
+  // Matches detect_language_from_extension() in clients/c/src/un.c
   py: 'python',
-  js: 'javascript',
+  js: 'javascript', mjs: 'javascript', cjs: 'javascript',
   ts: 'typescript',
   rb: 'ruby',
   php: 'php',
-  pl: 'perl',
-  sh: 'bash',
+  pl: 'perl', pm: 'perl',
+  raku: 'raku', rakumod: 'raku', p6: 'raku', pl6: 'raku',
+  sh: 'bash', bash: 'bash',
   r: 'r',
   lua: 'lua',
   go: 'go',
   rs: 'rust',
   c: 'c',
-  cpp: 'cpp',
-  cc: 'cpp',
-  cxx: 'cpp',
+  cpp: 'cpp', cc: 'cpp', cxx: 'cpp',
   java: 'java',
-  kt: 'kotlin',
+  kt: 'kotlin', kts: 'kotlin',
   m: 'objc',
   cs: 'csharp',
-  fs: 'fsharp',
+  fs: 'fsharp', fsx: 'fsharp',
   hs: 'haskell',
   ml: 'ocaml',
   clj: 'clojure',
-  scm: 'scheme',
-  ss: 'scheme',
+  scm: 'scheme', ss: 'scheme',
   erl: 'erlang',
-  ex: 'elixir',
-  exs: 'elixir',
+  ex: 'elixir', exs: 'elixir',
   jl: 'julia',
   d: 'd',
   nim: 'nim',
@@ -896,18 +1122,15 @@ const LANGUAGE_MAP = {
   cr: 'crystal',
   dart: 'dart',
   groovy: 'groovy',
-  f90: 'fortran',
-  f95: 'fortran',
-  lisp: 'commonlisp',
-  lsp: 'commonlisp',
-  cob: 'cobol',
+  f: 'fortran', f90: 'fortran', f95: 'fortran', f03: 'fortran', f08: 'fortran',
+  lisp: 'commonlisp', cl: 'commonlisp',
+  lsp: 'lumbda',
+  cob: 'cobol', cbl: 'cobol',
   tcl: 'tcl',
-  raku: 'raku',
-  pro: 'prolog',
-  p: 'prolog',
-  '4th': 'forth',
-  forth: 'forth',
-  fth: 'forth',
+  awk: 'awk',
+  pro: 'prolog', p: 'prolog',
+  '4th': 'forth', forth: 'forth', fth: 'forth',
+  ps1: 'powershell',
 };
 
 /**
@@ -931,7 +1154,9 @@ function detectLanguage(filename) {
   }
 
   const ext = filename.split('.').pop().toLowerCase();
-  return LANGUAGE_MAP[ext] || null;
+  // A dot in a directory name ("pkg.d/run") is not an extension
+  if (ext.includes('/') || ext.includes('\\')) return null;
+  return Object.prototype.hasOwnProperty.call(LANGUAGE_MAP, ext) ? LANGUAGE_MAP[ext] : null;
 }
 
 /**
@@ -2002,11 +2227,7 @@ async function createInvoice(amountUsd, paymentMethod = 'CARD', publicKey = null
     redirect: 'manual',
     signal: AbortSignal.timeout(60000),
   });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`HTTP ${response.status}: ${text}`);
-  }
-  return response.json();
+  return readJsonResponse(response);
 }
 
 // ============================================================================
@@ -2082,7 +2303,7 @@ async function portalLogsGet(urlPath, query, publicKey, secretKey, stream = fals
     'User-Agent': 'un-js/2.0',
   };
   if (stream) headers['Accept'] = 'text/event-stream';
-  const options = { method: 'GET', headers };
+  const options = { method: 'GET', headers, redirect: 'manual' };
   if (!stream) options.signal = AbortSignal.timeout(120000);
   return fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
 }
@@ -2201,7 +2422,7 @@ async function healthCheck() {
         });
       });
     } else {
-      const response = await fetch(`${API_BASE}/health`);
+      const response = await fetch(`${API_BASE}/health`, { redirect: 'manual' });
       return response.status === 200;
     }
   } catch (e) {
@@ -2251,6 +2472,14 @@ async function hmacSign(secretKey, message) {
 
 // ES Module exports
 export {
+  UnsandboxAPIError,
+  PaymentRequiredError,
+  RateLimitedError,
+  formatHttpError,
+  upgradeHint,
+  parseRetryAfter,
+  apiErrorFromParts,
+  readJsonResponse,
   // Code execution (8)
   executeCode,
   executeAsync,
@@ -2347,6 +2576,12 @@ export {
 
 // Default export for convenience
 export default {
+  // Typed API errors
+  UnsandboxAPIError,
+  PaymentRequiredError,
+  RateLimitedError,
+  formatHttpError,
+  upgradeHint,
   // Code execution (8)
   executeCode,
   executeAsync,
@@ -3429,6 +3664,7 @@ async function handleKey(opts) {
         'User-Agent': 'un-js/2.0',
       },
       body: '',
+      redirect: 'manual',
       signal: AbortSignal.timeout(30000),
     });
     status = response.status;
@@ -3557,7 +3793,7 @@ async function handleKeyRotate(opts) {
       headers['X-Sudo-Challenge'] = challenge || '';
     }
     const response = await fetch(`${API_BASE}${urlPath}`, {
-      method: 'POST', headers, body, signal: AbortSignal.timeout(120000),
+      method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(120000),
     });
     let data = {};
     try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
@@ -3805,9 +4041,7 @@ function writeLogCursor() {
 }
 
 async function httpErrorText(response) {
-  let err = null;
-  try { err = JSON.parse(await response.text()).error; } catch (e) { /* not JSON */ }
-  return `Error: HTTP ${response.status}` + (err ? ` — ${err}` : '');
+  return formatHttpError(await apiErrorFromResponse(response));
 }
 
 async function paasCommand(argv) {
@@ -3902,7 +4136,8 @@ async function paasLogsFollow(source, grep, level, publicKey, secretKey) {
       const response = await portalLogsGet(urlPath, logsQuery({ grep, level, since }), publicKey, secretKey, true);
       const status = response.status;
       if (status === 401 || status === 403) {
-        console.error(`Error: HTTP ${status} (auth failed)`);
+        const err = await apiErrorFromResponse(response);
+        console.error(err instanceof PaymentRequiredError ? formatHttpError(err) : `Error: HTTP ${status} (auth failed)`);
         return 1;
       }
       if (status === 200) {
@@ -3975,6 +4210,13 @@ async function cliMain() {
     if (err instanceof CredentialsError) {
       console.error(`Error: ${err.message}`);
       process.exit(3);
+    } else if (err instanceof UnsandboxAPIError) {
+      if (err.status === 401) {
+        console.error('Error: Authentication failed. Check your API keys.');
+        process.exit(3);
+      }
+      console.error(formatHttpError(err));
+      process.exit(err.status === 403 && !(err instanceof PaymentRequiredError) ? 3 : 4);
     } else if (err.message && err.message.includes('HTTP 401')) {
       console.error('Error: Authentication failed. Check your API keys.');
       process.exit(3);
