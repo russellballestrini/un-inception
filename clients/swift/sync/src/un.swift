@@ -574,10 +574,13 @@ func makeRequest(method: String, path: String, publicKey: String, secretKey: Str
         }
 
         do {
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let parsed = try JSONSerialization.jsonObject(with: data)
+            if let json = parsed as? [String: Any] {
                 result = json
+            } else if let arr = parsed as? [Any] {
+                result = ["items": arr]
             } else {
-                requestError = UnsandboxError.invalidResponse("Response is not a JSON object")
+                requestError = UnsandboxError.invalidResponse("Response is not a JSON object or array")
             }
         } catch {
             requestError = UnsandboxError.invalidResponse("Failed to parse JSON: \(error)")
@@ -847,7 +850,7 @@ func cancelJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = n
 func listJobs(publicKey: String? = nil, secretKey: String? = nil) throws -> [[String: Any]] {
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     let response = try makeRequest(method: "GET", path: "/jobs", publicKey: pk, secretKey: sk)
-    return response["jobs"] as? [[String: Any]] ?? []
+    return (response["jobs"] as? [[String: Any]]) ?? (response["items"] as? [[String: Any]]) ?? []
 }
 
 /// Get list of supported programming languages

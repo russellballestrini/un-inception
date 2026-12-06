@@ -1790,9 +1790,9 @@ public static class Unsandbox
         {
             var result = ApiCall("/jobs", HttpMethod.Get, null, pk, sk);
             var jobs = new List<JobInfo>();
-            if (result.TryGetValue("jobs", out var obj) && obj is JsonElement el)
+            if ((result.TryGetValue("jobs", out var obj) || result.TryGetValue("items", out obj)) && obj is JsonElement el && el.ValueKind == JsonValueKind.Array)
                 foreach (var j in el.EnumerateArray())
-                    jobs.Add(new JobInfo { Id = GetStr(j, "id"), Status = GetStr(j, "status"), Language = GetStr(j, "language") });
+                    jobs.Add(new JobInfo { Id = GetStr(j, "job_id") ?? GetStr(j, "id"), Status = GetStr(j, "status"), Language = GetStr(j, "language") });
             return jobs;
         }
         catch (Exception ex) { _lastError = ex.Message; return new List<JobInfo>(); }
@@ -2486,6 +2486,8 @@ public static class Unsandbox
 
         if (string.IsNullOrWhiteSpace(responseBody)) return new Dictionary<string, object>();
         var doc = JsonDocument.Parse(responseBody);
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            return new Dictionary<string, object> { ["items"] = doc.RootElement.Clone() };
         return doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (object)p.Value.Clone());
     }
 

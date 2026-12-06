@@ -1454,6 +1454,11 @@ class Un
     static Dictionary<string, object> ParseJson(string json)
     {
         json = json.Trim();
+        if (json.StartsWith("["))
+        {
+            var arr = ParseJsonValue(json, 0).Item1;
+            return new Dictionary<string, object> { ["items"] = arr };
+        }
         if (!json.StartsWith("{")) return new Dictionary<string, object>();
 
         var result = new Dictionary<string, object>();
@@ -1984,9 +1989,12 @@ public static class Unsandbox
         {
             var result = ApiCall("/jobs", "GET", null, pk, sk);
             var jobs = new List<JobInfo>();
-            if (result.ContainsKey("jobs") && result["jobs"] is List<object> jobList)
+            object rawList = null;
+            if (result.ContainsKey("jobs")) rawList = result["jobs"];
+            else if (result.ContainsKey("items")) rawList = result["items"];
+            if (rawList is List<object> jobList)
                 foreach (Dictionary<string, object> j in jobList)
-                    jobs.Add(new JobInfo { Id = j.ContainsKey("id") ? (string)j["id"] : null, Status = j.ContainsKey("status") ? (string)j["status"] : null });
+                    jobs.Add(new JobInfo { Id = j.ContainsKey("job_id") ? (string)j["job_id"] : (j.ContainsKey("id") ? (string)j["id"] : null), Status = j.ContainsKey("status") ? (string)j["status"] : null });
             return jobs;
         }
         catch (Exception ex) { _lastError = ex.Message; return new List<JobInfo>(); }

@@ -1891,6 +1891,9 @@ function list_jobs(;
     end
 
     result = api_request("/jobs", pk, sk)
+    if result isa AbstractVector
+        return result
+    end
     return get(result, "jobs", [])
 end
 

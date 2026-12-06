@@ -777,12 +777,15 @@ NSString* UNDetectLanguage(NSString* filename) {
         return @{@"error": errMsg, @"status_code": @([response statusCode])};
     }
 
-    NSDictionary* result = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&error];
+    id parsed = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&error];
     if (error) {
         return @{@"error": [error localizedDescription]};
     }
+    if ([parsed isKindOfClass:[NSArray class]]) {
+        return @{@"items": parsed};
+    }
 
-    return result;
+    return parsed;
 }
 
 - (NSDictionary*)apiRequestText:(NSString*)endpoint method:(NSString*)method body:(NSString*)body {
@@ -906,8 +909,12 @@ NSString* UNDetectLanguage(NSString* filename) {
 }
 
 - (NSArray*)listJobs {
-    NSDictionary* result = [self apiRequest:@"/jobs" method:@"GET" data:nil];
-    return result[@"jobs"] ?: @[];
+    id result = [self apiRequest:@"/jobs" method:@"GET" data:nil];
+    if ([result isKindOfClass:[NSArray class]]) return result;
+    if ([result isKindOfClass:[NSDictionary class]]) {
+        return result[@"jobs"] ?: result[@"items"] ?: @[];
+    }
+    return @[];
 }
 
 - (NSDictionary*)image:(NSString*)prompt {

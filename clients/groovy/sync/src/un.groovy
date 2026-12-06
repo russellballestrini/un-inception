@@ -868,7 +868,8 @@ def cancelJob(String jobId, Map options = [:]) {
 def listJobs(Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def result = apiRequest('/jobs', 'GET', null, publicKey, secretKey)
-    return result.jobs ?: []
+    if (result instanceof List) return result
+    return (result instanceof Map ? result.jobs : null) ?: []
 }
 
 // ============================================================================

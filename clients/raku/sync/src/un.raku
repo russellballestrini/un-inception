@@ -291,7 +291,8 @@ sub api-request(
         );
     }
 
-    return from-json($resp-body);
+    my $parsed = from-json($resp-body);
+    return $parsed ~~ Positional ?? { items => $parsed.Array } !! $parsed;
 }
 
 #| Make authenticated API request returning both status code and body
@@ -655,7 +656,7 @@ sub cancel-job(Str $job-id, Str :$public-key, Str :$secret-key) returns Hash is 
 #| Returns: List of job summary hashes with job_id, language, status, submitted_at
 sub list-jobs(Str :$public-key, Str :$secret-key) returns Array is export {
     my %result = api-request('/jobs', 'GET', :$public-key, :$secret-key);
-    return %result<jobs> // [];
+    return (%result<jobs> // %result<items> // []).Array;
 }
 
 # ============================================================================

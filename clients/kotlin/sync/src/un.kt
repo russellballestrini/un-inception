@@ -1418,6 +1418,10 @@ fun toJson(obj: Any?): String = when (obj) {
 
 fun parseJson(json: String): Map<String, Any> {
     val trimmed = json.trim()
+    if (trimmed.startsWith("[")) {
+        val (arr, _) = parseJsonValue(trimmed, 0)
+        return mapOf("items" to arr)
+    }
     if (!trimmed.startsWith("{")) return emptyMap()
 
     val result = mutableMapOf<String, Any>()
@@ -1772,7 +1776,7 @@ fun listJobs(publicKey: String? = null, secretKey: String? = null): List<Map<Str
     }
     val result = apiRequest("/jobs", "GET", null, pk, sk)
     @Suppress("UNCHECKED_CAST")
-    return result["jobs"] as? List<Map<String, Any>> ?: emptyList()
+    return (result["jobs"] ?: result["items"]) as? List<Map<String, Any>> ?: emptyList()
 }
 
 /**
