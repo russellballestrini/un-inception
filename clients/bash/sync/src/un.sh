@@ -49,49 +49,53 @@ set_error() {
     LAST_ERROR="$1"
 }
 
+# Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 detect_language() {
     local file="$1"
-    case "$file" in
+    # A dot in a directory name ("pkg.d/run") is not an extension
+    case "${file##*/}" in
         *.py) echo "python" ;;
-        *.js) echo "javascript" ;;
+        *.js|*.mjs|*.cjs) echo "javascript" ;;
         *.ts) echo "typescript" ;;
         *.rb) echo "ruby" ;;
         *.php) echo "php" ;;
-        *.pl) echo "perl" ;;
+        *.pl|*.pm) echo "perl" ;;
+        *.raku|*.rakumod|*.p6|*.pl6) echo "raku" ;;
+        *.sh|*.bash) echo "bash" ;;
+        *.r|*.R) echo "r" ;;
         *.lua) echo "lua" ;;
-        *.sh) echo "bash" ;;
         *.go) echo "go" ;;
         *.rs) echo "rust" ;;
         *.c) echo "c" ;;
         *.cpp|*.cc|*.cxx) echo "cpp" ;;
         *.java) echo "java" ;;
-        *.kt) echo "kotlin" ;;
+        *.kt|*.kts) echo "kotlin" ;;
+        *.m) echo "objc" ;;
         *.cs) echo "csharp" ;;
-        *.fs) echo "fsharp" ;;
+        *.fs|*.fsx) echo "fsharp" ;;
         *.hs) echo "haskell" ;;
         *.ml) echo "ocaml" ;;
         *.clj) echo "clojure" ;;
-        *.scm) echo "scheme" ;;
-        *.lisp) echo "commonlisp" ;;
+        *.scm|*.ss) echo "scheme" ;;
         *.erl) echo "erlang" ;;
         *.ex|*.exs) echo "elixir" ;;
         *.jl) echo "julia" ;;
-        *.r|*.R) echo "r" ;;
-        *.cr) echo "crystal" ;;
         *.d) echo "d" ;;
         *.nim) echo "nim" ;;
         *.zig) echo "zig" ;;
         *.v) echo "v" ;;
+        *.cr) echo "crystal" ;;
         *.dart) echo "dart" ;;
         *.groovy) echo "groovy" ;;
-        *.scala) echo "scala" ;;
-        *.f90|*.f95) echo "fortran" ;;
-        *.cob) echo "cobol" ;;
+        *.f|*.f90|*.f95|*.f03|*.f08) echo "fortran" ;;
+        *.lisp|*.cl) echo "commonlisp" ;;
+        *.lsp) echo "lumbda" ;;
+        *.cob|*.cbl) echo "cobol" ;;
         *.tcl) echo "tcl" ;;
-        *.raku) echo "raku" ;;
-        *.pro) echo "prolog" ;;
-        *.forth|*.4th) echo "forth" ;;
-        *.m) echo "objc" ;;
+        *.awk) echo "awk" ;;
+        *.pro|*.p) echo "prolog" ;;
+        *.4th|*.forth|*.fth) echo "forth" ;;
+        *.ps1) echo "powershell" ;;
         *) return 1 ;;
     esac
 }
@@ -198,6 +202,54 @@ get_credentials() {
 # API Communication
 # ============================================================================
 
+# Print API message, buy-credit URL (buy_credit_url, fund.card_url,
+# topup_url) and Retry-After / retry_after(_s) for a 402 / 403 / 429 response,
+# matching print_http_error() in clients/c/src/un.c. Returns 0 when the status
+# was one of those (details printed to stderr), 1 otherwise.
+# Usage: http_error_detail STATUS BODY [RETRY_AFTER_HEADER]
+http_error_detail() {
+    local code="$1" body="$2" retry_hdr="${3:-}"
+    case "$code" in 402|403|429) ;; *) return 1 ;; esac
+    local err msg url ra bal
+    err=$(printf '%s' "$body" | jq -r '(.error // "") | strings' 2>/dev/null || true)
+    msg=$(printf '%s' "$body" | jq -r '(.message // "") | strings' 2>/dev/null || true)
+    url=$(printf '%s' "$body" | jq -r '[.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != "")) | .[0] // ""' 2>/dev/null || true)
+    case "$code" in
+        402)
+            case "$err" in
+                deep_freeze) echo -e "${RED}Error: Account in deep freeze (HTTP 402)${RESET}" >&2 ;;
+                out_of_credit) echo -e "${RED}Error: Out of credit (HTTP 402)${RESET}" >&2 ;;
+                *) echo -e "${RED}Error: Payment required (HTTP 402)${RESET}" >&2 ;;
+            esac
+            if [ -n "$msg" ]; then echo "  $msg" >&2; elif [ -n "$err" ]; then echo "  $err" >&2; fi
+            bal=$(printf '%s' "$body" | jq -r '(.credit_balance_usd // .balance // "") | tostring' 2>/dev/null || true)
+            if [ -n "$bal" ]; then
+                case "$bal" in '$'*) echo "  Balance: $bal" >&2 ;; *) echo "  Balance: \$$bal" >&2 ;; esac
+            fi
+            ;;
+        429)
+            if [ -n "$msg" ]; then
+                echo -e "${RED}Error: Rate limit exceeded (HTTP 429): $msg${RESET}" >&2
+            elif [ -n "$err" ]; then
+                echo -e "${RED}Error: Rate limit exceeded (HTTP 429): $err${RESET}" >&2
+            else
+                echo -e "${RED}Error: Too many requests (HTTP 429). Please wait and try again.${RESET}" >&2
+            fi
+            ra=$(printf '%s' "$body" | jq -r '(.retry_after // .retry_after_s // "") | tostring' 2>/dev/null || true)
+            [ -z "$ra" ] && ra="$retry_hdr"
+            if [ -n "$ra" ] && [ "$ra" != "0" ]; then echo "  Retry after $ra seconds." >&2; fi
+            ;;
+        403)
+            echo -e "${RED}Error: HTTP 403: ${msg:-${err:-Forbidden}}${RESET}" >&2
+            ;;
+    esac
+    if [ -n "$url" ]; then
+        echo "  Buy credit: $url" >&2
+        echo "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url" >&2
+    fi
+    return 0
+}
+
 api_request() {
     local method="$1"
     local endpoint="$2"
@@ -235,7 +287,26 @@ api_request() {
         curl_args+=(-d "$body_str")
     fi
 
-    curl "${curl_args[@]}"
+    # Capture status + headers so 402 / 403 / 429 can be reported clearly
+    local hdr_file result rc=0
+    hdr_file=$(mktemp) || return 1
+    result=$(curl "${curl_args[@]}" -D "$hdr_file" -w '\n%{http_code}') || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$hdr_file"
+        return "$rc"
+    fi
+    local http_code="${result##*$'\n'}"
+    local response_body="${result%$'\n'*}"
+    local retry_hdr
+    retry_hdr=$(grep -i '^retry-after:' "$hdr_file" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r' || true)
+    rm -f "$hdr_file"
+
+    if http_error_detail "$http_code" "$response_body" "$retry_hdr"; then
+        set_error "API error ($http_code)"
+        return 1
+    fi
+
+    printf '%s' "$response_body"
 }
 
 api_request_with_sudo() {
@@ -302,6 +373,7 @@ api_request_with_sudo() {
     fi
 
     if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+        http_error_detail "$http_code" "$response_body" || true
         set_error "API error ($http_code)"
         return 1
     fi
@@ -370,7 +442,8 @@ wait_job() {
 
     for i in $(seq 0 119); do
         local job
-        job=$(get_job "$job_id")
+        # A 429 while polling is transient: keep polling
+        job=$(get_job "$job_id") || job=""
         local status
         status=$(echo "$job" | jq -r '.status')
 
@@ -1377,6 +1450,7 @@ cmd_key() {
                 *) state=invalid ;;
             esac ;;
         *)
+            http_error_detail "$code" "$result" && exit 4
             echo -e "${RED}Error: HTTP $code $(echo "$result" | jq -r '.error // .message // empty' 2>/dev/null)${RESET}" >&2
             exit 4 ;;
     esac

@@ -62,22 +62,85 @@ library(httr)
 library(jsonlite)
 library(digest)
 
-# Extension to language mapping
+# Extension to language mapping, kept in sync with
+# detect_language_from_extension() in clients/c/src/un.c
 ext_map <- list(
-    ".jl" = "julia", ".r" = "r", ".cr" = "crystal",
-    ".f90" = "fortran", ".cob" = "cobol", ".pro" = "prolog",
-    ".forth" = "forth", ".4th" = "forth", ".py" = "python",
-    ".js" = "javascript", ".ts" = "typescript", ".rb" = "ruby",
-    ".php" = "php", ".pl" = "perl", ".lua" = "lua", ".sh" = "bash",
-    ".go" = "go", ".rs" = "rust", ".c" = "c", ".cpp" = "cpp",
-    ".cc" = "cpp", ".cxx" = "cpp", ".java" = "java", ".kt" = "kotlin",
-    ".cs" = "csharp", ".fs" = "fsharp", ".hs" = "haskell",
-    ".ml" = "ocaml", ".clj" = "clojure", ".scm" = "scheme",
-    ".lisp" = "commonlisp", ".erl" = "erlang", ".ex" = "elixir",
-    ".exs" = "elixir", ".d" = "d", ".nim" = "nim", ".zig" = "zig",
-    ".v" = "v", ".dart" = "dart", ".groovy" = "groovy",
-    ".scala" = "scala", ".tcl" = "tcl", ".raku" = "raku", ".m" = "objc"
+    ".py" = "python", ".js" = "javascript", ".mjs" = "javascript", ".cjs" = "javascript",
+    ".ts" = "typescript", ".rb" = "ruby", ".php" = "php",
+    ".pl" = "perl", ".pm" = "perl",
+    ".raku" = "raku", ".rakumod" = "raku", ".p6" = "raku", ".pl6" = "raku",
+    ".sh" = "bash", ".bash" = "bash", ".r" = "r", ".lua" = "lua",
+    ".go" = "go", ".rs" = "rust", ".c" = "c",
+    ".cpp" = "cpp", ".cc" = "cpp", ".cxx" = "cpp", ".java" = "java",
+    ".kt" = "kotlin", ".kts" = "kotlin", ".m" = "objc", ".cs" = "csharp",
+    ".fs" = "fsharp", ".fsx" = "fsharp", ".hs" = "haskell", ".ml" = "ocaml",
+    ".clj" = "clojure", ".scm" = "scheme", ".ss" = "scheme",
+    ".erl" = "erlang", ".ex" = "elixir", ".exs" = "elixir", ".jl" = "julia",
+    ".d" = "d", ".nim" = "nim", ".zig" = "zig", ".v" = "v", ".cr" = "crystal",
+    ".dart" = "dart", ".groovy" = "groovy",
+    ".f" = "fortran", ".f90" = "fortran", ".f95" = "fortran", ".f03" = "fortran", ".f08" = "fortran",
+    ".lisp" = "commonlisp", ".cl" = "commonlisp", ".lsp" = "lumbda",
+    ".cob" = "cobol", ".cbl" = "cobol", ".tcl" = "tcl", ".awk" = "awk",
+    ".pro" = "prolog", ".p" = "prolog",
+    ".4th" = "forth", ".forth" = "forth", ".fth" = "forth",
+    ".ps1" = "powershell"
 )
+
+# Never follow HTTP redirects: the signed Authorization / X-Signature headers
+# must not be replayed to another origin. Passed to every httr request.
+NO_REDIRECT <- httr::config(followlocation = FALSE)
+
+# Describe an HTTP 402 / 403 / 429 response: API message, buy-credit URL
+# (buy_credit_url, fund.card_url, topup_url) and Retry-After / retry_after(_s),
+# matching print_http_error() in clients/c/src/un.c. NULL for other statuses.
+format_http_error <- function(status, response_text, response = NULL) {
+    if (!(status %in% c(402L, 403L, 429L))) return(NULL)
+    data <- tryCatch(fromJSON(response_text, simplifyVector = FALSE), error = function(e) list())
+    if (!is.list(data)) data <- list()
+    str_of <- function(v) {
+        if (is.null(v) || is.list(v) || length(v) != 1 || is.na(v)) return("")
+        as.character(v)
+    }
+    err <- str_of(data$error)
+    msg <- str_of(data$message)
+    lines <- character(0)
+    if (status == 402) {
+        lines <- c(lines, if (err == "deep_freeze") "Account in deep freeze (HTTP 402)"
+                          else if (err == "out_of_credit") "Out of credit (HTTP 402)"
+                          else "Payment required (HTTP 402)")
+        if (msg != "") lines <- c(lines, paste0("  ", msg)) else if (err != "") lines <- c(lines, paste0("  ", err))
+        bal <- str_of(data$credit_balance_usd)
+        if (bal == "") bal <- str_of(data$balance)
+        if (bal != "") lines <- c(lines, paste0("  Balance: ", if (startsWith(bal, "$")) "" else "$", bal))
+    } else if (status == 429) {
+        lines <- c(lines, if (msg != "") paste0("Rate limit exceeded (HTTP 429): ", msg)
+                          else if (err != "") paste0("Rate limit exceeded (HTTP 429): ", err)
+                          else "Too many requests (HTTP 429). Please wait and try again.")
+        ra <- str_of(data$retry_after)
+        if (ra == "") ra <- str_of(data$retry_after_s)
+        if (ra == "" && !is.null(response)) ra <- str_of(httr::headers(response)[["retry-after"]])
+        if (ra != "" && ra != "0") lines <- c(lines, paste0("  Retry after ", ra, " seconds."))
+    } else {
+        lines <- c(lines, paste0("HTTP 403: ", if (msg != "") msg else if (err != "") err else "Forbidden"))
+    }
+    url <- str_of(data$buy_credit_url)
+    if (url == "" && is.list(data$fund)) url <- str_of(data$fund$card_url)
+    if (url == "") url <- str_of(data$topup_url)
+    if (url != "") {
+        lines <- c(lines, paste0("  Buy credit: ", url),
+                   paste0("Hint: add credit with 'un key --buy 20 --coin CARD' or open ", url))
+    }
+    lines
+}
+
+# Print a 402 / 403 / 429 error and exit; no-op for any other status.
+stop_on_http_error <- function(status, response_text, response = NULL, exit_status = 1) {
+    lines <- format_http_error(status, response_text, response)
+    if (is.null(lines)) return(invisible(FALSE))
+    cat(sprintf("%sError: %s%s\n", RED, lines[1], RESET), file = stderr())
+    if (length(lines) > 1) cat(paste0(lines[-1], "\n"), sep = "", file = stderr())
+    quit(status = exit_status)
+}
 
 # ANSI color codes
 BLUE <- "\033[34m"
@@ -307,18 +370,19 @@ api_request <- function(endpoint, public_key, secret_key, method = "GET", data =
 
     tryCatch({
         if (method == "GET") {
-            response <- GET(url, headers, timeout(300))
+            response <- GET(url, headers, timeout(300), NO_REDIRECT)
         } else if (method == "POST") {
-            response <- POST(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- POST(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "DELETE") {
-            response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "PATCH") {
-            response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else {
             stop(paste("Unsupported method:", method))
         }
 
         response_text <- content(response, "text", encoding = "UTF-8")
+        stop_on_http_error(status_code(response), response_text, response)
         check_clock_drift(response_text)
         result <- fromJSON(response_text)
         return(result)
@@ -363,13 +427,13 @@ api_request_with_sudo <- function(endpoint, public_key, secret_key, method = "DE
 
     tryCatch({
         if (method == "GET") {
-            response <- GET(url, headers, timeout(300))
+            response <- GET(url, headers, timeout(300), NO_REDIRECT)
         } else if (method == "POST") {
-            response <- POST(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- POST(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "DELETE") {
-            response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- DELETE(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else if (method == "PATCH") {
-            response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300))
+            response <- PATCH(url, headers, body = body_content, encode = "raw", timeout(300), NO_REDIRECT)
         } else {
             stop(paste("Unsupported method:", method))
         }
@@ -384,6 +448,7 @@ api_request_with_sudo <- function(endpoint, public_key, secret_key, method = "DE
 
         # Handle other errors
         if (status >= 400) {
+            stop_on_http_error(status, response_text, response)
             check_clock_drift(response_text)
             cat(sprintf("%sError: HTTP %d - %s%s\n", RED, status, response_text, RESET), file = stderr())
             quit(status = 1)
@@ -407,7 +472,7 @@ api_request_text <- function(endpoint, public_key, secret_key, body) {
     # Add HMAC signature if secret_key is present
     if (secret_key != "") {
         timestamp <- as.integer(Sys.time())
-        sig_input <- paste0(timestamp, ":PUT:", endpoint, ":", body)
+        sig_input <- paste0(timestamp, ":PUT:", sub("\\?.*$", "", endpoint), ":", body)
         signature <- hmac(secret_key, sig_input, algo = "sha256")
         headers <- add_headers(
             `Content-Type` = "text/plain",
@@ -418,7 +483,7 @@ api_request_text <- function(endpoint, public_key, secret_key, body) {
     }
 
     tryCatch({
-        response <- PUT(url, headers, body = body, encode = "raw", timeout(300))
+        response <- PUT(url, headers, body = body, encode = "raw", timeout(300), NO_REDIRECT)
         status_code <- status_code(response)
         return(status_code >= 200 && status_code < 300)
     }, error = function(e) {
@@ -1505,7 +1570,7 @@ portal_logs_get <- function(source, lines, since, grep, level, public_key, secre
     path <- paste0("/logs/", source)
     url <- paste0(PORTAL_BASE, path, logs_query(list(lines = as.character(lines), since = since, grep = grep, level = level)))
     tryCatch({
-        response <- GET(url, portal_headers(path, public_key, secret_key), timeout(300))
+        response <- GET(url, portal_headers(path, public_key, secret_key), timeout(300), NO_REDIRECT)
         list(status = status_code(response), body = content(response, "text", encoding = "UTF-8"))
     }, error = function(e) list(status = 0L, body = conditionMessage(e)))
 }
@@ -1569,7 +1634,7 @@ logs_stream <- function(source = "all", grep = NULL, level = NULL, callback = NU
         status <- tryCatch({
             response <- GET(url, portal_headers(path, creds$public_key, creds$secret_key,
                                                 list(`Accept` = "text/event-stream")),
-                            write_stream(handle_chunk), config(http_version = 2L, low_speed_limit = 1L, low_speed_time = 120L))
+                            write_stream(handle_chunk), config(http_version = 2L, low_speed_limit = 1L, low_speed_time = 120L, followlocation = FALSE))
             status_code(response)
         }, error = function(e) 0L)
         if (as.integer(Sys.time()) - t0 > 30) delay <- 2
@@ -1730,7 +1795,8 @@ validate_keys <- function(public_key = NULL, secret_key = NULL) {
                 "Content-Type" = "application/json"
             ),
             body = body,
-            encode = "raw"
+            encode = "raw",
+            NO_REDIRECT
         )
     }, error = function(e) {
         return(list(valid = FALSE, error = conditionMessage(e)))
@@ -1746,7 +1812,7 @@ validate_keys <- function(public_key = NULL, secret_key = NULL) {
 #' @export
 health_check <- function() {
     tryCatch({
-        response <- GET(paste0(API_BASE, "/health"))
+        response <- GET(paste0(API_BASE, "/health"), NO_REDIRECT)
         return(status_code(response) == 200)
     }, error = function(e) {
         return(FALSE)
@@ -2376,7 +2442,7 @@ rotate_secret_request <- function(public_key, secret_key, otp = NULL, challenge 
     }
     tryCatch({
         response <- POST(paste0(API_BASE, endpoint), add_headers(.headers = hdrs),
-                         body = body, encode = "raw", timeout(120))
+                         body = body, encode = "raw", timeout(120), NO_REDIRECT)
         text <- content(response, "text", encoding = "UTF-8")
         data <- tryCatch(fromJSON(text), error = function(e) list())
         if (!is.list(data)) data <- list()
@@ -2505,7 +2571,7 @@ cmd_key <- function(args) {
         )
     }
 
-    response <- tryCatch(POST(url, headers, timeout(10)), error = function(e) {
+    response <- tryCatch(POST(url, headers, timeout(10), NO_REDIRECT), error = function(e) {
         cat(sprintf("%sError: Request failed: %s%s\n", RED, e$message, RESET), file = stderr())
         quit(status = 1)
     })
@@ -2521,6 +2587,7 @@ cmd_key <- function(args) {
         reason <- if (!is.null(result$error)) result$error else "unauthorized"
         state <- if (reason %in% c(":expired", "expired")) "expired" else if (reason %in% c(":suspended", "suspended")) "suspended" else "invalid"
     } else {
+        stop_on_http_error(code, response_text, response, exit_status = 4)
         msg <- if (!is.null(result$error)) paste0(" ", result$error) else if (!is.null(result$message)) paste0(" ", result$message) else ""
         cat(sprintf("%sError: HTTP %d%s%s\n", RED, code, msg, RESET), file = stderr())
         quit(status = 4)

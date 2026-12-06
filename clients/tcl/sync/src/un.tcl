@@ -35,6 +35,8 @@ namespace eval Un {
     variable LANGUAGES_CACHE_FILE [file join $::env(HOME) ".unsandbox" "languages.json"]
     variable LAST_ERROR ""
     variable ACCOUNT_INDEX -1
+    # Set by the CLI: a 402 / 403 / 429 prints its details and exits 1
+    variable CLI_MODE 0
     # Target OS (--os): "" = API default (linux), else linux | freebsd
     variable TARGET_OS ""
 
@@ -45,22 +47,29 @@ namespace eval Un {
     variable YELLOW "\033\[33m"
     variable RESET "\033\[0m"
 
-    # Extension to language mapping
+    # Extension to language mapping, kept in sync with
+    # detect_language_from_extension() in clients/c/src/un.c
     variable EXT_MAP
     array set EXT_MAP {
-        .py python .js javascript .ts typescript
-        .rb ruby .php php .pl perl .lua lua
-        .sh bash .go go .rs rust .c c
-        .cpp cpp .cc cpp .cxx cpp
-        .java java .kt kotlin .cs csharp .fs fsharp
-        .hs haskell .ml ocaml .clj clojure .scm scheme
-        .lisp commonlisp .erl erlang .ex elixir .exs elixir
-        .jl julia .r r .R r .cr crystal
-        .d d .nim nim .zig zig .v vlang
-        .dart dart .groovy groovy .scala scala
-        .f90 fortran .f95 fortran .cob cobol
-        .pro prolog .forth forth .4th forth
-        .tcl tcl .raku raku .m objc
+        .py python .js javascript .mjs javascript .cjs javascript
+        .ts typescript .rb ruby .php php
+        .pl perl .pm perl
+        .raku raku .rakumod raku .p6 raku .pl6 raku
+        .sh bash .bash bash .r r .R r .lua lua
+        .go go .rs rust .c c
+        .cpp cpp .cc cpp .cxx cpp .java java
+        .kt kotlin .kts kotlin .m objc .cs csharp
+        .fs fsharp .fsx fsharp .hs haskell .ml ocaml
+        .clj clojure .scm scheme .ss scheme
+        .erl erlang .ex elixir .exs elixir .jl julia
+        .d d .nim nim .zig zig .v v .cr crystal
+        .dart dart .groovy groovy
+        .f fortran .f90 fortran .f95 fortran .f03 fortran .f08 fortran
+        .lisp commonlisp .cl commonlisp .lsp lumbda
+        .cob cobol .cbl cobol .tcl tcl .awk awk
+        .pro prolog .p prolog
+        .4th forth .forth forth .fth forth
+        .ps1 powershell
     }
 
     # ============================================================================
@@ -396,27 +405,110 @@ namespace eval Un {
 
         set ncode [::http::ncode $token]
         set response [::http::data $token]
+        set retry_after ""
+        foreach {k v} [::http::meta $token] {
+            if {[string tolower $k] eq "retry-after"} { set retry_after [string trim $v] }
+        }
         ::http::cleanup $token
 
-        return [list $ncode $response]
+        return [list $ncode $response $retry_after]
+    }
+
+    # Describe an HTTP error. For 402 / 403 / 429 this surfaces the API
+    # message, the buy-credit URL (buy_credit_url, fund.card_url, topup_url)
+    # and Retry-After / retry_after(_s), matching print_http_error() in
+    # clients/c/src/un.c.
+    proc describe_http_error {ncode response {retry_after ""}} {
+        set data {}
+        catch {set data [::json::json2dict $response]}
+        if {[catch {dict size $data}]} { set data {} }
+        set err ""
+        set msg ""
+        if {[dict exists $data error]} { set err [dict get $data error] }
+        if {[dict exists $data message]} { set msg [dict get $data message] }
+        set lines {}
+        if {$ncode == 402} {
+            switch -exact -- $err {
+                deep_freeze { lappend lines "Account in deep freeze (HTTP 402)" }
+                out_of_credit { lappend lines "Out of credit (HTTP 402)" }
+                default { lappend lines "Payment required (HTTP 402)" }
+            }
+            if {$msg ne ""} { lappend lines "  $msg" } elseif {$err ne ""} { lappend lines "  $err" }
+            set bal ""
+            if {[dict exists $data credit_balance_usd]} {
+                set bal [dict get $data credit_balance_usd]
+            } elseif {[dict exists $data balance]} {
+                set bal [dict get $data balance]
+            }
+            if {$bal ne "" && $bal ne "null"} {
+                lappend lines "  Balance: [expr {[string index $bal 0] eq {$} ? {} : {$}}]$bal"
+            }
+        } elseif {$ncode == 429} {
+            if {$msg ne ""} {
+                lappend lines "Rate limit exceeded (HTTP 429): $msg"
+            } elseif {$err ne ""} {
+                lappend lines "Rate limit exceeded (HTTP 429): $err"
+            } else {
+                lappend lines "Too many requests (HTTP 429). Please wait and try again."
+            }
+            set ra ""
+            if {[dict exists $data retry_after]} {
+                set ra [dict get $data retry_after]
+            } elseif {[dict exists $data retry_after_s]} {
+                set ra [dict get $data retry_after_s]
+            } else {
+                set ra $retry_after
+            }
+            if {$ra ne "" && $ra ne "0" && $ra ne "null"} { lappend lines "  Retry after $ra seconds." }
+        } elseif {$ncode == 403} {
+            if {$msg ne ""} {
+                lappend lines "HTTP 403: $msg"
+            } elseif {$err ne ""} {
+                lappend lines "HTTP 403: $err"
+            } else {
+                lappend lines "HTTP 403 Forbidden"
+            }
+        } else {
+            return "API error ($ncode): $response"
+        }
+        set url ""
+        if {[dict exists $data buy_credit_url]} { set url [dict get $data buy_credit_url] }
+        if {($url eq "" || $url eq "null") && [dict exists $data fund card_url]} { set url [dict get $data fund card_url] }
+        if {($url eq "" || $url eq "null") && [dict exists $data topup_url]} { set url [dict get $data topup_url] }
+        if {$url ne "" && $url ne "null"} {
+            lappend lines "  Buy credit: $url"
+            lappend lines "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url"
+        }
+        return [join $lines "\n"]
+    }
+
+    # Record an HTTP error and raise it. In CLI mode a 402 / 403 / 429 is
+    # final: print the details and exit 1.
+    proc fail_http {ncode response {retry_after ""}} {
+        variable CLI_MODE; variable RED; variable RESET
+        set_error [describe_http_error $ncode $response $retry_after]
+        if {$CLI_MODE && ($ncode == 402 || $ncode == 403 || $ncode == 429)} {
+            puts stderr "${RED}Error: [last_error]${RESET}"
+            exit 1
+        }
+        error "API error ($ncode)"
     }
 
     proc api_request_json {endpoint method body {public_key ""} {secret_key ""}} {
-        lassign [api_request $endpoint $method $body $public_key $secret_key] ncode response
+        lassign [api_request $endpoint $method $body $public_key $secret_key] ncode response retry_after
         if {$ncode >= 200 && $ncode < 300} {
             if {[catch {::json::json2dict $response} result]} {
                 return $response
             }
             return $result
         }
-        set_error "API error ($ncode): $response"
-        error "API error ($ncode)"
+        fail_http $ncode $response $retry_after
     }
 
     proc api_request_with_sudo {endpoint method body {public_key ""} {secret_key ""}} {
         variable YELLOW; variable RED; variable GREEN; variable RESET
 
-        lassign [api_request $endpoint $method $body $public_key $secret_key] ncode response
+        lassign [api_request $endpoint $method $body $public_key $secret_key] ncode response retry_after
 
         # Handle 428 - Sudo OTP required
         if {$ncode == 428} {
@@ -445,7 +537,7 @@ namespace eval Un {
                 lappend extra_headers X-Sudo-Challenge $challenge_id
             }
 
-            lassign [api_request $endpoint $method $body $public_key $secret_key $extra_headers] ncode response
+            lassign [api_request $endpoint $method $body $public_key $secret_key $extra_headers] ncode response retry_after
         }
 
         if {$ncode >= 200 && $ncode < 300} {
@@ -454,8 +546,7 @@ namespace eval Un {
             }
             return $result
         }
-        set_error "API error ($ncode)"
-        error "API error ($ncode)"
+        fail_http $ncode $response $retry_after
     }
 
     # Target OS: returns lowercase linux or freebsd, raises an error otherwise
@@ -1278,6 +1369,9 @@ Requires a partner API key with log access enabled."
                 :suspended - suspended { set state suspended }
                 default { set state invalid }
             }
+        } elseif {$ncode == 402 || $ncode == 403 || $ncode == 429} {
+            puts stderr "${RED}Error: [describe_http_error $ncode $response]${RESET}"
+            exit 4
         } else {
             set msg ""
             if {[dict exists $result error]} { set msg " [dict get $result error]" } elseif {[dict exists $result message]} { set msg " [dict get $result message]" }
@@ -1662,6 +1756,8 @@ Environment:
     }
 
     proc main {argv} {
+        variable CLI_MODE
+        set CLI_MODE 1
         variable BLUE; variable RED; variable RESET; variable ACCOUNT_INDEX; variable TARGET_OS
 
         # Pre-scan for --account N and --os OS; strip them from argv before dispatch

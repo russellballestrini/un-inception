@@ -33,6 +33,7 @@ Un.PORTAL_BASE = (_portal_url:gsub("/+$", ""))
 Un.VERSION = "4.4.0"
 Un.LAST_ERROR = ""
 Un.ACCOUNT_INDEX = -1  -- -1 means not set; set to N to use accounts.csv row N
+Un.CLI_MODE = false  -- set by the CLI: 402 / 403 / 429 print details and exit 1
 
 -- Colors
 local BLUE = "\027[34m"
@@ -41,21 +42,28 @@ local GREEN = "\027[32m"
 local YELLOW = "\027[33m"
 local RESET = "\027[0m"
 
--- Extension to language mapping
+-- Extension to language mapping, kept in sync with
+-- detect_language_from_extension() in clients/c/src/un.c
 local EXT_MAP = {
-    py = "python", js = "javascript", ts = "typescript",
-    rb = "ruby", php = "php", pl = "perl", lua = "lua",
-    sh = "bash", go = "go", rs = "rust", c = "c",
-    cpp = "cpp", cc = "cpp", cxx = "cpp",
-    java = "java", kt = "kotlin", cs = "csharp", fs = "fsharp",
-    hs = "haskell", ml = "ocaml", clj = "clojure", scm = "scheme",
-    lisp = "commonlisp", erl = "erlang", ex = "elixir", exs = "elixir",
-    jl = "julia", r = "r", cr = "crystal",
-    d = "d", nim = "nim", zig = "zig", v = "v",
-    dart = "dart", groovy = "groovy", scala = "scala",
-    f90 = "fortran", f95 = "fortran", cob = "cobol",
-    pro = "prolog", forth = "forth", ["4th"] = "forth",
-    tcl = "tcl", raku = "raku", m = "objc"
+    py = "python", js = "javascript", mjs = "javascript", cjs = "javascript",
+    ts = "typescript", rb = "ruby", php = "php",
+    pl = "perl", pm = "perl",
+    raku = "raku", rakumod = "raku", p6 = "raku", pl6 = "raku",
+    sh = "bash", bash = "bash", r = "r", lua = "lua",
+    go = "go", rs = "rust", c = "c",
+    cpp = "cpp", cc = "cpp", cxx = "cpp", java = "java",
+    kt = "kotlin", kts = "kotlin", m = "objc", cs = "csharp",
+    fs = "fsharp", fsx = "fsharp", hs = "haskell", ml = "ocaml",
+    clj = "clojure", scm = "scheme", ss = "scheme",
+    erl = "erlang", ex = "elixir", exs = "elixir", jl = "julia",
+    d = "d", nim = "nim", zig = "zig", v = "v", cr = "crystal",
+    dart = "dart", groovy = "groovy",
+    f = "fortran", f90 = "fortran", f95 = "fortran", f03 = "fortran", f08 = "fortran",
+    lisp = "commonlisp", cl = "commonlisp", lsp = "lumbda",
+    cob = "cobol", cbl = "cobol", tcl = "tcl", awk = "awk",
+    pro = "prolog", p = "prolog",
+    ["4th"] = "forth", forth = "forth", fth = "forth",
+    ps1 = "powershell"
 }
 
 -- ============================================================================
@@ -205,8 +213,10 @@ function Un.hmac_sign(secret, message)
     return to_hex(sha256(table.concat(opad) .. sha256(table.concat(ipad) .. message)))
 end
 
--- Plain http:// for a local / staging UNSANDBOX_API_URL, https otherwise
+-- Plain http:// for a local / staging UNSANDBOX_API_URL, https otherwise.
+-- Redirects are never followed, so signed auth headers cannot leak cross-origin.
 local function transport_request(req)
+    req.redirect = false
     if req.url:match("^http://") then
         return http.request(req)
     end
@@ -285,6 +295,66 @@ end
 -- API Communication
 -- ============================================================================
 
+-- Describe an HTTP error. For 402 / 403 / 429 this surfaces the API message,
+-- the buy-credit URL (buy_credit_url, fund.card_url, topup_url) and
+-- Retry-After / retry_after(_s), matching print_http_error() in clients/c/src/un.c.
+function Un.describe_http_error(status, response_text, resp_headers)
+    local data = {}
+    if response_text and response_text ~= "" then
+        local ok, decoded = pcall(json.decode, response_text)
+        if ok and type(decoded) == "table" then data = decoded end
+    end
+    local function str(v)
+        if v == nil or type(v) == "table" then return "" end
+        return tostring(v)
+    end
+    local err, msg = str(data.error), str(data.message)
+    local lines = {}
+    if status == 402 then
+        if err == "deep_freeze" then lines[#lines + 1] = "Account in deep freeze (HTTP 402)"
+        elseif err == "out_of_credit" then lines[#lines + 1] = "Out of credit (HTTP 402)"
+        else lines[#lines + 1] = "Payment required (HTTP 402)" end
+        if msg ~= "" then lines[#lines + 1] = "  " .. msg
+        elseif err ~= "" then lines[#lines + 1] = "  " .. err end
+        local bal = str(data.credit_balance_usd)
+        if bal == "" then bal = str(data.balance) end
+        if bal ~= "" then
+            lines[#lines + 1] = "  Balance: " .. (bal:sub(1, 1) == "$" and "" or "$") .. bal
+        end
+    elseif status == 429 then
+        if msg ~= "" then lines[#lines + 1] = "Rate limit exceeded (HTTP 429): " .. msg
+        elseif err ~= "" then lines[#lines + 1] = "Rate limit exceeded (HTTP 429): " .. err
+        else lines[#lines + 1] = "Too many requests (HTTP 429). Please wait and try again." end
+        local ra = str(data.retry_after)
+        if ra == "" then ra = str(data.retry_after_s) end
+        if ra == "" and type(resp_headers) == "table" then ra = str(resp_headers["retry-after"]) end
+        if ra ~= "" and ra ~= "0" then lines[#lines + 1] = "  Retry after " .. ra .. " seconds." end
+    elseif status == 403 then
+        lines[#lines + 1] = "HTTP 403: " .. (msg ~= "" and msg or (err ~= "" and err or "Forbidden"))
+    else
+        if msg ~= "" then return "API error (" .. tostring(status) .. "): " .. msg end
+        if err ~= "" then return "API error (" .. tostring(status) .. "): " .. err end
+        return "API error (" .. tostring(status) .. ")"
+    end
+    local url = str(data.buy_credit_url)
+    if url == "" and type(data.fund) == "table" then url = str(data.fund.card_url) end
+    if url == "" then url = str(data.topup_url) end
+    if url ~= "" then
+        lines[#lines + 1] = "  Buy credit: " .. url
+        lines[#lines + 1] = "Hint: add credit with 'un key --buy 20 --coin CARD' or open " .. url
+    end
+    return table.concat(lines, "\n")
+end
+
+-- Record an HTTP error; in CLI mode a 402 / 403 / 429 is final: print and exit.
+local function fail_http(status, resp_body, resp_headers)
+    Un.set_error(Un.describe_http_error(status, table.concat(resp_body), resp_headers))
+    if Un.CLI_MODE and (status == 402 or status == 403 or status == 429) then
+        io.stderr:write(RED .. "Error: " .. Un.LAST_ERROR .. RESET .. "\n")
+        os.exit(1)
+    end
+end
+
 function Un.api_request(method, endpoint, body, opts, extra_headers)
     opts = opts or {}
     extra_headers = extra_headers or {}
@@ -334,7 +404,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
     end
 
     local resp_body = {}
-    local resp, status = transport_request({
+    local resp, status, resp_headers = transport_request({
         url = url,
         method = method,
         headers = headers,
@@ -343,7 +413,11 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
     })
 
     if status ~= 200 and status ~= 201 then
-        Un.set_error("API error (" .. tostring(status) .. ")")
+        if type(status) == "number" then
+            fail_http(status, resp_body, resp_headers)
+        else
+            Un.set_error("API error (" .. tostring(status) .. ")")
+        end
         return nil, status
     end
 
@@ -380,7 +454,7 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
     end
 
     local resp_body = {}
-    local resp, status = transport_request({
+    local resp, status, resp_headers = transport_request({
         url = Un.API_BASE .. endpoint,
         method = method,
         headers = headers,
@@ -414,7 +488,11 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
     end
 
     if status ~= 200 and status ~= 201 then
-        Un.set_error("API error (" .. tostring(status) .. ")")
+        if type(status) == "number" then
+            fail_http(status, resp_body, resp_headers)
+        else
+            Un.set_error("API error (" .. tostring(status) .. ")")
+        end
         return nil
     end
 
@@ -1338,6 +1416,7 @@ end
 -- CLI entry point
 -- CLI only when run as a script, not when loaded with require("un")
 if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
+    Un.CLI_MODE = true
     local args = arg
     local i = 1
 
