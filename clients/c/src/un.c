@@ -760,32 +760,106 @@ unsigned char* base64_decode(const char *data, size_t input_length, size_t *outp
     return decoded;
 }
 
-// Detect language from shebang line
-const char* detect_language_from_shebang(const char *code) {
-    if (code[0] != '#' || code[1] != '!') return NULL;
+// Map an interpreter basename (e.g. "python3", "perl6", "Rscript") to an API
+// language. Exact names are checked first so the most specific interpreter
+// wins ("perl6" -> raku before "perl"); then trailing version suffixes are
+// stripped ("python3.12" -> python, "tclsh8.6" -> tcl, "lua5.4" -> lua).
+static const char* shebang_interpreter_language(const char *name, size_t len) {
+    static const struct { const char *interp; const char *lang; } map[] = {
+        {"perl6", "raku"}, {"raku", "raku"}, {"rakudo", "raku"},
+        {"perl", "perl"},
+        {"python", "python"}, {"python2", "python"}, {"python3", "python"},
+        {"pypy", "python"}, {"pypy3", "python"},
+        {"node", "javascript"}, {"nodejs", "javascript"},
+        {"tsx", "typescript"}, {"ts-node", "typescript"},
+        {"deno", "deno"},
+        {"lumbda", "lumbda"}, {"lumbda-py", "lumbda"}, {"lumbda-asm", "lumbda"},
+        {"pwsh", "powershell"}, {"powershell", "powershell"},
+        {"Rscript", "r"},
+        {"escript", "erlang"},
+        {"elixir", "elixir"},
+        {"ruby", "ruby"},
+        {"php", "php"},
+        {"lua", "lua"}, {"luajit", "lua"},
+        {"bash", "bash"}, {"sh", "bash"},
+        {"tclsh", "tcl"}, {"wish", "tcl"},
+        {"guile", "scheme"}, {"scheme", "scheme"},
+        {"sbcl", "commonlisp"}, {"clisp", "commonlisp"},
+        {"clojure", "clojure"}, {"bb", "clojure"},
+        {"crystal", "crystal"},
+        {"groovy", "groovy"},
+        {"awk", "awk"}, {"gawk", "awk"}, {"mawk", "awk"}, {"nawk", "awk"},
+        {"julia", "julia"},
+        {"dart", "dart"},
+        {"kotlin", "kotlin"},
+        {"swipl", "prolog"},
+        {"gforth", "forth"},
+        {"ocaml", "ocaml"},
+        {"runhaskell", "haskell"}, {"runghc", "haskell"},
+        {NULL, NULL}
+    };
 
-    if (strstr(code, "/python") || strstr(code, "/python3") || strstr(code, "/python2")) return "python";
-    if (strstr(code, "/node") || strstr(code, "/nodejs")) return "javascript";
-    if (strstr(code, "/ruby")) return "ruby";
-    if (strstr(code, "/perl")) return "perl";
-    if (strstr(code, "/php")) return "php";
-    if (strstr(code, "/bash") || strstr(code, "/sh")) return "bash";
-    if (strstr(code, "/lua")) return "lua";
-    if (strstr(code, "/tclsh") || strstr(code, "/wish")) return "tcl";
-    if (strstr(code, "/raku") || strstr(code, "/perl6")) return "raku";
-    if (strstr(code, "/julia")) return "julia";
-    if (strstr(code, "/Rscript")) return "r";
-    if (strstr(code, "/groovy")) return "groovy";
-    if (strstr(code, "/scala")) return "scala";
-    if (strstr(code, "/swift")) return "swift";
-    if (strstr(code, "/racket")) return "racket";
-    if (strstr(code, "/scheme") || strstr(code, "/guile")) return "scheme";
-    if (strstr(code, "/clisp") || strstr(code, "/sbcl")) return "commonlisp";
-    if (strstr(code, "/ocaml")) return "ocaml";
-    if (strstr(code, "/elixir")) return "elixir";
-    if (strstr(code, "/awk") || strstr(code, "/gawk")) return "awk";
-
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            // Strip version suffix: digits, dots, dashes ("gforth-0.7" -> "gforth")
+            size_t stripped = len;
+            while (stripped > 0 && (isdigit((unsigned char)name[stripped - 1]) ||
+                                    name[stripped - 1] == '.' || name[stripped - 1] == '-'))
+                stripped--;
+            if (stripped == len || stripped == 0) break;
+            len = stripped;
+        }
+        for (int i = 0; map[i].interp; i++) {
+            if (strlen(map[i].interp) == len && strncmp(map[i].interp, name, len) == 0)
+                return map[i].lang;
+        }
+    }
     return NULL;
+}
+
+// Detect language from shebang line. Only line 1 is inspected, and only when
+// it starts with "#!". Handles direct paths ("#!/usr/bin/python3") and env
+// style ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+const char* detect_language_from_shebang(const char *code) {
+    if (!code || code[0] != '#' || code[1] != '!') return NULL;
+
+    const char *p = code + 2;
+    const char *eol = p;
+    while (*eol && *eol != '\n' && *eol != '\r') eol++;
+
+    int via_env = 0;
+    for (;;) {
+        // Next whitespace-delimited token on line 1
+        while (p < eol && (*p == ' ' || *p == '\t')) p++;
+        if (p >= eol) return NULL;
+        const char *tok = p;
+        while (p < eol && *p != ' ' && *p != '\t') p++;
+        size_t tok_len = (size_t)(p - tok);
+
+        if (via_env) {
+            if (tok[0] == '-') {
+                // "-S" may be glued to its command: "-Sdeno"
+                if (tok_len > 2 && tok[1] == 'S') { tok += 2; tok_len -= 2; }
+                else continue;
+            } else if (memchr(tok, '=', tok_len)) {
+                continue;  // env VAR=value assignment
+            }
+        }
+
+        // Basename of the interpreter path
+        const char *base = tok;
+        for (const char *c = tok; c < tok + tok_len; c++) {
+            if (*c == '/') base = c + 1;
+        }
+        size_t base_len = (size_t)(tok + tok_len - base);
+        if (base_len == 0) return NULL;
+
+        if (!via_env && base_len == 3 && strncmp(base, "env", 3) == 0) {
+            via_env = 1;
+            continue;
+        }
+        return shebang_interpreter_language(base, base_len);
+    }
 }
 
 // Detect language from file extension
@@ -793,47 +867,58 @@ const char* detect_language_from_extension(const char *filename) {
     const char *ext = strrchr(filename, '.');
     if (!ext) return NULL;
     ext++;
+    // A dot in a directory name ("pkg.d/run") is not an extension
+    if (strchr(ext, '/')) return NULL;
 
-    if (strcmp(ext, "py") == 0) return "python";
-    if (strcmp(ext, "js") == 0) return "javascript";
-    if (strcmp(ext, "ts") == 0) return "typescript";
-    if (strcmp(ext, "rb") == 0) return "ruby";
-    if (strcmp(ext, "php") == 0) return "php";
-    if (strcmp(ext, "pl") == 0) return "perl";
-    if (strcmp(ext, "sh") == 0) return "bash";
-    if (strcmp(ext, "r") == 0 || strcmp(ext, "R") == 0) return "r";
-    if (strcmp(ext, "lua") == 0) return "lua";
-    if (strcmp(ext, "go") == 0) return "go";
-    if (strcmp(ext, "rs") == 0) return "rust";
-    if (strcmp(ext, "c") == 0) return "c";
-    if (strcmp(ext, "cpp") == 0 || strcmp(ext, "cc") == 0 || strcmp(ext, "cxx") == 0) return "cpp";
-    if (strcmp(ext, "java") == 0) return "java";
-    if (strcmp(ext, "kt") == 0) return "kotlin";
-    if (strcmp(ext, "m") == 0) return "objc";
-    if (strcmp(ext, "cs") == 0) return "csharp";
-    if (strcmp(ext, "fs") == 0) return "fsharp";
-    if (strcmp(ext, "hs") == 0) return "haskell";
-    if (strcmp(ext, "ml") == 0) return "ocaml";
-    if (strcmp(ext, "clj") == 0) return "clojure";
-    if (strcmp(ext, "scm") == 0 || strcmp(ext, "ss") == 0) return "scheme";
-    if (strcmp(ext, "erl") == 0) return "erlang";
-    if (strcmp(ext, "ex") == 0 || strcmp(ext, "exs") == 0) return "elixir";
-    if (strcmp(ext, "jl") == 0) return "julia";
-    if (strcmp(ext, "d") == 0) return "d";
-    if (strcmp(ext, "nim") == 0) return "nim";
-    if (strcmp(ext, "zig") == 0) return "zig";
-    if (strcmp(ext, "v") == 0) return "v";
-    if (strcmp(ext, "cr") == 0) return "crystal";
-    if (strcmp(ext, "dart") == 0) return "dart";
-    if (strcmp(ext, "groovy") == 0) return "groovy";
-    if (strcmp(ext, "f90") == 0 || strcmp(ext, "f95") == 0) return "fortran";
-    if (strcmp(ext, "lisp") == 0 || strcmp(ext, "lsp") == 0) return "commonlisp";
-    if (strcmp(ext, "cob") == 0) return "cobol";
-    if (strcmp(ext, "tcl") == 0) return "tcl";
-    if (strcmp(ext, "awk") == 0) return "awk";
-    if (strcmp(ext, "raku") == 0) return "raku";
-    if (strcmp(ext, "pro") == 0 || strcmp(ext, "p") == 0) return "prolog";
-    if (strcmp(ext, "4th") == 0 || strcmp(ext, "forth") == 0 || strcmp(ext, "fth") == 0) return "forth";
+    static const struct { const char *ext; const char *lang; } map[] = {
+        {"py", "python"},
+        {"js", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"},
+        {"ts", "typescript"},
+        {"rb", "ruby"},
+        {"php", "php"},
+        {"pl", "perl"}, {"pm", "perl"},
+        {"raku", "raku"}, {"rakumod", "raku"}, {"p6", "raku"}, {"pl6", "raku"},
+        {"sh", "bash"}, {"bash", "bash"},
+        {"r", "r"}, {"R", "r"},
+        {"lua", "lua"},
+        {"go", "go"},
+        {"rs", "rust"},
+        {"c", "c"},
+        {"cpp", "cpp"}, {"cc", "cpp"}, {"cxx", "cpp"},
+        {"java", "java"},
+        {"kt", "kotlin"}, {"kts", "kotlin"},
+        {"m", "objc"},
+        {"cs", "csharp"},
+        {"fs", "fsharp"}, {"fsx", "fsharp"},
+        {"hs", "haskell"},
+        {"ml", "ocaml"},
+        {"clj", "clojure"},
+        {"scm", "scheme"}, {"ss", "scheme"},
+        {"erl", "erlang"},
+        {"ex", "elixir"}, {"exs", "elixir"},
+        {"jl", "julia"},
+        {"d", "d"},
+        {"nim", "nim"},
+        {"zig", "zig"},
+        {"v", "v"},
+        {"cr", "crystal"},
+        {"dart", "dart"},
+        {"groovy", "groovy"},
+        {"f", "fortran"}, {"f90", "fortran"}, {"f95", "fortran"},
+        {"f03", "fortran"}, {"f08", "fortran"},
+        {"lisp", "commonlisp"}, {"cl", "commonlisp"},
+        {"lsp", "lumbda"},
+        {"cob", "cobol"}, {"cbl", "cobol"},
+        {"tcl", "tcl"},
+        {"awk", "awk"},
+        {"pro", "prolog"}, {"p", "prolog"},
+        {"4th", "forth"}, {"forth", "forth"}, {"fth", "forth"},
+        {"ps1", "powershell"},
+        {NULL, NULL}
+    };
+    for (int i = 0; map[i].ext; i++) {
+        if (strcmp(ext, map[i].ext) == 0) return map[i].lang;
+    }
 
     return NULL;
 }
@@ -9505,6 +9590,10 @@ const char *unsandbox_version(void) {
 const char *unsandbox_detect_language(const char *filename) {
     if (!filename) return NULL;
     return detect_language_from_extension(filename);
+}
+
+const char *unsandbox_detect_language_from_shebang(const char *code) {
+    return detect_language_from_shebang(code);
 }
 
 char *unsandbox_hmac_sign(const char *secret_key, const char *message) {

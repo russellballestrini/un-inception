@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across all supported languages (44) through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 # Generate dynamic test matrix based on detected changes
@@ -41,7 +41,8 @@ fi
 ALL_SDKS=$(curl -s "https://api.unsandbox.com/languages" | jq -r '.languages[]' | tr '\n' ' ')
 if [ -z "$ALL_SDKS" ]; then
     # Fallback if API is unavailable
-    ALL_SDKS="python javascript typescript ruby perl php lua bash go rust java kotlin c cpp"
+    # All supported languages (44), matching GET /languages
+    ALL_SDKS="awk bash c clojure cobol commonlisp cpp crystal csharp d dart deno dotnet elixir erlang forth fortran fsharp go groovy haskell java javascript julia kotlin lua lumbda nim objc ocaml perl php powershell prolog python r raku ruby rust scheme tcl typescript v zig"
     echo "Warning: Could not fetch languages from API, using fallback list"
 fi
 echo "Available SDKs from API: $ALL_SDKS"

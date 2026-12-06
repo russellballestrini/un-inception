@@ -198,6 +198,10 @@ unsandbox_languages_t *unsandbox_get_languages(
 
 const char *unsandbox_detect_language(const char *filename);
 
+/* Language from a "#!" shebang on line 1 only (direct path or env style).
+ * Returns NULL if line 1 is not a shebang or the interpreter is unknown. */
+const char *unsandbox_detect_language_from_shebang(const char *code);
+
 /* ============================================================================
  * Session Functions (9)
  * ============================================================================ */

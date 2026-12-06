@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across all supported languages (44) through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 # Inception test: Use un (C CLI) to test SDKs AND API endpoints through unsandbox
@@ -167,6 +167,7 @@ get_hello_code() {
         awk)              echo 'BEGIN { print "test-ok" }' ;;
         tcl)              echo 'puts "test-ok"' ;;
         scheme)           echo '(display "test-ok") (newline)' ;;
+        lumbda)           echo '(display "test-ok") (newline)' ;;
         commonlisp|lisp)  echo '(format t "test-ok~%")' ;;
         clojure)          echo '(println "test-ok")' ;;
         elixir)           echo 'IO.puts "test-ok"' ;;
@@ -205,7 +206,9 @@ int main() { std::cout << "test-ok" << std::endl; return 0; }' ;;
 int main() { NSLog(@"test-ok"); return 0; }' ;;
         dart)             echo 'void main() { print("test-ok"); }' ;;
         v)                echo 'fn main() { println("test-ok") }' ;;
-        *)                echo 'print("test-ok")' ;;
+        # No guessed fallback: an unknown language gets no snippet and
+        # exec_basic FAILS loudly instead of running Python-ish code.
+        *)                echo '' ;;
     esac
 }
 
@@ -276,28 +279,27 @@ if [ ! -x "build/un" ]; then
     exit 1
 fi
 
-# Check if SDK file exists
-if [ "$MODE" = "lang" ] && [ ! -f "$SDK_FILE" ]; then
-    echo "SKIP: SDK file not found: $SDK_FILE"
-    cat > "$RESULTS_DIR/test-results.xml" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuites>
-  <testsuite name="Functional Test" tests="1" skipped="1">
-    <testcase name="$LANG SDK" classname="un.$LANG">
-      <skipped message="SDK file not found: $SDK_FILE"/>
-    </testcase>
-  </testsuite>
-</testsuites>
-EOF
-    exit 0
+# Runtime tests (exec_basic, languages_contains_$LANG, qr_generate) run for
+# every API language whether or not an SDK exists in clients/. Only sdk_exists
+# and exec_sdk_inception need an SDK file; without one they are SKIPPED (not
+# applicable), never passed.
+SDK_PRESENT=false
+if [ "$MODE" = "lang" ]; then
+    if [ -f "$SDK_FILE" ]; then
+        SDK_PRESENT=true
+    else
+        echo "NOTE: no SDK file for $LANG ($SDK_FILE) - runtime tests only"
+    fi
 fi
 
 START_TIME=$(date +%s.%N)
 
 # Track test results
 declare -A TEST_RESULTS
+declare -A TEST_SKIP_REASONS
 TOTAL_TESTS=0
 FAILURES=0
+SKIPPED=0
 
 # Track transient errors for API health monitoring
 # SCIENTIFIC INTEGRITY: We track these to understand API reliability over time
@@ -358,7 +360,7 @@ run_test() {
         if grep -qiE "HTTP 429|concurrency_limit|too many.*concurrent|rate.limit" "$output_file" 2>/dev/null; then
             error_type="429"
             RETRIES_429=$((RETRIES_429 + 1))
-        elif grep -qiE "HTTP 5[0-9][0-9]|server error|internal error|bad gateway|service unavailable|gateway timeout" "$output_file" 2>/dev/null; then
+        elif grep -qiE "HTTP 5[0-9][0-9]|server error|internal error|bad gateway|service unavailable|gateway timeout|no execution capacity" "$output_file" 2>/dev/null; then
             error_type="5xx"
             RETRIES_5XX=$((RETRIES_5XX + 1))
         elif grep -qiE "timeout|timed out|ETIMEDOUT" "$output_file" 2>/dev/null; then
@@ -413,6 +415,114 @@ run_test() {
     head -5 "$output_file" 2>/dev/null || echo "(no output)"
     echo "  ---"
     return 0  # Always return success to continue test execution
+}
+
+# Record a test as SKIPPED (not applicable). Reported as <skipped/> in JUnit;
+# never counted as a pass.
+skip_test() {
+    local test_name="$1"
+    local reason="$2"
+    echo "Test: $test_name... SKIP ($reason)"
+    TOTAL_TESTS=$((TOTAL_TESTS + 1))
+    SKIPPED=$((SKIPPED + 1))
+    TEST_RESULTS["$test_name"]="skip"
+    TEST_SKIP_REASONS["$test_name"]="$reason"
+}
+
+# Output signatures of a broken SDK run (syntax/load/compile/runtime errors,
+# argv limits, API errors). Any of these fails exec_sdk_inception even if a
+# usage banner also appears.
+INCEPTION_ERROR_PATTERN='SyntaxError|Argument list too long|not package main|Traceback \(most recent|NameError|LoadError|compilation failed|[Ee]rror:|panic:|Unhandled exception|uncaught|can.t find package|cannot find|HTTP [45][0-9][0-9]'
+
+# Run the SDK file inside unsandbox with no arguments (the /execute API takes
+# no argv). A CLI given no arguments prints its usage banner and, by
+# convention, may exit 0, 1, or 2 (argparse uses 2). Exit status alone cannot
+# tell "printed usage" from "crashed", so we check the output:
+#   PASS: exit 0-2 AND usage/help text present AND no error signature.
+#   Anything else (exit >2, error signature, no banner) is retried on
+#   transient API errors and otherwise FAILS.
+run_inception_test() {
+    local test_name="$1"
+    local test_cmd="$2"
+    local output_file="$RESULTS_DIR/${test_name}.txt"
+    local max_retries=10
+    local retry_delay=2
+    local attempt=0
+    local rc
+
+    echo -n "Test: $test_name... "
+    TOTAL_TESTS=$((TOTAL_TESTS + 1))
+
+    while :; do
+        eval "$test_cmd" > "$output_file" 2>&1
+        rc=$?
+        if ! grep -qE "$INCEPTION_ERROR_PATTERN" "$output_file"; then
+            if { [ "$rc" -eq 0 ] && grep -qiE "usage|help|unsandbox|version" "$output_file"; } || \
+               { [ "$rc" -ge 1 ] && [ "$rc" -le 2 ] && grep -qiE "usage" "$output_file"; }; then
+                TEST_RESULTS["$test_name"]="pass"
+                [ $attempt -gt 0 ] && TEST_RETRIES["$test_name"]=$attempt
+                if [ "$rc" -eq 0 ]; then echo -n "PASS"; else echo -n "PASS (usage banner, exit $rc)"; fi
+                [ $attempt -gt 0 ] && echo " (after $attempt retries)" || echo ""
+                return 0
+            fi
+        fi
+
+        local error_type=""
+        if grep -qiE "HTTP 429|concurrency_limit|too many.*concurrent|rate.limit" "$output_file"; then
+            error_type="429"; RETRIES_429=$((RETRIES_429 + 1))
+        elif grep -qiE "HTTP 5[0-9][0-9]|bad gateway|service unavailable|gateway timeout|no execution capacity" "$output_file"; then
+            error_type="5xx"; RETRIES_5XX=$((RETRIES_5XX + 1))
+        elif grep -qiE "timed out|ETIMEDOUT|Operation timed out" "$output_file"; then
+            error_type="timeout"; RETRIES_TIMEOUT=$((RETRIES_TIMEOUT + 1))
+        elif grep -qiE "connection refused|connection reset|ECONNREFUSED|request failed" "$output_file"; then
+            error_type="connection"; RETRIES_CONN=$((RETRIES_CONN + 1))
+        fi
+        if [ -z "$error_type" ]; then
+            break  # Deterministic SDK result: retrying won't change it
+        fi
+        attempt=$((attempt + 1))
+        TOTAL_RETRIES=$((TOTAL_RETRIES + 1))
+        [ $attempt -ge $max_retries ] && break
+        echo -n "($error_type retry $attempt/$max_retries)... "
+        backoff_sleep "$retry_delay" "$output_file"
+        retry_delay=$(next_delay "$retry_delay")
+    done
+
+    TEST_RESULTS["$test_name"]="fail"
+    [ $attempt -gt 0 ] && TEST_RETRIES["$test_name"]=$attempt
+    FAILURES=$((FAILURES + 1))
+    if [ $attempt -gt 0 ]; then
+        echo "FAIL (exit $rc, after $attempt retries)"
+    else
+        echo "FAIL (exit $rc)"
+    fi
+    echo "  --- Failure output ($test_name) ---"
+    grep -E "$INCEPTION_ERROR_PATTERN" "$output_file" 2>/dev/null | head -5 || true
+    echo "  --- First 5 lines ---"
+    head -5 "$output_file" 2>/dev/null || echo "(no output)"
+    echo "  ---"
+    return 0
+}
+
+# File to execute for exec_sdk_inception. Go's SDK is a library (package un)
+# whose CLI entry point is CliMain(); the Go Makefile builds a throwaway main
+# around it. Do the same here: the real SDK source, unmodified apart from the
+# package clause, plus a one-line main. Every other SDK runs as-is.
+get_inception_file() {
+    case "$1" in
+        go)
+            local wrapped="$RESULTS_DIR/inception/un.go"
+            if grep -q '^package un$' "$SDK_FILE" && grep -q '^func CliMain()' "$SDK_FILE"; then
+                mkdir -p "$RESULTS_DIR/inception"
+                sed '0,/^package un$/s//package main/' "$SDK_FILE" > "$wrapped"
+                printf '\nfunc main() { CliMain() }\n' >> "$wrapped"
+                echo "$wrapped"
+            else
+                echo "$SDK_FILE"  # Layout changed: run as-is and let it fail loudly
+            fi
+            ;;
+        *) echo "$SDK_FILE" ;;
+    esac
 }
 
 echo "Running functional tests (mode: $MODE)..."
@@ -645,16 +755,31 @@ else
 # ============================================================================
 echo "--- Execute Endpoint ---"
 
-# Test 1.1: Basic code execution
-run_test "exec_basic" \
-    "build/un -s '$LANG' '$HELLO_CODE'" \
-    "test-ok"
+# Test 1.1: Basic code execution (runtime test: runs for every API language)
+if [ -z "$HELLO_CODE" ]; then
+    echo "Test: exec_basic... FAIL (no HELLO_CODE snippet for $LANG in get_hello_code)"
+    TOTAL_TESTS=$((TOTAL_TESTS + 1))
+    FAILURES=$((FAILURES + 1))
+    TEST_RESULTS["exec_basic"]="fail"
+else
+    # Pass the snippet via a variable reference, not interpolated into the
+    # eval string, so quotes inside snippets (e.g. Fortran's print *, "x")
+    # survive intact.
+    run_test "exec_basic" \
+        'build/un -s "$LANG" "$HELLO_CODE"' \
+        "test-ok"
+fi
 
 # Test 1.5: Execute SDK file in sandbox (inception)
-# Runs the SDK file inside unsandbox - must exit 0 and print genuine usage/help output
-run_test "exec_sdk_inception" \
-    "build/un -n semitrusted '$SDK_FILE'" \
-    "usage|help|unsandbox|version"
+# Runs the SDK file inside unsandbox with no args; must print a clean usage
+# banner with no error signature (see run_inception_test).
+if [ "$SDK_PRESENT" = true ]; then
+    INCEPTION_FILE=$(get_inception_file "$LANG")
+    run_inception_test "exec_sdk_inception" \
+        "build/un -n semitrusted '$INCEPTION_FILE'"
+else
+    skip_test "exec_sdk_inception" "no SDK in clients/ for $LANG"
+fi
 
 echo ""
 
@@ -663,10 +788,11 @@ echo ""
 # ============================================================================
 echo "--- Languages Endpoint ---"
 
-# Test 2.2: Verify our language is in the list
+# Test 2.2: Verify our language is in the list. Anchored to a whole line:
+# unanchored, "c", "d", "r", "v", "go" matched any language containing them.
 run_test "languages_contains_$LANG" \
     "build/un languages" \
-    "$LANG"
+    "^${LANG}[[:space:]]*\$"
 
 echo ""
 
@@ -676,9 +802,13 @@ echo ""
 echo "--- SDK Inception ($LANG) ---"
 
 # Test 8.1: SDK file exists and is readable
-run_test "sdk_exists" \
-    "test -f '$SDK_FILE' && wc -l < '$SDK_FILE'" \
-    "[0-9]+"
+if [ "$SDK_PRESENT" = true ]; then
+    run_test "sdk_exists" \
+        "test -f '$SDK_FILE' && wc -l < '$SDK_FILE'" \
+        "[0-9]+"
+else
+    skip_test "sdk_exists" "no SDK in clients/ for $LANG"
+fi
 
 echo ""
 
@@ -698,7 +828,7 @@ if [ -n "$QR_FILE" ] && [ -f "$QR_FILE" ]; then
         "build/un '$QR_FILE'" \
         "QR:unsandbox-qr-ok:ROWS:[0-9]+"
 else
-    echo "SKIP: No QR test file for $LANG"
+    skip_test "qr_generate" "no QR test file for $LANG"
 fi
 
 echo ""
@@ -711,7 +841,7 @@ fi
 END_TIME=$(date +%s.%N)
 DURATION=$(echo "$END_TIME - $START_TIME" | bc 2>/dev/null || echo "0")
 
-PASSED=$((TOTAL_TESTS - FAILURES))
+PASSED=$((TOTAL_TESTS - FAILURES - SKIPPED))
 if [ "$FAILURES" -eq 0 ]; then
     STATUS="PASS"
 else
@@ -719,7 +849,7 @@ else
 fi
 
 echo "============================================"
-echo "=== Result: $STATUS ($PASSED/$TOTAL_TESTS passed, ${DURATION}s) ==="
+echo "=== Result: $STATUS ($PASSED/$TOTAL_TESTS passed, $SKIPPED skipped, ${DURATION}s) ==="
 echo "============================================"
 
 # ============================================================================
@@ -755,7 +885,8 @@ cat > "$RESULTS_DIR/api-health.json" << EOF
   "tests": {
     "total": $TOTAL_TESTS,
     "passed": $PASSED,
-    "failed": $FAILURES
+    "failed": $FAILURES,
+    "skipped": $SKIPPED
   },
   "retries": {
     "total": $TOTAL_RETRIES,
@@ -775,7 +906,7 @@ echo ""
 cat > "$RESULTS_DIR/test-results.xml" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
-  <testsuite name="Functional Test - $LANG" tests="$TOTAL_TESTS" failures="$FAILURES" time="$DURATION">
+  <testsuite name="Functional Test - $LANG" tests="$TOTAL_TESTS" failures="$FAILURES" skipped="$SKIPPED" time="$DURATION">
 EOF
 
 for test_name in "${!TEST_RESULTS[@]}"; do
@@ -785,6 +916,8 @@ for test_name in "${!TEST_RESULTS[@]}"; do
 EOF
     if [ "$result" = "pass" ]; then
         echo "      <system-out>Test passed</system-out>" >> "$RESULTS_DIR/test-results.xml"
+    elif [ "$result" = "skip" ]; then
+        echo "      <skipped message=\"${TEST_SKIP_REASONS[$test_name]}\"/>" >> "$RESULTS_DIR/test-results.xml"
     else
         echo "      <failure message=\"Test failed\">See ${test_name}.txt for details</failure>" >> "$RESULTS_DIR/test-results.xml"
     fi
