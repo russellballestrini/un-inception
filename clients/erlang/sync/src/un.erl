@@ -827,8 +827,8 @@ api_patch(Endpoint, Json, Opts) ->
 
 api_put_text(Endpoint, Body, Opts) ->
     Result = signed_curl(get_api_keys_from_opts(Opts), "PUT", Endpoint, Body,
-                         #{content_type => "text/plain", curl_args => " -o /dev/null -w '%{http_code}'"}),
-    case string:to_integer(string:trim(Result)) of
+                         #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'"}),
+    case string:to_integer(string:trim(lists:last(string:split(Result, "\n", all)))) of
         {StatusCode, _} when is_integer(StatusCode) -> StatusCode >= 200 andalso StatusCode < 300;
         _ -> false
     end.
@@ -908,7 +908,21 @@ main(RawArgs) ->
         undefined -> ok;
         Os -> erlang:put(target_os, Os)
     end,
-    dispatch(Args2).
+    try
+        dispatch(Args2)
+    catch
+        error:{unsandbox_api_error, #{status := St, message := Msg, url := Url, retry_after := Retry}} ->
+            io:format(standard_error, "Error: ~ts~n", [Msg]),
+            case Url of
+                undefined -> ok;
+                _ -> io:format(standard_error, "Top up credit: ~ts~n", [Url])
+            end,
+            case {St, Retry} of
+                {429, R} when is_integer(R) -> io:format(standard_error, "Retry after ~bs~n", [R]);
+                _ -> ok
+            end,
+            halt(1)
+    end.
 
 dispatch([]) ->
     io:format("Usage: un.erl [--account N] [options] <source_file>~n"),
@@ -1655,7 +1669,9 @@ key_validate_post(PublicKey, SecretKey) ->
     case lists:reverse(string:split(Output, "\n", all)) of
         [StatusStr | BodyRev] ->
             Code = try list_to_integer(string:trim(StatusStr)) catch _:_ -> 0 end,
-            {Code, string:join(lists:reverse(BodyRev), "\n")};
+            Resp = string:join(lists:reverse(BodyRev), "\n"),
+            raise_if_limited(Code, Resp, []),
+            {Code, Resp};
         _ -> {0, Output}
     end.
 
@@ -1962,7 +1978,9 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
     case lists:reverse(string:split(Output, "\n", all)) of
         [StatusStr | BodyRev] ->
             Code = try list_to_integer(string:trim(StatusStr)) catch _:_ -> 0 end,
-            {Code, string:join(lists:reverse(BodyRev), "\n")};
+            Resp = string:join(lists:reverse(BodyRev), "\n"),
+            raise_if_limited(Code, Resp, []),
+            {Code, Resp};
         _ -> {0, Output}
     end.
 
@@ -2127,14 +2145,83 @@ signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body, Opts) ->
         undefined -> "";
         _ -> " --data-binary @" ++ sh_quote(BodyFile)
     end,
-    Cmd = "curl -s -X " ++ Method ++ maps:get(curl_args, Opts, "") ++
+    DumpFile = private_temp_file("resp", ""),
+    Cmd = "curl -s -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
           " -H @" ++ sh_quote(HdrFile) ++ BodyArgs ++ " " ++ sh_quote(?API_BASE ++ Endpoint),
     try
-        os:cmd(Cmd)
+        Output = os:cmd(Cmd),
+        {Status, RespHeaders} = last_response_head(file:read_file(DumpFile)),
+        raise_if_limited(Status, Output, RespHeaders),
+        Output
     after
         file:delete(HdrFile),
+        file:delete(DumpFile),
         BodyFile =/= undefined andalso file:delete(BodyFile)
     end.
+
+%% Status and headers (lowercased names) of our final response in a curl -D
+%% dump; earlier blocks (100 Continue) are discarded.
+last_response_head({ok, Bin}) ->
+    Lines = string:split(binary_to_list(Bin), "\n", all),
+    lists:foldl(fun(Line0, {Status, Hdrs}) ->
+        Line = string:trim(Line0),
+        case re:run(Line, "^HTTP/\\S+\\s+([0-9]{3})", [{capture, [1], list}]) of
+            {match, [Code]} -> {list_to_integer(Code), []};
+            nomatch ->
+                case string:split(Line, ":") of
+                    [K, V] -> {Status, [{string:lowercase(string:trim(K)), string:trim(V)} | Hdrs]};
+                    _ -> {Status, Hdrs}
+                end
+        end
+    end, {0, []}, Lines);
+last_response_head(_) ->
+    {0, []}.
+
+%% HTTP 402 / 429 never pass as success: raise
+%% {unsandbox_api_error, #{status, message, url, retry_after, body}} carrying
+%% our API message, top-up URL, and Retry-After seconds (429 only).
+raise_if_limited(Status, Body, Headers) when Status == 402; Status == 429 ->
+    Data = case catch jdec(Body) of
+        {M, _} when is_map(M) -> M;
+        _ -> #{}
+    end,
+    Present = fun(V) ->
+        is_list(V) andalso V =/= [] andalso io_lib:printable_unicode_list(V)
+            andalso string:trim(V) =/= ""
+    end,
+    First = fun(Vs) ->
+        case [X || X <- Vs, Present(X)] of
+            [H | _] -> H;
+            [] -> undefined
+        end
+    end,
+    Msg = case First([maps:get("message", Data, undefined), maps:get("error", Data, undefined)]) of
+        undefined -> "HTTP " ++ integer_to_list(Status);
+        Found -> Found
+    end,
+    Fund = case maps:get("fund", Data, undefined) of
+        F when is_map(F) -> F;
+        _ -> #{}
+    end,
+    Url = First([maps:get("buy_credit_url", Data, undefined),
+                 maps:get("card_url", Fund, undefined),
+                 maps:get("topup_url", Data, undefined)]),
+    Retry = case Status of
+        429 ->
+            case string:to_integer(proplists:get_value("retry-after", Headers, "")) of
+                {N, []} when is_integer(N), N >= 0 -> N;
+                _ ->
+                    case maps:get("retry_after_s", Data, undefined) of
+                        S when is_number(S) -> ceil(S);
+                        _ -> undefined
+                    end
+            end;
+        _ -> undefined
+    end,
+    erlang:error({unsandbox_api_error, #{status => Status, message => Msg, url => Url,
+                                         retry_after => Retry, body => Body}});
+raise_if_limited(_Status, _Body, _Headers) ->
+    ok.
 
 %% ============================================================================
 %% paas logs CLI (mirrors the C client)
@@ -2280,39 +2367,71 @@ private_temp_file(Kind, Data) ->
 sh_quote(S) ->
     "'" ++ lists:flatten(string:replace(S, "'", "'\\''", all)) ++ "'".
 
-ext_to_lang(".hs") -> {ok, "haskell"};
-ext_to_lang(".ml") -> {ok, "ocaml"};
-ext_to_lang(".clj") -> {ok, "clojure"};
-ext_to_lang(".scm") -> {ok, "scheme"};
-ext_to_lang(".lisp") -> {ok, "commonlisp"};
-ext_to_lang(".erl") -> {ok, "erlang"};
-ext_to_lang(".ex") -> {ok, "elixir"};
-ext_to_lang(".exs") -> {ok, "elixir"};
 ext_to_lang(".py") -> {ok, "python"};
 ext_to_lang(".js") -> {ok, "javascript"};
+ext_to_lang(".mjs") -> {ok, "javascript"};
+ext_to_lang(".cjs") -> {ok, "javascript"};
 ext_to_lang(".ts") -> {ok, "typescript"};
 ext_to_lang(".rb") -> {ok, "ruby"};
+ext_to_lang(".php") -> {ok, "php"};
+ext_to_lang(".pl") -> {ok, "perl"};
+ext_to_lang(".pm") -> {ok, "perl"};
+ext_to_lang(".raku") -> {ok, "raku"};
+ext_to_lang(".rakumod") -> {ok, "raku"};
+ext_to_lang(".p6") -> {ok, "raku"};
+ext_to_lang(".pl6") -> {ok, "raku"};
+ext_to_lang(".sh") -> {ok, "bash"};
+ext_to_lang(".bash") -> {ok, "bash"};
+ext_to_lang(".r") -> {ok, "r"};
+ext_to_lang(".R") -> {ok, "r"};
+ext_to_lang(".lua") -> {ok, "lua"};
 ext_to_lang(".go") -> {ok, "go"};
 ext_to_lang(".rs") -> {ok, "rust"};
 ext_to_lang(".c") -> {ok, "c"};
 ext_to_lang(".cpp") -> {ok, "cpp"};
 ext_to_lang(".cc") -> {ok, "cpp"};
+ext_to_lang(".cxx") -> {ok, "cpp"};
 ext_to_lang(".java") -> {ok, "java"};
 ext_to_lang(".kt") -> {ok, "kotlin"};
+ext_to_lang(".kts") -> {ok, "kotlin"};
+ext_to_lang(".m") -> {ok, "objc"};
 ext_to_lang(".cs") -> {ok, "csharp"};
 ext_to_lang(".fs") -> {ok, "fsharp"};
+ext_to_lang(".fsx") -> {ok, "fsharp"};
+ext_to_lang(".hs") -> {ok, "haskell"};
+ext_to_lang(".ml") -> {ok, "ocaml"};
+ext_to_lang(".clj") -> {ok, "clojure"};
+ext_to_lang(".scm") -> {ok, "scheme"};
+ext_to_lang(".ss") -> {ok, "scheme"};
+ext_to_lang(".erl") -> {ok, "erlang"};
+ext_to_lang(".ex") -> {ok, "elixir"};
+ext_to_lang(".exs") -> {ok, "elixir"};
 ext_to_lang(".jl") -> {ok, "julia"};
-ext_to_lang(".r") -> {ok, "r"};
-ext_to_lang(".cr") -> {ok, "crystal"};
 ext_to_lang(".d") -> {ok, "d"};
 ext_to_lang(".nim") -> {ok, "nim"};
 ext_to_lang(".zig") -> {ok, "zig"};
 ext_to_lang(".v") -> {ok, "v"};
+ext_to_lang(".cr") -> {ok, "crystal"};
 ext_to_lang(".dart") -> {ok, "dart"};
-ext_to_lang(".sh") -> {ok, "bash"};
-ext_to_lang(".pl") -> {ok, "perl"};
-ext_to_lang(".lua") -> {ok, "lua"};
-ext_to_lang(".php") -> {ok, "php"};
+ext_to_lang(".groovy") -> {ok, "groovy"};
+ext_to_lang(".f") -> {ok, "fortran"};
+ext_to_lang(".f90") -> {ok, "fortran"};
+ext_to_lang(".f95") -> {ok, "fortran"};
+ext_to_lang(".f03") -> {ok, "fortran"};
+ext_to_lang(".f08") -> {ok, "fortran"};
+ext_to_lang(".lisp") -> {ok, "commonlisp"};
+ext_to_lang(".cl") -> {ok, "commonlisp"};
+ext_to_lang(".lsp") -> {ok, "lumbda"};
+ext_to_lang(".cob") -> {ok, "cobol"};
+ext_to_lang(".cbl") -> {ok, "cobol"};
+ext_to_lang(".tcl") -> {ok, "tcl"};
+ext_to_lang(".awk") -> {ok, "awk"};
+ext_to_lang(".pro") -> {ok, "prolog"};
+ext_to_lang(".p") -> {ok, "prolog"};
+ext_to_lang(".4th") -> {ok, "forth"};
+ext_to_lang(".forth") -> {ok, "forth"};
+ext_to_lang(".fth") -> {ok, "forth"};
+ext_to_lang(".ps1") -> {ok, "powershell"};
 ext_to_lang(Ext) -> {error, Ext}.
 
 escape_json(Str) ->

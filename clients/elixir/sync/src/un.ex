@@ -32,6 +32,15 @@
 # Uses curl for HTTP (no external dependencies)
 
 defmodule Un do
+  defmodule APIError do
+    @moduledoc """
+    Raised when our API answers HTTP 402 (payment / credit required) or
+    429 (rate limited). `url` is a top-up link when our API supplies one;
+    `retry_after` is seconds to wait (429 only) when known.
+    """
+    defexception [:status, :message, :url, :retry_after, :body]
+  end
+
   @moduledoc """
   unsandbox.com Elixir SDK - Full API with execution, sessions, services, snapshots, and images.
 
@@ -141,18 +150,23 @@ defmodule Un do
   }
 
   @ext_map %{
-    ".ex" => "elixir", ".exs" => "elixir", ".erl" => "erlang",
-    ".py" => "python", ".js" => "javascript", ".ts" => "typescript",
-    ".rb" => "ruby", ".go" => "go", ".rs" => "rust", ".c" => "c",
-    ".cpp" => "cpp", ".cc" => "cpp", ".java" => "java", ".kt" => "kotlin",
-    ".cs" => "csharp", ".fs" => "fsharp", ".hs" => "haskell",
-    ".ml" => "ocaml", ".clj" => "clojure", ".scm" => "scheme",
-    ".lisp" => "commonlisp", ".jl" => "julia", ".r" => "r",
-    ".cr" => "crystal", ".d" => "d", ".nim" => "nim", ".zig" => "zig",
-    ".v" => "v", ".dart" => "dart", ".groovy" => "groovy", ".scala" => "scala",
-    ".sh" => "bash", ".pl" => "perl", ".lua" => "lua", ".php" => "php",
-    ".f90" => "fortran", ".cob" => "cobol", ".pro" => "prolog",
-    ".forth" => "forth", ".tcl" => "tcl", ".raku" => "raku"
+    ".py" => "python", ".js" => "javascript", ".mjs" => "javascript", ".cjs" => "javascript",
+    ".ts" => "typescript", ".rb" => "ruby", ".php" => "php", ".pl" => "perl",
+    ".pm" => "perl", ".raku" => "raku", ".rakumod" => "raku", ".p6" => "raku",
+    ".pl6" => "raku", ".sh" => "bash", ".bash" => "bash", ".r" => "r",
+    ".R" => "r", ".lua" => "lua", ".go" => "go", ".rs" => "rust",
+    ".c" => "c", ".cpp" => "cpp", ".cc" => "cpp", ".cxx" => "cpp",
+    ".java" => "java", ".kt" => "kotlin", ".kts" => "kotlin", ".m" => "objc",
+    ".cs" => "csharp", ".fs" => "fsharp", ".fsx" => "fsharp", ".hs" => "haskell",
+    ".ml" => "ocaml", ".clj" => "clojure", ".scm" => "scheme", ".ss" => "scheme",
+    ".erl" => "erlang", ".ex" => "elixir", ".exs" => "elixir", ".jl" => "julia",
+    ".d" => "d", ".nim" => "nim", ".zig" => "zig", ".v" => "v",
+    ".cr" => "crystal", ".dart" => "dart", ".groovy" => "groovy", ".f" => "fortran",
+    ".f90" => "fortran", ".f95" => "fortran", ".f03" => "fortran", ".f08" => "fortran",
+    ".lisp" => "commonlisp", ".cl" => "commonlisp", ".lsp" => "lumbda", ".cob" => "cobol",
+    ".cbl" => "cobol", ".tcl" => "tcl", ".awk" => "awk", ".pro" => "prolog",
+    ".p" => "prolog", ".4th" => "forth", ".forth" => "forth", ".fth" => "forth",
+    ".ps1" => "powershell"
   }
 
   # ============================================================================
@@ -1297,10 +1311,10 @@ defmodule Un do
     output =
       signed_curl(get_api_keys_from_opts(opts), "PUT", endpoint, body,
         content_type: "text/plain",
-        curl_args: ["-o", "/dev/null", "-w", "%{http_code}"]
+        curl_args: ["-w", "\n%{http_code}"]
       )
 
-    case Integer.parse(String.trim(output)) do
+    case Integer.parse(String.trim(List.last(String.split(output, "\n")))) do
       {status_code, _} -> status_code >= 200 and status_code < 300
       :error -> false
     end
@@ -1387,6 +1401,12 @@ defmodule Un do
       Process.put(:target_os, target_os)
     end
     dispatch(args)
+  rescue
+    e in APIError ->
+      IO.puts(:stderr, "Error: #{e.message}")
+      if e.url, do: IO.puts(:stderr, "Top up credit: #{e.url}")
+      if e.status == 429 and e.retry_after, do: IO.puts(:stderr, "Retry after #{e.retry_after}s")
+      System.halt(1)
   end
 
   defp dispatch([]), do: print_usage()
@@ -2157,7 +2177,9 @@ defmodule Un do
 
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
-    {code, Enum.join(body_lines, "\n")}
+    resp = Enum.join(body_lines, "\n")
+    raise_if_limited(code, resp, [])
+    {code, resp}
   end
 
   defp json_int(json_str, key) do
@@ -2474,7 +2496,9 @@ defmodule Un do
 
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
-    {code, Enum.join(body_lines, "\n")}
+    resp = Enum.join(body_lines, "\n")
+    raise_if_limited(code, resp, [])
+    {code, resp}
   end
 
   defp rotate_fail(code, resp) do
@@ -2651,22 +2675,80 @@ defmodule Un do
 
     hdr_file = private_temp_file("hdr", Enum.join(header_lines, "\n") <> "\n")
     body_file = if body, do: private_temp_file("body", body)
+    dump_file = private_temp_file("resp", "")
 
     try do
       args =
-        ["-s", "-X", method] ++
+        ["-s", "-X", method, "-D", dump_file] ++
           Keyword.get(opts, :curl_args, []) ++
           ["-H", "@#{hdr_file}"] ++
           if(body_file, do: ["--data-binary", "@#{body_file}"], else: []) ++
           ["#{api_base()}#{endpoint}"]
 
       {output, _exit} = System.cmd("curl", args, stderr_to_stdout: true)
+      {status, resp_headers} = last_response_head(File.read(dump_file))
+      raise_if_limited(status, output, resp_headers)
       output
     after
       File.rm(hdr_file)
+      File.rm(dump_file)
       if body_file, do: File.rm(body_file)
     end
   end
+
+  # Status and headers (lowercased names) of our final response in a curl -D
+  # dump; earlier blocks (100 Continue) are discarded.
+  defp last_response_head({:ok, dump}) do
+    dump
+    |> String.split(~r/\r?\n/)
+    |> Enum.reduce({0, []}, fn line, {status, hdrs} ->
+      case Regex.run(~r/^HTTP\/\S+\s+(\d{3})/, line) do
+        [_, code] ->
+          {String.to_integer(code), []}
+
+        _ ->
+          case String.split(line, ":", parts: 2) do
+            [k, v] -> {status, [{String.downcase(String.trim(k)), String.trim(v)} | hdrs]}
+            _ -> {status, hdrs}
+          end
+      end
+    end)
+  end
+
+  defp last_response_head(_), do: {0, []}
+
+  # HTTP 402 / 429 never pass as success: raise Un.APIError carrying our API
+  # message, top-up URL, and Retry-After seconds (429).
+  defp raise_if_limited(status, body, headers) when status in [402, 429] do
+    data =
+      case (try do mini_json(body) rescue _ -> nil end) do
+        %{} = m -> m
+        _ -> %{}
+      end
+
+    present? = fn v -> is_binary(v) and String.trim(v) != "" end
+    msg = Enum.find([data["message"], data["error"]], present?) || "HTTP #{status}"
+    fund = if is_map(data["fund"]), do: data["fund"], else: %{}
+    url = Enum.find([data["buy_credit_url"], fund["card_url"], data["topup_url"]], present?)
+
+    retry =
+      if status == 429 do
+        header =
+          case List.keyfind(headers, "retry-after", 0) do
+            {_, v} -> v
+            nil -> nil
+          end
+
+        case header && Integer.parse(header) do
+          {n, ""} when n >= 0 -> n
+          _ -> if is_number(data["retry_after_s"]), do: ceil(data["retry_after_s"]), else: nil
+        end
+      end
+
+    raise APIError, status: status, message: msg, url: url, retry_after: retry, body: body
+  end
+
+  defp raise_if_limited(_status, _body, _headers), do: :ok
 
   # A fresh file only this user can read: unguessable name, created exclusively
   # (never follows a planted symlink), mode 0600 before any content lands.
@@ -2701,10 +2783,10 @@ defmodule Un do
     output =
       signed_curl(get_api_keys(), "PUT", endpoint, body,
         content_type: "text/plain",
-        curl_args: ["-o", "/dev/null", "-w", "%{http_code}"]
+        curl_args: ["-w", "\n%{http_code}"]
       )
 
-    case Integer.parse(String.trim(output)) do
+    case Integer.parse(String.trim(List.last(String.split(output, "\n")))) do
       {status_code, _} -> status_code >= 200 and status_code < 300
       :error -> false
     end

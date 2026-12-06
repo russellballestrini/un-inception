@@ -48,19 +48,23 @@ using SHA
 
 # Extension to language mapping
 const EXT_MAP = Dict(
-    ".jl" => "julia", ".r" => "r", ".cr" => "crystal",
-    ".f90" => "fortran", ".cob" => "cobol", ".pro" => "prolog",
-    ".forth" => "forth", ".4th" => "forth", ".py" => "python",
-    ".js" => "javascript", ".ts" => "typescript", ".rb" => "ruby",
-    ".php" => "php", ".pl" => "perl", ".lua" => "lua", ".sh" => "bash",
-    ".go" => "go", ".rs" => "rust", ".c" => "c", ".cpp" => "cpp",
-    ".cc" => "cpp", ".cxx" => "cpp", ".java" => "java", ".kt" => "kotlin",
-    ".cs" => "csharp", ".fs" => "fsharp", ".hs" => "haskell",
-    ".ml" => "ocaml", ".clj" => "clojure", ".scm" => "scheme",
-    ".lisp" => "commonlisp", ".erl" => "erlang", ".ex" => "elixir",
-    ".exs" => "elixir", ".d" => "d", ".nim" => "nim", ".zig" => "zig",
-    ".v" => "v", ".dart" => "dart", ".groovy" => "groovy",
-    ".scala" => "scala", ".tcl" => "tcl", ".raku" => "raku", ".m" => "objc"
+    ".py" => "python", ".js" => "javascript", ".mjs" => "javascript", ".cjs" => "javascript",
+    ".ts" => "typescript", ".rb" => "ruby", ".php" => "php", ".pl" => "perl",
+    ".pm" => "perl", ".raku" => "raku", ".rakumod" => "raku", ".p6" => "raku",
+    ".pl6" => "raku", ".sh" => "bash", ".bash" => "bash", ".r" => "r",
+    ".R" => "r", ".lua" => "lua", ".go" => "go", ".rs" => "rust",
+    ".c" => "c", ".cpp" => "cpp", ".cc" => "cpp", ".cxx" => "cpp",
+    ".java" => "java", ".kt" => "kotlin", ".kts" => "kotlin", ".m" => "objc",
+    ".cs" => "csharp", ".fs" => "fsharp", ".fsx" => "fsharp", ".hs" => "haskell",
+    ".ml" => "ocaml", ".clj" => "clojure", ".scm" => "scheme", ".ss" => "scheme",
+    ".erl" => "erlang", ".ex" => "elixir", ".exs" => "elixir", ".jl" => "julia",
+    ".d" => "d", ".nim" => "nim", ".zig" => "zig", ".v" => "v",
+    ".cr" => "crystal", ".dart" => "dart", ".groovy" => "groovy", ".f" => "fortran",
+    ".f90" => "fortran", ".f95" => "fortran", ".f03" => "fortran", ".f08" => "fortran",
+    ".lisp" => "commonlisp", ".cl" => "commonlisp", ".lsp" => "lumbda", ".cob" => "cobol",
+    ".cbl" => "cobol", ".tcl" => "tcl", ".awk" => "awk", ".pro" => "prolog",
+    ".p" => "prolog", ".4th" => "forth", ".forth" => "forth", ".fth" => "forth",
+    ".ps1" => "powershell"
 )
 
 # ANSI color codes
@@ -195,6 +199,75 @@ function compute_signature(secret_key::String, timestamp::Int64, method::String,
     return hmac_sha256_hex(secret_key, message)
 end
 
+"""
+    UnsandboxAPIError <: Exception
+
+Raised for HTTP 402 (credit / payment required) and 429 (rate limited).
+
+Fields: `status` (HTTP code), `message` (our API's human message),
+`url` (top-up link from `buy_credit_url` / `fund.card_url` / `topup_url`,
+or `nothing`), `retry_after` (seconds from `Retry-After` / `retry_after_s`
+on 429, or `nothing`).
+"""
+struct UnsandboxAPIError <: Exception
+    status::Int
+    message::String
+    url::Union{String,Nothing}
+    retry_after::Union{Int,Nothing}
+end
+
+function Base.showerror(io::IO, e::UnsandboxAPIError)
+    print(io, "UnsandboxAPIError: HTTP $(e.status): $(e.message)")
+    e.url !== nothing && print(io, " (top up credit: $(e.url))")
+    e.retry_after !== nothing && print(io, " (retry after $(e.retry_after)s)")
+end
+
+# True for statuses that surface as UnsandboxAPIError
+is_credit_or_rate_status(status::Integer) = status == 402 || status == 429
+
+function api_error_from_response(status::Integer, body::AbstractString, retry_after_header)::UnsandboxAPIError
+    data = try
+        d = JSON.parse(body)
+        d isa AbstractDict ? d : Dict{String,Any}()
+    catch
+        Dict{String,Any}()
+    end
+    nonempty(v) = v isa AbstractString && !isempty(strip(v))
+    msg = get(data, "message", nothing)
+    nonempty(msg) || (msg = get(data, "error", nothing))
+    msg = nonempty(msg) ? String(msg) : "HTTP $status"
+    fund = get(data, "fund", nothing)
+    fund isa AbstractDict || (fund = Dict{String,Any}())
+    url = nothing
+    for v in (get(data, "buy_credit_url", nothing), get(fund, "card_url", nothing), get(data, "topup_url", nothing))
+        if nonempty(v)
+            url = String(v)
+            break
+        end
+    end
+    retry_s = nothing
+    if status == 429
+        h = retry_after_header === nothing ? "" : strip(String(retry_after_header))
+        if occursin(r"^\d+$", h)
+            retry_s = parse(Int, h)
+        else
+            ra = get(data, "retry_after_s", nothing)
+            (ra isa Real && !(ra isa Bool)) && (retry_s = Int(ceil(ra)))
+        end
+    end
+    return UnsandboxAPIError(Int(status), msg, url, retry_s)
+end
+
+api_error_from_response(resp::HTTP.Response) =
+    api_error_from_response(resp.status, String(copy(resp.body)), HTTP.header(resp, "Retry-After", ""))
+
+# CLI rendering of a 402 / 429 failure on stderr
+function print_api_error(e::UnsandboxAPIError)
+    println(stderr, "Error: $(e.message)")
+    e.url !== nothing && println(stderr, "Top up credit: $(e.url)")
+    (e.status == 429 && e.retry_after !== nothing) && println(stderr, "Retry after $(e.retry_after)s")
+end
+
 function api_request(endpoint::String, public_key::String, secret_key::String; method="GET", data=nothing, sudo_otp=nothing, sudo_challenge=nothing)
     url = API_BASE * endpoint
 
@@ -223,11 +296,11 @@ function api_request(endpoint::String, public_key::String, secret_key::String; m
 
     try
         if method == "GET"
-            response = HTTP.get(url, headers, readtimeout=300)
+            response = HTTP.get(url, headers, redirect=false, readtimeout=300)
         elseif method == "POST"
-            response = HTTP.post(url, headers, body, readtimeout=300)
+            response = HTTP.post(url, headers, body, redirect=false, readtimeout=300)
         elseif method == "DELETE"
-            response = HTTP.delete(url, headers, body, readtimeout=300)
+            response = HTTP.delete(url, headers, body, redirect=false, readtimeout=300)
         else
             error("Unsupported method: $method")
         end
@@ -235,6 +308,7 @@ function api_request(endpoint::String, public_key::String, secret_key::String; m
         return JSON.parse(String(response.body))
     catch e
         if isa(e, HTTP.ExceptionRequest.StatusError)
+            is_credit_or_rate_status(e.status) && throw(api_error_from_response(e.response))
             error_body = String(e.response.body)
             if e.status == 401 && occursin("timestamp", lowercase(error_body))
                 println(stderr, "$(RED)Error: Request timestamp expired (must be within 5 minutes of server time)$(RESET)")
@@ -293,11 +367,11 @@ function api_request_with_sudo(endpoint::String, public_key::String, secret_key:
 
     try
         if method == "GET"
-            response = HTTP.get(url, headers, readtimeout=300, status_exception=false)
+            response = HTTP.get(url, headers, redirect=false, readtimeout=300, status_exception=false)
         elseif method == "POST"
-            response = HTTP.post(url, headers, body, readtimeout=300, status_exception=false)
+            response = HTTP.post(url, headers, body, redirect=false, readtimeout=300, status_exception=false)
         elseif method == "DELETE"
-            response = HTTP.delete(url, headers, body, readtimeout=300, status_exception=false)
+            response = HTTP.delete(url, headers, body, redirect=false, readtimeout=300, status_exception=false)
         else
             error("Unsupported method: $method")
         end
@@ -307,6 +381,11 @@ function api_request_with_sudo(endpoint::String, public_key::String, secret_key:
         # Handle 428 - sudo OTP required
         if response.status == 428
             return handle_sudo_challenge(endpoint, public_key, secret_key, method, data, response_body)
+        end
+
+        # 402 credit required / 429 rate limited: typed error with details
+        if is_credit_or_rate_status(response.status)
+            throw(api_error_from_response(response))
         end
 
         # Handle other errors
@@ -326,6 +405,7 @@ function api_request_with_sudo(endpoint::String, public_key::String, secret_key:
 
         return JSON.parse(response_body)
     catch e
+        e isa UnsandboxAPIError && rethrow()
         println(stderr, "$(RED)Error: Request failed: $e$(RESET)")
         exit(1)
     end
@@ -349,10 +429,11 @@ function api_request_patch(endpoint::String, public_key::String, secret_key::Str
     ]
 
     try
-        response = HTTP.request("PATCH", url, headers, body, readtimeout=300)
+        response = HTTP.request("PATCH", url, headers, body, redirect=false, readtimeout=300)
         return JSON.parse(String(response.body))
     catch e
         if isa(e, HTTP.ExceptionRequest.StatusError)
+            is_credit_or_rate_status(e.status) && throw(api_error_from_response(e.response))
             error_body = String(e.response.body)
             if e.status == 401 && occursin("timestamp", lowercase(error_body))
                 println(stderr, "$(RED)Error: Request timestamp expired (must be within 5 minutes of server time)$(RESET)")
@@ -384,9 +465,12 @@ function api_request_text(endpoint::String, public_key::String, secret_key::Stri
     ]
 
     try
-        response = HTTP.put(url, headers, body, readtimeout=300)
+        response = HTTP.put(url, headers, body, redirect=false, readtimeout=300)
         return response.status >= 200 && response.status < 300
     catch e
+        if e isa HTTP.ExceptionRequest.StatusError && is_credit_or_rate_status(e.status)
+            throw(api_error_from_response(e.response))
+        end
         return false
     end
 end
@@ -435,7 +519,8 @@ function service_env_delete(service_id::String, public_key::String, secret_key::
     try
         api_request("/services/$service_id/env", public_key, secret_key, method="DELETE")
         return true
-    catch
+    catch e
+        e isa UnsandboxAPIError && rethrow()
         return false
     end
 end
@@ -880,7 +965,7 @@ function validate_key(api_key::String, secret_key=nothing)
     headers = key_validate_headers(api_key, secret_key)
 
     response = try
-        HTTP.post(url, headers, "", readtimeout=300, status_exception=false, retry=false)
+        HTTP.post(url, headers, "", redirect=false, readtimeout=300, status_exception=false, retry=false)
     catch e
         println(stderr, "$(RED)Error: request to $url failed: $e$(RESET)")
         return 1
@@ -900,6 +985,10 @@ function validate_key(api_key::String, secret_key=nothing)
         reason = string(get(data, "error", "unauthorized"))
         state = reason in (":expired", "expired") ? "expired" :
                 reason in (":suspended", "suspended") ? "suspended" : "invalid"
+    elseif is_credit_or_rate_status(code)
+        # response.body was consumed by String() above; rebuild from parsed data
+        print_api_error(api_error_from_response(code, JSON.json(data), HTTP.header(response, "Retry-After", "")))
+        return 4
     else
         msg = get(data, "error", get(data, "message", nothing))
         println(stderr, "$(RED)Error: HTTP $code$(msg === nothing ? "" : " $msg")$(RESET)")
@@ -1087,7 +1176,7 @@ function cmd_key_rotate(args)
             push!(headers, "X-Sudo-OTP" => otp)
             push!(headers, "X-Sudo-Challenge" => something(challenge, ""))
         end
-        return HTTP.post(API_BASE * path, headers, body; readtimeout=120, status_exception=false)
+        return HTTP.post(API_BASE * path, headers, body; redirect=false, readtimeout=120, status_exception=false)
     end
 
     function parse_body(resp)
@@ -1108,6 +1197,10 @@ function cmd_key_rotate(args)
         if resp.status == 401
             println(stderr, "Error: authentication failed")
             exit(3)
+        end
+        if is_credit_or_rate_status(resp.status)
+            print_api_error(api_error_from_response(resp))
+            exit(4)
         end
         msg = something(get(data, "message", nothing), get(data, "error", nothing), "HTTP $(resp.status)")
         println(stderr, "Error: $msg")
@@ -2961,9 +3054,13 @@ function paas_logs_fetch(public_key::String, secret_key, source::String, lines::
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
     local resp
     try
-        resp = HTTP.get(url, logs_headers(public_key, secret_key, path); status_exception=false, retry=false)
+        resp = HTTP.get(url, logs_headers(public_key, secret_key, path); status_exception=false, retry=false, redirect=false)
     catch e
         println(stderr, "Error: Network error fetching logs: $(sprint(showerror, e))")
+        return 1
+    end
+    if is_credit_or_rate_status(resp.status)
+        print_api_error(api_error_from_response(resp))
         return 1
     end
     body = String(resp.body)
@@ -3011,7 +3108,7 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
         code = 0
         try
             HTTP.open("GET", url, vcat(logs_headers(public_key, secret_key, path), ["Accept" => "text/event-stream"]);
-                      status_exception=false, retry=false) do http
+                      status_exception=false, retry=false, redirect=false) do http
                 r = HTTP.startread(http)
                 code = r.status
                 if code == 200
@@ -3141,7 +3238,10 @@ function logs_fetch(source::String;
     end
     path = "/logs/$source"
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
-    resp = HTTP.get(url, logs_headers(pk, sk, path); status_exception=false, retry=false)
+    resp = HTTP.get(url, logs_headers(pk, sk, path); status_exception=false, retry=false, redirect=false)
+    if is_credit_or_rate_status(resp.status)
+        throw(api_error_from_response(resp))
+    end
     if resp.status != 200
         set_last_error("HTTP $(resp.status)$(logs_error_text(String(resp.body)))")
         return ""
@@ -3177,7 +3277,7 @@ function validate_keys(;
     ]
 
     try
-        response = HTTP.post(url, headers, body, readtimeout=30)
+        response = HTTP.post(url, headers, body, redirect=false, readtimeout=30)
         return JSON.parse(String(response.body))
     catch e
         return Dict("valid" => false, "error" => string(e))
@@ -3191,7 +3291,7 @@ Check if the API is healthy.
 """
 function health_check()
     try
-        response = HTTP.get("$API_BASE/health", readtimeout=10)
+        response = HTTP.get("$API_BASE/health", redirect=false, readtimeout=10)
         return response.status == 200
     catch
         return false
@@ -3239,5 +3339,11 @@ end
 
 # Run the CLI only when executed as a script, not when included as a library
 if abspath(PROGRAM_FILE) == @__FILE__
-    main()
+    try
+        main()
+    catch e
+        e isa UnsandboxAPIError || rethrow()
+        print_api_error(e)
+        exit(1)
+    end
 end

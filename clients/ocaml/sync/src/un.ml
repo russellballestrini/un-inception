@@ -170,19 +170,28 @@ type language_info = {
 (** Extension to language mapping *)
 let ext_to_lang ext =
   match ext with
-  | ".hs" -> Some "haskell" | ".ml" -> Some "ocaml" | ".clj" -> Some "clojure"
-  | ".scm" -> Some "scheme" | ".lisp" -> Some "commonlisp" | ".erl" -> Some "erlang"
-  | ".ex" -> Some "elixir" | ".exs" -> Some "elixir" | ".py" -> Some "python"
-  | ".js" -> Some "javascript" | ".ts" -> Some "typescript" | ".rb" -> Some "ruby"
+  | ".py" -> Some "python" | ".js" -> Some "javascript" | ".mjs" -> Some "javascript"
+  | ".cjs" -> Some "javascript" | ".ts" -> Some "typescript" | ".rb" -> Some "ruby"
+  | ".php" -> Some "php" | ".pl" -> Some "perl" | ".pm" -> Some "perl"
+  | ".raku" -> Some "raku" | ".rakumod" -> Some "raku" | ".p6" -> Some "raku"
+  | ".pl6" -> Some "raku" | ".sh" -> Some "bash" | ".bash" -> Some "bash"
+  | ".r" -> Some "r" | ".R" -> Some "r" | ".lua" -> Some "lua"
   | ".go" -> Some "go" | ".rs" -> Some "rust" | ".c" -> Some "c"
   | ".cpp" -> Some "cpp" | ".cc" -> Some "cpp" | ".cxx" -> Some "cpp"
-  | ".java" -> Some "java" | ".kt" -> Some "kotlin" | ".cs" -> Some "csharp"
-  | ".fs" -> Some "fsharp" | ".jl" -> Some "julia" | ".r" -> Some "r"
-  | ".cr" -> Some "crystal" | ".d" -> Some "d" | ".nim" -> Some "nim"
-  | ".zig" -> Some "zig" | ".v" -> Some "v" | ".dart" -> Some "dart"
-  | ".groovy" -> Some "groovy" | ".scala" -> Some "scala"
-  | ".sh" -> Some "bash" | ".pl" -> Some "perl" | ".lua" -> Some "lua"
-  | ".php" -> Some "php"
+  | ".java" -> Some "java" | ".kt" -> Some "kotlin" | ".kts" -> Some "kotlin"
+  | ".m" -> Some "objc" | ".cs" -> Some "csharp" | ".fs" -> Some "fsharp"
+  | ".fsx" -> Some "fsharp" | ".hs" -> Some "haskell" | ".ml" -> Some "ocaml"
+  | ".clj" -> Some "clojure" | ".scm" -> Some "scheme" | ".ss" -> Some "scheme"
+  | ".erl" -> Some "erlang" | ".ex" -> Some "elixir" | ".exs" -> Some "elixir"
+  | ".jl" -> Some "julia" | ".d" -> Some "d" | ".nim" -> Some "nim"
+  | ".zig" -> Some "zig" | ".v" -> Some "v" | ".cr" -> Some "crystal"
+  | ".dart" -> Some "dart" | ".groovy" -> Some "groovy" | ".f" -> Some "fortran"
+  | ".f90" -> Some "fortran" | ".f95" -> Some "fortran" | ".f03" -> Some "fortran"
+  | ".f08" -> Some "fortran" | ".lisp" -> Some "commonlisp" | ".cl" -> Some "commonlisp"
+  | ".lsp" -> Some "lumbda" | ".cob" -> Some "cobol" | ".cbl" -> Some "cobol"
+  | ".tcl" -> Some "tcl" | ".awk" -> Some "awk" | ".pro" -> Some "prolog"
+  | ".p" -> Some "prolog" | ".4th" -> Some "forth" | ".forth" -> Some "forth"
+  | ".fth" -> Some "forth" | ".ps1" -> Some "powershell"
   | _ -> None
 
 (** Read file contents *)
@@ -545,6 +554,127 @@ let check_clock_drift response =
   end
 
 (* ============================================================================
+   HTTP status handling: 402 (credit required) and 429 (rate limited)
+   ============================================================================ *)
+
+(** Raised on HTTP 402 (payment / credit required) and 429 (rate limited).
+    [message] is our API's message (else error, else "HTTP <status>"),
+    [url] a top-up link (buy_credit_url, fund.card_url or topup_url) and
+    [retry_after] seconds to wait on 429 (Retry-After header, else
+    ceil(retry_after_s)). *)
+exception Api_error of {
+  status : int;
+  message : string;
+  url : string option;
+  retry_after : int option;
+}
+
+(** Human stderr lines for an [Api_error] (CLI paths) *)
+let api_error_lines status message url retry_after =
+  let lines = [Printf.sprintf "Error: %s" message] in
+  let lines = match url with
+    | Some u -> lines @ [Printf.sprintf "Top up credit: %s" u]
+    | None -> lines in
+  match retry_after with
+  | Some n when status = 429 -> lines @ [Printf.sprintf "Retry after %ds" n]
+  | _ -> lines
+
+(** Read everything from a channel, byte for byte *)
+let read_channel ic =
+  let buf = Buffer.create 4096 in
+  let chunk = Bytes.create 4096 in
+  let rec loop () =
+    let n = input ic chunk 0 (Bytes.length chunk) in
+    if n > 0 then begin Buffer.add_subbytes buf chunk 0 n; loop () end
+  in
+  loop ();
+  Buffer.contents buf
+
+(** Write [data] to a fresh, unguessable, owner-only (0600) temp file *)
+let write_private_temp prefix suffix data =
+  let path = Filename.temp_file prefix suffix in
+  let oc = open_out_gen [Open_wronly; Open_trunc; Open_binary] 0o600 path in
+  output_string oc data;
+  close_out oc;
+  path
+
+(** Last integer Retry-After header in a curl -D header dump *)
+let parse_retry_after_header headers =
+  let re = Str.regexp_case_fold "^retry-after:[ \t]*\\([0-9]+\\)" in
+  let rec scan pos acc =
+    match (try Some (Str.search_forward re headers pos) with Not_found -> None) with
+    | Some p ->
+      let v = int_of_string_opt (Str.matched_group 1 headers) in
+      scan (p + 1) (match v with Some _ -> v | None -> acc)
+    | None -> acc
+  in
+  scan 0 None
+
+(** Extract a JSON number (integer or decimal) *)
+let extract_json_number json_str key =
+  let re = Str.regexp ("\"" ^ key ^ "\"[ \t\r\n]*:[ \t\r\n]*\\([0-9]+\\(\\.[0-9]+\\)?\\)") in
+  try
+    let _ = Str.search_forward re json_str 0 in
+    float_of_string_opt (Str.matched_group 1 json_str)
+  with Not_found -> None
+
+(** Raise [Api_error] on HTTP 402 / 429; any other status passes through *)
+let check_http_limits status body headers =
+  if status = 402 || status = 429 then begin
+    let first keys =
+      List.fold_left (fun acc k ->
+        match acc with
+        | Some _ -> acc
+        | None ->
+          (match extract_json_value body k with
+           | Some v when String.trim v <> "" -> Some (unescape_json v)
+           | _ -> None)) None keys in
+    let message = match first ["message"; "error"] with
+      | Some m -> m
+      | None -> Printf.sprintf "HTTP %d" status in
+    (* card_url lives under "fund"; our flat extractor finds it there *)
+    let url = first ["buy_credit_url"; "card_url"; "topup_url"] in
+    let retry_after =
+      if status <> 429 then None
+      else match parse_retry_after_header headers with
+        | Some n -> Some n
+        | None ->
+          (match extract_json_number body "retry_after_s" with
+           | Some f -> Some (int_of_float (ceil f))
+           | None -> None) in
+    raise (Api_error { status; message; url; retry_after })
+  end
+
+(** Run curl with [args] (everything after "curl -s"); [data] is sent with
+    --data-binary from a private temp file. Captures the status code via -w
+    and response headers via -D, then raises [Api_error] on 402 / 429.
+    Never follows redirects (no -L). Returns (status, body). *)
+let curl_request ?data args =
+  let hdr_file = Filename.temp_file "un_ocaml_resp" ".hdr" in
+  let data_file = match data with
+    | Some d -> Some (write_private_temp "un_ocaml_body" ".dat" d)
+    | None -> None in
+  let data_arg = match data_file with
+    | Some p -> " --data-binary @" ^ Filename.quote p
+    | None -> "" in
+  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}'%s%s"
+    (Filename.quote hdr_file) args data_arg in
+  let ic = Unix.open_process_in cmd in
+  let output = read_channel ic in
+  let _ = Unix.close_process_in ic in
+  let headers = try read_file hdr_file with _ -> "" in
+  (try Sys.remove hdr_file with _ -> ());
+  (match data_file with Some p -> (try Sys.remove p with _ -> ()) | None -> ());
+  let (body, status) = match String.rindex_opt output '\n' with
+    | Some i ->
+      (String.sub output 0 i,
+       (try int_of_string (String.trim (String.sub output (i + 1) (String.length output - i - 1)))
+        with _ -> 0))
+    | None -> ("", (try int_of_string (String.trim output) with _ -> 0)) in
+  check_http_limits status body headers;
+  (status, body)
+
+(* ============================================================================
    HTTP Client
    ============================================================================ *)
 
@@ -552,20 +682,8 @@ let check_clock_drift response =
 let api_post ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X POST %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let output = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, output) = curl_request ~data:json
+    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
   check_clock_drift output;
   output
 
@@ -573,14 +691,7 @@ let api_post ?public_key ?secret_key endpoint json =
 let api_get ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "GET" endpoint "" in
-  let cmd = Printf.sprintf "curl -s %s%s%s" api_base endpoint auth_headers in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let output = read_all "" in
-  let _ = Unix.close_process_in ic in
+  let (_, output) = curl_request (Printf.sprintf " %s%s%s" api_base endpoint auth_headers) in
   check_clock_drift output;
   output
 
@@ -588,14 +699,7 @@ let api_get ?public_key ?secret_key endpoint =
 let api_delete ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let cmd = Printf.sprintf "curl -s -X DELETE %s%s%s" api_base endpoint auth_headers in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let output = read_all "" in
-  let _ = Unix.close_process_in ic in
+  let (_, output) = curl_request (Printf.sprintf " -X DELETE %s%s%s" api_base endpoint auth_headers) in
   check_clock_drift output;
   output
 
@@ -627,32 +731,16 @@ let handle_sudo_challenge response method_ endpoint body =
       | None -> ""
     in
 
-    let cmd = match method_ with
+    let (_, retry_output) = match method_ with
       | "DELETE" ->
-        Printf.sprintf "curl -s -X DELETE %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header
+        curl_request (Printf.sprintf " -X DELETE %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header)
       | "POST" ->
-        let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-        let oc = open_out tmp_file in
-        output_string oc body;
-        close_out oc;
-        let result = Printf.sprintf "curl -s -X POST %s%s -H 'Content-Type: application/json'%s%s%s --data-binary @%s"
-          api_base endpoint auth_headers sudo_headers challenge_header tmp_file in
-        result
+        curl_request ~data:body
+          (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s%s%s"
+             api_base endpoint auth_headers sudo_headers challenge_header)
       | _ ->
-        Printf.sprintf "curl -s %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header
+        curl_request (Printf.sprintf " %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header)
     in
-
-    let ic = Unix.open_process_in cmd in
-    let rec read_all acc =
-      try let line = input_line ic in read_all (acc ^ line ^ "\n")
-      with End_of_file -> acc
-    in
-    let retry_output = read_all "" in
-    let _ = Unix.close_process_in ic in
-
-    (* Clean up temp file for POST *)
-    (if method_ = "POST" then
-      try Sys.remove (Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999)) with _ -> ());
 
     let contains_error s =
       try let _ = Str.search_forward (Str.regexp_string "\"error\"") s 0 in true
@@ -669,30 +757,7 @@ let handle_sudo_challenge response method_ endpoint body =
 let api_delete_with_sudo ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let cmd = Printf.sprintf "curl -s -w '\\n%%{http_code}' -X DELETE %s%s%s" api_base endpoint auth_headers in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let output = read_all "" in
-  let _ = Unix.close_process_in ic in
-
-  (* Split response and status code *)
-  let lines = String.split_on_char '\n' output in
-  let lines_filtered = List.filter (fun s -> String.trim s <> "") lines in
-  let (body_lines, status_lines) =
-    let n = List.length lines_filtered in
-    if n > 0 then
-      (List.filteri (fun i _ -> i < n - 1) lines_filtered,
-       [List.nth lines_filtered (n - 1)])
-    else ([], [])
-  in
-  let body = String.concat "\n" body_lines in
-  let http_code = match status_lines with
-    | [s] -> (try int_of_string (String.trim s) with _ -> 200)
-    | _ -> 200
-  in
+  let (http_code, body) = curl_request (Printf.sprintf " -X DELETE %s%s%s" api_base endpoint auth_headers) in
 
   check_clock_drift body;
 
@@ -705,36 +770,8 @@ let api_delete_with_sudo ?public_key ?secret_key endpoint =
 let api_post_with_sudo ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -w '\\n%%{http_code}' -X POST %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let output = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
-
-  (* Split response and status code *)
-  let lines = String.split_on_char '\n' output in
-  let lines_filtered = List.filter (fun s -> String.trim s <> "") lines in
-  let (body_lines, status_lines) =
-    let n = List.length lines_filtered in
-    if n > 0 then
-      (List.filteri (fun i _ -> i < n - 1) lines_filtered,
-       [List.nth lines_filtered (n - 1)])
-    else ([], [])
-  in
-  let body = String.concat "\n" body_lines in
-  let http_code = match status_lines with
-    | [s] -> (try int_of_string (String.trim s) with _ -> 200)
-    | _ -> 200
-  in
+  let (http_code, body) = curl_request ~data:json
+    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
 
   check_clock_drift body;
 
@@ -839,20 +876,8 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
   let endpoint = Printf.sprintf "/run?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.txt" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc code;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X POST %s%s -H 'Content-Type: text/plain'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:code
+    (Printf.sprintf " -X POST %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
   check_clock_drift response;
 
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
@@ -875,20 +900,8 @@ let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
   let endpoint = Printf.sprintf "/run/async?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.txt" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc code;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X POST %s%s -H 'Content-Type: text/plain'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:code
+    (Printf.sprintf " -X POST %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
   check_clock_drift response;
 
   let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
@@ -1173,20 +1186,8 @@ let session_boost ?public_key ?secret_key session_id vcpu =
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
   let endpoint = Printf.sprintf "/sessions/%s" session_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X PATCH %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:json
+    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unboost session *)
@@ -1258,20 +1259,8 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X PATCH %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:json
+    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Redeploy a service *)
@@ -1308,17 +1297,8 @@ let service_env_set_lib ?public_key ?secret_key service_id env_content =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let endpoint = Printf.sprintf "/services/%s/env" service_id in
   let auth_headers = build_auth_headers pk sk "PUT" endpoint env_content in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.txt" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc env_content;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -o /dev/null -w '%%{http_code}' -X PUT %s%s -H 'Content-Type: text/plain'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let status = try input_line ic with End_of_file -> "0" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
-  let code = int_of_string (String.trim status) in
+  let (code, _) = curl_request ~data:env_content
+    (Printf.sprintf " -X PUT %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
   code >= 200 && code < 300
 
 (** Delete service environment vault *)
@@ -1339,20 +1319,8 @@ let service_resize ?public_key ?secret_key service_id vcpu =
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X PATCH %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:json
+    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (* ============================================================================
@@ -1521,17 +1489,8 @@ let curl_delete api_key endpoint =
 let curl_put_text endpoint body =
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "PUT" endpoint body in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.txt" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc body;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -o /dev/null -w '%%{http_code}' -X PUT %s%s -H 'Content-Type: text/plain'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let status = try input_line ic with End_of_file -> "0" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
-  let code = int_of_string (String.trim status) in
+  let (code, _) = curl_request ~data:body
+    (Printf.sprintf " -X PUT %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
   code >= 200 && code < 300
 
 let max_env_content_size = 65536
@@ -1573,20 +1532,8 @@ let service_env_export service_id =
   let (public_key, secret_key) = get_api_keys () in
   let endpoint = Printf.sprintf "/services/%s/env/export" service_id in
   let auth_headers = build_auth_headers public_key secret_key "POST" endpoint "{}" in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc "{}";
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X POST %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:"{}"
+    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
   response
 
 let service_env_delete service_id =
@@ -1713,23 +1660,10 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s}"
     language (escape_json code) env_json artifacts_json network_json vcpu_json (os_json !cli_os) in
 
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
-  let cmd = Printf.sprintf "curl -s -X POST %s/execute -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base auth_headers tmp_file in
-  let ic = Unix.open_process_in cmd in
-  let rec read_all acc =
-    try let line = input_line ic in read_all (acc ^ line ^ "\n")
-    with End_of_file -> acc
-  in
-  let response = read_all "" in
-  let _ = Unix.close_process_in ic in
-  Sys.remove tmp_file;
+  let (_, response) = curl_request ~data:json
+    (Printf.sprintf " -X POST %s/execute -H 'Content-Type: application/json'%s" api_base auth_headers) in
 
   (* Parse response *)
   (match extract_field "stdout" response with
@@ -2067,14 +2001,9 @@ let set_service_unfreeze_on_demand service_id enabled =
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
-  let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-  let oc = open_out tmp_file in
-  output_string oc json;
-  close_out oc;
-  let cmd = Printf.sprintf "curl -s -X PATCH %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-    api_base endpoint auth_headers tmp_file in
-  let _ = Sys.command cmd in
-  Sys.remove tmp_file;
+  let (_, body) = curl_request ~data:json
+    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+  print_string body;
   true
 
 (* Service command *)
@@ -2147,14 +2076,9 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        let endpoint = Printf.sprintf "/services/%s" sid in
        let (public_key, secret_key) = get_api_keys () in
        let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
-       let tmp_file = Printf.sprintf "/tmp/un_ocaml_%d.json" (Random.int 999999) in
-       let oc = open_out tmp_file in
-       output_string oc json;
-       close_out oc;
-       let cmd = Printf.sprintf "curl -s -X PATCH %s%s -H 'Content-Type: application/json'%s --data-binary @%s"
-         api_base endpoint auth_headers tmp_file in
-       let _ = Sys.command cmd in
-       Sys.remove tmp_file;
+       let (_, body) = curl_request ~data:json
+         (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+       print_string body;
        let ram = v * 2 in
        Printf.printf "%sService resized to %d vCPU, %d GB RAM%s\n" green v ram reset
      | (Some _, None) ->
@@ -2419,7 +2343,7 @@ let strip_os_arg args =
   in
   aux args
 
-let () =
+let main () =
   Random.self_init ();
   let raw_args = Array.to_list Sys.argv in
   let args = strip_account_arg (strip_os_arg (List.tl raw_args)) in
@@ -2537,3 +2461,11 @@ let () =
           parse_execute file env_vars artifacts out_dir network vcpu rest
     in
     parse_execute "" [] false None None None args
+
+(* CLI entry: 402 / 429 print a clean message (+ top-up link / retry hint) *)
+let () =
+  try main () with
+  | Api_error { status; message; url; retry_after } ->
+    List.iter (fun l -> Printf.fprintf stderr "%s%s%s\n" red l reset)
+      (api_error_lines status message url retry_after);
+    exit 1
