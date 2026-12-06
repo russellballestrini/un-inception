@@ -1,3 +1,4 @@
+#!/usr/bin/env bb
 ;; PUBLIC DOMAIN - NO LICENSE, NO WARRANTY
 ;;
 ;; This is free public domain software for the public good of a permacomputer hosted
@@ -35,7 +36,6 @@
 ;; https://www.unturf.com/software
 
 
-#!/usr/bin/env bb
 
 ;; Clojure UN CLI - Unsandbox CLI Client
 ;;
@@ -74,19 +74,113 @@
 (def languages-cache-ttl 3600) ;; 1 hour in seconds
 
 (def ext-map
-  {".hs" "haskell" ".ml" "ocaml" ".clj" "clojure" ".scm" "scheme"
-   ".lisp" "commonlisp" ".erl" "erlang" ".ex" "elixir" ".exs" "elixir"
-   ".py" "python" ".js" "javascript" ".ts" "typescript" ".rb" "ruby"
-   ".go" "go" ".rs" "rust" ".c" "c" ".cpp" "cpp" ".cc" "cpp"
-   ".cxx" "cpp" ".java" "java" ".kt" "kotlin" ".cs" "csharp"
-   ".fs" "fsharp" ".jl" "julia" ".r" "r" ".cr" "crystal"
-   ".d" "d" ".nim" "nim" ".zig" "zig" ".v" "v" ".dart" "dart"
-   ".groovy" "groovy" ".scala" "scala" ".sh" "bash" ".pl" "perl"
-   ".lua" "lua" ".php" "php"})
+  ;; Matches detect_language_from_extension in clients/c/src/un.c
+  {".py" "python"
+   ".js" "javascript" ".mjs" "javascript" ".cjs" "javascript"
+   ".ts" "typescript"
+   ".rb" "ruby"
+   ".php" "php"
+   ".pl" "perl" ".pm" "perl"
+   ".raku" "raku" ".rakumod" "raku" ".p6" "raku" ".pl6" "raku"
+   ".sh" "bash" ".bash" "bash"
+   ".r" "r" ".R" "r"
+   ".lua" "lua"
+   ".go" "go"
+   ".rs" "rust"
+   ".c" "c"
+   ".cpp" "cpp" ".cc" "cpp" ".cxx" "cpp"
+   ".java" "java"
+   ".kt" "kotlin" ".kts" "kotlin"
+   ".m" "objc"
+   ".cs" "csharp"
+   ".fs" "fsharp" ".fsx" "fsharp"
+   ".hs" "haskell"
+   ".ml" "ocaml"
+   ".clj" "clojure"
+   ".scm" "scheme" ".ss" "scheme"
+   ".erl" "erlang"
+   ".ex" "elixir" ".exs" "elixir"
+   ".jl" "julia"
+   ".d" "d"
+   ".nim" "nim"
+   ".zig" "zig"
+   ".v" "v"
+   ".cr" "crystal"
+   ".dart" "dart"
+   ".groovy" "groovy"
+   ".f" "fortran" ".f90" "fortran" ".f95" "fortran" ".f03" "fortran" ".f08" "fortran"
+   ".lisp" "commonlisp" ".cl" "commonlisp"
+   ".lsp" "lumbda"
+   ".cob" "cobol" ".cbl" "cobol"
+   ".tcl" "tcl"
+   ".awk" "awk"
+   ".pro" "prolog" ".p" "prolog"
+   ".4th" "forth" ".forth" "forth" ".fth" "forth"
+   ".ps1" "powershell"})
+
+(def shebang-map
+  ;; Matches shebang_interpreter_language in clients/c/src/un.c
+  {"perl6" "raku" "raku" "raku" "rakudo" "raku"
+   "perl" "perl"
+   "python" "python" "python2" "python" "python3" "python"
+   "pypy" "python" "pypy3" "python"
+   "node" "javascript" "nodejs" "javascript"
+   "tsx" "typescript" "ts-node" "typescript"
+   "deno" "deno"
+   "lumbda" "lumbda" "lumbda-py" "lumbda" "lumbda-asm" "lumbda"
+   "pwsh" "powershell" "powershell" "powershell"
+   "Rscript" "r"
+   "escript" "erlang"
+   "elixir" "elixir"
+   "ruby" "ruby"
+   "php" "php"
+   "lua" "lua" "luajit" "lua"
+   "bash" "bash" "sh" "bash"
+   "tclsh" "tcl" "wish" "tcl"
+   "guile" "scheme" "scheme" "scheme"
+   "sbcl" "commonlisp" "clisp" "commonlisp"
+   "clojure" "clojure" "bb" "clojure"
+   "crystal" "crystal"
+   "groovy" "groovy"
+   "awk" "awk" "gawk" "awk" "mawk" "awk" "nawk" "awk"
+   "julia" "julia"
+   "dart" "dart"
+   "kotlin" "kotlin"
+   "swipl" "prolog"
+   "gforth" "forth"
+   "ocaml" "ocaml"
+   "runhaskell" "haskell" "runghc" "haskell"})
+
+(defn detect-language-from-shebang
+  "Language from a shebang on line 1 (\"#!/usr/bin/python3\", \"#!/usr/bin/env -S deno run\"), or nil."
+  [code]
+  (when (and code (str/starts-with? code "#!"))
+    (let [line (first (str/split (subs code 2) #"[\r\n]" 2))
+          toks (remove str/blank? (str/split (or line "") #"[ \t]+"))]
+      (loop [[tok & more] toks via-env false]
+        (when tok
+          (let [tok (if (and via-env (str/starts-with? tok "-S") (> (count tok) 2)) (subs tok 2) tok)]
+            (cond
+              (and via-env (str/starts-with? tok "-")) (recur more via-env)
+              (and via-env (str/includes? tok "=")) (recur more via-env)
+              :else
+              (let [base (last (str/split tok #"/"))]
+                (cond
+                  (str/blank? base) nil
+                  (and (not via-env) (= base "env")) (recur more true)
+                  :else
+                  (or (get shebang-map base)
+                      ;; Strip version suffix: "python3.12" -> python, "gforth-0.7" -> gforth
+                      (let [stripped (str/replace base #"[0-9.\-]+$" "")]
+                        (when (and (seq stripped) (not= stripped base))
+                          (get shebang-map stripped)))))))))))))
 
 (defn get-extension [filename]
   (let [dot-pos (str/last-index-of filename ".")]
-    (if dot-pos (subs filename dot-pos) "")))
+    ;; A dot in a directory name ("pkg.d/run") is not an extension
+    (if (and dot-pos (not (str/includes? (subs filename dot-pos) "/")))
+      (subs filename dot-pos)
+      "")))
 
 (defn escape-json [s]
   (-> s
@@ -225,6 +319,90 @@
        "-H" (str "X-Signature: " signature)])
     ["-H" (str "Authorization: Bearer " public-key)]))
 
+(declare json-parse extract-http-code extract-body)
+
+(defn- non-empty-str [v]
+  (when (and (string? v) (seq v)) v))
+
+(defn api-error-info
+  "Pull our API's message, top-up URL (buy_credit_url, fund.card_url, topup_url)
+  and retry hint (Retry-After header, else retry_after_s / retry_after) from an error response."
+  [http-code body retry-after-header]
+  (let [j (let [b (str/trim (or body ""))]
+            (when (str/starts-with? b "{") (try (json-parse b) (catch Exception _ nil))))
+        j (if (map? j) j {})
+        fund (get j "fund")
+        ->secs (fn [v]
+                 (cond
+                   (number? v) (max 0 (long (Math/ceil (double v))))
+                   (string? v) (try (max 0 (long (Math/ceil (Double/parseDouble (str/trim v)))))
+                                    (catch Exception _ nil))
+                   :else nil))
+        header-secs (when retry-after-header
+                      (try (let [v (Long/parseLong (str/trim retry-after-header))] (when (>= v 0) v))
+                           (catch Exception _ nil)))]
+    {:status http-code
+     :message (or (non-empty-str (get j "message")) (non-empty-str (get j "error")))
+     :upgrade-url (or (non-empty-str (get j "buy_credit_url"))
+                      (when (map? fund) (non-empty-str (get fund "card_url")))
+                      (non-empty-str (get j "topup_url")))
+     :retry-after (or header-secs
+                      (->secs (get j "retry_after_s"))
+                      (->secs (get j "retry_after")))}))
+
+(defn format-api-error
+  "\"Error: msg\" plus top-up and retry lines when known (402, credit 403, 429)."
+  [{:keys [status message upgrade-url retry-after]}]
+  (str "Error: " (or message (str "HTTP " status))
+       (when upgrade-url (str "\nTop up credit: " upgrade-url))
+       (when (and (= status 429) retry-after) (str "\nRetry after " retry-after "s"))))
+
+(defn fail-http!
+  "Print a structured API error to stderr and exit 1."
+  [http-code body retry-after-header]
+  (binding [*out* *err*]
+    (println (str red (format-api-error (api-error-info http-code body retry-after-header)) reset)))
+  (System/exit 1))
+
+(defn- retry-after-from-headers
+  "Last Retry-After value in a curl -D header dump, or nil."
+  [header-file]
+  (try
+    (some->> (str/split-lines (slurp header-file))
+             (keep #(second (re-find #"(?i)^retry-after:\s*(.+)$" %)))
+             last
+             str/trim)
+    (catch Exception _ nil)))
+
+(defn curl-run
+  "Run curl (never following redirects, so HMAC headers stay on our API host);
+  returns {:code :body :retry-after}."
+  [args]
+  (let [hdr (java.io.File/createTempFile "un_clj_hdr" ".txt")]
+    (try
+      (let [{:keys [out]} (apply sh (concat args ["-D" (.getPath hdr) "-w" "\n%{http_code}"]))]
+        {:code (extract-http-code out)
+         :body (extract-body out)
+         :retry-after (retry-after-from-headers hdr)})
+      (finally (.delete hdr)))))
+
+(defn- body-or-fail
+  "Return body for 2xx; on any other status print our API's error and exit 1."
+  [{:keys [code body retry-after]}]
+  (check-clock-drift-error body)
+  (if (< 199 code 300)
+    body
+    (fail-http! code body retry-after)))
+
+(defn credit-or-rate-limited?
+  "True for 402, 429, and 403 responses that ask for credit/payment."
+  [code body]
+  (or (= code 402) (= code 429)
+      (and (= code 403)
+           (let [{:keys [upgrade-url]} (api-error-info code body nil)
+                 e (str/lower-case (str (extract-field "error" body) " " (extract-field "code" body)))]
+             (boolean (or upgrade-url (re-find #"credit|payment|insufficient" e)))))))
+
 (defn curl-post [api-key endpoint json-data]
   (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".json")
         [public-key secret-key] (get-api-keys)
@@ -235,20 +413,16 @@
                         "-H" "Content-Type: application/json"]
                        auth-headers
                        ["--data-binary" (str "@" tmp-file)])
-          {:keys [out]} (apply sh args)]
-      (io/delete-file tmp-file true)
-      (check-clock-drift-error out)
-      out)))
+          resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
+      (body-or-fail resp))))
 
 (defn curl-get [api-key endpoint]
   (let [[public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "GET" endpoint "")
         args (concat ["curl" "-s"
                       (str api-base endpoint)]
-                     auth-headers)
-        result (:out (apply sh args))]
-    (check-clock-drift-error result)
-    result))
+                     auth-headers)]
+    (body-or-fail (curl-run args))))
 
 (defn curl-delete [api-key endpoint]
   (let [[public-key secret-key] (get-api-keys)
@@ -260,16 +434,18 @@
     (check-clock-drift-error result)
     result))
 
-(defn extract-http-code [response]
+(defn extract-http-code
   "Extract HTTP code from response with status code appended"
+  [response]
   (let [lines (str/split response #"\n")
         last-line (last lines)]
     (try
       (Integer/parseInt (str/trim last-line))
       (catch Exception _ 0))))
 
-(defn extract-body [response]
+(defn extract-body
   "Extract body from response (everything except last line which is status code)"
+  [response]
   (let [lines (str/split response #"\n")]
     (str/join "\n" (butlast lines))))
 
@@ -296,7 +472,7 @@
                           (= method "DELETE") ["-X" "DELETE"]
                           (= method "POST") ["-X" "POST"]
                           :else ["-X" method])
-            args (concat ["curl" "-s"]
+            args (concat ["curl" "-s" "-w" "\n%{http_code}"]
                          method-args
                          [(str api-base endpoint)]
                          auth-headers
@@ -309,8 +485,7 @@
           {:success true :response (extract-body out)}
           (do
             (binding [*out* *err*]
-              (println (str red "Error: HTTP " http-code reset))
-              (println (extract-body out)))
+              (println (str red (format-api-error (api-error-info http-code (extract-body out) nil)) reset)))
             {:success false}))))))
 
 (defn curl-delete-with-sudo [api-key endpoint]
@@ -324,9 +499,10 @@
         http-code (extract-http-code result)
         body (extract-body result)]
     (check-clock-drift-error body)
-    (if (= http-code 428)
-      (handle-sudo-challenge body public-key secret-key "DELETE" endpoint nil)
-      {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))
+    (cond
+      (= http-code 428) (handle-sudo-challenge body public-key secret-key "DELETE" endpoint nil)
+      (credit-or-rate-limited? http-code body) (fail-http! http-code body nil)
+      :else {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))
 
 (defn curl-post-with-sudo [api-key endpoint json-data]
   "POST request that handles 428 sudo OTP challenge"
@@ -344,9 +520,10 @@
       (let [http-code (extract-http-code out)
             body (extract-body out)]
         (check-clock-drift-error body)
-        (if (= http-code 428)
-          (handle-sudo-challenge body public-key secret-key "POST" endpoint json-data)
-          {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))))
+        (cond
+          (= http-code 428) (handle-sudo-challenge body public-key secret-key "POST" endpoint json-data)
+          (credit-or-rate-limited? http-code body) (fail-http! http-code body nil)
+          :else {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))))
 
 (defn curl-put-text [endpoint body]
   (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".txt")
@@ -373,10 +550,8 @@
                         "-H" "Content-Type: application/json"]
                        auth-headers
                        ["--data-binary" (str "@" tmp-file)])
-          {:keys [out]} (apply sh args)]
-      (io/delete-file tmp-file true)
-      (check-clock-drift-error out)
-      out)))
+          resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
+      (body-or-fail resp))))
 
 (defn set-unfreeze-on-demand [service-id enabled]
   (let [api-key (get-api-key)
@@ -487,13 +662,13 @@
 (defn execute-command [file env-vars artifacts out-dir network vcpu]
   (let [api-key (get-api-key)
         ext (get-extension file)
-        language (get ext-map ext)]
+        code (slurp file)
+        language (or (get ext-map ext) (detect-language-from-shebang code))]
     (when-not language
       (binding [*out* *err*]
         (println (str "Error: Unknown extension: " ext)))
       (System/exit 1))
-    (let [code (slurp file)
-          env-json (if (empty? env-vars) ""
+    (let [env-json (if (empty? env-vars) ""
                      (str ",\"env\":{"
                           (str/join "," (map (fn [[k v]]
                                                (str "\"" k "\":\"" (escape-json v) "\""))
@@ -618,6 +793,8 @@
   [public-key secret-key endpoint body]
   (let [timestamp (str (quot (System/currentTimeMillis) 1000))
         conn (doto ^java.net.HttpURLConnection (.openConnection (java.net.URL. (str api-base endpoint)))
+               ;; Never follow redirects: HMAC headers must not leak to another host
+               (.setInstanceFollowRedirects false)
                (.setRequestMethod "POST")
                (.setConnectTimeout 30000)
                (.setReadTimeout 30000)
@@ -666,9 +843,7 @@
                                     (#{":suspended" "suspended"} r) "suspended"
                                     :else "invalid") r])
               :else (do (binding [*out* *err*]
-                          (println (str red "Error: HTTP " code
-                                        (when-let [m (or (extract-field "error" response) (extract-field "message" response))] (str " " m))
-                                        reset)))
+                          (println (str red (format-api-error (api-error-info code response nil)) reset)))
                         (System/exit 4)))]
         (case state
           "active"
@@ -1228,6 +1403,8 @@
   [public-key secret-key path url stream?]
   (let [timestamp (str (unix-now))
         conn (doto ^java.net.HttpURLConnection (.openConnection (java.net.URL. url))
+               ;; Never follow redirects: HMAC headers must not leak to another host
+               (.setInstanceFollowRedirects false)
                (.setRequestMethod "GET")
                (.setConnectTimeout 30000)
                (.setReadTimeout (if stream? 120000 300000))

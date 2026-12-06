@@ -58,20 +58,172 @@ val YELLOW = "\u001B[33m"
 val RESET = "\u001B[0m"
 
 val EXT_MAP = mapOf(
-    ".py" to "python", ".js" to "javascript", ".ts" to "typescript",
-    ".rb" to "ruby", ".php" to "php", ".pl" to "perl", ".lua" to "lua",
-    ".sh" to "bash", ".go" to "go", ".rs" to "rust", ".c" to "c",
+    ".py" to "python",
+    ".js" to "javascript", ".mjs" to "javascript", ".cjs" to "javascript",
+    ".ts" to "typescript",
+    ".rb" to "ruby",
+    ".php" to "php",
+    ".pl" to "perl", ".pm" to "perl",
+    ".raku" to "raku", ".rakumod" to "raku", ".p6" to "raku", ".pl6" to "raku",
+    ".sh" to "bash", ".bash" to "bash",
+    ".r" to "r", ".R" to "r",
+    ".lua" to "lua",
+    ".go" to "go",
+    ".rs" to "rust",
+    ".c" to "c",
     ".cpp" to "cpp", ".cc" to "cpp", ".cxx" to "cpp",
-    ".java" to "java", ".kt" to "kotlin", ".cs" to "csharp", ".fs" to "fsharp",
-    ".hs" to "haskell", ".ml" to "ocaml", ".clj" to "clojure", ".scm" to "scheme",
-    ".lisp" to "commonlisp", ".erl" to "erlang", ".ex" to "elixir", ".exs" to "elixir",
-    ".jl" to "julia", ".r" to "r", ".R" to "r", ".cr" to "crystal",
-    ".d" to "d", ".nim" to "nim", ".zig" to "zig", ".v" to "v",
-    ".dart" to "dart", ".groovy" to "groovy", ".scala" to "scala",
-    ".f90" to "fortran", ".f95" to "fortran", ".cob" to "cobol",
-    ".pro" to "prolog", ".forth" to "forth", ".4th" to "forth",
-    ".tcl" to "tcl", ".raku" to "raku", ".m" to "objc"
+    ".java" to "java",
+    ".kt" to "kotlin", ".kts" to "kotlin",
+    ".m" to "objc",
+    ".cs" to "csharp",
+    ".fs" to "fsharp", ".fsx" to "fsharp",
+    ".hs" to "haskell",
+    ".ml" to "ocaml",
+    ".clj" to "clojure",
+    ".scm" to "scheme", ".ss" to "scheme",
+    ".erl" to "erlang",
+    ".ex" to "elixir", ".exs" to "elixir",
+    ".jl" to "julia",
+    ".d" to "d",
+    ".nim" to "nim",
+    ".zig" to "zig",
+    ".v" to "v",
+    ".cr" to "crystal",
+    ".dart" to "dart",
+    ".groovy" to "groovy",
+    ".f" to "fortran", ".f90" to "fortran", ".f95" to "fortran", ".f03" to "fortran", ".f08" to "fortran",
+    ".lisp" to "commonlisp", ".cl" to "commonlisp",
+    ".lsp" to "lumbda",
+    ".cob" to "cobol", ".cbl" to "cobol",
+    ".tcl" to "tcl",
+    ".awk" to "awk",
+    ".pro" to "prolog", ".p" to "prolog",
+    ".4th" to "forth", ".forth" to "forth", ".fth" to "forth",
+    ".ps1" to "powershell"
 )
+
+// Shebang interpreter basename to language (matches un.c shebang_interpreter_language)
+val SHEBANG_MAP = mapOf(
+    "perl6" to "raku", "raku" to "raku", "rakudo" to "raku",
+    "perl" to "perl",
+    "python" to "python", "python2" to "python", "python3" to "python",
+    "pypy" to "python", "pypy3" to "python",
+    "node" to "javascript", "nodejs" to "javascript",
+    "tsx" to "typescript", "ts-node" to "typescript",
+    "deno" to "deno",
+    "lumbda" to "lumbda", "lumbda-py" to "lumbda", "lumbda-asm" to "lumbda",
+    "pwsh" to "powershell", "powershell" to "powershell",
+    "Rscript" to "r",
+    "escript" to "erlang",
+    "elixir" to "elixir",
+    "ruby" to "ruby",
+    "php" to "php",
+    "lua" to "lua", "luajit" to "lua",
+    "bash" to "bash", "sh" to "bash",
+    "tclsh" to "tcl", "wish" to "tcl",
+    "guile" to "scheme", "scheme" to "scheme",
+    "sbcl" to "commonlisp", "clisp" to "commonlisp",
+    "clojure" to "clojure", "bb" to "clojure",
+    "crystal" to "crystal",
+    "groovy" to "groovy",
+    "awk" to "awk", "gawk" to "awk", "mawk" to "awk", "nawk" to "awk",
+    "julia" to "julia",
+    "dart" to "dart",
+    "kotlin" to "kotlin",
+    "swipl" to "prolog",
+    "gforth" to "forth",
+    "ocaml" to "ocaml",
+    "runhaskell" to "haskell", "runghc" to "haskell"
+)
+
+/**
+ * Exception thrown when an API request fails.
+ *
+ * Carries our API's own error message, an upgrade (top up credit) URL when
+ * our API supplies one, and a retry hint (seconds) for 429 responses.
+ */
+class ApiException(
+    message: String,
+    val statusCode: Int,
+    val responseBody: String,
+    retryAfterHeader: String? = null
+) : RuntimeException(message) {
+    private val json: Map<String, Any> = parseErrorBody(responseBody)
+
+    /** Our API's message (body "message", else "error"), or null. */
+    val apiMessage: String? = nonEmptyString(json["message"]) ?: nonEmptyString(json["error"])
+
+    /** Top-up URL (buy_credit_url, fund.card_url, or topup_url), or null. */
+    val upgradeUrl: String? = nonEmptyString(json["buy_credit_url"])
+        ?: nonEmptyString((json["fund"] as? Map<*, *>)?.get("card_url"))
+        ?: nonEmptyString(json["topup_url"])
+
+    /** Retry hint in seconds (Retry-After header or body retry_after_s / retry_after), or -1. */
+    val retryAfterSeconds: Int = extractRetryAfter(retryAfterHeader, json)
+
+    /** True for 402, and for 403 responses that ask for credit/payment. */
+    val isCreditRequired: Boolean
+        get() = statusCode == 402 || (statusCode == 403 && (upgradeUrl != null ||
+            listOf("error", "code").any { k ->
+                val v = json[k]?.toString()?.lowercase() ?: ""
+                v.contains("credit") || v.contains("payment") || v.contains("insufficient")
+            }))
+
+    /** True for HTTP 429 (rate limited / concurrency limit). */
+    val isRateLimited: Boolean
+        get() = statusCode == 429
+
+    /** Human-readable CLI hint: "Error: msg" plus top-up and retry lines when known. */
+    fun formatHint(): String {
+        val sb = StringBuilder("Error: ").append(apiMessage ?: "HTTP $statusCode")
+        if (upgradeUrl != null) sb.append("\nTop up credit: ").append(upgradeUrl)
+        if (statusCode == 429 && retryAfterSeconds >= 0) sb.append("\nRetry after ").append(retryAfterSeconds).append("s")
+        return sb.toString()
+    }
+
+    companion object {
+        /** Build an exception from an HTTP error response, surfacing our API message. */
+        fun fromResponse(statusCode: Int, responseBody: String, retryAfterHeader: String? = null): ApiException {
+            val json = parseErrorBody(responseBody)
+            val msg = nonEmptyString(json["message"]) ?: nonEmptyString(json["error"])
+            return ApiException("HTTP $statusCode" + (if (msg != null) " - $msg" else ""), statusCode, responseBody, retryAfterHeader)
+        }
+
+        private fun parseErrorBody(body: String): Map<String, Any> =
+            if (body.trim().startsWith("{")) try { parseJson(body) } catch (e: Exception) { emptyMap() } else emptyMap()
+
+        private fun nonEmptyString(v: Any?): String? = (v as? String)?.takeIf { it.isNotEmpty() }
+
+        private fun extractRetryAfter(header: String?, json: Map<String, Any>): Int {
+            header?.trim()?.toIntOrNull()?.let { if (it >= 0) return it }
+            for (k in listOf("retry_after_s", "retry_after")) {
+                val d = when (val v = json[k]) {
+                    is Number -> v.toDouble()
+                    is String -> v.toDoubleOrNull()
+                    else -> null
+                }
+                if (d != null) return maxOf(0, Math.ceil(d).toInt())
+            }
+            return -1
+        }
+    }
+}
+
+/** Max consecutive 429 responses tolerated by poll loops before giving up. */
+const val MAX_RATE_LIMIT_RETRIES = 10
+
+/** Sleep before retrying a 429: Retry-After hint, else 2s doubling backoff, capped at 60s. */
+fun rateLimitDelayMs(e: ApiException, attempt: Int): Long {
+    val hinted = e.retryAfterSeconds
+    val secs = if (hinted >= 0) hinted.toLong() else minOf(60L, 2L shl minOf(attempt, 5))
+    return minOf(60L, maxOf(1L, secs)) * 1000L
+}
+
+/** Read an error response body ("" when absent) and raise an ApiException for it. */
+fun httpError(connection: HttpURLConnection, body: String? = null): ApiException {
+    val text = body ?: (connection.errorStream?.bufferedReader()?.readText() ?: "")
+    return ApiException.fromResponse(connection.responseCode, text, connection.getHeaderField("Retry-After"))
+}
 
 data class Args(
     var command: String? = null,
@@ -176,6 +328,9 @@ fun main(args: Array<String>) {
                 exitProcess(1)
             }
         }
+    } catch (e: ApiException) {
+        System.err.println("${RED}${e.formatHint()}${RESET}")
+        exitProcess(1)
     } catch (e: Exception) {
         System.err.println("${RED}Error: ${e.message}${RESET}")
         exitProcess(1)
@@ -859,12 +1014,14 @@ fun rotatePost(publicKey: String, secretKey: String, otp: String?, challenge: St
 fun signedPost(publicKey: String, secretKey: String, path: String, body: String, otp: String?, challenge: String?): Pair<Int, Map<String, Any>> {
     val timestamp = System.currentTimeMillis() / 1000
     val connection = URL(API_BASE + path).openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
     connection.requestMethod = "POST"
     connection.connectTimeout = 120000
     connection.readTimeout = 120000
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
     connection.setRequestProperty("X-Timestamp", timestamp.toString())
-    connection.setRequestProperty("X-Signature", hmacSha256(secretKey, "$timestamp:POST:$path:$body"))
+    connection.setRequestProperty("X-Signature", hmacSha256(secretKey, "$timestamp:POST:${signingPath(path)}:$body"))
     connection.setRequestProperty("Content-Type", "application/json")
     if (otp != null) {
         connection.setRequestProperty("X-Sudo-OTP", otp)
@@ -984,6 +1141,8 @@ fun validateKey(publicKey: String?, secretKey: String): Map<String, Any> {
 
     val url = URL("$API_BASE$path")
     val connection = url.openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = method
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
@@ -995,7 +1154,7 @@ fun validateKey(publicKey: String?, secretKey: String): Map<String, Any> {
 
     if (connection.responseCode !in 200..299) {
         val error = connection.errorStream?.bufferedReader()?.readText() ?: ""
-        throw RuntimeException("HTTP ${connection.responseCode} - $error")
+        throw httpError(connection, error)
     }
 
     val response = connection.inputStream.bufferedReader().readText()
@@ -1095,10 +1254,54 @@ fun signingPath(path: String): String = path.substringBefore('?')
 
 fun detectLanguage(filename: String): String {
     val ext = filename.substringAfterLast('.', "")
-    if (ext.isEmpty()) {
-        throw RuntimeException("Cannot detect language: no file extension")
+    // A dot in a directory name ("pkg.d/run") is not an extension
+    if (ext.isNotEmpty() && !ext.contains('/')) {
+        EXT_MAP[".$ext"]?.let { return it }
     }
-    return EXT_MAP[".$ext"] ?: throw RuntimeException("Unsupported file extension: .$ext")
+    val firstLine = try {
+        File(filename).bufferedReader().use { it.readLine() }
+    } catch (e: Exception) {
+        null
+    }
+    detectLanguageFromShebang(firstLine)?.let { return it }
+    if (ext.isEmpty() || ext.contains('/')) {
+        throw RuntimeException("Cannot detect language: no file extension or recognised shebang")
+    }
+    throw RuntimeException("Unsupported file extension: .$ext")
+}
+
+/**
+ * Detect language from a shebang line (line 1 only), matching un.c.
+ * Handles direct paths ("#!/usr/bin/python3") and env style
+ * ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+ */
+fun detectLanguageFromShebang(code: String?): String? {
+    if (code == null || !code.startsWith("#!")) return null
+    val line = code.substring(2).split('\n', '\r', limit = 2)[0]
+    var viaEnv = false
+    for (raw in line.trim().split(Regex("[ \t]+"))) {
+        var tok = raw
+        if (tok.isEmpty()) return null
+        if (viaEnv) {
+            if (tok.startsWith("-")) {
+                // "-S" may be glued to its command: "-Sdeno"
+                if (tok.length > 2 && tok[1] == 'S') tok = tok.substring(2) else continue
+            } else if (tok.contains('=')) {
+                continue  // env VAR=value assignment
+            }
+        }
+        val base = tok.substringAfterLast('/')
+        if (base.isEmpty()) return null
+        if (!viaEnv && base == "env") {
+            viaEnv = true
+            continue
+        }
+        SHEBANG_MAP[base]?.let { return it }
+        // Strip version suffix: "python3.12" -> python, "gforth-0.7" -> gforth
+        val stripped = base.trimEnd { it.isDigit() || it == '.' || it == '-' }
+        return if (stripped.isNotEmpty() && stripped != base) SHEBANG_MAP[stripped] else null
+    }
+    return null
 }
 
 // Exception for 428 Sudo Challenge
@@ -1112,6 +1315,8 @@ fun apiRequest(endpoint: String, method: String, data: Map<String, Any>?, public
 
     val url = URL(API_BASE + endpoint)
     val connection = url.openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = method
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
@@ -1148,7 +1353,7 @@ fun apiRequest(endpoint: String, method: String, data: Map<String, Any>?, public
             System.err.println("  Windows: w32tm /resync")
             exitProcess(1)
         }
-        throw RuntimeException("HTTP ${connection.responseCode} - $error")
+        throw httpError(connection, error)
     }
 
     val response = connection.inputStream.bufferedReader().readText()
@@ -1163,6 +1368,8 @@ fun apiRequestWithSudo(endpoint: String, method: String, data: Map<String, Any>?
 
     val url = URL(API_BASE + endpoint)
     val connection = url.openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = method
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
@@ -1183,7 +1390,7 @@ fun apiRequestWithSudo(endpoint: String, method: String, data: Map<String, Any>?
 
     if (connection.responseCode !in 200..299) {
         val error = connection.errorStream?.bufferedReader()?.readText() ?: ""
-        throw RuntimeException("HTTP ${connection.responseCode} - $error")
+        throw httpError(connection, error)
     }
 
     val response = connection.inputStream.bufferedReader().readText()
@@ -1221,6 +1428,8 @@ fun apiRequestPatch(endpoint: String, data: Map<String, Any>, publicKey: String?
 
     val url = URL(API_BASE + endpoint)
     val connection = url.openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = "PATCH"
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
@@ -1244,7 +1453,7 @@ fun apiRequestPatch(endpoint: String, data: Map<String, Any>, publicKey: String?
             System.err.println("  Windows: w32tm /resync")
             exitProcess(1)
         }
-        throw RuntimeException("HTTP ${connection.responseCode} - $error")
+        throw httpError(connection, error)
     }
 
     val response = connection.inputStream.bufferedReader().readText()
@@ -1258,6 +1467,8 @@ fun apiRequestText(endpoint: String, method: String, body: String, publicKey: St
 
     val url = URL(API_BASE + endpoint)
     val connection = url.openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = method
     connection.setRequestProperty("Authorization", "Bearer $publicKey")
@@ -1667,6 +1878,8 @@ fun healthCheck(): Boolean {
     return try {
         val url = URL("$API_BASE/health")
         val connection = url.openConnection() as HttpURLConnection
+        // Never follow redirects: HMAC headers must not leak to another host
+        connection.instanceFollowRedirects = false
         connection.requestMethod = "GET"
         connection.connectTimeout = 5000
         connection.readTimeout = 5000
@@ -1723,6 +1936,22 @@ fun getJob(jobId: String, publicKey: String? = null, secretKey: String? = null):
 }
 
 /**
+ * Get job status, retrying HTTP 429 up to MAX_RATE_LIMIT_RETRIES times
+ * (honouring Retry-After) before giving up.
+ */
+fun getJobRateLimited(jobId: String, publicKey: String?, secretKey: String): Map<String, Any> {
+    var attempt = 0
+    while (true) {
+        try {
+            return getJob(jobId, publicKey, secretKey)
+        } catch (e: ApiException) {
+            if (!e.isRateLimited || attempt >= MAX_RATE_LIMIT_RETRIES) throw e
+            Thread.sleep(rateLimitDelayMs(e, attempt++))
+        }
+    }
+}
+
+/**
  * Wait for job completion with polling.
  */
 fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null, timeoutMs: Long = 0): Map<String, Any> {
@@ -1745,7 +1974,7 @@ fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null,
             throw RuntimeException("Timeout waiting for job $jobId")
         }
 
-        val result = getJob(jobId, pk, sk)
+        val result = getJobRateLimited(jobId, pk, sk)
         val status = result["status"]?.toString() ?: ""
         if (status in terminalStates) {
             return result
@@ -2113,12 +2342,14 @@ fun logsQuery(vararg kv: Pair<String, String?>): String {
 fun portalGet(path: String, query: String, publicKey: String?, secretKey: String, readTimeoutMs: Int): HttpURLConnection {
     val timestamp = System.currentTimeMillis() / 1000
     val conn = URL(PORTAL_BASE + path + query).openConnection() as HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    conn.instanceFollowRedirects = false
     conn.requestMethod = "GET"
     conn.connectTimeout = 30000
     conn.readTimeout = readTimeoutMs
     conn.setRequestProperty("Authorization", "Bearer $publicKey")
     conn.setRequestProperty("X-Timestamp", timestamp.toString())
-    conn.setRequestProperty("X-Signature", hmacSha256(secretKey, "$timestamp:GET:$path:"))
+    conn.setRequestProperty("X-Signature", hmacSha256(secretKey, "$timestamp:GET:${signingPath(path)}:"))
     conn.setRequestProperty("User-Agent", "un-kotlin/2.0")
     return conn
 }
@@ -2135,7 +2366,7 @@ fun logsFetchRaw(source: String, lines: Int, since: String?, grep: String?, leve
 fun logsFetch(source: String = "all", lines: Int = 100, since: String? = null, grep: String? = null, publicKey: String? = null, secretKey: String? = null, level: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val (code, body) = logsFetchRaw(source, lines, since, grep, level, pk, sk)
-    if (code != 200) throw RuntimeException("HTTP $code - $body")
+    if (code != 200) throw ApiException.fromResponse(code, body)
     return parseJson(body)
 }
 

@@ -58,21 +58,52 @@ let green = "\x1B[32m"
 let yellow = "\x1B[33m"
 let reset = "\x1B[0m"
 
+// Mirrors detect_language_from_extension in clients/c/src/un.c
 let extMap =
     Map.ofList [
-        (".py", "python"); (".js", "javascript"); (".ts", "typescript")
-        (".rb", "ruby"); (".php", "php"); (".pl", "perl"); (".lua", "lua")
-        (".sh", "bash"); (".go", "go"); (".rs", "rust"); (".c", "c")
+        (".py", "python")
+        (".js", "javascript"); (".mjs", "javascript"); (".cjs", "javascript")
+        (".ts", "typescript")
+        (".rb", "ruby")
+        (".php", "php")
+        (".pl", "perl"); (".pm", "perl")
+        (".raku", "raku"); (".rakumod", "raku"); (".p6", "raku"); (".pl6", "raku")
+        (".sh", "bash"); (".bash", "bash")
+        (".r", "r"); (".R", "r")
+        (".lua", "lua")
+        (".go", "go")
+        (".rs", "rust")
+        (".c", "c")
         (".cpp", "cpp"); (".cc", "cpp"); (".cxx", "cpp")
-        (".java", "java"); (".kt", "kotlin"); (".cs", "csharp"); (".fs", "fsharp")
-        (".hs", "haskell"); (".ml", "ocaml"); (".clj", "clojure"); (".scm", "scheme")
-        (".lisp", "commonlisp"); (".erl", "erlang"); (".ex", "elixir"); (".exs", "elixir")
-        (".jl", "julia"); (".r", "r"); (".R", "r"); (".cr", "crystal")
-        (".d", "d"); (".nim", "nim"); (".zig", "zig"); (".v", "v")
-        (".dart", "dart"); (".groovy", "groovy"); (".scala", "scala")
-        (".f90", "fortran"); (".f95", "fortran"); (".cob", "cobol")
-        (".pro", "prolog"); (".forth", "forth"); (".4th", "forth")
-        (".tcl", "tcl"); (".raku", "raku"); (".m", "objc")
+        (".java", "java")
+        (".kt", "kotlin"); (".kts", "kotlin")
+        (".m", "objc")
+        (".cs", "csharp")
+        (".fs", "fsharp"); (".fsx", "fsharp")
+        (".hs", "haskell")
+        (".ml", "ocaml")
+        (".clj", "clojure")
+        (".scm", "scheme"); (".ss", "scheme")
+        (".erl", "erlang")
+        (".ex", "elixir"); (".exs", "elixir")
+        (".jl", "julia")
+        (".d", "d")
+        (".nim", "nim")
+        (".zig", "zig")
+        (".v", "v")
+        (".cr", "crystal")
+        (".dart", "dart")
+        (".groovy", "groovy")
+        (".f", "fortran"); (".f90", "fortran"); (".f95", "fortran")
+        (".f03", "fortran"); (".f08", "fortran")
+        (".lisp", "commonlisp"); (".cl", "commonlisp")
+        (".lsp", "lumbda")
+        (".cob", "cobol"); (".cbl", "cobol")
+        (".tcl", "tcl")
+        (".awk", "awk")
+        (".pro", "prolog"); (".p", "prolog")
+        (".4th", "forth"); (".forth", "forth"); (".fth", "forth")
+        (".ps1", "powershell")
     ]
 
 type Args = {
@@ -219,10 +250,16 @@ let detectLanguage (filename: string) =
     let dotIndex = filename.LastIndexOf('.')
     if dotIndex = -1 then
         failwith "Cannot detect language: no file extension"
-    let ext = filename.Substring(dotIndex).ToLower()
+    let ext = filename.Substring(dotIndex)
+    // A dot in a directory name ("pkg.d/run") is not an extension
+    if ext.Contains("/") then
+        failwith "Cannot detect language: no file extension"
     match Map.tryFind ext extMap with
     | Some lang -> lang
-    | None -> failwithf "Unsupported file extension: %s" ext
+    | None ->
+        match Map.tryFind (ext.ToLower()) extMap with
+        | Some lang -> lang
+        | None -> failwithf "Unsupported file extension: %s" ext
 
 let jsonEscape (s: string) =
     let sb = StringBuilder("\"")
@@ -329,6 +366,195 @@ let parseJson (json: string) =
 
         result |> Seq.map (fun (k, v) -> k, v) |> Map.ofSeq
 
+// Index just past the JSON value starting at `start` (string, number, literal,
+// object or array). Stops before a top-level ',', '}' or ']'.
+let skipJsonValue (s: string) (start: int) =
+    let mutable i = start
+    let mutable depth = 0
+    let mutable inStr = false
+    let mutable escaped = false
+    let mutable fin = false
+    while i < s.Length && not fin do
+        let c = s.[i]
+        if inStr then
+            if escaped then escaped <- false
+            elif c = '\\' then escaped <- true
+            elif c = '"' then
+                inStr <- false
+                if depth = 0 then fin <- true
+            i <- i + 1
+        elif depth = 0 && (c = ',' || c = '}' || c = ']') then
+            fin <- true
+        else
+            if c = '"' then inStr <- true
+            elif c = '{' || c = '[' then depth <- depth + 1
+            elif c = '}' || c = ']' then
+                depth <- depth - 1
+                if depth = 0 then fin <- true
+            i <- i + 1
+    i
+
+// Raw JSON text of a top-level key in an object (nested keys are ignored).
+let jsonTopRaw (json: string) (key: string) =
+    let s = if isNull json then "" else json.Trim()
+    if not (s.StartsWith("{")) then None
+    else
+        let mutable i = 1
+        let mutable result = None
+        let mutable fin = false
+        while i < s.Length && not fin do
+            while i < s.Length && (Char.IsWhiteSpace(s.[i]) || s.[i] = ',') do i <- i + 1
+            if i >= s.Length || s.[i] <> '"' then fin <- true
+            else
+                let keyEnd = skipJsonValue s i
+                let k = s.Substring(i + 1, max 0 (keyEnd - i - 2))
+                i <- keyEnd
+                while i < s.Length && (Char.IsWhiteSpace(s.[i]) || s.[i] = ':') do i <- i + 1
+                let valEnd = max (skipJsonValue s i) i
+                if k = key then
+                    result <- Some (s.Substring(i, valEnd - i).Trim())
+                    fin <- true
+                i <- if valEnd > i then valEnd else i + 1
+        result
+
+// Decode a raw JSON scalar: strings are unquoted/unescaped, null becomes "".
+let jsonUnquote (raw: string) =
+    if raw.Length >= 2 && raw.[0] = '"' then
+        let sb = StringBuilder()
+        let mutable i = 1
+        while i < raw.Length - 1 do
+            let c = raw.[i]
+            if c = '\\' && i + 1 < raw.Length - 1 then
+                let n = raw.[i + 1]
+                if n = 'u' && i + 5 < raw.Length - 1 then
+                    sb.Append(char (Convert.ToInt32(raw.Substring(i + 2, 4), 16))) |> ignore
+                    i <- i + 6
+                else
+                    (match n with
+                     | 'n' -> sb.Append('\n')
+                     | 'r' -> sb.Append('\r')
+                     | 't' -> sb.Append('\t')
+                     | _ -> sb.Append(n)) |> ignore
+                    i <- i + 2
+            else
+                sb.Append(c) |> ignore
+                i <- i + 1
+        sb.ToString()
+    elif raw = "null" then ""
+    else raw
+
+// Top-level key as text; None when absent, null or empty.
+let jsonTopText (json: string) (key: string) =
+    jsonTopRaw json key |> Option.map jsonUnquote |> Option.filter (fun v -> v <> "")
+
+// Raw JSON text of each element of an array.
+let jsonArrayItems (raw: string) =
+    let s = if isNull raw then "" else raw.Trim()
+    let items = ResizeArray<string>()
+    if s.StartsWith("[") then
+        let mutable i = 1
+        let mutable fin = false
+        while i < s.Length && not fin do
+            while i < s.Length && (Char.IsWhiteSpace(s.[i]) || s.[i] = ',') do i <- i + 1
+            if i >= s.Length || s.[i] = ']' then fin <- true
+            else
+                let e = skipJsonValue s i
+                items.Add(s.Substring(i, e - i).Trim())
+                i <- max e (i + 1)
+    List.ofSeq items
+
+// Elements of the list under `key`, or of a bare top-level JSON array.
+let jsonListItems (json: string) (key: string) =
+    let s = if isNull json then "" else json.Trim()
+    if s.StartsWith("[") then jsonArrayItems s
+    else
+        match jsonTopRaw s key with
+        | Some raw -> jsonArrayItems raw
+        | None -> []
+
+// 402 out_of_credit / deep_freeze, 403 credit_required, 429 rate limit or free
+// cap: print the API message, where to buy credit (buy_credit_url, else
+// fund.card_url, else topup_url) and when to retry. Returns true if handled.
+let printCreditOrRateError (status: int) (body: string) (retryAfterHeader: string) =
+    let text k = jsonTopText body k
+    let error = text "error"
+    let message = text "message"
+    let detail () =
+        match message, error with
+        | Some m, _ -> eprintfn "  %s" m
+        | None, Some e -> eprintfn "  %s" e
+        | _ -> ()
+    let buyUrl =
+        match text "buy_credit_url" with
+        | Some u -> Some u
+        | None ->
+            match jsonTopRaw body "fund" |> Option.bind (fun f -> jsonTopText f "card_url") with
+            | Some u -> Some u
+            | None -> text "topup_url"
+    let credit403 =
+        status = 403
+        && (buyUrl.IsSome
+            || error = Some "credit_required"
+            || error = Some "out_of_credit"
+            || error = Some "free_cap_reached")
+    if status = 402 then
+        let title =
+            match error with
+            | Some "deep_freeze" -> "Account in deep freeze"
+            | Some "out_of_credit" -> "Out of credit"
+            | _ -> "Payment required"
+        eprintfn "%sError: %s (HTTP 402)%s" red title reset
+        detail ()
+        match text "credit_balance_usd" |> Option.orElse (text "balance") with
+        | Some b -> eprintfn "  Balance: %s%s" (if b.StartsWith("$") then "" else "$") b
+        | None -> ()
+    elif status = 403 && credit403 then
+        eprintfn "%sError: Credit required (HTTP 403)%s" red reset
+        detail ()
+    elif status = 429 then
+        match message, error with
+        | Some m, _ -> eprintfn "%sError: Rate limit exceeded (HTTP 429): %s%s" red m reset
+        | None, Some e -> eprintfn "%sError: Rate limit exceeded (HTTP 429): %s%s" red e reset
+        | _ -> eprintfn "%sError: Too many requests (HTTP 429). Please wait and try again.%s" red reset
+        let retry =
+            if not (String.IsNullOrWhiteSpace(retryAfterHeader)) then Some (retryAfterHeader.Trim())
+            else text "retry_after_s" |> Option.orElse (text "retry_after")
+        match retry with
+        | Some r ->
+            (match Int64.TryParse(r) with
+             | true, n -> eprintfn "  Retry after %d seconds." n
+             | _ -> eprintfn "  Retry after %s." r)
+        | None -> ()
+    if status = 402 || status = 429 || credit403 then
+        match buyUrl with
+        | Some u ->
+            eprintfn "  Buy credit: %s" u
+            eprintfn "Hint: add credit with 'un key --buy-credit' or open %s" u
+        | None -> ()
+        true
+    else
+        false
+
+// (status, body, Retry-After header) from a failed HttpWebRequest.
+let webErrorDetails (ex: WebException) =
+    match ex.Response with
+    | :? HttpWebResponse as r ->
+        let retryAfter = match r.Headers.["Retry-After"] with | null -> "" | h -> h
+        use reader = new StreamReader(r.GetResponseStream())
+        (int r.StatusCode, reader.ReadToEnd(), retryAfter)
+    | _ -> (0, ex.Message, "")
+
+// Surface 402/403-credit/429 cleanly and exit; other statuses fall through.
+let exitOnCreditOrRateError (status: int) (body: string) (retryAfter: string) =
+    if printCreditOrRateError status body retryAfter then exit 1
+
+// Fail on non-2xx (redirects are not followed, so 3xx lands here too).
+let ensureSuccess (response: HttpWebResponse) =
+    let code = int response.StatusCode
+    if code < 200 || code >= 300 then
+        let location = match response.Headers.["Location"] with | null -> "" | l -> sprintf " (redirect to %s not followed)" l
+        failwithf "HTTP %d%s" code location
+
 // Custom exception for HTTP errors with status code
 exception HttpException of int * string
 
@@ -336,6 +562,8 @@ let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * o
     ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
 
     let request = WebRequest.Create(apiBase + endpoint) :?> HttpWebRequest
+    // Never follow redirects: HMAC auth headers must not leak cross-origin
+    request.AllowAutoRedirect <- false
     request.Method <- method
     request.ContentType <- "application/json"
     request.Timeout <- 300000
@@ -379,26 +607,14 @@ let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * o
 
     try
         use response = request.GetResponse() :?> HttpWebResponse
-        if response.StatusCode <> HttpStatusCode.OK then
-            failwithf "HTTP %A" response.StatusCode
+        ensureSuccess response
         use reader = new StreamReader(response.GetResponseStream())
         let responseText = reader.ReadToEnd()
         parseJson responseText
     with
     | :? WebException as ex ->
-        let errorMsg =
-            if ex.Response <> null then
-                use reader = new StreamReader(ex.Response.GetResponseStream())
-                reader.ReadToEnd()
-            else
-                ex.Message
-
-        let statusCode =
-            if ex.Response <> null then
-                let httpResponse = ex.Response :?> HttpWebResponse
-                int httpResponse.StatusCode
-            else
-                0
+        let (statusCode, errorMsg, retryAfter) = webErrorDetails ex
+        exitOnCreditOrRateError statusCode errorMsg retryAfter
 
         // Check for clock drift error
         if errorMsg.Contains("timestamp") && (errorMsg.Contains("401") || errorMsg.Contains("expired") || errorMsg.Contains("invalid")) then
@@ -445,6 +661,8 @@ let apiRequestPatch (endpoint: string) (data: (string * obj) list) (publicKey: s
     ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
 
     let request = WebRequest.Create(apiBase + endpoint) :?> HttpWebRequest
+    // Never follow redirects: HMAC auth headers must not leak cross-origin
+    request.AllowAutoRedirect <- false
     request.Method <- "PATCH"
     request.ContentType <- "application/json"
     request.Timeout <- 300000
@@ -454,7 +672,8 @@ let apiRequestPatch (endpoint: string) (data: (string * obj) list) (publicKey: s
     // Add HMAC authentication headers if secretKey is provided
     if not (String.IsNullOrEmpty(secretKey)) then
         let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-        let message = sprintf "%d:%s:%s:%s" timestamp "PATCH" endpoint body
+        let signPath = endpoint.Split([|'?'|], 2).[0]
+        let message = sprintf "%d:%s:%s:%s" timestamp "PATCH" signPath body
 
         use hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey))
         let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message))
@@ -473,19 +692,14 @@ let apiRequestPatch (endpoint: string) (data: (string * obj) list) (publicKey: s
 
     try
         use response = request.GetResponse() :?> HttpWebResponse
-        if response.StatusCode <> HttpStatusCode.OK then
-            failwithf "HTTP %A" response.StatusCode
+        ensureSuccess response
         use reader = new StreamReader(response.GetResponseStream())
         let responseText = reader.ReadToEnd()
         parseJson responseText
     with
     | :? WebException as ex ->
-        let errorMsg =
-            if ex.Response <> null then
-                use reader = new StreamReader(ex.Response.GetResponseStream())
-                reader.ReadToEnd()
-            else
-                ex.Message
+        let (statusCode, errorMsg, retryAfter) = webErrorDetails ex
+        exitOnCreditOrRateError statusCode errorMsg retryAfter
 
         // Check for clock drift error
         if errorMsg.Contains("timestamp") && (errorMsg.Contains("401") || errorMsg.Contains("expired") || errorMsg.Contains("invalid")) then
@@ -503,6 +717,8 @@ let apiRequestText (endpoint: string) (method: string) (body: string) (publicKey
     ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
 
     let request = WebRequest.Create(apiBase + endpoint) :?> HttpWebRequest
+    // Never follow redirects: HMAC auth headers must not leak cross-origin
+    request.AllowAutoRedirect <- false
     request.Method <- method
     request.ContentType <- "text/plain"
     request.Timeout <- 300000
@@ -512,7 +728,8 @@ let apiRequestText (endpoint: string) (method: string) (body: string) (publicKey
     // Add HMAC authentication headers if secretKey is provided
     if not (String.IsNullOrEmpty(secretKey)) then
         let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-        let message = sprintf "%d:%s:%s:%s" timestamp method endpoint bodyContent
+        let signPath = endpoint.Split([|'?'|], 2).[0]
+        let message = sprintf "%d:%s:%s:%s" timestamp method signPath bodyContent
 
         use hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey))
         let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message))
@@ -532,16 +749,13 @@ let apiRequestText (endpoint: string) (method: string) (body: string) (publicKey
 
     try
         use response = request.GetResponse() :?> HttpWebResponse
+        ensureSuccess response
         use reader = new StreamReader(response.GetResponseStream())
         reader.ReadToEnd()
     with
     | :? WebException as ex ->
-        let errorMsg =
-            if ex.Response <> null then
-                use reader = new StreamReader(ex.Response.GetResponseStream())
-                reader.ReadToEnd()
-            else
-                ex.Message
+        let (statusCode, errorMsg, retryAfter) = webErrorDetails ex
+        exitOnCreditOrRateError statusCode errorMsg retryAfter
         failwithf "HTTP error - %s" errorMsg
 
 let getLanguagesCachePath () =
@@ -762,9 +976,15 @@ let cmdSession (args: Args) =
         printfn "%sSession restored from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     elif args.SessionList then
-        let result = apiRequest "/sessions" "GET" None publicKey secretKey
-        printfn "%-40s %-10s %-10s %s" "ID" "Shell" "Status" "Created"
-        printfn "No sessions (list parsing not implemented)"
+        let text = apiRequestText "/sessions" "GET" "" publicKey secretKey
+        let sessions = jsonListItems text "sessions"
+        if List.isEmpty sessions then
+            printfn "No active sessions"
+        else
+            printfn "%-40s %-10s %-10s %s" "ID" "Shell" "Status" "Created"
+            for s in sessions do
+                let f k = defaultArg (jsonTopText s k) "N/A"
+                printfn "%-40s %-10s %-10s %s" (f "id") (f "shell") (f "status") (f "created_at")
     elif args.SessionKill.IsSome then
         let result = apiRequest (sprintf "/sessions/%s" args.SessionKill.Value) "DELETE" None publicKey secretKey
         printfn "%sSession terminated: %s%s" green args.SessionKill.Value reset
@@ -811,12 +1031,15 @@ let openBrowser (url: string) =
 // Signed POST; returns (status, raw JSON body) for any status (non-2xx bodies included).
 let signedPost (publicKey: string) (secretKey: string) (path: string) (body: string) (otp: string option) (challenge: string) =
     let request = WebRequest.Create(apiBase + path) :?> HttpWebRequest
+    // Never follow redirects: HMAC auth headers must not leak cross-origin
+    request.AllowAutoRedirect <- false
     request.Method <- "POST"
     request.ContentType <- "application/json"
     request.Timeout <- 120000
     let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
     use hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey))
-    let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(sprintf "%d:POST:%s:%s" timestamp path body))
+    let signPath = path.Split([|'?'|], 2).[0]
+    let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(sprintf "%d:POST:%s:%s" timestamp signPath body))
     request.Headers.Add("Authorization", sprintf "Bearer %s" publicKey)
     request.Headers.Add("X-Timestamp", timestamp.ToString())
     request.Headers.Add("X-Signature", BitConverter.ToString(hash).Replace("-", "").ToLower())
@@ -1044,6 +1267,7 @@ let cmdKeyRotate (args: Args) =
     | None -> ()
     | Some (status, text) ->
         if status <> 200 then
+            exitOnCreditOrRateError status text ""
             if status = 403 && field text "error" = Some "email_required" then
                 eprintfn "Error: this key has no email; add one or use POST /keys/recover"
                 exit 3
@@ -1232,9 +1456,20 @@ let cmdService (args: Args) =
         printfn "%sService restored from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     elif args.ServiceList then
-        let result = apiRequest "/services" "GET" None publicKey secretKey
-        printfn "%-20s %-15s %-10s %-15s %s" "ID" "Name" "Status" "Ports" "Domains"
-        printfn "No services (list parsing not implemented)"
+        let text = apiRequestText "/services" "GET" "" publicKey secretKey
+        let services = jsonListItems text "services"
+        if List.isEmpty services then
+            printfn "No services"
+        else
+            printfn "%-20s %-15s %-10s %-15s %s" "ID" "Name" "Status" "Ports" "Domains"
+            for s in services do
+                let f k = defaultArg (jsonTopText s k) "N/A"
+                let joined k =
+                    match jsonTopRaw s k with
+                    | Some raw -> jsonArrayItems raw |> List.map jsonUnquote |> String.concat ","
+                    | None -> ""
+                let status = defaultArg (jsonTopText s "status" |> Option.orElse (jsonTopText s "state")) "N/A"
+                printfn "%-20s %-15s %-10s %-15s %s" (f "id") (f "name") status (joined "ports") (joined "domains")
     elif args.ServiceInfo.IsSome then
         let result = apiRequest (sprintf "/services/%s" args.ServiceInfo.Value) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))

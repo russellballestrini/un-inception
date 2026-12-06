@@ -179,7 +179,7 @@ let extMap =
         (".lisp", "commonlisp"); (".erl", "erlang"); (".ex", "elixir"); (".exs", "elixir")
         (".jl", "julia"); (".r", "r"); (".R", "r"); (".cr", "crystal")
         (".d", "d"); (".nim", "nim"); (".zig", "zig"); (".v", "v")
-        (".dart", "dart"); (".groovy", "groovy"); (".scala", "scala")
+        (".dart", "dart"); (".groovy", "groovy")
         (".f90", "fortran"); (".f95", "fortran"); (".cob", "cobol")
         (".pro", "prolog"); (".forth", "forth"); (".4th", "forth")
         (".tcl", "tcl"); (".raku", "raku"); (".m", "objc")

@@ -66,19 +66,49 @@ class Un
 
     private static readonly Dictionary<string, string> ExtMap = new Dictionary<string, string>
     {
-        {".py", "python"}, {".js", "javascript"}, {".ts", "typescript"},
-        {".rb", "ruby"}, {".php", "php"}, {".pl", "perl"}, {".lua", "lua"},
-        {".sh", "bash"}, {".go", "go"}, {".rs", "rust"}, {".c", "c"},
+        {".py", "python"},
+        {".js", "javascript"}, {".mjs", "javascript"}, {".cjs", "javascript"},
+        {".ts", "typescript"},
+        {".rb", "ruby"},
+        {".php", "php"},
+        {".pl", "perl"}, {".pm", "perl"},
+        {".raku", "raku"}, {".rakumod", "raku"}, {".p6", "raku"}, {".pl6", "raku"},
+        {".sh", "bash"}, {".bash", "bash"},
+        {".r", "r"}, {".R", "r"},
+        {".lua", "lua"},
+        {".go", "go"},
+        {".rs", "rust"},
+        {".c", "c"},
         {".cpp", "cpp"}, {".cc", "cpp"}, {".cxx", "cpp"},
-        {".java", "java"}, {".kt", "kotlin"}, {".cs", "csharp"}, {".fs", "fsharp"},
-        {".hs", "haskell"}, {".ml", "ocaml"}, {".clj", "clojure"}, {".scm", "scheme"},
-        {".lisp", "commonlisp"}, {".erl", "erlang"}, {".ex", "elixir"}, {".exs", "elixir"},
-        {".jl", "julia"}, {".r", "r"}, {".R", "r"}, {".cr", "crystal"},
-        {".d", "d"}, {".nim", "nim"}, {".zig", "zig"}, {".v", "v"},
-        {".dart", "dart"}, {".groovy", "groovy"}, {".scala", "scala"},
-        {".f90", "fortran"}, {".f95", "fortran"}, {".cob", "cobol"},
-        {".pro", "prolog"}, {".forth", "forth"}, {".4th", "forth"},
-        {".tcl", "tcl"}, {".raku", "raku"}, {".m", "objc"}
+        {".java", "java"},
+        {".kt", "kotlin"}, {".kts", "kotlin"},
+        {".m", "objc"},
+        {".cs", "csharp"},
+        {".fs", "fsharp"}, {".fsx", "fsharp"},
+        {".hs", "haskell"},
+        {".ml", "ocaml"},
+        {".clj", "clojure"},
+        {".scm", "scheme"}, {".ss", "scheme"},
+        {".erl", "erlang"},
+        {".ex", "elixir"}, {".exs", "elixir"},
+        {".jl", "julia"},
+        {".d", "d"},
+        {".nim", "nim"},
+        {".zig", "zig"},
+        {".v", "v"},
+        {".cr", "crystal"},
+        {".dart", "dart"},
+        {".groovy", "groovy"},
+        {".f", "fortran"}, {".f90", "fortran"}, {".f95", "fortran"},
+        {".f03", "fortran"}, {".f08", "fortran"},
+        {".lisp", "commonlisp"}, {".cl", "commonlisp"},
+        {".lsp", "lumbda"},
+        {".cob", "cobol"}, {".cbl", "cobol"},
+        {".tcl", "tcl"},
+        {".awk", "awk"},
+        {".pro", "prolog"}, {".p", "prolog"},
+        {".4th", "forth"}, {".forth", "forth"}, {".fth", "forth"},
+        {".ps1", "powershell"}
     };
 
     static void Main(string[] args)
@@ -450,13 +480,14 @@ class Un
     static (int, Dictionary<string, object>) SignedPost(string publicKey, string secretKey, string path, string body, string otp, string challenge)
     {
         HttpWebRequest request = (HttpWebRequest)WebRequest.Create(API_BASE + path);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
         request.Method = "POST";
         request.ContentType = "application/json";
         request.Timeout = 120000;
         long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey)))
         {
-            byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}:POST:{path}:{body}"));
+            byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes($"{timestamp}:POST:{path.Split('?')[0]}:{body}"));
             request.Headers.Add("Authorization", $"Bearer {publicKey}");
             request.Headers.Add("X-Timestamp", timestamp.ToString());
             request.Headers.Add("X-Signature", BitConverter.ToString(hash).Replace("-", "").ToLower());
@@ -972,7 +1003,12 @@ class Un
         {
             throw new Exception("Cannot detect language: no file extension");
         }
-        string ext = filename.Substring(dotIndex).ToLower();
+        string ext = filename.Substring(dotIndex);
+        // A dot in a directory name ("pkg.d/run") is not an extension
+        if (ext.Contains("/"))
+        {
+            throw new Exception("Cannot detect language: no file extension");
+        }
         if (!ExtMap.ContainsKey(ext))
         {
             throw new Exception($"Unsupported file extension: {ext}");
@@ -985,6 +1021,7 @@ class Un
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
 
         HttpWebRequest request = (HttpWebRequest)WebRequest.Create(API_BASE + endpoint);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
         request.Method = method;
         request.ContentType = "application/json";
         request.Timeout = 300000;
@@ -1053,16 +1090,16 @@ class Un
         {
             string error = "";
             int statusCode = 0;
-            if (ex.Response != null)
+            string retryAfter = null;
+            if (ex.Response == null) throw;
+            using (StreamReader reader = new StreamReader(ex.Response.GetResponseStream()))
             {
-                using (StreamReader reader = new StreamReader(ex.Response.GetResponseStream()))
-                {
-                    error = reader.ReadToEnd();
-                }
-                if (ex.Response is HttpWebResponse httpResponse)
-                {
-                    statusCode = (int)httpResponse.StatusCode;
-                }
+                error = reader.ReadToEnd();
+            }
+            if (ex.Response is HttpWebResponse httpResponse)
+            {
+                statusCode = (int)httpResponse.StatusCode;
+                retryAfter = httpResponse.Headers["Retry-After"];
             }
 
             // Check for clock drift errors
@@ -1077,19 +1114,17 @@ class Un
                 Environment.Exit(1);
             }
 
-            throw new HttpException(statusCode, error);
+            throw new HttpException(statusCode, error, retryAfter);
         }
     }
 
-    // Custom exception to preserve HTTP status code
-    class HttpException : Exception
+    // Custom exception to preserve HTTP status code; 402/403/429 details come
+    // from UnsandboxApiException (API message, top-up URL, retry hint)
+    class HttpException : UnsandboxApiException
     {
-        public int StatusCode { get; }
-        public string ResponseBody { get; }
-        public HttpException(int statusCode, string responseBody) : base($"HTTP {statusCode}: {responseBody}")
+        public HttpException(int statusCode, string responseBody, string retryAfterHeader = null)
+            : base(statusCode, responseBody, retryAfterHeader)
         {
-            StatusCode = statusCode;
-            ResponseBody = responseBody;
         }
     }
 
@@ -1132,6 +1167,7 @@ class Un
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
 
         HttpWebRequest request = (HttpWebRequest)WebRequest.Create(API_BASE + endpoint);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
         request.Method = method;
         request.ContentType = "text/plain";
         request.Timeout = 300000;
@@ -1180,17 +1216,14 @@ class Un
                 }
             }
         }
-        catch (WebException ex)
+        catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
         {
-            string error = "";
-            if (ex.Response != null)
+            string error;
+            using (StreamReader reader = new StreamReader(errResponse.GetResponseStream()))
             {
-                using (StreamReader reader = new StreamReader(ex.Response.GetResponseStream()))
-                {
-                    error = reader.ReadToEnd();
-                }
+                error = reader.ReadToEnd();
             }
-            throw new Exception($"HTTP error - {error}");
+            throw new HttpException((int)errResponse.StatusCode, error, errResponse.Headers["Retry-After"]);
         }
     }
 
@@ -1870,20 +1903,49 @@ public static class Unsandbox
     /// <summary>Extension map for language detection</summary>
     public static readonly Dictionary<string, string> ExtMap = new Dictionary<string, string>
     {
-        {".py", "python"}, {".js", "javascript"}, {".ts", "typescript"},
-        {".rb", "ruby"}, {".php", "php"}, {".pl", "perl"}, {".lua", "lua"},
-        {".sh", "bash"}, {".go", "go"}, {".rs", "rust"}, {".c", "c"},
+        {".py", "python"},
+        {".js", "javascript"}, {".mjs", "javascript"}, {".cjs", "javascript"},
+        {".ts", "typescript"},
+        {".rb", "ruby"},
+        {".php", "php"},
+        {".pl", "perl"}, {".pm", "perl"},
+        {".raku", "raku"}, {".rakumod", "raku"}, {".p6", "raku"}, {".pl6", "raku"},
+        {".sh", "bash"}, {".bash", "bash"},
+        {".r", "r"}, {".R", "r"},
+        {".lua", "lua"},
+        {".go", "go"},
+        {".rs", "rust"},
+        {".c", "c"},
         {".cpp", "cpp"}, {".cc", "cpp"}, {".cxx", "cpp"},
-        {".java", "java"}, {".kt", "kotlin"}, {".cs", "csharp"}, {".fs", "fsharp"},
-        {".ps1", "powershell"}, {".hs", "haskell"}, {".ml", "ocaml"},
-        {".clj", "clojure"}, {".scm", "scheme"}, {".lisp", "commonlisp"},
-        {".erl", "erlang"}, {".ex", "elixir"}, {".exs", "elixir"},
-        {".jl", "julia"}, {".r", "r"}, {".R", "r"}, {".cr", "crystal"},
-        {".d", "d"}, {".nim", "nim"}, {".zig", "zig"}, {".v", "v"},
-        {".dart", "dart"}, {".groovy", "groovy"}, {".scala", "scala"},
-        {".f90", "fortran"}, {".f95", "fortran"}, {".cob", "cobol"},
-        {".pro", "prolog"}, {".forth", "forth"}, {".4th", "forth"},
-        {".tcl", "tcl"}, {".raku", "raku"}, {".m", "objc"}
+        {".java", "java"},
+        {".kt", "kotlin"}, {".kts", "kotlin"},
+        {".m", "objc"},
+        {".cs", "csharp"},
+        {".fs", "fsharp"}, {".fsx", "fsharp"},
+        {".hs", "haskell"},
+        {".ml", "ocaml"},
+        {".clj", "clojure"},
+        {".scm", "scheme"}, {".ss", "scheme"},
+        {".erl", "erlang"},
+        {".ex", "elixir"}, {".exs", "elixir"},
+        {".jl", "julia"},
+        {".d", "d"},
+        {".nim", "nim"},
+        {".zig", "zig"},
+        {".v", "v"},
+        {".cr", "crystal"},
+        {".dart", "dart"},
+        {".groovy", "groovy"},
+        {".f", "fortran"}, {".f90", "fortran"}, {".f95", "fortran"},
+        {".f03", "fortran"}, {".f08", "fortran"},
+        {".lisp", "commonlisp"}, {".cl", "commonlisp"},
+        {".lsp", "lumbda"},
+        {".cob", "cobol"}, {".cbl", "cobol"},
+        {".tcl", "tcl"},
+        {".awk", "awk"},
+        {".pro", "prolog"}, {".p", "prolog"},
+        {".4th", "forth"}, {".forth", "forth"}, {".fth", "forth"},
+        {".ps1", "powershell"}
     };
 
     /// <summary>
@@ -2080,7 +2142,9 @@ public static class Unsandbox
     {
         int dotIndex = filename.LastIndexOf('.');
         if (dotIndex == -1) return null;
-        string ext = filename.Substring(dotIndex).ToLower();
+        string ext = filename.Substring(dotIndex);
+        // A dot in a directory name ("pkg.d/run") is not an extension
+        if (ext.Contains("/")) return null;
         return ExtMap.ContainsKey(ext) ? ExtMap[ext] : null;
     }
 
@@ -2665,6 +2729,7 @@ public static class Unsandbox
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
             var request = (HttpWebRequest)WebRequest.Create(API_BASE + "/health");
+            request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
             request.Method = "GET";
             request.Timeout = 10000;
             using (var response = (HttpWebResponse)request.GetResponse())
@@ -2708,6 +2773,7 @@ public static class Unsandbox
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
 
         var request = (HttpWebRequest)WebRequest.Create(API_BASE + endpoint);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
         request.Method = method;
         request.ContentType = "application/json";
         request.Timeout = 300000;
@@ -2741,11 +2807,18 @@ public static class Unsandbox
                 stream.Write(bytes, 0, bytes.Length);
         }
 
-        using (var response = (HttpWebResponse)request.GetResponse())
-        using (var reader = new StreamReader(response.GetResponseStream()))
+        try
         {
-            var responseText = reader.ReadToEnd();
-            return ParseJson(responseText);
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream()))
+            {
+                var responseText = reader.ReadToEnd();
+                return ParseJson(responseText);
+            }
+        }
+        catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
+        {
+            throw UnsandboxApiException.FromResponse(errResponse);
         }
     }
 
@@ -2754,6 +2827,7 @@ public static class Unsandbox
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
 
         var request = (HttpWebRequest)WebRequest.Create(API_BASE + endpoint);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
         request.Method = method;
         request.ContentType = "text/plain";
         request.Timeout = 300000;
@@ -2782,7 +2856,14 @@ public static class Unsandbox
         using (Stream stream = request.GetRequestStream())
             stream.Write(bytes, 0, bytes.Length);
 
-        using (var response = (HttpWebResponse)request.GetResponse()) { }
+        try
+        {
+            using (var response = (HttpWebResponse)request.GetResponse()) { }
+        }
+        catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
+        {
+            throw UnsandboxApiException.FromResponse(errResponse);
+        }
     }
 
     private static string ToJson(Dictionary<string, object> dict)
@@ -2819,6 +2900,14 @@ public static class Unsandbox
         }
         if (val is Dictionary<string, object> dict) return ToJson(dict);
         return $"\"{val}\"";
+    }
+
+    /// <summary>Parse an error body as a JSON object; empty on anything else.</summary>
+    internal static Dictionary<string, object> ParseErrorBody(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return new Dictionary<string, object>();
+        try { return ParseJson(body) ?? new Dictionary<string, object>(); }
+        catch { return new Dictionary<string, object>(); }
     }
 
     private static Dictionary<string, object> ParseJson(string json)
@@ -2943,6 +3032,134 @@ public static class Unsandbox
 
     private static double GetDouble(Dictionary<string, object> result, string key)
         => result.ContainsKey(key) && result[key] is double d ? d : 0;
+}
+
+// --- API Errors ---
+
+/// <summary>
+/// Thrown when our API answers with a non-2xx status. Carries our API's own
+/// message, a top-up URL on 402 / credit-required 403 (buy_credit_url,
+/// fund.card_url, or topup_url), and a retry hint on 429 (Retry-After header
+/// or body retry_after_s / retry_after).
+/// </summary>
+public class UnsandboxApiException : Exception
+{
+    public int StatusCode { get; }
+    public string ResponseBody { get; }
+    /// <summary>Body "message", else "error", or null.</summary>
+    public string ApiMessage { get; }
+    /// <summary>buy_credit_url, else fund.card_url, else topup_url, or null.</summary>
+    public string UpgradeUrl { get; }
+    /// <summary>Retry hint in seconds, or -1 when unknown.</summary>
+    public int RetryAfterSeconds { get; }
+    /// <summary>True for 402, and for 403 responses that ask for credit/payment.</summary>
+    public bool CreditRequired { get; }
+    /// <summary>True for HTTP 429 (rate limited / concurrency limit).</summary>
+    public bool IsRateLimited => StatusCode == 429;
+
+    public UnsandboxApiException(int statusCode, string responseBody, string retryAfterHeader = null)
+        : this(statusCode, responseBody, Unsandbox.ParseErrorBody(responseBody), retryAfterHeader)
+    {
+    }
+
+    private UnsandboxApiException(int statusCode, string responseBody, Dictionary<string, object> json, string retryAfterHeader)
+        : base(Describe(statusCode, responseBody, json, retryAfterHeader))
+    {
+        StatusCode = statusCode;
+        ResponseBody = responseBody ?? "";
+        ApiMessage = ExtractMessage(json);
+        UpgradeUrl = ExtractUpgradeUrl(json);
+        RetryAfterSeconds = ExtractRetryAfter(retryAfterHeader, json);
+        CreditRequired = IsCreditRequired(statusCode, json);
+    }
+
+    /// <summary>Build from an error HttpWebResponse (reads body and Retry-After).</summary>
+    public static UnsandboxApiException FromResponse(HttpWebResponse response)
+    {
+        string body = "";
+        try
+        {
+            using (var reader = new StreamReader(response.GetResponseStream()))
+                body = reader.ReadToEnd();
+        }
+        catch (Exception) { }
+        return new UnsandboxApiException((int)response.StatusCode, body, response.Headers["Retry-After"]);
+    }
+
+    private static string NonEmpty(object v) => v is string s && s.Length > 0 ? s : null;
+
+    private static string ExtractMessage(Dictionary<string, object> json)
+    {
+        json.TryGetValue("message", out var m);
+        json.TryGetValue("error", out var e);
+        return NonEmpty(m) ?? NonEmpty(e);
+    }
+
+    private static string ExtractUpgradeUrl(Dictionary<string, object> json)
+    {
+        json.TryGetValue("buy_credit_url", out var b);
+        string url = NonEmpty(b);
+        if (url == null && json.TryGetValue("fund", out var f) && f is Dictionary<string, object> fund)
+        {
+            fund.TryGetValue("card_url", out var c);
+            url = NonEmpty(c);
+        }
+        if (url == null)
+        {
+            json.TryGetValue("topup_url", out var t);
+            url = NonEmpty(t);
+        }
+        return url;
+    }
+
+    private static int ExtractRetryAfter(string header, Dictionary<string, object> json)
+    {
+        if (!string.IsNullOrEmpty(header) && int.TryParse(header.Trim(), out int h) && h >= 0) return h;
+        foreach (var key in new[] { "retry_after_s", "retry_after" })
+        {
+            if (!json.TryGetValue(key, out var v) || v == null) continue;
+            if (double.TryParse(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d))
+                return Math.Max(0, (int)Math.Ceiling(d));
+        }
+        return -1;
+    }
+
+    private static bool IsCreditRequired(int status, Dictionary<string, object> json)
+    {
+        if (status == 402) return true;
+        if (status != 403) return false;
+        if (ExtractUpgradeUrl(json) != null) return true;
+        foreach (var key in new[] { "error", "code" })
+        {
+            if (!json.TryGetValue(key, out var v) || v == null) continue;
+            string s = v.ToString().ToLowerInvariant();
+            if (s.Contains("credit") || s.Contains("payment") || s.Contains("insufficient")) return true;
+        }
+        return false;
+    }
+
+    private static string Describe(int status, string body, Dictionary<string, object> json, string retryAfterHeader)
+    {
+        string msg = ExtractMessage(json);
+        if (msg == null && !string.IsNullOrWhiteSpace(body) && !body.TrimStart().StartsWith("{")) msg = body.Trim();
+        var sb = new StringBuilder();
+        if (status == 402) sb.Append("Payment required (HTTP 402)");
+        else if (status == 429) sb.Append("Rate limit exceeded (HTTP 429)");
+        else sb.Append($"HTTP {status}");
+        if (msg != null) sb.Append(": ").Append(msg);
+        if (status == 402 || status == 403 || status == 429)
+        {
+            string url = ExtractUpgradeUrl(json);
+            if (url != null) sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
+        }
+        if (status == 429)
+        {
+            int retry = ExtractRetryAfter(retryAfterHeader, json);
+            if (retry >= 0) sb.Append($"\nRetry after {retry}s");
+        }
+        return sb.ToString();
+    }
 }
 
 // --- Data Types ---

@@ -98,6 +98,8 @@ let PORTAL_BASE: String = {
 }()
 let POLL_DELAYS_MS: [Int] = [300, 450, 700, 900, 650, 1600, 2000]
 let LANGUAGES_CACHE_TTL: TimeInterval = 3600  // 1 hour
+/// Max consecutive 429 responses tolerated by waitForJob before giving up.
+let MAX_RATE_LIMIT_RETRIES = 10
 
 // MARK: - Errors
 
@@ -114,12 +116,136 @@ enum UnsandboxError: Error, CustomStringConvertible {
         switch self {
         case .credentialsNotFound(let msg): return "Credentials error: \(msg)"
         case .networkError(let msg): return "Network error: \(msg)"
-        case .apiError(let code, let msg): return "API error (\(code)): \(msg)"
+        case .apiError(let code, let msg): return "API error (\(code)): \(extractApiMessage(parseErrorBody(msg)) ?? msg)"
         case .invalidResponse(let msg): return "Invalid response: \(msg)"
         case .timeout(let msg): return "Timeout: \(msg)"
         case .invalidArgument(let msg): return "Invalid argument: \(msg)"
         case .fileNotFound(let msg): return "File not found: \(msg)"
         }
+    }
+}
+
+// MARK: - HTTP Session
+
+/// Never follow redirects: our HMAC headers (Authorization, X-Signature)
+/// must not leak to another host. The 3xx response is handed back as-is.
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// Shared session for every request; redirects disabled (see NoRedirectDelegate).
+let UN_SESSION: URLSession = URLSession(configuration: .default, delegate: NoRedirectDelegate(), delegateQueue: nil)
+
+// MARK: - API Error Details (402 / 403 / 429)
+
+/// Parse an error body as a JSON object; nil on anything else.
+func parseErrorBody(_ body: String) -> [String: Any]? {
+    guard let data = body.data(using: .utf8) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
+
+private func nonEmptyString(_ v: Any?) -> String? {
+    if let s = v as? String, !s.isEmpty { return s }
+    return nil
+}
+
+/// Our API's message (body "message", else "error"), or nil.
+func extractApiMessage(_ json: [String: Any]?) -> String? {
+    guard let json = json else { return nil }
+    return nonEmptyString(json["message"]) ?? nonEmptyString(json["error"])
+}
+
+/// Top-up URL: buy_credit_url, else fund.card_url, else topup_url.
+func extractUpgradeUrl(_ json: [String: Any]?) -> String? {
+    guard let json = json else { return nil }
+    if let url = nonEmptyString(json["buy_credit_url"]) { return url }
+    if let fund = json["fund"] as? [String: Any], let url = nonEmptyString(fund["card_url"]) { return url }
+    return nonEmptyString(json["topup_url"])
+}
+
+/// Retry hint in seconds from body retry_after_s / retry_after, or nil.
+func extractRetryAfter(_ json: [String: Any]?) -> Int? {
+    guard let json = json else { return nil }
+    for key in ["retry_after_s", "retry_after"] {
+        if let n = json[key] as? NSNumber { return max(0, Int(n.doubleValue.rounded(.up))) }
+        if let s = json[key] as? String, let d = Double(s) { return max(0, Int(d.rounded(.up))) }
+    }
+    return nil
+}
+
+/// Build an apiError from an HTTP error response. A numeric Retry-After
+/// header is folded into the JSON body as retry_after_s (unless the body
+/// already has one) so callers read one field; the body stays parseable JSON.
+func apiErrorFromResponse(_ status: Int, data: Data?, response: HTTPURLResponse?) -> UnsandboxError {
+    var body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    if let header = response?.value(forHTTPHeaderField: "Retry-After"),
+       let secs = Int(header.trimmingCharacters(in: .whitespaces)), secs >= 0 {
+        var json = parseErrorBody(body) ?? (body.isEmpty ? [:] : ["message": body])
+        if json["retry_after_s"] == nil {
+            json["retry_after_s"] = secs
+            if let d = try? JSONSerialization.data(withJSONObject: json),
+               let s = String(data: d, encoding: .utf8) {
+                body = s
+            }
+        }
+    }
+    if body.isEmpty { body = "HTTP \(status)" }
+    return UnsandboxError.apiError(status, body)
+}
+
+extension UnsandboxError {
+    /// Our API's message for an apiError (body "message", else "error"), or nil.
+    var apiMessage: String? {
+        if case .apiError(_, let body) = self { return extractApiMessage(parseErrorBody(body)) }
+        return nil
+    }
+
+    /// Top-up URL (buy_credit_url, fund.card_url, or topup_url), or nil.
+    var upgradeUrl: String? {
+        if case .apiError(_, let body) = self { return extractUpgradeUrl(parseErrorBody(body)) }
+        return nil
+    }
+
+    /// Retry hint in seconds (Retry-After header or body retry_after_s), or nil.
+    var retryAfterSeconds: Int? {
+        if case .apiError(_, let body) = self { return extractRetryAfter(parseErrorBody(body)) }
+        return nil
+    }
+
+    /// True for 402, and for 403 responses that ask for credit/payment.
+    var isCreditRequired: Bool {
+        guard case .apiError(let code, let body) = self else { return false }
+        if code == 402 { return true }
+        if code != 403 { return false }
+        let json = parseErrorBody(body)
+        if extractUpgradeUrl(json) != nil { return true }
+        for k in ["error", "code"] {
+            if let v = json?[k] {
+                let s = "\(v)".lowercased()
+                if s.contains("credit") || s.contains("payment") || s.contains("insufficient") { return true }
+            }
+        }
+        return false
+    }
+
+    /// True for HTTP 429 (rate limited / concurrency limit).
+    var isRateLimited: Bool {
+        if case .apiError(let code, _) = self { return code == 429 }
+        return false
+    }
+
+    /// CLI hint: "Error: msg" plus top-up and retry lines when known.
+    var formatHint: String {
+        guard case .apiError(let code, _) = self else { return "Error: \(self)" }
+        var out = "Error: " + (apiMessage ?? "HTTP \(code)")
+        if let url = upgradeUrl { out += "\nTop up credit: \(url)" }
+        if code == 429, let secs = retryAfterSeconds { out += "\nRetry after \(secs)s" }
+        return out
     }
 }
 
@@ -402,7 +528,7 @@ func handleSudoChallenge(responseData: [String: Any], publicKey: String, secretK
 
     let semaphore = DispatchSemaphore(value: 0)
 
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
 
         if let error = error {
@@ -432,8 +558,7 @@ func handleSudoChallenge(responseData: [String: Any], publicKey: String, secretK
                 result = [:]
             }
         } else {
-            let body = String(data: data, encoding: .utf8) ?? "Unknown error"
-            requestError = UnsandboxError.apiError(httpResponse.statusCode, body)
+            requestError = apiErrorFromResponse(httpResponse.statusCode, data: data, response: httpResponse)
         }
     }
 
@@ -477,7 +602,7 @@ func makeRequestWithSudo(method: String, path: String, publicKey: String, secret
 
     let semaphore = DispatchSemaphore(value: 0)
 
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
 
         if let error = error {
@@ -491,6 +616,13 @@ func makeRequestWithSudo(method: String, path: String, publicKey: String, secret
         }
 
         statusCode = httpResponse.statusCode
+
+        // Anything but success or a 428 sudo challenge is an error: surface
+        // message / top-up URL / Retry-After (3xx too: redirects never followed)
+        if statusCode >= 300 && statusCode != 428 {
+            requestError = apiErrorFromResponse(statusCode, data: data, response: httpResponse)
+            return
+        }
 
         guard let data = data else {
             result = [:]
@@ -549,7 +681,7 @@ func makeRequest(method: String, path: String, publicKey: String, secretKey: Str
 
     let semaphore = DispatchSemaphore(value: 0)
 
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
 
         if let error = error {
@@ -567,9 +699,9 @@ func makeRequest(method: String, path: String, publicKey: String, secretKey: Str
             return
         }
 
-        if httpResponse.statusCode >= 400 {
-            let body = String(data: data, encoding: .utf8) ?? "Unknown error"
-            requestError = UnsandboxError.apiError(httpResponse.statusCode, body)
+        // 3xx included: redirects are never followed (HMAC headers stay on our host)
+        if httpResponse.statusCode >= 300 {
+            requestError = apiErrorFromResponse(httpResponse.statusCode, data: data, response: httpResponse)
             return
         }
 
@@ -644,14 +776,24 @@ func saveLanguagesCache(_ languages: [String]) {
 
 // MARK: - Language Detection
 
+// Mirrors detect_language_from_extension() in clients/c/src/un.c.
+// Keys are lowercase; detectLanguage() lowercases the extension (".R" -> "r").
 let LANGUAGE_MAP: [String: String] = [
     "py": "python",
     "js": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
     "ts": "typescript",
     "rb": "ruby",
     "php": "php",
     "pl": "perl",
+    "pm": "perl",
+    "raku": "raku",
+    "rakumod": "raku",
+    "p6": "raku",
+    "pl6": "raku",
     "sh": "bash",
+    "bash": "bash",
     "r": "r",
     "lua": "lua",
     "go": "go",
@@ -662,9 +804,11 @@ let LANGUAGE_MAP: [String: String] = [
     "cxx": "cpp",
     "java": "java",
     "kt": "kotlin",
+    "kts": "kotlin",
     "m": "objc",
     "cs": "csharp",
     "fs": "fsharp",
+    "fsx": "fsharp",
     "hs": "haskell",
     "ml": "ocaml",
     "clj": "clojure",
@@ -681,18 +825,24 @@ let LANGUAGE_MAP: [String: String] = [
     "cr": "crystal",
     "dart": "dart",
     "groovy": "groovy",
+    "f": "fortran",
     "f90": "fortran",
     "f95": "fortran",
+    "f03": "fortran",
+    "f08": "fortran",
     "lisp": "commonlisp",
-    "lsp": "commonlisp",
+    "cl": "commonlisp",
+    "lsp": "lumbda",
     "cob": "cobol",
+    "cbl": "cobol",
     "tcl": "tcl",
-    "raku": "raku",
+    "awk": "awk",
     "pro": "prolog",
     "p": "prolog",
     "4th": "forth",
     "forth": "forth",
     "fth": "forth",
+    "ps1": "powershell",
 ]
 
 /// Detect programming language from filename extension
@@ -815,6 +965,7 @@ func getJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil)
 func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil, timeout: TimeInterval? = nil) throws -> [String: Any] {
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var pollCount = 0
+    var rateLimitHits = 0
     let startTime = Date()
 
     while true {
@@ -831,7 +982,19 @@ func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = 
         Thread.sleep(forTimeInterval: Double(POLL_DELAYS_MS[delayIdx]) / 1000.0)
         pollCount += 1
 
-        let response = try getJob(jobId, publicKey: pk, secretKey: sk)
+        let response: [String: Any]
+        do {
+            response = try getJob(jobId, publicKey: pk, secretKey: sk)
+            rateLimitHits = 0
+        } catch let err as UnsandboxError where err.isRateLimited {
+            // 429 while polling: wait (Retry-After, else 2s doubling capped
+            // at 60s) and retry; give up after MAX_RATE_LIMIT_RETRIES.
+            rateLimitHits += 1
+            if rateLimitHits > MAX_RATE_LIMIT_RETRIES { throw err }
+            let secs = err.retryAfterSeconds ?? min(60, 2 << min(rateLimitHits - 1, 5))
+            Thread.sleep(forTimeInterval: Double(min(60, max(1, secs))))
+            continue
+        }
         if let status = response["status"] as? String,
            ["completed", "failed", "timeout", "cancelled"].contains(status) {
             return response
@@ -1053,7 +1216,7 @@ func deleteService(_ serviceId: String, publicKey: String? = nil, secretKey: Str
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "DELETE", path: path, body: nil)
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1091,7 +1254,7 @@ func unlockService(_ serviceId: String, publicKey: String? = nil, secretKey: Str
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "POST", path: path, body: "{}")
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1215,7 +1378,7 @@ func deleteSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: S
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "DELETE", path: path, body: nil)
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1239,7 +1402,7 @@ func unlockSnapshot(_ snapshotId: String, publicKey: String? = nil, secretKey: S
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "POST", path: path, body: "{}")
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1321,7 +1484,7 @@ func deleteImage(_ imageId: String, publicKey: String? = nil, secretKey: String?
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "DELETE", path: path, body: nil)
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1345,7 +1508,7 @@ func unlockImage(_ imageId: String, publicKey: String? = nil, secretKey: String?
 
     if statusCode == 428 {
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "POST", path: path, body: "{}")
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1431,7 +1594,7 @@ func transferImage(_ imageId: String, toApiKey: String, publicKey: String? = nil
     if statusCode == 428 {
         let body = String(data: try JSONSerialization.data(withJSONObject: data), encoding: .utf8)
         return try handleSudoChallenge(responseData: response, publicKey: pk, secretKey: sk, method: "POST", path: path, body: body)
-    } else if statusCode >= 400 {
+    } else if statusCode >= 300 {
         let errorMsg = response["error"] as? String ?? "Unknown error"
         throw UnsandboxError.apiError(statusCode, errorMsg)
     }
@@ -1450,7 +1613,8 @@ func fetchLogs(source: String = "all", lines: Int = 100, since: String = "1h", g
     if let netError = netError { throw UnsandboxError.networkError(netError) }
     let json = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any]
     if status != 200 {
-        throw UnsandboxError.apiError(status, json?["error"] as? String ?? String(data: data ?? Data(), encoding: .utf8) ?? "")
+        let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
+        throw UnsandboxError.apiError(status, raw.isEmpty ? "HTTP \(status)" : raw)
     }
     guard let result = json else { throw UnsandboxError.invalidResponse("Failed to parse JSON") }
     return result
@@ -1484,7 +1648,7 @@ func portalGet(path: String, query: String, publicKey: String, secretKey: String
     request.setValue(signRequest(secretKey: secretKey, timestamp: timestamp, method: "GET", path: path, body: nil), forHTTPHeaderField: "X-Signature")
     var status = 0; var body: Data?; var err: String?
     let semaphore = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: request) { data, response, error in
+    UN_SESSION.dataTask(with: request) { data, response, error in
         if let error = error { err = error.localizedDescription }
         status = (response as? HTTPURLResponse)?.statusCode ?? 0
         body = data
@@ -1508,7 +1672,7 @@ func healthCheck() throws -> [String: Any] {
 
     let semaphore = DispatchSemaphore(value: 0)
 
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
 
         if let error = error {
@@ -1526,9 +1690,9 @@ func healthCheck() throws -> [String: Any] {
             return
         }
 
-        if httpResponse.statusCode >= 400 {
-            let body = String(data: data, encoding: .utf8) ?? "Unknown error"
-            requestError = UnsandboxError.apiError(httpResponse.statusCode, body)
+        // 3xx included: redirects are never followed (HMAC headers stay on our host)
+        if httpResponse.statusCode >= 300 {
+            requestError = apiErrorFromResponse(httpResponse.statusCode, data: data, response: httpResponse)
             return
         }
 
@@ -1584,7 +1748,7 @@ func validateKeys(publicKey: String? = nil, secretKey: String? = nil) throws -> 
 
     let semaphore = DispatchSemaphore(value: 0)
 
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
 
         if let error = error {
@@ -1602,9 +1766,9 @@ func validateKeys(publicKey: String? = nil, secretKey: String? = nil) throws -> 
             return
         }
 
-        if httpResponse.statusCode >= 400 {
-            let body = String(data: data, encoding: .utf8) ?? "Unknown error"
-            requestError = UnsandboxError.apiError(httpResponse.statusCode, body)
+        // 3xx included: redirects are never followed (HMAC headers stay on our host)
+        if httpResponse.statusCode >= 300 {
+            requestError = apiErrorFromResponse(httpResponse.statusCode, data: data, response: httpResponse)
             return
         }
 
@@ -2785,6 +2949,14 @@ final class PaasSSEDelegate: NSObject, URLSessionDataDelegate {
         }
     }
 
+    /// Never follow redirects: HMAC headers must not leak to another host.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error = error { self.error = error.localizedDescription }
         done.signal()
@@ -3017,7 +3189,7 @@ func rotateSecretPost(_ pk: String, _ sk: String, otp: String? = nil, challenge:
     var json: [String: Any] = [:]
     var requestError: Error?
     let semaphore = DispatchSemaphore(value: 0)
-    let task = URLSession.shared.dataTask(with: request) { data, response, error in
+    let task = UN_SESSION.dataTask(with: request) { data, response, error in
         defer { semaphore.signal() }
         if let error = error {
             requestError = UnsandboxError.networkError(error.localizedDescription)
@@ -3143,8 +3315,13 @@ func handleKeyCommand(_ pk: String, _ sk: String) throws {
             default: state = "invalid"
             }
         } else {
-            let msg = json?["error"] as? String ?? json?["message"] as? String ?? body
-            fputs("Error: HTTP \(code) \(msg)\n", stderr)
+            let err = UnsandboxError.apiError(code, body)
+            if code == 402 || code == 429 || err.isCreditRequired {
+                fputs(err.formatHint + "\n", stderr)
+            } else {
+                let msg = json?["message"] as? String ?? json?["error"] as? String ?? body
+                fputs("Error: HTTP \(code) \(msg)\n", stderr)
+            }
             exit(4)
         }
     } catch {
@@ -3317,6 +3494,10 @@ struct UnCLI {
             case .apiError(let code, _) where code == 401:
                 fputs("Error: Authentication failed\n", stderr)
                 exit(3)
+            case .apiError(let code, _) where code == 402 || code == 429 || error.isCreditRequired:
+                // Out of credit / rate limited: our API message, top-up URL, Retry-After
+                fputs(error.formatHint + "\n", stderr)
+                exit(4)
             case .apiError:
                 fputs("Error: API error - \(error)\n", stderr)
                 exit(4)

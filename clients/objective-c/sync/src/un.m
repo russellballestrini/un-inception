@@ -125,21 +125,25 @@ static NSString* const RESET = @"\033[0m";
  * Returns mapping from file extensions to language identifiers.
  */
 NSDictionary* UNGetExtMap(void) {
+    // Mirrors detect_language_from_extension() in clients/c/src/un.c (case-sensitive)
     return @{
-        @"py": @"python", @"js": @"javascript", @"ts": @"typescript",
-        @"rb": @"ruby", @"php": @"php", @"pl": @"perl", @"lua": @"lua",
-        @"sh": @"bash", @"go": @"go", @"rs": @"rust", @"c": @"c",
-        @"cpp": @"cpp", @"cc": @"cpp", @"cxx": @"cpp",
-        @"java": @"java", @"kt": @"kotlin", @"cs": @"csharp", @"fs": @"fsharp",
-        @"hs": @"haskell", @"ml": @"ocaml", @"clj": @"clojure", @"scm": @"scheme",
-        @"lisp": @"commonlisp", @"erl": @"erlang", @"ex": @"elixir", @"exs": @"elixir",
-        @"jl": @"julia", @"r": @"r", @"R": @"r", @"cr": @"crystal",
-        @"d": @"d", @"nim": @"nim", @"zig": @"zig", @"v": @"vlang",
-        @"dart": @"dart", @"groovy": @"groovy", @"scala": @"scala",
-        @"f90": @"fortran", @"f95": @"fortran", @"cob": @"cobol",
-        @"pro": @"prolog", @"forth": @"forth", @"4th": @"forth",
-        @"tcl": @"tcl", @"raku": @"raku", @"pl6": @"raku", @"p6": @"raku",
-        @"m": @"objc", @"awk": @"awk"
+        @"py": @"python", @"js": @"javascript", @"mjs": @"javascript", @"cjs": @"javascript",
+        @"ts": @"typescript", @"rb": @"ruby", @"php": @"php", @"pl": @"perl",
+        @"pm": @"perl", @"raku": @"raku", @"rakumod": @"raku", @"p6": @"raku",
+        @"pl6": @"raku", @"sh": @"bash", @"bash": @"bash", @"r": @"r",
+        @"R": @"r", @"lua": @"lua", @"go": @"go", @"rs": @"rust",
+        @"c": @"c", @"cpp": @"cpp", @"cc": @"cpp", @"cxx": @"cpp",
+        @"java": @"java", @"kt": @"kotlin", @"kts": @"kotlin", @"m": @"objc",
+        @"cs": @"csharp", @"fs": @"fsharp", @"fsx": @"fsharp", @"hs": @"haskell",
+        @"ml": @"ocaml", @"clj": @"clojure", @"scm": @"scheme", @"ss": @"scheme",
+        @"erl": @"erlang", @"ex": @"elixir", @"exs": @"elixir", @"jl": @"julia",
+        @"d": @"d", @"nim": @"nim", @"zig": @"zig", @"v": @"v",
+        @"cr": @"crystal", @"dart": @"dart", @"groovy": @"groovy", @"f": @"fortran",
+        @"f90": @"fortran", @"f95": @"fortran", @"f03": @"fortran", @"f08": @"fortran",
+        @"lisp": @"commonlisp", @"cl": @"commonlisp", @"lsp": @"lumbda", @"cob": @"cobol",
+        @"cbl": @"cobol", @"tcl": @"tcl", @"awk": @"awk", @"pro": @"prolog",
+        @"p": @"prolog", @"4th": @"forth", @"forth": @"forth", @"fth": @"forth",
+        @"ps1": @"powershell"
     };
 }
 
@@ -199,6 +203,176 @@ NSDictionary* UNGetExtMap(void) {
 
 @implementation UNTimeoutError
 @end
+
+// ============================================================================
+// HTTP Transport (redirects disabled)
+// ============================================================================
+
+/**
+ * Never follow redirects: our HMAC headers (Authorization, X-Signature) must
+ * not leak to another host. The 3xx response is handed back to the caller.
+ */
+@interface UNNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation UNNoRedirectDelegate
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+                    newRequest:(NSURLRequest*)request
+             completionHandler:(void (^)(NSURLRequest*))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+/** Shared session for every API/portal request; redirects disabled. */
+static NSURLSession* UNSharedSession(void) {
+    static NSURLSession* session = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]
+                                                delegate:[[UNNoRedirectDelegate alloc] init]
+                                           delegateQueue:nil];
+    });
+    return session;
+}
+
+/**
+ * Blocking request over UNSharedSession (replaces the deprecated
+ * NSURLConnection sendSynchronousRequest, which always follows redirects).
+ */
+NSData* UNSendSynchronousRequest(NSURLRequest* request, NSHTTPURLResponse** outResponse, NSError** outError) {
+    __block NSData* result = nil;
+    __block NSURLResponse* resp = nil;
+    __block NSError* err = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[UNSharedSession() dataTaskWithRequest:request
+                          completionHandler:^(NSData* d, NSURLResponse* r, NSError* e) {
+        result = d;
+        resp = r;
+        err = e;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (outResponse) *outResponse = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse*)resp : nil;
+    if (outError) *outError = err;
+    return result;
+}
+
+// ============================================================================
+// API Error Details (402 / 403 / 429)
+// ============================================================================
+
+static NSString* UNNonEmptyString(id v) {
+    return ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) ? v : nil;
+}
+
+/** Retry-After header (case-insensitive lookup; works on GNUstep and older macOS). */
+NSString* UNRetryAfterHeader(NSHTTPURLResponse* response) {
+    NSDictionary* headers = [response allHeaderFields];
+    for (id k in headers) {
+        if ([k isKindOfClass:[NSString class]] && [(NSString*)k caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
+            id v = headers[k];
+            return [v isKindOfClass:[NSString class]] ? v : [v description];
+        }
+    }
+    return nil;
+}
+
+/** Parse an error body as a JSON object; nil on anything else. */
+NSDictionary* UNParseErrorBody(NSData* body) {
+    if (!body || [body length] == 0) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+    return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+}
+
+/** Our API's message (body "message", else "error"), or nil. */
+NSString* UNExtractApiMessage(NSDictionary* json) {
+    return UNNonEmptyString(json[@"message"]) ?: UNNonEmptyString(json[@"error"]);
+}
+
+/** Top-up URL: buy_credit_url, else fund.card_url, else topup_url. */
+NSString* UNExtractUpgradeUrl(NSDictionary* json) {
+    NSString* url = UNNonEmptyString(json[@"buy_credit_url"]);
+    if (!url && [json[@"fund"] isKindOfClass:[NSDictionary class]]) {
+        url = UNNonEmptyString(json[@"fund"][@"card_url"]);
+    }
+    return url ?: UNNonEmptyString(json[@"topup_url"]);
+}
+
+/** Retry hint in seconds: Retry-After header, else body retry_after_s / retry_after; -1 if unknown. */
+NSInteger UNExtractRetryAfter(NSString* header, NSDictionary* json) {
+    if ([header length] > 0) {
+        NSScanner* sc = [NSScanner scannerWithString:header];
+        NSInteger v = 0;
+        if ([sc scanInteger:&v] && [sc isAtEnd] && v >= 0) return v;
+        // HTTP-date form: fall through to body hint
+    }
+    for (NSString* k in @[@"retry_after_s", @"retry_after"]) {
+        id v = json[k];
+        if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
+            double d = [v doubleValue];
+            if (d >= 0) return (NSInteger)ceil(d);
+        }
+    }
+    return -1;
+}
+
+/** True for 402, and for 403 responses that ask for credit/payment. */
+BOOL UNIsCreditRequired(NSInteger status, NSDictionary* json) {
+    if (status == 402) return YES;
+    if (status != 403) return NO;
+    if (UNExtractUpgradeUrl(json)) return YES;
+    for (NSString* k in @[@"error", @"code"]) {
+        id v = json[k];
+        if (!v || v == [NSNull null]) continue;
+        NSString* str = [[v description] lowercaseString];
+        if ([str rangeOfString:@"credit"].location != NSNotFound ||
+            [str rangeOfString:@"payment"].location != NSNotFound ||
+            [str rangeOfString:@"insufficient"].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+/**
+ * Library error dictionary for a failed HTTP response: error (raw body),
+ * status_code, plus api_message, upgrade_url, retry_after_s,
+ * credit_required and rate_limited when they apply.
+ */
+NSDictionary* UNErrorResult(NSInteger status, NSData* body, NSHTTPURLResponse* response) {
+    NSDictionary* json = UNParseErrorBody(body);
+    NSString* raw = body ? [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] : nil;
+    NSMutableDictionary* out = [NSMutableDictionary dictionary];
+    out[@"error"] = [raw length] ? raw : [NSString stringWithFormat:@"HTTP %ld", (long)status];
+    out[@"status_code"] = @(status);
+    NSString* msg = UNExtractApiMessage(json);
+    if (msg) out[@"api_message"] = msg;
+    NSString* url = UNExtractUpgradeUrl(json);
+    if (url) out[@"upgrade_url"] = url;
+    NSInteger retry = UNExtractRetryAfter(UNRetryAfterHeader(response), json);
+    if (retry >= 0) out[@"retry_after_s"] = @(retry);
+    out[@"credit_required"] = @(UNIsCreditRequired(status, json));
+    out[@"rate_limited"] = @(status == 429);
+    return out;
+}
+
+/**
+ * CLI: for 402, credit-required 403, and 429 print our API message, the
+ * top-up URL, and the retry hint to stderr. Returns YES when it printed.
+ */
+BOOL UNPrintErrorHint(NSInteger status, NSDictionary* json, NSString* retryAfterHeader) {
+    if (!(status == 402 || status == 429 || UNIsCreditRequired(status, json))) return NO;
+    NSString* msg = UNExtractApiMessage(json);
+    if (msg) fprintf(stderr, "Error: %s (HTTP %ld)\n", [msg UTF8String], (long)status);
+    else if (status == 429) fprintf(stderr, "Error: Too many requests (HTTP 429). Please wait and try again.\n");
+    else fprintf(stderr, "Error: Payment required (HTTP %ld)\n", (long)status);
+    NSString* url = UNExtractUpgradeUrl(json);
+    if (url) fprintf(stderr, "Top up credit: %s\n", [url UTF8String]);
+    if (status == 429) {
+        NSInteger retry = UNExtractRetryAfter(retryAfterHeader, json);
+        if (retry >= 0) fprintf(stderr, "Retry after %lds\n", (long)retry);
+    }
+    return YES;
+}
 
 // ============================================================================
 // HMAC Authentication
@@ -507,6 +681,98 @@ void UNWriteLanguagesCache(NSDictionary* data) {
 // ============================================================================
 
 /**
+ * Map an interpreter basename to a language; mirrors
+ * shebang_interpreter_language() in clients/c/src/un.c. A trailing version
+ * suffix (digits, dots, dashes) is stripped on a second pass
+ * ("python3.12" -> python, "gforth-0.7" -> forth).
+ */
+static NSString* UNShebangInterpreterLanguage(NSString* name) {
+    static NSDictionary* map = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"perl6": @"raku", @"raku": @"raku", @"rakudo": @"raku",
+            @"perl": @"perl",
+            @"python": @"python", @"python2": @"python", @"python3": @"python",
+            @"pypy": @"python", @"pypy3": @"python",
+            @"node": @"javascript", @"nodejs": @"javascript",
+            @"tsx": @"typescript", @"ts-node": @"typescript",
+            @"deno": @"deno",
+            @"lumbda": @"lumbda", @"lumbda-py": @"lumbda", @"lumbda-asm": @"lumbda",
+            @"pwsh": @"powershell", @"powershell": @"powershell",
+            @"Rscript": @"r",
+            @"escript": @"erlang",
+            @"elixir": @"elixir",
+            @"ruby": @"ruby",
+            @"php": @"php",
+            @"lua": @"lua", @"luajit": @"lua",
+            @"bash": @"bash", @"sh": @"bash",
+            @"tclsh": @"tcl", @"wish": @"tcl",
+            @"guile": @"scheme", @"scheme": @"scheme",
+            @"sbcl": @"commonlisp", @"clisp": @"commonlisp",
+            @"clojure": @"clojure", @"bb": @"clojure",
+            @"crystal": @"crystal",
+            @"groovy": @"groovy",
+            @"awk": @"awk", @"gawk": @"awk", @"mawk": @"awk", @"nawk": @"awk",
+            @"julia": @"julia",
+            @"dart": @"dart",
+            @"kotlin": @"kotlin",
+            @"swipl": @"prolog",
+            @"gforth": @"forth",
+            @"ocaml": @"ocaml",
+            @"runhaskell": @"haskell", @"runghc": @"haskell"
+        };
+    });
+    NSString* lang = map[name];
+    if (lang) return lang;
+    NSUInteger len = [name length];
+    NSUInteger stripped = len;
+    while (stripped > 0) {
+        unichar ch = [name characterAtIndex:stripped - 1];
+        if (!((ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) break;
+        stripped--;
+    }
+    if (stripped == len || stripped == 0) return nil;
+    return map[[name substringToIndex:stripped]];
+}
+
+/**
+ * Detect language from line 1 of source code when it starts with "#!".
+ * Handles direct paths ("#!/usr/bin/python3") and env style
+ * ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+ */
+NSString* UNDetectLanguageFromShebang(NSString* code) {
+    if (![code hasPrefix:@"#!"]) return nil;
+    NSString* line = [code substringFromIndex:2];
+    NSRange eol = [line rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\r\n"]];
+    if (eol.location != NSNotFound) line = [line substringToIndex:eol.location];
+    NSArray* parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t"]];
+    BOOL viaEnv = NO;
+    for (NSString* part in parts) {
+        if ([part length] == 0) continue;
+        NSString* tok = part;
+        if (viaEnv) {
+            if ([tok hasPrefix:@"-"]) {
+                // "-S" may be glued to its command: "-Sdeno"
+                if ([tok length] > 2 && [tok characterAtIndex:1] == 'S') tok = [tok substringFromIndex:2];
+                else continue;
+            } else if ([tok rangeOfString:@"="].location != NSNotFound) {
+                continue;  // env VAR=value assignment
+            }
+        }
+        NSRange slash = [tok rangeOfString:@"/" options:NSBackwardsSearch];
+        NSString* base = slash.location == NSNotFound ? tok : [tok substringFromIndex:slash.location + 1];
+        if ([base length] == 0) return nil;
+        if (!viaEnv && [base isEqualToString:@"env"]) {
+            viaEnv = YES;
+            continue;
+        }
+        return UNShebangInterpreterLanguage(base);
+    }
+    return nil;
+}
+
+/**
  * Detect programming language from file extension or shebang.
  *
  * @param filename Path to source file
@@ -526,17 +792,8 @@ NSString* UNDetectLanguage(NSString* filename) {
     if ([fm fileExistsAtPath:filename]) {
         NSString* content = [NSString stringWithContentsOfFile:filename encoding:NSUTF8StringEncoding error:nil];
         if (content) {
-            NSString* firstLine = [[content componentsSeparatedByString:@"\n"] firstObject];
-            if ([firstLine hasPrefix:@"#!"]) {
-                if ([firstLine rangeOfString:@"python"].location != NSNotFound) return @"python";
-                if ([firstLine rangeOfString:@"node"].location != NSNotFound) return @"javascript";
-                if ([firstLine rangeOfString:@"ruby"].location != NSNotFound) return @"ruby";
-                if ([firstLine rangeOfString:@"perl"].location != NSNotFound) return @"perl";
-                if ([firstLine rangeOfString:@"bash"].location != NSNotFound ||
-                    [firstLine rangeOfString:@"/sh"].location != NSNotFound) return @"bash";
-                if ([firstLine rangeOfString:@"lua"].location != NSNotFound) return @"lua";
-                if ([firstLine rangeOfString:@"php"].location != NSNotFound) return @"php";
-            }
+            NSString* fromShebang = UNDetectLanguageFromShebang(content);
+            if (fromShebang) return fromShebang;
         }
     }
 
@@ -764,17 +1021,15 @@ NSString* UNDetectLanguage(NSString* filename) {
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData = [NSURLConnection sendSynchronousRequest:request
-                                                 returningResponse:&response
-                                                             error:&error];
+    NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
     if (error) {
         return @{@"error": [error localizedDescription]};
     }
 
     if ([response statusCode] != 200 && [response statusCode] != 201) {
-        NSString* errMsg = responseData ? [[NSString alloc] initWithData:responseData encoding:NSUTF8StringEncoding] : @"Unknown error";
-        return @{@"error": errMsg, @"status_code": @([response statusCode])};
+        // Surfaces api_message, upgrade_url (402/403), retry_after_s (429)
+        return UNErrorResult([response statusCode], responseData, response);
     }
 
     id parsed = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&error];
@@ -806,12 +1061,13 @@ NSString* UNDetectLanguage(NSString* filename) {
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData = [NSURLConnection sendSynchronousRequest:request
-                                                 returningResponse:&response
-                                                             error:&error];
+    NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
-    if (error || ([response statusCode] != 200 && [response statusCode] != 201)) {
-        return @{@"error": @"Request failed"};
+    if (error) {
+        return @{@"error": [error localizedDescription] ?: @"Request failed"};
+    }
+    if ([response statusCode] != 200 && [response statusCode] != 201) {
+        return UNErrorResult([response statusCode], responseData, response);
     }
 
     NSDictionary* result = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&error];
@@ -888,11 +1144,24 @@ NSString* UNDetectLanguage(NSString* filename) {
 - (NSDictionary*)wait:(NSString*)jobId maxPolls:(int)maxPolls {
     NSSet* terminalStates = [NSSet setWithArray:@[@"completed", @"failed", @"timeout", @"cancelled"]];
 
+    int rateLimitHits = 0;
     for (int i = 0; i < maxPolls; i++) {
         int delayIdx = MIN(i, UN_POLL_DELAYS_COUNT - 1);
         usleep(UN_POLL_DELAYS[delayIdx] * 1000);  // Convert ms to microseconds
 
         NSDictionary* result = [self getJob:jobId];
+        if ([result[@"rate_limited"] boolValue]) {
+            // 429: wait (Retry-After, else 2s doubling capped at 60s), max 10 in a row
+            if (++rateLimitHits > 10) return result;
+            NSInteger secs = result[@"retry_after_s"] ? [result[@"retry_after_s"] integerValue]
+                                                      : (2L << MIN(rateLimitHits - 1, 5));
+            sleep((unsigned)MIN(60L, MAX(1L, (long)secs)));
+            continue;
+        }
+        rateLimitHits = 0;
+        if (result[@"status_code"]) {
+            return result;  // non-429 HTTP error: report it, don't spin
+        }
         NSString* status = result[@"status"];
 
         if ([terminalStates containsObject:status]) {
@@ -1108,11 +1377,13 @@ BOOL handleSudoChallenge(NSDictionary* responseData, NSString* meth, NSString* e
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData2 = [NSURLConnection sendSynchronousRequest:request
-                                                  returningResponse:&response
-                                                              error:&error];
+    NSData* responseData2 = UNSendSynchronousRequest(request, &response, &error);
 
     if (error || [response statusCode] < 200 || [response statusCode] >= 300) {
+        if (UNPrintErrorHint([response statusCode], UNParseErrorBody(responseData2),
+                             UNRetryAfterHeader(response))) {
+            return NO;
+        }
         fprintf(stderr, "%sError: HTTP %ld%s\n",
                 [RED UTF8String], (long)[response statusCode], [RESET UTF8String]);
         if (responseData2) {
@@ -1158,9 +1429,7 @@ NSDictionary* apiRequestWithStatusCLI(NSString* endpoint, NSString* method, NSDi
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData = [NSURLConnection sendSynchronousRequest:request
-                                                 returningResponse:&response
-                                                             error:&error];
+    NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
     *outStatusCode = [response statusCode];
 
@@ -1168,8 +1437,17 @@ NSDictionary* apiRequestWithStatusCLI(NSString* endpoint, NSString* method, NSDi
         return @{@"error": [error localizedDescription]};
     }
 
-    NSDictionary* result = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:&error];
-    return result ?: @{};
+    id parsed = responseData ? [NSJSONSerialization JSONObjectWithData:responseData options:0 error:nil] : nil;
+    NSDictionary* result = [parsed isKindOfClass:[NSDictionary class]] ? parsed : @{};
+    // Fold a numeric Retry-After header into the body so callers read one field
+    NSString* retryHeader = UNRetryAfterHeader(response);
+    NSInteger retry = UNExtractRetryAfter(retryHeader, nil);
+    if (retry >= 0 && !result[@"retry_after_s"]) {
+        NSMutableDictionary* m = [result mutableCopy];
+        m[@"retry_after_s"] = @(retry);
+        result = m;
+    }
+    return result;
 }
 
 NSDictionary* apiRequestCLI(NSString* endpoint, NSString* method, NSDictionary* data, NSString* publicKey, NSString* secretKey) {
@@ -1202,11 +1480,13 @@ NSDictionary* apiRequestCLI(NSString* endpoint, NSString* method, NSDictionary* 
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData = [NSURLConnection sendSynchronousRequest:request
-                                                 returningResponse:&response
-                                                             error:&error];
+    NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
     if (error || ([response statusCode] != 200 && [response statusCode] != 201)) {
+        if (UNPrintErrorHint([response statusCode], UNParseErrorBody(responseData),
+                             UNRetryAfterHeader(response))) {
+            exit(1);
+        }
         fprintf(stderr, "%sError: HTTP %ld%s\n",
                 [RED UTF8String], (long)[response statusCode], [RESET UTF8String]);
         if (responseData) {
@@ -1245,11 +1525,13 @@ NSDictionary* apiRequestPutTextCLI(NSString* endpoint, NSString* content, NSStri
 
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* responseData = [NSURLConnection sendSynchronousRequest:request
-                                                 returningResponse:&response
-                                                             error:&error];
+    NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
     if (error || ([response statusCode] != 200 && [response statusCode] != 201)) {
+        if (UNPrintErrorHint([response statusCode], UNParseErrorBody(responseData),
+                             UNRetryAfterHeader(response))) {
+            exit(1);
+        }
         fprintf(stderr, "%sError: HTTP %ld%s\n",
                 [RED UTF8String], (long)[response statusCode], [RESET UTF8String]);
         if (responseData) {
@@ -1709,7 +1991,9 @@ void cmdService(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sService destroyed: %s%s\n", [GREEN UTF8String], [destroyId UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -1873,7 +2157,7 @@ static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSSt
     }
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+    NSData* data = UNSendSynchronousRequest(request, &response, &error);
     *outStatus = response ? [response statusCode] : 0;
     if (*outStatus == 0) {
         fprintf(stderr, "Error: %s\n", [[error localizedDescription] ?: @"request failed" UTF8String]);
@@ -2017,7 +2301,7 @@ void cmdKey(NSArray* args) {
     }
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+    NSData* data = UNSendSynchronousRequest(request, &response, &error);
     NSInteger code = response ? [response statusCode] : 0;
     if (code == 0) {
         fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [[error localizedDescription] ?: @"request failed" UTF8String], [RESET UTF8String]);
@@ -2045,8 +2329,10 @@ void cmdKey(NSArray* args) {
         else if ([reason isEqualToString:@":suspended"] || [reason isEqualToString:@"suspended"]) state = @"suspended";
         else state = @"invalid";
     } else {
-        NSString* msg = field(@"error") ?: field(@"message") ?: @"";
-        fprintf(stderr, "%sError: HTTP %ld %s%s\n", [RED UTF8String], (long)code, [msg UTF8String], [RESET UTF8String]);
+        if (!UNPrintErrorHint(code, result, UNRetryAfterHeader(response))) {
+            NSString* msg = field(@"message") ?: field(@"error") ?: @"";
+            fprintf(stderr, "%sError: HTTP %ld %s%s\n", [RED UTF8String], (long)code, [msg UTF8String], [RESET UTF8String]);
+        }
         exit(4);
     }
 
@@ -2200,7 +2486,9 @@ void cmdImage(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sImage deleted: %s%s\n", [GREEN UTF8String], [deleteId UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -2227,7 +2515,9 @@ void cmdImage(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sImage unlocked: %s%s\n", [GREEN UTF8String], [unlockId UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -2349,7 +2639,9 @@ void cmdImage(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sImage transferred to %s%s\n", [GREEN UTF8String], [toKey UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -2482,7 +2774,9 @@ void cmdSnapshot(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sSnapshot deleted: %s%s\n", [GREEN UTF8String], [deleteId UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -2509,7 +2803,9 @@ void cmdSnapshot(NSArray* args) {
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sSnapshot unlocked: %s%s\n", [GREEN UTF8String], [unlockId UTF8String], [RESET UTF8String]);
         } else {
-            fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
             exit(1);
         }
         return;
@@ -2644,6 +2940,13 @@ static void UNPaasTagged(NSString* src, NSString* line) {
         }
     }
 }
+// Never follow redirects: HMAC headers must not leak to another host
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+                    newRequest:(NSURLRequest*)request
+             completionHandler:(void (^)(NSURLRequest*))completionHandler {
+    completionHandler(nil);
+}
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
     if (error) self.failed = YES;
     dispatch_semaphore_signal(self.done);
@@ -2759,7 +3062,7 @@ int cmdPaasLogs(NSArray* args) {
     request.timeoutInterval = 60;
     NSHTTPURLResponse* response = nil;
     NSError* error = nil;
-    NSData* data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+    NSData* data = UNSendSynchronousRequest(request, &response, &error);
     NSInteger status = [response statusCode];
     if (!response) {
         fprintf(stderr, "Error: Network error fetching logs: %s\n", [[error localizedDescription] UTF8String]);
@@ -2811,7 +3114,7 @@ void cmdHealth(void) {
     __block NSDictionary* responseData = nil;
     __block NSInteger statusCode = 0;
 
-    NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+    NSURLSessionDataTask* task = [UNSharedSession() dataTaskWithRequest:request
         completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
             NSHTTPURLResponse* httpResponse = (NSHTTPURLResponse*)response;
             statusCode = httpResponse.statusCode;

@@ -21,21 +21,52 @@ const string GREEN = "\x1B[32m";
 const string YELLOW = "\x1B[33m";
 const string RESET = "\x1B[0m";
 
-var extMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+// Extension map aligned with un.c (case-sensitive: ".R" and ".r")
+var extMap = new Dictionary<string, string>
 {
-    [".py"] = "python", [".js"] = "javascript", [".ts"] = "typescript",
-    [".rb"] = "ruby", [".php"] = "php", [".pl"] = "perl", [".lua"] = "lua",
-    [".sh"] = "bash", [".go"] = "go", [".rs"] = "rust", [".c"] = "c",
+    [".py"] = "python",
+    [".js"] = "javascript", [".mjs"] = "javascript", [".cjs"] = "javascript",
+    [".ts"] = "typescript",
+    [".rb"] = "ruby",
+    [".php"] = "php",
+    [".pl"] = "perl", [".pm"] = "perl",
+    [".raku"] = "raku", [".rakumod"] = "raku", [".p6"] = "raku", [".pl6"] = "raku",
+    [".sh"] = "bash", [".bash"] = "bash",
+    [".r"] = "r", [".R"] = "r",
+    [".lua"] = "lua",
+    [".go"] = "go",
+    [".rs"] = "rust",
+    [".c"] = "c",
     [".cpp"] = "cpp", [".cc"] = "cpp", [".cxx"] = "cpp",
-    [".java"] = "java", [".kt"] = "kotlin", [".cs"] = "dotnet", [".fs"] = "fsharp",
-    [".hs"] = "haskell", [".ml"] = "ocaml", [".clj"] = "clojure", [".scm"] = "scheme",
-    [".lisp"] = "commonlisp", [".erl"] = "erlang", [".ex"] = "elixir", [".exs"] = "elixir",
-    [".jl"] = "julia", [".r"] = "r", [".R"] = "r", [".cr"] = "crystal",
-    [".d"] = "d", [".nim"] = "nim", [".zig"] = "zig", [".v"] = "v",
-    [".dart"] = "dart", [".groovy"] = "groovy", [".scala"] = "scala",
-    [".f90"] = "fortran", [".f95"] = "fortran", [".cob"] = "cobol",
-    [".pro"] = "prolog", [".forth"] = "forth", [".4th"] = "forth",
-    [".tcl"] = "tcl", [".raku"] = "raku", [".m"] = "objc"
+    [".java"] = "java",
+    [".kt"] = "kotlin", [".kts"] = "kotlin",
+    [".m"] = "objc",
+    [".cs"] = "csharp",
+    [".fs"] = "fsharp", [".fsx"] = "fsharp",
+    [".hs"] = "haskell",
+    [".ml"] = "ocaml",
+    [".clj"] = "clojure",
+    [".scm"] = "scheme", [".ss"] = "scheme",
+    [".erl"] = "erlang",
+    [".ex"] = "elixir", [".exs"] = "elixir",
+    [".jl"] = "julia",
+    [".d"] = "d",
+    [".nim"] = "nim",
+    [".zig"] = "zig",
+    [".v"] = "v",
+    [".cr"] = "crystal",
+    [".dart"] = "dart",
+    [".groovy"] = "groovy",
+    [".f"] = "fortran", [".f90"] = "fortran", [".f95"] = "fortran",
+    [".f03"] = "fortran", [".f08"] = "fortran",
+    [".lisp"] = "commonlisp", [".cl"] = "commonlisp",
+    [".lsp"] = "lumbda",
+    [".cob"] = "cobol", [".cbl"] = "cobol",
+    [".tcl"] = "tcl",
+    [".awk"] = "awk",
+    [".pro"] = "prolog", [".p"] = "prolog",
+    [".4th"] = "forth", [".forth"] = "forth", [".fth"] = "forth",
+    [".ps1"] = "powershell"
 };
 
 var jsonOptions = new JsonSerializerOptions
@@ -45,7 +76,7 @@ var jsonOptions = new JsonSerializerOptions
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
 };
 
-using var httpClient = new HttpClient { BaseAddress = new Uri(API_BASE), Timeout = TimeSpan.FromMinutes(5) };
+using var httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri(API_BASE), Timeout = TimeSpan.FromMinutes(5) };
 
 try
 {
@@ -783,7 +814,7 @@ async Task<Dictionary<string, object>> ApiRequestAsync(string endpoint, HttpMeth
             Console.Error.WriteLine($"{YELLOW}Your computer's clock may have drifted.{RESET}");
             Environment.Exit(1);
         }
-        throw new Exception($"HTTP {(int)response.StatusCode}: {responseBody}");
+        throw UnsandboxApiException.FromResponse(response, responseBody);
     }
 
     if (string.IsNullOrWhiteSpace(responseBody)) return new Dictionary<string, object>();
@@ -842,7 +873,7 @@ async Task<bool> ServiceEnvSetAsync(string serviceId, string envContent, string 
 
 string DetectLanguage(string filename)
 {
-    var ext = Path.GetExtension(filename).ToLower();
+    var ext = Path.GetExtension(filename);
     if (string.IsNullOrEmpty(ext) || !extMap.TryGetValue(ext, out var language))
         throw new Exception($"Unsupported file extension: {ext}");
     return language;
@@ -1138,4 +1169,123 @@ class Args
     public string? ImageSpawn, ImageClone;
     // Languages command
     public bool LanguagesJson;
+}
+
+// API error: non-2xx response from our API. Carries our API's own message, a
+// top-up URL on 402 / credit-required 403 (buy_credit_url, fund.card_url, or
+// topup_url), and a retry hint on 429 (Retry-After header, else body
+// retry_after_s / retry_after).
+public class UnsandboxApiException : Exception
+{
+    public int StatusCode { get; }
+    public string ResponseBody { get; }
+    /// <summary>Body "message", else "error", or null.</summary>
+    public string? ApiMessage { get; }
+    /// <summary>buy_credit_url, else fund.card_url, else topup_url, or null.</summary>
+    public string? UpgradeUrl { get; }
+    /// <summary>Retry hint in seconds, or -1 when unknown.</summary>
+    public int RetryAfterSeconds { get; }
+    /// <summary>True for 402, and for 403 responses that ask for credit/payment.</summary>
+    public bool CreditRequired { get; }
+    /// <summary>True for HTTP 429 (rate limited / concurrency limit).</summary>
+    public bool IsRateLimited => StatusCode == 429;
+
+    public UnsandboxApiException(int statusCode, string? responseBody, string? retryAfterHeader = null)
+        : this(statusCode, responseBody ?? "", ParseBody(responseBody), retryAfterHeader)
+    {
+    }
+
+    private UnsandboxApiException(int statusCode, string body, JsonElement json, string? retryAfterHeader)
+        : base(Describe(statusCode, body, json, retryAfterHeader))
+    {
+        StatusCode = statusCode;
+        ResponseBody = body;
+        ApiMessage = ExtractMessage(json);
+        UpgradeUrl = ExtractUpgradeUrl(json);
+        RetryAfterSeconds = ExtractRetryAfter(retryAfterHeader, json);
+        CreditRequired = IsCreditRequired(statusCode, json);
+    }
+
+    /// <summary>Build from an error response and its already-read body.</summary>
+    public static UnsandboxApiException FromResponse(HttpResponseMessage response, string body) =>
+        new((int)response.StatusCode, body, RetryAfterHeader(response));
+
+    /// <summary>Retry-After as whole seconds (delta or HTTP-date form), or null.</summary>
+    public static string? RetryAfterHeader(HttpResponseMessage response)
+    {
+        var ra = response.Headers.RetryAfter;
+        if (ra?.Delta is { } d) return ((int)Math.Ceiling(Math.Max(0, d.TotalSeconds))).ToString();
+        if (ra?.Date is { } dt) return ((int)Math.Ceiling(Math.Max(0, (dt - DateTimeOffset.UtcNow).TotalSeconds))).ToString();
+        return null;
+    }
+
+    private static JsonElement ParseBody(string? body)
+    {
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object) return doc.RootElement.Clone();
+            }
+            catch (JsonException) { }
+        }
+        using var empty = JsonDocument.Parse("{}");
+        return empty.RootElement.Clone();
+    }
+
+    private static string? Str(JsonElement obj, string key) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v)
+            && v.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(v.GetString()) ? v.GetString() : null;
+
+    private static string? ExtractMessage(JsonElement json) => Str(json, "message") ?? Str(json, "error");
+
+    private static string? ExtractUpgradeUrl(JsonElement json) =>
+        Str(json, "buy_credit_url")
+        ?? (json.TryGetProperty("fund", out var fund) ? Str(fund, "card_url") : null)
+        ?? Str(json, "topup_url");
+
+    private static int ExtractRetryAfter(string? header, JsonElement json)
+    {
+        if (!string.IsNullOrEmpty(header) && int.TryParse(header.Trim(), out var h) && h >= 0) return h;
+        foreach (var key in new[] { "retry_after_s", "retry_after" })
+        {
+            if (!json.TryGetProperty(key, out var v)) continue;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return Math.Max(0, (int)Math.Ceiling(d));
+            if (v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var ds)) return Math.Max(0, (int)Math.Ceiling(ds));
+        }
+        return -1;
+    }
+
+    private static bool IsCreditRequired(int status, JsonElement json)
+    {
+        if (status == 402) return true;
+        if (status != 403) return false;
+        if (ExtractUpgradeUrl(json) != null) return true;
+        foreach (var key in new[] { "error", "code" })
+        {
+            var s = Str(json, key)?.ToLowerInvariant();
+            if (s != null && (s.Contains("credit") || s.Contains("payment") || s.Contains("insufficient"))) return true;
+        }
+        return false;
+    }
+
+    private static string Describe(int status, string body, JsonElement json, string? retryAfterHeader)
+    {
+        var msg = ExtractMessage(json);
+        if (msg == null && !string.IsNullOrWhiteSpace(body) && !body.TrimStart().StartsWith("{")) msg = body.Trim();
+        var sb = new StringBuilder(status switch
+        {
+            402 => "Payment required (HTTP 402)",
+            429 => "Rate limit exceeded (HTTP 429)",
+            _ => $"HTTP {status}"
+        });
+        if (msg != null) sb.Append(": ").Append(msg);
+        if (status is (402 or 403 or 429) && ExtractUpgradeUrl(json) is { } url)
+            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
+        if (status == 429 && ExtractRetryAfter(retryAfterHeader, json) is var retry and >= 0)
+            sb.Append($"\nRetry after {retry}s");
+        return sb.ToString();
+    }
 }

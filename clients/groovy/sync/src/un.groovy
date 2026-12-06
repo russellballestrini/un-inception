@@ -111,17 +111,82 @@ import groovy.json.JsonOutput
 
 /** Extension to language mapping */
 @groovy.transform.Field def EXT_MAP = [
-    '.java': 'java', '.kt': 'kotlin', '.cs': 'csharp', '.fs': 'fsharp',
-    '.groovy': 'groovy', '.dart': 'dart', '.scala': 'scala',
-    '.py': 'python', '.js': 'javascript', '.ts': 'typescript',
-    '.rb': 'ruby', '.go': 'go', '.rs': 'rust', '.cpp': 'cpp', '.c': 'c',
-    '.sh': 'bash', '.pl': 'perl', '.lua': 'lua', '.php': 'php',
-    '.hs': 'haskell', '.ml': 'ocaml', '.clj': 'clojure', '.scm': 'scheme',
-    '.lisp': 'commonlisp', '.erl': 'erlang', '.ex': 'elixir',
-    '.jl': 'julia', '.r': 'r', '.cr': 'crystal', '.f90': 'fortran',
-    '.cob': 'cobol', '.pro': 'prolog', '.forth': 'forth', '.tcl': 'tcl',
-    '.raku': 'raku', '.d': 'd', '.nim': 'nim', '.zig': 'zig', '.v': 'v',
-    '.awk': 'awk', '.m': 'objc'
+    '.py': 'python',
+    '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript',
+    '.ts': 'typescript',
+    '.rb': 'ruby',
+    '.php': 'php',
+    '.pl': 'perl', '.pm': 'perl',
+    '.raku': 'raku', '.rakumod': 'raku', '.p6': 'raku', '.pl6': 'raku',
+    '.sh': 'bash', '.bash': 'bash',
+    '.r': 'r', '.R': 'r',
+    '.lua': 'lua',
+    '.go': 'go',
+    '.rs': 'rust',
+    '.c': 'c',
+    '.cpp': 'cpp', '.cc': 'cpp', '.cxx': 'cpp',
+    '.java': 'java',
+    '.kt': 'kotlin', '.kts': 'kotlin',
+    '.m': 'objc',
+    '.cs': 'csharp',
+    '.fs': 'fsharp', '.fsx': 'fsharp',
+    '.hs': 'haskell',
+    '.ml': 'ocaml',
+    '.clj': 'clojure',
+    '.scm': 'scheme', '.ss': 'scheme',
+    '.erl': 'erlang',
+    '.ex': 'elixir', '.exs': 'elixir',
+    '.jl': 'julia',
+    '.d': 'd',
+    '.nim': 'nim',
+    '.zig': 'zig',
+    '.v': 'v',
+    '.cr': 'crystal',
+    '.dart': 'dart',
+    '.groovy': 'groovy',
+    '.f': 'fortran', '.f90': 'fortran', '.f95': 'fortran', '.f03': 'fortran', '.f08': 'fortran',
+    '.lisp': 'commonlisp', '.cl': 'commonlisp',
+    '.lsp': 'lumbda',
+    '.cob': 'cobol', '.cbl': 'cobol',
+    '.tcl': 'tcl',
+    '.awk': 'awk',
+    '.pro': 'prolog', '.p': 'prolog',
+    '.4th': 'forth', '.forth': 'forth', '.fth': 'forth',
+    '.ps1': 'powershell'
+]
+
+/** Shebang interpreter basename to language (matches un.c shebang_interpreter_language) */
+@groovy.transform.Field def SHEBANG_MAP = [
+    'perl6': 'raku', 'raku': 'raku', 'rakudo': 'raku',
+    'perl': 'perl',
+    'python': 'python', 'python2': 'python', 'python3': 'python',
+    'pypy': 'python', 'pypy3': 'python',
+    'node': 'javascript', 'nodejs': 'javascript',
+    'tsx': 'typescript', 'ts-node': 'typescript',
+    'deno': 'deno',
+    'lumbda': 'lumbda', 'lumbda-py': 'lumbda', 'lumbda-asm': 'lumbda',
+    'pwsh': 'powershell', 'powershell': 'powershell',
+    'Rscript': 'r',
+    'escript': 'erlang',
+    'elixir': 'elixir',
+    'ruby': 'ruby',
+    'php': 'php',
+    'lua': 'lua', 'luajit': 'lua',
+    'bash': 'bash', 'sh': 'bash',
+    'tclsh': 'tcl', 'wish': 'tcl',
+    'guile': 'scheme', 'scheme': 'scheme',
+    'sbcl': 'commonlisp', 'clisp': 'commonlisp',
+    'clojure': 'clojure', 'bb': 'clojure',
+    'crystal': 'crystal',
+    'groovy': 'groovy',
+    'awk': 'awk', 'gawk': 'awk', 'mawk': 'awk', 'nawk': 'awk',
+    'julia': 'julia',
+    'dart': 'dart',
+    'kotlin': 'kotlin',
+    'swipl': 'prolog',
+    'gforth': 'forth',
+    'ocaml': 'ocaml',
+    'runhaskell': 'haskell', 'runghc': 'haskell'
 ]
 
 // ============================================================================
@@ -166,12 +231,112 @@ class ExecutionError extends UnsandboxError {
 class APIError extends UnsandboxError {
     Integer statusCode
     String response
+    /** Our API's message (body "message", else "error"), or null */
+    String apiMessage
+    /** Top-up URL (buy_credit_url, fund.card_url, or topup_url), or null */
+    String upgradeUrl
+    /** Retry hint in seconds (Retry-After header or body retry_after_s / retry_after), or -1 */
+    int retryAfterSeconds = -1
 
-    APIError(String message, Integer statusCode = null, String response = null) {
+    APIError(String message, Integer statusCode = null, String response = null, String retryAfterHeader = null) {
         super(message)
         this.statusCode = statusCode
         this.response = response
+        def json = parseErrorBody(response)
+        this.apiMessage = extractApiMessage(json)
+        this.upgradeUrl = extractUpgradeUrl(json)
+        this.retryAfterSeconds = extractRetryAfter(retryAfterHeader, json)
     }
+
+    /** Build an error from an HTTP response, surfacing our API message. */
+    static APIError fromResponse(int statusCode, String body, String retryAfterHeader = null) {
+        def msg = extractApiMessage(parseErrorBody(body))
+        return new APIError("HTTP ${statusCode}" + (msg ? ": ${msg}" : ''), statusCode, body, retryAfterHeader)
+    }
+
+    /** True for 402, and for 403 responses that ask for credit/payment. */
+    boolean isCreditRequired() {
+        if (statusCode == 402) return true
+        if (statusCode != 403) return false
+        if (upgradeUrl) return true
+        def json = parseErrorBody(response)
+        return ['error', 'code'].any { k ->
+            def v = json[k]?.toString()?.toLowerCase(Locale.ROOT)
+            v && (v.contains('credit') || v.contains('payment') || v.contains('insufficient'))
+        }
+    }
+
+    /** True for HTTP 429 (rate limited / concurrency limit). */
+    boolean isRateLimited() {
+        return statusCode == 429
+    }
+
+    /** Human-readable CLI hint: "Error: msg" plus top-up and retry lines when known. */
+    String formatHint() {
+        def sb = new StringBuilder('Error: ')
+        sb.append(apiMessage ?: "HTTP ${statusCode}")
+        if (upgradeUrl) sb.append("\nTop up credit: ${upgradeUrl}")
+        if (statusCode == 429 && retryAfterSeconds >= 0) sb.append("\nRetry after ${retryAfterSeconds}s")
+        return sb.toString()
+    }
+
+    /** Parse an error body as a JSON object; empty map on anything else. */
+    static Map parseErrorBody(String body) {
+        if (!body || !body.trim().startsWith('{')) return [:]
+        try {
+            def v = new JsonSlurper().parseText(body)
+            return v instanceof Map ? (Map) v : [:]
+        } catch (Exception e) {
+            return [:]
+        }
+    }
+
+    private static String nonEmpty(v) {
+        return (v instanceof String && v) ? (String) v : null
+    }
+
+    static String extractApiMessage(Map json) {
+        return nonEmpty(json.message) ?: nonEmpty(json.error)
+    }
+
+    static String extractUpgradeUrl(Map json) {
+        def url = nonEmpty(json.buy_credit_url)
+        if (!url && json.fund instanceof Map) url = nonEmpty(((Map) json.fund).card_url)
+        return url ?: nonEmpty(json.topup_url)
+    }
+
+    static int extractRetryAfter(String header, Map json) {
+        if (header) {
+            try {
+                int v = Integer.parseInt(header.trim())
+                if (v >= 0) return v
+            } catch (NumberFormatException e) {
+                // HTTP-date form: fall through to body hint
+            }
+        }
+        for (k in ['retry_after_s', 'retry_after']) {
+            def v = json[k]
+            if (v instanceof Number) return Math.max(0, Math.ceil(((Number) v).doubleValue()) as int)
+            if (v instanceof String) {
+                try {
+                    return Math.max(0, Math.ceil(Double.parseDouble((String) v)) as int)
+                } catch (NumberFormatException e) {
+                    // ignore
+                }
+            }
+        }
+        return -1
+    }
+}
+
+/** Max consecutive 429 responses tolerated by poll loops before giving up. */
+@groovy.transform.Field int MAX_RATE_LIMIT_RETRIES = 10
+
+/** Sleep before retrying a 429: Retry-After hint, else 2s doubling backoff, capped at 60s. */
+long rateLimitDelayMs(APIError e, int attempt) {
+    int hinted = e.retryAfterSeconds
+    long secs = hinted >= 0 ? hinted : Math.min(60L, 2L << Math.min(attempt, 5))
+    return Math.min(60L, Math.max(1L, secs)) * 1000L
 }
 
 /**
@@ -323,6 +488,8 @@ def getApiKeys(argsKey, int accountIndex = -1) {
 def apiRequest(String endpoint, String method, data, String publicKey, String secretKey,
                int timeout = DEFAULT_TIMEOUT, String contentType = 'application/json') {
     def tempFile = File.createTempFile('un_request_', '.json')
+    def bodyFile = File.createTempFile('un_body_', '.txt')
+    def headerFile = File.createTempFile('un_headers_', '.txt')
     try {
         def body = ""
         if (data) {
@@ -330,8 +497,12 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
             tempFile.setText(body, 'UTF-8')
         }
 
+        // No -L: curl never follows redirects, so HMAC headers never leak cross-origin
         def curlCmd = ['curl', '-s', '-X', method, "${API_BASE}${endpoint}",
-                       '-H', "Content-Type: ${contentType}"]
+                       '-H', "Content-Type: ${contentType}",
+                       '-w', '%{http_code}',
+                       '-o', bodyFile.absolutePath,
+                       '-D', headerFile.absolutePath]
 
         // Add HMAC authentication headers if secretKey is provided
         if (secretKey) {
@@ -350,20 +521,31 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
         }
 
         def proc = curlCmd.execute()
-        def output = proc.text
+        def statusOutput = proc.text.trim()
         proc.waitFor()
 
         if (proc.exitValue() != 0) {
             throw new APIError("curl failed with exit code ${proc.exitValue()}")
         }
 
+        def output = bodyFile.exists() ? bodyFile.getText('UTF-8') : ''
+        int httpCode = 0
+        try {
+            httpCode = statusOutput.toInteger()
+        } catch (Exception e) {
+            // Failed to parse status code
+        }
+
         // Check for timestamp authentication errors
-        if (output.toLowerCase().contains('timestamp') &&
-            (output.contains('401') || output.toLowerCase().contains('expired') || output.toLowerCase().contains('invalid'))) {
+        if (httpCode == 401 && output.toLowerCase().contains('timestamp')) {
             throw new AuthenticationError(
                 "Request timestamp expired. Your system clock may be out of sync. " +
                 "Run: sudo ntpdate -s time.nist.gov"
             )
+        }
+
+        if (httpCode < 200 || httpCode >= 300) {
+            throw APIError.fromResponse(httpCode, output, retryAfterHeader(headerFile))
         }
 
         try {
@@ -373,7 +555,22 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
         }
     } finally {
         tempFile.delete()
+        bodyFile.delete()
+        headerFile.delete()
     }
+}
+
+/** Last Retry-After value in a curl -D header dump, or null. */
+String retryAfterHeader(File headerFile) {
+    if (!headerFile?.exists()) return null
+    String value = null
+    headerFile.getText('UTF-8').eachLine { line ->
+        def idx = line.indexOf(':')
+        if (idx > 0 && line.substring(0, idx).trim().equalsIgnoreCase('Retry-After')) {
+            value = line.substring(idx + 1).trim()
+        }
+    }
+    return value
 }
 
 def apiRequestPatch(endpoint, data, publicKey, secretKey) {
@@ -448,7 +645,7 @@ def apiRequestDestructive(String endpoint, String method, data, String publicKey
         }
 
         if (httpCode < 200 || httpCode >= 300) {
-            throw new APIError("HTTP ${httpCode} - ${responseBody}", httpCode, responseBody)
+            throw APIError.fromResponse(httpCode, responseBody)
         }
 
         try {
@@ -508,7 +705,7 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
         }
 
         if (httpCode < 200 || httpCode >= 300) {
-            throw new APIError("HTTP ${httpCode} - ${responseBody}", httpCode, responseBody)
+            throw APIError.fromResponse(httpCode, responseBody)
         }
 
         try {
@@ -563,11 +760,7 @@ def apiRequestText(endpoint, method, body, publicKey, secretKey) {
 
         if (secretKey) {
             def timestamp = (System.currentTimeMillis() / 1000) as long
-            def message = "${timestamp}:${method}:${endpoint}:${body ?: ''}"
-
-            def mac = Mac.getInstance("HmacSHA256")
-            mac.init(new SecretKeySpec(secretKey.getBytes("UTF-8"), "HmacSHA256"))
-            def signature = mac.doFinal(message.getBytes("UTF-8")).encodeHex().toString()
+            def signature = signRequest(secretKey, timestamp, method, endpoint, body ?: '')
 
             curlCmd += ['-H', "Authorization: Bearer ${publicKey}"]
             curlCmd += ['-H', "X-Timestamp: ${timestamp}"]
@@ -826,7 +1019,16 @@ def wait(String jobId, Map options = [:]) {
         def delayIdx = Math.min(i, POLL_DELAYS.size() - 1)
         Thread.sleep(POLL_DELAYS[delayIdx])
 
-        def result = getJob(jobId, options)
+        def result = null
+        for (int rl = 0; ; rl++) {
+            try {
+                result = getJob(jobId, options)
+                break
+            } catch (APIError e) {
+                if (!e.isRateLimited() || rl >= MAX_RATE_LIMIT_RETRIES) throw e
+                Thread.sleep(rateLimitDelayMs(e, rl))
+            }
+        }
         def status = result.status ?: ''
 
         if (status in terminalStates) {
@@ -978,6 +1180,7 @@ def healthCheck() {
     try {
         def url = new URL("${API_BASE}/health")
         def connection = url.openConnection() as java.net.HttpURLConnection
+        connection.instanceFollowRedirects = false
         connection.requestMethod = "GET"
         connection.connectTimeout = 5000
         connection.readTimeout = 5000
@@ -1468,6 +1671,8 @@ def logsQuery(Map kv) {
 def portalGet(String path, String query, String publicKey, String secretKey, int readTimeout) {
     def timestamp = (System.currentTimeMillis() / 1000) as long
     def conn = new URL("${PORTAL_BASE}${path}${query}").openConnection() as java.net.HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    conn.instanceFollowRedirects = false
     conn.requestMethod = 'GET'
     conn.connectTimeout = 30000
     conn.readTimeout = readTimeout
@@ -1494,7 +1699,7 @@ def logsFetchRaw(String source, int lines, String since, String grep, String lev
 def logsFetch(String source = 'all', int lines = 100, String since = null, String grep = null, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def (code, body) = logsFetchRaw(source, lines, since, grep, options.level as String, publicKey, secretKey)
-    if (code != 200) throw new APIError("HTTP ${code}", code as Integer, body as String)
+    if (code != 200) throw APIError.fromResponse(code as int, body as String)
     return new JsonSlurper().parseText(body)
 }
 
@@ -1729,6 +1934,8 @@ def validateKeys(Map options = [:]) {
 
     def url = new URL("${API_BASE}/keys/validate")
     def connection = url.openConnection() as java.net.HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
 
     connection.requestMethod = 'POST'
     connection.setRequestProperty('Authorization', "Bearer ${publicKey}")
@@ -1740,8 +1947,10 @@ def validateKeys(Map options = [:]) {
     connection.doOutput = true
     connection.outputStream.withWriter { it.write('{}') }
 
-    if (!(connection.responseCode in 200..299)) {
-        throw new APIError("HTTP ${connection.responseCode}")
+    int vcode = connection.responseCode
+    if (!(vcode in 200..299)) {
+        throw APIError.fromResponse(vcode, connection.errorStream?.getText('UTF-8') ?: '',
+                                    connection.getHeaderField('Retry-After'))
     }
 
     return new JsonSlurper().parseText(connection.inputStream.text)
@@ -1755,31 +1964,58 @@ def validateKeys(Map options = [:]) {
  */
 def detectLanguage(String filename) {
     def dotIndex = filename.lastIndexOf('.')
-    if (dotIndex == -1) return null
-
-    def ext = filename.substring(dotIndex)
-    def language = EXT_MAP[ext]
-    if (language) return language
+    // A dot in a directory name ("pkg.d/run") is not an extension
+    if (dotIndex != -1 && filename.indexOf('/', dotIndex) == -1) {
+        def language = EXT_MAP[filename.substring(dotIndex)]
+        if (language) return language
+    }
 
     // Try shebang
     try {
         def file = new File(filename)
         if (file.exists()) {
-            def firstLine = file.readLines()[0]
-            if (firstLine?.startsWith('#!')) {
-                if (firstLine.contains('python')) return 'python'
-                if (firstLine.contains('node')) return 'javascript'
-                if (firstLine.contains('ruby')) return 'ruby'
-                if (firstLine.contains('perl')) return 'perl'
-                if (firstLine.contains('bash') || firstLine.contains('/sh')) return 'bash'
-                if (firstLine.contains('lua')) return 'lua'
-                if (firstLine.contains('php')) return 'php'
-            }
+            def lines = file.readLines()
+            if (lines) return detectLanguageFromShebang(lines[0])
         }
     } catch (Exception e) {
         // Ignore file read errors
     }
 
+    return null
+}
+
+/**
+ * Detect language from a shebang line (line 1 only), matching un.c.
+ * Handles direct paths ("#!/usr/bin/python3") and env style
+ * ("#!/usr/bin/env python3", "#!/usr/bin/env -S deno run").
+ */
+def detectLanguageFromShebang(String code) {
+    if (!code?.startsWith('#!')) return null
+    def line = code.substring(2).split(/[\r\n]/, 2)[0]
+    boolean viaEnv = false
+    for (String tok in line.trim().split(/[ \t]+/)) {
+        if (!tok) return null
+        if (viaEnv) {
+            if (tok.startsWith('-')) {
+                // "-S" may be glued to its command: "-Sdeno"
+                if (tok.length() > 2 && tok.charAt(1) == ('S' as char)) tok = tok.substring(2)
+                else continue
+            } else if (tok.contains('=')) {
+                continue  // env VAR=value assignment
+            }
+        }
+        def base = tok.substring(tok.lastIndexOf('/') + 1)
+        if (!base) return null
+        if (!viaEnv && base == 'env') {
+            viaEnv = true
+            continue
+        }
+        def lang = SHEBANG_MAP[base]
+        if (lang) return lang
+        // Strip version suffix: "python3.12" -> python, "gforth-0.7" -> gforth
+        def stripped = base.replaceAll(/[0-9.\-]+$/, '')
+        return (stripped && stripped != base) ? SHEBANG_MAP[stripped] : null
+    }
     return null
 }
 
@@ -2498,6 +2734,8 @@ def rotatePost(String publicKey, String secretKey, String otp, String challenge)
 def signedPost(String publicKey, String secretKey, String path, String body, String otp, String challenge) {
     def timestamp = (System.currentTimeMillis() / 1000) as long
     def connection = new URL("${API_BASE}${path}").openConnection() as java.net.HttpURLConnection
+    // Never follow redirects: HMAC headers must not leak to another host
+    connection.instanceFollowRedirects = false
     connection.requestMethod = 'POST'
     connection.connectTimeout = 120000
     connection.readTimeout = 120000
@@ -3245,6 +3483,9 @@ try {
         printHelp()
         System.exit(1)
     }
+} catch (APIError e) {
+    System.err.println("${RED}${e.formatHint()}${RESET}")
+    System.exit(1)
 } catch (UnsandboxError e) {
     System.err.println("${RED}Error: ${e.message}${RESET}")
     System.exit(1)

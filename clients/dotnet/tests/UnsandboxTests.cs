@@ -34,7 +34,7 @@ public class UnitTests
             { "script.js", "javascript" },
             { "main.go", "go" },
             { "app.rs", "rust" },
-            { "Program.cs", "dotnet" },
+            { "Program.cs", "csharp" },
             { "Module.fs", "fsharp" },
             { "unknown.xyz", null }
         };
