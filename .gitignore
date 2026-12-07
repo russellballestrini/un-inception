@@ -43,7 +43,10 @@ Thumbs.db
 __pycache__/
 *.pyc
 science-results/
+# Fresh JUnit XMLs are produced by CI science jobs; never commit them
 science-results.xml
+lint-results.xml
+benchmark-results.xml
 clients/c/un
 clients/c/examples/fibonacci
 clients/c/examples/hello_world

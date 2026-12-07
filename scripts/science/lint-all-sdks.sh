@@ -29,7 +29,20 @@ mkdir -p lint-results
 echo "Linting SDKs..."
 PASSED=0
 FAILED=0
+SKIPPED=0
 DETAILS=""
+
+# Record a lint target as skipped (toolchain missing on this runner) so it
+# shows up in the JUnit report as <skipped/> instead of silently vanishing.
+skip_sdk() {
+    local name="$1"
+    local reason="$2"
+    echo "  [SKIP] $name - $reason"
+    SKIPPED=$((SKIPPED + 1))
+    local ESC_REASON
+    ESC_REASON=$(printf '%s' "$reason" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g')
+    DETAILS="$DETAILS\n    <testcase name=\"$name\" classname=\"lint\"><skipped message=\"$ESC_REASON\" /></testcase>"
+}
 
 lint_sdk() {
     local name="$1"
@@ -37,7 +50,7 @@ lint_sdk() {
     local file="$3"
 
     if [ ! -f "$file" ]; then
-        echo "  [SKIP] $name - file not found: $file"
+        skip_sdk "$name" "file not found: $file"
         return 0
     fi
 
@@ -67,7 +80,16 @@ if command -v node &>/dev/null; then
     lint_sdk "javascript-sync" "node --check '$CLIENTS_DIR/javascript/sync/src/un.js'" "$CLIENTS_DIR/javascript/sync/src/un.js"
     lint_sdk "javascript-async" "node --check '$CLIENTS_DIR/javascript/async/src/un_async.js'" "$CLIENTS_DIR/javascript/async/src/un_async.js"
 else
-    echo "  [SKIP] Node.js not installed"
+    skip_sdk "javascript-sync" "node not installed"
+    skip_sdk "javascript-async" "node not installed"
+fi
+
+echo "TypeScript SDKs:"
+if command -v npx &>/dev/null; then
+    # Same pinned type check as clients/typescript/Makefile (test-cli)
+    lint_sdk "typescript-sync" "npx --yes -p typescript@5 -p @types/node tsc --noEmit --skipLibCheck --target es2022 --module nodenext --moduleResolution nodenext --types node '$CLIENTS_DIR/typescript/sync/src/un.ts'" "$CLIENTS_DIR/typescript/sync/src/un.ts"
+else
+    skip_sdk "typescript-sync" "npx not installed"
 fi
 
 # Ruby SDKs
@@ -76,31 +98,52 @@ if command -v ruby &>/dev/null; then
     lint_sdk "ruby-sync" "ruby -c '$CLIENTS_DIR/ruby/sync/src/un.rb'" "$CLIENTS_DIR/ruby/sync/src/un.rb"
     lint_sdk "ruby-async" "ruby -c '$CLIENTS_DIR/ruby/async/src/un_async.rb'" "$CLIENTS_DIR/ruby/async/src/un_async.rb"
 else
-    echo "  [SKIP] Ruby not installed"
+    skip_sdk "ruby-sync" "ruby not installed"
+    skip_sdk "ruby-async" "ruby not installed"
 fi
 
 # Go SDKs
 echo "Go SDKs:"
 if command -v go &>/dev/null; then
-    lint_sdk "go-sync" "go build -o /dev/null '$CLIENTS_DIR/go/sync/src/un.go'" "$CLIENTS_DIR/go/sync/src/un.go"
+    # Sync SDK is a multi-file package (un.go + client.go) with its own go.mod
+    lint_sdk "go-sync" "(cd '$CLIENTS_DIR/go/sync/src' && go vet ./... && go build -o /dev/null .)" "$CLIENTS_DIR/go/sync/src/un.go"
+    # Async SDK is a single stdlib-only file without go.mod
+    lint_sdk "go-async" "(cd '$CLIENTS_DIR/go/async/src' && go vet ./un_async.go && go build -o /dev/null ./un_async.go)" "$CLIENTS_DIR/go/async/src/un_async.go"
 else
-    echo "  [SKIP] Go not installed"
+    skip_sdk "go-sync" "go not installed"
+    skip_sdk "go-async" "go not installed"
 fi
 
 # Rust SDKs
 echo "Rust SDKs:"
-if command -v rustc &>/dev/null && [ -f "$CLIENTS_DIR/rust/sync/Cargo.toml" ]; then
-    lint_sdk "rust-sync" "cd '$CLIENTS_DIR/rust/sync' && cargo check --quiet" "$CLIENTS_DIR/rust/sync/src/lib.rs"
+if command -v cargo &>/dev/null; then
+    lint_sdk "rust-sync" "(cd '$CLIENTS_DIR/rust/sync' && cargo check --quiet)" "$CLIENTS_DIR/rust/sync/Cargo.toml"
+    lint_sdk "rust-async" "(cd '$CLIENTS_DIR/rust/async' && cargo check --quiet)" "$CLIENTS_DIR/rust/async/Cargo.toml"
 else
-    echo "  [SKIP] Rust not installed or Cargo.toml missing"
+    skip_sdk "rust-sync" "cargo not installed"
+    skip_sdk "rust-async" "cargo not installed"
 fi
 
 # PHP SDKs
 echo "PHP SDKs:"
 if command -v php &>/dev/null; then
     lint_sdk "php-sync" "php -l '$CLIENTS_DIR/php/sync/src/un.php'" "$CLIENTS_DIR/php/sync/src/un.php"
+    lint_sdk "php-async" "php -l '$CLIENTS_DIR/php/async/src/UnsandboxAsync.php'" "$CLIENTS_DIR/php/async/src/UnsandboxAsync.php"
 else
-    echo "  [SKIP] PHP not installed"
+    skip_sdk "php-sync" "php not installed"
+    skip_sdk "php-async" "php not installed"
+fi
+
+# Java SDKs (compile each into a throwaway class dir)
+echo "Java SDKs:"
+if command -v javac &>/dev/null; then
+    JAVA_LINT_DIR=$(mktemp -d)
+    lint_sdk "java-sync" "javac -nowarn -d '$JAVA_LINT_DIR/sync' '$CLIENTS_DIR/java/sync/src/Un.java'" "$CLIENTS_DIR/java/sync/src/Un.java"
+    lint_sdk "java-async" "javac -nowarn -d '$JAVA_LINT_DIR/async' '$CLIENTS_DIR/java/async/src/UnsandboxAsync.java'" "$CLIENTS_DIR/java/async/src/UnsandboxAsync.java"
+    rm -rf "$JAVA_LINT_DIR"
+else
+    skip_sdk "java-sync" "javac not installed"
+    skip_sdk "java-async" "javac not installed"
 fi
 
 # Perl SDKs
@@ -117,7 +160,7 @@ if command -v perl &>/dev/null; then
         PASSED=$((PASSED + 1))
         DETAILS="$DETAILS\n    <testcase name=\"perl-sync\" classname=\"lint\" />"
     elif echo "$PERL_OUTPUT" | grep -q "Can't locate"; then
-        echo "  [SKIP] perl-sync - missing Perl modules (LWP::UserAgent, etc.)"
+        skip_sdk "perl-sync" "missing Perl modules (LWP::UserAgent, etc.)"
     else
         echo "  [FAIL] perl-sync"
         echo "    $PERL_OUTPUT" | head -3
@@ -126,7 +169,7 @@ if command -v perl &>/dev/null; then
         DETAILS="$DETAILS\n    <testcase name=\"perl-sync\" classname=\"lint\"><failure message=\"Lint failed\">$ESC_PERL</failure></testcase>"
     fi
 else
-    echo "  [SKIP] Perl not installed"
+    skip_sdk "perl-sync" "perl not installed"
 fi
 
 # Lua SDKs
@@ -136,7 +179,7 @@ if command -v luac &>/dev/null; then
 elif command -v luac5.4 &>/dev/null; then
     lint_sdk "lua-sync" "luac5.4 -p '$CLIENTS_DIR/lua/sync/src/un.lua'" "$CLIENTS_DIR/lua/sync/src/un.lua"
 else
-    echo "  [SKIP] Lua not installed"
+    skip_sdk "lua-sync" "luac not installed"
 fi
 
 # Bash SDKs
@@ -148,14 +191,14 @@ echo "C SDK:"
 if command -v gcc &>/dev/null && [ -f "$CLIENTS_DIR/c/src/un.c" ]; then
     lint_sdk "c-cli" "gcc -fsyntax-only -DUNSANDBOX_CLI '$CLIENTS_DIR/c/src/un.c'" "$CLIENTS_DIR/c/src/un.c"
 else
-    echo "  [SKIP] GCC not installed"
+    skip_sdk "c-cli" "gcc not installed or un.c missing"
 fi
 
 # Generate JUnit XML report
 cat > lint-results.xml << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
-  <testsuite name="SDK Linting" tests="$((PASSED + FAILED))" failures="$FAILED">
+  <testsuite name="SDK Linting" tests="$((PASSED + FAILED + SKIPPED))" failures="$FAILED" skipped="$SKIPPED">
 $(echo -e "$DETAILS")
   </testsuite>
 </testsuites>
@@ -166,7 +209,7 @@ cp lint-results.xml lint-results/
 
 echo ""
 echo "========================================"
-echo "Linting complete: $PASSED passed, $FAILED failed"
+echo "Linting complete: $PASSED passed, $FAILED failed, $SKIPPED skipped"
 echo "========================================"
 
 # Exit with failure if any lint failed

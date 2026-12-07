@@ -188,6 +188,7 @@ science-validate-examples:
     reports:
       junit: science-results.xml
     paths:
+      - science-results.xml
       - science-results/
     expire_in: 30 days
   only:
@@ -202,6 +203,7 @@ science-lint-sdks:
     reports:
       junit: lint-results.xml
     paths:
+      - lint-results.xml
       - lint-results/
     expire_in: 30 days
   only:
@@ -210,12 +212,18 @@ science-lint-sdks:
 
 science-benchmark-clients:
   stage: science
+  needs:
+    - build
+  # Benchmarks hit api.unsandbox.com with our shared CI key; serialize with
+  # trigger-test-matrix / science-validate-examples on our 8-slot pool.
+  resource_group: inception-test-pool
   script:
     - bash scripts/science/benchmark-clients.sh
   artifacts:
     reports:
       junit: benchmark-results.xml
     paths:
+      - benchmark-results.xml
       - benchmark-results/
     expire_in: 30 days
   only:

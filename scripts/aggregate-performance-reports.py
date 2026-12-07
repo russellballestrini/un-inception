@@ -218,9 +218,9 @@ def detect_concurrency_pattern(reports):
     }
 
     # Check for concurrency limits
-    # If avg duration ~= 33s and we have 42 languages with ~15 tests each
+    # If avg duration ~= 33s and we have 44 languages with ~15 tests each
     # If concurrent (no limit): should be 33-50s total
-    # If serialized: should be 33s * 42 languages = ~1386s
+    # If serialized: should be 33s * 44 languages = ~1452s
     # If limited to N parallel: should scale linearly
 
     # Theory: orchestrator on CPU-bound node causes resource contention
@@ -476,7 +476,7 @@ From a chaos testing perspective, this setup is **perfect**:
 
 ### Theory: Matrix Hydra Execution Limits
 
-Given 42 languages with 15 tests each, if there were a **concurrency limit**, we'd expect:
+Given 44 languages with 15 tests each, if there were a **concurrency limit**, we'd expect:
 
 **Observed avg duration:** 33-70s
 **If truly serialized (1 job at a time):** ~500s minimum
@@ -494,8 +494,8 @@ This suggests jobs run in **parallel batches**, but the batch size varies:
 ### Evidence from Timing Patterns
 
 If concurrency was fixed at N parallel jobs:
-- `Total time = ceiling(42 / N) * (average job time)`
-- For 4.2.0 (33s avg): ~42 concurrent or very efficient scheduling
+- `Total time = ceiling(44 / N) * (average job time)`
+- For 4.2.0 (33s avg): ~44 concurrent or very efficient scheduling
 - For 4.2.3 (63s avg): ~20 concurrent (slower overall, more contention)
 - For 4.2.4 (70s avg): ~18 concurrent (even more contention)
 
@@ -637,11 +637,11 @@ Individual Reports → Aggregation Script → Chart Generation (via UN) → Fina
 Each `perf.json` contains:
 - Pipeline metadata (tag, timestamp, pipeline IDs)
 - Summary statistics (avg, min, max durations)
-- Per-language results (42 languages × ~15 tests each)
+- Per-language results (44 languages × ~15 tests each)
 - Queue times & execution durations
 
 **Data Collection:**
-1. GitLab CI triggers test matrix (42 languages in parallel)
+1. GitLab CI triggers test matrix (44 languages in parallel)
 2. Each language job reports timing via GitLab API
 3. `scripts/generate-perf-report.sh` queries API & generates `perf.json`
 4. Report committed to `reports/{{TAG}}/` directory
@@ -785,7 +785,7 @@ perf-aggregate-report:
 
 **Concurrency Estimation:**
 - Average duration vs theoretical serialized time
-- Estimated parallel capacity: `ceiling(42 langs / avg_duration) * per_job_time`
+- Estimated parallel capacity: `ceiling(44 langs / avg_duration) * per_job_time`
 - Variance suggests dynamic (not fixed) concurrency
 
 ### Tools & Dependencies
