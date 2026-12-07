@@ -450,6 +450,20 @@ sub sign-request(Str $secret-key, Int $timestamp, Str $method, Str $path, Str $b
     return hmac-sha256-hex($secret-key, $message);
 }
 
+#| ~/.unsandbox as an IO::Path, or the IO::Path type object when HOME is unset
+#| or empty (never resolve to "/.unsandbox/...").
+sub unsandbox-home-dir() {
+    my $home = %*ENV<HOME>;
+    return IO::Path unless $home.defined && $home.chars;
+    return $home.IO.add('.unsandbox');
+}
+
+#| accounts.csv candidates: ~/.unsandbox/accounts.csv (only when HOME is set), ./accounts.csv
+sub accounts-csv-candidates() {
+    my $dir = unsandbox-home-dir();
+    return $dir.defined ?? ($dir.add('accounts.csv'), 'accounts.csv'.IO) !! ('accounts.csv'.IO,);
+}
+
 #| Get API credentials in priority order:
 #| 1. Function arguments
 #| 2. Environment variables
@@ -483,8 +497,7 @@ sub get-credentials(Str :$public-key, Str :$secret-key, Int :$account-index = -1
 
     # Priority 2: --account N => accounts.csv row N (bypasses env vars)
     if $account-index >= 0 {
-        for ($*HOME.add('.unsandbox').add('accounts.csv'),
-             'accounts.csv'.IO) -> $path {
+        for accounts-csv-candidates() -> $path {
             my @accts = load-accounts-from($path);
             if @accts && $account-index < @accts.elems {
                 return @accts[$account-index];
@@ -502,8 +515,7 @@ sub get-credentials(Str :$public-key, Str :$secret-key, Int :$account-index = -1
 
     # Priority 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
     my $default-idx = (%*ENV<UNSANDBOX_ACCOUNT> // '0').Int;
-    for ($*HOME.add('.unsandbox').add('accounts.csv'),
-         'accounts.csv'.IO) -> $path {
+    for accounts-csv-candidates() -> $path {
         my @accts = load-accounts-from($path);
         if @accts && $default-idx < @accts.elems {
             return @accts[$default-idx];
@@ -595,6 +607,30 @@ sub remove-tmpdir($dir) {
     try $dir.rmdir;
 }
 
+#| Write a request body into a private-tmpdir() as a fresh 0600 file (O_EXCL)
+#| and return its path, for curl `--data-binary @file`. Keeps secrets off argv
+#| (ps), keeps CR/LF byte-exact for HMAC, and never lets a leading '@' in the
+#| body be read as a filename.
+sub write-body-file(IO::Path $dir, Str $body --> IO::Path) {
+    my $path = $dir.add('req.body');
+    my $fh = $path.open(:x, :bin);
+    {
+        $path.chmod(0o600);
+        $fh.write($body.encode('utf-8'));
+        $fh.close;
+        CATCH { default { try $fh.close; try $path.unlink; .rethrow } }
+    }
+    return $path;
+}
+
+#| Split curl output produced with `-w "\n%{http_code}"` into (status, body).
+sub split-http-status(Str $output) {
+    my $nl = $output.rindex("\n");
+    my $status = ($nl.defined ?? $output.substr($nl + 1) !! $output).trim;
+    my $body = $nl.defined ?? $output.substr(0, $nl) !! '';
+    return ($status ~~ /^\d+$/ ?? $status.Int !! 0, $body);
+}
+
 #| Make authenticated API request with HMAC signature
 sub api-request(
     Str $endpoint,
@@ -611,6 +647,9 @@ sub api-request(
     my $url = $API_BASE ~ $endpoint;
     my @args = 'curl', '-s', '--max-time', $timeout.Str;
     my $body = '';
+    # Private 0700 dir: request body (0600, never on argv) and response headers
+    my $tmp-dir = private-tmpdir();
+    LEAVE remove-tmpdir($tmp-dir);
 
     if $method eq 'GET' {
         @args.append: '-X', 'GET';
@@ -621,10 +660,10 @@ sub api-request(
         @args.append: '-H', "Content-Type: $content-type";
         if $body-text.defined {
             $body = $body-text;
-            @args.append: '-d', $body;
+            @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
         } elsif %data {
             $body = to-json(%data);
-            @args.append: '-d', $body;
+            @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
         }
     }
 
@@ -637,8 +676,6 @@ sub api-request(
     @args.append: '-H', "X-Signature: $signature";
 
     # Status on the last stdout line; headers (for Retry-After) to a temp file
-    my $tmp-dir = private-tmpdir();
-    LEAVE remove-tmpdir($tmp-dir);
     my $hdr-file = $tmp-dir.add('resp.hdr');
     @args.append: '-w', "\n%\{http_code\}", '-D', $hdr-file.Str;
     @args.append: $url;
@@ -702,6 +739,9 @@ sub api-request-with-status(
     my $url = $API_BASE ~ $endpoint;
     my @args = 'curl', '-s', '-w', '%{http_code}', '--max-time', $timeout.Str;
     my $body = '';
+    # Private 0700 dir: request body goes to a 0600 file, never on argv
+    my $tmp-dir = private-tmpdir();
+    LEAVE remove-tmpdir($tmp-dir);
 
     if $method eq 'GET' {
         @args.append: '-X', 'GET';
@@ -712,10 +752,10 @@ sub api-request-with-status(
         @args.append: '-H', "Content-Type: $content-type";
         if $body-text.defined {
             $body = $body-text;
-            @args.append: '-d', $body;
+            @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
         } elsif %data {
             $body = to-json(%data);
-            @args.append: '-d', $body;
+            @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
         }
     }
 
@@ -1089,13 +1129,14 @@ constant $LANGUAGES_CACHE_TTL = 3600;  # 1 hour in seconds
 
 #| Get languages cache file path
 sub languages-cache-path() returns IO::Path {
-    return $*HOME.add('.unsandbox').add('languages.json');
+    my $dir = unsandbox-home-dir();
+    return $dir.defined ?? $dir.add('languages.json') !! IO::Path;
 }
 
 #| Check if languages cache is valid (less than 1 hour old)
 sub is-cache-valid() returns Bool {
     my $cache-path = languages-cache-path();
-    return False unless $cache-path.e;
+    return False unless $cache-path.defined && $cache-path.e;
 
     my $mtime = $cache-path.modified;
     my $age = now - $mtime;
@@ -1105,7 +1146,7 @@ sub is-cache-valid() returns Bool {
 #| Read languages from cache
 sub read-languages-cache() returns Hash {
     my $cache-path = languages-cache-path();
-    return {} unless $cache-path.e;
+    return {} unless $cache-path.defined && $cache-path.e;
 
     try {
         return from-json($cache-path.slurp);
@@ -1118,6 +1159,7 @@ sub read-languages-cache() returns Hash {
 #| Write languages to cache
 sub write-languages-cache(%data) {
     my $cache-path = languages-cache-path();
+    return without $cache-path;
     my $dir = $cache-path.parent;
     $dir.mkdir unless $dir.e;
 
@@ -1324,15 +1366,31 @@ sub service-env-set(Str $service-id, Str $content, Str :$public-key, Str :$secre
     my $timestamp = now.Int;
     my $signature = sign-request($sk, $timestamp, 'PUT', "/services/{$service-id}/env", $content);
 
-    my @args = 'curl', '-s', '-X', 'PUT', $url;
+    # .env content goes through a 0600 file in a private dir: never on argv
+    # (ps), byte-exact CR/LF for HMAC, no '@file' interpretation.
+    my $tmp-dir = private-tmpdir();
+    LEAVE remove-tmpdir($tmp-dir);
+    my $body-file = write-body-file($tmp-dir, $content);
+
+    my @args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
+               '-w', "\n%\{http_code\}", '-X', 'PUT', $url;
     @args.append: '-H', 'Content-Type: text/plain';
     @args.append: '-H', "Authorization: Bearer $pk";
     @args.append: '-H', "X-Timestamp: $timestamp";
     @args.append: '-H', "X-Signature: $signature";
-    @args.append: '-d', $content;
+    @args.append: '--data-binary', '@' ~ $body-file.Str;
 
     my $proc = CORE::<&run>(|@args, :out, :err);
-    return $proc.exitcode == 0;
+    my $output = $proc.out.slurp(:close);
+    my $err = $proc.err.slurp(:close);
+    if $proc.exitcode != 0 {
+        die APIError.new("service env set failed: curl exit {$proc.exitcode} $err", :status-code(0), :response($err));
+    }
+    my ($status-code, $resp-body) = split-http-status($output);
+    unless 200 <= $status-code < 300 {
+        die APIError.new("service env set failed: HTTP $status-code $resp-body", :$status-code, :response($resp-body));
+    }
+    return True;
 }
 
 #| Delete service environment vault
@@ -1488,20 +1546,20 @@ sub image-set-visibility(Str $image-id, Str $visibility, Str :$public-key, Str :
 #| Grant access to an image for another API key
 sub image-grant-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = trusted_api_key => $trusted-api-key;
-    api-request("/images/{$image-id}/access/grant", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{$image-id}/grant", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Revoke access to an image from another API key
 sub image-revoke-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = trusted_api_key => $trusted-api-key;
-    api-request("/images/{$image-id}/access/revoke", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{$image-id}/revoke", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| List trusted API keys for an image
 sub image-list-trusted(Str $image-id, Str :$public-key, Str :$secret-key) returns Array is export {
-    my %result = api-request("/images/{$image-id}/access", 'GET', :$public-key, :$secret-key);
+    my %result = api-request("/images/{$image-id}/trusted", 'GET', :$public-key, :$secret-key);
     return %result<trusted_keys> // [];
 }
 
@@ -1666,15 +1724,24 @@ sub validate-keys(Str :$public-key, Str :$secret-key) returns Hash is export {
     my $timestamp = now.Int;
     my $signature = sign-request($sk, $timestamp, 'POST', '/keys/validate', '');
 
-    my @args = 'curl', '-s', '-X', 'POST', $url;
+    my @args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
+               '-w', "\n%\{http_code\}", '-X', 'POST', $url;
     @args.append: '-H', 'Content-Type: application/json';
     @args.append: '-H', "Authorization: Bearer $pk";
     @args.append: '-H', "X-Timestamp: $timestamp";
     @args.append: '-H', "X-Signature: $signature";
 
-    my $proc = CORE::<&run>(|@args, :out);
-    my $resp = $proc.out.slurp;
-    return from-json($resp);
+    my $proc = CORE::<&run>(|@args, :out, :err);
+    my $output = $proc.out.slurp(:close);
+    my $err = $proc.err.slurp(:close);
+    if $proc.exitcode != 0 {
+        die APIError.new("key validation failed: curl exit {$proc.exitcode} $err", :status-code(0), :response($err));
+    }
+    my ($status-code, $resp-body) = split-http-status($output);
+    unless 200 <= $status-code < 300 {
+        die APIError.new("key validation failed: HTTP $status-code $resp-body", :$status-code, :response($resp-body));
+    }
+    return from-json($resp-body);
 }
 
 # ============================================================================
@@ -2387,7 +2454,7 @@ sub credentials-csv-path(Int $account-index) {
         return Nil if (%*ENV<UNSANDBOX_PUBLIC_KEY> // '') && (%*ENV<UNSANDBOX_SECRET_KEY> // '');
         $idx = (%*ENV<UNSANDBOX_ACCOUNT> // '0').Int;
     }
-    for ($*HOME.add('.unsandbox').add('accounts.csv'), 'accounts.csv'.IO) -> $path {
+    for accounts-csv-candidates() -> $path {
         next unless $path.e;
         my @valid = $path.slurp.split("\n").map(*.trim).grep({ $_ && !.starts-with('#') && .contains(',') })
             .map({ .split(',')[0, 1] }).grep({ .[0].starts-with('unsb-pk-') && .[1].starts-with('unsb-sk-') });
@@ -2460,8 +2527,10 @@ sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
     $hdr.spurt(@headers.join("\n") ~ "\n");
     # CORE::<&run>: this module exports its own run() (code execution).
     my $resp-hdr = $tmp-dir.add('resp.hdr');
-    my $proc = CORE::<&run>('curl', '-s', '-X', 'POST', '-w', "\n%\{http_code\}", '-H', '@' ~ $hdr,
-                   '-D', $resp-hdr.Str, '--data-raw', $body, $API_BASE ~ $path, :out, :err);
+    my $body-file = write-body-file($tmp-dir, $body);
+    my $proc = CORE::<&run>('curl', '-s', '--connect-timeout', '30', '--max-time', '120',
+                   '-X', 'POST', '-w', "\n%\{http_code\}", '-H', '@' ~ $hdr,
+                   '-D', $resp-hdr.Str, '--data-binary', '@' ~ $body-file.Str, $API_BASE ~ $path, :out, :err);
     my $out = $proc.out.slurp(:close);
     $proc.err.slurp(:close);
     $hdr.unlink;
@@ -2483,7 +2552,11 @@ sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
 #| un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
 sub cmd-key-rotate(@args, Int :$account-index = -1) {
     my ($public-key, $secret-key) = get-credentials(:$account-index);
-    my $dir = $*HOME.add('.unsandbox');
+    my $dir = unsandbox-home-dir();
+    without $dir {
+        note "Error: HOME is not set; cannot store rotation state";
+        exit 2;
+    }
     my $h = sha256($public-key.encode);
     my $hex = $h ~~ Str ?? $h.lc !! $h.list.fmt('%02x', '');
     my $challenge-file = $dir.add("rotate-{$hex.substr(0, 16)}.challenge");
@@ -2581,7 +2654,8 @@ sub cmd-key(@args, Int :$account-index = -1) {
 
     # Validate key (API endpoint); curl appends the HTTP status as a last line
     my $url = $API_BASE ~ "/keys/validate";
-    my @curl-args = 'curl', '-s', '-w', "\n%\{http_code\}", '-X', 'POST';
+    my @curl-args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
+                    '-w', "\n%\{http_code\}", '-X', 'POST';
     @curl-args.append: $url;
     @curl-args.append: '-H', 'Content-Type: application/json';
     @curl-args.append: '-H', "Authorization: Bearer $public-key";
@@ -2994,7 +3068,7 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
 }
 
 # paas logs CLI (mirrors the C client)
-sub paas-cursor-path() { %*ENV<HOME> ?? %*ENV<HOME>.IO.add('.unsandbox').add('paas_log_cursor') !! IO::Path }
+sub paas-cursor-path() { my $d = unsandbox-home-dir(); $d.defined ?? $d.add('paas_log_cursor') !! IO::Path }
 
 sub paas-read-cursor() {
     my $p = paas-cursor-path();

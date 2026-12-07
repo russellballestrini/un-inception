@@ -127,10 +127,20 @@ hmac_sign() {
 # Credential Management
 # ============================================================================
 
+# Our per-user config dir ($HOME/.unsandbox). Fails when HOME is empty or
+# unset so we never fall back to a relative "/.unsandbox" path.
+_un_home_dir() {
+    [ -n "${HOME:-}" ] || return 1
+    printf '%s/.unsandbox' "$HOME"
+}
+
 load_accounts_csv() {
-    local path="${1:-$HOME/.unsandbox/accounts.csv}"
+    local path="${1:-}"
+    if [ -z "$path" ]; then
+        path="$(_un_home_dir)/accounts.csv" || return 1
+    fi
     local row="${2:-0}"
-    [ -f "$path" ] || return 1
+    [ -n "$path" ] && [ -f "$path" ] || return 1
     local n=0
     while IFS= read -r line; do
         [[ "$line" =~ ^# ]] && continue
@@ -157,7 +167,8 @@ get_credentials() {
     # Tier 2: --account N flag → bypass env vars, load CSV row N directly
     if [ "$ACCOUNT_INDEX" -ge 0 ] 2>/dev/null; then
         local creds
-        creds=$(load_accounts_csv "$HOME/.unsandbox/accounts.csv" "$ACCOUNT_INDEX" 2>/dev/null || true)
+        creds=""
+        [ -n "${HOME:-}" ] && creds=$(load_accounts_csv "$HOME/.unsandbox/accounts.csv" "$ACCOUNT_INDEX" 2>/dev/null || true)
         [ -z "$creds" ] && creds=$(load_accounts_csv "./accounts.csv" "$ACCOUNT_INDEX" 2>/dev/null || true)
         if [ -n "$creds" ]; then
             echo "$creds"
@@ -180,8 +191,8 @@ get_credentials() {
     fi
 
     # Tier 4: Home directory (row UNSANDBOX_ACCOUNT, default 0)
-    local creds
-    creds=$(load_accounts_csv "$HOME/.unsandbox/accounts.csv" "${UNSANDBOX_ACCOUNT:-0}" 2>/dev/null || true)
+    local creds=""
+    [ -n "${HOME:-}" ] && creds=$(load_accounts_csv "$HOME/.unsandbox/accounts.csv" "${UNSANDBOX_ACCOUNT:-0}" 2>/dev/null || true)
     if [ -n "$creds" ]; then
         echo "$creds"
         return
@@ -297,14 +308,17 @@ api_request() {
         done <<< "$extra_headers"
     fi
 
+    # Body goes over stdin (printf is a builtin), never argv: secrets such as
+    # .env vault contents must not show up in ps. --data-binary keeps our
+    # bytes exactly as signed (no newline stripping).
     if [ -n "$body_str" ]; then
-        curl_args+=(-d "$body_str")
+        curl_args+=(--data-binary @-)
     fi
 
     # Capture status + headers so 402 / 403 / 429 can be reported clearly
     local hdr_file result rc=0
     hdr_file=$(mktemp) || return 1
-    result=$(curl "${curl_args[@]}" -D "$hdr_file" -w '\n%{http_code}') || rc=$?
+    result=$(printf '%s' "$body_str" | curl "${curl_args[@]}" -D "$hdr_file" -w '\n%{http_code}') || rc=$?
     if [ "$rc" -ne 0 ]; then
         rm -f "$hdr_file"
         return "$rc"
@@ -345,11 +359,12 @@ api_request_with_sudo() {
     # Capture headers so 402 / 429 report Retry-After
     local result hdr_file retry_hdr rc=0
     hdr_file=$(mktemp) || return 1
-    result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+    # Body via stdin (builtin printf), never argv
+    result=$(printf '%s' "$body_str" | curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
         -H "Authorization: Bearer $pk" \
         -H "Content-Type: application/json" \
         ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
-        ${body_str:+-d "$body_str"}) || rc=$?
+        ${body_str:+--data-binary @-}) || rc=$?
     if [ "$rc" -ne 0 ]; then
         rm -f "$hdr_file"
         return "$rc"
@@ -381,13 +396,13 @@ api_request_with_sudo() {
             signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
         fi
 
-        result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+        result=$(printf '%s' "$body_str" | curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
             -H "Authorization: Bearer $pk" \
             -H "Content-Type: application/json" \
             ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
             -H "X-Sudo-OTP: $otp" \
             ${challenge_id:+-H "X-Sudo-Challenge: $challenge_id"} \
-            ${body_str:+-d "$body_str"}) || rc=$?
+            ${body_str:+--data-binary @-}) || rc=$?
         if [ "$rc" -ne 0 ]; then
             rm -f "$hdr_file"
             return "$rc"
@@ -501,10 +516,14 @@ list_jobs() {
 }
 
 get_languages() {
-    local cache_path="$HOME/.unsandbox/languages.json"
+    local cache_dir="" cache_path=""
+    if [ -n "${HOME:-}" ]; then
+        cache_dir="$HOME/.unsandbox"
+        cache_path="$cache_dir/languages.json"
+    fi
     local cache_ttl=3600
 
-    if [ -f "$cache_path" ]; then
+    if [ -n "$cache_path" ] && [ -f "$cache_path" ]; then
         local age
         age=$(($(date +%s) - $(stat -f%m "$cache_path" 2>/dev/null || stat -c%Y "$cache_path" 2>/dev/null || echo 0)))
         if [ "$age" -lt "$cache_ttl" ]; then
@@ -515,8 +534,9 @@ get_languages() {
 
     local result
     result=$(api_request "GET" "/languages" "")
-    mkdir -p "$HOME/.unsandbox"
-    echo "$result" | jq '.languages' > "$cache_path"
+    if [ -n "$cache_dir" ] && mkdir -p "$cache_dir" 2>/dev/null; then
+        echo "$result" | jq '.languages' > "$cache_path" || true
+    fi
     echo "$result" | jq '.languages'
 }
 
@@ -833,18 +853,18 @@ image_set_visibility() {
 image_grant_access() {
     local image_id="$1"
     local trusted_key="$2"
-    api_request "POST" "/images/$image_id/access" "{\"api_key\":\"$trusted_key\"}"
+    api_request "POST" "/images/$image_id/grant" "{\"trusted_api_key\":\"$trusted_key\"}"
 }
 
 image_revoke_access() {
     local image_id="$1"
     local trusted_key="$2"
-    api_request "DELETE" "/images/$image_id/access/$trusted_key" ""
+    api_request "POST" "/images/$image_id/revoke" "{\"trusted_api_key\":\"$trusted_key\"}"
 }
 
 image_list_trusted() {
     local image_id="$1"
-    api_request "GET" "/images/$image_id/access" ""
+    api_request "GET" "/images/$image_id/trusted" ""
 }
 
 image_transfer() {
@@ -932,11 +952,15 @@ _http_status() {
     printf '%s' "${code:-000}"
 }
 
-_log_cursor_path() { printf '%s/.unsandbox/paas_log_cursor' "$HOME"; }
+_log_cursor_path() {
+    [ -n "${HOME:-}" ] || return 1
+    printf '%s/.unsandbox/paas_log_cursor' "$HOME"
+}
 
 _read_log_cursor() {
-    local ts ago
-    ts=$(head -n1 "$(_log_cursor_path)" 2>/dev/null) || return 1
+    local ts ago cursor
+    cursor=$(_log_cursor_path) || return 1
+    ts=$(head -n1 "$cursor" 2>/dev/null) || return 1
     [[ "$ts" =~ ^[0-9]+$ ]] && [ "$ts" -gt 0 ] || return 1
     ago=$(( $(date +%s) - ts )); [ "$ago" -lt 5 ] && ago=5
     printf '%ss' "$ago"
@@ -962,6 +986,7 @@ _write_private_atomic() {
 }
 
 _write_log_cursor() {
+    [ -n "${HOME:-}" ] || return 0
     mkdir -p "$HOME/.unsandbox" 2>/dev/null && chmod 700 "$HOME/.unsandbox" 2>/dev/null
     date +%s | _write_private_atomic "$(_log_cursor_path)" 2>/dev/null || true
 }
@@ -1304,8 +1329,10 @@ credentials_csv_path() {
         fi
         row="${UNSANDBOX_ACCOUNT:-0}"
     fi
-    local path
-    for path in "$HOME/.unsandbox/accounts.csv" "./accounts.csv"; do
+    local path candidates=()
+    [ -n "${HOME:-}" ] && candidates+=("$HOME/.unsandbox/accounts.csv")
+    candidates+=("./accounts.csv")
+    for path in "${candidates[@]}"; do
         if load_accounts_csv "$path" "$row" >/dev/null 2>&1; then
             echo "$path"
             return 0
@@ -1374,7 +1401,7 @@ rotate_secret_request() {
     if [ -n "$otp" ]; then
         curl_args+=(-H "X-Sudo-OTP: $otp" -H "X-Sudo-Challenge: $challenge")
     fi
-    curl "${curl_args[@]}" -d "$body" || true
+    printf '%s' "$body" | curl "${curl_args[@]}" --data-binary @- || true
 }
 
 cmd_key_rotate() {
@@ -1386,6 +1413,10 @@ cmd_key_rotate() {
     fi
     local pk="${creds%%:*}"
     local sk="${creds#*:}"
+    if [ -z "${HOME:-}" ]; then
+        echo -e "${RED}Error: HOME is not set; cannot store rotation state${RESET}" >&2
+        exit 1
+    fi
     local dir="$HOME/.unsandbox"
     local challenge_file
     challenge_file="$dir/rotate-$(printf '%s' "$pk" | openssl dgst -sha256 2>/dev/null | sed 's/^.* //' | cut -c1-16).challenge"

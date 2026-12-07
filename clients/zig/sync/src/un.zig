@@ -936,8 +936,8 @@ pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
 
 // Image functions
 pub fn imageList(allocator: std.mem.Allocator, filter: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const path = if (filter) |f|
-        try std.fmt.allocPrint(allocator, "/images?filter={s}", .{f})
+    const path = if (filter != null and filter.?.len > 0)
+        try std.fmt.allocPrint(allocator, "/images/{s}", .{filter.?})
     else
         try allocator.dupe(u8, "/images");
     defer allocator.free(path);
@@ -1570,10 +1570,12 @@ fn resolveCredentials(allocator: std.mem.Allocator, arg_pk: []const u8, arg_sk: 
         const home_opt = process.getEnvVarOwned(allocator, "HOME") catch null;
         if (home_opt) |home| {
             defer allocator.free(home);
-            const home_csv = try std.fmt.allocPrint(allocator, "{s}/.unsandbox/accounts.csv", .{home});
-            defer allocator.free(home_csv);
-            if (try loadCsvRow(allocator, home_csv, acct_idx)) |creds| {
-                return .{ .pk = @constCast(creds.pk), .sk = @constCast(creds.sk) };
+            if (home.len > 0) {
+                const home_csv = try std.fmt.allocPrint(allocator, "{s}/.unsandbox/accounts.csv", .{home});
+                defer allocator.free(home_csv);
+                if (try loadCsvRow(allocator, home_csv, acct_idx)) |creds| {
+                    return .{ .pk = @constCast(creds.pk), .sk = @constCast(creds.sk) };
+                }
             }
         }
         // try ./accounts.csv
@@ -1602,12 +1604,14 @@ fn resolveCredentials(allocator: std.mem.Allocator, arg_pk: []const u8, arg_sk: 
     const home_opt = process.getEnvVarOwned(allocator, "HOME") catch null;
     if (home_opt) |home| {
         defer allocator.free(home);
-        const home_csv = try std.fmt.allocPrint(allocator, "{s}/.unsandbox/accounts.csv", .{home});
-        defer allocator.free(home_csv);
-        if (try loadCsvRow(allocator, home_csv, default_index)) |creds| {
-            allocator.free(env_pk);
-            allocator.free(env_sk);
-            return .{ .pk = @constCast(creds.pk), .sk = @constCast(creds.sk) };
+        if (home.len > 0) {
+            const home_csv = try std.fmt.allocPrint(allocator, "{s}/.unsandbox/accounts.csv", .{home});
+            defer allocator.free(home_csv);
+            if (try loadCsvRow(allocator, home_csv, default_index)) |creds| {
+                allocator.free(env_pk);
+                allocator.free(env_sk);
+                return .{ .pk = @constCast(creds.pk), .sk = @constCast(creds.sk) };
+            }
         }
     }
 
@@ -1643,7 +1647,8 @@ fn credentialsCsvPath(allocator: std.mem.Allocator, arg_pk: []const u8, arg_sk: 
         const acct = std.posix.getenv("UNSANDBOX_ACCOUNT") orelse "0";
         index = std.fmt.parseInt(usize, mem.trim(u8, acct, " \t"), 10) catch 0;
     }
-    if (std.posix.getenv("HOME")) |home| {
+    const home = std.posix.getenv("HOME") orelse "";
+    if (home.len > 0) {
         const home_csv = try std.fmt.allocPrint(allocator, "{s}/.unsandbox/accounts.csv", .{home});
         if (try loadCsvRow(allocator, home_csv, index)) |row| {
             allocator.free(row.pk);
@@ -1857,10 +1862,11 @@ fn cmdKeyValidate(allocator: std.mem.Allocator, public_key: []const u8, secret_k
 /// un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
 fn cmdKeyRotate(allocator: std.mem.Allocator, public_key: []const u8, secret_key: []const u8, otp_flag: ?[]const u8, arg_pk: []const u8, arg_sk: []const u8, account_index: i64) !u8 {
     const stdout = std.io.getStdOut().writer();
-    const home = std.posix.getenv("HOME") orelse {
+    const home = std.posix.getenv("HOME") orelse "";
+    if (home.len == 0) {
         std.debug.print("Error: HOME not set\n", .{});
         return 1;
-    };
+    }
     const unsandbox_dir = try std.fmt.allocPrint(allocator, "{s}/.unsandbox", .{home});
     defer allocator.free(unsandbox_dir);
     var digest: [32]u8 = undefined;
@@ -2389,8 +2395,10 @@ pub fn main() !u8 {
         }
 
         // Get cache path (~/.unsandbox/languages.json)
-        const home_env = std.process.getEnvVarOwned(allocator, "HOME") catch try allocator.dupe(u8, "/tmp");
-        defer allocator.free(home_env);
+        const home_raw = std.process.getEnvVarOwned(allocator, "HOME") catch try allocator.dupe(u8, "");
+        defer allocator.free(home_raw);
+        // Empty HOME is treated as unset (never "/.unsandbox")
+        const home_env: []const u8 = if (home_raw.len > 0) home_raw else "/tmp";
         const cache_dir = try std.fmt.allocPrint(allocator, "{s}/.unsandbox", .{home_env});
         defer allocator.free(cache_dir);
         const cache_file = try std.fmt.allocPrint(allocator, "{s}/languages.json", .{cache_dir});

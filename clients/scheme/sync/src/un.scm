@@ -146,6 +146,26 @@
   "Write DATA to a private 0600 temp file (mkstemp!) and return its path."
   (make-private-temp-path "req" data))
 
+(define (call-with-body-file data proc)
+  "Write DATA to a 0600 mkstemp file, call (PROC path), and always delete the
+   file afterwards (dynamic-wind: also on throw / exit). Bodies go to curl via
+   --data-binary @path, never on argv, with newlines preserved."
+  (let ((tmp #f))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (set! tmp (write-temp-file data))
+        (proc tmp))
+      (lambda ()
+        (when tmp
+          (catch #t (lambda () (delete-file tmp)) (lambda args #f))
+          (set! tmp #f))))))
+
+(define (home-dir)
+  "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
+  (let ((h (getenv "HOME")))
+    (if (and h (> (string-length h) 0)) h ".")))
+
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) are thrown as
 ;; (throw 'unsandbox-api-error status message url retry-after) so library
 ;; callers can catch them; our CLI prints them cleanly and exits non-zero.
@@ -250,17 +270,17 @@
     (cdr hdr)))
 
 (define (curl-post api-key endpoint json-data)
-  (let* ((tmp-file (write-temp-file json-data))
-         (keys (get-api-keys))
+  (let* ((keys (get-api-keys))
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
-         (cmd (string-append "curl -s -X POST " (sh-quote (string-append api-base endpoint))
-                            " -H 'Content-Type: application/json' "
-                            (string-join auth-headers " ")
-                            " -d @" (sh-quote tmp-file)))
-         (output (run-curl-cmd cmd tmp-file)))
-    (delete-file tmp-file)
+         (output (call-with-body-file json-data
+                   (lambda (tmp-file)
+                     (run-curl-cmd (string-append "curl -s -X POST " (sh-quote (string-append api-base endpoint))
+                                                  " -H 'Content-Type: application/json' "
+                                                  (string-join auth-headers " ")
+                                                  " --data-binary @" (sh-quote tmp-file))
+                                   tmp-file)))))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -347,15 +367,21 @@
                            ((equal? method "POST") "-X POST")
                            (else (format #f "-X ~a" method))))
              (content-header (if body "-H 'Content-Type: application/json'" ""))
-             (body-part (if body (string-append "-d " (sh-quote body)) ""))
-             (cmd (string-append "curl -s -w '\\n%{http_code}' " method-flag
-                                " " (sh-quote (string-append api-base endpoint))
-                                " " (string-join auth-headers " ")
-                                " " sudo-otp-header
-                                " " sudo-challenge-header
-                                " " content-header
-                                " " body-part))
-             (output (run-curl-cmd cmd)))
+             (run (lambda (body-part . cleanup)
+                    (apply run-curl-cmd
+                           (string-append "curl -s -w '\\n%{http_code}' " method-flag
+                                          " " (sh-quote (string-append api-base endpoint))
+                                          " " (string-join auth-headers " ")
+                                          " " sudo-otp-header
+                                          " " sudo-challenge-header
+                                          " " content-header
+                                          " " body-part)
+                           cleanup)))
+             (output (if body
+                         (call-with-body-file body
+                           (lambda (tmp-file)
+                             (run (string-append "--data-binary @" (sh-quote tmp-file)) tmp-file)))
+                         (run ""))))
         (let* ((parsed (parse-http-response-with-code output))
                (resp-body (car parsed))
                (http-code (cdr parsed)))
@@ -391,17 +417,17 @@
 
 (define (curl-post-with-sudo api-key endpoint json-data)
   "POST request that handles 428 sudo OTP challenge"
-  (let* ((tmp-file (write-temp-file json-data))
-         (keys (get-api-keys))
+  (let* ((keys (get-api-keys))
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
-         (cmd (string-append "curl -s -w '\\n%{http_code}' -X POST " (sh-quote (string-append api-base endpoint))
-                            " -H 'Content-Type: application/json' "
-                            (string-join auth-headers " ")
-                            " -d @" (sh-quote tmp-file)))
-         (output (run-curl-cmd cmd tmp-file)))
-    (delete-file tmp-file)
+         (output (call-with-body-file json-data
+                   (lambda (tmp-file)
+                     (run-curl-cmd (string-append "curl -s -w '\\n%{http_code}' -X POST " (sh-quote (string-append api-base endpoint))
+                                                  " -H 'Content-Type: application/json' "
+                                                  (string-join auth-headers " ")
+                                                  " --data-binary @" (sh-quote tmp-file))
+                                   tmp-file)))))
     (let* ((parsed (parse-http-response-with-code output))
            (body (car parsed))
            (http-code (cdr parsed)))
@@ -417,17 +443,17 @@
           (cons (and (>= http-code 200) (< http-code 300)) body)))))
 
 (define (curl-patch api-key endpoint json-data)
-  (let* ((tmp-file (write-temp-file json-data))
-         (keys (get-api-keys))
+  (let* ((keys (get-api-keys))
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "PATCH" endpoint json-data))
-         (cmd (string-append "curl -s -X PATCH " (sh-quote (string-append api-base endpoint))
-                            " -H 'Content-Type: application/json' "
-                            (string-join auth-headers " ")
-                            " -d @" (sh-quote tmp-file)))
-         (output (run-curl-cmd cmd tmp-file)))
-    (delete-file tmp-file)
+         (output (call-with-body-file json-data
+                   (lambda (tmp-file)
+                     (run-curl-cmd (string-append "curl -s -X PATCH " (sh-quote (string-append api-base endpoint))
+                                                  " -H 'Content-Type: application/json' "
+                                                  (string-join auth-headers " ")
+                                                  " --data-binary @" (sh-quote tmp-file))
+                                   tmp-file)))))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -444,17 +470,17 @@
 
 (define (curl-put-text api-key endpoint content)
   "PUT request with text/plain content type (for vault)"
-  (let* ((tmp-file (write-temp-file content))
-         (keys (get-api-keys))
+  (let* ((keys (get-api-keys))
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "PUT" endpoint content))
-         (cmd (string-append "curl -s -X PUT " (sh-quote (string-append api-base endpoint))
-                            " -H 'Content-Type: text/plain' "
-                            (string-join auth-headers " ")
-                            " --data-binary @" (sh-quote tmp-file)))
-         (output (run-curl-cmd cmd tmp-file)))
-    (delete-file tmp-file)
+         (output (call-with-body-file content
+                   (lambda (tmp-file)
+                     (run-curl-cmd (string-append "curl -s -X PUT " (sh-quote (string-append api-base endpoint))
+                                                  " -H 'Content-Type: text/plain' "
+                                                  (string-join auth-headers " ")
+                                                  " --data-binary @" (sh-quote tmp-file))
+                                   tmp-file)))))
     output))
 
 (define (build-env-content env-vars env-file)
@@ -523,7 +549,7 @@
   (let ((public-key (getenv "UNSANDBOX_PUBLIC_KEY"))
         (secret-key (getenv "UNSANDBOX_SECRET_KEY"))
         (api-key (getenv "UNSANDBOX_API_KEY"))
-        (home (getenv "HOME")))
+        (home (home-dir)))
     (cond
       ;; --account N: load row N from accounts.csv, bypasses env vars
       ((not (eq? *account-index* #f))
@@ -684,7 +710,7 @@
 
 (define (get-languages-cache-path)
   "Get the path to the languages cache file"
-  (let ((home (getenv "HOME")))
+  (let ((home (home-dir)))
     (string-append home "/.unsandbox/languages.json")))
 
 (define (load-languages-cache)
@@ -1239,7 +1265,7 @@
        (let ((p (assoc key (cdr obj)))) (and p (cdr p)))))
 
 (define (log-cursor-path)
-  (string-append (or (getenv "HOME") ".") "/.unsandbox/paas_log_cursor"))
+  (string-append (home-dir) "/.unsandbox/paas_log_cursor"))
 
 (define (read-log-cursor)
   ;; seconds since our last successful fetch as "Ns" (min 5), or #f
@@ -1253,7 +1279,7 @@
 (define (write-log-cursor)
   (catch #t
     (lambda ()
-      (let ((dir (string-append (or (getenv "HOME") ".") "/.unsandbox")))
+      (let ((dir (string-append (home-dir) "/.unsandbox")))
         (unless (file-exists? dir) (mkdir dir #o700))
         (write-private-file (log-cursor-path) (format #f "~a\n" (current-time)))))
     (lambda args #f)))
@@ -1552,7 +1578,7 @@
 
 (define (credentials-csv-path)
   "accounts.csv our credentials came from, or #f (env vars). Mirrors get-api-keys tiers."
-  (let ((home (or (getenv "HOME") ".")))
+  (let ((home (home-dir)))
     (define (first-csv idx)
       (let ((home-csv (string-append home "/.unsandbox/accounts.csv")))
         (cond
@@ -1644,12 +1670,15 @@
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))
-           (port (open-pipe* OPEN_READ "curl" "-s" "--connect-timeout" "30" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
-                             (string-append api-base path)
-                             "-H" (string-append "@" hdr-file)
-                             "--data-binary" body))
-           (output (read-file-port port)))
-      (close-pipe port)
+           (output (call-with-body-file body
+                     (lambda (body-file)
+                       (let* ((port (open-pipe* OPEN_READ "curl" "-s" "--connect-timeout" "30" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
+                                                (string-append api-base path)
+                                                "-H" (string-append "@" hdr-file)
+                                                "--data-binary" (string-append "@" body-file)))
+                              (out (read-file-port port)))
+                         (close-pipe port)
+                         out)))))
       (delete-file hdr-file)
       (let ((retry (take-resp-retry-after resp-hdr-file))
             (result (parse-http-response-with-code output)))
@@ -1666,7 +1695,7 @@
   (let* ((keys (get-api-keys))
          (public-key (car keys))
          (secret-key (cadr keys))
-         (unsandbox-dir (string-append (or (getenv "HOME") ".") "/.unsandbox"))
+         (unsandbox-dir (string-append (home-dir) "/.unsandbox"))
          (challenge-file (string-append unsandbox-dir "/rotate-"
                                         (sha256-hex-prefix public-key 16) ".challenge")))
     (define (fail body code retry)

@@ -149,6 +149,15 @@
         (write-string data stream)))
     tmp-file))
 
+(defun delete-temp-file (path)
+  "Remove a temp file made by write-temp-file / make-private-temp-path, if present."
+  (when (and path (probe-file path)) (ignore-errors (delete-file path))))
+
+(defun home-dir ()
+  "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
+  (let ((h (uiop:getenv "HOME")))
+    (if (and h (plusp (length h))) h ".")))
+
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) surface as a
 ;; structured condition so library callers can react; our CLI prints it cleanly.
 (define-condition unsandbox-api-error (error)
@@ -280,10 +289,10 @@
                   (base-args (list "curl" "-s" "-X" "POST"
                                   (format nil "~a~a" *api-base* endpoint)
                                   "-H" "Content-Type: application/json"))
-                  (response (run-curl (append base-args auth-headers (list "-d" (format nil "@~a" tmp-file))))))
+                  (response (run-curl (append base-args auth-headers (list "--data-binary" (format nil "@~a" tmp-file))))))
              (check-clock-drift response)
              response))
-      (delete-file tmp-file))))
+      (delete-temp-file tmp-file))))
 
 (defun curl-get (api-key endpoint)
   (destructuring-bind (public-key secret-key) (get-api-keys)
@@ -342,24 +351,30 @@
                            ((string= method "POST") (list "-X" "POST"))
                            (t (list "-X" method))))
              (content-headers (if body (list "-H" "Content-Type: application/json") nil))
-             (body-args (if body (list "-d" body) nil))
-             (all-args (append (list "curl" "-s" "-w" "\\n%{http_code}")
-                              method-args
-                              (list (format nil "~a~a" *api-base* endpoint))
-                              auth-headers
-                              sudo-headers
-                              content-headers
-                              body-args))
-             (response (run-curl all-args))
-             (parsed (parse-response-with-status response))
-             (resp-body (car parsed))
-             (http-code (cdr parsed)))
-        (if (and (>= http-code 200) (< http-code 300))
-            (list t resp-body)
-            (progn
-              (format *error-output* "~aError: HTTP ~a~a~%" *red* http-code *reset*)
-              (format *error-output* "~a~%" resp-body)
-              (list nil resp-body)))))))
+             (body-file nil))
+        ;; Body travels in a 0600 mkstemp file via --data-binary (never argv, newlines kept)
+        (unwind-protect
+             (progn
+               (when body (setf body-file (write-temp-file body)))
+               (let* ((body-args (if body-file (list "--data-binary" (format nil "@~a" body-file)) nil))
+                      (all-args (append (list "curl" "-s" "-w" "\\n%{http_code}")
+                                        method-args
+                                        (list (format nil "~a~a" *api-base* endpoint))
+                                        auth-headers
+                                        sudo-headers
+                                        content-headers
+                                        body-args))
+                      (response (run-curl all-args))
+                      (parsed (parse-response-with-status response))
+                      (resp-body (car parsed))
+                      (http-code (cdr parsed)))
+                 (if (and (>= http-code 200) (< http-code 300))
+                     (list t resp-body)
+                     (progn
+                       (format *error-output* "~aError: HTTP ~a~a~%" *red* http-code *reset*)
+                       (format *error-output* "~a~%" resp-body)
+                       (list nil resp-body)))))
+          (delete-temp-file body-file))))))
 
 (defun curl-delete-with-sudo (api-key endpoint)
   "DELETE request that handles 428 sudo OTP challenge"
@@ -387,7 +402,7 @@
                                           (format nil "~a~a" *api-base* endpoint)
                                           "-H" "Content-Type: application/json")
                                     auth-headers
-                                    (list "-d" (format nil "@~a" tmp-file))))
+                                    (list "--data-binary" (format nil "@~a" tmp-file))))
                   (response (run-curl base-args))
                   (parsed (parse-response-with-status response))
                   (body (car parsed))
@@ -396,7 +411,7 @@
              (if (= http-code 428)
                  (handle-sudo-challenge body public-key secret-key "POST" endpoint json-data)
                  (list (and (>= http-code 200) (< http-code 300)) body))))
-      (delete-file tmp-file))))
+      (delete-temp-file tmp-file))))
 
 (defun curl-patch (api-key endpoint json-data)
   (let ((tmp-file (write-temp-file json-data)))
@@ -406,10 +421,10 @@
                   (base-args (list "curl" "-s" "-X" "PATCH"
                                   (format nil "~a~a" *api-base* endpoint)
                                   "-H" "Content-Type: application/json"))
-                  (response (run-curl (append base-args auth-headers (list "-d" (format nil "@~a" tmp-file))))))
+                  (response (run-curl (append base-args auth-headers (list "--data-binary" (format nil "@~a" tmp-file))))))
              (check-clock-drift response)
              response))
-      (delete-file tmp-file))))
+      (delete-temp-file tmp-file))))
 
 (defun curl-put-text (api-key endpoint content)
   "PUT request with text/plain content type (for vault)"
@@ -423,7 +438,7 @@
                   (response (run-curl (append base-args auth-headers (list "--data-binary" (format nil "@~a" tmp-file))))))
              (check-clock-drift response)
              response))
-      (delete-file tmp-file))))
+      (delete-temp-file tmp-file))))
 
 (defun build-env-content (env-vars env-file)
   "Build env content from list of env vars and env file"
@@ -499,7 +514,7 @@
   (let ((public-key (uiop:getenv "UNSANDBOX_PUBLIC_KEY"))
         (secret-key (uiop:getenv "UNSANDBOX_SECRET_KEY"))
         (api-key (uiop:getenv "UNSANDBOX_API_KEY"))
-        (home (uiop:getenv "HOME")))
+        (home (home-dir)))
     (cond
       ;; --account N: load row N from accounts.csv, bypasses env vars
       ((not (null *account-index*))
@@ -891,7 +906,7 @@
 
 (defun credentials-csv-path ()
   "The accounts.csv our credentials came from, or nil (env vars). Mirrors get-api-keys tiers."
-  (let ((home (uiop:getenv "HOME")))
+  (let ((home (home-dir)))
     (flet ((find-csv (idx)
              (loop for path in (list (format nil "~a/.unsandbox/accounts.csv" home) "./accounts.csv")
                    when (load-accounts-csv path idx) return path)))
@@ -992,9 +1007,11 @@
   (let* ((endpoint "/keys/self/rotate-secret")
          (body "{}")
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint body))
-         (hdr-file nil))
+         (hdr-file nil)
+         (body-file nil))
     (unwind-protect
          (progn
+           (setf body-file (write-temp-file body))
            (when otp (setf hdr-file (make-private-temp-path "sudo")))
            (when hdr-file
              (write-private-file hdr-file (format nil "X-Sudo-OTP: ~a~%X-Sudo-Challenge: ~a~%" otp (or challenge ""))))
@@ -1005,10 +1022,11 @@
                                         "-H" "Content-Type: application/json")
                                   auth-headers
                                   (when hdr-file (list "-H" (format nil "@~a" hdr-file)))
-                                  (list "-d" body))))
+                                  (list "--data-binary" (format nil "@~a" body-file)))))
              (unsandbox-api-error (e)
                (values (cons "" (api-error-status e)) e))))
-      (when (and hdr-file (probe-file hdr-file)) (delete-file hdr-file)))))
+      (when (and hdr-file (probe-file hdr-file)) (delete-file hdr-file))
+      (delete-temp-file body-file))))
 
 (defun rotate-fail (resp-body http-code)
   (let ((err (parse-json-field resp-body "error"))
@@ -1026,7 +1044,7 @@
 
 (defun key-rotate-cmd (otp-arg)
   (destructuring-bind (public-key secret-key) (get-api-keys)
-    (let* ((home (uiop:getenv "HOME"))
+    (let* ((home (home-dir))
            (unsandbox-dir (format nil "~a/.unsandbox/" home))
            (digest (string-trim '(#\Space #\Tab #\Newline #\Return)
                                 (uiop:run-program (list "sha256sum") :output :string
@@ -1320,7 +1338,7 @@
   (and (consp obj) (eq (car obj) :obj) (cdr (assoc key (cdr obj) :test #'string=))))
 
 (defun log-cursor-path ()
-  (format nil "~a/.unsandbox/paas_log_cursor" (or (uiop:getenv "HOME") ".")))
+  (format nil "~a/.unsandbox/paas_log_cursor" (home-dir)))
 
 (defun read-log-cursor ()
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
@@ -1332,7 +1350,7 @@
 
 (defun write-log-cursor ()
   (ignore-errors
-    (let ((dir (format nil "~a/.unsandbox/" (or (uiop:getenv "HOME") "."))))
+    (let ((dir (format nil "~a/.unsandbox/" (home-dir))))
       (unless (probe-file dir) (sb-posix:mkdir dir #o700))
       (write-private-file (log-cursor-path) (format nil "~a~%" (unix-now))))))
 
@@ -1575,7 +1593,7 @@
 
 (defun get-languages-cache-path ()
   "Get the path to the languages cache file"
-  (let ((home (uiop:getenv "HOME")))
+  (let ((home (home-dir)))
     (format nil "~a/.unsandbox/languages.json" home)))
 
 (defun load-languages-cache ()
