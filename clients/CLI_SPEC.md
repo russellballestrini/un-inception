@@ -2,7 +2,7 @@
 
 **Every SDK implementation MUST include a CLI interface identical to un.c.**
 
-One file. One CLI spec. 42+ languages. All implementing the same API.
+One file. One CLI spec. 44 languages. All implementing the same API.
 
 ## Core Principle
 
@@ -282,6 +282,9 @@ rust
 
 ```bash
 un key                            # Check API key validity
+un key --free [--email ADDR]      # Mint a free key, saved as row 0 of ~/.unsandbox/accounts.csv
+un key --buy AMOUNT [--coin COIN] [--poll] [--json]  # Buy prepaid credit via an invoice
+un key --topup AMOUNT ...         # Alias of --buy
 un key --buy-credit               # Open our portal to buy credit for this key
 un key --rotate                   # Rotate this key's secret (sudo OTP), update accounts.csv
 un key --rotate --otp CODE        # Finish a rotation started without a terminal
@@ -354,6 +357,60 @@ credit. Needs only our public key (no request to the API). Print
 URL below. The old `/keys/extend?pk=` path only redirects to `/buy-credit`; never emit it.
 
 Offline check for any client: `bash tests/key_output_cli.sh CMD [ARGS...]`.
+
+### `un key --free [--email ADDR]`
+
+Mints a free key; needs **no existing credentials**. `POST <portal>/api/keys/free`
+(unauthenticated), body `{}` or `{"email": "ADDR"}` (`--email` is optional, for recovery
+only; no mail is sent, and `--email` without `--free` is an error, exit 1). Response
+handling:
+
+- **200/201** `{"public_key", "secret_key", "recovery_key"}` — both keys must be
+  well-formed (`unsb-pk-` / `unsb-sk-` prefixes), else `Error: API returned no usable key
+  pair`, exit 4. Prepend `public_key,secret_key` as row 0 of
+  `~/.unsandbox/accounts.csv` (create it mode 0600; keep existing rows). Print
+  `Free key created`, `Public Key: <pk>`, `Recovery Key: <rk>` with a warning that it is
+  shown once, and `Saved as row 0 of <path> (secret stored there, not shown).` **Never print
+  our secret key**, and wipe our response buffer once parsed. When
+  `UNSANDBOX_PUBLIC_KEY` is set (or `UNSANDBOX_ACCOUNT` selects another row) print a
+  `Note:` that it takes priority over our new row. Exit 0; exit 1 when our file cannot be
+  written (print our recovery key so a lost secret can be rotated).
+- **400 / 429** — print `Error: <message|error>` and, when present,
+  `Buy credit: <buy_credit_url>`; exit 1.
+- Other non-2xx: `Error: ...`, exit 4. No response: exit 1.
+
+`--free` cannot be combined with `--buy`, `--buy-credit` or `--rotate` (exit 1).
+
+### `un key --buy AMOUNT` / `un key --topup AMOUNT`
+
+`--topup` is an exact alias of `--buy`. Buys prepaid credit through a portal invoice.
+Uses **only our public key** (to name whose credit to fund); our secret key is never read
+or sent. Options (only valid with `--buy`/`--topup`, else exit 1):
+
+| Option | Meaning |
+|--------|---------|
+| `AMOUNT` | Whole USD, positive integer |
+| `--coin COIN` | `CARD` (default), `BTC`, `LTC`, `XMR`, `DOGE` (case-insensitive) |
+| `--poll` | Wait until our invoice completes: GET `status_url` every `poll_interval_seconds` (default 15s, clamped 1..300), up to 30 minutes |
+| `--json` | Print raw JSON instead of formatted lines |
+
+Validation (exit 1, no request): unknown coin; non-numeric or zero amount; amount below
+our coin's minimum — **$20 for CARD and BTC, $10 for LTC, XMR and DOGE**; `CARD` without
+a public key (hint: run `un key --free` first). `--buy` cannot be combined with `--free`,
+`--buy-credit` or `--rotate`.
+
+Request: `POST <portal>/api/invoices` (unauthenticated), body
+`{"amount_usd": N, "payment_method": "COIN", "public_key": "<pk>"}` (`public_key` omitted
+when absent, crypto only). Non-2xx: `Error: ...`, exit 1. On success print:
+
+- `CARD`: `Invoice`, `Checkout URL`, `Handoff`, `Status URL`
+- crypto: `Invoice`, `Send: <amount_crypto> <COIN>`, `Address`, `URI`, `Status URL`, `Page`
+
+(each line only when its field is present; a portal-relative `status_url` gets our portal
+base prefixed; only `http(s)` URLs are followed). With `--poll`, print each status change;
+`completed` → `Payment completed: credit added. Check with: un key`, exit 0;
+`expired`/`failed`, 404/410 or 30-minute timeout → exit 1. 429/5xx while polling are
+transient: keep polling until our deadline.
 
 ### `un key --rotate`
 
@@ -514,4 +571,4 @@ With CLI included, each SDK should be approximately:
 - **2,000-3,000 lines** for higher-level languages (Python, Ruby, JavaScript)
 - **3,000-4,000 lines** for verbose languages (Java, Go, Rust)
 
-Reference: un.c = 6,354 lines (includes manual HTTP, JSON, crypto)
+Reference: un.c = 15,203 lines (includes manual HTTP, JSON, crypto; measured 2026-12-06)

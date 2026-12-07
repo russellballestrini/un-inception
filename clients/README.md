@@ -8,7 +8,7 @@ Multi-language SDK implementations for the Unsandbox API.
 # Library usage
 python -c "from un import execute_code; print(execute_code('python', 'print(1)'))"
 
-# CLI usage (identical across all 42+ languages)
+# CLI usage (identical across all 44 languages)
 python un.py script.py
 python un.py -s bash 'echo hello'
 python un.py session --tmux
@@ -41,7 +41,7 @@ clients/
 │   ├── sync/src/un.php         # Synchronous (cURL)
 │   └── async/src/UnsandboxAsync.php  # Asynchronous (Guzzle promises)
 └── c/
-    └── src/unsandbox.c         # Reference implementation
+    └── src/un.c, un.h          # Reference implementation (CLI + library)
 ```
 
 ## API Functions (43 total)
@@ -167,61 +167,55 @@ All SDKs cache the `/languages` response:
 
 ## Line Count Comparison
 
-### Why un.c is 6,354 lines vs Python's 1,714 lines
+### Why un.c is 15,203 lines vs Python's 4,593 lines
 
-The reference C implementation includes infrastructure that high-level languages get from standard libraries:
+Every SDK is BOTH a library AND a CLI (see [CLI_SPEC.md](CLI_SPEC.md)), so both counts include a full CLI. Our C reference implementation is larger because it also carries infrastructure that high-level languages get from standard libraries:
 
-| Component | un.c (lines) | Python | Notes |
-|-----------|--------------|--------|-------|
-| **API Functions** | ~2,500 | ~1,500 | Similar complexity |
-| **CLI main()** | 1,306 | 0 | SDK is library-only |
-| **CLI help/usage** | 154 | 0 | No CLI in SDK |
-| **HTTP client** | 574 | 0 | `requests` library |
-| **JSON parsing** | ~200 | 0 | `json` module |
-| **HMAC crypto** | ~100 | 0 | `hmac` module |
-| **Memory management** | ~300 | 0 | Garbage collected |
-| **String utilities** | ~200 | 0 | Built-in |
-| **Total** | **6,354** | **1,714** | 3.7x difference |
+| Component | un.c | Python (`un.py`) |
+|-----------|------|------------------|
+| **API functions** | Hand-written | Hand-written |
+| **CLI (argument parsing, help, output)** | Hand-written | Hand-written (`argparse`) |
+| **HTTP client** | libcurl glue + response buffers | `requests` library |
+| **JSON parsing/building** | Hand-written | `json` module |
+| **HMAC-SHA256** | OpenSSL glue | `hmac` / `hashlib` modules |
+| **WebSocket sessions** | libwebsockets glue | Library-provided |
+| **Memory management** | Manual `malloc`/`free`, secret wiping | Garbage collected |
+| **Total (lines)** | **15,203** | **4,593** |
 
 ### What Python Gets "For Free"
 
 ```python
-import requests      # Replaces ~574 lines of curl code
-import json          # Replaces ~200 lines of JSON parsing
-import hmac          # Replaces ~100 lines of crypto
-import hashlib       # Replaces SHA-256 implementation
+import requests      # Replaces our libcurl glue
+import json          # Replaces hand-written JSON parsing
+import hmac          # Replaces our OpenSSL HMAC glue
+import hashlib       # Replaces SHA-256 plumbing
 ```
 
 ### Feature Parity
 
-Despite the line count difference, all SDKs implement:
+Despite our line count difference, every SDK implements:
 - ✅ All 43 API functions
+- ✅ Full CLI matching [CLI_SPEC.md](CLI_SPEC.md)
 - ✅ 4-tier credential resolution
-- ✅ HMAC-SHA256 request signing
+- ✅ HMAC-SHA256 request signing (secret never on a command line)
 - ✅ 1-hour languages caching
 - ✅ Exponential backoff polling
 - ✅ Proper error handling
-
-The C implementation additionally includes:
-- Full CLI with argument parsing
-- Interactive shell support (WebSocket)
-- Output formatting and display
-- File input handling
 
 ## SDK Size Summary
 
 | Language | Sync | Async | Total | Notes |
 |----------|------|-------|-------|-------|
-| Python | 1,714 | 1,701 | 3,415 | requests/aiohttp |
-| JavaScript | 1,131 | 1,209 | 2,340 | https/fetch |
-| Go | 1,080 | 1,642 | 2,722 | net/http + goroutines |
-| Java | 1,856 | 1,849 | 3,705 | HttpURLConnection |
-| Ruby | 1,264 | 1,543 | 2,807 | net/http + Future |
-| Rust | 1,856 | 1,949 | 3,805 | reqwest + tokio |
-| PHP | 1,403 | 1,346 | 2,749 | cURL + Guzzle |
-| **Total** | | | **21,543** | |
+| Python | 4,593 | 4,653 | 9,246 | requests/aiohttp |
+| JavaScript | 4,254 | 3,210 | 7,464 | https/fetch |
+| Go | 4,776 | 3,802 | 8,578 | net/http + goroutines |
+| Java | 5,295 | 3,443 | 8,738 | HttpURLConnection |
+| Ruby | 4,116 | 3,036 | 7,152 | net/http + Future |
+| Rust | 5,856 | 4,038 | 9,894 | reqwest + tokio (sync = lib.rs + main.rs) |
+| PHP | 4,751 | 3,136 | 7,887 | cURL + Guzzle |
+| **Total** | | | **58,959** | |
 
-Reference: `un.c` = 6,354 lines (includes CLI)
+Reference: `un.c` = 15,203 lines (CLI + library). Counts measured 2026-12-06 with `wc -l`.
 
 ## Usage Examples
 

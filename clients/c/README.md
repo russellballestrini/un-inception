@@ -1,6 +1,6 @@
-# un.com C SDK
+# unsandbox.com C SDK
 
-A complete, production-ready C SDK for the un.com code execution API.
+A complete, production-ready C SDK for the unsandbox.com code execution API.
 
 ## Features
 
@@ -8,7 +8,7 @@ A complete, production-ready C SDK for the un.com code execution API.
 - **Asynchronous execution** (`unsandbox_execute_async` + `unsandbox_wait_job`) - Fire and forget with polling
 - **Job management** - Query, cancel, and list jobs
 - **Language detection** - Automatically detect language from file extensions
-- **Language support** - 50+ languages including Python, JavaScript, Go, Rust, etc.
+- **Language support** - all 44 API languages including Python, JavaScript, Go, Rust, etc.
 - **Credential management** - 4-tier priority system (args > env > ~/.unsandbox/ > ./accounts.csv)
 - **HMAC-SHA256 authentication** - Built-in OpenSSL integration
 - **HTTP client** - libcurl-based requests with proper error handling
@@ -30,7 +30,7 @@ sudo apt install build-essential libcurl4-openssl-dev libssl-dev
 cd clients/c
 make
 
-# Just build the library (src/un.c and src/unsandbox.h)
+# Just build the library (src/un.c and src/un.h)
 make lib
 
 # Build examples (hello_world, fibonacci)
@@ -50,7 +50,7 @@ make clean
 Include the header and link with libcurl and libssl:
 
 ```c
-#include "unsandbox.h"
+#include "un.h"
 
 int main(void) {
     // Execute code synchronously
@@ -84,7 +84,7 @@ gcc -o myapp myapp.c src/un.c -Isrc -lcurl -lssl -lcrypto
 #### Hello World (Synchronous)
 
 ```c
-#include "unsandbox.h"
+#include "un.h"
 
 int main(void) {
     // Execute immediately, wait for result
@@ -113,7 +113,7 @@ gcc -o hello_world hello_world.c ../src/un.c -I../src -lcurl -lssl -lcrypto
 #### Fibonacci (Asynchronous)
 
 ```c
-#include "unsandbox.h"
+#include "un.h"
 
 int main(void) {
     // Submit job
@@ -264,7 +264,7 @@ Supported extensions:
 - JavaScript: `.js`, TypeScript: `.ts`
 - Go: `.go`, Rust: `.rs`, C: `.c`, C++: `.cpp`
 - Ruby: `.rb`, PHP: `.php`, Bash: `.sh`
-- And 40+ more languages...
+- And our other API languages (44 total; see below)...
 
 #### `unsandbox_get_languages(public_key, secret_key)`
 
@@ -383,13 +383,15 @@ Get SDK version.
 printf("SDK version: %s\n", unsandbox_version());
 ```
 
-## Supported Languages (50+)
+## Supported Languages (44)
 
-**Interpreted:** Python, JavaScript, TypeScript, Ruby, PHP, Bash, Perl, Lua, R, Clojure, CommonLisp, Elixir, Erlang, Groovy, Idris2, Julia, Nim, Raku, Scheme, Tcl, Dart, Deno, Crystal, Kotlin
+Exactly our API's `GET /languages` list (`un languages`), by API id:
 
-**Compiled:** C, C++, Go, Rust, Java, C#, F#, Haskell, OCaml, Cobol, D, Fortran, Odin, Pascal, V, Zig, Objective-C
+**Interpreted / scripting:** `awk`, `bash`, `clojure`, `commonlisp`, `crystal`, `dart`, `deno`, `elixir`, `erlang`, `groovy`, `javascript`, `julia`, `kotlin`, `lua`, `lumbda`, `perl`, `php`, `powershell`, `python`, `r`, `raku`, `ruby`, `scheme`, `tcl`, `typescript`
 
-**Other:** Prolog, Forth, WASM (C/C++/Rust/Zig/Go via Emscripten)
+**Compiled:** `c`, `cpp`, `cobol`, `csharp`, `d`, `dotnet`, `fortran`, `fsharp`, `go`, `haskell`, `java`, `nim`, `objc`, `ocaml`, `rust`, `v`, `zig`
+
+**Logic / stack:** `prolog`, `forth`
 
 ## Error Handling
 
@@ -446,7 +448,7 @@ make test-library
 ## Limitations
 
 - Max request body: 1MB per execution
-- Max concurrent jobs per API key: Based on subscription tier
+- Max concurrent jobs per API key: our key's `concurrency` slots (slot = 1 vCPU + 2 GiB), shown by `un key`. Tiers are retired: paid keys run on prepaid credit ($0.09 per slot-hour; add more with `un key --buy AMOUNT`), free keys (`un key --free`) get a small free allowance
 - Timeout: 30 seconds per request
 - JSON parsing is simplified (use a real JSON library for complex responses)
 
@@ -464,9 +466,9 @@ export UNSANDBOX_SECRET_KEY="your-secret"
 
 ### "HTTP 401 Unauthorized"
 
-Check your credentials are valid:
+Check your credentials are valid (HMAC-signed `POST /keys/validate`):
 ```bash
-curl -H "Authorization: Bearer $UNSANDBOX_PUBLIC_KEY" https://api.un.com/health
+un key
 ```
 
 ### Compilation errors
@@ -504,4 +506,4 @@ gcc -o hello_world hello_world.c ../src/un.c -I../src -lcurl -lssl -lcrypto
 
 - Python SDK: `../python/sync/src/un.py`
 - Go SDK: `../go/sync/src/un.go`
-- API Documentation: `https://api.un.com/`
+- API Documentation: `https://api.unsandbox.com/`
