@@ -46,6 +46,8 @@ extern void print_http_error_ex(long http_code, const char *body, long retry_aft
 extern char *un_read_log_cursor(const char *custom_path);
 extern int un_write_log_cursor(const char *custom_path);
 extern int un_parse_cursor_file_arg(int argc, char **argv, int *i, const char **out);
+extern char *un_invoice_status_url_for(const char *portal, const char *status_url);
+extern char **un_json_string_array(const char *json, const char *key, size_t *count);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -1519,6 +1521,71 @@ static void test_cursor_file_arg(void) {
     CHECK(r == 0 && i == 1 && out == NULL, "unrelated flag is not matched");
 }
 
+/* invoice status_url must stay on portal's origin (no SSRF / token leak). */
+static int status_url_is(const char *portal, const char *in, const char *want) {
+    char *u = un_invoice_status_url_for(portal, in);
+    int ok = want ? (u != NULL && strcmp(u, want) == 0) : (u == NULL);
+    free(u);
+    return ok;
+}
+
+static void test_invoice_status_url_origin(void) {
+    printf("\nTest: invoice status_url origin pinning\n");
+    const char *portal = "https://unsandbox.com";
+    CHECK(status_url_is(portal, "/invoices/abc/status", "https://unsandbox.com/invoices/abc/status"),
+          "portal-relative path gets portal prefix");
+    CHECK(status_url_is(portal, "https://unsandbox.com/i/1", "https://unsandbox.com/i/1"),
+          "same-origin absolute URL accepted");
+    CHECK(status_url_is(portal, "https://UNSANDBOX.com:443/i/1", "https://UNSANDBOX.com:443/i/1"),
+          "host case + explicit default port treated as same origin");
+    CHECK(status_url_is(portal, "//evil.com/x", NULL), "rejects protocol-relative //evil.com");
+    CHECK(status_url_is(portal, "/\\evil.com/x", NULL), "rejects backslash path trick");
+    CHECK(status_url_is(portal, "https://evil.com/i/1", NULL), "rejects cross-host absolute URL");
+    CHECK(status_url_is(portal, "http://unsandbox.com/i/1", NULL), "rejects scheme downgrade");
+    CHECK(status_url_is(portal, "https://unsandbox.com:8443/i/1", NULL), "rejects different port");
+    CHECK(status_url_is(portal, "https://unsandbox.com@evil.com/i", NULL), "rejects userinfo host smuggling");
+    CHECK(status_url_is(portal, "https://unsandbox.com.evil.com/i", NULL), "rejects suffix-host lookalike");
+    CHECK(status_url_is(portal, "javascript:alert(1)", NULL), "rejects non-http scheme");
+    CHECK(status_url_is(portal, "/a b", NULL), "rejects control/space bytes");
+    CHECK(status_url_is("http://localhost:8080", "http://localhost:8080/s", "http://localhost:8080/s"),
+          "custom portal origin with port accepted");
+    CHECK(status_url_is("http://localhost:8080", "http://localhost/s", NULL),
+          "custom portal: default port differs from :8080");
+}
+
+/* trusted_keys-style string arrays: whitespace + escaped quotes. */
+static void test_json_string_array(void) {
+    printf("\nTest: JSON string array parsing (image trusted_keys)\n");
+    size_t n = 99;
+    char **v = un_json_string_array("{\"trusted_keys\" : [ \"a\" , \"b\\\"c\" ,\"d\\\\\" ]}",
+                                    "trusted_keys", &n);
+    CHECK(v != NULL && n == 3 && strcmp(v[0], "a") == 0 && strcmp(v[1], "b\"c") == 0 &&
+          strcmp(v[2], "d\\") == 0,
+          "whitespace around ':' / '[' and escaped quotes/backslashes parsed");
+    for (size_t i = 0; v && i < n; i++) free(v[i]);
+    free(v);
+
+    n = 99;
+    v = un_json_string_array("{\"trusted_keys\":[]}", "trusted_keys", &n);
+    CHECK(v == NULL && n == 0, "empty array yields NULL / count 0");
+
+    n = 99;
+    v = un_json_string_array("{\"other\":[\"x\"]}", "trusted_keys", &n);
+    CHECK(v == NULL && n == 0, "missing key yields NULL / count 0");
+
+    n = 99;
+    v = un_json_string_array("{\"trusted_keys\":[\"unterminated]}", "trusted_keys", &n);
+    CHECK(v == NULL && n == 0, "unterminated string rejected");
+
+    n = 99;
+    v = un_json_string_array("{\"note\":\"\\\"trusted_keys\\\":[\\\"spoof\\\"]\",\"trusted_keys\":[\"real\"]}",
+                             "trusted_keys", &n);
+    CHECK(v != NULL && n == 1 && strcmp(v[0], "real") == 0,
+          "key text inside another string value does not shadow top-level array");
+    for (size_t i = 0; v && i < n; i++) free(v[i]);
+    free(v);
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1539,6 +1606,8 @@ int main(void) {
     test_cursor_file_arg();
     test_curl_defaults_and_error_ux();
     test_http_and_library_contracts();
+    test_invoice_status_url_origin();
+    test_json_string_array();
 
     printf("\n=====================================\n");
     printf("Passed: \033[32m%d\033[0m  Failed: \033[31m%d\033[0m\n", tests_passed, tests_failed);
