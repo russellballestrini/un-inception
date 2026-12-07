@@ -1768,7 +1768,19 @@ sub cmd_key {
         my $url = "$Un::PORTAL_BASE/buy-credit?key=$pk";
         print "Opening buy credit page in browser...\n";
         print "If browser doesn't open, visit: $url\n";
-        system("{ xdg-open '$url' || open '$url'; } >/dev/null 2>&1");
+        # List-form system(): no shell ever sees $url, so quotes, ;, $(...)
+        # in UNSANDBOX_PORTAL_URL or the key stay inert. Silence both
+        # streams around the call instead of using shell redirection.
+        STDOUT->flush;
+        STDERR->flush;
+        open(my $saved_out, '>&', \*STDOUT);
+        open(my $saved_err, '>&', \*STDERR);
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        my $rc = system('xdg-open', $url);
+        $rc = system('open', $url) if $rc != 0;
+        open(STDOUT, '>&', $saved_out) if $saved_out;
+        open(STDERR, '>&', $saved_err) if $saved_err;
         return;
     }
 

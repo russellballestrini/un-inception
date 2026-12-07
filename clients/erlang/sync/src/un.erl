@@ -1544,17 +1544,24 @@ build_spawn_json(Name, Ports) ->
     "{" ++ string:join(lists:reverse(Parts2), ",") ++ "}".
 
 
-%% Get languages cache path
+%% Get languages cache path. Without HOME the cache is disabled (undefined):
+%% never fall back to a predictable shared path like /tmp/.unsandbox, which
+%% another local user could pre-create or symlink.
 get_languages_cache_path() ->
-    Home = os:getenv("HOME"),
-    case Home of
-        false -> "/tmp/.unsandbox/languages.json";
-        _ -> Home ++ "/.unsandbox/languages.json"
+    case os:getenv("HOME") of
+        false -> undefined;
+        "" -> undefined;
+        Home -> Home ++ "/.unsandbox/languages.json"
     end.
 
 %% Load languages from cache
 load_languages_cache() ->
-    CachePath = get_languages_cache_path(),
+    case get_languages_cache_path() of
+        undefined -> undefined;
+        CachePath -> load_languages_cache(CachePath)
+    end.
+
+load_languages_cache(CachePath) ->
     case file:read_file(CachePath) of
         {ok, Bin} ->
             Content = binary_to_list(Bin),
@@ -1572,7 +1579,12 @@ load_languages_cache() ->
 
 %% Save languages to cache
 save_languages_cache(Languages) ->
-    CachePath = get_languages_cache_path(),
+    case get_languages_cache_path() of
+        undefined -> ok;
+        CachePath -> save_languages_cache(CachePath, Languages)
+    end.
+
+save_languages_cache(CachePath, Languages) ->
     CacheDir = filename:dirname(CachePath),
     filelib:ensure_dir(CachePath),
     file:make_dir(CacheDir),
@@ -1788,8 +1800,30 @@ open_buy_credit_page(PublicKey) ->
         {unix, _} ->
             os:cmd("xdg-open " ++ sh_quote(Url) ++ " 2>/dev/null || sensible-browser " ++ sh_quote(Url) ++ " 2>/dev/null &");
         {win32, _} ->
-            os:cmd("start " ++ Url)
+            %% No cmd.exe: spawn rundll32 directly, and only for a URL made of
+            %% plain URL characters (no &, |, ^, %, quotes, spaces).
+            case safe_browser_url(Url) of
+                true ->
+                    case os:find_executable("rundll32") of
+                        false -> ok;
+                        Exe ->
+                            catch open_port({spawn_executable, Exe},
+                                            [{args, ["url.dll,FileProtocolHandler", Url]}]),
+                            ok
+                    end;
+                false ->
+                    io:format(standard_error, "Refusing to launch browser: unsafe characters in URL~n", [])
+            end
     end.
+
+safe_browser_url(Url) ->
+    Url =/= [] andalso
+        lists:all(fun(C) ->
+                          (C >= $a andalso C =< $z) orelse
+                          (C >= $A andalso C =< $Z) orelse
+                          (C >= $0 andalso C =< $9) orelse
+                          lists:member(C, ":/?=._-~")
+                  end, Url).
 
 %% Helpers
 

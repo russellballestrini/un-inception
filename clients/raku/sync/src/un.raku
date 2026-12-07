@@ -576,6 +576,25 @@ sub is-payment-rate(Int $code, Str $body) returns Bool is export {
                || str-of(%d<topup_url>));
 }
 
+#| Fresh private 0700 directory from mktemp -d: unguessable and never
+#| pre-existing, so no other local user can plant a symlink or read the
+#| curl header dumps written inside it. Callers remove it in a LEAVE block.
+sub private-tmpdir(--> IO::Path) {
+    my $proc = CORE::<&run>('mktemp', '-d', $*TMPDIR.add('un_raku.XXXXXXXX').Str, :out, :err);
+    my $dir = $proc.out.slurp(:close).trim;
+    $proc.err.slurp(:close);
+    die "Error: cannot create private temp dir" if $proc.exitcode != 0 || !$dir;
+    $dir.IO.chmod(0o700);
+    return $dir.IO;
+}
+
+#| Remove a private-tmpdir() and everything in it (flat: files only).
+sub remove-tmpdir($dir) {
+    return without $dir;
+    try { .unlink for $dir.dir };
+    try $dir.rmdir;
+}
+
 #| Make authenticated API request with HMAC signature
 sub api-request(
     Str $endpoint,
@@ -618,7 +637,9 @@ sub api-request(
     @args.append: '-H', "X-Signature: $signature";
 
     # Status on the last stdout line; headers (for Retry-After) to a temp file
-    my $hdr-file = $*TMPDIR.add("un-raku-{$*PID}-{(^1_000_000_000).pick}.hdr");
+    my $tmp-dir = private-tmpdir();
+    LEAVE remove-tmpdir($tmp-dir);
+    my $hdr-file = $tmp-dir.add('resp.hdr');
     @args.append: '-w', "\n%\{http_code\}", '-D', $hdr-file.Str;
     @args.append: $url;
 
@@ -2407,12 +2428,14 @@ sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
     my @headers = "Authorization: Bearer $public-key", "X-Timestamp: $timestamp",
                   "X-Signature: $signature", "Content-Type: application/json";
     @headers.append: "X-Sudo-OTP: $otp", "X-Sudo-Challenge: {$challenge // ''}" if $otp.defined;
-    my $hdr = $*TMPDIR.add("un_raku_rot_{$*PID}_{(^1_000_000_000).pick}.hdr");
+    my $tmp-dir = private-tmpdir();
+    LEAVE remove-tmpdir($tmp-dir);
+    my $hdr = $tmp-dir.add('req.hdr');
     $hdr.spurt('', :createonly);
     $hdr.chmod(0o600);
     $hdr.spurt(@headers.join("\n") ~ "\n");
     # CORE::<&run>: this module exports its own run() (code execution).
-    my $resp-hdr = $*TMPDIR.add("un_raku_rot_{$*PID}_{(^1_000_000_000).pick}.resp");
+    my $resp-hdr = $tmp-dir.add('resp.hdr');
     my $proc = CORE::<&run>('curl', '-s', '-X', 'POST', '-w', "\n%\{http_code\}", '-H', '@' ~ $hdr,
                    '-D', $resp-hdr.Str, '--data-raw', $body, $API_BASE ~ $path, :out, :err);
     my $out = $proc.out.slurp(:close);

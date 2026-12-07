@@ -895,13 +895,21 @@ function Un.list_jobs(opts)
     return Un.api_request("GET", "/jobs", nil, opts)
 end
 
+-- Quote s as one /bin/sh word (defined before every os.execute caller).
+local function shell_quote(s)
+    return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
 function Un.get_languages(opts)
     opts = opts or {}
     local cache_ttl = opts.cache_ttl or 3600
-    local cache_path = os.getenv("HOME") .. "/.unsandbox/languages.json"
+    local home = os.getenv("HOME")
+    if home == "" then home = nil end
+    -- No HOME: no cache (never a shared path)
+    local cache_path = home and (home .. "/.unsandbox/languages.json")
 
     -- Try cache
-    local file = io.open(cache_path, "r")
+    local file = cache_path and io.open(cache_path, "r")
     if file then
         local content = file:read("*a")
         file:close()
@@ -918,7 +926,8 @@ function Un.get_languages(opts)
     local langs = result and result.languages or {}
 
     -- Save to cache
-    os.execute("mkdir -p " .. os.getenv("HOME") .. "/.unsandbox")
+    if not cache_path then return langs end
+    os.execute("mkdir -p -m 700 " .. shell_quote(home .. "/.unsandbox"))
     file = io.open(cache_path, "w")
     if file then
         file:write(json.encode({ languages = langs, timestamp = os.time() }))
@@ -1546,10 +1555,6 @@ local function run_file(filename, target_os)
     end
 end
 
-local function shell_quote(s)
-    return "'" .. s:gsub("'", "'\\''") .. "'"
-end
-
 -- Write content to path with mode 0600 from creation onward
 local function write_private_file(path, content)
     os.execute("umask 077 && : > " .. shell_quote(path))
@@ -1850,7 +1855,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             local url = Un.PORTAL_BASE .. "/buy-credit?key=" .. pk
             print("Opening buy credit page in browser...")
             print("If browser doesn't open, visit: " .. url)
-            os.execute("xdg-open '" .. url .. "' >/dev/null 2>&1 || open '" .. url .. "' >/dev/null 2>&1")
+            os.execute("xdg-open " .. shell_quote(url) .. " >/dev/null 2>&1 || open " .. shell_quote(url) .. " >/dev/null 2>&1")
             os.exit(0)
         end
         local status, text = Un.validate_keys_raw()
