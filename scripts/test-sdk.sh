@@ -773,12 +773,20 @@ fi
 # Test 1.5: Execute SDK file in sandbox (inception)
 # Runs the SDK file inside unsandbox with no args; must print a clean usage
 # banner with no error signature (see run_inception_test).
-if [ "$SDK_PRESENT" = true ]; then
+if [ "$SDK_PRESENT" = true ] && [ "$LANG" = "rust" ]; then
+    # clients/rust/sync/src/lib.rs is a Cargo library crate (no fn main) that
+    # depends on 9 external crates. /execute compiles one file with bare
+    # rustc, so it can never build there. It is not run here; it is built and
+    # tested with `cargo test` in the Rust SDK job. Not applicable != pass.
+    skip_test "exec_sdk_inception" "rust SDK is a multi-crate Cargo library (no fn main); tested via cargo test, not single-file rustc"
+elif [ "$SDK_PRESENT" = true ]; then
     INCEPTION_FILE=$(get_inception_file "$LANG")
-    if [ "$LANG" = "dotnet" ]; then
-        # .cs auto-detects as Mono csharp; pass dotnet file contents inline with -s dotnet
+    if [ "$LANG" = "dotnet" ] || [ "$LANG" = "deno" ]; then
+        # Extension/shebang detection maps .cs -> csharp (Mono) and un.ts
+        # (#!/usr/bin/env ts-node) -> typescript (Node). Send the contents
+        # inline with -s so the code really runs under dotnet / deno.
         run_inception_test "exec_sdk_inception" \
-            'build/un -n semitrusted -s dotnet "$(cat "$INCEPTION_FILE")"'
+            'build/un -n semitrusted -s "$LANG" "$(cat "$INCEPTION_FILE")"'
     else
         run_inception_test "exec_sdk_inception" \
             "build/un -n semitrusted '$INCEPTION_FILE'"
@@ -830,9 +838,17 @@ if [ -n "$QR_FILE" ] && [ -f "$QR_FILE" ]; then
     # (with -s, the positional arg is treated as inline code, not a file path)
     # QR tests use native language libraries - if the library isn't in the sandbox,
     # the test FAILS honestly. Fix the sandbox image, don't mask the failure.
-    run_test "qr_generate" \
-        "build/un '$QR_FILE'" \
-        "QR:unsandbox-qr-ok:ROWS:[0-9]+"
+    if [ "$LANG" = "dotnet" ] || [ "$LANG" = "deno" ]; then
+        # qr.cs / qr.ts auto-detect as csharp / typescript; force the real
+        # runtime under test by passing contents inline with -s.
+        run_test "qr_generate" \
+            'build/un -s "$LANG" "$(cat "$QR_FILE")"' \
+            "QR:unsandbox-qr-ok:ROWS:[0-9]+"
+    else
+        run_test "qr_generate" \
+            "build/un '$QR_FILE'" \
+            "QR:unsandbox-qr-ok:ROWS:[0-9]+"
+    fi
 else
     skip_test "qr_generate" "no QR test file for $LANG"
 fi
