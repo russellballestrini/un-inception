@@ -248,6 +248,19 @@ class TimeoutError extends Error {
   }
 }
 
+/**
+ * Raised when a destructive request answers 428 (sudo OTP required) and no
+ * interactive terminal is available to prompt for our one-time code.
+ * challengeId carries our server's challenge_id so callers can retry.
+ */
+class SudoChallengeError extends Error {
+  constructor(message, challengeId = '') {
+    super(message);
+    this.name = 'SudoChallengeError';
+    this.challengeId = challengeId;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Typed HTTP errors (mirrors print_http_error / print_upgrade_hint in un.c)
 // ---------------------------------------------------------------------------
@@ -760,6 +773,102 @@ async function makeRequest(method, urlPath, publicKey, secretKey, data) {
 }
 
 /**
+ * Prompt on our controlling terminal for a sudo one-time code. [Node.js TTY only]
+ * Resolves to '' when input closes (Ctrl-D) or our answer is empty.
+ */
+async function promptSudoOtp() {
+  const readline = await import('node:readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    rl.once('close', () => finish(''));
+    rl.question('Enter OTP: ', (answer) => {
+      rl.close();
+      finish(answer.trim());
+    });
+  });
+}
+
+/**
+ * Make an authenticated HTTP request with sudo OTP challenge handling.
+ *
+ * If our server answers 428 (Precondition Required), prompts for our emailed
+ * one-time code and retries once with X-Sudo-OTP / X-Sudo-Challenge headers
+ * and a fresh X-Timestamp / X-Signature.
+ *
+ * Used for destructive operations: service destroy/unlock, snapshot
+ * delete/unlock, image delete/unlock.
+ *
+ * Throws: SudoChallengeError in a browser or when stdin is not a TTY.
+ */
+async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) {
+  const url = `${API_BASE}${urlPath}`;
+  // Same body rules as makeRequest: the bytes we sign are the bytes we send.
+  const isText = typeof data === 'string';
+  const sendsBody = method !== 'GET' && data !== undefined && data !== null && (!isText || data !== '');
+  const body = sendsBody ? (isText ? data : JSON.stringify(data)) : '';
+
+  const send = async (otp, challengeId) => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signRequest(secretKey, timestamp, method, urlPath, body || null);
+    const headers = {
+      'Authorization': `Bearer ${publicKey}`,
+      'X-Timestamp': timestamp.toString(),
+      'X-Signature': signature,
+      'Content-Type': isText ? 'text/plain' : 'application/json',
+      'User-Agent': 'un-js-async/2.0',
+    };
+    if (otp) {
+      headers['X-Sudo-OTP'] = otp;
+      headers['X-Sudo-Challenge'] = challengeId || '';
+    }
+    const options = {
+      method,
+      headers,
+      redirect: 'manual', // never replay signed auth headers to another origin
+      signal: AbortSignal.timeout(120000),
+    };
+    if (sendsBody) options.body = body;
+    return fetch(url, options);
+  };
+
+  let response = await send();
+  if (response.status !== 428) {
+    return readJsonResponse(response);
+  }
+
+  let challengeId = '';
+  try {
+    const challengeData = JSON.parse(await response.text()) || {};
+    challengeId = challengeData.challenge_id || '';
+  } catch (e) {
+    // No JSON body: retry with an empty challenge id
+  }
+
+  if (!IS_NODE) {
+    throw new SudoChallengeError('Sudo OTP challenge not supported in browser environment', challengeId);
+  }
+  if (!process.stdin?.isTTY) {
+    throw new SudoChallengeError('Sudo OTP confirmation required in a non-interactive environment', challengeId);
+  }
+
+  console.error('\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m');
+  const otp = await promptSudoOtp();
+  if (!otp) {
+    throw new Error('Operation cancelled');
+  }
+
+  response = await send(otp, challengeId);
+  return readJsonResponse(response);
+}
+
+/**
  * Get path to languages cache file. [Node.js only]
  */
 function getLanguagesCachePath() {
@@ -1150,7 +1259,7 @@ async function restoreSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function deleteSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
 }
 
 // ============================================================================
@@ -1392,7 +1501,7 @@ async function updateService(serviceId, opts = {}, publicKey, secretKey) {
  */
 async function deleteService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey);
 }
 
 /**
@@ -1444,7 +1553,7 @@ async function lockService(serviceId, publicKey, secretKey) {
  */
 async function unlockService(serviceId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unlock`, publicKey, secretKey, {});
+  return makeRequestWithSudo('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1737,7 +1846,7 @@ async function lockSnapshot(snapshotId, publicKey, secretKey) {
  */
 async function unlockSnapshot(snapshotId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/unlock`, publicKey, secretKey, {});
+  return makeRequestWithSudo('POST', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}/unlock`, publicKey, secretKey, {});
 }
 
 /**
@@ -1881,6 +1990,144 @@ async function createInvoice(amountUsd, paymentMethod = 'CARD', publicKey = null
     signal: AbortSignal.timeout(60000),
   });
   return readJsonResponse(response);
+}
+
+// ============================================================================
+// Images API (LXD Container Images)
+// ============================================================================
+
+const IMAGE_FILTER_TYPES = ['owned', 'shared', 'public'];
+const IMAGE_VISIBILITIES = ['private', 'unlisted', 'public'];
+
+/**
+ * Publish an LXD container image from a service or snapshot.
+ * POST /images with {source_type, source_id, name?, description?}.
+ *
+ * options: { name, description, publicKey, secretKey }
+ * Returns: Promise<Object> (image info with image_id, fingerprint, etc.)
+ */
+async function imagePublish(sourceType, sourceId, options = {}) {
+  const { name, description, publicKey, secretKey } = options;
+  const [pk, sk] = resolveCredentials(publicKey, secretKey);
+  if (sourceType !== 'service' && sourceType !== 'snapshot') {
+    throw new Error(`Invalid sourceType: ${JSON.stringify(sourceType)} (expected service or snapshot)`);
+  }
+  const data = {
+    source_type: sourceType,
+    source_id: sourceId,
+  };
+  if (name) data.name = name;
+  if (description) data.description = description;
+  return makeRequest('POST', '/images', pk, sk, data);
+}
+
+/**
+ * List LXD container images: GET /images, or GET /images/{owned|shared|public}.
+ *
+ * Returns: Promise<Array> (list of image objects)
+ */
+async function listImages(filterType = null, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  if (filterType && !IMAGE_FILTER_TYPES.includes(filterType)) {
+    throw new Error(`Invalid filterType: ${JSON.stringify(filterType)} (expected owned, shared, or public)`);
+  }
+  const urlPath = filterType ? `/images/${validatePathSegment(filterType, 'filterType')}` : '/images';
+  const response = await makeRequest('GET', urlPath, publicKey, secretKey);
+  return response.images || [];
+}
+
+/** Get details of an image: GET /images/{id}. */
+async function getImage(imageId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('GET', `/images/${validatePathSegment(imageId, 'imageId')}`, publicKey, secretKey);
+}
+
+/** Delete an image: DELETE /images/{id} (may require sudo OTP, HTTP 428). */
+async function deleteImage(imageId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequestWithSudo('DELETE', `/images/${validatePathSegment(imageId, 'imageId')}`, publicKey, secretKey);
+}
+
+/** Lock an image to prevent deletion: POST /images/{id}/lock. */
+async function lockImage(imageId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/lock`, publicKey, secretKey, {});
+}
+
+/** Unlock an image: POST /images/{id}/unlock (may require sudo OTP, HTTP 428). */
+async function unlockImage(imageId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequestWithSudo('POST', `/images/${validatePathSegment(imageId, 'imageId')}/unlock`, publicKey, secretKey, {});
+}
+
+/** Set image visibility (private, unlisted, public): POST /images/{id}/visibility. */
+async function setImageVisibility(imageId, visibility, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  if (!IMAGE_VISIBILITIES.includes(visibility)) {
+    throw new Error(`Invalid visibility: ${JSON.stringify(visibility)} (expected private, unlisted, or public)`);
+  }
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/visibility`, publicKey, secretKey, { visibility });
+}
+
+/** Grant another API key access to an image: POST /images/{id}/grant. */
+async function grantImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/grant`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+}
+
+/** Revoke another API key's access to an image: POST /images/{id}/revoke. */
+async function revokeImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/revoke`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+}
+
+/**
+ * List API keys trusted to use an image: GET /images/{id}/trusted.
+ *
+ * Returns: Promise<Array> (trusted API keys)
+ */
+async function listImageTrusted(imageId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  const response = await makeRequest('GET', `/images/${validatePathSegment(imageId, 'imageId')}/trusted`, publicKey, secretKey);
+  return response.trusted_keys || response.trusted || [];
+}
+
+/** Transfer image ownership to another API key: POST /images/{id}/transfer. */
+async function transferImage(imageId, toApiKey, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
+}
+
+/**
+ * Spawn a new service from an image: POST /images/{id}/spawn with
+ * {network_mode, name?, ports?, bootstrap?}.
+ *
+ * options: { name, ports (array of ints), bootstrap, networkMode ('zerotrust' default), publicKey, secretKey }
+ * Returns: Promise<Object> (service info)
+ */
+async function spawnFromImage(imageId, options = {}) {
+  const { name, ports, bootstrap, networkMode, publicKey, secretKey } = options;
+  const [pk, sk] = resolveCredentials(publicKey, secretKey);
+  const data = { network_mode: networkMode || 'zerotrust' };
+  if (name) data.name = name;
+  if (ports && ports.length > 0) data.ports = ports;
+  if (bootstrap) data.bootstrap = bootstrap;
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/spawn`, pk, sk, data);
+}
+
+/**
+ * Clone an image into a copy owned by our key: POST /images/{id}/clone with
+ * {name?, description?}.
+ *
+ * options: { name, description, publicKey, secretKey }
+ */
+async function cloneImage(imageId, options = {}) {
+  const { name, description, publicKey, secretKey } = options;
+  const [pk, sk] = resolveCredentials(publicKey, secretKey);
+  const data = {};
+  if (name) data.name = name;
+  if (description) data.description = description;
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/clone`, pk, sk, data);
 }
 
 // ============================================================================
@@ -2097,6 +2344,21 @@ export {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
+
+  // Images API (13)
+  imagePublish,
+  listImages,
+  getImage,
+  deleteImage,
+  lockImage,
+  unlockImage,
+  setImageVisibility,
+  grantImageAccess,
+  revokeImageAccess,
+  listImageTrusted,
+  transferImage,
+  spawnFromImage,
+  cloneImage,
   // Service fork & cron
   serviceFork,
   serviceCronGet,
@@ -2115,6 +2377,7 @@ export {
   // Errors
   CredentialsError,
   TimeoutError,
+  SudoChallengeError,
   // CLI
   cliMain,
 };
@@ -2174,6 +2437,21 @@ export default {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
+
+  // Images API (13)
+  imagePublish,
+  listImages,
+  getImage,
+  deleteImage,
+  lockImage,
+  unlockImage,
+  setImageVisibility,
+  grantImageAccess,
+  revokeImageAccess,
+  listImageTrusted,
+  transferImage,
+  spawnFromImage,
+  cloneImage,
   // Service fork & cron
   serviceFork,
   serviceCronGet,
@@ -2192,6 +2470,7 @@ export default {
   // Errors
   CredentialsError,
   TimeoutError,
+  SudoChallengeError,
   // CLI
   cliMain,
 };
@@ -2209,6 +2488,7 @@ USAGE:
   node un_async.js session [options]           Interactive session management
   node un_async.js service [options]           Service management
   node un_async.js snapshot [options]          Snapshot management
+  node un_async.js image [options]             Image management
   node un_async.js key                         Check API key validity
   node un_async.js key --buy-credit            Open portal to buy credit
   node un_async.js key --rotate                Rotate this key's secret (sudo OTP); updates accounts.csv
@@ -2273,6 +2553,29 @@ SNAPSHOT COMMANDS:
   node un_async.js snapshot --lock <id>        Prevent deletion
   node un_async.js snapshot --unlock <id>      Allow deletion
   node un_async.js snapshot --clone <id>       Clone snapshot to new resource
+
+IMAGE COMMANDS:
+  node un_async.js image --list                List all images (-l)
+  node un_async.js image --list --owned        List images we own
+  node un_async.js image --list --shared       List images shared with us
+  node un_async.js image --list --public       List public images
+  node un_async.js image --info <id>           Get image details
+  node un_async.js image --publish <id> --source-type <service|snapshot>
+                     [--name <n>] [--description <d>]
+                                               Publish image from a service/snapshot
+  node un_async.js image --delete <id>         Delete image (sudo OTP)
+  node un_async.js image --lock <id>           Prevent deletion
+  node un_async.js image --unlock <id>         Allow deletion (sudo OTP)
+  node un_async.js image --visibility <id> <private|unlisted|public>
+                                               Set image visibility
+  node un_async.js image --grant <id> <key>    Grant an API key access
+  node un_async.js image --revoke <id> <key>   Revoke an API key's access
+  node un_async.js image --trusted <id>        List API keys with access
+  node un_async.js image --transfer <id> <key> Transfer ownership to an API key
+  node un_async.js image --spawn <id> [--name <n>] [--ports <p>] [--bootstrap <cmd>] [-n <mode>]
+                                               Spawn a service from an image
+  node un_async.js image --clone <id> [--name <n>] [--description <d>]
+                                               Clone image to a copy we own
 
 EXAMPLES:
   node un_async.js script.py                   Execute Python script
@@ -2340,6 +2643,19 @@ function parseArgs(args) {
     // Snapshot options
     delete: null,
     clone: null,
+    // Image options
+    imageFilter: null,
+    publish: null,
+    sourceType: null,
+    description: null,
+    visibility: null,
+    visibilityMode: null,
+    grant: null,
+    revoke: null,
+    trustedKey: null,
+    trusted: null,
+    transfer: null,
+    spawn: null,
     // Key options
     accountIndex: undefined,
     rotate: false,
@@ -2368,6 +2684,11 @@ function parseArgs(args) {
     }
     if (arg === 'key' && result.command === null) {
       result.command = 'key';
+      i++;
+      continue;
+    }
+    if (arg === 'image' && result.command === null) {
+      result.command = 'image';
       i++;
       continue;
     }
@@ -2532,6 +2853,36 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--clone') {
       result.clone = args[++i];
+      i++;
+    } else if (result.command === 'image' && (arg === '--owned' || arg === '--shared' || arg === '--public')) {
+      result.imageFilter = arg.slice(2);
+      i++;
+    } else if (result.command === 'image' && arg === '--publish') {
+      result.publish = args[++i];
+      i++;
+    } else if (result.command === 'image' && arg === '--source-type') {
+      result.sourceType = args[++i];
+      i++;
+    } else if (result.command === 'image' && arg === '--description') {
+      result.description = args[++i];
+      i++;
+    } else if (result.command === 'image' && arg === '--visibility') {
+      result.visibility = args[++i];
+      if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+        result.visibilityMode = args[++i];
+      }
+      i++;
+    } else if (result.command === 'image' && (arg === '--grant' || arg === '--revoke' || arg === '--transfer')) {
+      const imageId = args[++i];
+      const key = (i + 1 < args.length && !args[i + 1].startsWith('-')) ? args[++i] : null;
+      result[arg.slice(2)] = imageId;
+      result.trustedKey = key;
+      i++;
+    } else if (result.command === 'image' && arg === '--trusted') {
+      result.trusted = args[++i];
+      i++;
+    } else if (result.command === 'image' && arg === '--spawn') {
+      result.spawn = args[++i];
       i++;
     } else if (arg === '--rotate') {
       result.rotate = true;
@@ -2972,6 +3323,151 @@ async function handleSnapshot(opts) {
 
   // No action specified
   console.error('Error: No snapshot action specified. Use --list, --info, --delete, --clone, etc.');
+  process.exit(2);
+}
+
+/**
+ * Print a list of images as a table.
+ */
+function printImagesTable(images) {
+  formatTable(images, [
+    { key: 'image_id', label: 'ID', getter: (s) => s.image_id || s.id || 'N/A' },
+    { key: 'name', label: 'NAME' },
+    { key: 'visibility', label: 'VISIBILITY' },
+    { key: 'source_type', label: 'SOURCE' },
+    { key: 'created_at', label: 'CREATED', getter: (s) => (typeof s.created_at === 'number' ? formatTimestamp(s.created_at) : (s.created_at || 'N/A')) },
+  ]);
+}
+
+/**
+ * Handle image commands.
+ */
+async function handleImage(opts) {
+  const [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
+  const needKey = (flag, value) => {
+    if (!value) {
+      console.error(`Error: ${flag} requires <id> <api_key>`);
+      process.exit(2);
+    }
+  };
+
+  // List images (optionally filtered)
+  if (opts.list || opts.imageFilter) {
+    printImagesTable(await listImages(opts.imageFilter, pk, sk));
+    return;
+  }
+
+  if (opts.info) {
+    console.log(JSON.stringify(await getImage(opts.info, pk, sk), null, 2));
+    return;
+  }
+
+  if (opts.publish) {
+    if (!opts.sourceType) {
+      console.error('Error: --source-type required for --publish (service or snapshot)');
+      process.exit(2);
+    }
+    if (opts.sourceType !== 'service' && opts.sourceType !== 'snapshot') {
+      console.error('Error: --source-type must be service or snapshot');
+      process.exit(2);
+    }
+    const pubOpts = { publicKey: pk, secretKey: sk };
+    if (opts.name) pubOpts.name = opts.name;
+    if (opts.description) pubOpts.description = opts.description;
+    const result = await imagePublish(opts.sourceType, opts.publish, pubOpts);
+    console.log(`Image published: ${result.image_id || result.id}`);
+    return;
+  }
+
+  if (opts.delete) {
+    await deleteImage(opts.delete, pk, sk);
+    console.log(`Image ${opts.delete} deleted.`);
+    return;
+  }
+
+  if (opts.lock) {
+    await lockImage(opts.lock, pk, sk);
+    console.log(`Image ${opts.lock} locked.`);
+    return;
+  }
+
+  if (opts.unlock) {
+    await unlockImage(opts.unlock, pk, sk);
+    console.log(`Image ${opts.unlock} unlocked.`);
+    return;
+  }
+
+  if (opts.visibility) {
+    if (!IMAGE_VISIBILITIES.includes(opts.visibilityMode)) {
+      console.error('Error: --visibility requires <id> <private|unlisted|public>');
+      process.exit(2);
+    }
+    await setImageVisibility(opts.visibility, opts.visibilityMode, pk, sk);
+    console.log(`Image ${opts.visibility} visibility set to ${opts.visibilityMode}.`);
+    return;
+  }
+
+  if (opts.grant) {
+    needKey('--grant', opts.trustedKey);
+    await grantImageAccess(opts.grant, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.grant} access granted to ${opts.trustedKey}.`);
+    return;
+  }
+
+  if (opts.revoke) {
+    needKey('--revoke', opts.trustedKey);
+    await revokeImageAccess(opts.revoke, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.revoke} access revoked from ${opts.trustedKey}.`);
+    return;
+  }
+
+  if (opts.trusted) {
+    const keys = await listImageTrusted(opts.trusted, pk, sk);
+    if (!keys || keys.length === 0) {
+      console.log('No trusted API keys.');
+    } else {
+      for (const k of keys) {
+        console.log(typeof k === 'string' ? k : (k.api_key || k.trusted_api_key || JSON.stringify(k)));
+      }
+    }
+    return;
+  }
+
+  if (opts.transfer) {
+    needKey('--transfer', opts.trustedKey);
+    await transferImage(opts.transfer, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.transfer} transferred to ${opts.trustedKey}.`);
+    return;
+  }
+
+  if (opts.spawn) {
+    const spawnOpts = { publicKey: pk, secretKey: sk, networkMode: opts.network || 'zerotrust' };
+    if (opts.name) spawnOpts.name = opts.name;
+    if (opts.bootstrap) spawnOpts.bootstrap = opts.bootstrap;
+    if (opts.ports) {
+      const ports = opts.ports.split(',').map((p) => parseInt(p.trim(), 10));
+      if (ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) {
+        console.error(`Error: invalid --ports '${opts.ports}' (expected comma-separated 1-65535)`);
+        process.exit(2);
+      }
+      spawnOpts.ports = ports;
+    }
+    const result = await spawnFromImage(opts.spawn, spawnOpts);
+    console.log(`Service spawned: ${result.service_id || result.id}`);
+    return;
+  }
+
+  if (opts.clone) {
+    const cloneOpts = { publicKey: pk, secretKey: sk };
+    if (opts.name) cloneOpts.name = opts.name;
+    if (opts.description) cloneOpts.description = opts.description;
+    const result = await cloneImage(opts.clone, cloneOpts);
+    console.log(`Image cloned: ${result.image_id || result.id}`);
+    return;
+  }
+
+  console.error('Error: No image action specified. Use --list, --info, --publish, --delete, --lock, --unlock,');
+  console.error('       --visibility, --grant, --revoke, --trusted, --transfer, --spawn, or --clone.');
   process.exit(2);
 }
 
@@ -3610,6 +4106,9 @@ async function cliMain() {
       case 'snapshot':
         await handleSnapshot(opts);
         break;
+      case 'image':
+        await handleImage(opts);
+        break;
       case 'key':
         if (opts.rotate) {
           await handleKeyRotate(opts);
@@ -3633,6 +4132,9 @@ async function cliMain() {
       }
       console.error(formatHttpError(err));
       process.exit(err.status === 403 && !(err instanceof PaymentRequiredError) ? 3 : 4);
+    } else if (err instanceof SudoChallengeError) {
+      console.error(`Error: ${err.message}. Re-run from an interactive terminal to enter our one-time code.`);
+      process.exit(1);
     } else if (err instanceof TimeoutError) {
       console.error(`Error: ${err.message}`);
       process.exit(5);
