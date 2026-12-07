@@ -4440,6 +4440,9 @@ async def _handle_key_command(public_key: str, secret_key: str):
         state = {":expired": "expired", "expired": "expired",
                  ":suspended": "suspended", "suspended": "suspended"}.get(reason, "invalid")
     else:
+        if isinstance(_api_error_from_response(response), (PaymentRequiredError, RateLimitedError)):
+            print(_http_error_text(response), file=sys.stderr)
+            sys.exit(4)
         msg = result.get("error") or result.get("message") or response.text
         print(f"Error: HTTP {response.status_code} {msg}", file=sys.stderr)
         sys.exit(4)
@@ -4561,9 +4564,13 @@ async def _handle_key_rotate(args, public_key: str, secret_key: str):
         if otp:
             headers["X-Sudo-OTP"] = otp
             headers["X-Sudo-Challenge"] = challenge or ""
-        return await _http("POST", 
-            f"{base}{path}", headers=headers, data=body, timeout=120, allow_redirects=False
-        )
+        try:
+            return await _http("POST", 
+                f"{base}{path}", headers=headers, data=body, timeout=120, allow_redirects=False
+            )
+        except aiohttp.ClientError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
 
     def parse_json(resp):
         try:
@@ -4580,6 +4587,9 @@ async def _handle_key_rotate(args, public_key: str, secret_key: str):
         if resp.status_code == 401:
             print("Error: authentication failed", file=sys.stderr)
             sys.exit(3)
+        if isinstance(_api_error_from_response(resp), (PaymentRequiredError, RateLimitedError)):
+            print(_http_error_text(resp), file=sys.stderr)
+            sys.exit(4)
         print(f"Error: {data.get('message') or data.get('error') or 'HTTP ' + str(resp.status_code)}", file=sys.stderr)
         sys.exit(4)
 
