@@ -30,7 +30,8 @@ test-key:
 test-library:
 	@echo ""
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if ls $(SYNC_DIR)/*.fsproj 1>/dev/null 2>&1; then cd $(SYNC_DIR) && dotnet test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Tests incomplete"; fi
+	dotnet fsi --define:UNSANDBOX_LIBRARY tests/UnsandboxTests.fs
+	@echo "  $(GREEN)✓$(NC) Library tests passed"
 
 test-integration:
 	@echo ""

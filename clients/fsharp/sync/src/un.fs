@@ -41,8 +41,12 @@
 // Requires: UNSANDBOX_API_KEY environment variable
 
 // Explicit module so un.fs can be compiled/#load-ed alongside other files
-// (tests) as well as run standalone via dotnet fsi or as a single-file exe.
+// (tests, via --define:UNSANDBOX_LIBRARY) or built as a single-file exe.
+// Standalone script execution (dotnet fsi un.fs / un.fsx) omits our module
+// declaration so fsi runs top-level code without a named-module wrapper.
+#if !INTERACTIVE || UNSANDBOX_LIBRARY
 module Un
+#endif
 
 open System
 open System.IO

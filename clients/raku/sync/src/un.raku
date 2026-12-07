@@ -59,9 +59,249 @@
 
 unit module un;
 
-use JSON::Fast;
-use Digest::SHA2;
-use Digest::HMAC;
+# Zero-dependency core: SHA-256 / HMAC-SHA256 are pure Raku (below) and
+# JSON::Fast is loaded at runtime when present, with a pure-Raku fallback, so
+# un.raku compiles and runs in minimal sandboxes with no zef modules installed.
+
+# ============================================================================
+# Pure-Raku SHA-256 and HMAC-SHA256 (in-process, no secrets in argv)
+# ============================================================================
+
+my constant @SHA256-K = (
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+);
+
+sub sha256-rotr(Int $x, Int $n --> Int) {
+    (($x +> $n) +| ($x +< (32 - $n))) +& 0xFFFFFFFF
+}
+
+#| SHA-256 digest of a Blob, returned as a 32-byte Blob
+sub sha256(Blob $data --> Blob) {
+    my @h = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19;
+    my @msg = $data.list;
+    my $bitlen = @msg.elems * 8;
+    @msg.push: 0x80;
+    @msg.push(0) while @msg.elems % 64 != 56;
+    @msg.push(($bitlen +> (8 * $_)) +& 0xFF) for 7 ... 0;
+
+    for ^(@msg.elems div 64) -> $blk {
+        my $off = $blk * 64;
+        my @w;
+        for ^16 -> $i {
+            my $j = $off + 4 * $i;
+            @w[$i] = (@msg[$j] +< 24) +| (@msg[$j + 1] +< 16) +| (@msg[$j + 2] +< 8) +| @msg[$j + 3];
+        }
+        for 16 .. 63 -> $i {
+            my $s0 = sha256-rotr(@w[$i - 15], 7) +^ sha256-rotr(@w[$i - 15], 18) +^ (@w[$i - 15] +> 3);
+            my $s1 = sha256-rotr(@w[$i - 2], 17) +^ sha256-rotr(@w[$i - 2], 19) +^ (@w[$i - 2] +> 10);
+            @w[$i] = (@w[$i - 16] + $s0 + @w[$i - 7] + $s1) +& 0xFFFFFFFF;
+        }
+        my ($a, $b, $c, $d, $e, $f, $g, $hh) = @h;
+        for ^64 -> $i {
+            my $S1  = sha256-rotr($e, 6) +^ sha256-rotr($e, 11) +^ sha256-rotr($e, 25);
+            my $ch  = ($e +& $f) +^ ((+^$e +& 0xFFFFFFFF) +& $g);
+            my $t1  = ($hh + $S1 + $ch + @SHA256-K[$i] + @w[$i]) +& 0xFFFFFFFF;
+            my $S0  = sha256-rotr($a, 2) +^ sha256-rotr($a, 13) +^ sha256-rotr($a, 22);
+            my $maj = ($a +& $b) +^ ($a +& $c) +^ ($b +& $c);
+            my $t2  = ($S0 + $maj) +& 0xFFFFFFFF;
+            $hh = $g; $g = $f; $f = $e;
+            $e  = ($d + $t1) +& 0xFFFFFFFF;
+            $d  = $c; $c = $b; $b = $a;
+            $a  = ($t1 + $t2) +& 0xFFFFFFFF;
+        }
+        @h = (@h Z+ ($a, $b, $c, $d, $e, $f, $g, $hh)).map(* +& 0xFFFFFFFF);
+    }
+    Blob.new(@h.map({ |(($_ +> 24) +& 0xFF, ($_ +> 16) +& 0xFF, ($_ +> 8) +& 0xFF, $_ +& 0xFF) }))
+}
+
+#| HMAC-SHA256(key, message) as lowercase hex
+sub hmac-sha256-hex(Str $key, Str $message --> Str) is export {
+    my @k = $key.encode('utf8').list;
+    @k = sha256(Blob.new(@k)).list if @k.elems > 64;
+    @k.push(0) while @k.elems < 64;
+    my @ipad = @k.map(* +^ 0x36);
+    my @opad = @k.map(* +^ 0x5c);
+    my $inner = sha256(Blob.new(|@ipad, |$message.encode('utf8').list));
+    sha256(Blob.new(|@opad, |$inner.list)).list.fmt('%02x', '')
+}
+
+# ============================================================================
+# JSON: JSON::Fast when installed, pure-Raku fallback otherwise
+# ============================================================================
+
+my &json-fast-to;
+my &json-fast-from;
+my Bool $json-fast-checked = False;
+
+sub load-json-fast() {
+    return if $json-fast-checked;
+    $json-fast-checked = True;
+    try {
+        require ::('JSON::Fast');
+        my $exports = ::('JSON::Fast').WHO<EXPORT>.WHO<DEFAULT>.WHO;
+        my $to   = $exports<&to-json>;
+        my $from = $exports<&from-json>;
+        if $to.defined && $from.defined && $to ~~ Callable && $from ~~ Callable {
+            &json-fast-to   = $to;
+            &json-fast-from = $from;
+        }
+    }
+}
+
+sub json-escape-str(Str $s --> Str) {
+    '"' ~ $s.trans(['\\', '"', "\n", "\r", "\t", "\b", "\f"]
+                => ['\\\\', '\\"', '\\n', '\\r', '\\t', '\\b', '\\f'])
+            .subst(/<[\x00..\x1f]>/, { sprintf('\\u%04x', .Str.ord) }, :g) ~ '"'
+}
+
+sub json-encode-fallback($v, Bool $pretty, Int $depth --> Str) {
+    my $nl  = $pretty ?? "\n" !! '';
+    my $ind = $pretty ?? '  ' x ($depth + 1) !! '';
+    my $end = $pretty ?? '  ' x $depth !! '';
+    my $sep = $pretty ?? ': ' !! ':';
+    given $v {
+        when !.defined   { 'null' }
+        when Bool        { $v ?? 'true' !! 'false' }
+        when Int         { ~$v }
+        when Numeric     { my $n = $v.Num; $n.isNaN || $n.abs == Inf ?? 'null' !! ~$n }
+        when Stringy     { json-escape-str(~$v) }
+        when Associative {
+            return '{}' unless $v.elems;
+            '{' ~ $nl ~ $v.keys.sort.map({
+                $ind ~ json-escape-str(~$_) ~ $sep ~ json-encode-fallback($v{$_}, $pretty, $depth + 1)
+            }).join(',' ~ $nl) ~ $nl ~ $end ~ '}'
+        }
+        when Positional  {
+            return '[]' unless $v.elems;
+            '[' ~ $nl ~ $v.list.map({
+                $ind ~ json-encode-fallback($_, $pretty, $depth + 1)
+            }).join(',' ~ $nl) ~ $nl ~ $end ~ ']'
+        }
+        default          { json-escape-str(~$v) }
+    }
+}
+
+sub json-decode-fallback(Str $text) {
+    my $pos = 0;
+    my $len = $text.chars;
+    my sub fail-at($msg) { die "JSON parse error: $msg at offset $pos" }
+    my sub ws() { $pos++ while $pos < $len && $text.substr($pos, 1) eq any(' ', "\t", "\r", "\n") }
+    my &value;
+    my sub jstr() {
+        $pos++;
+        my $out = '';
+        loop {
+            fail-at('unterminated string') if $pos >= $len;
+            my $c = $text.substr($pos, 1);
+            if $c eq '"' { $pos++; last }
+            if $c eq '\\' {
+                my $e = $text.substr($pos + 1, 1);
+                $pos += 2;
+                given $e {
+                    when '"'  { $out ~= '"' }
+                    when '\\' { $out ~= '\\' }
+                    when '/'  { $out ~= '/' }
+                    when 'b'  { $out ~= "\b" }
+                    when 'f'  { $out ~= "\f" }
+                    when 'n'  { $out ~= "\n" }
+                    when 'r'  { $out ~= "\r" }
+                    when 't'  { $out ~= "\t" }
+                    when 'u'  {
+                        my $cp = :16($text.substr($pos, 4));
+                        $pos += 4;
+                        if 0xD800 <= $cp <= 0xDBFF && $text.substr($pos, 2) eq '\\u' {
+                            my $lo = :16($text.substr($pos + 2, 4));
+                            if 0xDC00 <= $lo <= 0xDFFF {
+                                $cp = 0x10000 + ($cp - 0xD800) * 0x400 + ($lo - 0xDC00);
+                                $pos += 6;
+                            }
+                        }
+                        $out ~= $cp.chr;
+                    }
+                    default { fail-at("bad escape \\$e") }
+                }
+                next;
+            }
+            $out ~= $c;
+            $pos++;
+        }
+        $out
+    }
+    &value = sub () {
+        ws();
+        fail-at('unexpected end') if $pos >= $len;
+        my $c = $text.substr($pos, 1);
+        if $c eq '{' {
+            $pos++;
+            my %h;
+            ws();
+            if $text.substr($pos, 1) eq '}' { $pos++; return %h }
+            loop {
+                ws();
+                fail-at('expected string key') unless $text.substr($pos, 1) eq '"';
+                my $k = jstr();
+                ws();
+                fail-at("expected ':'") unless $text.substr($pos, 1) eq ':';
+                $pos++;
+                %h{$k} = value();
+                ws();
+                my $d = $text.substr($pos++, 1);
+                last if $d eq '}';
+                fail-at("expected ',' or '}'") unless $d eq ',';
+            }
+            return %h;
+        }
+        if $c eq '[' {
+            $pos++;
+            my @a;
+            ws();
+            if $text.substr($pos, 1) eq ']' { $pos++; return @a }
+            loop {
+                @a.push: value();
+                ws();
+                my $d = $text.substr($pos++, 1);
+                last if $d eq ']';
+                fail-at("expected ',' or ']'") unless $d eq ',';
+            }
+            return @a;
+        }
+        return jstr() if $c eq '"';
+        if $text.substr($pos, 4) eq 'true'  { $pos += 4; return True }
+        if $text.substr($pos, 5) eq 'false' { $pos += 5; return False }
+        if $text.substr($pos, 4) eq 'null'  { $pos += 4; return Any }
+        if $text.substr($pos) ~~ /^ '-'? \d+ ('.' \d+)? (<[eE]> <[+-]>? \d+)? / {
+            my $num = ~$/;
+            $pos += $num.chars;
+            return ($0 || $1) ?? $num.Num !! $num.Int;
+        }
+        fail-at("unexpected character '$c'");
+    };
+    my $result = value();
+    ws();
+    fail-at('trailing characters') if $pos < $len;
+    $result
+}
+
+# JSON::Fast pretty-prints by default; our fallback matches that.
+sub to-json($data, :$pretty = True --> Str) {
+    load-json-fast();
+    return json-fast-to($data, :$pretty) if &json-fast-to;
+    json-encode-fallback($data, ?$pretty, 0)
+}
+
+sub from-json($text) {
+    load-json-fast();
+    return json-fast-from($text) if &json-fast-from;
+    json-decode-fallback(~$text)
+}
 
 # ============================================================================
 # Configuration
@@ -207,7 +447,7 @@ sub sign-request(Str $secret-key, Int $timestamp, Str $method, Str $path, Str $b
     # (conn.request_path), so sign only the part before '?'.
     my $sign-path = $path.split('?', 2)[0];
     my $message = "{$timestamp}:{$method}:{$sign-path}:{$body}";
-    return hmac-hex($secret-key, $message, &sha256);
+    return hmac-sha256-hex($secret-key, $message);
 }
 
 #| Get API credentials in priority order:
@@ -2270,7 +2510,7 @@ sub cmd-key(@args, Int :$account-index = -1) {
 
     my $timestamp = now.Int;
     my $sig-input = "{$timestamp}:POST:/keys/validate:";
-    my $signature = hmac-hex($secret-key, $sig-input, &sha256);
+    my $signature = hmac-sha256-hex($secret-key, $sig-input);
     @curl-args.append: '-H', "X-Timestamp: $timestamp";
     @curl-args.append: '-H', "X-Signature: $signature";
 

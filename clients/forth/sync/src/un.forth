@@ -2057,20 +2057,36 @@ variable rot-len
     1 (bye)
 ;
 
+\ Usage text (shared by no-args, -e from `gforth un.forth -e bye`, and --help)
+: print-usage
+    s\" Usage: gforth un.forth <source_file>" type cr
+    s\"        gforth un.forth session [options]" type cr
+    s\"        gforth un.forth service [options]" type cr
+    s\"        gforth un.forth image [options]" type cr
+    s\"        gforth un.forth key [options]" type cr
+    s\"        gforth un.forth key --buy-credit (buy credit)" type cr
+    s\"        gforth un.forth key --rotate [--otp CODE]" type cr
+    s\"        gforth un.forth languages [--json]" type cr
+    s\" Global: --os OS   Target OS: linux (default) or freebsd (execute, session, service)" type cr
+;
+
 \ Main program
 : main
-    \ Get command line argument count
+    \ No arguments, or invoked as `gforth un.forth -e bye` (how unsandbox runs
+    \ Forth: argc is 3 and 1 arg is "-e"): print usage and exit 1.
     argc @ 2 < if
-        s\" Usage: gforth un.forth <source_file>" type cr
-        s\"        gforth un.forth session [options]" type cr
-        s\"        gforth un.forth service [options]" type cr
-        s\"        gforth un.forth image [options]" type cr
-        s\"        gforth un.forth key [options]" type cr
-        s\"        gforth un.forth key --buy-credit (buy credit)" type cr
-        s\"        gforth un.forth key --rotate [--otp CODE]" type cr
-        s\"        gforth un.forth languages [--json]" type cr
-        s\" Global: --os OS   Target OS: linux (default) or freebsd (execute, session, service)" type cr
+        print-usage
         1 (bye)
+    then
+    1 arg s\" -e" compare 0= if
+        print-usage
+        1 (bye)
+    then
+
+    \ -h / --help: print usage and exit 0
+    1 arg 2dup s\" -h" compare 0= >r s\" --help" compare 0= r> or if
+        print-usage
+        0 (bye)
     then
 
     \ Global options before our subcommand: --account N, --os OS, --os=OS

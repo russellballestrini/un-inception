@@ -17,11 +17,266 @@
 --
 -- Copyright 2025 TimeHexOn & foxhop & russell@unturf
 
-local json = require("json")
-local http = require("socket.http")
-local https = require("ssl.https")
-local ltn12 = require("ltn12")
-local mime = require("mime")
+-- ============================================================================
+-- Dependency loading
+-- ============================================================================
+-- JSON: prefer an installed library (json -> cjson -> dkjson), otherwise fall
+-- back to our minimal embedded pure-Lua codec so un.lua runs in bare sandboxes.
+-- Network modules (socket.http, ssl.https, ltn12, mime) load lazily on first
+-- use, raising a clear error only when network transport is actually invoked.
+
+local function embedded_json()
+    local J = {}
+
+    local escapes = {
+        ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
+        ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
+    }
+
+    local function encode_string(s)
+        return '"' .. s:gsub('[%c"\\]', function(c)
+            return escapes[c] or string.format("\\u%04x", c:byte())
+        end) .. '"'
+    end
+
+    local function is_array(t)
+        local n = 0
+        for k in pairs(t) do
+            if type(k) ~= "number" or k <= 0 or k % 1 ~= 0 then return false end
+            n = n + 1
+        end
+        for i = 1, n do
+            if t[i] == nil then return false end
+        end
+        return n > 0, n
+    end
+
+    local function encode(v, seen)
+        local tv = type(v)
+        if v == nil then
+            return "null"
+        elseif tv == "boolean" then
+            return tostring(v)
+        elseif tv == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then
+                error("json: cannot encode non-finite number")
+            end
+            if math.type and math.type(v) == "integer" then return tostring(v) end
+            if v % 1 == 0 and math.abs(v) < 1e15 then return string.format("%d", v) end
+            return string.format("%.14g", v)
+        elseif tv == "string" then
+            return encode_string(v)
+        elseif tv == "table" then
+            seen = seen or {}
+            if seen[v] then error("json: circular reference") end
+            seen[v] = true
+            local out = {}
+            local arr, n = is_array(v)
+            if arr then
+                for i = 1, n do out[i] = encode(v[i], seen) end
+                seen[v] = nil
+                return "[" .. table.concat(out, ",") .. "]"
+            end
+            for k, val in pairs(v) do
+                if type(k) ~= "string" and type(k) ~= "number" then
+                    error("json: invalid key type " .. type(k))
+                end
+                out[#out + 1] = encode_string(tostring(k)) .. ":" .. encode(val, seen)
+            end
+            seen[v] = nil
+            return "{" .. table.concat(out, ",") .. "}"
+        end
+        error("json: cannot encode type " .. tv)
+    end
+
+    function J.encode(v) return encode(v) end
+
+    local function utf8_char(cp)
+        if cp < 0x80 then return string.char(cp) end
+        if cp < 0x800 then
+            return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+        end
+        if cp < 0x10000 then
+            return string.char(0xE0 + math.floor(cp / 0x1000),
+                0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+        end
+        return string.char(0xF0 + math.floor(cp / 0x40000),
+            0x80 + math.floor(cp / 0x1000) % 0x40,
+            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    end
+
+    function J.decode(str)
+        if type(str) ~= "string" then error("json: expected string") end
+        local pos = 1
+        local parse_value
+
+        local function fail(msg) error("json: " .. msg .. " at position " .. pos) end
+        local function skip()
+            pos = str:find("[^ \t\r\n]", pos) or (#str + 1)
+        end
+
+        local function parse_string()
+            pos = pos + 1
+            local buf = {}
+            while true do
+                local c = str:sub(pos, pos)
+                if c == "" then fail("unterminated string") end
+                if c == '"' then pos = pos + 1; break end
+                if c == "\\" then
+                    local e = str:sub(pos + 1, pos + 1)
+                    local map = { b = "\b", f = "\f", n = "\n", r = "\r", t = "\t",
+                                  ['"'] = '"', ["\\"] = "\\", ["/"] = "/" }
+                    if map[e] then
+                        buf[#buf + 1] = map[e]; pos = pos + 2
+                    elseif e == "u" then
+                        local hex = str:sub(pos + 2, pos + 5)
+                        local cp = tonumber(hex, 16)
+                        if not cp or #hex ~= 4 then fail("invalid unicode escape") end
+                        pos = pos + 6
+                        if cp >= 0xD800 and cp <= 0xDBFF and str:sub(pos, pos + 1) == "\\u" then
+                            local lo = tonumber(str:sub(pos + 2, pos + 5), 16)
+                            if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+                                cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+                                pos = pos + 6
+                            end
+                        end
+                        buf[#buf + 1] = utf8_char(cp)
+                    else
+                        fail("invalid escape")
+                    end
+                else
+                    local s, e2 = str:find('^[^"\\]+', pos)
+                    buf[#buf + 1] = str:sub(s, e2)
+                    pos = e2 + 1
+                end
+            end
+            return table.concat(buf)
+        end
+
+        local function parse_array()
+            pos = pos + 1
+            local res, n = {}, 0
+            skip()
+            if str:sub(pos, pos) == "]" then pos = pos + 1; return res end
+            while true do
+                n = n + 1
+                res[n] = parse_value()
+                skip()
+                local c = str:sub(pos, pos)
+                pos = pos + 1
+                if c == "]" then return res end
+                if c ~= "," then fail("expected ',' or ']'") end
+            end
+        end
+
+        local function parse_object()
+            pos = pos + 1
+            local res = {}
+            skip()
+            if str:sub(pos, pos) == "}" then pos = pos + 1; return res end
+            while true do
+                skip()
+                if str:sub(pos, pos) ~= '"' then fail("expected string key") end
+                local k = parse_string()
+                skip()
+                if str:sub(pos, pos) ~= ":" then fail("expected ':'") end
+                pos = pos + 1
+                res[k] = parse_value()
+                skip()
+                local c = str:sub(pos, pos)
+                pos = pos + 1
+                if c == "}" then return res end
+                if c ~= "," then fail("expected ',' or '}'") end
+            end
+        end
+
+        parse_value = function()
+            skip()
+            local c = str:sub(pos, pos)
+            if c == "{" then return parse_object() end
+            if c == "[" then return parse_array() end
+            if c == '"' then return parse_string() end
+            if str:sub(pos, pos + 3) == "true" then pos = pos + 4; return true end
+            if str:sub(pos, pos + 4) == "false" then pos = pos + 5; return false end
+            if str:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil end
+            local num = str:match("^-?%d+%.?%d*[eE]?[-+]?%d*", pos)
+            if num and num ~= "" and num ~= "-" then
+                local v = tonumber(num)
+                if v == nil then fail("invalid number") end
+                pos = pos + #num
+                return v
+            end
+            fail("unexpected character '" .. c .. "'")
+        end
+
+        local result = parse_value()
+        skip()
+        if pos <= #str then fail("trailing garbage") end
+        return result
+    end
+
+    return J
+end
+
+local function load_json()
+    local ok, lib = pcall(require, "json")
+    if ok and type(lib) == "table" and lib.encode and lib.decode then return lib end
+
+    ok, lib = pcall(require, "cjson")
+    if ok and type(lib) == "table" and lib.encode and lib.decode then
+        local null = lib.null
+        local function strip(v)
+            if v == null then return nil end
+            if type(v) == "table" then
+                for k, val in pairs(v) do v[k] = strip(val) end
+            end
+            return v
+        end
+        return {
+            encode = lib.encode,
+            decode = function(s) return strip(lib.decode(s)) end,
+        }
+    end
+
+    ok, lib = pcall(require, "dkjson")
+    if ok and type(lib) == "table" and lib.encode and lib.decode then
+        return {
+            encode = function(v) return lib.encode(v) end,
+            decode = function(s)
+                local obj, _, err = lib.decode(s, 1, nil)
+                if err then error("json: " .. tostring(err)) end
+                return obj
+            end,
+        }
+    end
+
+    return embedded_json()
+end
+
+local json = load_json()
+
+-- Lazy module proxy: requires our real module on first field access.
+local function lazy_module(name, hint)
+    local mod
+    return setmetatable({}, {
+        __index = function(_, key)
+            if not mod then
+                local ok, m = pcall(require, name)
+                if not ok then
+                    error("un.lua: network transport requires Lua module '" .. name ..
+                        "' (" .. hint .. "): " .. tostring(m), 2)
+                end
+                mod = m
+            end
+            return mod[key]
+        end,
+    })
+end
+
+local http = lazy_module("socket.http", "luarocks install luasocket")
+local https = lazy_module("ssl.https", "luarocks install luasec")
+local ltn12 = lazy_module("ltn12", "luarocks install luasocket")
+local mime = lazy_module("mime", "luarocks install luasocket")
 
 local Un = {}
 local _api_url = os.getenv("UNSANDBOX_API_URL")
