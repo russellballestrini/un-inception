@@ -3,6 +3,12 @@
 import io
 import os
 import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -318,3 +324,87 @@ class TestDependencyAndErrorHandling:
         rc_follow = un._paas_command(["logs", "--follow", "--source", "pool/../etc"])
         assert rc_follow == 1
         assert "Invalid" in capsys.readouterr().err
+
+
+class TestPrivateReadsRefuseSymlinks(unittest.TestCase):
+    """Private ~/.unsandbox reads must not follow symlinks or block on FIFOs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.secret = self.tmp / "secret.txt"
+        self.secret.write_text("unsb-pk-aaaa,unsb-sk-SECRET\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _symlink(self, name, target=None):
+        link = self.tmp / name
+        os.symlink(target or self.secret, link)
+        return link
+
+    def test_read_text_nofollow_reads_regular_file(self):
+        self.assertEqual(un._read_text_nofollow(self.secret), "unsb-pk-aaaa,unsb-sk-SECRET\n")
+
+    def test_read_text_nofollow_refuses_symlink(self):
+        with self.assertRaises(OSError):
+            un._read_text_nofollow(self._symlink("link.txt"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_read_text_nofollow_refuses_fifo_without_hanging(self):
+        fifo = self.tmp / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaises(OSError):
+            un._read_text_nofollow(fifo)
+
+    def test_load_credentials_from_csv_refuses_symlink(self):
+        self.assertEqual(
+            un._load_credentials_from_csv(self.secret, 0), ("unsb-pk-aaaa", "unsb-sk-SECRET")
+        )
+        self.assertIsNone(un._load_credentials_from_csv(self._symlink("accounts.csv"), 0))
+
+    def test_load_languages_cache_refuses_symlink_and_uses_fd_mtime(self):
+        cache = self.tmp / "real_languages.json"
+        cache.write_text('{"languages": ["python", "c"]}')
+        with patch.object(un, "_get_languages_cache_path", return_value=cache):
+            self.assertEqual(un._load_languages_cache(), ["python", "c"])
+            old = time.time() - un.LANGUAGES_CACHE_TTL - 60
+            os.utime(cache, (old, old))
+            self.assertIsNone(un._load_languages_cache())
+        os.utime(cache, None)
+        link = self._symlink("languages.json", cache)
+        with patch.object(un, "_get_languages_cache_path", return_value=link):
+            self.assertIsNone(un._load_languages_cache())
+
+    def test_read_log_cursor_refuses_symlink(self):
+        (self.tmp / ".unsandbox").mkdir()
+        cursor = self.tmp / ".unsandbox" / "paas_log_cursor"
+        cursor.write_text(f"{int(time.time()) - 100}\n")
+        with patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            self.assertIsNotNone(un._read_log_cursor())
+            target = self.tmp / "ts"
+            target.write_text(f"{int(time.time()) - 100}\n")
+            cursor.unlink()
+            os.symlink(target, cursor)
+            self.assertIsNone(un._read_log_cursor())
+
+    def test_rewrite_accounts_csv_refuses_symlink(self):
+        link = self._symlink("accounts.csv")
+        with self.assertRaises(OSError):
+            un._rewrite_accounts_csv(link, "unsb-pk-aaaa", "unsb-sk-NEW")
+        self.assertEqual(self.secret.read_text(), "unsb-pk-aaaa,unsb-sk-SECRET\n")
+        self.assertTrue(os.path.islink(link))
+
+
+class TestEmptyApiUrlEnv(unittest.TestCase):
+    """UNSANDBOX_API_URL="" must fall back to the default, like PORTAL_BASE."""
+
+    def test_empty_api_url_uses_default(self):
+        src_dir = os.path.dirname(os.path.abspath(un.__file__))
+        env = dict(os.environ, UNSANDBOX_API_URL="", PYTHONPATH=src_dir)
+        out = subprocess.run(
+            [sys.executable, "-c", "import un; print(un.API_BASE)"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "https://api.unsandbox.com")

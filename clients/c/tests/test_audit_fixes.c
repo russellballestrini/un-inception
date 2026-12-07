@@ -1221,6 +1221,111 @@ static void test_append_query_param_bounds(void) {
     CHECK(canary_ok, "canary bytes immediately past cap remain untouched (no OOB write)");
 }
 
+/* ============================================================================
+ * W17: path-segment validation, empty HOME, base URL scheme validation
+ * ============================================================================ */
+
+extern int is_safe_path_segment(const char *s);
+extern const char *un_home_dir(void);
+extern int un_is_valid_base_url(const char *s);
+
+static void test_safe_path_segment(void) {
+    printf("\nTesting is_safe_path_segment()...\n");
+    CHECK(is_safe_path_segment("unsb-service-abc123"), "accepts service id");
+    CHECK(is_safe_path_segment("job_0f3a.v2"), "accepts [A-Za-z0-9._-]");
+    CHECK(is_safe_path_segment("public"), "accepts image filter 'public'");
+    CHECK(!is_safe_path_segment(NULL), "rejects NULL");
+    CHECK(!is_safe_path_segment(""), "rejects empty");
+    CHECK(!is_safe_path_segment("."), "rejects '.'");
+    CHECK(!is_safe_path_segment(".."), "rejects '..'");
+    CHECK(!is_safe_path_segment("a/b"), "rejects '/'");
+    CHECK(!is_safe_path_segment("../admin"), "rejects traversal '../admin'");
+    CHECK(!is_safe_path_segment("a\\b"), "rejects backslash");
+    CHECK(!is_safe_path_segment("a?x=1"), "rejects '?'");
+    CHECK(!is_safe_path_segment("a#frag"), "rejects '#'");
+    CHECK(!is_safe_path_segment("a%2fb"), "rejects '%'");
+    CHECK(!is_safe_path_segment("a b"), "rejects space");
+    CHECK(!is_safe_path_segment("a\tb"), "rejects tab");
+    CHECK(!is_safe_path_segment("a\nb"), "rejects newline");
+    CHECK(!is_safe_path_segment("a\x7f"), "rejects DEL (0x7f)");
+    CHECK(!is_safe_path_segment("a\x01"), "rejects control byte");
+    CHECK(!is_safe_path_segment("caf\xc3\xa9"), "rejects non-ASCII bytes");
+    char longid[260];
+    memset(longid, 'a', sizeof(longid) - 1);
+    longid[sizeof(longid) - 1] = '\0';
+    CHECK(!is_safe_path_segment(longid), "rejects over-long (>200) id");
+
+    /* Library API must refuse an unsafe id before any network or credential use */
+    unsandbox_job_t *job = unsandbox_get_job("../keys", "unsb-pk-x", "unsb-sk-x");
+    const char *err = unsandbox_last_error();
+    CHECK(job == NULL && err && strstr(err, "Invalid job id") != NULL,
+          "unsandbox_get_job('../keys') refused with 'Invalid job id'");
+    if (job) unsandbox_free_job(job);
+    unsandbox_image_t *img = unsandbox_image_get("x/../../admin", "unsb-pk-x", "unsb-sk-x");
+    err = unsandbox_last_error();
+    CHECK(img == NULL && err && strstr(err, "Invalid image id") != NULL,
+          "unsandbox_image_get('x/../../admin') refused with 'Invalid image id'");
+    if (img) unsandbox_free_image(img);
+}
+
+static void test_empty_home(void) {
+    printf("\nTesting un_home_dir() with HOME=\"\"...\n");
+    const char *saved = getenv("HOME");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+
+    setenv("HOME", "", 1);
+    const char *h = un_home_dir();
+    CHECK(h == NULL || h[0] != '\0', "empty HOME never yields an empty home (no \"/.unsandbox\")");
+
+    unsetenv("HOME");
+    h = un_home_dir();
+    CHECK(h == NULL || h[0] != '\0', "unset HOME falls back to non-empty pw_dir or NULL");
+
+    setenv("HOME", "/tmp/un-home-test", 1);
+    h = un_home_dir();
+    CHECK(h && strcmp(h, "/tmp/un-home-test") == 0, "non-empty HOME is used as-is");
+
+    if (saved_copy) { setenv("HOME", saved_copy, 1); free(saved_copy); }
+    else unsetenv("HOME");
+}
+
+static void test_base_url_validation(void) {
+    printf("\nTesting un_is_valid_base_url()...\n");
+    CHECK(un_is_valid_base_url("https://api.unsandbox.com"), "accepts https URL");
+    CHECK(un_is_valid_base_url("http://127.0.0.1:8080"), "accepts http loopback test URL with port");
+    CHECK(un_is_valid_base_url("https://api.unsandbox.com/"), "accepts trailing slash");
+    CHECK(un_is_valid_base_url("http://localhost:3000/v1"), "accepts base path");
+    CHECK(!un_is_valid_base_url(NULL), "rejects NULL");
+    CHECK(!un_is_valid_base_url(""), "rejects empty");
+    CHECK(!un_is_valid_base_url("file:///etc/passwd"), "rejects file://");
+    CHECK(!un_is_valid_base_url("ftp://example.com"), "rejects ftp://");
+    CHECK(!un_is_valid_base_url("gopher://example.com"), "rejects gopher://");
+    CHECK(!un_is_valid_base_url("api.unsandbox.com"), "rejects scheme-less host");
+    CHECK(!un_is_valid_base_url("https://"), "rejects empty host");
+    CHECK(!un_is_valid_base_url("http:///path"), "rejects empty host before path");
+    CHECK(!un_is_valid_base_url("https://:443"), "rejects empty host before port");
+    CHECK(!un_is_valid_base_url("https://api.unsandbox.com\r\nX-Evil: 1"), "rejects CR/LF");
+    CHECK(!un_is_valid_base_url("https://api unsandbox.com"), "rejects whitespace");
+    CHECK(!un_is_valid_base_url("https://api.unsandbox.com?x=1"), "rejects query string");
+    CHECK(!un_is_valid_base_url("https://api.unsandbox.com#f"), "rejects fragment");
+    char longurl[600];
+    memcpy(longurl, "https://", 8);
+    memset(longurl + 8, 'a', sizeof(longurl) - 9);
+    longurl[sizeof(longurl) - 1] = '\0';
+    CHECK(!un_is_valid_base_url(longurl), "rejects over-long base URL");
+
+    /* libcurl handles are restricted to http/https */
+    CURL *c = un_curl_init(5);
+    if (c) {
+        curl_easy_setopt(c, CURLOPT_URL, "file:///etc/hostname");
+        CURLcode rc = curl_easy_perform(c);
+        CHECK(rc == CURLE_UNSUPPORTED_PROTOCOL, "file:// URL refused by curl defaults (CURLE_UNSUPPORTED_PROTOCOL)");
+        curl_easy_cleanup(c);
+    } else {
+        FAIL("un_curl_init() returned NULL");
+    }
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1233,6 +1338,9 @@ int main(void) {
     test_json_parser_and_escaping();
     test_account_index_parsing();
     test_append_query_param_bounds();
+    test_safe_path_segment();
+    test_empty_home();
+    test_base_url_validation();
     test_curl_defaults_and_error_ux();
     test_http_and_library_contracts();
 

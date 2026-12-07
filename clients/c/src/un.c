@@ -46,15 +46,61 @@
 #include "un.h"
 #endif
 
+// Longest env base URL we accept. Keeps base + "/images/<200-char id>/visibility"
+// well inside the 1024-byte url buffers, so a URL can never truncate away from
+// the path we sign.
+#define UN_MAX_BASE_URL_LEN 512
+
+// Validate an UNSANDBOX_API_URL / UNSANDBOX_PORTAL_URL override: must be
+// "http://" or "https://" followed by a non-empty host, at most
+// UN_MAX_BASE_URL_LEN bytes, with no whitespace, control, non-ASCII, '\\',
+// '?' or '#' bytes (we append signed paths to it). Returns 1 if valid.
+int un_is_valid_base_url(const char *s) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    if (len == 0 || len > UN_MAX_BASE_URL_LEN) return 0;
+    const char *host;
+    if (strncmp(s, "https://", 8) == 0) host = s + 8;
+    else if (strncmp(s, "http://", 7) == 0) host = s + 7;
+    else return 0;
+    if (*host == '\0' || *host == '/' || *host == ':' || *host == '@') return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '\\' || *p == '?' || *p == '#') return 0;
+    }
+    return 1;
+}
+
+// Resolve a base URL from env var `name`: a valid override (trailing slashes
+// stripped) or `def`. An invalid non-empty override is ignored with a warning,
+// so a typo or "file://..." can never redirect signed requests elsewhere.
+static char *resolve_base_url(const char *name, const char *def) {
+    const char *env = getenv(name);
+    const char *use = def;
+    if (env && *env) {
+        if (un_is_valid_base_url(env)) {
+            use = env;
+        } else {
+            fprintf(stderr, "Warning: ignoring invalid %s (must be http:// or https:// with a host); using %s\n",
+                    name, def);
+        }
+    }
+    char *base = strdup(use);
+    if (!base) return NULL;
+    size_t n = strlen(base);
+    while (n > 0 && base[n - 1] == '/') base[--n] = '\0';
+    if (n == 0 || !un_is_valid_base_url(base)) {  // e.g. "http:///" stripped to "http:"
+        free(base);
+        base = strdup(def);
+    }
+    return base;
+}
+
 // API base URL: UNSANDBOX_API_URL (default https://api.unsandbox.com, no trailing slash)
 static const char* api_base(void) {
     static char *base = NULL;
     if (!base) {
-        const char *env = getenv("UNSANDBOX_API_URL");
-        base = strdup((env && *env) ? env : "https://api.unsandbox.com");
+        base = resolve_base_url("UNSANDBOX_API_URL", "https://api.unsandbox.com");
         if (!base) return "https://api.unsandbox.com";
-        size_t n = strlen(base);
-        while (n > 0 && base[n - 1] == '/') base[--n] = '\0';
     }
     return base;
 }
@@ -64,11 +110,8 @@ static const char* api_base(void) {
 static const char* portal_base(void) {
     static char *base = NULL;
     if (!base) {
-        const char *env = getenv("UNSANDBOX_PORTAL_URL");
-        base = strdup((env && *env) ? env : "https://unsandbox.com");
+        base = resolve_base_url("UNSANDBOX_PORTAL_URL", "https://unsandbox.com");
         if (!base) return "https://unsandbox.com";
-        size_t n = strlen(base);
-        while (n > 0 && base[n - 1] == '/') base[--n] = '\0';
     }
     return base;
 }
@@ -122,6 +165,13 @@ CURLcode apply_curl_defaults(CURL *curl, long timeout_s) {
     if ((rc = curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s)) != CURLE_OK) return rc;
     if ((rc = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L)) != CURLE_OK) return rc;
     if ((rc = curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 0L)) != CURLE_OK) return rc;
+    // HTTP(S) only: never let a URL reach file://, ftp://, gopher://, etc.
+#if LIBCURL_VERSION_NUM >= 0x075500
+    if ((rc = curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https")) != CURLE_OK) return rc;
+#else
+    if ((rc = curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                               (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS))) != CURLE_OK) return rc;
+#endif
     return CURLE_OK;
 }
 
@@ -198,6 +248,29 @@ static const char* api_ws_host(int *port, int *use_ssl) {
 static const char *g_target_os = NULL;
 #define API_BASE api_base()
 #define PORTAL_BASE portal_base()
+
+// Build the signed request path from fmt/args and the full URL as API_BASE + path,
+// checking every snprintf so neither can silently truncate (which would sign one
+// path while requesting another). On overflow both buffers are emptied, so
+// libcurl refuses the empty URL and the caller takes its normal error path.
+// Returns 0 on success, -1 on overflow/encoding error.
+__attribute__((format(printf, 5, 6)))
+static int un_api_url_path(char *url, size_t url_cap, char *path, size_t path_cap,
+                           const char *fmt, ...) {
+    if (!url || !url_cap || !path || !path_cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(path, path_cap, fmt, ap);
+    va_end(ap);
+    if (n >= 0 && (size_t)n < path_cap) {
+        int m = snprintf(url, url_cap, "%s%s", API_BASE, path);
+        if (m >= 0 && (size_t)m < url_cap) return 0;
+    }
+    url[0] = '\0';
+    path[0] = '\0';
+    fprintf(stderr, "Error: request URL too long\n");
+    return -1;
+}
 #define MAX_FILE_SIZE (100 * 1024 * 1024) // 100MB max single file
 #define MAX_INPUT_FILES 1000
 #define MAX_TOTAL_INPUT_SIZE (4096L * 1024 * 1024) // 4GB total across all input files
@@ -408,13 +481,20 @@ typedef struct {
     char *secret_key;   // unsb-sk-xxxxx-xxxxx-xxxxx-xxxxx - used only for HMAC signing, never transmitted
 } UnsandboxCredentials;
 
+// Home directory for ~/.unsandbox: $HOME when set and non-empty, else the
+// passwd entry's non-empty pw_dir, else NULL. An empty HOME must never turn
+// into "/.unsandbox/..." at the filesystem root.
+const char *un_home_dir(void) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) return home;
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && pw->pw_dir[0]) return pw->pw_dir;
+    return NULL;
+}
+
 // Get path to ~/.unsandbox/accounts.csv
 static char* get_accounts_csv_path(void) {
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw) home = pw->pw_dir;
-    }
+    const char *home = un_home_dir();
     if (!home) return NULL;
 
     char *path = malloc(strlen(home) + 32);
@@ -426,11 +506,7 @@ static char* get_accounts_csv_path(void) {
 // Ensure ~/.unsandbox directory exists
 __attribute__((unused))
 static void ensure_unsandbox_dir(void) {
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw) home = pw->pw_dir;
-    }
+    const char *home = un_home_dir();
     if (!home) return;
 
     char dir[512];
@@ -461,8 +537,12 @@ int parse_account_index(const char *str, int *out_index) {
 // Returns NULL with errno set (ELOOP for a symlink) on failure.
 static FILE* fopen_read_nofollow(const char *path) {
     if (!path) { errno = EINVAL; return NULL; }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    // O_NONBLOCK so a FIFO planted at path cannot hang the open; cleared
+    // again below (it has no effect on regular files).
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return NULL;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     FILE *f = fdopen(fd, "r");
     if (!f) { int e = errno; close(fd); errno = e; return NULL; }
     return f;
@@ -2173,13 +2253,18 @@ int print_jobs_list(const char *body, int json_output) {
     return 0;
 }
 
-// A path segment (service id or name) safe to splice into both the request
-// URL and the signed path: no '/', '?', '#', '%', whitespace or control chars,
-// so what we sign is exactly what the server routes.
-static int is_safe_path_segment(const char *s) {
+// A path segment (resource id or name) safe to splice into both the request
+// URL and the signed path. Allow-list of ASCII [A-Za-z0-9._-] only (so no '/',
+// '\\', '?', '#', '%', whitespace, control or non-ASCII bytes), and never "."
+// or ".." (dot-segments a URL normaliser would collapse). What we sign is
+// exactly what the server routes. Returns 1 if safe, 0 otherwise (incl. NULL).
+int is_safe_path_segment(const char *s) {
     if (!s || !*s || strlen(s) > 200) return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (!(isalnum(*p) || *p == '-' || *p == '_' || *p == '.')) return 0;
+        int ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                 (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.';
+        if (!ok) return 0;
     }
     return 1;
 }
@@ -2536,10 +2621,14 @@ static size_t poll_header_callback(char *buffer, size_t size, size_t nitems, voi
 // Poll job status with exponential backoff and transient error resilience
 // Returns the final response JSON (caller must free), or NULL on error
 static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_id) {
+    if (!is_safe_path_segment(job_id)) {
+        fprintf(stderr, "Error: invalid job id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
-    char url[512];
+    char url[1024];
     char path[256];
     snprintf(path, sizeof(path), "/jobs/%s", job_id);
     snprintf(url, sizeof(url), "%s%s", API_BASE, path);
@@ -2955,7 +3044,7 @@ static char* find_session_by_container(const UnsandboxCredentials *creds, const 
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -3032,6 +3121,11 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
     } else {
         session_id = strdup(session_id_or_container);
     }
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        free(session_id);
+        return 1;
+    }
 
     fprintf(stderr, "Terminating session %s...", session_id);
     fflush(stderr);
@@ -3049,10 +3143,9 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
         return 1;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -3107,6 +3200,10 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
 
 // Freeze a session
 static int freeze_session(const UnsandboxCredentials *creds, const char *session_id) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -3116,10 +3213,9 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
         return 1;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/freeze", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s/freeze", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/freeze", session_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3172,6 +3268,10 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
 
 // Unfreeze a session
 static int unfreeze_session(const UnsandboxCredentials *creds, const char *session_id) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -3181,10 +3281,9 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
         return 1;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/unfreeze", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s/unfreeze", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unfreeze", session_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3229,6 +3328,10 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
 
 // Boost a session's resources (increase vCPU, memory is derived: vcpu * 2048MB)
 static int boost_session(const UnsandboxCredentials *creds, const char *session_id, int vcpu) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -3238,10 +3341,9 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
         return 1;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/boost", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s/boost", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/boost", session_id);
 
     char post_data[256];
     snprintf(post_data, sizeof(post_data), "{\"vcpu\":%d}", vcpu);
@@ -3290,6 +3392,10 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
 
 // Remove boost from a session (return to base resources)
 static int unboost_session(const UnsandboxCredentials *creds, const char *session_id) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -3299,10 +3405,9 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
         return 1;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/unboost", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s/unboost", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unboost", session_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3358,7 +3463,7 @@ static int list_sessions(const UnsandboxCredentials *creds) {
         return 1;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -3471,11 +3576,7 @@ static int list_sessions(const UnsandboxCredentials *creds) {
 
 // Get path to languages cache file (~/.unsandbox/languages.json)
 static char* get_languages_cache_path(void) {
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw) home = pw->pw_dir;
-    }
+    const char *home = un_home_dir();
     if (!home) return NULL;
 
     char *path = malloc(strlen(home) + 32);
@@ -3490,31 +3591,30 @@ static char* load_languages_cache(void) {
     char *cache_path = get_languages_cache_path();
     if (!cache_path) return NULL;
 
+    // Open first (refusing a symlink), then fstat the opened fd: type, age and
+    // size all come from the file we actually read, with no stat/open race.
+    FILE *f = fopen_read_nofollow(cache_path);
+    free(cache_path);
+    if (!f) return NULL;
+
     struct stat st;
-    if (stat(cache_path, &st) != 0) {
-        free(cache_path);
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
         return NULL;
     }
 
     // Check if cache is fresh (< 1 hour old)
     time_t now = time(NULL);
     if (now - st.st_mtime >= LANGUAGES_CACHE_TTL) {
-        free(cache_path);
-        return NULL;
-    }
-
-    FILE *f = fopen_read_nofollow(cache_path);  // refuse a symlinked languages cache
-    free(cache_path);
-    if (!f) return NULL;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (size <= 0 || size > 1024 * 1024) {  // Sanity check: max 1MB
         fclose(f);
         return NULL;
     }
+
+    if (st.st_size <= 0 || st.st_size > 1024 * 1024) {  // Sanity check: max 1MB
+        fclose(f);
+        return NULL;
+    }
+    long size = (long)st.st_size;
 
     char *data = malloc(size + 1);
     if (!data) {
@@ -3675,7 +3775,7 @@ static int list_languages_cli(const UnsandboxCredentials *creds, int json_output
         return 1;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/languages", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -3765,7 +3865,7 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
         return info;
     }
 
-    char url[256];
+    char url[1024];
     if (audit) {
         snprintf(url, sizeof(url), "%s/sessions?audit=1", API_BASE);
     } else {
@@ -3916,6 +4016,10 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
 // artifact_dir: directory to save artifacts (NULL for current dir)
 // container_name: used to postfix artifact filenames (e.g., bash_history-sandbox-abc123)
 static void terminate_session(const UnsandboxCredentials *creds, const char *session_id, int save_artifacts, const char *artifact_dir, int audit_history, const char *container_name) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return;
 
@@ -3925,7 +4029,7 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
         return;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
     snprintf(path, sizeof(path), "/sessions/%s", session_id);
     if (audit_history) {
@@ -4031,6 +4135,8 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 // service shells (2026-10-21); the handshake carries it as query parameters,
 // signed over "GET" + /sessions/<id>/shell with an empty body (as the console does).
 static void shell_ws_path(char *out, size_t out_len, const UnsandboxCredentials *creds, const char *session_id) {
+    if (out && out_len) out[0] = '\0';
+    if (!out || !out_len || !is_safe_path_segment(session_id)) return;
     char base[256];
     snprintf(base, sizeof(base), "/sessions/%s/shell", session_id);
     if (!creds || !creds->public_key || !creds->secret_key) {
@@ -4118,7 +4224,8 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     }
     ccinfo.userdata = &state;
 
-    shell_wsi = lws_client_connect_via_info(&ccinfo);
+    // Empty path = shell_ws_path() refused an unsafe session id: never connect.
+    shell_wsi = path[0] ? lws_client_connect_via_info(&ccinfo) : NULL;
     if (!shell_wsi) {
         fprintf(stderr, "\r\nError: Failed to connect to WebSocket\r\n");
         lws_context_destroy(context);
@@ -4271,7 +4378,8 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
     state.need_initial_enter = 1;
     ccinfo.userdata = &state;
 
-    shell_wsi = lws_client_connect_via_info(&ccinfo);
+    // Empty path = shell_ws_path() refused an unsafe session id: never connect.
+    shell_wsi = path[0] ? lws_client_connect_via_info(&ccinfo) : NULL;
     if (!shell_wsi) {
         fprintf(stderr, " failed\nError: Failed to connect (session may have expired)\n");
         lws_context_destroy(context);
@@ -4351,6 +4459,10 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 // Get bootstrap logs for a service
 // mode: 0 = tail (last 9000 lines), 1 = all logs
 static char* get_service_logs(const UnsandboxCredentials *creds, const char *service_id, int all_logs) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
@@ -4360,14 +4472,12 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
         return NULL;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
     if (all_logs) {
-        snprintf(url, sizeof(url), "%s/services/%s/logs?all=true", API_BASE, service_id);
-        snprintf(path, sizeof(path), "/services/%s/logs?all=true", service_id);
+        un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs?all=true", service_id);
     } else {
-        snprintf(url, sizeof(url), "%s/services/%s/logs", API_BASE, service_id);
-        snprintf(path, sizeof(path), "/services/%s/logs", service_id);
+        un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs", service_id);
     }
 
     struct curl_slist *headers = NULL;
@@ -4413,9 +4523,10 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
 
 static const char *get_log_cursor_path(void) {
     static char path[512];
-    const char *home = getenv("HOME");
+    const char *home = un_home_dir();
     if (!home) return NULL;
-    snprintf(path, sizeof(path), "%s/.unsandbox/paas_log_cursor", home);
+    int n = snprintf(path, sizeof(path), "%s/.unsandbox/paas_log_cursor", home);
+    if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
     return path;
 }
 
@@ -4450,9 +4561,10 @@ static void write_log_cursor(void) {
 
     // Ensure ~/.unsandbox/ exists
     char dir[512];
-    const char *home = getenv("HOME");
+    const char *home = un_home_dir();
     if (!home) return;
-    snprintf(dir, sizeof(dir), "%s/.unsandbox", home);
+    int dn = snprintf(dir, sizeof(dir), "%s/.unsandbox", home);
+    if (dn < 0 || (size_t)dn >= sizeof(dir)) return;
     mkdir(dir, 0700);  // ignore error if exists
 
     // Atomic, symlink-safe, private write: refuse a symlink at the target
@@ -4975,7 +5087,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
 
     // Build payload using growable JsonBuilder
@@ -5116,7 +5228,7 @@ static int list_services(const UnsandboxCredentials *creds) {
         return 1;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -5242,6 +5354,10 @@ static int list_services(const UnsandboxCredentials *creds) {
 // Get service info
 __attribute__((unused))
 static int get_service_info(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5251,11 +5367,9 @@ static int get_service_info(const UnsandboxCredentials *creds, const char *servi
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -5339,6 +5453,10 @@ static int get_service_info(const UnsandboxCredentials *creds, const char *servi
 
 // Freeze a service
 static int freeze_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5348,11 +5466,9 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/freeze", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/freeze", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/freeze", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5400,6 +5516,10 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
 // ghost reaper set aside, or one rebuilt from the container's own record.
 __attribute__((unused))
 static int adopt_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5409,11 +5529,9 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/adopt", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/adopt", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/adopt", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5453,6 +5571,10 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
 }
 
 static int unfreeze_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5462,11 +5584,9 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/unfreeze", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/unfreeze", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unfreeze", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5618,6 +5738,10 @@ static int handle_sudo_challenge(const char *response_data,
 
 // Destroy a service
 static int destroy_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5627,11 +5751,9 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -5681,6 +5803,10 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
 
 // Lock a service to prevent deletion
 static int lock_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5690,11 +5816,9 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/lock", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/lock", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/lock", service_id);
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
@@ -5741,6 +5865,10 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
 
 // Unlock a service to allow deletion
 static int unlock_service(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5750,11 +5878,9 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/unlock", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/unlock", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unlock", service_id);
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
@@ -5810,6 +5936,10 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
 // domains: comma-separated domain list
 __attribute__((unused))
 static int update_service_domains(const UnsandboxCredentials *creds, const char *service_id, const char *action, const char *domains) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5819,11 +5949,9 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/domains", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/domains", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/domains", service_id);
 
     // Build JSON payload: {"action": ["domain1", "domain2"]}
     JsonBuilder jb;
@@ -5925,6 +6053,10 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
 
 // Set unfreeze_on_demand for a service
 static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char *service_id, int enabled) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5934,11 +6066,9 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     char body[128];
     snprintf(body, sizeof(body), "{\"unfreeze_on_demand\":%s}", enabled ? "true" : "false");
@@ -5989,6 +6119,10 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
 // Set show_freeze_page for a service (controls whether frozen services show payment page or JSON error)
 __attribute__((unused))
 static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *service_id, int enabled) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -5998,11 +6132,9 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     char body[128];
     snprintf(body, sizeof(body), "{\"show_freeze_page\":%s}", enabled ? "true" : "false");
@@ -6052,6 +6184,10 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
 
 // Resize a service (change vCPU/memory live)
 static int resize_service(const UnsandboxCredentials *creds, const char *service_id, int vcpu) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -6061,11 +6197,9 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     char body[64];
     snprintf(body, sizeof(body), "{\"vcpu\":%d}", vcpu);
@@ -6440,6 +6574,10 @@ static int cron_clear(const UnsandboxCredentials *creds, const char *service_id,
 // Returns: 0 on success, 1 on error
 __attribute__((unused))
 static int service_env_status(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -6449,11 +6587,9 @@ static int service_env_status(const UnsandboxCredentials *creds, const char *ser
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/env", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -6531,6 +6667,10 @@ static int service_env_status(const UnsandboxCredentials *creds, const char *ser
 // env_content: .env format string (KEY=VALUE\nKEY2=VALUE2\n...)
 // Returns: 0 on success, 1 on error
 static int service_env_set(const UnsandboxCredentials *creds, const char *service_id, const char *env_content) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!env_content || strlen(env_content) == 0) {
         fprintf(stderr, "Error: No environment content provided\n");
         return 1;
@@ -6550,11 +6690,9 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/env", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: text/plain");
@@ -6619,6 +6757,10 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
 // Returns: 0 on success, 1 on error
 __attribute__((unused))
 static int service_env_export(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     // HMAC auth proves ownership - no additional confirmation needed
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
@@ -6629,11 +6771,9 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/env/export", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/env/export", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6697,6 +6837,10 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
 // Delete environment vault for a service (DELETE /services/:id/env)
 // Returns: 0 on success, 1 on error
 static int service_env_delete(const UnsandboxCredentials *creds, const char *service_id) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -6706,11 +6850,9 @@ static int service_env_delete(const UnsandboxCredentials *creds, const char *ser
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/env", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -6791,6 +6933,10 @@ static char* read_env_stdin(void) {
 // Redeploy a service (re-run bootstrap script)
 // Bootstrap scripts should be idempotent for proper upgrade behavior
 static int redeploy_service(const UnsandboxCredentials *creds, const char *service_id, const char *bootstrap, struct InputFile *input_files, int input_file_count) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -6800,11 +6946,9 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/redeploy", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/redeploy", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/redeploy", service_id);
 
     // Check if bootstrap is a file or URL
     char *bootstrap_content = NULL;
@@ -6916,6 +7060,10 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
 // Optional input_files: files to upload before executing (written to /tmp/input/)
 __attribute__((unused))
 static int execute_service(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms, struct InputFile *input_files, int input_file_count) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -6925,11 +7073,9 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/execute", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/execute", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id);
 
     // Build JSON payload using growable JsonBuilder
     JsonBuilder jb;
@@ -7026,6 +7172,10 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
 // Execute a command in a service and capture output (returns malloc'd string or NULL)
 __attribute__((unused))
 static char* execute_service_capture(const UnsandboxCredentials *creds, const char *service_id, const char *command, int timeout_ms) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
 
@@ -7036,7 +7186,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     }
 
     char path[256];
-    char url[512];
+    char url[1024];
     snprintf(path, sizeof(path), "/services/%s/execute", service_id);
     snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
@@ -7088,9 +7238,14 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     free(response.data);
 
     if (!job_id) return NULL;
+    if (!is_safe_path_segment(job_id)) {
+        fprintf(stderr, "Error: server returned an invalid job id\n");
+        free(job_id);
+        return NULL;
+    }
 
     char job_path[256];
-    char job_url[512];
+    char job_url[1024];
     snprintf(job_path, sizeof(job_path), "/jobs/%s", job_id);
     snprintf(job_url, sizeof(job_url), "%s%s", API_BASE, job_path);
 
@@ -7175,7 +7330,7 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
         return 1;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -7292,6 +7447,10 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
 // Get snapshot info
 __attribute__((unused))
 static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snapshot_id) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7301,11 +7460,9 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -7385,6 +7542,10 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
 
 // Delete a snapshot
 static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7394,11 +7555,9 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -7449,6 +7608,10 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 
 // Lock a snapshot to prevent deletion
 static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7458,11 +7621,9 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s/lock", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s/lock", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/lock", snapshot_id);
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
@@ -7510,6 +7671,10 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
 
 // Unlock a snapshot to allow deletion
 static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7519,11 +7684,9 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s/unlock", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s/unlock", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/unlock", snapshot_id);
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
@@ -7578,6 +7741,10 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 // Create snapshot of a session
 __attribute__((unused))
 static int create_session_snapshot(const UnsandboxCredentials *creds, const char *session_id, const char *name, int hot) {
+    if (!is_safe_path_segment(session_id)) {
+        fprintf(stderr, "Error: invalid session id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7587,11 +7754,9 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/sessions/%s/snapshot", API_BASE, session_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/sessions/%s/snapshot", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -7677,6 +7842,10 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
 // Create snapshot of a service
 __attribute__((unused))
 static int create_service_snapshot(const UnsandboxCredentials *creds, const char *service_id, const char *name, int hot) {
+    if (!is_safe_path_segment(service_id)) {
+        fprintf(stderr, "Error: invalid service id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7686,11 +7855,9 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/services/%s/snapshot", API_BASE, service_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/snapshot", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -7775,6 +7942,10 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
 
 // Restore session from snapshot
 static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id, const char *type) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7784,11 +7955,9 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s/restore", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s/restore", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/restore", snapshot_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -7844,6 +8013,10 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
 __attribute__((unused))
 static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapshot_id, const char *clone_type,
                          const char *name, const char *shell, const char *ports) {
+    if (!is_safe_path_segment(snapshot_id)) {
+        fprintf(stderr, "Error: invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -7853,11 +8026,9 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
         return 1;
     }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/snapshots/%s/clone", API_BASE, snapshot_id);
-
+    char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
 
     // Build payload using growable JsonBuilder
     JsonBuilder jb;
@@ -7984,7 +8155,7 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/images", API_BASE);
 
     // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
@@ -8046,6 +8217,10 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
     if (!creds || !creds->public_key || !creds->secret_key) {
         return NULL;
     }
+    if (filter_type && filter_type[0] && !is_safe_path_segment(filter_type)) {
+        fprintf(stderr, "Error: invalid image filter (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return NULL;
@@ -8056,11 +8231,10 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
         return NULL;
     }
 
-    char url[256];
-    char path[128];
+    char url[1024];
+    char path[512];
     if (filter_type && strlen(filter_type) > 0) {
-        snprintf(url, sizeof(url), "%s/images/%s", API_BASE, filter_type);
-        snprintf(path, sizeof(path), "/images/%s", filter_type);
+        un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter_type);
     } else {
         snprintf(url, sizeof(url), "%s/images", API_BASE);
         snprintf(path, sizeof(path), "/images");
@@ -8097,6 +8271,10 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
 // Get image details
 __attribute__((unused))
 static char* get_image(const UnsandboxCredentials *creds, const char *image_id) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return NULL;
     }
@@ -8110,10 +8288,9 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
         return NULL;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -8145,6 +8322,10 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
 
 // Delete an image
 static int delete_image(const UnsandboxCredentials *creds, const char *image_id) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return 1;
     }
@@ -8158,10 +8339,9 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -8204,6 +8384,10 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
 
 // Lock an image
 static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return 1;
     }
@@ -8217,10 +8401,9 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/lock", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/lock", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/lock", image_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8262,6 +8445,10 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
 
 // Unlock an image
 static int unlock_image(const UnsandboxCredentials *creds, const char *image_id) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return 1;
     }
@@ -8275,10 +8462,9 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/unlock", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/unlock", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/unlock", image_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8322,6 +8508,10 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
 
 // Set image visibility (private, unlisted, public)
 static int set_image_visibility(const UnsandboxCredentials *creds, const char *image_id, const char *visibility) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id || !visibility) {
         return 1;
     }
@@ -8335,10 +8525,9 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/visibility", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/visibility", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/visibility", image_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8397,6 +8586,10 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
 // Grant image access to another API key
 __attribute__((unused))
 static int grant_image_access(const UnsandboxCredentials *creds, const char *image_id, const char *trusted_api_key) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id || !trusted_api_key) {
         return 1;
     }
@@ -8410,10 +8603,9 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/grant", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/grant", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/grant", image_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8472,6 +8664,10 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
 // Revoke image access from another API key
 __attribute__((unused))
 static int revoke_image_access(const UnsandboxCredentials *creds, const char *image_id, const char *trusted_api_key) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id || !trusted_api_key) {
         return 1;
     }
@@ -8485,10 +8681,9 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/revoke", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/revoke", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/revoke", image_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8547,6 +8742,10 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
 // List API keys with access to an image
 __attribute__((unused))
 static char* list_image_trusted(const UnsandboxCredentials *creds, const char *image_id) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return NULL;
     }
@@ -8560,10 +8759,9 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
         return NULL;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/trusted", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/trusted", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/trusted", image_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -8596,6 +8794,10 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
 // Transfer image ownership to another API key
 __attribute__((unused))
 static int transfer_image(const UnsandboxCredentials *creds, const char *image_id, const char *to_api_key) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return 1;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id || !to_api_key) {
         return 1;
     }
@@ -8609,10 +8811,9 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
         return 1;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/transfer", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/transfer", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/transfer", image_id);
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8672,6 +8873,10 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
 static char* spawn_from_image(const UnsandboxCredentials *creds, const char *image_id,
                               const char *name, const char *ports, const char *bootstrap,
                               const char *network_mode) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return NULL;
     }
@@ -8685,10 +8890,9 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
         return NULL;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/spawn", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/spawn", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/spawn", image_id);
 
     // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
     JsonBuilder jb;
@@ -8751,6 +8955,10 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
 // Clone an image to create a copy owned by the current user
 static char* clone_image(const UnsandboxCredentials *creds, const char *image_id,
                          const char *name, const char *description) {
+    if (!is_safe_path_segment(image_id)) {
+        fprintf(stderr, "Error: invalid image id (allowed: A-Z a-z 0-9 . _ -)\n");
+        return NULL;
+    }
     if (!creds || !creds->public_key || !creds->secret_key || !image_id) {
         return NULL;
     }
@@ -8764,10 +8972,9 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
         return NULL;
     }
 
-    char url[256];
-    char path[128];
-    snprintf(url, sizeof(url), "%s/images/%s/clone", API_BASE, image_id);
-    snprintf(path, sizeof(path), "/images/%s/clone", image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/clone", image_id);
 
     // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
     JsonBuilder jb;
@@ -8903,7 +9110,8 @@ static int rewrite_accounts_csv(const char *path, const char *public_key, const 
         if (close(fd) != 0) ok = 0;
         if (ok && rename(tmp, path) != 0) ok = 0;
         if (!ok) unlink(tmp);
-        if (ok) chmod(path, 0600);
+        // No path-based chmod after rename: fchmod(fd) already set 0600 on
+        // the inode we renamed, and chmod(path) would follow a swapped-in symlink.
     }
     free(tmp);
     memset(out, 0, out_len);
@@ -9011,7 +9219,7 @@ static int accounts_csv_prepend(const char *path, const char *public_key, const 
         ok = 0;
     }
     if (!ok) unlink(tmp);
-    if (ok) chmod(path, 0600);
+    // Mode is already 0600 via fchmod(fd) before rename(); no path-based chmod.
 
 done:
     if (f) fclose(f);
@@ -9518,11 +9726,7 @@ static void trim_ws_inplace(char *s) {
 __attribute__((unused))
 static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *otp_arg,
                                  const char *cli_pk, const char *cli_sk, int account_index) {
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw) home = pw->pw_dir;
-    }
+    const char *home = un_home_dir();
     if (!home) home = ".";
 
     unsigned char digest[32];
@@ -9733,7 +9937,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
         return 1;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/keys/validate", API_BASE);
 
     // Use HMAC authentication with empty body
@@ -9985,6 +10189,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  -v N, --vcpu N   vCPU count 1-8, each vCPU gets 2GB RAM. Default: 1\n");
     fprintf(stderr, "  -y               Skip confirmation for large uploads (>1GB)\n");
     fprintf(stderr, "  -h               Show this help\n");
+    fprintf(stderr, "  -V, --version    Show version and exit\n");
     fprintf(stderr, "\nSession options:\n");
     fprintf(stderr, "  -s, --shell SHELL  Shell/REPL to use (default: bash)\n");
     fprintf(stderr, "  -l, --list         List active sessions\n");
@@ -11030,7 +11235,7 @@ char *unsandbox_execute_async(
         return NULL;
     }
 
-    char url[512];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/execute/async", API_BASE);
 
     struct curl_slist *headers = NULL;
@@ -11083,6 +11288,10 @@ unsandbox_result_t *unsandbox_wait_job(
         set_last_error("Job ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(job_id)) {
+        set_last_error("Invalid job id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11111,6 +11320,10 @@ unsandbox_job_t *unsandbox_get_job(
         set_last_error("Job ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(job_id)) {
+        set_last_error("Invalid job id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11118,8 +11331,9 @@ unsandbox_job_t *unsandbox_get_job(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/jobs/%s", API_BASE, job_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11135,9 +11349,6 @@ unsandbox_job_t *unsandbox_get_job(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/jobs/%s", job_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -11189,6 +11400,10 @@ int unsandbox_cancel_job(
         set_last_error("Job ID is required");
         return -1;
     }
+    if (!is_safe_path_segment(job_id)) {
+        set_last_error("Invalid job id (allowed: A-Z a-z 0-9 . _ -)");
+        return -1;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11196,8 +11411,9 @@ int unsandbox_cancel_job(
         return -1;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/jobs/%s", API_BASE, job_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11213,9 +11429,6 @@ int unsandbox_cancel_job(
         free_credentials(creds);
         return -1;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/jobs/%s", job_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -11305,7 +11518,7 @@ unsandbox_job_list_t *unsandbox_list_jobs(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/jobs", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -11360,7 +11573,7 @@ unsandbox_languages_t *unsandbox_get_languages(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/languages", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -11481,7 +11694,7 @@ unsandbox_session_list_t *unsandbox_session_list(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -11572,6 +11785,10 @@ unsandbox_session_t *unsandbox_session_get(
         set_last_error("Session ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(session_id)) {
+        set_last_error("Invalid session id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11579,8 +11796,9 @@ unsandbox_session_t *unsandbox_session_get(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s", API_BASE, session_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11596,9 +11814,6 @@ unsandbox_session_t *unsandbox_session_get(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/sessions/%s", session_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -11673,7 +11888,7 @@ unsandbox_session_t *unsandbox_session_create(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/sessions", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
@@ -11747,6 +11962,10 @@ unsandbox_result_t *unsandbox_session_execute(
         set_last_error("Session ID and command are required");
         return NULL;
     }
+    if (!is_safe_path_segment(session_id)) {
+        set_last_error("Invalid session id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11768,11 +11987,9 @@ unsandbox_result_t *unsandbox_session_execute(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/execute", API_BASE, session_id);
-
-    char path[128];
-    snprintf(path, sizeof(path), "/sessions/%s/execute", session_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/execute", session_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11851,7 +12068,7 @@ unsandbox_service_list_t *unsandbox_service_list(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/services", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -11947,6 +12164,10 @@ unsandbox_service_t *unsandbox_service_get(
         set_last_error("Service ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -11954,8 +12175,9 @@ unsandbox_service_t *unsandbox_service_get(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/services/%s", API_BASE, service_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11971,9 +12193,6 @@ unsandbox_service_t *unsandbox_service_get(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/services/%s", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -12044,6 +12263,10 @@ unsandbox_result_t *unsandbox_service_execute(
         set_last_error("Service ID and command are required");
         return NULL;
     }
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12068,11 +12291,9 @@ unsandbox_result_t *unsandbox_service_execute(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/services/%s/execute", API_BASE, service_id);
-
-    char path[128];
-    snprintf(path, sizeof(path), "/services/%s/execute", service_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12148,6 +12369,10 @@ char *unsandbox_service_env_get(
         set_last_error("Service ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12155,8 +12380,9 @@ char *unsandbox_service_env_get(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/services/%s/env", API_BASE, service_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12172,9 +12398,6 @@ char *unsandbox_service_env_get(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/services/%s/env", service_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -12211,6 +12434,10 @@ char *unsandbox_service_env_export(
         set_last_error("Service ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12218,8 +12445,9 @@ char *unsandbox_service_env_export(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/services/%s/env/export", API_BASE, service_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12235,9 +12463,6 @@ char *unsandbox_service_env_export(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/services/%s/env/export", service_id);
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -12284,7 +12509,7 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
         return NULL;
     }
 
-    char url[256];
+    char url[1024];
     snprintf(url, sizeof(url), "%s/snapshots", API_BASE);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -12376,6 +12601,10 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
         set_last_error("Snapshot ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(snapshot_id)) {
+        set_last_error("Invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12383,8 +12612,9 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/snapshots/%s", API_BASE, snapshot_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12400,9 +12630,6 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/snapshots/%s", snapshot_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -12455,6 +12682,10 @@ char *unsandbox_snapshot_session(
         set_last_error("Session ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(session_id)) {
+        set_last_error("Invalid session id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12479,10 +12710,9 @@ char *unsandbox_snapshot_session(
         return NULL;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/sessions/%s/snapshot", API_BASE, session_id);
-    snprintf(path, sizeof(path), "/sessions/%s/snapshot", session_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id);
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -12541,6 +12771,10 @@ char *unsandbox_snapshot_service(
         set_last_error("Service ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(service_id)) {
+        set_last_error("Invalid service id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12565,10 +12799,9 @@ char *unsandbox_snapshot_service(
         return NULL;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/services/%s/snapshot", API_BASE, service_id);
-    snprintf(path, sizeof(path), "/services/%s/snapshot", service_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id);
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -12631,6 +12864,10 @@ char *unsandbox_snapshot_clone(
         set_last_error("Snapshot ID and clone type are required");
         return NULL;
     }
+    if (!is_safe_path_segment(snapshot_id)) {
+        set_last_error("Invalid snapshot id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12661,10 +12898,9 @@ char *unsandbox_snapshot_clone(
         return NULL;
     }
 
-    char url[512];
+    char url[1024];
     char path[256];
-    snprintf(url, sizeof(url), "%s/snapshots/%s/clone", API_BASE, snapshot_id);
-    snprintf(path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -12727,6 +12963,10 @@ char *unsandbox_snapshot_clone(
 unsandbox_image_list_t *unsandbox_image_list(
     const char *filter,
     const char *public_key, const char *secret_key) {
+    if (filter && filter[0] && !is_safe_path_segment(filter)) {
+        set_last_error("Invalid image filter (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12734,11 +12974,10 @@ unsandbox_image_list_t *unsandbox_image_list(
         return NULL;
     }
 
-    char url[256];
-    char path[128];
+    char url[1024];
+    char path[512];
     if (filter && strlen(filter) > 0) {
-        snprintf(url, sizeof(url), "%s/images/%s", API_BASE, filter);
-        snprintf(path, sizeof(path), "/images/%s", filter);
+        un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter);
     } else {
         snprintf(url, sizeof(url), "%s/images", API_BASE);
         snprintf(path, sizeof(path), "/images");
@@ -12835,6 +13074,10 @@ unsandbox_image_t *unsandbox_image_get(
         set_last_error("Image ID is required");
         return NULL;
     }
+    if (!is_safe_path_segment(image_id)) {
+        set_last_error("Invalid image id (allowed: A-Z a-z 0-9 . _ -)");
+        return NULL;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) {
@@ -12842,8 +13085,9 @@ unsandbox_image_t *unsandbox_image_get(
         return NULL;
     }
 
-    char url[256];
-    snprintf(url, sizeof(url), "%s/images/%s", API_BASE, image_id);
+    char url[1024];
+    char path[512];
+    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12859,9 +13103,6 @@ unsandbox_image_t *unsandbox_image_get(
         free_credentials(creds);
         return NULL;
     }
-
-    char path[128];
-    snprintf(path, sizeof(path), "/images/%s", image_id);
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -13305,6 +13546,12 @@ int main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
     if (extract_os_flag(&argc, argv) != 0) return 1;
+
+    // un --version / un -V: print the SDK version and exit (no credentials needed)
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("un %s\n", unsandbox_version());
+        return 0;
+    }
 
     const char *filename = NULL;
     const char *cli_public_key = NULL;   // -p flag
@@ -14716,12 +14963,19 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
+        if ((cancel_id && !is_safe_path_segment(cancel_id)) ||
+            (get_id && !is_safe_path_segment(get_id))) {
+            fprintf(stderr, "Error: invalid job id (allowed: A-Z a-z 0-9 . _ -)\n");
+            free_credentials(creds);
+            return 1;
+        }
+
         curl_global_init(CURL_GLOBAL_DEFAULT);
         int ret = 0;
 
         if (cancel_id) {
             // un jobs --cancel ID — DELETE /jobs/:id
-            char path[256], url[512];
+            char path[256], url[1024];
             snprintf(path, sizeof(path), "/jobs/%s", cancel_id);
             snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
@@ -14764,7 +15018,7 @@ int main(int argc, char *argv[]) {
             free(resp.data);
         } else if (get_id) {
             // un jobs --get ID — GET /jobs/:id
-            char path[256], url[512];
+            char path[256], url[1024];
             snprintf(path, sizeof(path), "/jobs/%s", get_id);
             snprintf(url, sizeof(url), "%s%s", API_BASE, path);
 
@@ -14844,7 +15098,7 @@ int main(int argc, char *argv[]) {
             }
         } else {
             // un jobs --list (default) — GET /jobs
-            char url[256];
+            char url[1024];
             snprintf(url, sizeof(url), "%s/jobs", API_BASE);
 
             CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -15253,6 +15507,9 @@ jobs_cleanup:
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+            printf("un %s\n", unsandbox_version());
             return 0;
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             i++;

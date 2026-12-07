@@ -25,6 +25,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,7 +45,7 @@ except ImportError:
     aiohttp = None  # type: ignore
 
 
-API_BASE = os.environ.get("UNSANDBOX_API_URL", "https://api.unsandbox.com").rstrip("/")
+API_BASE = (os.environ.get("UNSANDBOX_API_URL") or "https://api.unsandbox.com").rstrip("/")
 POLL_DELAYS_MS = [300, 450, 700, 900, 650, 1600, 2000]
 LANGUAGES_CACHE_TTL = 3600  # 1 hour
 
@@ -483,23 +484,62 @@ def _parse_account_env() -> int:
     return idx
 
 
+def _read_nofollow(path: Path, max_bytes: int = 16 * 1024 * 1024) -> tuple[str, os.stat_result]:
+    """Read a private file as text without following a symlink at ``path``.
+
+    Opens with O_NOFOLLOW (a symlink raises OSError/ELOOP) and O_NONBLOCK (a
+    planted FIFO cannot hang the open), then fstat()s the opened descriptor and
+    requires a regular file no larger than ``max_bytes``. Returns the text and
+    that fstat result, so callers check age/size on the file actually read
+    (no stat-then-open race). Raises OSError on any refusal.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        if st.st_size > max_bytes:
+            raise OSError(f"refusing to read oversized file: {path}")
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise OSError(f"refusing to read oversized file: {path}")
+    finally:
+        os.close(fd)
+    return data.decode("utf-8"), st
+
+
+def _read_text_nofollow(path: Path) -> str:
+    """Read a private file as text, refusing symlinks and non-regular files."""
+    return _read_nofollow(path)[0]
+
+
 def _load_credentials_from_csv(csv_path: Path, account_index: int = 0) -> Optional[tuple[str, str]]:
     """Load credentials from CSV file (public_key,secret_key per line)."""
-    if not csv_path.exists():
+    if not os.path.lexists(csv_path):
         return None
 
     try:
-        with open(csv_path, "r") as f:
-            data_index = 0
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if data_index == account_index:
-                    parts = line.split(",")
-                    if len(parts) >= 2:
-                        return (parts[0].strip(), parts[1].strip())
-                data_index += 1
+        text = _read_text_nofollow(csv_path)  # refuse a symlinked accounts.csv
+        data_index = 0
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if data_index == account_index:
+                parts = line.split(",")
+                if len(parts) >= 2:
+                    return (parts[0].strip(), parts[1].strip())
+            data_index += 1
         return None
     except Exception:
         return None
@@ -767,16 +807,16 @@ def _get_languages_cache_path() -> Path:
 def _load_languages_cache() -> Optional[List[str]]:
     """Load languages from cache if valid (< 1 hour old)."""
     cache_path = _get_languages_cache_path()
-    if not cache_path.exists():
+    if not os.path.lexists(cache_path):
         return None
 
     try:
-        with open(cache_path, "r") as f:
-            data = json.load(f)
+        # Symlink-refusing read; freshness comes from fstat of the opened fd.
+        text, st = _read_nofollow(cache_path, max_bytes=1024 * 1024)
+        data = json.loads(text)
 
         # Check if cache is fresh
-        mtime = cache_path.stat().st_mtime
-        age_seconds = time.time() - mtime
+        age_seconds = time.time() - st.st_mtime
         if age_seconds < LANGUAGES_CACHE_TTL:
             return data.get("languages")
     except Exception:
@@ -3274,7 +3314,7 @@ def _read_log_cursor() -> Optional[str]:
     if p is None:
         return None
     try:
-        ts = int(p.read_text().strip())
+        ts = int(_read_text_nofollow(p).strip())  # refuse a symlinked cursor
     except (OSError, ValueError):
         return None
     if ts <= 0:
@@ -4612,7 +4652,7 @@ def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
     try:
         if lock_fd is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        lines = path.read_text().split("\n")
+        lines = _read_text_nofollow(path).split("\n")  # refuse a symlinked accounts.csv
         changed = False
         for i, line in enumerate(lines):
             stripped = line.strip()
