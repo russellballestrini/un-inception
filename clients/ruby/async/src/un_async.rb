@@ -2387,14 +2387,30 @@ module UnAsync
       Requires a partner API key with log access enabled.
     HELP
 
+    # Cursor file path (+override+ when given), or nil when no home directory
+    # can be determined (an empty HOME must never resolve to
+    # '/.unsandbox/paas_log_cursor').
     def log_cursor_path(override = nil)
       return override unless override.nil? || override.empty?
 
-      File.join(ENV['HOME'] || Dir.home, '.unsandbox', 'paas_log_cursor')
+      home = ENV['HOME']
+      if home.nil? || home.empty?
+        home = begin
+          Dir.home
+        rescue StandardError
+          nil
+        end
+      end
+      return nil if home.nil? || home.empty?
+
+      File.join(home, '.unsandbox', 'paas_log_cursor')
     end
 
-    # Refuses symlinks (treated as no cursor)
+    # Read cursor file +path+ as a since= window, or nil. Refuses symlinks
+    # (treated as no cursor).
     def read_log_cursor(path = log_cursor_path)
+      return nil if path.nil? || path.empty?
+
       ts = read_private_nofollow(path).strip.to_i
       return nil unless ts.positive?
 
@@ -2403,8 +2419,13 @@ module UnAsync
       nil
     end
 
-    def write_log_cursor(path = log_cursor_path)
-      FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
+    # Record now in cursor file +path+. ~/.unsandbox is created 0700 only for
+    # our default path; the parent of a user-specified --cursor-file is never
+    # created or chmodded.
+    def write_log_cursor(path = log_cursor_path, default_path: true)
+      return nil if path.nil? || path.empty?
+
+      FileUtils.mkdir_p(File.dirname(path), mode: 0o700) if default_path
       # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
       write_file_atomic_0600(path, "#{Time.now.to_i}\n")
     rescue StandardError
@@ -2452,7 +2473,12 @@ module UnAsync
         when '--level', '-l' then (level = a[i += 1]) if has
         when '--follow', '-f' then follow = true
         when '--json' then as_json = true
-        when '--cursor-file' then (cursor_file = a[i += 1]) if has
+        when '--cursor-file'
+          if has
+            v = a[i += 1].to_s
+            cursor_file = File.absolute_path(v) unless v.empty?
+          end
+        when /\A--cursor-file=(.+)\z/m then cursor_file = File.absolute_path(Regexp.last_match(1))
         when '-h', '--help'
           $stderr.puts PAAS_LOGS_HELP
           return 0
@@ -2465,9 +2491,13 @@ module UnAsync
         $stderr.puts "Error: #{e.message}"
         return 1
       end
-      cursor_path = log_cursor_path(cursor_file)
+      cursor_default = cursor_file.nil?
+      cursor_path = cursor_default ? log_cursor_path : cursor_file
       since ||= read_log_cursor(cursor_path) || '5m'
-      return paas_logs_follow(source, grep, level, public_key, secret_key) if follow
+      if follow
+        return paas_logs_follow(source, grep, level, public_key, secret_key,
+                                cursor_path: cursor_path, cursor_default: cursor_default)
+      end
 
       begin
         response = portal_logs_get(logs_path(source), logs_query(lines: lines, since: since, grep: grep, level: level),
@@ -2480,7 +2510,7 @@ module UnAsync
         $stderr.puts http_error_text(response.code, response.body, response['Retry-After'])
         return 1
       end
-      write_log_cursor(cursor_path)
+      write_log_cursor(cursor_path, default_path: cursor_default)
       if as_json
         puts response.body
         return 0
@@ -2504,7 +2534,8 @@ module UnAsync
       0
     end
 
-    def paas_logs_follow(source, grep, level, public_key, secret_key)
+    def paas_logs_follow(source, grep, level, public_key, secret_key, cursor_path: log_cursor_path,
+                         cursor_default: true)
       $stderr.puts "Streaming #{source} logs... (Ctrl+C to stop)"
       path = logs_path(source, true)
       delay = 2
@@ -2537,6 +2568,7 @@ module UnAsync
             end
           end
         rescue Interrupt
+          write_log_cursor(cursor_path, default_path: cursor_default)
           return 0
         rescue StandardError
           nil # dropped connection: reconnect silently
@@ -2568,6 +2600,8 @@ module UnAsync
         reconnect = true
       end
     rescue Interrupt
+      # Ctrl+C anywhere (streaming, 429 backoff, reconnect sleep): save cursor, exit cleanly
+      write_log_cursor(cursor_path, default_path: cursor_default)
       0
     end
 

@@ -114,6 +114,7 @@ void CmdExecute(Args args)
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
     var result = ApiRequest("/execute", HttpMethod.Post, payload, publicKey, secretKey);
+    var artifactErrors = 0;
 
     if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl)
         Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
@@ -126,15 +127,26 @@ void CmdExecute(Args args)
         Directory.CreateDirectory(outDir);
         foreach (var artifact in artifactsEl.EnumerateArray())
         {
-            var filename = artifact.GetProperty("filename").GetString() ?? "artifact";
-            var contentB64 = artifact.GetProperty("content_base64").GetString() ?? "";
+            var rawName = artifact.TryGetProperty("filename", out var fnEl) && fnEl.ValueKind == JsonValueKind.String ? fnEl.GetString() : null;
+            var filename = SafeArtifactFilename(rawName);
+            if (filename == null)
+            {
+                // Server-supplied names never pick our destination: no separators, "..", or absolute paths
+                Console.Error.WriteLine($"{RED}Error: refusing unsafe artifact filename {JsonSerializer.Serialize(rawName)}{RESET}");
+                artifactErrors++;
+                continue;
+            }
+            var contentB64 = artifact.TryGetProperty("content_base64", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() ?? "" : "";
             var path = Path.Combine(outDir, filename);
-            File.WriteAllBytes(path, Convert.FromBase64String(contentB64));
+            // Random O_EXCL temp + atomic rename (0700: artifacts are usually binaries); symlinks refused.
+            WritePrivateBytes(path, Convert.FromBase64String(contentB64),
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             Console.Error.WriteLine($"{GREEN}Saved: {path}{RESET}");
         }
     }
 
     var exitCode = result.TryGetValue("exit_code", out var ec) && ec is JsonElement ecEl ? ecEl.GetInt32() : 0;
+    if (artifactErrors > 0 && exitCode == 0) exitCode = 1;
     Environment.Exit(exitCode);
 }
 
@@ -335,7 +347,12 @@ string? CredentialsCsvPath(Args args)
 // a planted file or link there fails instead of being followed), then
 // File.Move()s it over path (rename replaces the entry, never follows it).
 // Throws IOException on any failure; our temp file is removed.
-void WritePrivateFile(string path, string content, UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite)
+void WritePrivateFile(string path, string content, UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite) =>
+    WritePrivateBytes(path, new UTF8Encoding(false).GetBytes(content), mode);
+
+// Byte-level WritePrivateFile: same symlink refusal, O_EXCL random temp and
+// atomic rename; mode is applied to our temp file before it is renamed.
+void WritePrivateBytes(string path, byte[] content, UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite)
 {
     var full = Path.GetFullPath(path);
     // LinkTarget uses lstat: non-null for any symlink, dangling ones included.
@@ -348,10 +365,8 @@ void WritePrivateFile(string path, string content, UnixFileMode mode = UnixFileM
     try
     {
         using (var stream = new FileStream(tmp, options))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
         {
-            writer.Write(content);
-            writer.Flush();
+            stream.Write(content, 0, content.Length);
             stream.Flush(true);
         }
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, mode);
@@ -362,6 +377,22 @@ void WritePrivateFile(string path, string content, UnixFileMode mode = UnixFileM
         try { File.Delete(tmp); } catch { }
         throw;
     }
+}
+
+// A server-returned artifact filename, or null when it is unsafe to join onto
+// our output directory: null/empty, ".", "..", leading "-", any "/" or "\",
+// NUL/control characters, rooted paths (Path.Combine would drop outDir) or
+// longer than 255 characters.
+static string? SafeArtifactFilename(string? name)
+{
+    if (string.IsNullOrEmpty(name) || name.Length > 255 || name == "." || name == ".." || name[0] == '-')
+        return null;
+    foreach (var c in name)
+    {
+        if (c == '/' || c == '\\' || c == '\0' || char.IsControl(c)) return null;
+    }
+    if (Path.IsPathRooted(name) || Path.GetFileName(name) != name) return null;
+    return name;
 }
 
 // Replace the secret on the line whose first field is publicKey. Every other
@@ -1486,7 +1517,7 @@ int CmdPaas(string[] rest)
         return 1;
     }
     string source = "all";
-    string? since = null, grep = null, level = null, cliPk = null, cliSk = null;
+    string? since = null, grep = null, level = null, cliPk = null, cliSk = null, cursorFile = null;
     int lines = 100, account = -1;
     bool follow = false, json = false;
     for (var i = 1; i < rest.Length; i++)
@@ -1507,12 +1538,14 @@ int CmdPaas(string[] rest)
         else if ((a == "--level" || a == "-l") && hasNext) level = rest[++i];
         else if (a == "--follow" || a == "-f") follow = true;
         else if (a == "--json") json = true;
+        else if (a == "--cursor-file" && hasNext) { var v = rest[++i]; if (v.Length > 0) cursorFile = Path.GetFullPath(v); }
+        else if (a.StartsWith("--cursor-file=")) { var v = a["--cursor-file=".Length..]; if (v.Length > 0) cursorFile = Path.GetFullPath(v); }
         else if (a == "-h" || a == "--help") { PrintPaasLogsHelp(); return 0; }
     }
     var (pk, sk) = !string.IsNullOrEmpty(cliPk) && !string.IsNullOrEmpty(cliSk) ? (cliPk, cliSk) : GetApiKeys(null, account);
     if (follow) return PaasLogsStream(source, grep, level, pk, sk);
 
-    since ??= PaasCursorRead() ?? "5m";
+    since ??= PaasCursorRead(cursorFile) ?? "5m";
     var path = $"/logs/{Unsandbox.ValidateLogSource(source)}";
     int status; string body;
     try { (status, body) = Unsandbox.PortalGet(path, Unsandbox.PaasLogsQuery(lines, since, grep, level), pk, sk); }
@@ -1525,7 +1558,7 @@ int CmdPaas(string[] rest)
         Console.Error.WriteLine(err != null ? $"Error: HTTP {status} — {err}" : $"Error: HTTP {status}");
         return 1;
     }
-    PaasCursorWrite();
+    PaasCursorWrite(cursorFile);
     if (json) { Console.WriteLine(body); return 0; }
     if (root is not { ValueKind: JsonValueKind.Object } obj || !obj.TryGetProperty("lines", out var arr) || arr.ValueKind != JsonValueKind.Array)
     {
@@ -1556,31 +1589,37 @@ static string? GetHomeDir()
     return string.IsNullOrEmpty(home) ? null : home;
 }
 
-string? PaasCursorPath()
+// Cursor file: --cursor-file PATH when given, else ~/.unsandbox/paas_log_cursor
+// (null when there is no home directory).
+string? PaasCursorPath(string? cursorFile)
 {
+    if (!string.IsNullOrEmpty(cursorFile)) return cursorFile;
     var home = GetHomeDir();
     return home == null ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
 }
 
-string? PaasCursorRead()
+string? PaasCursorRead(string? cursorFile)
 {
     try
     {
-        var p = PaasCursorPath();
+        var p = PaasCursorPath(cursorFile);
         if (p == null || Unsandbox.IsSymlinkPath(p) || !File.Exists(p) || !long.TryParse(File.ReadAllText(p).Trim(), out var ts) || ts <= 0) return null;
         return $"{Math.Max(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts, 5)}s";
     }
     catch { return null; }
 }
 
-void PaasCursorWrite()
+// Record now in the cursor file. ~/.unsandbox is created 0700 only for our
+// default path; the parent of a user-specified --cursor-file is never created
+// or chmodded.
+void PaasCursorWrite(string? cursorFile)
 {
     try
     {
-        var p = PaasCursorPath();
+        var p = PaasCursorPath(cursorFile);
         if (p == null) return;
-        var dir = Path.GetDirectoryName(p)!;
-        if (!Directory.Exists(dir))
+        var dir = Path.GetDirectoryName(Path.GetFullPath(p))!;
+        if (string.IsNullOrEmpty(cursorFile) && !Directory.Exists(dir))
         {
             if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
             else Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -1674,6 +1713,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
