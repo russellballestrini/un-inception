@@ -787,7 +787,7 @@ module Un
     def grant_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
       iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{iid}/grant", pk, sk, { trusted_api_key: trusted_api_key })
+      make_request('POST', "/images/#{iid}/grant", pk, sk, { api_key: trusted_api_key })
     end
 
     # Revoke access to an image from another API key
@@ -805,7 +805,7 @@ module Un
     def revoke_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
       iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{iid}/revoke", pk, sk, { trusted_api_key: trusted_api_key })
+      make_request('POST', "/images/#{iid}/revoke", pk, sk, { api_key: trusted_api_key })
     end
 
     # List API keys with access to an image

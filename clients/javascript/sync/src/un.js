@@ -2039,7 +2039,7 @@ async function setImageVisibility(imageId, visibility, publicKey, secretKey) {
  */
 async function grantImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/grant`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/grant`, publicKey, secretKey, { api_key: trustedApiKey });
 }
 
 /**
@@ -2055,7 +2055,7 @@ async function grantImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
  */
 async function revokeImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/revoke`, publicKey, secretKey, { trusted_api_key: trustedApiKey });
+  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/revoke`, publicKey, secretKey, { api_key: trustedApiKey });
 }
 
 /**

@@ -733,6 +733,18 @@ static void free_credentials(UnsandboxCredentials *creds) {
 // HMAC Auth Headers Helper
 // ============================================================================
 
+// Values spliced into an HTTP header line (Authorization bearer key,
+// X-Sudo-OTP, X-Sudo-Challenge): reject CR, LF and every other control byte
+// (< 0x20, 0x7F) so a credential, typed OTP or server-supplied challenge_id
+// can never inject extra headers.
+static int http_header_value_ok(const char *v) {
+    if (!v) return 0;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+        if (*p < 0x20 || *p == 0x7F) return 0;
+    }
+    return 1;
+}
+
 // Add HMAC authentication headers to a curl_slist
 // Returns a new slist with auth headers appended (caller must free with curl_slist_free_all)
 // method: "GET", "POST", etc.
@@ -743,12 +755,23 @@ static void free_credentials(UnsandboxCredentials *creds) {
 //   X-Timestamp: <unix_timestamp>                                      (replay prevention)
 //   X-Signature: <HMAC-SHA256(secret_key, timestamp:method:path:body)> (proves secret + body integrity)
 // body can be NULL for bodyless requests (GET, DELETE)
+//
+// On a public key holding control bytes (CR/LF header injection) or too long
+// for the Authorization line, frees the incoming list and returns NULL: the
+// request then goes out unauthenticated and fails with 401 rather than
+// carrying a forged or truncated header.
 static struct curl_slist* add_hmac_auth_headers(struct curl_slist *headers,
                                                   const UnsandboxCredentials *creds,
                                                   const char *method,
                                                   const char *path,
                                                   const char *body) {
     if (!creds || !creds->public_key || !creds->secret_key) return headers;
+
+    if (!http_header_value_ok(creds->public_key)) {
+        fprintf(stderr, "Error: public key contains control characters; refusing to send it in a header\n");
+        curl_slist_free_all(headers);
+        return NULL;
+    }
 
     long timestamp = (long)time(NULL);
     // The server verifies against the request path without the query string
@@ -762,12 +785,18 @@ static struct curl_slist* add_hmac_auth_headers(struct curl_slist *headers,
     char *signature = sign_request(creds->secret_key, timestamp, method, sign_path, body);
     if (!signature) return headers;
 
-    char auth_header[256];
+    char auth_header[512];
     char ts_header[64];
     char sig_header[128];
 
     // Public key identifies the account (server looks up by key)
-    snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", creds->public_key);
+    int n = snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", creds->public_key);
+    if (n < 0 || (size_t)n >= sizeof(auth_header)) {
+        fprintf(stderr, "Error: public key too long for Authorization header\n");
+        free(signature);
+        curl_slist_free_all(headers);
+        return NULL;
+    }
     // Timestamp prevents replay attacks (server checks ±5 minutes)
     snprintf(ts_header, sizeof(ts_header), "X-Timestamp: %ld", timestamp);
     // Signature proves possession of secret key and body integrity
@@ -854,6 +883,9 @@ static const char base64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr
 
 // Base64 encode
 char* base64_encode(const unsigned char *data, size_t input_length, size_t *output_length) {
+    if (!output_length) return NULL;
+    // 4 * ((input_length + 2) / 3) + 1 must not wrap size_t
+    if (input_length > (SIZE_MAX - 1) / 4 * 3 - 2) return NULL;
     *output_length = 4 * ((input_length + 2) / 3);
     char *encoded = malloc(*output_length + 1);
     if (!encoded) return NULL;
@@ -5751,17 +5783,6 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
     return 0;
 }
 
-// Sudo header values (X-Sudo-OTP / X-Sudo-Challenge) are spliced into an HTTP
-// header line: reject CR, LF and every other control byte (< 0x20, 0x7F) so a
-// typed OTP or a server-supplied challenge_id can never inject extra headers.
-static int sudo_header_value_ok(const char *v) {
-    if (!v) return 0;
-    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
-        if (*p < 0x20 || *p == 0x7F) return 0;
-    }
-    return 1;
-}
-
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 static int handle_sudo_challenge(const char *response_data,
                                   const UnsandboxCredentials *creds,
@@ -5772,7 +5793,7 @@ static int handle_sudo_challenge(const char *response_data,
 
     fprintf(stderr, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m\n");
 
-    if (challenge_id && !sudo_header_value_ok(challenge_id)) {
+    if (challenge_id && !http_header_value_ok(challenge_id)) {
         fprintf(stderr, "Error: Server returned an invalid challenge_id (control characters)\n");
         free(challenge_id);
         return 1;
@@ -5804,7 +5825,7 @@ static int handle_sudo_challenge(const char *response_data,
         if (challenge_id) free(challenge_id);
         return 1;
     }
-    if (!sudo_header_value_ok(otp)) {
+    if (!http_header_value_ok(otp)) {
         fprintf(stderr, "Error: OTP contains invalid control characters\n");
         if (challenge_id) free(challenge_id);
         return 1;
@@ -8758,13 +8779,17 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/grant", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/grant", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
     jb_append_char(&jb, '{');
     int first = 1;
-    jb_append_kv_str(&jb, &first, "trusted_api_key", trusted_api_key);
+    jb_append_kv_str(&jb, &first, "api_key", trusted_api_key);
     jb_append_char(&jb, '}');
     char *body = jb_finish(&jb);
     if (!body) {
@@ -8836,13 +8861,17 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/revoke", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/revoke", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
     jb_append_char(&jb, '{');
     int first = 1;
-    jb_append_kv_str(&jb, &first, "trusted_api_key", trusted_api_key);
+    jb_append_kv_str(&jb, &first, "api_key", trusted_api_key);
     jb_append_char(&jb, '}');
     char *body = jb_finish(&jb);
     if (!body) {
@@ -8914,7 +8943,11 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/trusted", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/trusted", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -8966,7 +8999,11 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/transfer", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/transfer", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -9849,7 +9886,7 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     *body = NULL;
     if (retry_after) *retry_after = -1;
     // OTP / challenge land in X-Sudo-* header lines: refuse CR/LF/control bytes.
-    if (otp && (!sudo_header_value_ok(otp) || (challenge && !sudo_header_value_ok(challenge)))) {
+    if (otp && (!http_header_value_ok(otp) || (challenge && !http_header_value_ok(challenge)))) {
         fprintf(stderr, "Error: OTP or challenge id contains invalid control characters\n");
         return 0;
     }

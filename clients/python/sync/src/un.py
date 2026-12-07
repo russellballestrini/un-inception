@@ -2792,7 +2792,7 @@ def grant_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/grant", public_key, secret_key, {"api_key": trusted_api_key})
 
 
 def revoke_image_access(
@@ -2814,7 +2814,7 @@ def revoke_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/revoke", public_key, secret_key, {"api_key": trusted_api_key})
 
 
 def list_image_trusted(

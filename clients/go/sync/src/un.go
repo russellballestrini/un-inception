@@ -1877,7 +1877,7 @@ func GrantImageAccess(creds *Credentials, imageID, trustedKey string) (map[strin
 		return nil, err
 	}
 	data := map[string]interface{}{
-		"trusted_api_key": trustedKey,
+		"api_key": trustedKey,
 	}
 	return makeRequest("POST", fmt.Sprintf("/images/%s/grant", id), creds, data)
 }
@@ -1895,7 +1895,7 @@ func RevokeImageAccess(creds *Credentials, imageID, trustedKey string) (map[stri
 		return nil, err
 	}
 	data := map[string]interface{}{
-		"trusted_api_key": trustedKey,
+		"api_key": trustedKey,
 	}
 	return makeRequest("POST", fmt.Sprintf("/images/%s/revoke", id), creds, data)
 }

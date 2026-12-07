@@ -2921,12 +2921,12 @@ func SetImageVisibility(creds *Credentials, imageID, visibility string) <-chan I
 
 // GrantImageAccess grants another API key access to an image.
 func GrantImageAccess(creds *Credentials, imageID, trustedAPIKey string) <-chan ImageResult {
-	return imageRequestAsync(creds, imageID, "POST", "/grant", map[string]interface{}{"trusted_api_key": trustedAPIKey}, false)
+	return imageRequestAsync(creds, imageID, "POST", "/grant", map[string]interface{}{"api_key": trustedAPIKey}, false)
 }
 
 // RevokeImageAccess revokes another API key's access to an image.
 func RevokeImageAccess(creds *Credentials, imageID, trustedAPIKey string) <-chan ImageResult {
-	return imageRequestAsync(creds, imageID, "POST", "/revoke", map[string]interface{}{"trusted_api_key": trustedAPIKey}, false)
+	return imageRequestAsync(creds, imageID, "POST", "/revoke", map[string]interface{}{"api_key": trustedAPIKey}, false)
 }
 
 // ListImageTrusted lists API keys with access to an image (Data["trusted_keys"]).
