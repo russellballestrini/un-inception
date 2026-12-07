@@ -28,6 +28,7 @@ echo "Generating final report..."
 TOTAL_TESTS=0
 PASSED_TESTS=0
 FAILED_TESTS=0
+SKIPPED_TESTS=0
 SCIENCE_JOBS=0
 EXAMPLE_VALIDATION_PASSED=0
 EXAMPLE_VALIDATION_FAILED=0
@@ -37,12 +38,20 @@ for RESULT_FILE in test-results-*/*.xml science-results.xml lint-results.xml ben
     if [ -f "$RESULT_FILE" ]; then
         TESTS=$(grep -o 'tests="[0-9]*"' "$RESULT_FILE" | head -1 | cut -d'"' -f2)
         FAILURES=$(grep -o 'failures="[0-9]*"' "$RESULT_FILE" | head -1 | cut -d'"' -f2)
+        ERRORS=$(grep -o 'errors="[0-9]*"' "$RESULT_FILE" | head -1 | cut -d'"' -f2)
+        SKIPPED=$(grep -o 'skipped="[0-9]*"' "$RESULT_FILE" | head -1 | cut -d'"' -f2)
+        FAILURES=${FAILURES:-0}
+        ERRORS=${ERRORS:-0}
+        SKIPPED=${SKIPPED:-0}
 
         if [ -n "$TESTS" ]; then
             TOTAL_TESTS=$((TOTAL_TESTS + TESTS))
-            PASSED=$((TESTS - FAILURES))
+            # Skipped tests did not run and errored tests did not pass:
+            # neither may be counted as passed.
+            PASSED=$((TESTS - FAILURES - ERRORS - SKIPPED))
             PASSED_TESTS=$((PASSED_TESTS + PASSED))
-            FAILED_TESTS=$((FAILED_TESTS + FAILURES))
+            FAILED_TESTS=$((FAILED_TESTS + FAILURES + ERRORS))
+            SKIPPED_TESTS=$((SKIPPED_TESTS + SKIPPED))
         fi
     fi
 done
@@ -57,8 +66,8 @@ fi
 # Create final report
 cat > final-report.xml << EOF
 <?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="UN-Inception Pipeline" tests="$TOTAL_TESTS" failures="$FAILED_TESTS">
-  <testsuite name="SDK Test Matrix" tests="$TOTAL_TESTS" failures="$FAILED_TESTS">
+<testsuites name="UN-Inception Pipeline" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS">
+  <testsuite name="SDK Test Matrix" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS">
     <properties>
       <property name="pipeline" value="GitLab CI with Unsandbox"/>
       <property name="strategy" value="Smart matrix: test only what changed"/>
@@ -69,7 +78,7 @@ cat > final-report.xml << EOF
       <property name="documentation_generated" value="true"/>
     </properties>
     <testcase name="All Tests" classname="un.pipeline">
-      <system-out>Total: $TOTAL_TESTS | Passed: $PASSED_TESTS | Failed: $FAILED_TESTS | Examples Passed: $EXAMPLE_VALIDATION_PASSED | Examples Failed: $EXAMPLE_VALIDATION_FAILED</system-out>
+      <system-out>Total: $TOTAL_TESTS | Passed: $PASSED_TESTS | Failed: $FAILED_TESTS | Skipped: $SKIPPED_TESTS | Examples Passed: $EXAMPLE_VALIDATION_PASSED | Examples Failed: $EXAMPLE_VALIDATION_FAILED</system-out>
     </testcase>
   </testsuite>
 </testsuites>
@@ -88,12 +97,13 @@ cat > reports/PIPELINE_RESULTS.md << EOF
 | **Total Tests** | $TOTAL_TESTS |
 | **Passed** | $PASSED_TESTS |
 | **Failed** | $FAILED_TESTS |
-| **Success Rate** | $([ $TOTAL_TESTS -eq 0 ] && echo "0%" || echo "$((PASSED_TESTS * 100 / TOTAL_TESTS))%") |
+| **Skipped** | $SKIPPED_TESTS |
+| **Success Rate** | $([ $((PASSED_TESTS + FAILED_TESTS)) -eq 0 ] && echo "0%" || echo "$((PASSED_TESTS * 100 / (PASSED_TESTS + FAILED_TESTS)))%") (of tests that ran) |
 | **Example Validation Passed** | $EXAMPLE_VALIDATION_PASSED |
 | **Example Validation Failed** | $EXAMPLE_VALIDATION_FAILED |
 | **Documentation Generated** | Yes |
 | **Pipeline Strategy** | Smart matrix (test only changed SDKs) |
-| **Time Saved** | ~80% vs testing all 42 languages |
+| **Time Saved** | ~80% vs testing all 44 languages |
 | **Cost** | \$0 (pool burning + warm containers) |
 
 ## What Makes This an Unfair Advantage
@@ -109,9 +119,9 @@ cat > reports/PIPELINE_RESULTS.md << EOF
 
 - **1 SDK changes**: Run 1 test (~5s) + science jobs (~30s) = **~35 seconds total**
 - **5 SDKs change**: Run 5 tests in parallel (~5s) + science jobs (~30s) = **~35 seconds total**
-- **All 42 SDKs change**: Run 42 tests in parallel (~5s) + science jobs (~30s) = **~35 seconds total**
+- **All 44 SDKs change**: Run 44 tests in parallel (~5s) + science jobs (~30s) = **~35 seconds total**
 
-Traditional CI would test ALL 42 SDKs every time = 10+ minutes
+Traditional CI would test ALL 44 SDKs every time = 10+ minutes
 
 ## GitHub Sees (External)
 

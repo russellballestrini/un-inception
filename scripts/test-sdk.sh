@@ -248,7 +248,7 @@ get_qr_file() {
         java)        echo "test/qr.java" ;;
         kotlin)      echo "test/qr.kt" ;;
         csharp)      echo "test/qr.cs" ;;
-        dotnet)      echo "test/qr.cs" ;;
+        dotnet)      echo "test/qr.dotnet.cs" ;;
         fsharp)      echo "test/qr.fs" ;;
         haskell)     echo "test/qr.hs" ;;
         ocaml)       echo "test/qr.ml" ;;
@@ -258,7 +258,7 @@ get_qr_file() {
         crystal)     echo "test/qr.cr" ;;
         fortran)     echo "test/qr.f90" ;;
         cobol)       echo "test/qr.cob" ;;
-        deno)        echo "test/qr.ts" ;;
+        deno)        echo "test/qr.deno.ts" ;;
         *)           echo "" ;;
     esac
 }
@@ -839,7 +839,7 @@ if [ -n "$QR_FILE" ] && [ -f "$QR_FILE" ]; then
     # QR tests use native language libraries - if the library isn't in the sandbox,
     # the test FAILS honestly. Fix the sandbox image, don't mask the failure.
     if [ "$LANG" = "dotnet" ] || [ "$LANG" = "deno" ]; then
-        # qr.cs / qr.ts auto-detect as csharp / typescript; force the real
+        # qr.dotnet.cs / qr.deno.ts auto-detect as csharp / typescript; force the real
         # runtime under test by passing contents inline with -s.
         run_test "qr_generate" \
             'build/un -s "$LANG" "$(cat "$QR_FILE")"' \

@@ -191,7 +191,10 @@ detect_language() {
 # detect_language already returns API names (the API calls C++ "cpp").
 get_api_language() {
     local lang=$1
-    echo "$lang"
+    case "$lang" in
+        cs) echo "csharp" ;;   # bare extension -> API name
+        *) echo "$lang" ;;
+    esac
 }
 
 # Helper: Extract expected output from file comments
@@ -825,13 +828,13 @@ find_examples() {
 
     # Find all files in examples directories
     # Look for common example patterns and extensions
-    # Includes Python (.py), C (.c), JavaScript, Go, Rust, Java, etc.
+    # Includes Python (.py), C (.c), C# (.cs), JavaScript, Go, Rust, Java, etc.
     find "$EXAMPLES_DIR" \
         -path "*/examples/*" \
         \( -type f -name "*.py" -o -name "*.js" -o -name "*.go" -o \
            -name "*.rs" -o -name "*.java" -o -name "*.rb" -o -name "*.php" \
            -o -name "*.ts" -o -name "*.cpp" -o -name "*.c" -o -name "*.sh" \
-           -o -name "*.pl" -o -name "*.example" \) 2>/dev/null | \
+           -o -name "*.pl" -o -name "*.cs" -o -name "*.example" \) 2>/dev/null | \
         sort
 }
 
