@@ -188,6 +188,13 @@ MAX_ENV_CONTENT_SIZE <- 65536
 # Credential Management
 # =============================================================================
 
+# ~/.unsandbox, or NULL when HOME is unset or empty (never "/.unsandbox").
+unsandbox_home_dir <- function() {
+    home <- Sys.getenv("HOME")
+    if (!nzchar(home)) return(NULL)
+    file.path(home, ".unsandbox")
+}
+
 #' Get Credentials
 #'
 #' Retrieves API credentials from multiple sources in priority order:
@@ -210,8 +217,9 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
 
     # Priority 2: --account N => accounts.csv row N (bypasses env vars)
     load_account_from_csv <- function(idx) {
+        home_dir <- unsandbox_home_dir()
         search_paths <- c(
-            file.path(Sys.getenv("HOME"), ".unsandbox", "accounts.csv"),
+            if (!is.null(home_dir)) file.path(home_dir, "accounts.csv"),
             "accounts.csv"
         )
         for (accounts_file in search_paths) {
@@ -1359,7 +1367,7 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
 #' @export
 image_list <- function(filter = NULL, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    endpoint <- if (!is.null(filter)) paste0("/images?filter=", filter) else "/images"
+    endpoint <- if (!is.null(filter) && nzchar(filter)) paste0("/images/", filter) else "/images"
     result <- api_request(endpoint, creds$public_key, creds$secret_key)
     return(result$images %||% list())
 }
@@ -1665,11 +1673,15 @@ logs_stream <- function(source = "all", grep = NULL, level = NULL, callback = NU
     }
 }
 
-paas_cursor_path <- function() file.path(Sys.getenv("HOME"), ".unsandbox", "paas_log_cursor")
+paas_cursor_path <- function() {
+    home_dir <- unsandbox_home_dir()
+    if (is.null(home_dir)) return(NULL)
+    file.path(home_dir, "paas_log_cursor")
+}
 
 paas_read_cursor <- function() {
     p <- paas_cursor_path()
-    if (!file.exists(p)) return(NULL)
+    if (is.null(p) || !file.exists(p)) return(NULL)
     ts <- suppressWarnings(as.numeric(trimws(readLines(p, n = 1, warn = FALSE))))
     if (length(ts) == 0 || is.na(ts) || ts <= 0) return(NULL)
     paste0(max(5, as.integer(Sys.time()) - ts), "s")
@@ -1705,6 +1717,7 @@ write_private_atomic <- function(path, content) {
 
 paas_write_cursor <- function() {
     p <- paas_cursor_path()
+    if (is.null(p)) return(invisible(NULL))
     d <- dirname(p)
     if (!dir.exists(d)) { dir.create(d, recursive = TRUE, showWarnings = FALSE); Sys.chmod(d, "0700") }
     tryCatch(write_private_atomic(p, paste0(as.integer(Sys.time()), "\n")), error = function(e) NULL)
@@ -2415,7 +2428,8 @@ credentials_csv_path <- function(account_index = -1) {
         env_account <- Sys.getenv("UNSANDBOX_ACCOUNT")
         idx <- if (env_account != "") as.integer(env_account) else 0
     }
-    for (accounts_file in c(file.path(Sys.getenv("HOME"), ".unsandbox", "accounts.csv"), "accounts.csv")) {
+    home_dir <- unsandbox_home_dir()
+    for (accounts_file in c(if (!is.null(home_dir)) file.path(home_dir, "accounts.csv"), "accounts.csv")) {
         if (!file.exists(accounts_file)) next
         n <- 0
         for (line in readLines(accounts_file, warn = FALSE)) {
@@ -2496,7 +2510,11 @@ cmd_key_rotate <- function(args) {
     }
     public_key <- keys$public_key
     secret_key <- keys$secret_key
-    unsandbox_dir <- file.path(Sys.getenv("HOME"), ".unsandbox")
+    unsandbox_dir <- unsandbox_home_dir()
+    if (is.null(unsandbox_dir)) {
+        cat(sprintf("%sError: HOME is not set; cannot store rotation challenge%s\n", RED, RESET), file = stderr())
+        quit(status = 2)
+    }
     challenge_file <- file.path(unsandbox_dir, paste0(
         "rotate-", substr(digest(public_key, algo = "sha256", serialize = FALSE), 1, 16), ".challenge"))
 

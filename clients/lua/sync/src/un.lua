@@ -483,8 +483,19 @@ end
 -- Credential Management
 -- ============================================================================
 
+-- $HOME, or nil when unset or empty (never resolve to "/.unsandbox/...")
+local function home_dir()
+    local home = os.getenv("HOME")
+    if home == nil or home == "" then return nil end
+    return home
+end
+
 function Un.load_accounts_csv(path)
-    path = path or (os.getenv("HOME") .. "/.unsandbox/accounts.csv")
+    if not path then
+        local home = home_dir()
+        if not home then return {} end
+        path = home .. "/.unsandbox/accounts.csv"
+    end
     local file = io.open(path, "r")
     if not file then return {} end
 
@@ -947,8 +958,7 @@ end
 function Un.get_languages(opts)
     opts = opts or {}
     local cache_ttl = opts.cache_ttl or 3600
-    local home = os.getenv("HOME")
-    if home == "" then home = nil end
+    local home = home_dir()
     -- No HOME: no cache (never a shared path)
     local cache_path = home and (home .. "/.unsandbox/languages.json")
 
@@ -1393,7 +1403,7 @@ end
 
 -- ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch
 local function paas_cursor_path()
-    local home = os.getenv("HOME")
+    local home = home_dir()
     if not home then return nil end
     return home .. "/.unsandbox/paas_log_cursor"
 end
@@ -1616,7 +1626,8 @@ end
 -- The accounts.csv the CLI's credentials came from, or nil (flags / env vars).
 -- Mirrors Un.get_credentials' tiers.
 local function credentials_csv_path()
-    local home_csv = os.getenv("HOME") .. "/.unsandbox/accounts.csv"
+    local home = home_dir()
+    local home_csv = home and (home .. "/.unsandbox/accounts.csv")
     local row
     if Un.ACCOUNT_INDEX >= 0 then
         row = Un.ACCOUNT_INDEX + 1
@@ -1625,8 +1636,8 @@ local function credentials_csv_path()
         if os.getenv("UNSANDBOX_API_KEY") then return nil end
         row = (tonumber(os.getenv("UNSANDBOX_ACCOUNT") or "") or 0) + 1
     end
-    for _, path in ipairs({ home_csv, "./accounts.csv" }) do
-        if #Un.load_accounts_csv(path) >= row then return path end
+    for _, path in ipairs({ home_csv or false, "./accounts.csv" }) do
+        if path and #Un.load_accounts_csv(path) >= row then return path end
     end
     return nil
 end
@@ -1713,7 +1724,12 @@ local function cli_key_rotate(otp_arg)
         io.stderr:write("Error: " .. Un.last_error() .. "\n")
         os.exit(3)
     end
-    local dir = os.getenv("HOME") .. "/.unsandbox"
+    local home = home_dir()
+    if not home then
+        io.stderr:write("Error: HOME is not set; cannot store rotation challenge\n")
+        os.exit(2)
+    end
+    local dir = home .. "/.unsandbox"
     local challenge_file = dir .. "/rotate-" .. Un.sha256_hex(pk):sub(1, 16) .. ".challenge"
     local status, data, text, resp_headers
 

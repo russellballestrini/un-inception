@@ -119,9 +119,18 @@ sub hmac_sign {
 # Credential Management
 # ============================================================================
 
+# ~/.unsandbox, or undef when HOME is unset or empty (never "/.unsandbox").
+sub unsandbox_home_dir {
+    return (defined $ENV{HOME} && length $ENV{HOME}) ? "$ENV{HOME}/.unsandbox" : undef;
+}
+
 sub load_accounts_csv {
     my ($path) = @_;
-    $path ||= "$ENV{HOME}/.unsandbox/accounts.csv";
+    if (!$path) {
+        my $dir = unsandbox_home_dir();
+        return [] unless defined $dir;
+        $path = "$dir/accounts.csv";
+    }
     return [] unless -e $path;
 
     my @accounts;
@@ -503,9 +512,10 @@ sub list_jobs {
 sub get_languages {
     my (%opts) = @_;
     my $cache_ttl = $opts{cache_ttl} || 3600;
-    my $cache_path = "$ENV{HOME}/.unsandbox/languages.json";
+    my $home_dir = unsandbox_home_dir();
+    my $cache_path = defined $home_dir ? "$home_dir/languages.json" : undef;
 
-    if (-e $cache_path) {
+    if (defined $cache_path && -e $cache_path) {
         my $age = time - (stat $cache_path)[9];
         if ($age < $cache_ttl) {
             open my $fh, '<', $cache_path;
@@ -518,9 +528,9 @@ sub get_languages {
     my $result = api_request('GET', '/languages', undef, %opts);
     my $langs = $result->{languages} || [];
 
-    my $cache_dir = "$ENV{HOME}/.unsandbox";
-    mkdir $cache_dir unless -d $cache_dir;
-    if (open my $fh, '>', $cache_path) {
+    my $cache_dir = $home_dir;
+    mkdir $cache_dir, 0700 if defined $cache_dir && !-d $cache_dir;
+    if (defined $cache_path && open my $fh, '>', $cache_path) {
         print $fh encode_json($langs);
         close $fh;
     }
@@ -804,17 +814,17 @@ sub image_set_visibility {
 
 sub image_grant_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
-    return api_request('POST', "/images/$image_id/access", { api_key => $trusted_api_key }, %opts);
+    return api_request('POST', "/images/$image_id/grant", { trusted_api_key => $trusted_api_key }, %opts);
 }
 
 sub image_revoke_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
-    return api_request('DELETE', "/images/$image_id/access/$trusted_api_key", undef, %opts);
+    return api_request('POST', "/images/$image_id/revoke", { trusted_api_key => $trusted_api_key }, %opts);
 }
 
 sub image_list_trusted {
     my ($image_id, %opts) = @_;
-    return api_request('GET', "/images/$image_id/access", undef, %opts);
+    return api_request('GET', "/images/$image_id/trusted", undef, %opts);
 }
 
 sub image_transfer {
@@ -979,10 +989,15 @@ sub print_log_row {
     STDOUT->flush;
 }
 
-sub log_cursor_path { return "$ENV{HOME}/.unsandbox/paas_log_cursor"; }
+sub log_cursor_path {
+    my $dir = unsandbox_home_dir();
+    return defined $dir ? "$dir/paas_log_cursor" : undef;
+}
 
 sub read_log_cursor {
-    open(my $fh, '<', log_cursor_path()) or return undef;
+    my $path = log_cursor_path();
+    return undef unless defined $path;
+    open(my $fh, '<', $path) or return undef;
     my $ts = <$fh>; close $fh;
     return undef unless defined $ts && $ts =~ /^(\d+)/ && $1 > 0;
     my $ago = int(time) - $1; $ago = 5 if $ago < 5;
@@ -990,7 +1005,8 @@ sub read_log_cursor {
 }
 
 sub write_log_cursor {
-    my $dir = "$ENV{HOME}/.unsandbox";
+    my $dir = unsandbox_home_dir();
+    return unless defined $dir;
     mkdir $dir, 0700 unless -d $dir;
     write_private_atomic(log_cursor_path(), int(time) . "\n");
 }
@@ -1081,7 +1097,8 @@ sub credentials_csv_path {
         return undef if ($ENV{UNSANDBOX_PUBLIC_KEY} && $ENV{UNSANDBOX_SECRET_KEY}) || $ENV{UNSANDBOX_API_KEY};
         $ai = int($ENV{UNSANDBOX_ACCOUNT} || 0);
     }
-    for my $path ("$ENV{HOME}/.unsandbox/accounts.csv", "./accounts.csv") {
+    my $home_dir = unsandbox_home_dir();
+    for my $path ((defined $home_dir ? ("$home_dir/accounts.csv") : ()), "./accounts.csv") {
         return $path if @{load_accounts_csv($path)} > $ai;
     }
     return undef;
@@ -1713,7 +1730,11 @@ sub cmd_key_rotate {
         print STDERR "${RED}Error: no credentials found${RESET}\n";
         exit 3;
     }
-    my $dir = "$ENV{HOME}/.unsandbox";
+    my $dir = unsandbox_home_dir();
+    if (!defined $dir) {
+        print STDERR "${RED}Error: HOME is not set; cannot store rotation challenge${RESET}\n";
+        exit 2;
+    }
     my $challenge_file = "$dir/rotate-" . substr(Digest::SHA::sha256_hex($pk), 0, 16) . ".challenge";
     my ($code, $data, $res);
 

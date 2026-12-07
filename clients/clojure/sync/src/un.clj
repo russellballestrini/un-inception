@@ -234,8 +234,14 @@
   []
   (if *target-os* (str ",\"os\":\"" *target-os* "\"") ""))
 
+(defn- unsandbox-home-dir
+  "~/.unsandbox, or nil when HOME is unset or empty (never \"/.unsandbox\")."
+  []
+  (let [h (System/getenv "HOME")]
+    (when (seq h) (str h "/.unsandbox"))))
+
 (defn load-accounts-csv [path index]
-  (when (.exists (io/file path))
+  (when (and path (.exists (io/file path)))
     (try
       (let [lines (str/split-lines (slurp path))
             rows (->> lines
@@ -253,12 +259,12 @@
   (let [public-key (System/getenv "UNSANDBOX_PUBLIC_KEY")
         secret-key (System/getenv "UNSANDBOX_SECRET_KEY")
         api-key (System/getenv "UNSANDBOX_API_KEY")
-        home (System/getenv "HOME")
+        home-csv (some-> (unsandbox-home-dir) (str "/accounts.csv"))
         account-idx (or *account-index* 0)]
     (cond
       ;; --account N: load row N from accounts.csv, bypasses env vars
       (some? *account-index*)
-      (or (load-accounts-csv (str home "/.unsandbox/accounts.csv") account-idx)
+      (or (load-accounts-csv home-csv account-idx)
           (load-accounts-csv "./accounts.csv" account-idx)
           (do
             (binding [*out* *err*]
@@ -272,7 +278,7 @@
       (let [row-idx (if-let [acc (System/getenv "UNSANDBOX_ACCOUNT")]
                       (try (Integer/parseInt acc) (catch Exception _ 0))
                       0)]
-        (or (load-accounts-csv (str home "/.unsandbox/accounts.csv") row-idx)
+        (or (load-accounts-csv home-csv row-idx)
             (load-accounts-csv "./accounts.csv" row-idx)
             (do
               (binding [*out* *err*]
@@ -948,7 +954,7 @@
                       0))]
     (when (some? idx)
       (first (filter #(load-accounts-csv % idx)
-                     [(str (System/getenv "HOME") "/.unsandbox/accounts.csv") "./accounts.csv"])))))
+                     (remove nil? [(some-> (unsandbox-home-dir) (str "/accounts.csv")) "./accounts.csv"]))))))
 
 (defn- rewrite-accounts-csv [csv-path public-key new-secret]
   "Replace the secret on the line whose first field equals public-key. Every other
@@ -1015,7 +1021,12 @@
 
 (defn key-rotate-command [otp]
   (let [[public-key secret-key] (get-api-keys)
-        unsandbox-dir (java.nio.file.Paths/get (str (System/getenv "HOME") "/.unsandbox") (make-array String 0))
+        unsandbox-dir (java.nio.file.Paths/get
+                       (or (unsandbox-home-dir)
+                           (do (binding [*out* *err*]
+                                 (println "Error: HOME is not set; cannot store rotation challenge"))
+                               (System/exit 2)))
+                       (make-array String 0))
         challenge-file (.resolve unsandbox-dir
                                  (str "rotate-" (subs (sha256-hex public-key) 0 16) ".challenge"))
         [http-code body retry-after]
@@ -1073,12 +1084,11 @@
             (println "Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.")))))))
 
 (defn get-languages-cache-path []
-  (let [home (System/getenv "HOME")]
-    (str home "/.unsandbox/languages.json")))
+  (some-> (unsandbox-home-dir) (str "/languages.json")))
 
 (defn load-languages-cache []
   (let [cache-path (get-languages-cache-path)]
-    (when (.exists (io/file cache-path))
+    (when (and cache-path (.exists (io/file cache-path)))
       (try
         (let [content (slurp cache-path)
               timestamp (extract-field "timestamp" content)]
@@ -1090,12 +1100,12 @@
         (catch Exception _ nil)))))
 
 (defn save-languages-cache [languages-json]
-  (let [cache-path (get-languages-cache-path)
-        cache-dir (.getParent (io/file cache-path))]
-    (.mkdirs (io/file cache-dir))
-    (let [timestamp (quot (System/currentTimeMillis) 1000)
-          cache-content (str "{\"languages\":" languages-json ",\"timestamp\":" timestamp "}")]
-      (spit cache-path cache-content))))
+  (when-let [cache-path (get-languages-cache-path)]
+    (let [cache-dir (.getParent (io/file cache-path))]
+      (.mkdirs (io/file cache-dir))
+      (let [timestamp (quot (System/currentTimeMillis) 1000)
+            cache-content (str "{\"languages\":" languages-json ",\"timestamp\":" timestamp "}")]
+        (spit cache-path cache-content)))))
 
 (defn languages-command [json-output?]
   (let [api-key (get-api-key)
@@ -1401,7 +1411,10 @@
                                   (or (try (Long/parseLong tok) (catch Exception _ nil)) tok)))))))]
       (try (pval) (catch Exception _ nil)))))
 
-(defn- log-cursor-file [] (io/file (str (System/getenv "HOME") "/.unsandbox/paas_log_cursor")))
+(defn- log-cursor-file
+  "~/.unsandbox/paas_log_cursor, or nil without a usable HOME."
+  []
+  (some-> (unsandbox-home-dir) (str "/paas_log_cursor") io/file))
 
 (defn- read-log-cursor
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
@@ -1413,13 +1426,14 @@
 
 (defn- write-log-cursor []
   (try
-    (let [f (log-cursor-file) d (.getParentFile f)]
-      (when-not (.exists d)
-        (.mkdirs d)
-        (.setReadable d false false) (.setReadable d true true)
-        (.setWritable d false false) (.setWritable d true true)
-        (.setExecutable d false false) (.setExecutable d true true))
-      (write-owner-only (.toPath f) (str (unix-now) "\n")))
+    (when-let [f (log-cursor-file)]
+      (let [d (.getParentFile f)]
+        (when-not (.exists d)
+          (.mkdirs d)
+          (.setReadable d false false) (.setReadable d true true)
+          (.setWritable d false false) (.setWritable d true true)
+          (.setExecutable d false false) (.setExecutable d true true))
+        (write-owner-only (.toPath f) (str (unix-now) "\n"))))
     (catch Exception _ nil)))
 
 (defn- logs-open

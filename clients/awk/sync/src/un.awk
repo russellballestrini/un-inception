@@ -324,14 +324,26 @@ function health_check(    cmd, result) {
     return (result == "200")
 }
 
-function load_accounts_csv(row    , home, path, line, fields, count, pk, sk) {
-    home = ENVIRON["HOME"]
+# True when path is a regular file and not a symlink (private reads refuse
+# to follow symlinks).
+function safe_regular_file(path) {
+    if (path == "") return 0
+    return (system("test ! -L " shq(path) " && test -f " shq(path)) == 0)
+}
+
+# ~/.unsandbox, or "" when HOME is unset or empty (never "/.unsandbox").
+function unsandbox_home_dir() {
+    return (ENVIRON["HOME"] != "") ? ENVIRON["HOME"] "/.unsandbox" : ""
+}
+
+function load_accounts_csv(row    , dir, path, line, fields, count, pk, sk) {
+    dir = unsandbox_home_dir()
     count = -1
     pk = ""
     sk = ""
     # Try ~/.unsandbox/accounts.csv first
-    path = home "/.unsandbox/accounts.csv"
-    while ((getline line < path) > 0) {
+    path = (dir != "") ? dir "/accounts.csv" : ""
+    if (safe_regular_file(path)) while ((getline line < path) > 0) {
         if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) continue
         count++
         if (count == row) {
@@ -344,10 +356,10 @@ function load_accounts_csv(row    , home, path, line, fields, count, pk, sk) {
             return 1
         }
     }
-    close(path)
+    if (path != "") close(path)
     # Try ./accounts.csv as fallback
     count = -1; path = "accounts.csv"
-    while ((getline line < path) > 0) {
+    if (safe_regular_file(path)) while ((getline line < path) > 0) {
         if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) continue
         count++
         if (count == row) {
@@ -1346,6 +1358,7 @@ function cmd_key(do_buy_credit) {
 # Does accounts.csv at path hold a credential row number row?
 function csv_has_row(path, row    , line, count, found) {
     count = -1; found = 0
+    if (!safe_regular_file(path)) return 0
     while ((getline line < path) > 0) {
         if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) continue
         if (++count == row) { found = 1; break }
@@ -1363,8 +1376,8 @@ function credentials_csv_path(    row, p) {
         if ((ENVIRON["UNSANDBOX_PUBLIC_KEY"] != "" && ENVIRON["UNSANDBOX_SECRET_KEY"] != "") || ENVIRON["UNSANDBOX_API_KEY"] != "") return ""
         row = ENVIRON["UNSANDBOX_ACCOUNT"] + 0
     }
-    p = ENVIRON["HOME"] "/.unsandbox/accounts.csv"
-    if (csv_has_row(p, row)) return p
+    p = unsandbox_home_dir()
+    if (p != "" && csv_has_row(p "/accounts.csv", row)) return p "/accounts.csv"
     if (csv_has_row("accounts.csv", row)) return "accounts.csv"
     return ""
 }
@@ -1448,7 +1461,11 @@ function cmd_key_rotate(otp_given, otp    , dir, cf, chal, code, msg, new_secret
         print RED "Error: no credentials found" RESET > "/dev/stderr"
         exit 3
     }
-    dir = ENVIRON["HOME"] "/.unsandbox"
+    dir = unsandbox_home_dir()
+    if (dir == "") {
+        print RED "Error: HOME is not set; cannot store rotation challenge" RESET > "/dev/stderr"
+        exit 2
+    }
     cf = dir "/rotate-" substr(sh_sha256("", GLOBAL_PUBLIC_KEY), 1, 16) ".challenge"
 
     if (otp_given) {
@@ -1556,7 +1573,8 @@ function write_languages_cache(languages_array    , cmd, cache_json, current_tim
 
     # Ensure ~/.unsandbox directory exists
     if (LANGUAGES_CACHE_FILE == "") return
-    system("umask 077 && mkdir -p -- " shq(ENVIRON["HOME"] "/.unsandbox"))
+    if (unsandbox_home_dir() == "") return
+    system("umask 077 && mkdir -p -- " shq(unsandbox_home_dir()))
 
     # Write cache file
     cmd = "cat > " shq(LANGUAGES_CACHE_FILE)
@@ -2382,10 +2400,14 @@ function private_dir(    cmd, dir) {
     return dir
 }
 
-function log_cursor_path() { return ENVIRON["HOME"] "/.unsandbox/paas_log_cursor" }
+function log_cursor_path(    d) {
+    d = unsandbox_home_dir()
+    return (d != "") ? d "/paas_log_cursor" : ""
+}
 
 function read_log_cursor(    f, ts, ago) {
     f = log_cursor_path(); ts = ""
+    if (!safe_regular_file(f)) return ""
     if ((getline ts < f) <= 0) { close(f); return "" }
     close(f)
     if (ts !~ /^[0-9]+$/ || ts + 0 <= 0) return ""
@@ -2395,7 +2417,8 @@ function read_log_cursor(    f, ts, ago) {
 }
 
 function write_log_cursor(    d, f) {
-    d = ENVIRON["HOME"] "/.unsandbox"
+    d = unsandbox_home_dir()
+    if (d == "") return
     system("mkdir -p " shq(d) " && chmod 700 " shq(d))
     f = log_cursor_path()
     write_private_atomic(f, systime() "\n")

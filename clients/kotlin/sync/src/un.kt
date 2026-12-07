@@ -693,8 +693,14 @@ fun cmdService(args: Args) {
     exitProcess(1)
 }
 
+// HOME (or user.home); blank values count as unset so we never resolve to "/.unsandbox/..."
+fun unsandboxHomeDir(): String =
+    System.getenv("HOME")?.takeIf { it.isNotBlank() }
+        ?: System.getProperty("user.home")?.takeIf { it.isNotBlank() }
+        ?: "."
+
 fun getLanguagesCachePath(): String {
-    val home = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+    val home = unsandboxHomeDir()
     return "$home/.unsandbox/languages.json"
 }
 
@@ -971,7 +977,7 @@ fun credentialsCsvPath(args: Args): File? {
         if (!System.getenv("UNSANDBOX_PUBLIC_KEY").isNullOrEmpty()) return null
         index = System.getenv("UNSANDBOX_ACCOUNT")?.toIntOrNull()?.takeIf { it >= 0 } ?: 0
     }
-    val home = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+    val home = unsandboxHomeDir()
     for (path in listOf("$home/.unsandbox/accounts.csv", "accounts.csv")) {
         if (loadAccountsCSV(path, index) != null) return File(path)
     }
@@ -1083,7 +1089,7 @@ fun cmdKeyRotate(args: Args) {
         exitProcess(1)
     }
     val publicKey: String = pk
-    val home = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+    val home = unsandboxHomeDir()
     val unsandboxDir = File("$home/.unsandbox")
     val hash = java.security.MessageDigest.getInstance("SHA-256")
         .digest(publicKey.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
@@ -1222,7 +1228,7 @@ fun getApiKeys(argsKey: String?, accountIndex: Int = -1): Pair<String?, String> 
 
     if (accountIndex >= 0) {
         // --account N: load from ~/.unsandbox/accounts.csv, bypassing env vars
-        val home = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+        val home = unsandboxHomeDir()
         var creds = loadAccountsCSV("$home/.unsandbox/accounts.csv", accountIndex)
         if (creds == null) {
             creds = loadAccountsCSV("accounts.csv", accountIndex)
@@ -1250,7 +1256,7 @@ fun getApiKeys(argsKey: String?, accountIndex: Int = -1): Pair<String?, String> 
         val envAccount = envAcct?.toIntOrNull() ?: -1
 
         if (publicKey.isNullOrEmpty()) {
-            val home = System.getenv("HOME") ?: System.getProperty("user.home") ?: "."
+            val home = unsandboxHomeDir()
             var creds = loadAccountsCSV("$home/.unsandbox/accounts.csv", if (envAccount >= 0) envAccount else 0)
             if (creds == null) {
                 creds = loadAccountsCSV("accounts.csv", if (envAccount >= 0) envAccount else 0)
@@ -2467,7 +2473,7 @@ fun logsStream(source: String = "all", grep: String? = null, publicKey: String? 
     return logsStreamOnce(source, grep, null, null, pk, sk, callback) == 200
 }
 
-fun logCursorFile(): File = File((System.getenv("HOME") ?: System.getProperty("user.home") ?: "."), ".unsandbox/paas_log_cursor")
+fun logCursorFile(): File = File(unsandboxHomeDir(), ".unsandbox/paas_log_cursor")
 
 fun readLogCursor(): String? {
     val ts = try { logCursorFile().readText().trim().toLong() } catch (e: Exception) { return null }

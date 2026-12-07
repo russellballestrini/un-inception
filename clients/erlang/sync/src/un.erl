@@ -480,7 +480,13 @@ snapshot_clone(SnapshotId, Opts) ->
 image_list() -> image_list(#{}).
 image_list(Opts) ->
     Filter = maps:get(filter, Opts, undefined),
-    Endpoint = case Filter of undefined -> "/images"; F -> "/images?filter=" ++ F end,
+    Endpoint = case Filter of
+        undefined -> "/images";
+        "" -> "/images";
+        <<>> -> "/images";
+        F when is_binary(F) -> "/images/" ++ binary_to_list(F);
+        F -> "/images/" ++ F
+    end,
     api_get(Endpoint, Opts).
 
 %% @doc Get image details.
@@ -763,7 +769,11 @@ jstr([C | R], A) -> jstr(R, [C | A]).
 
 %% ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch.
 paas_cursor_path() ->
-    case os:getenv("HOME") of false -> undefined; H -> filename:join([H, ".unsandbox", "paas_log_cursor"]) end.
+    case os:getenv("HOME") of
+        false -> undefined;
+        "" -> undefined;
+        H -> filename:join([H, ".unsandbox", "paas_log_cursor"])
+    end.
 
 paas_read_cursor() ->
     case paas_cursor_path() of
@@ -1907,7 +1917,7 @@ load_credentials_from_csv(CsvPath, AccountIndex) ->
 %%   3. ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
 %%   4. ./accounts.csv row 0
 get_api_keys() ->
-    Home = case os:getenv("HOME") of false -> "."; H -> H end,
+    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
     HomeCsv = filename:join([Home, ".unsandbox", "accounts.csv"]),
     %% Priority 1: explicit --account N (stored in process dict by main/1)
     case erlang:get(account_index) of
@@ -1979,7 +1989,7 @@ api_base() ->
 %% The accounts.csv the credentials came from, or undefined (environment
 %% variables). Mirrors get_api_keys/0 tiers.
 credentials_csv_path() ->
-    Home = case os:getenv("HOME") of false -> "."; H -> H end,
+    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
     HomeCsv = filename:join([Home, ".unsandbox", "accounts.csv"]),
     Index = case erlang:get(account_index) of
         undefined ->
@@ -2106,7 +2116,7 @@ key_rotate(Args) ->
             halt(3);
         _ -> ok
     end,
-    Home = case os:getenv("HOME") of false -> "."; H -> H end,
+    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
     UnsandboxDir = filename:join([Home, ".unsandbox"]),
     Hash = lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(crypto:hash(sha256, PublicKey))]),
     ChallengeFile = filename:join([UnsandboxDir, "rotate-" ++ lists:sublist(Hash, 16) ++ ".challenge"]),
