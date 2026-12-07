@@ -40,6 +40,10 @@
 // Run: mono un.exe [options] <source_file>
 // Requires: UNSANDBOX_API_KEY environment variable
 
+// Explicit module so un.fs can be compiled/#load-ed alongside other files
+// (tests) as well as run standalone via dotnet fsi or as a single-file exe.
+module Un
+
 open System
 open System.IO
 open System.Net
@@ -529,7 +533,7 @@ let printCreditOrRateError (status: int) (body: string) (retryAfterHeader: strin
         match buyUrl with
         | Some u ->
             eprintfn "  Buy credit: %s" u
-            eprintfn "Hint: add credit with 'un key --buy-credit' or open %s" u
+            eprintfn "Hint: add credit with 'un key --buy 20 --coin CARD' or open %s" u
         | None -> ()
         true
     else
@@ -1939,7 +1943,9 @@ let printHelp () =
 
 // Script mode (dotnet fsi / fsharpi un.fs) never calls an [<EntryPoint>]
 // and rejects one that is not last; the block at the end calls main there.
-#if !INTERACTIVE
+// Define UNSANDBOX_LIBRARY to embed un.fs as a library (e.g. #load from
+// clients/fsharp/tests/UnsandboxTests.fs): no entry point, no auto-run.
+#if !INTERACTIVE && !UNSANDBOX_LIBRARY
 [<EntryPoint>]
 #endif
 let main argv =
@@ -1961,6 +1967,6 @@ let main argv =
         eprintfn "%sError: %s%s" red ex.Message reset
         1
 
-#if INTERACTIVE
+#if INTERACTIVE && !UNSANDBOX_LIBRARY
 exit (main (fsi.CommandLineArgs |> Array.skip 1))
 #endif

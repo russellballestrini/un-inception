@@ -2807,7 +2807,7 @@ public class UnsandboxApiException : Exception
         });
         if (msg != null) sb.Append(": ").Append(msg);
         if (status is (402 or 403 or 429) && ExtractUpgradeUrl(json) is { } url)
-            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
+            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy 20 --coin CARD)");
         if (status == 429 && ExtractRetryAfter(retryAfterHeader, json) is var retry and >= 0)
             sb.Append($"\nRetry after {retry}s");
         return sb.ToString();
