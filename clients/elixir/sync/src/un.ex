@@ -1160,16 +1160,19 @@ defmodule Un do
   end
   defp jstr(<<c, r::binary>>, a), do: jstr(r, [<<c>> | a])
 
+  # --cursor-file PATH (non-empty; HOME never consulted), else
   # ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch
-  defp paas_cursor_path do
+  defp paas_cursor_path(cf) when is_binary(cf) and cf != "", do: cf
+  defp paas_cursor_path(_) do
     case get_home_dir() do
       nil -> nil
       h -> Path.join([h, ".unsandbox", "paas_log_cursor"])
     end
   end
 
-  defp paas_read_cursor do
-    with p when p != nil <- paas_cursor_path(),
+  defp paas_read_cursor(cf) do
+    with p when p != nil <- paas_cursor_path(cf),
+         {:ok, %File.Stat{type: :regular}} <- File.lstat(p),
          {:ok, b} <- File.read(p),
          {ts, _} when ts > 0 <- Integer.parse(String.trim(b)) do
       "#{max(5, System.os_time(:second) - ts)}s"
@@ -1178,12 +1181,15 @@ defmodule Un do
     end
   end
 
-  defp paas_write_cursor do
-    case paas_cursor_path() do
+  # Only our default ~/.unsandbox is created & tightened to 0700; a custom
+  # --cursor-file's parent directory is never created or chmodded.
+  defp paas_write_cursor(cf) do
+    custom? = is_binary(cf) and cf != ""
+    case paas_cursor_path(cf) do
       nil -> :ok
       p ->
         dir = Path.dirname(p)
-        unless File.dir?(dir), do: (File.mkdir_p(dir); File.chmod(dir, 0o700))
+        if not custom? and not File.dir?(dir), do: (File.mkdir_p(dir); File.chmod(dir, 0o700))
         write_private_atomic(p, "#{System.os_time(:second)}\n")
     end
   end
@@ -1254,6 +1260,8 @@ defmodule Un do
     paas_logs_parse(r, Map.put(o, :lines, n |> max(1) |> min(10000)))
   end
   defp paas_logs_parse(["--since", v | r], o), do: paas_logs_parse(r, Map.put(o, :since, v))
+  defp paas_logs_parse(["--cursor-file=" <> v | r], o), do: paas_logs_parse(r, Map.put(o, :cursor_file, v))
+  defp paas_logs_parse(["--cursor-file", v | r], o), do: paas_logs_parse(r, Map.put(o, :cursor_file, v))
   defp paas_logs_parse(["--grep", v | r], o), do: paas_logs_parse(r, Map.put(o, :grep, v))
   defp paas_logs_parse([f, v | r], o) when f in ["--level", "-l"], do: paas_logs_parse(r, Map.put(o, :level, v))
   defp paas_logs_parse([f | r], o) when f in ["--follow", "-f"], do: paas_logs_parse(r, Map.put(o, :follow, true))
@@ -1281,6 +1289,7 @@ defmodule Un do
       --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
       --follow, -f       Follow logs in real-time (Ctrl+C to stop)
       --json             Output raw JSON response
+      --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
       -p KEY             Public key
       -k KEY             Secret key
       -h                 Show this help
@@ -1311,7 +1320,7 @@ defmodule Un do
         _ -> System.halt(0)
       end
     else
-      since = o[:since] || paas_read_cursor() || "5m"
+      since = o[:since] || paas_read_cursor(o[:cursor_file]) || "5m"
       {code, body} = portal_logs_get(source, Map.get(o, :lines, 100), since, o[:grep], o[:level], kopts)
       cond do
         code == 0 ->
@@ -1324,7 +1333,7 @@ defmodule Un do
           IO.puts(:stderr, "Error: HTTP #{code}#{err}"); System.halt(1)
         true -> :ok
       end
-      paas_write_cursor()
+      paas_write_cursor(o[:cursor_file])
       if o[:json], do: (IO.puts(body); System.halt(0))
       case (try do mini_json(body) rescue _ -> nil end) do
         %{"lines" => lines} = m when is_list(lines) ->

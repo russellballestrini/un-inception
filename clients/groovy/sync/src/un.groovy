@@ -1804,14 +1804,25 @@ def logsStream(String source = 'all', String grep = null, LogCallback callback, 
     return code == 200
 }
 
-/** ~/.unsandbox/paas_log_cursor: last successful fetch, Unix seconds. */
-def logCursorFile() {
-    return new File((System.getenv('HOME') ?: System.getProperty('user.home')), '.unsandbox/paas_log_cursor')
+/**
+ * Our log cursor (last successful fetch, Unix seconds): a non-empty
+ * --cursor-file PATH as-is (HOME never consulted), else
+ * ~/.unsandbox/paas_log_cursor, or null without a usable home.
+ */
+File logCursorFile(String cursorFile = null) {
+    if (cursorFile) return new File(cursorFile)
+    String home = System.getenv('HOME') ?: System.getProperty('user.home')
+    if (!home) return null
+    return new File(home, '.unsandbox/paas_log_cursor')
 }
 
-def readLogCursor() {
+def readLogCursor(String cursorFile = null) {
     try {
-        long ts = logCursorFile().text.trim() as long
+        File f = logCursorFile(cursorFile)
+        if (f == null) return null
+        // Refuse symlinks (dangling ones too)
+        if (java.nio.file.Files.isSymbolicLink(f.absoluteFile.toPath())) return null
+        long ts = f.text.trim() as long
         if (ts <= 0) return null
         long ago = Math.max(((System.currentTimeMillis() / 1000) as long) - ts, 5L)
         return "${ago}s".toString()
@@ -1820,10 +1831,26 @@ def readLogCursor() {
     }
 }
 
-def writeLogCursor() {
+/**
+ * Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+ * created & tightened to 0700; a custom --cursor-file's parent is untouched.
+ */
+def writeLogCursor(String cursorFile = null) {
     try {
-        def f = logCursorFile()
-        f.parentFile.mkdirs()
+        File f = logCursorFile(cursorFile)
+        if (f == null) return
+        if (!cursorFile) {
+            File d = f.absoluteFile.parentFile
+            if (!d.exists()) {
+                d.mkdirs()
+                try {
+                    java.nio.file.Files.setPosixFilePermissions(d.toPath(),
+                        java.nio.file.attribute.PosixFilePermissions.fromString('rwx------'))
+                } catch (UnsupportedOperationException ignored) {
+                    // Non-POSIX filesystem: no permission bits to set
+                }
+            }
+        }
         writePrivateAtomic(f, "${(System.currentTimeMillis() / 1000) as long}\n".toString())
     } catch (Exception e) {
         // best effort
@@ -1849,6 +1876,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1868,7 +1896,7 @@ def cmdPaas(List argv) {
         System.err.println("Run 'un paas' for available commands.")
         return 1
     }
-    String source = 'all', since = null, grep = null, level = null, pk = null, sk = null
+    String source = 'all', since = null, grep = null, level = null, pk = null, sk = null, cursorFile = null
     int lines = 100, account = -1
     boolean follow = false, json = false
     def clamp = { String v -> int n = (v.isInteger() ? v as int : 0); Math.max(1, Math.min(10000, n)) }
@@ -1885,6 +1913,8 @@ def cmdPaas(List argv) {
         else if (a == '--pool' && more) source = "pool/${argv[++i]}".toString()
         else if ((a == '--lines' || a == '-n') && more) lines = clamp(argv[++i])
         else if (a == '--since' && more) since = argv[++i]
+        else if (a == '--cursor-file' && more) cursorFile = argv[++i] ?: null
+        else if (a.startsWith('--cursor-file=')) cursorFile = a.substring('--cursor-file='.length()) ?: null
         else if (a == '--grep' && more) grep = argv[++i]
         else if ((a == '--level' || a == '-l') && more) level = argv[++i]
         else if (a == '--follow' || a == '-f') follow = true
@@ -1913,7 +1943,7 @@ def cmdPaas(List argv) {
         else if (code) System.err.println("Error: HTTP ${code}")
         return 1
     }
-    if (!since) since = readLogCursor() ?: '5m'
+    if (!since) since = readLogCursor(cursorFile) ?: '5m'
     def res
     try {
         res = logsFetchRaw(source, lines, since, grep, level, publicKey, secretKey)
@@ -1929,7 +1959,7 @@ def cmdPaas(List argv) {
         System.err.println("Error: HTTP ${code}" + (msg instanceof String ? " — ${msg}" : ''))
         return 1
     }
-    writeLogCursor()
+    writeLogCursor(cursorFile)
     if (json) {
         println(body)
         return 0
@@ -3147,19 +3177,10 @@ def cmdService(args) {
         if (output.stdout) {
             if (args.serviceDumpFile) {
                 try {
-                    // Refuse symlinks; write atomically via a 0600 temp file, then
-                    // mark it owner-executable (0700) since it is a shell script.
+                    // Refuse symlinks; write atomically via a 0600 temp file that is
+                    // set owner-executable (0700) BEFORE our rename (no post-rename chmod).
                     def dumpTarget = new File(args.serviceDumpFile.toString())
-                    if (java.nio.file.Files.isSymbolicLink(dumpTarget.absoluteFile.toPath())) {
-                        throw new IOException("refusing to follow symlink at ${dumpTarget}")
-                    }
-                    writePrivateAtomic(dumpTarget, output.stdout.toString())
-                    try {
-                        java.nio.file.Files.setPosixFilePermissions(dumpTarget.absoluteFile.toPath(),
-                            java.nio.file.attribute.PosixFilePermissions.fromString('rwx------'))
-                    } catch (UnsupportedOperationException ignored) {
-                        // Non-POSIX filesystem: no exec bit to set
-                    }
+                    writePrivateAtomicBytes(dumpTarget, output.stdout.toString().getBytes('UTF-8'), 'rwx------')
                     println("Bootstrap saved to ${args.serviceDumpFile}")
                 } catch (Exception e) {
                     System.err.println("${RED}Error: Could not write to ${args.serviceDumpFile}: ${e.message}${RESET}")

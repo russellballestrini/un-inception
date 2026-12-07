@@ -1546,26 +1546,33 @@
       (try (pval) (catch Exception _ nil)))))
 
 (defn- log-cursor-file
-  "~/.unsandbox/paas_log_cursor, or nil without a usable HOME."
-  []
-  (some-> (unsandbox-home-dir) (str "/paas_log_cursor") io/file))
+  "--cursor-file PATH when non-empty (HOME never consulted), else
+  ~/.unsandbox/paas_log_cursor, or nil without a usable HOME."
+  ([] (log-cursor-file nil))
+  ([cursor-file]
+   (if (seq cursor-file)
+     (io/file cursor-file)
+     (some-> (unsandbox-home-dir) (str "/paas_log_cursor") io/file))))
 
 (defn- read-log-cursor
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
-  []
+  [& [cursor-file]]
   (try
-    (let [f (log-cursor-file)
+    (let [f (log-cursor-file cursor-file)
           _ (when (java.nio.file.Files/isSymbolicLink (.toPath f))
               (throw (java.io.IOException. "Refusing to read symlinked paas_log_cursor")))
           ts (Long/parseLong (str/trim (slurp f)))]
       (when (pos? ts) (str (max 5 (- (unix-now) ts)) "s")))
     (catch Exception _ nil)))
 
-(defn- write-log-cursor []
+(defn- write-log-cursor
+  "Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+  created & tightened to 0700; a custom --cursor-file's parent is untouched."
+  [& [cursor-file]]
   (try
-    (when-let [f (log-cursor-file)]
+    (when-let [f (log-cursor-file cursor-file)]
       (let [d (.getParentFile f)]
-        (when-not (.exists d)
+        (when (and (not (seq cursor-file)) d (not (.exists d)))
           (.mkdirs d)
           (.setReadable d false false) (.setReadable d true true)
           (.setWritable d false false) (.setWritable d true true)
@@ -1603,7 +1610,9 @@
 
 (defn paas-logs-fetch
   "Batch fetch; prints lines (or raw JSON). Returns 0 or 1."
-  [public-key secret-key source lines since grep-pattern level json-output]
+  ([public-key secret-key source lines since grep-pattern level json-output]
+   (paas-logs-fetch public-key secret-key source lines since grep-pattern level json-output nil))
+  ([public-key secret-key source lines since grep-pattern level json-output cursor-file]
   (let [path (str "/logs/" source)
         url (logs-query (str portal-base path) [["lines" (str lines)] ["since" since] ["grep" grep-pattern] ["level" level]])
         res (try (let [[code ^java.net.HttpURLConnection conn] (logs-open public-key secret-key path url false)]
@@ -1615,7 +1624,7 @@
         (if (not= code 200)
           (do (binding [*out* *err*] (println (format-api-error (api-error-info code body retry-after)))) 1)
           (do
-            (write-log-cursor)
+            (write-log-cursor cursor-file)
             (if json-output
               (do (println body) 0)
               (let [j (json-parse body) ls (get j "lines")]
@@ -1624,7 +1633,7 @@
                   (do (doseq [e ls]
                         (cond (string? e) (logs-print-line nil e)
                               (string? (get e "line")) (logs-print-line (when (get j "sources") (get e "source")) (get e "line"))))
-                      0))))))))))
+                      0)))))))))))
 
 (defn paas-logs-stream
   "Follow via SSE; reconnects with backoff, re-signing each time. Returns exit code."
@@ -1683,6 +1692,7 @@
    "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit"
    "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)"
    "  --json             Output raw JSON response"
+   "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)"
    "  -p KEY             Public key"
    "  -k KEY             Secret key"
    "  -h                 Show this help" ""
@@ -1701,7 +1711,8 @@
           (if (:follow o)
             (paas-logs-stream public-key secret-key (:source o) (:grep o) (:level o))
             (paas-logs-fetch public-key secret-key (:source o) (:lines o)
-                             (or (:since o) (read-log-cursor) "5m") (:grep o) (:level o) (:json o))))
+                             (or (:since o) (read-log-cursor (:cursor-file o)) "5m") (:grep o) (:level o) (:json o)
+                             (:cursor-file o))))
         (let [[opt val] a has-val (some? val)]
           (cond
             (#{"-h" "--help"} opt) (do (binding [*out* *err*] (doseq [l paas-logs-help-text] (println l))) 0)
@@ -1710,11 +1721,14 @@
             (= opt "--portal") (recur (rest a) (assoc o :source "portal"))
             (#{"--follow" "-f"} opt) (recur (rest a) (assoc o :follow true))
             (= opt "--json") (recur (rest a) (assoc o :json true))
+            (str/starts-with? opt "--cursor-file=")
+            (recur (rest a) (assoc o :cursor-file (not-empty (subs opt (count "--cursor-file=")))))
             (not has-val) (recur (rest a) o)
             (= opt "--pool") (recur (drop 2 a) (assoc o :source (str "pool/" val)))
             (= opt "--source") (recur (drop 2 a) (assoc o :source val))
             (#{"--lines" "-n"} opt) (recur (drop 2 a) (assoc o :lines (max 1 (min 10000 (try (Integer/parseInt val) (catch Exception _ 1))))))
             (= opt "--since") (recur (drop 2 a) (assoc o :since val))
+            (= opt "--cursor-file") (recur (drop 2 a) (assoc o :cursor-file (not-empty val)))
             (= opt "--grep") (recur (drop 2 a) (assoc o :grep val))
             (#{"--level" "-l"} opt) (recur (drop 2 a) (assoc o :level val))
             (= opt "-p") (recur (drop 2 a) (assoc o :pk val))
