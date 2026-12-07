@@ -58,6 +58,7 @@
        01  CRED-LINE           PIC X(512).
 
        WORKING-STORAGE SECTION.
+       01  WS-SDK-VERSION      PIC X(16) VALUE "4.4.0".
        01  WS-FILENAME         PIC X(256).
        01  WS-FILE-STATUS      PIC XX.
        01  WS-CRED-STATUS      PIC XX.

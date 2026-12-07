@@ -47,6 +47,7 @@ $API_BASE = $(if ($env:UNSANDBOX_API_URL) { $env:UNSANDBOX_API_URL } else { "htt
 # Portal: UNSANDBOX_PORTAL_URL (default https://unsandbox.com), serves /buy-credit?key= (buy credit)
 $PORTAL_BASE = $(if ($env:UNSANDBOX_PORTAL_URL) { $env:UNSANDBOX_PORTAL_URL } else { "https://unsandbox.com" }).TrimEnd("/")
 $LANGUAGES_CACHE_TTL = 3600  # 1 hour in seconds
+$SDK_VERSION = "4.4.0"  # kept in sync with VERSION by scripts/set-version.sh
 
 # Extension map: kept in sync with detect_language_from_extension() in clients/c/src/un.c
 $EXT_MAP = @{

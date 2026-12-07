@@ -17,36 +17,41 @@ python un.py service --list
 
 ## Directory Structure
 
+Our API executes **44 languages** (`GET /languages`). Every language with a client
+has its source under `clients/<lang>/sync/src/`; eight languages also ship an async
+variant under `clients/<lang>/async/src/`. See our root [README.md](../README.md)
+for API ids per language.
+
 ```
 clients/
-├── python/
-│   ├── sync/src/un.py          # Synchronous (requests)
-│   └── async/src/un_async.py   # Asynchronous (aiohttp)
-├── javascript/
-│   ├── sync/src/un.js          # Synchronous (https)
-│   └── async/src/un_async.js   # Asynchronous (fetch)
-├── go/
-│   ├── sync/src/un.go          # Synchronous (net/http)
-│   └── async/src/un_async.go   # Asynchronous (goroutines)
-├── java/
-│   ├── sync/src/Un.java        # Synchronous (HttpURLConnection)
-│   └── async/src/UnsandboxAsync.java  # Asynchronous (CompletableFuture)
-├── ruby/
-│   ├── sync/src/un.rb          # Synchronous (net/http)
-│   └── async/src/un_async.rb   # Asynchronous (Future)
-├── rust/
-│   ├── sync/src/lib.rs         # Synchronous (reqwest blocking)
-│   └── async/src/lib.rs        # Asynchronous (reqwest + tokio)
-├── php/
-│   ├── sync/src/un.php         # Synchronous (cURL)
-│   └── async/src/UnsandboxAsync.php  # Asynchronous (Guzzle promises)
-└── c/
-    └── src/un.c, un.h          # Reference implementation (CLI + library)
+├── c/src/un.c, un.h                    # Reference implementation (CLI + library)
+├── python/      sync/src/un.py         async/src/un_async.py        # requests / aiohttp
+├── javascript/  sync/src/un.js         async/src/un_async.js        # https / fetch
+├── go/          sync/src/un.go         async/src/un_async.go        # net/http / goroutines
+├── java/        sync/src/Un.java       async/src/UnsandboxAsync.java  # HttpURLConnection / CompletableFuture
+├── ruby/        sync/src/un.rb         async/src/un_async.rb        # net/http / Future
+├── rust/        sync/src/lib.rs        async/src/lib.rs             # reqwest blocking / tokio
+├── php/         sync/src/un.php        async/src/UnsandboxAsync.php # cURL / Guzzle promises
+├── dotnet/      sync/src/Un.cs         async/src/Un.cs              # .NET (API id: dotnet)
+├── typescript/  sync/src/un.ts
+├── awk/ bash/ clojure/ cobol/ cpp/ crystal/ csharp/ d/ dart/ elixir/
+├── erlang/ forth/ fortran/ fsharp/ groovy/ haskell/ julia/ kotlin/
+├── lisp/ lua/ nim/ objective-c/ ocaml/ perl/ powershell/ prolog/ r/
+├── raku/ scheme/ swift/ tcl/ v/ zig/   # sync/src/un.<ext> each
+├── scala/                              # placeholder only (no source yet)
+└── CLI_SPEC.md                         # CLI specification every client follows
 ```
 
-## API Functions (43 total)
+Two API languages are execution targets without a dedicated client: `deno`
+(`*.deno.ts`) and `lumbda`. Swift has a client (`clients/swift`) but is not one
+of our 44 API languages.
 
-All SDKs implement the complete Unsandbox API:
+## API Functions
+
+Our library-grade SDKs (C, Python, JavaScript, Go, Java, Ruby, Rust, PHP) expose
+our Unsandbox API as functions; every client exposes it through our CLI described
+in [CLI_SPEC.md](CLI_SPEC.md). Names below are our Python spellings; other
+languages use their own casing.
 
 ### Execute & Jobs (6 functions)
 | Function | Description | Endpoint |
@@ -104,13 +109,34 @@ All SDKs implement the complete Unsandbox API:
 | `unlock_snapshot` | Allow deletion | POST /snapshots/{id}/unlock |
 | `clone_snapshot` | Clone snapshot | POST /snapshots/{id}/clone |
 
-### Utilities (4 functions)
+### Images (13 functions)
+
+Container images are portable LXD images published from a service or snapshot.
+They survive service deletion and can be shared, transferred or spawned into new
+services. CLI: `un image --list|--info|--delete|--lock|--unlock|--publish|--visibility|--spawn|--clone`.
+
+| Function | Description | Endpoint |
+|----------|-------------|----------|
+| `list_images` | List owned, shared and public images | GET /images (or /images/{filter}) |
+| `get_image` | Get image details | GET /images/{id} |
+| `image_publish` | Publish image from a service or snapshot | POST /images |
+| `delete_image` | Delete image | DELETE /images/{id} |
+| `lock_image` | Prevent deletion | POST /images/{id}/lock |
+| `unlock_image` | Allow deletion | POST /images/{id}/unlock |
+| `set_image_visibility` | Set private / unlisted / public | POST /images/{id}/visibility |
+| `grant_image_access` | Share with another API key | POST /images/{id}/grant |
+| `revoke_image_access` | Revoke shared access | POST /images/{id}/revoke |
+| `list_image_trusted` | List keys with access | GET /images/{id}/trusted |
+| `transfer_image` | Transfer ownership | POST /images/{id}/transfer |
+| `spawn_from_image` | Create a service from an image | POST /images/{id}/spawn |
+| `clone_image` | Clone image | POST /images/{id}/clone |
+
+### Utilities (3 functions)
 | Function | Description | Endpoint |
 |----------|-------------|----------|
 | `get_languages` | Get supported languages | GET /languages (cached 1hr) |
 | `detect_language` | Detect from filename | Local (no API call) |
 | `validate_keys` | Validate API credentials | POST /keys/validate |
-| `image` | Generate AI images | POST /image |
 
 ## Authentication
 
@@ -194,7 +220,7 @@ import hashlib       # Replaces SHA-256 plumbing
 ### Feature Parity
 
 Despite our line count difference, every SDK implements:
-- ✅ All 43 API functions
+- ✅ Our API surface: execute, jobs, sessions, services, snapshots, images
 - ✅ Full CLI matching [CLI_SPEC.md](CLI_SPEC.md)
 - ✅ 4-tier credential resolution
 - ✅ HMAC-SHA256 request signing (secret never on a command line)
@@ -222,7 +248,7 @@ Reference: `un.c` = 15,203 lines (CLI + library). Counts measured 2026-12-06 wit
 ### Python (Sync)
 
 ```python
-from un import execute_code, list_services, image
+from un import execute_code, list_services, list_images
 
 # Execute code
 result = execute_code("python", 'print("Hello, World!")')
@@ -233,9 +259,9 @@ services = list_services()
 for svc in services:
     print(f"{svc['name']}: {svc['status']}")
 
-# Generate AI image
-img = image("A sunset over mountains")
-print(img["images"][0])
+# List container images (owned + shared + public)
+for img in list_images().get("images", []):
+    print(img["id"], img.get("name"))
 ```
 
 ### Python (Async)
@@ -300,7 +326,9 @@ All SDKs define these error types:
 
 When adding new API endpoints:
 
-1. Update all 14 SDK files (7 languages × 2 variants)
+1. Update our C reference (`clients/c/src/un.c`) and every client under `clients/`
+   (sync for all languages, plus async for python, javascript, go, java, ruby,
+   rust, php and dotnet), keeping [CLI_SPEC.md](CLI_SPEC.md) in sync
 2. Follow existing patterns for authentication and error handling
 3. Add proper documentation (docstrings/comments)
 4. Test with the SDK test framework

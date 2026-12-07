@@ -140,6 +140,13 @@ detect_language() {
     [[ "$base" == *.* ]] || { echo ""; return; }
     local ext="${base##*.}"
 
+    # Compound suffixes first: deno and dotnet share .ts/.cs with typescript
+    # and csharp, matching test/run_tests.sh and scripts/test-sdk.sh.
+    case "$base" in
+        *.deno.ts) echo "deno"; return ;;
+        *.dotnet.cs) echo "dotnet"; return ;;
+    esac
+
     case "$ext" in
         py) echo "python" ;;
         js|mjs|cjs) echo "javascript" ;;

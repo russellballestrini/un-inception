@@ -43,6 +43,7 @@
 
 % Constants
 languages_cache_ttl(3600).  % 1 hour cache TTL
+sdk_version('4.4.0').       % kept in sync with VERSION by scripts/set-version.sh
 
 % Get languages cache file path
 languages_cache_file(Path) :-

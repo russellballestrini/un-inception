@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across 44 programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 # Set version across VERSION file and every SDK / package / test version
@@ -145,6 +145,12 @@ bump clients/nim/sync/src/un.nim             '  echo "un.nim version ' '"'
 bump clients/crystal/sync/src/un.cr          '  puts "un.cr version '   '"'
 bump clients/objective-c/sync/src/un.m       '    printf("un.m version ' '\n");'
 bump clients/v/sync/src/un.v                 "const sdk_version = '" "'"
+bump clients/cobol/sync/src/un.cob           '       01  WS-SDK-VERSION      PIC X(16) VALUE "' '".'
+bump clients/forth/sync/src/un.forth         ': sdk-version ( -- addr len ) s" ' '" ;'
+bump clients/fortran/sync/src/un.f90         "    character(len=*), parameter, public :: SDK_VERSION = '" "'"
+bump clients/fsharp/sync/src/un.fs           'let sdkVersion = "'    '"'
+bump clients/powershell/sync/src/un.ps1      '$SDK_VERSION = "'      '"'
+bump clients/prolog/sync/src/un.pro          "sdk_version('"         "')."
 
 # --- Tests that pin the SDK version ------------------------------------------
 bump clients/haskell/sync/tests/test_library.hs 'sdkVersion = "'     '"'

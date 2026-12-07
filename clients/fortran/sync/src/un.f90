@@ -121,6 +121,9 @@ module unsandbox_sdk
     ! Default API base; override with UNSANDBOX_API_URL (see api_base_url())
     character(len=*), parameter, public :: API_BASE = 'https://api.unsandbox.com'
 
+    ! SDK version (kept in sync with VERSION by scripts/set-version.sh)
+    character(len=*), parameter, public :: SDK_VERSION = '4.4.0'
+
     ! Request signing helper (POSIX sh). Every request command pipes
     ! "ts:METHOD:path:body" into `sh -c "$UNSB_HMAC"`, which prints the hex
     ! HMAC-SHA256 keyed by $UNSB_SK. Key and helper reach the shell through the
