@@ -358,7 +358,7 @@ auto runShell(string cmd) {
 string buildAuthHeaders(string method, string path, string body, string publicKey, string secretKey) {
     if (secretKey.empty) {
         // Legacy mode: use public_key as bearer token
-        return format("-H 'Authorization: Bearer %s'", publicKey);
+        return "-H " ~ shellQuote("Authorization: Bearer " ~ publicKey);
     }
 
     // HMAC mode
@@ -367,8 +367,10 @@ string buildAuthHeaders(string method, string path, string body, string publicKe
     string message = format("%s:%s:%s:%s", timestamp, method, path.findSplitBefore("?")[0], body);
     string signature = computeHmac(secretKey, message);
 
-    return format("-H 'Authorization: Bearer %s' -H 'X-Timestamp: %s' -H 'X-Signature: %s'",
-                  publicKey, timestamp, signature);
+    // Every header value is shell-quoted: these land in a sh command line.
+    return "-H " ~ shellQuote("Authorization: Bearer " ~ publicKey) ~
+           " -H " ~ shellQuote("X-Timestamp: " ~ timestamp) ~
+           " -H " ~ shellQuote("X-Signature: " ~ signature);
 }
 
 // buy_credit_url, else fund.card_url, else topup_url ("" if none).
@@ -555,18 +557,18 @@ bool handleSudoChallenge(string method, string path, string bodyContent, string 
 
     // Retry the request with sudo headers
     string authHeaders = buildAuthHeaders(method, path, bodyContent, publicKey, secretKey);
-    authHeaders ~= format(" -H 'X-Sudo-OTP: %s'", otp);
+    authHeaders ~= " -H " ~ shellQuote("X-Sudo-OTP: " ~ otp);
     if (!challengeId.empty) {
-        authHeaders ~= format(" -H 'X-Sudo-Challenge: %s'", challengeId);
+        authHeaders ~= " -H " ~ shellQuote("X-Sudo-Challenge: " ~ challengeId);
     }
 
     string cmd;
     if (method == "DELETE") {
-        cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+        cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     } else if (method == "POST") {
-        cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(bodyContent));
+        cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(bodyContent));
     } else {
-        cmd = format(`curl -s -X %s '%s%s' %s`, method, API_BASE, path, authHeaders);
+        cmd = format(`curl -s -X %s %s %s`, method, shellQuote(API_BASE ~ path), authHeaders);
     }
 
     auto retryResult = execCurlWithStatus(cmd);
@@ -593,13 +595,13 @@ bool execDestructiveCurl(string method, string path, string bodyContent, string 
 
     string cmd;
     if (method == "DELETE") {
-        cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+        cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     } else if (method == "POST" && !bodyContent.empty) {
-        cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(bodyContent));
+        cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(bodyContent));
     } else if (method == "POST") {
-        cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+        cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     } else {
-        cmd = format(`curl -s -X %s '%s%s' %s`, method, API_BASE, path, authHeaders);
+        cmd = format(`curl -s -X %s %s %s`, method, shellQuote(API_BASE ~ path), authHeaders);
     }
 
     auto result = execCurlWithStatus(cmd);
@@ -627,7 +629,7 @@ bool execDestructiveCurl(string method, string path, string bodyContent, string 
 
 bool execCurlPut(string endpoint, string body, string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("PUT", endpoint, body, publicKey, secretKey);
-    string cmd = format(`curl -s -X PUT '%s%s' -H 'Content-Type: text/plain' %s --data-binary @%s`, API_BASE, endpoint, authHeaders, bodyFile(body));
+    string cmd = format(`curl -s -X PUT %s -H 'Content-Type: text/plain' %s --data-binary @%s`, shellQuote(API_BASE ~ endpoint), authHeaders, bodyFile(body));
     auto result = curlCapture(cmd);
     if (result.status >= 200 && result.status < 300) return true;
     stderr.writefln("%sError: HTTP %d%s", RED, result.status, RESET);
@@ -681,7 +683,7 @@ immutable string SDK_VERSION = "4.4.0";
 string execute(string language, string code, string publicKey, string secretKey, string os = "") {
     string body_ = format(`{"language":"%s","code":"%s"%s}`, escapeJson(language), escapeJson(code), osJsonField(os));
     string authHeaders = buildAuthHeaders("POST", "/execute", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/execute' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -689,7 +691,7 @@ string execute(string language, string code, string publicKey, string secretKey,
 string executeAsync(string language, string code, string publicKey, string secretKey, string os = "") {
     string body_ = format(`{"language":"%s","code":"%s","async":true%s}`, escapeJson(language), escapeJson(code), osJsonField(os));
     string authHeaders = buildAuthHeaders("POST", "/execute", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/execute' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -697,7 +699,7 @@ string executeAsync(string language, string code, string publicKey, string secre
 string getJob(string jobId, string publicKey, string secretKey) {
     string path = format("/jobs/%s", jobId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -724,35 +726,35 @@ string waitForJob(string jobId, string publicKey, string secretKey) {
 string cancelJob(string jobId, string publicKey, string secretKey) {
     string path = format("/jobs/%s/cancel", jobId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 // List all jobs
 string listJobs(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("GET", "/jobs", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/jobs' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/jobs"), authHeaders);
     return execCurl(cmd);
 }
 
 // Get supported languages
 string getLanguages(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("GET", "/languages", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/languages' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/languages"), authHeaders);
     return execCurl(cmd);
 }
 
 // Session functions
 string sessionList(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("GET", "/sessions", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/sessions' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/sessions"), authHeaders);
     return execCurl(cmd);
 }
 
 string sessionGet(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s", sessionId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -762,28 +764,28 @@ string sessionCreate(string shell, string network, string publicKey, string secr
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/sessions", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/sessions' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/sessions"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string sessionDestroy(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s", sessionId);
     string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string sessionFreeze(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s/freeze", sessionId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string sessionUnfreeze(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s/unfreeze", sessionId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -791,14 +793,14 @@ string sessionBoost(string sessionId, int vcpu, string publicKey, string secretK
     string path = format("/sessions/%s/boost", sessionId);
     string body_ = vcpu > 0 ? format(`{"vcpu":%d}`, vcpu) : "{}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string sessionUnboost(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s/unboost", sessionId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -806,21 +808,21 @@ string sessionExecute(string sessionId, string command, string publicKey, string
     string path = format("/sessions/%s/shell", sessionId);
     string body_ = format(`{"command":"%s"}`, escapeJson(command));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 // Service functions
 string serviceListFn(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("GET", "/services", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/services' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services"), authHeaders);
     return execCurl(cmd);
 }
 
 string serviceGet(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s", serviceId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -832,42 +834,42 @@ string serviceCreate(string name, string ports, string bootstrap, string network
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/services", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/services' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string serviceDestroy(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s", serviceId);
     string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string serviceFreeze(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s/freeze", serviceId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string serviceUnfreeze(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s/unfreeze", serviceId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string serviceLock(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s/lock", serviceId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string serviceUnlock(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s/unlock", serviceId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -875,14 +877,14 @@ string serviceRedeploy(string serviceId, string bootstrap, string publicKey, str
     string path = format("/services/%s/redeploy", serviceId);
     string body_ = bootstrap.empty ? "{}" : format(`{"bootstrap":"%s"}`, escapeJson(bootstrap));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string serviceLogs(string serviceId, bool all, string publicKey, string secretKey) {
     string path = format("/services/%s/logs%s", serviceId, all ? "?all=true" : "");
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -892,7 +894,7 @@ string serviceExecute(string serviceId, string command, int timeoutMs, string pu
     if (timeoutMs > 0) body_ ~= format(`,"timeout":%d`, timeoutMs);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -900,21 +902,21 @@ string serviceResize(string serviceId, int vcpu, string publicKey, string secret
     string path = format("/services/%s/resize", serviceId);
     string body_ = format(`{"vcpu":%d}`, vcpu);
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 // Snapshot functions
 string snapshotList(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("GET", "/snapshots", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/snapshots' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/snapshots"), authHeaders);
     return execCurl(cmd);
 }
 
 string snapshotGet(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s", snapshotId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -924,7 +926,7 @@ string snapshotSession(string sessionId, string name, bool hot, string publicKey
     if (!name.empty) body_ ~= format(`"name":"%s",`, escapeJson(name));
     body_ ~= format(`"hot":%s}`, hot ? "true" : "false");
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -934,35 +936,35 @@ string snapshotService(string serviceId, string name, bool hot, string publicKey
     if (!name.empty) body_ ~= format(`"name":"%s",`, escapeJson(name));
     body_ ~= format(`"hot":%s}`, hot ? "true" : "false");
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string snapshotRestore(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s/restore", snapshotId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string snapshotDelete(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s", snapshotId);
     string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string snapshotLock(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s/lock", snapshotId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string snapshotUnlock(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s/unlock", snapshotId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -974,7 +976,7 @@ string snapshotClone(string snapshotId, string cloneType, string name, string po
     if (!shell.empty) body_ ~= format(`,"shell":"%s"`, shell);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -982,14 +984,14 @@ string snapshotClone(string snapshotId, string cloneType, string name, string po
 string imageList(string filter, string publicKey, string secretKey) {
     string path = filter.empty ? "/images" : format("/images?filter=%s", filter);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string imageGetFn(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s", imageId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -999,28 +1001,28 @@ string imagePublish(string sourceType, string sourceId, string name, string desc
     if (!description.empty) body_ ~= format(`,"description":"%s"`, escapeJson(description));
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/images", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/images' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string imageDelete(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s", imageId);
     string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string imageLock(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s/lock", imageId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
 string imageUnlock(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s/unlock", imageId);
     string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -1028,7 +1030,7 @@ string imageSetVisibility(string imageId, string visibility, string publicKey, s
     string path = format("/images/%s/visibility", imageId);
     string body_ = format(`{"visibility":"%s"}`, visibility);
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1036,7 +1038,7 @@ string imageGrantAccess(string imageId, string trustedKey, string publicKey, str
     string path = format("/images/%s/grant", imageId);
     string body_ = format(`{"trusted_api_key":"%s"}`, trustedKey);
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1044,14 +1046,14 @@ string imageRevokeAccess(string imageId, string trustedKey, string publicKey, st
     string path = format("/images/%s/revoke", imageId);
     string body_ = format(`{"trusted_api_key":"%s"}`, trustedKey);
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
 string imageListTrusted(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s/trusted", imageId);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s%s' %s`, API_BASE, path, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -1059,7 +1061,7 @@ string imageTransfer(string imageId, string toApiKey, string publicKey, string s
     string path = format("/images/%s/transfer", imageId);
     string body_ = format(`{"to_api_key":"%s"}`, toApiKey);
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1074,7 +1076,7 @@ string imageSpawn(string imageId, string name, string ports, string bootstrap, s
     import std.array : join;
     body_ ~= fields.join(",") ~ "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1087,7 +1089,7 @@ string imageCloneFn(string imageId, string name, string description, string publ
     import std.array : join;
     body_ ~= fields.join(",") ~ "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1393,7 +1395,7 @@ int cmdPaasLogs(string[] args, string publicKey, string secretKey) {
 // Key validation
 string validateKeysFn(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("POST", "/keys/validate", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/keys/validate' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ "/keys/validate"), authHeaders);
     return execCurl(cmd);
 }
 
@@ -1403,7 +1405,7 @@ string hmacSign(string secretKey, string message) {
 }
 
 bool healthCheck() {
-    string cmd = format(`curl -s --max-time 120 -o /dev/null -w '%%{http_code}' '%s/health' 2>/dev/null`, API_BASE);
+    string cmd = format(`curl -s --max-time 120 -o /dev/null -w '%%{http_code}' %s 2>/dev/null`, shellQuote(API_BASE ~ "/health"));
     auto result = runShell(cmd);
     try {
         return to!int(result.output.strip()) == 200;
@@ -1434,7 +1436,7 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
         }
         string path = format("/services/%s/env", target);
         string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/services/%s/env' %s`, API_BASE, target, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ target ~ "/env"), authHeaders);
         string response = execCurl(cmd);
 
         import std.algorithm : canFind;
@@ -1480,7 +1482,7 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
         }
         string path = format("/services/%s/env/export", target);
         string authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services/%s/env/export' -H 'Content-Type: application/json' %s -d '{}'`, API_BASE, target, authHeaders);
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s -d '{}'`, shellQuote(API_BASE ~ "/services/" ~ target ~ "/env/export"), authHeaders);
         string response = execCurl(cmd);
         string content = extractJsonField(response, "content");
         if (!content.empty) {
@@ -1497,7 +1499,7 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
         }
         string path = format("/services/%s/env", target);
         string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X DELETE '%s/services/%s/env' %s`, API_BASE, target, authHeaders);
+        string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ "/services/" ~ target ~ "/env"), authHeaders);
         auto result = curlCapture(cmd);
         if (result.status >= 200 && result.status < 300) {
             writefln("%sVault deleted for service %s%s", GREEN, target, RESET);
@@ -1543,7 +1545,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
     json ~= "}";
 
     string authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/execute' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(json));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute"), authHeaders, bodyFile(json));
     string result = execCurl(cmd);
 
     writeln(result);
@@ -1552,7 +1554,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
 void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey) {
     if (list) {
         string authHeaders = buildAuthHeaders("GET", "/sessions", "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/sessions' %s`, API_BASE, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/sessions"), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -1560,7 +1562,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     if (!kill.empty) {
         string path = format("/sessions/%s", kill);
         string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X DELETE '%s/sessions/%s' %s`, API_BASE, kill, authHeaders);
+        string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ "/sessions/" ~ kill), authHeaders);
         execCurl(cmd);
         writefln("%sSession terminated: %s%s", GREEN, kill, RESET);
         return;
@@ -1577,7 +1579,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
 
     writefln("%sCreating session...%s", YELLOW, RESET);
     string authHeaders = buildAuthHeaders("POST", "/sessions", json, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/sessions' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(json));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/sessions"), authHeaders, bodyFile(json));
     writeln(execCurl(cmd));
 }
 
@@ -1590,7 +1592,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
 
     if (list) {
         string authHeaders = buildAuthHeaders("GET", "/services", "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/services' %s`, API_BASE, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services"), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -1598,7 +1600,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!info.empty) {
         string path = format("/services/%s", info);
         string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/services/%s' %s`, API_BASE, info, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ info), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -1606,7 +1608,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!logs.empty) {
         string path = format("/services/%s/logs", logs);
         string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/services/%s/logs' %s`, API_BASE, logs, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ logs ~ "/logs"), authHeaders);
         write(execCurl(cmd));
         return;
     }
@@ -1614,7 +1616,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!tail.empty) {
         string path = format("/services/%s/logs", tail);
         string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/services/%s/logs?lines=9000' %s`, API_BASE, tail, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ tail ~ "/logs?lines=9000"), authHeaders);
         write(execCurl(cmd));
         return;
     }
@@ -1622,7 +1624,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!sleep.empty) {
         string path = format("/services/%s/freeze", sleep);
         string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services/%s/freeze' %s`, API_BASE, sleep, authHeaders);
+        string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ "/services/" ~ sleep ~ "/freeze"), authHeaders);
         execCurl(cmd);
         writefln("%sService frozen: %s%s", GREEN, sleep, RESET);
         return;
@@ -1631,7 +1633,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!wake.empty) {
         string path = format("/services/%s/unfreeze", wake);
         string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services/%s/unfreeze' %s`, API_BASE, wake, authHeaders);
+        string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ "/services/" ~ wake ~ "/unfreeze"), authHeaders);
         execCurl(cmd);
         writefln("%sService unfreezing: %s%s", GREEN, wake, RESET);
         return;
@@ -1641,7 +1643,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string json = format(`{"unfreeze_on_demand":%s}`, unfreezeOnDemandEnabled ? "true" : "false");
         string path = format("/services/%s", unfreezeOnDemand);
         string authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X PATCH '%s/services/%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, unfreezeOnDemand, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ unfreezeOnDemand), authHeaders, bodyFile(json));
         execCurl(cmd);
         string status = unfreezeOnDemandEnabled ? "enabled" : "disabled";
         writefln("%sUnfreeze-on-demand %s for service: %s%s", GREEN, status, unfreezeOnDemand, RESET);
@@ -1662,7 +1664,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string json = format(`{"vcpu":%d}`, resizeVcpu);
         string path = format("/services/%s", resize);
         string authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X PATCH '%s/services/%s' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, resize, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ resize), authHeaders, bodyFile(json));
         execCurl(cmd);
         int ram = resizeVcpu * 2;
         writefln("%sService resized to %d vCPU, %d GB RAM%s", GREEN, resizeVcpu, ram, RESET);
@@ -1673,7 +1675,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string json = format(`{"command":"%s"}`, escapeJson(command));
         string path = format("/services/%s/execute", execute);
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services/%s/execute' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, execute, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ execute ~ "/execute"), authHeaders, bodyFile(json));
         string result = execCurl(cmd);
 
         // Simple JSON parsing for stdout/stderr
@@ -1705,7 +1707,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string json = `{"command":"cat /tmp/bootstrap.sh"}`;
         string path = format("/services/%s/execute", dumpBootstrap);
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services/%s/execute' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, dumpBootstrap, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ dumpBootstrap ~ "/execute"), authHeaders, bodyFile(json));
         string result = execCurl(cmd);
 
         import std.algorithm : findSplitAfter;
@@ -1767,7 +1769,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
 
         writefln("%sCreating service...%s", YELLOW, RESET);
         string authHeaders = buildAuthHeaders("POST", "/services", json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/services' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services"), authHeaders, bodyFile(json));
         string response = execCurl(cmd);
         writeln(response);
 
@@ -1796,7 +1798,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
               string spawn, string clone, string name, string ports, string publicKey, string secretKey) {
     if (list) {
         string authHeaders = buildAuthHeaders("GET", "/images", "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/images' %s`, API_BASE, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/images"), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -1804,7 +1806,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
     if (!info.empty) {
         string path = format("/images/%s", info);
         string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/images/%s' %s`, API_BASE, info, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/images/" ~ info), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -1819,7 +1821,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         string path = format("/images/%s/lock", lock);
         string json = "{}";
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/images/%s/lock' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, lock, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/" ~ lock ~ "/lock"), authHeaders, bodyFile(json));
         execCurl(cmd);
         writefln("%sImage locked: %s%s", GREEN, lock, RESET);
         return;
@@ -1843,7 +1845,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         json ~= "}";
         string path = "/images/publish";
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/images/publish' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/publish"), authHeaders, bodyFile(json));
         writefln("%sImage published%s", GREEN, RESET);
         writeln(execCurl(cmd));
         return;
@@ -1857,7 +1859,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         string json = format(`{"visibility":"%s"}`, visibility);
         string path = format("/images/%s/visibility", visibilityId);
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/images/%s/visibility' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, visibilityId, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/" ~ visibilityId ~ "/visibility"), authHeaders, bodyFile(json));
         execCurl(cmd);
         writefln("%sImage visibility set to: %s%s", GREEN, visibility, RESET);
         return;
@@ -1877,7 +1879,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         json ~= "}";
         string path = format("/images/%s/spawn", spawn);
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/images/%s/spawn' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, spawn, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/" ~ spawn ~ "/spawn"), authHeaders, bodyFile(json));
         writefln("%sService spawned from image%s", GREEN, RESET);
         writeln(execCurl(cmd));
         return;
@@ -1891,7 +1893,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         json ~= "}";
         string path = format("/images/%s/clone", clone);
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST '%s/images/%s/clone' -H 'Content-Type: application/json' %s --data-binary @%s`, API_BASE, clone, authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/" ~ clone ~ "/clone"), authHeaders, bodyFile(json));
         writefln("%sImage cloned%s", GREEN, RESET);
         writeln(execCurl(cmd));
         return;
@@ -1899,7 +1901,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
 
     // Default: list images
     string authHeaders = buildAuthHeaders("GET", "/images", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET '%s/images' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/images"), authHeaders);
     writeln(execCurl(cmd));
 }
 
@@ -1913,7 +1915,7 @@ void cmdLanguages(bool jsonOutput, string publicKey, string secretKey) {
     } else {
         // Fetch from API
         string authHeaders = buildAuthHeaders("GET", "/languages", "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET '%s/languages' %s`, API_BASE, authHeaders);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/languages"), authHeaders);
         result = execCurl(cmd);
 
         // Save to cache
@@ -1952,16 +1954,30 @@ void cmdLanguages(bool jsonOutput, string publicKey, string secretKey) {
     }
 }
 
+// Spawn our opener directly (argv, never a shell): url is one argument and
+// cannot inject commands. Not waited on, matching our old backgrounded call.
 void openBrowser(string url) {
-    version(linux) {
-        runShell("xdg-open \"" ~ url ~ "\" 2>/dev/null &");
-    } else version(OSX) {
-        runShell("open \"" ~ url ~ "\"");
+    version(OSX) {
+        immutable string[] openers = ["open"];
     } else version(Windows) {
-        runShell("start \"\" \"" ~ url ~ "\"");
+        immutable string[] openers = ["explorer"];
     } else {
-        stderr.writefln("%sError: Unsupported platform for browser opening%s", RED, RESET);
+        immutable string[] openers = ["xdg-open", "open"];
     }
+    foreach (opener; openers) {
+        try {
+            version(Posix) {
+                auto devNull = File("/dev/null", "r+");
+                spawnProcess([opener, url], devNull, devNull, devNull);
+            } else {
+                spawnProcess([opener, url]);
+            }
+            return;
+        } catch (Exception e) {
+            continue;
+        }
+    }
+    stderr.writefln("%sError: could not launch a browser%s", RED, RESET);
 }
 
 string formatDuration(long totalMinutes) {
@@ -1993,7 +2009,7 @@ void validateKey(string publicKey, string secretKey, bool buyCredit) {
 
     // POST /keys/validate, empty body, signed; see CLI_SPEC.md "un key output".
     string authHeaders = buildAuthHeaders("POST", "/keys/validate", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST '%s/keys/validate' -H 'Content-Type: application/json' %s`, API_BASE, authHeaders);
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s`, shellQuote(API_BASE ~ "/keys/validate"), authHeaders);
     auto res = curlCapture(cmd);
     string body = res.body;
     int code = res.status;
@@ -2132,17 +2148,37 @@ bool safeHeaderToken(string s) {
     return true;
 }
 
-// Write data to path with mode 0600 (created 0600, never world-readable).
+// Atomically write data to path with mode 0600. Refuses a symlink at path
+// (never writes through one), creates an O_EXCL mkstemp sibling under umask
+// 077, fchmods it 0600, then rename()s it over path (rename replaces the
+// directory entry; it never follows a link planted there afterwards).
 bool writePrivateFile(string path, string data) {
-    import core.sys.posix.fcntl : open, O_WRONLY, O_CREAT, O_TRUNC;
-    import core.sys.posix.unistd : write, close;
-    import core.sys.posix.sys.stat : fchmod;
+    import core.sys.posix.stdlib : mkstemp;
+    import core.sys.posix.unistd : write, close, unlink;
+    import core.sys.posix.sys.stat : fchmod, umask, lstat, stat_t, S_IFMT, S_IFLNK;
+    import core.stdc.stdio : rename;
     import std.string : toStringz;
-    int fd = open(path.toStringz, O_WRONLY | O_CREAT | O_TRUNC, octal!"600");
+    stat_t st;
+    if (lstat(path.toStringz, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK) {
+        stderr.writefln("Error: refusing to write through symlink %s", path);
+        return false;
+    }
+    char[] tmpl = (buildPath(dirName(path), "." ~ baseName(path) ~ ".XXXXXX") ~ "\0").dup;
+    auto oldMask = umask(octal!"077");
+    int fd = mkstemp(tmpl.ptr);
+    umask(oldMask);
     if (fd < 0) return false;
-    bool ok = write(fd, data.ptr, data.length) == cast(long) data.length;
-    fchmod(fd, octal!"600");
+    bool ok = true;
+    size_t off = 0;
+    while (off < data.length) {
+        auto n = write(fd, data.ptr + off, data.length - off);
+        if (n <= 0) { ok = false; break; }
+        off += cast(size_t) n;
+    }
+    if (fchmod(fd, octal!"600") != 0) ok = false;
     if (close(fd) != 0) ok = false;
+    if (ok && rename(tmpl.ptr, path.toStringz) != 0) ok = false;
+    if (!ok) unlink(tmpl.ptr);
     return ok;
 }
 
@@ -2153,19 +2189,18 @@ CurlResult rotateSecretPost(string publicKey, string secretKey, string otp, stri
     immutable string body_ = "{}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     if (!otp.empty) {
-        authHeaders ~= format(" -H 'X-Sudo-OTP: %s' -H 'X-Sudo-Challenge: %s'", otp, challenge);
+        authHeaders ~= " -H " ~ shellQuote("X-Sudo-OTP: " ~ otp) ~ " -H " ~ shellQuote("X-Sudo-Challenge: " ~ challenge);
     }
-    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`,
-                        API_BASE, path, authHeaders, bodyFile(body_));
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`,
+                        shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return curlCapture(cmd, false);
 }
 
 // Replace the secret (2nd field) on the line whose 1st field equals publicKey.
 // Every other line, field, comment and the order stay as they are.
-// Temp file (0600) in the same directory, then rename.
+// writePrivateFile: 0600 mkstemp sibling, then atomic rename; symlinks refused.
 bool rewriteAccountsCSV(string path, string publicKey, string newSecret) {
-    import std.file : exists, readText, rename, remove;
-    import core.sys.posix.unistd : getpid;
+    import std.file : exists, readText;
     if (!exists(path)) return false;
     string content = readText(path);
     string[] lines = content.split("\n");
@@ -2185,18 +2220,7 @@ bool rewriteAccountsCSV(string path, string publicKey, string newSecret) {
         break;
     }
     if (!changed) return false;
-    string tmp = format("%s.%d.tmp", path, getpid());
-    if (!writePrivateFile(tmp, lines.join("\n"))) {
-        try { remove(tmp); } catch (Exception e) {}
-        return false;
-    }
-    try {
-        rename(tmp, path);
-    } catch (Exception e) {
-        try { remove(tmp); } catch (Exception e2) {}
-        return false;
-    }
-    return true;
+    return writePrivateFile(path, lines.join("\n"));
 }
 
 int rotateFail(CurlResult r) {
