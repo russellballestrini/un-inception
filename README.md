@@ -1,8 +1,8 @@
 # UN CLI Inception
 
-The UN CLI written in every language it can execute. **42 implementations, one unified interface.**
+The UN CLI written in every language it can execute. **44 supported languages, one unified interface.**
 
-[![638 Tests Passing](https://img.shields.io/badge/tests-638%20passing-brightgreen)](docs/INCEPTION-TESTING.md) [![42 Languages](https://img.shields.io/badge/languages-42-blue)](docs/INCEPTION-TESTING.md) [![100% Pass Rate](https://img.shields.io/badge/pass%20rate-100%25-success)](docs/INCEPTION-TESTING.md)
+[![638 Tests Passing](https://img.shields.io/badge/tests-638%20passing-brightgreen)](docs/INCEPTION-TESTING.md) [![44 Languages](https://img.shields.io/badge/languages-44-blue)](docs/INCEPTION-TESTING.md) [![100% Pass Rate](https://img.shields.io/badge/pass%20rate-100%25-success)](docs/INCEPTION-TESTING.md)
 
 > "If you replace every line of un.c with a different programming language, but it still executes code on unsandbox... is it still un?"
 
@@ -20,15 +20,15 @@ curl -fsSL https://unsandbox.com/downloads/un -o un && chmod +x un
 
 # Or build from source
 curl -fsSL https://unsandbox.com/downloads/un.c -o un.c
-gcc -Wall -O2 -o un un.c -lcurl -lwebsockets
+gcc -Wall -O2 -o un un.c -lcurl -lwebsockets -lssl -lcrypto
 ```
 
-Build dependencies: `libcurl-dev`, `libwebsockets-dev`
+Build dependencies: `libcurl-dev`, `libwebsockets-dev`, `libssl-dev`
 
 ## Quick Start
 
 ```bash
-# Clone all 42 implementations
+# Clone every implementation
 git clone https://github.com/russellballestrini/un-inception.git
 cd un-inception
 
@@ -83,50 +83,60 @@ Most languages have HMAC-SHA256 in their standard library. Languages without nat
 
 ## Implementations
 
-| Language | File | Category |
-|----------|------|----------|
-| Python | `un.py` | Scripting |
-| JavaScript | `un.js` | Scripting |
-| TypeScript | `un.ts` | Scripting |
-| Ruby | `un.rb` | Scripting |
-| PHP | `un.php` | Scripting |
-| Perl | `un.pl` | Scripting |
-| Lua | `un.lua` | Scripting |
-| Bash | `un.sh` | Scripting |
-| Go | `un.go` | Systems |
-| Rust | `un.rs` | Systems |
-| C | `un_inception.c` | Systems |
-| C++ | `un.cpp` | Systems |
-| D | `un.d` | Systems |
-| Nim | `un.nim` | Systems |
-| Zig | `un.zig` | Systems |
-| V | `un.v` | Systems |
-| Java | `Un.java` | JVM/.NET |
-| Kotlin | `un.kt` | JVM/.NET |
-| C# | `Un.cs` | JVM/.NET |
-| F# | `un.fs` | JVM/.NET |
-| Groovy | `un.groovy` | JVM/.NET |
-| Dart | `un.dart` | JVM/.NET |
-| Haskell | `un.hs` | Functional |
-| OCaml | `un.ml` | Functional |
-| Clojure | `un.clj` | Functional |
-| Scheme | `un.scm` | Functional |
-| Common Lisp | `un.lisp` | Functional |
-| Erlang | `un.erl` | Functional |
-| Elixir | `un.ex` | Functional |
-| Julia | `un.jl` | Scientific |
-| R | `un.r` | Scientific |
-| Crystal | `un.cr` | Scientific |
-| Fortran | `un.f90` | Scientific |
-| COBOL | `un.cob` | Legacy |
-| Prolog | `un.pro` | Logic |
-| Forth | `un.forth` | Stack |
-| Tcl | `un.tcl` | Other |
-| Raku | `un.raku` | Other |
-| Objective-C | `un.m` | Other |
-| Deno | `un_deno.ts` | Other |
-| PowerShell | `un.ps1` | Other |
-| AWK | `un.awk` | Other |
+Our API executes **44 languages** (`un languages` / `GET /languages`). Each one has a row below with its API id and its client file; source lives under `clients/<lang>/sync/src/`.
+
+| Language | API id | File | Category |
+|----------|--------|------|----------|
+| Python | `python` | `un.py` | Scripting |
+| JavaScript | `javascript` | `un.js` | Scripting |
+| TypeScript | `typescript` | `un.ts` | Scripting |
+| Deno | `deno` | — (execution target; no dedicated client) | Scripting |
+| Ruby | `ruby` | `un.rb` | Scripting |
+| PHP | `php` | `un.php` | Scripting |
+| Perl | `perl` | `un.pl` | Scripting |
+| Lua | `lua` | `un.lua` | Scripting |
+| Bash | `bash` | `un.sh` | Scripting |
+| PowerShell | `powershell` | `un.ps1` | Scripting |
+| AWK | `awk` | `un.awk` | Scripting |
+| Go | `go` | `un.go` | Systems |
+| Rust | `rust` | `un.rs` | Systems |
+| C | `c` | `un.c` (`clients/c/src/un.c`) | Systems |
+| C++ | `cpp` | `un.cpp` | Systems |
+| D | `d` | `un.d` | Systems |
+| Nim | `nim` | `un.nim` | Systems |
+| Zig | `zig` | `un.zig` | Systems |
+| V | `v` | `un.v` | Systems |
+| Objective-C | `objc` | `un.m` | Systems |
+| Java | `java` | `Un.java` | JVM/.NET |
+| Kotlin | `kotlin` | `un.kt` | JVM/.NET |
+| Groovy | `groovy` | `un.groovy` | JVM/.NET |
+| C# (Mono) | `csharp` | `Un.cs` | JVM/.NET |
+| .NET | `dotnet` | `clients/dotnet/sync/src/Un.cs` | JVM/.NET |
+| F# | `fsharp` | `un.fs` | JVM/.NET |
+| Dart | `dart` | `un.dart` | JVM/.NET |
+| Haskell | `haskell` | `un.hs` | Functional |
+| OCaml | `ocaml` | `un.ml` | Functional |
+| Clojure | `clojure` | `un.clj` | Functional |
+| Scheme | `scheme` | `un.scm` | Functional |
+| Common Lisp | `commonlisp` | `un.lisp` | Functional |
+| Lumbda | `lumbda` | — (execution target; no dedicated client) | Functional |
+| Erlang | `erlang` | `un.erl` | Functional |
+| Elixir | `elixir` | `un.ex` | Functional |
+| Julia | `julia` | `un.jl` | Scientific |
+| R | `r` | `un.r` | Scientific |
+| Crystal | `crystal` | `un.cr` | Scientific |
+| Fortran | `fortran` | `un.f90` | Scientific |
+| COBOL | `cobol` | `un.cob` | Legacy |
+| Prolog | `prolog` | `un.pro` | Logic |
+| Forth | `forth` | `un.forth` | Stack |
+| Tcl | `tcl` | `un.tcl` | Other |
+| Raku | `raku` | `un.raku` | Other |
+
+Additional client without an API execution target:
+
+| Language | File | Notes |
+|----------|------|-------|
+| Swift | `un.swift` (`clients/swift/sync/src/un.swift`) | Swift SDK + CLI; `swift` is not one of our 44 API languages, so it runs locally only |
 
 ## Features
 
@@ -209,29 +219,30 @@ GitHub Actions runs the full test matrix on every push:
 
 [![Inception Matrix](https://github.com/russellballestrini/un-inception/actions/workflows/inception-matrix.yml/badge.svg)](https://github.com/russellballestrini/un-inception/actions/workflows/inception-matrix.yml)
 
-The workflow tests all 42 implementations across their respective runtimes.
+The workflow tests all 44 API languages across their respective runtimes.
 
 ## The Inception Matrix
 
 **Use un to run un inside un!** Don't have a language installed locally? Run its implementation through unsandbox using `un` (the C implementation):
 
+**Never put our secret key on a command line** (`-e UNSANDBOX_SECRET_KEY=...` lands in argv, visible to `ps` and `/proc/<pid>/cmdline`; see "No secret on any command line" in [clients/CLI_SPEC.md](clients/CLI_SPEC.md) and `scripts/lint-secret-argv.sh`). Instead, upload `accounts.csv` as a file with `-f` (files land in `/tmp/input/`) and let our inner `un.*` pick it up through its `./accounts.csv` credential tier:
+
 ```bash
-# Pass API keys via -e so the inner un.* can call the API
-# Use -n semitrusted so inner script can reach api.unsandbox.com
+# -n semitrusted lets our inner script reach api.unsandbox.com
+# -f uploads files to /tmp/input/; our credentials travel in our request body, never argv
 
 # Don't have PHP? Run un.php through unsandbox!
-un -n semitrusted -e UNSANDBOX_PUBLIC_KEY=$UNSANDBOX_PUBLIC_KEY -e UNSANDBOX_SECRET_KEY=$UNSANDBOX_SECRET_KEY un.php test/fib.py
+un -n semitrusted -f ~/.unsandbox/accounts.csv -f un.php -f test/fib.py \
+   -s bash 'cd /tmp/input && php un.php fib.py'
 
 # Don't have Julia? Run un.jl through unsandbox!
-un -n semitrusted -e UNSANDBOX_PUBLIC_KEY=$UNSANDBOX_PUBLIC_KEY -e UNSANDBOX_SECRET_KEY=$UNSANDBOX_SECRET_KEY un.jl test/fib.py
+un -n semitrusted -f ~/.unsandbox/accounts.csv -f un.jl -f test/fib.py \
+   -s bash 'cd /tmp/input && julia un.jl fib.py'
 
-# Test ALL implementations regardless of local interpreters
+# Smoke-test implementations without any credentials (prints each CLI's usage banner)
 for impl in un.py un.js un.rb un.go un.php un.pl un.lua; do
     echo "Testing $impl..."
-    un -n semitrusted \
-       -e UNSANDBOX_PUBLIC_KEY=$UNSANDBOX_PUBLIC_KEY \
-       -e UNSANDBOX_SECRET_KEY=$UNSANDBOX_SECRET_KEY \
-       "$impl" test/fib.py
+    un -n semitrusted "$impl"
 done
 ```
 
@@ -240,7 +251,7 @@ This is the **inception** - each layer executes through unsandbox's remote API, 
 ## Links
 
 - [UN CLI](https://unsandbox.com/cli) - Download and documentation
-- [CLI Inception Gallery](https://unsandbox.com/cli/inception) - Browse all 42 implementations
+- [CLI Inception Gallery](https://unsandbox.com/cli/inception) - Browse every implementation
 - [unsandbox.com](https://unsandbox.com) - Remote code execution API
 - [API Documentation](https://unsandbox.com/docs) - Full API reference
 
@@ -259,7 +270,7 @@ HARMONY  - Minimal waste, self-renewing systems with diverse thriving connection
 LOVE     - Be yourself without hurting others, cooperation through natural law
 ```
 
-This software contributes to that vision by enabling code execution across all 42 programming languages through a unified interface, accessible to all. Code is seeds to sprout on any abandoned technology.
+This software contributes to that vision by enabling code execution across all 44 programming languages through a unified interface, accessible to all. Code is seeds to sprout on any abandoned technology.
 
 Learn more: [permacomputer.com](https://www.permacomputer.com)
 
