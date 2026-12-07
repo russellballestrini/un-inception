@@ -427,12 +427,10 @@
 (defn curl-delete [api-key endpoint]
   (let [[public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint "")
-        args (concat ["curl" "-s" "-w" "\n%{http_code}" "-X" "DELETE"
+        args (concat ["curl" "-s" "-X" "DELETE"
                       (str api-base endpoint)]
-                     auth-headers)
-        result (:out (apply sh args))]
-    (check-clock-drift-error result)
-    result))
+                     auth-headers)]
+    (body-or-fail (curl-run args))))
 
 (defn extract-http-code
   "Extract HTTP code from response with status code appended"

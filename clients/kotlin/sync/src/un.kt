@@ -1426,25 +1426,32 @@ fun apiRequestPatch(endpoint: String, data: Map<String, Any>, publicKey: String?
     val signatureData = "$timestamp:PATCH:${signingPath(endpoint)}:$body"
     val signature = hmacSha256(secretKey, signatureData)
 
-    val url = URL(API_BASE + endpoint)
-    val connection = url.openConnection() as HttpURLConnection
-    // Never follow redirects: HMAC headers must not leak to another host
-    connection.instanceFollowRedirects = false
+    // HttpURLConnection refuses PATCH (ProtocolException); java.net.http.HttpClient
+    // sends any method, with exactly the body we signed.
+    val request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(API_BASE + endpoint))
+        .timeout(java.time.Duration.ofMillis(300000))
+        .header("Authorization", "Bearer $publicKey")
+        .header("X-Timestamp", timestamp.toString())
+        .header("X-Signature", signature)
+        .header("Content-Type", "application/json")
+        .method("PATCH", java.net.http.HttpRequest.BodyPublishers.ofString(body, java.nio.charset.StandardCharsets.UTF_8))
+        .build()
+    val response = try {
+        java.net.http.HttpClient.newBuilder()
+            // Never follow redirects: HMAC headers must not leak to another host
+            .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+            .connectTimeout(java.time.Duration.ofMillis(30000))
+            .build()
+            .send(request, java.net.http.HttpResponse.BodyHandlers.ofString(java.nio.charset.StandardCharsets.UTF_8))
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw java.io.IOException("Request interrupted", e)
+    }
 
-    connection.requestMethod = "PATCH"
-    connection.setRequestProperty("Authorization", "Bearer $publicKey")
-    connection.setRequestProperty("X-Timestamp", timestamp.toString())
-    connection.setRequestProperty("X-Signature", signature)
-    connection.setRequestProperty("Content-Type", "application/json")
-    connection.connectTimeout = 30000
-    connection.readTimeout = 300000
-
-    connection.doOutput = true
-    connection.outputStream.use { it.write(body.toByteArray()) }
-
-    if (connection.responseCode !in 200..299) {
-        val error = connection.errorStream?.bufferedReader()?.readText() ?: ""
-        if (connection.responseCode == 401 && error.lowercase().contains("timestamp")) {
+    val status = response.statusCode()
+    val responseBody = response.body() ?: ""
+    if (status !in 200..299) {
+        if (status == 401 && responseBody.lowercase().contains("timestamp")) {
             System.err.println("${RED}Error: Request timestamp expired (must be within 5 minutes of server time)${RESET}")
             System.err.println("${YELLOW}Your computer's clock may have drifted.${RESET}")
             System.err.println("Check your system time and sync with NTP if needed:")
@@ -1453,11 +1460,10 @@ fun apiRequestPatch(endpoint: String, data: Map<String, Any>, publicKey: String?
             System.err.println("  Windows: w32tm /resync")
             exitProcess(1)
         }
-        throw httpError(connection, error)
+        throw ApiException.fromResponse(status, responseBody, response.headers().firstValue("Retry-After").orElse(null))
     }
 
-    val response = connection.inputStream.bufferedReader().readText()
-    return parseJson(response)
+    return parseJson(responseBody)
 }
 
 fun apiRequestText(endpoint: String, method: String, body: String, publicKey: String?, secretKey: String): Pair<Boolean, String> {

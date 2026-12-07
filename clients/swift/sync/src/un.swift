@@ -106,7 +106,9 @@ let MAX_RATE_LIMIT_RETRIES = 10
 enum UnsandboxError: Error, CustomStringConvertible {
     case credentialsNotFound(String)
     case networkError(String)
-    case apiError(Int, String)
+    /// HTTP status, raw response body (untouched), and retry hint in seconds
+    /// (Retry-After header preferred over body retry_after_s / retry_after).
+    case apiError(Int, String, retryAfter: Int? = nil)
     case invalidResponse(String)
     case timeout(String)
     case invalidArgument(String)
@@ -116,7 +118,7 @@ enum UnsandboxError: Error, CustomStringConvertible {
         switch self {
         case .credentialsNotFound(let msg): return "Credentials error: \(msg)"
         case .networkError(let msg): return "Network error: \(msg)"
-        case .apiError(let code, let msg): return "API error (\(code)): \(extractApiMessage(parseErrorBody(msg)) ?? msg)"
+        case .apiError(let code, let msg, _): return "API error (\(code)): \(extractApiMessage(parseErrorBody(msg)) ?? msg)"
         case .invalidResponse(let msg): return "Invalid response: \(msg)"
         case .timeout(let msg): return "Timeout: \(msg)"
         case .invalidArgument(let msg): return "Invalid argument: \(msg)"
@@ -178,48 +180,47 @@ func extractRetryAfter(_ json: [String: Any]?) -> Int? {
     return nil
 }
 
-/// Build an apiError from an HTTP error response. A numeric Retry-After
-/// header is folded into the JSON body as retry_after_s (unless the body
-/// already has one) so callers read one field; the body stays parseable JSON.
+/// Numeric Retry-After header value in seconds, or nil (HTTP-date form is ignored).
+func parseRetryAfterHeader(_ response: HTTPURLResponse?) -> Int? {
+    guard let header = response?.value(forHTTPHeaderField: "Retry-After") else { return nil }
+    guard let d = Double(header.trimmingCharacters(in: .whitespaces)), d.isFinite, d >= 0 else { return nil }
+    return Int(d.rounded(.up))
+}
+
+/// Build an apiError from an HTTP error response. Our raw body is kept
+/// verbatim; our retry hint rides alongside it, preferring the Retry-After
+/// header over body retry_after_s / retry_after.
 func apiErrorFromResponse(_ status: Int, data: Data?, response: HTTPURLResponse?) -> UnsandboxError {
     var body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-    if let header = response?.value(forHTTPHeaderField: "Retry-After"),
-       let secs = Int(header.trimmingCharacters(in: .whitespaces)), secs >= 0 {
-        var json = parseErrorBody(body) ?? (body.isEmpty ? [:] : ["message": body])
-        if json["retry_after_s"] == nil {
-            json["retry_after_s"] = secs
-            if let d = try? JSONSerialization.data(withJSONObject: json),
-               let s = String(data: d, encoding: .utf8) {
-                body = s
-            }
-        }
-    }
+    let retryAfter = parseRetryAfterHeader(response) ?? extractRetryAfter(parseErrorBody(body))
     if body.isEmpty { body = "HTTP \(status)" }
-    return UnsandboxError.apiError(status, body)
+    return UnsandboxError.apiError(status, body, retryAfter: retryAfter)
 }
 
 extension UnsandboxError {
     /// Our API's message for an apiError (body "message", else "error"), or nil.
     var apiMessage: String? {
-        if case .apiError(_, let body) = self { return extractApiMessage(parseErrorBody(body)) }
+        if case .apiError(_, let body, _) = self { return extractApiMessage(parseErrorBody(body)) }
         return nil
     }
 
     /// Top-up URL (buy_credit_url, fund.card_url, or topup_url), or nil.
     var upgradeUrl: String? {
-        if case .apiError(_, let body) = self { return extractUpgradeUrl(parseErrorBody(body)) }
+        if case .apiError(_, let body, _) = self { return extractUpgradeUrl(parseErrorBody(body)) }
         return nil
     }
 
-    /// Retry hint in seconds (Retry-After header or body retry_after_s), or nil.
+    /// Retry hint in seconds (Retry-After header, else body retry_after_s / retry_after), or nil.
     var retryAfterSeconds: Int? {
-        if case .apiError(_, let body) = self { return extractRetryAfter(parseErrorBody(body)) }
+        if case .apiError(_, let body, let retryAfter) = self {
+            return retryAfter ?? extractRetryAfter(parseErrorBody(body))
+        }
         return nil
     }
 
     /// True for 402, and for 403 responses that ask for credit/payment.
     var isCreditRequired: Bool {
-        guard case .apiError(let code, let body) = self else { return false }
+        guard case .apiError(let code, let body, _) = self else { return false }
         if code == 402 { return true }
         if code != 403 { return false }
         let json = parseErrorBody(body)
@@ -235,13 +236,13 @@ extension UnsandboxError {
 
     /// True for HTTP 429 (rate limited / concurrency limit).
     var isRateLimited: Bool {
-        if case .apiError(let code, _) = self { return code == 429 }
+        if case .apiError(let code, _, _) = self { return code == 429 }
         return false
     }
 
     /// CLI hint: "Error: msg" plus top-up and retry lines when known.
     var formatHint: String {
-        guard case .apiError(let code, _) = self else { return "Error: \(self)" }
+        guard case .apiError(let code, _, _) = self else { return "Error: \(self)" }
         var out = "Error: " + (apiMessage ?? "HTTP \(code)")
         if let url = upgradeUrl { out += "\nTop up credit: \(url)" }
         if code == 429, let secs = retryAfterSeconds { out += "\nRetry after \(secs)s" }
@@ -3305,7 +3306,7 @@ func handleKeyCommand(_ pk: String, _ sk: String) throws {
             state = (result["valid"] as? Bool ?? false) ? "active" : "invalid"
         }
         reason = "status \(state)"
-    } catch UnsandboxError.apiError(let code, let body) {
+    } catch UnsandboxError.apiError(let code, let body, let retryAfter) {
         let json = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
         if code == 401 {
             reason = json?["error"] as? String ?? "unauthorized"
@@ -3315,7 +3316,7 @@ func handleKeyCommand(_ pk: String, _ sk: String) throws {
             default: state = "invalid"
             }
         } else {
-            let err = UnsandboxError.apiError(code, body)
+            let err = UnsandboxError.apiError(code, body, retryAfter: retryAfter)
             if code == 402 || code == 429 || err.isCreditRequired {
                 fputs(err.formatHint + "\n", stderr)
             } else {
@@ -3491,10 +3492,10 @@ struct UnCLI {
             case .credentialsNotFound:
                 fputs("Error: \(error)\n", stderr)
                 exit(3)
-            case .apiError(let code, _) where code == 401:
+            case .apiError(let code, _, _) where code == 401:
                 fputs("Error: Authentication failed\n", stderr)
                 exit(3)
-            case .apiError(let code, _) where code == 402 || code == 429 || error.isCreditRequired:
+            case .apiError(let code, _, _) where code == 402 || code == 429 || error.isCreditRequired:
                 // Out of credit / rate limited: our API message, top-up URL, Retry-After
                 fputs(error.formatHint + "\n", stderr)
                 exit(4)
