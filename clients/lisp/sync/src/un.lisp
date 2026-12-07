@@ -102,6 +102,9 @@
         ((char= c #\Newline) (write-string "\\n" out))
         ((char= c #\Return) (write-string "\\r" out))
         ((char= c #\Tab) (write-string "\\t" out))
+        ((char= c #\Backspace) (write-string "\\b" out))
+        ((char= c #\Page) (write-string "\\f" out))
+        ((< (char-code c) #x20) (format out "\\u~4,'0x" (char-code c)))
         (t (write-char c out))))))
 
 (defun read-file (filename)
@@ -119,11 +122,11 @@
       data)))
 
 (defun base64-encode-file (filename)
-  "Base64 encode a file via base64(1) with an argv list (no shell; -- ends options)"
-  (let* ((result (string-trim '(#\Space #\Tab #\Newline #\Return)
-                             (uiop:run-program (list "base64" "-w0" "--" (namestring filename))
-                                               :output :string))))
-    result))
+  "Base64 encode a file via base64(1) with an argv list (no shell; -- ends options).
+   No -w0 (GNU-only): we strip line wrapping (CR/LF) here so macOS/BSD base64 works too."
+  (let ((raw (uiop:run-program (list "base64" "--" (namestring filename))
+                               :output :string)))
+    (remove-if (lambda (c) (member c '(#\Newline #\Return #\Space #\Tab))) raw)))
 
 (defun build-input-files-json (files)
   "Build input_files JSON array from list of filenames"
@@ -1408,6 +1411,8 @@
 (defun read-log-cursor ()
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
   (ignore-errors
+    (when (symlink-path-p (log-cursor-path))
+      (return-from read-log-cursor nil))
     (with-open-file (in (log-cursor-path) :if-does-not-exist nil)
       (when in
         (let ((ts (ignore-errors (parse-integer (string-trim '(#\Space #\Newline #\Return) (or (read-line in nil) ""))))))
@@ -1669,7 +1674,10 @@
 (defun load-languages-cache ()
   "Load languages from cache if valid"
   (let ((cache-path (get-languages-cache-path)))
-    (when (probe-file cache-path)
+    ;; Never read through a symlinked cache (lstat, does not follow);
+    ;; an lstat error other than ENOENT fails closed (no cache read).
+    (when (and (not (handler-case (symlink-path-p cache-path) (error () t)))
+               (probe-file cache-path))
       (handler-case
           (let* ((content (read-file cache-path))
                  (timestamp-str (parse-json-field content "timestamp")))
@@ -1682,13 +1690,15 @@
 
 (defun save-languages-cache (languages-json)
   "Save languages to cache"
-  (let* ((cache-path (get-languages-cache-path))
-         (cache-dir (directory-namestring cache-path)))
-    (ensure-directories-exist cache-path)
-    (let* ((timestamp (get-universal-time))
-           (cache-content (format nil "{\"languages\":~a,\"timestamp\":~a}" languages-json timestamp)))
-      (with-open-file (stream cache-path :direction :output :if-exists :supersede)
-        (write-string cache-content stream)))))
+  ;; Best effort: a cache failure (symlink refused, read-only HOME) must not
+  ;; break our languages command. write-private-file refuses symlinks and
+  ;; writes atomically (O_CREAT|O_EXCL 0600 temp + rename).
+  (ignore-errors
+    (let ((cache-path (get-languages-cache-path)))
+      (ensure-directories-exist cache-path)
+      (let* ((timestamp (get-universal-time))
+             (cache-content (format nil "{\"languages\":~a,\"timestamp\":~a}" languages-json timestamp)))
+        (write-private-file cache-path cache-content)))))
 
 (defun languages-cmd (json-output)
   "List available programming languages"

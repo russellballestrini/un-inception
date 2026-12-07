@@ -710,22 +710,60 @@ function Invoke-Session {
     $result | ConvertTo-Json -Depth 5
 }
 
+# Resolve our home directory: $env:HOME, then $env:USERPROFILE, else $null
+# (callers skip on-disk caching when no home is available).
+function Get-HomeDir {
+    if ($env:HOME) { return $env:HOME }
+    if ($env:USERPROFILE) { return $env:USERPROFILE }
+    return $null
+}
+
+function Test-IsSymlink {
+    param([string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($item.LinkType) { return $true }
+    return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Test-IsUnixHost {
+    return ((Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue) -or
+            (Get-Variable -Name IsMacOS -ValueOnly -ErrorAction SilentlyContinue))
+}
+
 function Get-LanguagesCachePath {
-    $cacheDir = Join-Path $env:HOME ".unsandbox"
-    if (-not (Test-Path $cacheDir)) {
-        New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $homeDir = Get-HomeDir
+    if (-not $homeDir) { return $null }
+    $cacheDir = Join-Path $homeDir ".unsandbox"
+    if (Test-IsSymlink $cacheDir) { return $null }
+    if (-not (Test-Path -LiteralPath $cacheDir)) {
+        try {
+            New-Item -ItemType Directory -Path $cacheDir -Force -ErrorAction Stop | Out-Null
+            if (Test-IsUnixHost) { & chmod 700 -- $cacheDir 2>$null }
+        } catch {
+            return $null
+        }
     }
     return Join-Path $cacheDir "languages.json"
 }
 
 function Get-CachedLanguages {
     $cachePath = Get-LanguagesCachePath
-    if (-not (Test-Path $cachePath)) {
+    if (-not $cachePath) {
+        return $null
+    }
+    if (-not (Test-Path -LiteralPath $cachePath)) {
+        return $null
+    }
+    if (Test-IsSymlink $cachePath) {
         return $null
     }
 
     try {
-        $cacheContent = Get-Content -Raw $cachePath | ConvertFrom-Json
+        $cacheContent = Get-Content -Raw -LiteralPath $cachePath | ConvertFrom-Json
         $currentTime = [int][double]::Parse((Get-Date -UFormat %s))
 
         if ($cacheContent.timestamp -and ($currentTime - $cacheContent.timestamp) -lt $LANGUAGES_CACHE_TTL) {
@@ -741,6 +779,12 @@ function Save-LanguagesCache {
     param($Languages)
 
     $cachePath = Get-LanguagesCachePath
+    if (-not $cachePath) {
+        return
+    }
+    if (Test-IsSymlink $cachePath) {
+        return
+    }
     $timestamp = [int][double]::Parse((Get-Date -UFormat %s))
 
     $cacheData = @{
@@ -748,10 +792,22 @@ function Save-LanguagesCache {
         timestamp = $timestamp
     }
 
+    $tmpPath = Join-Path (Split-Path -Parent $cachePath) (".languages.json." + [guid]::NewGuid().ToString("N") + ".tmp")
     try {
-        $cacheData | ConvertTo-Json -Compress | Set-Content -Path $cachePath
+        $json = $cacheData | ConvertTo-Json -Compress
+        # CreateNew fails if our temp path already exists (no clobbering a planted file)
+        $fs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try {
+            if (Test-IsUnixHost) { & chmod 600 -- $tmpPath 2>$null }
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+            $fs.Write($bytes, 0, $bytes.Length)
+        } finally {
+            $fs.Dispose()
+        }
+        Move-Item -LiteralPath $tmpPath -Destination $cachePath -Force -ErrorAction Stop
     } catch {
         # Silently fail if we can't write cache
+        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
     }
 }
 

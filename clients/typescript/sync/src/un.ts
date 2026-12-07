@@ -339,9 +339,50 @@ interface ApiKeys {
   secretKey: string;
 }
 
+/**
+ * Validate a resource ID before interpolating it into an API path. Rejects
+ * empty, ".", "..", path/query/fragment separators, whitespace and control
+ * characters; returns our URL-encoded segment.
+ */
+function validatePathSegment(value: string | null | undefined, label: string = 'resource ID'): string {
+  if (typeof value !== 'string' || !value || value === '.' || value === '..') {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    const code = value.charCodeAt(i);
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#' || /\s/.test(ch) || code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+    }
+  }
+  return encodeURIComponent(value);
+}
+
+/**
+ * Read a private file as utf8 without following symlinks. Throws when our
+ * path is a symlink or not a regular file, or when it was swapped between
+ * lstat and open (dev/ino mismatch).
+ */
+function readFileNofollow(p: string): string {
+  const st = fs.lstatSync(p);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing to read non-regular file: ${p}`);
+  }
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const fst = fs.fstatSync(fd);
+    if (fst.dev !== st.dev || fst.ino !== st.ino) {
+      throw new Error(`File changed while opening: ${p}`);
+    }
+    return fs.readFileSync(fd, 'utf-8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function loadAccountsCSV(filePath: string, index: number): { pk: string; sk: string } | null {
   try {
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = readFileNofollow(filePath);
     const lines = content.split('\n').filter(l => {
       const t = l.trim();
       return t.length > 0 && !t.startsWith('#');
@@ -746,7 +787,7 @@ function apiRequestText(endpoint: string, method: string, body: string, keys: Ap
 const MAX_ENV_CONTENT_SIZE = 64 * 1024; // 64KB max
 
 async function serviceEnvStatus(serviceId: string, keys: ApiKeys): Promise<void> {
-  const result = await apiRequest(`/services/${serviceId}/env`, "GET", null, keys);
+  const result = await apiRequest(`/services/${validatePathSegment(serviceId)}/env`, "GET", null, keys);
   const hasVault = result.has_vault;
 
   if (!hasVault) {
@@ -773,7 +814,7 @@ async function serviceEnvSet(serviceId: string, envContent: string, keys: ApiKey
     return false;
   }
 
-  const result = await apiRequestText(`/services/${serviceId}/env`, "PUT", envContent, keys);
+  const result = await apiRequestText(`/services/${validatePathSegment(serviceId)}/env`, "PUT", envContent, keys);
 
   if (result.error) {
     console.error(`${RED}Error: ${result.error}${RESET}`);
@@ -788,7 +829,7 @@ async function serviceEnvSet(serviceId: string, envContent: string, keys: ApiKey
 }
 
 async function serviceEnvExport(serviceId: string, keys: ApiKeys): Promise<void> {
-  const result = await apiRequest(`/services/${serviceId}/env/export`, "POST", {}, keys);
+  const result = await apiRequest(`/services/${validatePathSegment(serviceId)}/env/export`, "POST", {}, keys);
   const envContent = result.env || '';
   if (envContent) {
     process.stdout.write(envContent);
@@ -797,7 +838,7 @@ async function serviceEnvExport(serviceId: string, keys: ApiKeys): Promise<void>
 }
 
 async function serviceEnvDelete(serviceId: string, keys: ApiKeys): Promise<void> {
-  await apiRequest(`/services/${serviceId}/env`, "DELETE", null, keys);
+  await apiRequest(`/services/${validatePathSegment(serviceId)}/env`, "DELETE", null, keys);
   console.log(`${GREEN}Environment vault deleted${RESET}`);
 }
 
@@ -810,23 +851,25 @@ function readEnvFile(filepath: string): string {
   }
 }
 
-function getLanguagesCachePath(): string {
-  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
+function getLanguagesCachePath(): string | null {
+  const homeDir = process.env.HOME || process.env.USERPROFILE;
+  if (!homeDir) return null;
   return path.join(homeDir, '.unsandbox', 'languages.json');
 }
 
 function loadLanguagesCache(): string[] | null {
   try {
     const cachePath = getLanguagesCachePath();
-    if (!fs.existsSync(cachePath)) {
+    if (!cachePath) return null;
+    const stat = fs.lstatSync(cachePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       return null;
     }
-    const stat = fs.statSync(cachePath);
     const ageSeconds = (Date.now() - stat.mtimeMs) / 1000;
     if (ageSeconds >= LANGUAGES_CACHE_TTL) {
       return null;
     }
-    const data = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+    const data = JSON.parse(readFileNofollow(cachePath));
     return data.languages || null;
   } catch (e) {
     return null;
@@ -836,12 +879,13 @@ function loadLanguagesCache(): string[] | null {
 function saveLanguagesCache(languages: string[]): void {
   try {
     const cachePath = getLanguagesCachePath();
+    if (!cachePath) return;
     const cacheDir = path.dirname(cachePath);
     if (!fs.existsSync(cacheDir)) {
-      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     }
     const data = { languages: languages, timestamp: Math.floor(Date.now() / 1000) };
-    fs.writeFileSync(cachePath, JSON.stringify(data));
+    writeFileAtomic0600(cachePath, JSON.stringify(data));
   } catch (e) {
     // Cache failures are non-fatal
   }
@@ -991,13 +1035,13 @@ async function cmdSession(args: Args): Promise<void> {
   if (args.snapshot) {
     const payload: any = { hot: args.hot };
     if (args.snapshotName) payload.name = args.snapshotName;
-    const result = await apiRequest(`/sessions/${encodeURIComponent(args.snapshot)}/snapshot`, "POST", payload, keys);
+    const result = await apiRequest(`/sessions/${validatePathSegment(args.snapshot)}/snapshot`, "POST", payload, keys);
     console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
     return;
   }
 
   if (args.kill) {
-    await apiRequest(`/sessions/${args.kill}`, "DELETE", null, keys);
+    await apiRequest(`/sessions/${validatePathSegment(args.kill)}`, "DELETE", null, keys);
     console.log(`${GREEN}Session terminated: ${args.kill}${RESET}`);
     return;
   }
@@ -1060,43 +1104,43 @@ async function cmdService(args: Args): Promise<void> {
   if (args.snapshot) {
     const payload: any = { hot: args.hot };
     if (args.snapshotName) payload.name = args.snapshotName;
-    const result = await apiRequest(`/services/${encodeURIComponent(args.snapshot)}/snapshot`, "POST", payload, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.snapshot)}/snapshot`, "POST", payload, keys);
     console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
     return;
   }
 
   if (args.info) {
-    const result = await apiRequest(`/services/${args.info}`, "GET", null, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.info)}`, "GET", null, keys);
     console.log(JSON.stringify(result, null, 2));
     return;
   }
 
   if (args.logs) {
-    const result = await apiRequest(`/services/${args.logs}/logs`, "GET", null, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.logs)}/logs`, "GET", null, keys);
     console.log(result.logs || "");
     return;
   }
 
   if (args.tail) {
-    const result = await apiRequest(`/services/${args.tail}/logs?lines=9000`, "GET", null, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.tail)}/logs?lines=9000`, "GET", null, keys);
     console.log(result.logs || "");
     return;
   }
 
   if (args.sleep) {
-    await apiRequest(`/services/${args.sleep}/freeze`, "POST", null, keys);
+    await apiRequest(`/services/${validatePathSegment(args.sleep)}/freeze`, "POST", null, keys);
     console.log(`${GREEN}Service frozen: ${args.sleep}${RESET}`);
     return;
   }
 
   if (args.wake) {
-    await apiRequest(`/services/${args.wake}/unfreeze`, "POST", null, keys);
+    await apiRequest(`/services/${validatePathSegment(args.wake)}/unfreeze`, "POST", null, keys);
     console.log(`${GREEN}Service unfreezing: ${args.wake}${RESET}`);
     return;
   }
 
   if (args.destroy) {
-    await apiRequestWithSudo(`/services/${args.destroy}`, "DELETE", null, keys);
+    await apiRequestWithSudo(`/services/${validatePathSegment(args.destroy)}`, "DELETE", null, keys);
     console.log(`${GREEN}Service destroyed: ${args.destroy}${RESET}`);
     return;
   }
@@ -1107,7 +1151,7 @@ async function cmdService(args: Args): Promise<void> {
       process.exit(1);
     }
     const payload = { vcpu: args.vcpu };
-    await apiRequest(`/services/${args.resize}`, "PATCH", payload, keys);
+    await apiRequest(`/services/${validatePathSegment(args.resize)}`, "PATCH", payload, keys);
     console.log(`${GREEN}Service resized to ${args.vcpu} vCPU, ${args.vcpu * 2}GB RAM${RESET}`);
     return;
   }
@@ -1115,7 +1159,7 @@ async function cmdService(args: Args): Promise<void> {
   if (args.setUnfreezeOnDemand) {
     const enabled = args.unfreezeOnDemand === true;
     const payload = { unfreeze_on_demand: enabled };
-    await apiRequest(`/services/${args.setUnfreezeOnDemand}`, "PATCH", payload, keys);
+    await apiRequest(`/services/${validatePathSegment(args.setUnfreezeOnDemand)}`, "PATCH", payload, keys);
     console.log(`${GREEN}Unfreeze on demand ${enabled ? 'enabled' : 'disabled'} for service ${args.setUnfreezeOnDemand}${RESET}`);
     return;
   }
@@ -1123,7 +1167,7 @@ async function cmdService(args: Args): Promise<void> {
   if (args.setShowFreezePage) {
     const enabled = args.showFreezePage === true;
     const payload = { show_freeze_page: enabled };
-    await apiRequest(`/services/${args.setShowFreezePage}`, "PATCH", payload, keys);
+    await apiRequest(`/services/${validatePathSegment(args.setShowFreezePage)}`, "PATCH", payload, keys);
     console.log(`${GREEN}Show freeze page ${enabled ? 'enabled' : 'disabled'} for service ${args.setShowFreezePage}${RESET}`);
     return;
   }
@@ -1154,14 +1198,14 @@ async function cmdService(args: Args): Promise<void> {
         }
       });
     }
-    await apiRequest(`/services/${args.redeploy}/redeploy`, "POST", payload, keys);
+    await apiRequest(`/services/${validatePathSegment(args.redeploy)}/redeploy`, "POST", payload, keys);
     console.log(`${GREEN}Service redeployed: ${args.redeploy}${RESET}`);
     return;
   }
 
   if (args.execute) {
     const payload = { command: args.command_arg };
-    const result = await apiRequest(`/services/${args.execute}/execute`, "POST", payload, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.execute)}/execute`, "POST", payload, keys);
     if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
     if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
     return;
@@ -1170,15 +1214,14 @@ async function cmdService(args: Args): Promise<void> {
   if (args.dumpBootstrap) {
     console.error(`Fetching bootstrap script from ${args.dumpBootstrap}...`);
     const payload = { command: "cat /tmp/bootstrap.sh" };
-    const result = await apiRequest(`/services/${args.dumpBootstrap}/execute`, "POST", payload, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.dumpBootstrap)}/execute`, "POST", payload, keys);
 
     if (result.stdout) {
       const bootstrap = result.stdout;
       if (args.dumpFile) {
         // Write to file
         try {
-          fs.writeFileSync(args.dumpFile, bootstrap);
-          fs.chmodSync(args.dumpFile, 0o755);
+          writeFileAtomic0600(args.dumpFile, bootstrap, 0o700);
           console.log(`Bootstrap saved to ${args.dumpFile}`);
         } catch (e: any) {
           console.error(`${RED}Error: Could not write to ${args.dumpFile}: ${e.message}${RESET}`);
@@ -1451,7 +1494,7 @@ async function cmdImage(args: Args): Promise<void> {
   }
 
   if (args.imageInfo) {
-    const result = await apiRequest(`/images/${args.imageInfo}`, "GET", null, keys);
+    const result = await apiRequest(`/images/${validatePathSegment(args.imageInfo)}`, "GET", null, keys);
     console.log(`${BLUE}Image Details${RESET}`);
     console.log("");
     console.log(`Image ID: ${result.id || 'N/A'}`);
@@ -1462,19 +1505,19 @@ async function cmdImage(args: Args): Promise<void> {
   }
 
   if (args.imageDelete) {
-    await apiRequestWithSudo(`/images/${args.imageDelete}`, "DELETE", null, keys);
+    await apiRequestWithSudo(`/images/${validatePathSegment(args.imageDelete)}`, "DELETE", null, keys);
     console.log(`${GREEN}Image deleted successfully${RESET}`);
     return;
   }
 
   if (args.imageLock) {
-    await apiRequest(`/images/${args.imageLock}/lock`, "POST", {}, keys);
+    await apiRequest(`/images/${validatePathSegment(args.imageLock)}/lock`, "POST", {}, keys);
     console.log(`${GREEN}Image locked successfully${RESET}`);
     return;
   }
 
   if (args.imageUnlock) {
-    await apiRequestWithSudo(`/images/${args.imageUnlock}/unlock`, "POST", {}, keys);
+    await apiRequestWithSudo(`/images/${validatePathSegment(args.imageUnlock)}/unlock`, "POST", {}, keys);
     console.log(`${GREEN}Image unlocked successfully${RESET}`);
     return;
   }
@@ -1498,7 +1541,7 @@ async function cmdImage(args: Args): Promise<void> {
       process.exit(1);
     }
     const payload = { visibility: args.visibilityMode };
-    await apiRequest(`/images/${args.imageVisibility}/visibility`, "POST", payload, keys);
+    await apiRequest(`/images/${validatePathSegment(args.imageVisibility)}/visibility`, "POST", payload, keys);
     console.log(`${GREEN}Image visibility set to ${args.visibilityMode}${RESET}`);
     return;
   }
@@ -1507,7 +1550,7 @@ async function cmdImage(args: Args): Promise<void> {
     const payload: any = {};
     if (args.name) payload.name = args.name;
     if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim()));
-    const result = await apiRequest(`/images/${args.imageSpawn}/spawn`, "POST", payload, keys);
+    const result = await apiRequest(`/images/${validatePathSegment(args.imageSpawn)}/spawn`, "POST", payload, keys);
     console.log(`${GREEN}Service spawned from image${RESET}`);
     console.log(`Service ID: ${result.id || 'N/A'}`);
     return;
@@ -1516,7 +1559,7 @@ async function cmdImage(args: Args): Promise<void> {
   if (args.imageClone) {
     const payload: any = {};
     if (args.name) payload.name = args.name;
-    const result = await apiRequest(`/images/${args.imageClone}/clone`, "POST", payload, keys);
+    const result = await apiRequest(`/images/${validatePathSegment(args.imageClone)}/clone`, "POST", payload, keys);
     console.log(`${GREEN}Image cloned successfully${RESET}`);
     console.log(`Image ID: ${result.id || 'N/A'}`);
     return;
@@ -1533,7 +1576,7 @@ async function cmdImage(args: Args): Promise<void> {
  */
 async function cmdSnapshot(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
-  const seg = (id: string): string => encodeURIComponent(id);
+  const seg = (id: string): string => validatePathSegment(id);
 
   if (args.list) {
     const result = await apiRequest("/snapshots", "GET", null, keys);
@@ -1650,7 +1693,7 @@ function rewriteAccountsCsv(csvPath: string, publicKey: string, newSecret: strin
  * the target, write a fresh temp file (O_EXCL, random suffix) in the same
  * directory, then rename() it into place. The temp file is removed on error.
  */
-function writeFileAtomic0600(targetPath: string, content: string): void {
+function writeFileAtomic0600(targetPath: string, content: string, mode: number = 0o600): void {
   let st: fs.Stats | null = null;
   try {
     st = fs.lstatSync(targetPath);
@@ -1663,8 +1706,8 @@ function writeFileAtomic0600(targetPath: string, content: string): void {
   const tmp = path.join(path.dirname(targetPath),
     `.${path.basename(targetPath)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
-    fs.chmodSync(tmp, 0o600);
+    fs.writeFileSync(tmp, content, { mode, flag: 'wx' });
+    fs.chmodSync(tmp, mode);
     fs.renameSync(tmp, targetPath);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (_) { /* never created or already moved */ }

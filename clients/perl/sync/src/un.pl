@@ -515,13 +515,11 @@ sub get_languages {
     my $home_dir = unsandbox_home_dir();
     my $cache_path = defined $home_dir ? "$home_dir/languages.json" : undef;
 
-    if (defined $cache_path && -e $cache_path) {
-        my $age = time - (stat $cache_path)[9];
-        if ($age < $cache_ttl) {
-            open my $fh, '<', $cache_path;
-            my $content = do { local $/; <$fh> };
-            close $fh;
-            return decode_json($content);
+    if (defined $cache_path) {
+        my $content = read_private_nofollow($cache_path, $cache_ttl);
+        if (defined $content) {
+            my $cached = eval { decode_json($content) };
+            return $cached if ref $cached eq 'ARRAY';
         }
     }
 
@@ -530,10 +528,8 @@ sub get_languages {
 
     my $cache_dir = $home_dir;
     mkdir $cache_dir, 0700 if defined $cache_dir && !-d $cache_dir;
-    if (defined $cache_path && open my $fh, '>', $cache_path) {
-        print $fh encode_json($langs);
-        close $fh;
-    }
+    # Refuses symlinks; O_CREAT|O_EXCL|O_NOFOLLOW 0600 temp + rename
+    write_private_atomic($cache_path, encode_json($langs)) if defined $cache_path;
 
     return $langs;
 }
@@ -1023,6 +1019,33 @@ sub _random_hex {
     return unpack('H*', $bytes);
 }
 
+# O_NOFOLLOW where our platform provides it (0 elsewhere)
+sub _o_nofollow {
+    my $flag = eval { Fcntl::O_NOFOLLOW() };
+    return defined $flag ? $flag : 0;
+}
+
+# Read a private file without following symlinks. Returns undef when our path
+# is missing, a symlink, not a regular file, swapped between lstat and open,
+# or (when $max_age is given) older than $max_age seconds.
+sub read_private_nofollow {
+    my ($path, $max_age) = @_;
+    my @lst = lstat($path);
+    return undef unless @lst;
+    return undef if -l _ || !-f _;
+    return undef if defined $max_age && (time - $lst[9]) >= $max_age;
+    my $fh;
+    sysopen($fh, $path, Fcntl::O_RDONLY() | _o_nofollow()) or return undef;
+    my @fst = stat($fh);
+    unless (@fst && $fst[0] == $lst[0] && $fst[1] == $lst[1]) {
+        close $fh;
+        return undef;
+    }
+    my $content = do { local $/; <$fh> };
+    close $fh;
+    return $content;
+}
+
 # Atomic private write: refuse symlinks (dangling ones too), create a random
 # temp in our target's directory with O_WRONLY|O_CREAT|O_EXCL and mode 0600
 # BEFORE any content is written, flush/close, then rename over our target.
@@ -1039,7 +1062,7 @@ sub write_private_atomic {
     for (1 .. 10) {
         $tmp = "$dir/.$base." . _random_hex() . ".tmp";
         my $old_umask = umask(077);
-        my $ok = sysopen($fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600);
+        my $ok = sysopen($fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL() | _o_nofollow(), 0600);
         my $err = $!;
         umask($old_umask);
         last if $ok;

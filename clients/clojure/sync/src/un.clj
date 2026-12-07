@@ -182,13 +182,25 @@
       (subs filename dot-pos)
       "")))
 
-(defn escape-json [s]
-  (-> s
-      (str/replace "\\" "\\\\")
-      (str/replace "\"" "\\\"")
-      (str/replace "\n" "\\n")
-      (str/replace "\r" "\\r")
-      (str/replace "\t" "\\t")))
+(defn escape-json
+  "Escape s for a JSON string literal: quotes, backslash, \\b \\f \\n \\r \\t,
+  and every other control char < 0x20 as \\u00XX (RFC 8259)."
+  [s]
+  (let [s (str s)
+        sb (StringBuilder. (count s))]
+    (doseq [c s]
+      (case c
+        \\ (.append sb "\\\\")
+        \" (.append sb "\\\"")
+        \newline (.append sb "\\n")
+        \return (.append sb "\\r")
+        \tab (.append sb "\\t")
+        \backspace (.append sb "\\b")
+        \formfeed (.append sb "\\f")
+        (if (< (int c) 0x20)
+          (.append sb (format "\\u%04x" (int c)))
+          (.append sb c))))
+    (.toString sb)))
 
 (defn unescape-json [s]
   (-> s
@@ -1003,11 +1015,24 @@
   (let [^java.nio.file.Path path (.toAbsolutePath path)]
     (when (java.nio.file.Files/isSymbolicLink path)
       (throw (java.io.IOException. (str "Refusing to follow symlink: " path))))
-    (let [tmp (java.nio.file.Files/createTempFile (.getParent path) (str "." (.getFileName path) ".") ".tmp"
-                (into-array java.nio.file.attribute.FileAttribute
-                            [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))]
+    (let [prefix (str "." (.getFileName path) ".")
+          ;; [tmp posix?]: 0600 at creation on POSIX; on a filesystem without
+          ;; POSIX attributes (e.g. Windows) fall back to File owner-only bits.
+          [tmp posix?] (try
+                         [(java.nio.file.Files/createTempFile (.getParent path) prefix ".tmp"
+                            (into-array java.nio.file.attribute.FileAttribute
+                                        [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))
+                          true]
+                         (catch UnsupportedOperationException _
+                           [(java.nio.file.Files/createTempFile (.getParent path) prefix ".tmp"
+                              (make-array java.nio.file.attribute.FileAttribute 0))
+                            false]))]
       (try
-        (java.nio.file.Files/setPosixFilePermissions tmp owner-only-file)
+        (if posix?
+          (java.nio.file.Files/setPosixFilePermissions tmp owner-only-file)
+          (let [f (.toFile tmp)]
+            (.setReadable f false false) (.setReadable f true true)
+            (.setWritable f false false) (.setWritable f true true)))
         (java.nio.file.Files/write tmp (.getBytes content "UTF-8") (make-array java.nio.file.OpenOption 0))
         (java.nio.file.Files/move tmp path
           (into-array java.nio.file.CopyOption
@@ -1162,7 +1187,10 @@
 
 (defn load-languages-cache []
   (let [cache-path (get-languages-cache-path)]
-    (when (and cache-path (.exists (io/file cache-path)))
+    ;; Never read through a symlinked cache (dangling ones included)
+    (when (and cache-path
+               (not (java.nio.file.Files/isSymbolicLink (.toPath (io/file cache-path))))
+               (.exists (io/file cache-path)))
       (try
         (let [content (slurp cache-path)
               timestamp (extract-field "timestamp" content)]
@@ -1173,13 +1201,18 @@
                 content))))
         (catch Exception _ nil)))))
 
-(defn save-languages-cache [languages-json]
+(defn save-languages-cache
+  "Best effort: refuses a symlinked cache and writes atomically (0600 temp +
+  rename) via write-owner-only. A cache failure never breaks our command."
+  [languages-json]
   (when-let [cache-path (get-languages-cache-path)]
-    (let [cache-dir (.getParent (io/file cache-path))]
-      (.mkdirs (io/file cache-dir))
-      (let [timestamp (quot (System/currentTimeMillis) 1000)
-            cache-content (str "{\"languages\":" languages-json ",\"timestamp\":" timestamp "}")]
-        (spit cache-path cache-content)))))
+    (try
+      (let [cache-dir (.getParent (io/file cache-path))]
+        (.mkdirs (io/file cache-dir))
+        (let [timestamp (quot (System/currentTimeMillis) 1000)
+              cache-content (str "{\"languages\":" languages-json ",\"timestamp\":" timestamp "}")]
+          (write-owner-only (.toPath (io/file cache-path)) cache-content)))
+      (catch Exception _ nil))))
 
 (defn languages-command [json-output?]
   (let [api-key (get-api-key)
@@ -1494,7 +1527,10 @@
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
   []
   (try
-    (let [ts (Long/parseLong (str/trim (slurp (log-cursor-file))))]
+    (let [f (log-cursor-file)
+          _ (when (java.nio.file.Files/isSymbolicLink (.toPath f))
+              (throw (java.io.IOException. "Refusing to read symlinked paas_log_cursor")))
+          ts (Long/parseLong (str/trim (slurp f)))]
       (when (pos? ts) (str (max 5 (- (unix-now) ts)) "s")))
     (catch Exception _ nil)))
 

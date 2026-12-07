@@ -286,7 +286,7 @@ class Un
 
         if (args.SessionKill != null)
         {
-            ApiRequest($"/sessions/{args.SessionKill}", "DELETE", null, publicKey, secretKey);
+            ApiRequest($"/sessions/{Un.Seg(args.SessionKill)}", "DELETE", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Session terminated: {args.SessionKill}{RESET}");
             return;
         }
@@ -472,8 +472,30 @@ class Un
         return Environment.OSVersion.Platform == PlatformID.Unix || Environment.OSVersion.Platform == PlatformID.MacOSX;
     }
 
+    // Validate one resource ID before it is interpolated into an API path. Rejects
+    // empty, "." / "..", separators ("/" "\\"), "?" / "#" and control/whitespace, so an
+    // ID can never retarget our request at another endpoint.
+    internal static string Seg(string id)
+    {
+        if (string.IsNullOrEmpty(id) || id == "." || id == "..")
+            throw new ArgumentException($"Invalid resource ID: '{id}'");
+        foreach (char c in id)
+        {
+            if (c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || char.IsControl(c) || char.IsWhiteSpace(c))
+                throw new ArgumentException($"Invalid resource ID: '{id}'");
+        }
+        return id;
+    }
+
+    // Read a file, refusing it when our path itself is a symlink.
+    internal static string ReadPrivateFile(string path)
+    {
+        if (IsSymlink(path)) throw new IOException($"refusing to read through symlink: {path}");
+        return File.ReadAllText(path);
+    }
+
     // True when path itself is a symlink (dangling ones included); never follows it.
-    static bool IsSymlink(string path)
+    internal static bool IsSymlink(string path)
     {
         if (IsUnixLike())
         {
@@ -495,7 +517,13 @@ class Un
     // random temp name in our target's directory with CreateNew (O_EXCL) under
     // umask 077, write + flush to disk, then rename over our target. Our temp is
     // removed on any failure, so a crash never leaves a half-written file behind.
-    static void WritePrivateFile(string path, string content)
+    internal static void WritePrivateFile(string path, string content)
+    {
+        WritePrivateFile(path, content, "600");
+    }
+
+    // Same as above with an explicit octal mode (e.g. "700" for scripts).
+    internal static void WritePrivateFile(string path, string content, string octalMode)
     {
         string full = Path.GetFullPath(path);
         if (IsSymlink(full)) throw new IOException($"refusing to write through symlink: {full}");
@@ -520,7 +548,7 @@ class Un
             }
             if (unix)
             {
-                chmod(tmp, Convert.ToUInt32("600", 8));
+                chmod(tmp, Convert.ToUInt32(octalMode, 8));
                 if (rename(tmp, full) != 0) throw new IOException($"rename failed for {full}");
             }
             else if (File.Exists(full))
@@ -637,12 +665,17 @@ class Un
         Dictionary<string, object> data;
         if (args.KeyOtp != null)
         {
+            if (IsSymlink(challengeFile))
+            {
+                Console.Error.WriteLine($"Error: refusing to read through symlink: {challengeFile}");
+                Environment.Exit(2);
+            }
             if (!File.Exists(challengeFile))
             {
                 Console.Error.WriteLine("Error: no rotation in progress; run: un key --rotate");
                 Environment.Exit(2);
             }
-            string challenge = File.ReadAllText(challengeFile).Trim();
+            string challenge = ReadPrivateFile(challengeFile).Trim();
             (status, data) = RotatePost(publicKey, secretKey, args.KeyOtp.Trim(), challenge);
             // Keep our challenge on 400/401/403/429/5xx/0 so a mistyped OTP or a
             // rate limit can be retried; drop it once consumed or gone.
@@ -836,35 +869,35 @@ class Un
 
         if (args.SnapshotInfo != null)
         {
-            var result = ApiRequest($"/snapshots/{args.SnapshotInfo}", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/snapshots/{Un.Seg(args.SnapshotInfo)}", "GET", null, publicKey, secretKey);
             Console.WriteLine(ToJson(result));
             return;
         }
 
         if (args.SnapshotDelete != null)
         {
-            ApiRequestWithSudo($"/snapshots/{args.SnapshotDelete}", "DELETE", null, publicKey, secretKey);
+            ApiRequestWithSudo($"/snapshots/{Un.Seg(args.SnapshotDelete)}", "DELETE", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Snapshot deleted: {args.SnapshotDelete}{RESET}");
             return;
         }
 
         if (args.SnapshotLock != null)
         {
-            ApiRequest($"/snapshots/{args.SnapshotLock}/lock", "POST", null, publicKey, secretKey);
+            ApiRequest($"/snapshots/{Un.Seg(args.SnapshotLock)}/lock", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Snapshot locked: {args.SnapshotLock}{RESET}");
             return;
         }
 
         if (args.SnapshotUnlock != null)
         {
-            ApiRequestWithSudo($"/snapshots/{args.SnapshotUnlock}/unlock", "POST", null, publicKey, secretKey);
+            ApiRequestWithSudo($"/snapshots/{Un.Seg(args.SnapshotUnlock)}/unlock", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Snapshot unlocked: {args.SnapshotUnlock}{RESET}");
             return;
         }
 
         if (args.SnapshotRestore != null)
         {
-            var result = ApiRequest($"/snapshots/{args.SnapshotRestore}/restore", "POST", null, publicKey, secretKey);
+            var result = ApiRequest($"/snapshots/{Un.Seg(args.SnapshotRestore)}/restore", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Restored from snapshot: {IdFrom(result)}{RESET}");
             return;
         }
@@ -878,7 +911,7 @@ class Un
             if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
             if (args.Network != null) payload["network"] = args.Network;
 
-            var result = ApiRequest($"/snapshots/{args.SnapshotClone}/clone", "POST", payload, publicKey, secretKey);
+            var result = ApiRequest($"/snapshots/{Un.Seg(args.SnapshotClone)}/clone", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Cloned to {cloneType}: {IdFrom(result)}{RESET}");
             return;
         }
@@ -913,28 +946,28 @@ class Un
 
         if (args.ImageInfo != null)
         {
-            var result = ApiRequest($"/images/{args.ImageInfo}", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/images/{Un.Seg(args.ImageInfo)}", "GET", null, publicKey, secretKey);
             Console.WriteLine(ToJson(result));
             return;
         }
 
         if (args.ImageDelete != null)
         {
-            ApiRequestWithSudo($"/images/{args.ImageDelete}", "DELETE", null, publicKey, secretKey);
+            ApiRequestWithSudo($"/images/{Un.Seg(args.ImageDelete)}", "DELETE", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image deleted: {args.ImageDelete}{RESET}");
             return;
         }
 
         if (args.ImageLock != null)
         {
-            ApiRequest($"/images/{args.ImageLock}/lock", "POST", null, publicKey, secretKey);
+            ApiRequest($"/images/{Un.Seg(args.ImageLock)}/lock", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image locked: {args.ImageLock}{RESET}");
             return;
         }
 
         if (args.ImageUnlock != null)
         {
-            ApiRequestWithSudo($"/images/{args.ImageUnlock}/unlock", "POST", null, publicKey, secretKey);
+            ApiRequestWithSudo($"/images/{Un.Seg(args.ImageUnlock)}/unlock", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image unlocked: {args.ImageUnlock}{RESET}");
             return;
         }
@@ -966,7 +999,7 @@ class Un
                 Environment.Exit(1);
             }
             var payload = new Dictionary<string, object> { ["visibility"] = args.ImageVisibilityMode };
-            ApiRequest($"/images/{args.ImageVisibility}/visibility", "POST", payload, publicKey, secretKey);
+            ApiRequest($"/images/{Un.Seg(args.ImageVisibility)}/visibility", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image visibility set to {args.ImageVisibilityMode}: {args.ImageVisibility}{RESET}");
             return;
         }
@@ -978,7 +1011,7 @@ class Un
             if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
             if (args.Network != null) payload["network"] = args.Network;
 
-            var result = ApiRequest($"/images/{args.ImageSpawn}/spawn", "POST", payload, publicKey, secretKey);
+            var result = ApiRequest($"/images/{Un.Seg(args.ImageSpawn)}/spawn", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service spawned: {IdFrom(result)}{RESET}");
             string url = FieldOf(result, "url");
             if (url.Length > 0) Console.WriteLine($"URL: {url}");
@@ -990,7 +1023,7 @@ class Un
             var payload = new Dictionary<string, object>();
             if (args.ServiceName != null) payload["name"] = args.ServiceName;
 
-            var result = ApiRequest($"/images/{args.ImageClone}/clone", "POST", payload, publicKey, secretKey);
+            var result = ApiRequest($"/images/{Un.Seg(args.ImageClone)}/clone", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image cloned: {IdFrom(result)}{RESET}");
             return;
         }
@@ -1039,35 +1072,35 @@ class Un
 
         if (args.ServiceInfo != null)
         {
-            var result = ApiRequest($"/services/{args.ServiceInfo}", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceInfo)}", "GET", null, publicKey, secretKey);
             Console.WriteLine(ToJson(result));
             return;
         }
 
         if (args.ServiceLogs != null)
         {
-            var result = ApiRequest($"/services/{args.ServiceLogs}/logs", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceLogs)}/logs", "GET", null, publicKey, secretKey);
             Console.WriteLine(result.ContainsKey("logs") ? result["logs"] : "");
             return;
         }
 
         if (args.ServiceTail != null)
         {
-            var result = ApiRequest($"/services/{args.ServiceTail}/logs?lines=9000", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceTail)}/logs?lines=9000", "GET", null, publicKey, secretKey);
             Console.WriteLine(result.ContainsKey("logs") ? result["logs"] : "");
             return;
         }
 
         if (args.ServiceSleep != null)
         {
-            ApiRequest($"/services/{args.ServiceSleep}/freeze", "POST", null, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(args.ServiceSleep)}/freeze", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service frozen: {args.ServiceSleep}{RESET}");
             return;
         }
 
         if (args.ServiceWake != null)
         {
-            ApiRequest($"/services/{args.ServiceWake}/unfreeze", "POST", null, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(args.ServiceWake)}/unfreeze", "POST", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service unfreezing: {args.ServiceWake}{RESET}");
             return;
         }
@@ -1078,7 +1111,7 @@ class Un
             {
                 ["unfreeze_on_demand"] = args.ServiceUnfreezeOnDemandEnabled
             };
-            ApiRequest($"/services/{args.ServiceUnfreezeOnDemand}", "PATCH", payload, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(args.ServiceUnfreezeOnDemand)}", "PATCH", payload, publicKey, secretKey);
             string status = args.ServiceUnfreezeOnDemandEnabled ? "enabled" : "disabled";
             Console.WriteLine($"{GREEN}Unfreeze-on-demand {status} for service: {args.ServiceUnfreezeOnDemand}{RESET}");
             return;
@@ -1090,7 +1123,7 @@ class Un
             {
                 ["show_freeze_page"] = args.ServiceShowFreezePageEnabled
             };
-            ApiRequest($"/services/{args.ServiceShowFreezePage}", "PATCH", payload, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(args.ServiceShowFreezePage)}", "PATCH", payload, publicKey, secretKey);
             string status = args.ServiceShowFreezePageEnabled ? "enabled" : "disabled";
             Console.WriteLine($"{GREEN}Show-freeze-page {status} for service: {args.ServiceShowFreezePage}{RESET}");
             return;
@@ -1098,7 +1131,7 @@ class Un
 
         if (args.ServiceDestroy != null)
         {
-            ApiRequestWithSudo($"/services/{args.ServiceDestroy}", "DELETE", null, publicKey, secretKey);
+            ApiRequestWithSudo($"/services/{Un.Seg(args.ServiceDestroy)}", "DELETE", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service destroyed: {args.ServiceDestroy}{RESET}");
             return;
         }
@@ -1124,7 +1157,7 @@ class Un
                 }
                 payload["input_files"] = inputFiles;
             }
-            ApiRequest($"/services/{args.ServiceRedeploy}/redeploy", "POST", payload.Count > 0 ? payload : null, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(args.ServiceRedeploy)}/redeploy", "POST", payload.Count > 0 ? payload : null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service redeployed: {args.ServiceRedeploy}{RESET}");
             return;
         }
@@ -1135,7 +1168,7 @@ class Un
             {
                 ["command"] = args.ServiceCommand
             };
-            var result = ApiRequest($"/services/{args.ServiceExecute}/execute", "POST", payload, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceExecute)}/execute", "POST", payload, publicKey, secretKey);
             if (result.ContainsKey("stdout") && !string.IsNullOrEmpty((string)result["stdout"]))
             {
                 Console.Write($"{BLUE}{result["stdout"]}{RESET}");
@@ -1154,7 +1187,7 @@ class Un
             {
                 ["command"] = "cat /tmp/bootstrap.sh"
             };
-            var result = ApiRequest($"/services/{args.ServiceDumpBootstrap}/execute", "POST", payload, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceDumpBootstrap)}/execute", "POST", payload, publicKey, secretKey);
 
             var bootstrap = result.ContainsKey("stdout") ? (string)result["stdout"] : null;
             if (!string.IsNullOrEmpty(bootstrap))
@@ -1163,7 +1196,7 @@ class Un
                 {
                     try
                     {
-                        File.WriteAllText(args.ServiceDumpFile, bootstrap);
+                        WritePrivateFile(args.ServiceDumpFile, bootstrap, "700");
                         Console.WriteLine($"Bootstrap saved to {args.ServiceDumpFile}");
                     }
                     catch (Exception e)
@@ -1617,7 +1650,7 @@ class Un
 
     static Dictionary<string, object> ServiceEnvStatus(string serviceId, string publicKey, string secretKey)
     {
-        return ApiRequest($"/services/{serviceId}/env", "GET", null, publicKey, secretKey);
+        return ApiRequest($"/services/{Un.Seg(serviceId)}/env", "GET", null, publicKey, secretKey);
     }
 
     static bool ServiceEnvSet(string serviceId, string envContent, string publicKey, string secretKey)
@@ -1631,7 +1664,7 @@ class Un
 
         try
         {
-            ApiRequestText($"/services/{serviceId}/env", "PUT", envContent, publicKey, secretKey);
+            ApiRequestText($"/services/{Un.Seg(serviceId)}/env", "PUT", envContent, publicKey, secretKey);
             return true;
         }
         catch
@@ -1642,14 +1675,14 @@ class Un
 
     static Dictionary<string, object> ServiceEnvExport(string serviceId, string publicKey, string secretKey)
     {
-        return ApiRequest($"/services/{serviceId}/env/export", "POST", null, publicKey, secretKey);
+        return ApiRequest($"/services/{Un.Seg(serviceId)}/env/export", "POST", null, publicKey, secretKey);
     }
 
     static bool ServiceEnvDelete(string serviceId, string publicKey, string secretKey)
     {
         try
         {
-            ApiRequest($"/services/{serviceId}/env", "DELETE", null, publicKey, secretKey);
+            ApiRequest($"/services/{Un.Seg(serviceId)}/env", "DELETE", null, publicKey, secretKey);
             return true;
         }
         catch
@@ -1817,7 +1850,7 @@ class Un
         return JsonEscape(obj.ToString());
     }
 
-    static string JsonEscape(string s)
+    internal static string JsonEscape(string s)
     {
         var sb = new StringBuilder("\"");
         foreach (char c in s)
@@ -1829,7 +1862,12 @@ class Un
                 case '\n': sb.Append("\\n"); break;
                 case '\r': sb.Append("\\r"); break;
                 case '\t': sb.Append("\\t"); break;
-                default: sb.Append(c); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                default:
+                    if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
             }
         }
         sb.Append("\"");
@@ -2192,7 +2230,7 @@ class Un
 
         try
         {
-            string content = File.ReadAllText(cachePath);
+            string content = Un.ReadPrivateFile(cachePath);
             double mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(cachePath)).ToUnixTimeSeconds();
             double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if (now - mtime < 3600)
@@ -2214,6 +2252,7 @@ class Un
             if (cachePath == null) return;
             string cacheDir = Path.GetDirectoryName(cachePath);
             if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir);
+            if (Un.IsSymlink(cachePath)) return;
 
             long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             var sb = new StringBuilder();
@@ -2221,10 +2260,10 @@ class Un
             for (int i = 0; i < languages.Count; i++)
             {
                 if (i > 0) sb.Append(",");
-                sb.Append("\"").Append(languages[i]).Append("\"");
+                sb.Append(Un.JsonEscape(languages[i]));
             }
             sb.Append("],\"timestamp\":").Append(timestamp).Append("}");
-            File.WriteAllText(cachePath, sb.ToString());
+            Un.WritePrivateFile(cachePath, sb.ToString());
         }
         catch { }
     }
@@ -2776,7 +2815,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/jobs/{jobId}/wait", "GET", null, pk, sk);
+            var result = ApiCall($"/jobs/{Un.Seg(jobId)}/wait", "GET", null, pk, sk);
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -2795,7 +2834,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/jobs/{jobId}", "GET", null, pk, sk);
+            var result = ApiCall($"/jobs/{Un.Seg(jobId)}", "GET", null, pk, sk);
             return new JobInfo
             {
                 Id = GetString(result, "id"),
@@ -2810,7 +2849,7 @@ public static class Unsandbox
     public static bool CancelJob(string jobId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/jobs/{jobId}/cancel", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/jobs/{Un.Seg(jobId)}/cancel", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2848,7 +2887,7 @@ public static class Unsandbox
 
         try
         {
-            string content = File.ReadAllText(cachePath);
+            string content = Un.ReadPrivateFile(cachePath);
             double mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(cachePath)).ToUnixTimeSeconds();
             double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if (now - mtime < LANGUAGES_CACHE_TTL)
@@ -2870,6 +2909,7 @@ public static class Unsandbox
             if (cachePath == null) return;
             string cacheDir = Path.GetDirectoryName(cachePath);
             if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir);
+            if (Un.IsSymlink(cachePath)) return;
 
             long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             var sb = new StringBuilder();
@@ -2877,10 +2917,10 @@ public static class Unsandbox
             for (int i = 0; i < languages.Count; i++)
             {
                 if (i > 0) sb.Append(",");
-                sb.Append("\"").Append(languages[i]).Append("\"");
+                sb.Append(Un.JsonEscape(languages[i]));
             }
             sb.Append("],\"timestamp\":").Append(timestamp).Append("}");
-            File.WriteAllText(cachePath, sb.ToString());
+            Un.WritePrivateFile(cachePath, sb.ToString());
         }
         catch { }
     }
@@ -2940,7 +2980,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/sessions/{sessionId}", "GET", null, pk, sk);
+            var result = ApiCall($"/sessions/{Un.Seg(sessionId)}", "GET", null, pk, sk);
             return new SessionInfo { Id = GetString(result, "id"), Status = GetString(result, "status") };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -2963,21 +3003,21 @@ public static class Unsandbox
     public static bool SessionDestroy(string sessionId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{sessionId}", "DELETE", null, pk, sk); return true; }
+        try { ApiCall($"/sessions/{Un.Seg(sessionId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool SessionFreeze(string sessionId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{sessionId}/freeze", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/sessions/{Un.Seg(sessionId)}/freeze", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool SessionUnfreeze(string sessionId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{sessionId}/unfreeze", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/sessions/{Un.Seg(sessionId)}/unfreeze", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2985,14 +3025,14 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
-        try { ApiCall($"/sessions/{sessionId}/boost", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/sessions/{Un.Seg(sessionId)}/boost", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool SessionUnboost(string sessionId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{sessionId}/unboost", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/sessions/{Un.Seg(sessionId)}/unboost", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3002,7 +3042,7 @@ public static class Unsandbox
         var payload = new Dictionary<string, object> { ["command"] = command };
         try
         {
-            var result = ApiCall($"/sessions/{sessionId}/execute", "POST", payload, pk, sk);
+            var result = ApiCall($"/sessions/{Un.Seg(sessionId)}/execute", "POST", payload, pk, sk);
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -3036,7 +3076,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/services/{serviceId}", "GET", null, pk, sk);
+            var result = ApiCall($"/services/{Un.Seg(serviceId)}", "GET", null, pk, sk);
             return new ServiceInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Status = GetString(result, "status") };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3068,35 +3108,35 @@ public static class Unsandbox
     public static bool ServiceDestroy(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}", "DELETE", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ServiceFreeze(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}/freeze", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/freeze", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ServiceUnfreeze(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}/unfreeze", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/unfreeze", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ServiceLock(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}/lock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/lock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ServiceUnlock(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3104,7 +3144,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["unfreeze_on_demand"] = enabled };
-        try { ApiCall($"/services/{serviceId}", "PATCH", payload, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3118,16 +3158,16 @@ public static class Unsandbox
             if (bootstrap != null) payload["bootstrap"] = bootstrap;
             if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         }
-        try { ApiCall($"/services/{serviceId}/redeploy", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/redeploy", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static string ServiceLogs(string serviceId, bool allLogs = false, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var endpoint = allLogs ? $"/services/{serviceId}/logs?lines=9000" : $"/services/{serviceId}/logs";
         try
         {
+            var endpoint = allLogs ? $"/services/{Un.Seg(serviceId)}/logs?lines=9000" : $"/services/{Un.Seg(serviceId)}/logs";
             var result = ApiCall(endpoint, "GET", null, pk, sk);
             return GetString(result, "logs");
         }
@@ -3140,7 +3180,7 @@ public static class Unsandbox
         var payload = new Dictionary<string, object> { ["command"] = command };
         try
         {
-            var result = ApiCall($"/services/{serviceId}/execute", "POST", payload, pk, sk);
+            var result = ApiCall($"/services/{Un.Seg(serviceId)}/execute", "POST", payload, pk, sk);
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -3157,7 +3197,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/services/{serviceId}/env", "GET", null, pk, sk);
+            var result = ApiCall($"/services/{Un.Seg(serviceId)}/env", "GET", null, pk, sk);
             return GetString(result, "content");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3166,14 +3206,14 @@ public static class Unsandbox
     public static bool ServiceEnvSet(string serviceId, string envContent, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCallText($"/services/{serviceId}/env", "PUT", envContent, pk, sk); return true; }
+        try { ApiCallText($"/services/{Un.Seg(serviceId)}/env", "PUT", envContent, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ServiceEnvDelete(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{serviceId}/env", "DELETE", null, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/env", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3182,7 +3222,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/services/{serviceId}/env/export", "POST", null, pk, sk);
+            var result = ApiCall($"/services/{Un.Seg(serviceId)}/env/export", "POST", null, pk, sk);
             return GetString(result, "content");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3192,7 +3232,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
-        try { ApiCall($"/services/{serviceId}/resize", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/services/{Un.Seg(serviceId)}/resize", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3218,7 +3258,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/snapshots/{snapshotId}", "GET", null, pk, sk);
+            var result = ApiCall($"/snapshots/{Un.Seg(snapshotId)}", "GET", null, pk, sk);
             return new SnapshotInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Type = GetString(result, "source_type") };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3232,7 +3272,7 @@ public static class Unsandbox
         if (hot) payload["hot"] = true;
         try
         {
-            var result = ApiCall($"/sessions/{sessionId}/snapshot", "POST", payload, pk, sk);
+            var result = ApiCall($"/sessions/{Un.Seg(sessionId)}/snapshot", "POST", payload, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3246,7 +3286,7 @@ public static class Unsandbox
         if (hot) payload["hot"] = true;
         try
         {
-            var result = ApiCall($"/services/{serviceId}/snapshot", "POST", payload, pk, sk);
+            var result = ApiCall($"/services/{Un.Seg(serviceId)}/snapshot", "POST", payload, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3257,7 +3297,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/snapshots/{snapshotId}/restore", "POST", null, pk, sk);
+            var result = ApiCall($"/snapshots/{Un.Seg(snapshotId)}/restore", "POST", null, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3266,21 +3306,21 @@ public static class Unsandbox
     public static bool SnapshotDelete(string snapshotId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{snapshotId}", "DELETE", null, pk, sk); return true; }
+        try { ApiCall($"/snapshots/{Un.Seg(snapshotId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool SnapshotLock(string snapshotId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{snapshotId}/lock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/snapshots/{Un.Seg(snapshotId)}/lock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool SnapshotUnlock(string snapshotId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{snapshotId}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/snapshots/{Un.Seg(snapshotId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3298,7 +3338,7 @@ public static class Unsandbox
         if (shell != null) payload["shell"] = shell;
         try
         {
-            var result = ApiCall($"/snapshots/{snapshotId}/clone", "POST", payload, pk, sk);
+            var result = ApiCall($"/snapshots/{Un.Seg(snapshotId)}/clone", "POST", payload, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3327,7 +3367,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/images/{imageId}", "GET", null, pk, sk);
+            var result = ApiCall($"/images/{Un.Seg(imageId)}", "GET", null, pk, sk);
             return new ImageInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Visibility = GetString(result, "visibility") };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3350,21 +3390,21 @@ public static class Unsandbox
     public static bool ImageDelete(string imageId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{imageId}", "DELETE", null, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageLock(string imageId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{imageId}/lock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/lock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageUnlock(string imageId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{imageId}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3372,7 +3412,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["visibility"] = visibility };
-        try { ApiCall($"/images/{imageId}/visibility", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/visibility", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3380,7 +3420,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/grant", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/grant", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3388,7 +3428,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/revoke", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/revoke", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3397,7 +3437,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/images/{imageId}/trusted", "GET", null, pk, sk);
+            var result = ApiCall($"/images/{Un.Seg(imageId)}/trusted", "GET", null, pk, sk);
             if (result.ContainsKey("trusted_keys") && result["trusted_keys"] is List<object> keys)
                 return keys.ConvertAll(x => x.ToString());
             return new List<string>();
@@ -3409,7 +3449,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["to_api_key"] = toApiKey };
-        try { ApiCall($"/images/{imageId}/transfer", "POST", payload, pk, sk); return true; }
+        try { ApiCall($"/images/{Un.Seg(imageId)}/transfer", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3428,7 +3468,7 @@ public static class Unsandbox
         if (networkMode != null) payload["network"] = networkMode;
         try
         {
-            var result = ApiCall($"/images/{imageId}/spawn", "POST", payload, pk, sk);
+            var result = ApiCall($"/images/{Un.Seg(imageId)}/spawn", "POST", payload, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3442,7 +3482,7 @@ public static class Unsandbox
         if (description != null) payload["description"] = description;
         try
         {
-            var result = ApiCall($"/images/{imageId}/clone", "POST", payload, pk, sk);
+            var result = ApiCall($"/images/{Un.Seg(imageId)}/clone", "POST", payload, pk, sk);
             return GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }

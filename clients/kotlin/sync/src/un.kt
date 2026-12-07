@@ -437,7 +437,7 @@ fun cmdSession(args: Args) {
     }
 
     if (args.sessionKill != null) {
-        apiRequest("/sessions/${args.sessionKill}", "DELETE", null, publicKey, secretKey)
+        apiRequest("/sessions/${pathSeg(args.sessionKill)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
         return
     }
@@ -510,37 +510,37 @@ fun cmdService(args: Args) {
     }
 
     if (args.serviceInfo != null) {
-        val result = apiRequest("/services/${args.serviceInfo}", "GET", null, publicKey, secretKey)
+        val result = apiRequest("/services/${pathSeg(args.serviceInfo)}", "GET", null, publicKey, secretKey)
         println(toJson(result))
         return
     }
 
     if (args.serviceLogs != null) {
-        val result = apiRequest("/services/${args.serviceLogs}/logs", "GET", null, publicKey, secretKey)
+        val result = apiRequest("/services/${pathSeg(args.serviceLogs)}/logs", "GET", null, publicKey, secretKey)
         println(result["logs"] ?: "")
         return
     }
 
     if (args.serviceTail != null) {
-        val result = apiRequest("/services/${args.serviceTail}/logs?lines=9000", "GET", null, publicKey, secretKey)
+        val result = apiRequest("/services/${pathSeg(args.serviceTail)}/logs?lines=9000", "GET", null, publicKey, secretKey)
         println(result["logs"] ?: "")
         return
     }
 
     if (args.serviceSleep != null) {
-        apiRequest("/services/${args.serviceSleep}/freeze", "POST", null, publicKey, secretKey)
+        apiRequest("/services/${pathSeg(args.serviceSleep)}/freeze", "POST", null, publicKey, secretKey)
         println("${GREEN}Service frozen: ${args.serviceSleep}${RESET}")
         return
     }
 
     if (args.serviceWake != null) {
-        apiRequest("/services/${args.serviceWake}/unfreeze", "POST", null, publicKey, secretKey)
+        apiRequest("/services/${pathSeg(args.serviceWake)}/unfreeze", "POST", null, publicKey, secretKey)
         println("${GREEN}Service unfreezing: ${args.serviceWake}${RESET}")
         return
     }
 
     if (args.serviceDestroy != null) {
-        apiRequestDestructive("/services/${args.serviceDestroy}", "DELETE", null, publicKey, secretKey)
+        apiRequestDestructive("/services/${pathSeg(args.serviceDestroy)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Service destroyed: ${args.serviceDestroy}${RESET}")
         return
     }
@@ -551,7 +551,7 @@ fun cmdService(args: Args) {
             exitProcess(1)
         }
         val payload = mapOf("vcpu" to args.vcpu)
-        apiRequestPatch("/services/${args.serviceResize}", payload, publicKey, secretKey)
+        apiRequestPatch("/services/${pathSeg(args.serviceResize)}", payload, publicKey, secretKey)
         val ram = args.vcpu * 2
         println("${GREEN}Service resized to ${args.vcpu} vCPU, ${ram} GB RAM${RESET}")
         return
@@ -563,7 +563,7 @@ fun cmdService(args: Args) {
             exitProcess(1)
         }
         val payload = mapOf("unfreeze_on_demand" to args.serviceUnfreezeOnDemandValue!!)
-        apiRequestPatch("/services/${args.serviceUnfreezeOnDemand}", payload, publicKey, secretKey)
+        apiRequestPatch("/services/${pathSeg(args.serviceUnfreezeOnDemand)}", payload, publicKey, secretKey)
         println("${GREEN}Service unfreeze_on_demand set to ${args.serviceUnfreezeOnDemandValue}: ${args.serviceUnfreezeOnDemand}${RESET}")
         return
     }
@@ -574,14 +574,14 @@ fun cmdService(args: Args) {
             exitProcess(1)
         }
         val payload = mapOf("show_freeze_page" to args.serviceshowFreezePageValue!!)
-        apiRequestPatch("/services/${args.serviceShowFreezePage}", payload, publicKey, secretKey)
+        apiRequestPatch("/services/${pathSeg(args.serviceShowFreezePage)}", payload, publicKey, secretKey)
         println("${GREEN}Service show_freeze_page set to ${args.serviceshowFreezePageValue}: ${args.serviceShowFreezePage}${RESET}")
         return
     }
 
     if (args.serviceExecute != null) {
         val payload = mutableMapOf<String, Any>("command" to args.serviceCommand!!)
-        val result = apiRequest("/services/${args.serviceExecute}/execute", "POST", payload, publicKey, secretKey)
+        val result = apiRequest("/services/${pathSeg(args.serviceExecute)}/execute", "POST", payload, publicKey, secretKey)
         if (result.containsKey("stdout")) {
             val stdout = result["stdout"] as? String
             if (stdout != null && stdout.isNotEmpty()) {
@@ -600,15 +600,14 @@ fun cmdService(args: Args) {
     if (args.serviceDumpBootstrap != null) {
         System.err.println("Fetching bootstrap script from ${args.serviceDumpBootstrap}...")
         val payload = mutableMapOf<String, Any>("command" to "cat /tmp/bootstrap.sh")
-        val result = apiRequest("/services/${args.serviceDumpBootstrap}/execute", "POST", payload, publicKey, secretKey)
+        val result = apiRequest("/services/${pathSeg(args.serviceDumpBootstrap)}/execute", "POST", payload, publicKey, secretKey)
 
         val bootstrap = result["stdout"] as? String
         if (bootstrap != null && bootstrap.isNotEmpty()) {
             if (args.serviceDumpFile != null) {
                 try {
-                    val file = java.io.File(args.serviceDumpFile!!)
-                    file.writeText(bootstrap)
-                    file.setExecutable(true)
+                    // Refuse symlinks; atomic temp+rename, owner-only rwx (0700)
+                    writePrivateAtomic(java.io.File(args.serviceDumpFile!!), bootstrap, "rwx------")
                     println("Bootstrap saved to ${args.serviceDumpFile}")
                 } catch (e: Exception) {
                     System.err.println("${RED}Error: Could not write to ${args.serviceDumpFile}: ${e.message}${RESET}")
@@ -693,27 +692,48 @@ fun cmdService(args: Args) {
     exitProcess(1)
 }
 
+// Validate a resource ID before interpolating it into an API path segment.
+// Rejects empty, ".", "..", and any '/', '\\', '?', '#', control or whitespace
+// char so an ID can never escape its segment or alter the signed path/query.
+fun pathSeg(id: String?): String {
+    if (id == null || id.isEmpty() || id == "." || id == "..") {
+        throw IllegalArgumentException("invalid resource ID '${id ?: ""}': must be a non-empty single path segment")
+    }
+    for (c in id) {
+        if (c == '/' || c == '\\' || c == '?' || c == '#' || c.isISOControl() || c.isWhitespace()) {
+            throw IllegalArgumentException("invalid resource ID ${jsonQuote(id)}: contains forbidden character ${jsonQuote(c.toString())}")
+        }
+    }
+    return id
+}
+
 // HOME (or user.home); blank values count as unset so we never resolve to "/.unsandbox/..."
 fun unsandboxHomeDir(): String =
     System.getenv("HOME")?.takeIf { it.isNotBlank() }
         ?: System.getProperty("user.home")?.takeIf { it.isNotBlank() }
         ?: "."
 
-fun getLanguagesCachePath(): String {
+// null when no usable home directory exists (skip caching rather than write into ".")
+fun getLanguagesCachePath(): String? {
     val home = unsandboxHomeDir()
+    if (home == ".") return null
     return "$home/.unsandbox/languages.json"
 }
 
 fun loadLanguagesCache(): List<String>? {
     try {
-        val cacheFile = File(getLanguagesCachePath())
-        if (!cacheFile.exists()) return null
+        val cachePath = getLanguagesCachePath() ?: return null
+        val cacheFile = File(cachePath)
+        val nioPath = cacheFile.toPath()
+        // Refuse symlinks (dangling ones too); only trust a regular file
+        if (java.nio.file.Files.isSymbolicLink(nioPath)) return null
+        if (!java.nio.file.Files.isRegularFile(nioPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null
 
         // Check if cache is fresh (< 1 hour old)
         val ageSeconds = (System.currentTimeMillis() - cacheFile.lastModified()) / 1000
         if (ageSeconds >= LANGUAGES_CACHE_TTL) return null
 
-        val content = cacheFile.readText()
+        val content = String(java.nio.file.Files.readAllBytes(nioPath), Charsets.UTF_8)
         val parsed = parseJson(content)
         @Suppress("UNCHECKED_CAST")
         return parsed["languages"] as? List<String>
@@ -724,14 +744,15 @@ fun loadLanguagesCache(): List<String>? {
 
 fun saveLanguagesCache(languages: List<String>) {
     try {
-        val cachePath = getLanguagesCachePath()
+        val cachePath = getLanguagesCachePath() ?: return
         val cacheDir = File(cachePath).parentFile
+        if (java.nio.file.Files.isSymbolicLink(cacheDir.toPath())) return
         if (!cacheDir.exists()) {
             cacheDir.mkdirs()
         }
         val timestamp = System.currentTimeMillis() / 1000
         val data = mapOf("languages" to languages, "timestamp" to timestamp)
-        File(cachePath).writeText(toJson(data))
+        writePrivateAtomic(File(cachePath), toJson(data))
     } catch (e: Exception) {
         // Cache failures are non-fatal
     }
@@ -769,25 +790,25 @@ fun cmdImage(args: Args) {
     }
 
     if (args.imageInfo != null) {
-        val result = apiRequest("/images/${args.imageInfo}", "GET", null, publicKey, secretKey)
+        val result = apiRequest("/images/${pathSeg(args.imageInfo)}", "GET", null, publicKey, secretKey)
         println(toJson(result))
         return
     }
 
     if (args.imageDelete != null) {
-        apiRequestDestructive("/images/${args.imageDelete}", "DELETE", null, publicKey, secretKey)
+        apiRequestDestructive("/images/${pathSeg(args.imageDelete)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Image deleted: ${args.imageDelete}${RESET}")
         return
     }
 
     if (args.imageLock != null) {
-        apiRequest("/images/${args.imageLock}/lock", "POST", null, publicKey, secretKey)
+        apiRequest("/images/${pathSeg(args.imageLock)}/lock", "POST", null, publicKey, secretKey)
         println("${GREEN}Image locked: ${args.imageLock}${RESET}")
         return
     }
 
     if (args.imageUnlock != null) {
-        apiRequestDestructive("/images/${args.imageUnlock}/unlock", "POST", null, publicKey, secretKey)
+        apiRequestDestructive("/images/${pathSeg(args.imageUnlock)}/unlock", "POST", null, publicKey, secretKey)
         println("${GREEN}Image unlocked: ${args.imageUnlock}${RESET}")
         return
     }
@@ -816,7 +837,7 @@ fun cmdImage(args: Args) {
             exitProcess(1)
         }
         val payload = mapOf("visibility" to args.imageVisibilityMode!!)
-        apiRequest("/images/${args.imageVisibility}/visibility", "POST", payload, publicKey, secretKey)
+        apiRequest("/images/${pathSeg(args.imageVisibility)}/visibility", "POST", payload, publicKey, secretKey)
         println("${GREEN}Image visibility set to ${args.imageVisibilityMode}: ${args.imageVisibility}${RESET}")
         return
     }
@@ -829,7 +850,7 @@ fun cmdImage(args: Args) {
         if (args.imagePorts != null) {
             payload["ports"] = args.imagePorts!!.split(",").map { it.trim().toInt() }
         }
-        val result = apiRequest("/images/${args.imageSpawn}/spawn", "POST", payload, publicKey, secretKey)
+        val result = apiRequest("/images/${pathSeg(args.imageSpawn)}/spawn", "POST", payload, publicKey, secretKey)
         println("${GREEN}Service spawned from image${RESET}")
         println(toJson(result))
         return
@@ -840,7 +861,7 @@ fun cmdImage(args: Args) {
         if (args.imageName != null) {
             payload["name"] = args.imageName!!
         }
-        val result = apiRequest("/images/${args.imageClone}/clone", "POST", payload, publicKey, secretKey)
+        val result = apiRequest("/images/${pathSeg(args.imageClone)}/clone", "POST", payload, publicKey, secretKey)
         println("${GREEN}Image cloned${RESET}")
         println(toJson(result))
         return
@@ -1033,12 +1054,12 @@ fun rewriteAccountsCsv(path: File, publicKey: String, newSecret: String): Boolea
 // target (dangling ones too), create a random temp file in the same directory
 // with CREATE_NEW (O_CREAT|O_EXCL) and mode 0600 before any byte is written,
 // then ATOMIC_MOVE it over the target. The temp file is removed on error.
-fun writePrivateAtomic(target: File, content: String) {
+fun writePrivateAtomic(target: File, content: String, mode: String = "rw-------") {
     val targetPath = target.absoluteFile.toPath()
     if (java.nio.file.Files.isSymbolicLink(targetPath)) {
         throw java.io.IOException("refusing to follow symlink at $targetPath")
     }
-    val perms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+    val perms = java.nio.file.attribute.PosixFilePermissions.fromString(mode)
     val tmp = try {
         java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", ".tmp",
             java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
@@ -1587,7 +1608,7 @@ fun buildEnvContent(envs: List<String>, envFile: String?): String {
 }
 
 fun serviceEnvStatus(serviceId: String, publicKey: String?, secretKey: String): Map<String, Any> {
-    return apiRequest("/services/$serviceId/env", "GET", null, publicKey, secretKey)
+    return apiRequest("/services/${pathSeg(serviceId)}/env", "GET", null, publicKey, secretKey)
 }
 
 fun serviceEnvSet(serviceId: String, envContent: String, publicKey: String?, secretKey: String): Boolean {
@@ -1595,17 +1616,17 @@ fun serviceEnvSet(serviceId: String, envContent: String, publicKey: String?, sec
         System.err.println("${RED}Error: Env content exceeds maximum size of 64KB${RESET}")
         return false
     }
-    val (success, _) = apiRequestText("/services/$serviceId/env", "PUT", envContent, publicKey, secretKey)
+    val (success, _) = apiRequestText("/services/${pathSeg(serviceId)}/env", "PUT", envContent, publicKey, secretKey)
     return success
 }
 
 fun serviceEnvExport(serviceId: String, publicKey: String?, secretKey: String): Map<String, Any> {
-    return apiRequest("/services/$serviceId/env/export", "POST", emptyMap(), publicKey, secretKey)
+    return apiRequest("/services/${pathSeg(serviceId)}/env/export", "POST", emptyMap(), publicKey, secretKey)
 }
 
 fun serviceEnvDelete(serviceId: String, publicKey: String?, secretKey: String): Boolean {
     return try {
-        apiRequest("/services/$serviceId/env", "DELETE", null, publicKey, secretKey)
+        apiRequest("/services/${pathSeg(serviceId)}/env", "DELETE", null, publicKey, secretKey)
         true
     } catch (e: Exception) {
         false
@@ -1681,14 +1702,34 @@ fun cmdServiceEnv(args: Args) {
     }
 }
 
+// RFC 8259 string quoting: escape quote, backslash and every control char < 0x20
+fun jsonQuote(str: String): String {
+    val sb = StringBuilder(str.length + 2)
+    sb.append('"')
+    for (c in str) {
+        when (c) {
+            '"' -> sb.append("\\\"")
+            '\\' -> sb.append("\\\\")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            '\b' -> sb.append("\\b")
+            '\u000C' -> sb.append("\\f")
+            else -> if (c < ' ') sb.append(String.format("\\u%04x", c.code)) else sb.append(c)
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}
+
 fun toJson(obj: Any?): String = when (obj) {
     null -> "null"
-    is String -> "\"${obj.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+    is String -> jsonQuote(obj)
     is Number -> obj.toString()
     is Boolean -> obj.toString()
     is Map<*, *> -> {
         val entries = obj.entries.joinToString(",") { (k, v) ->
-            "\"$k\":${toJson(v)}"
+            "${toJson(k.toString())}:${toJson(v)}"
         }
         "{$entries}"
     }
@@ -2004,7 +2045,7 @@ fun getJob(jobId: String, publicKey: String? = null, secretKey: String? = null):
     } else {
         getApiKeys(null)
     }
-    return apiRequest("/jobs/$jobId", "GET", null, pk, sk)
+    return apiRequest("/jobs/${pathSeg(jobId)}", "GET", null, pk, sk)
 }
 
 /**
@@ -2063,7 +2104,7 @@ fun cancelJob(jobId: String, publicKey: String? = null, secretKey: String? = nul
     } else {
         getApiKeys(null)
     }
-    return apiRequest("/jobs/$jobId", "DELETE", null, pk, sk)
+    return apiRequest("/jobs/${pathSeg(jobId)}", "DELETE", null, pk, sk)
 }
 
 /**
@@ -2109,7 +2150,7 @@ fun sessionList(publicKey: String? = null, secretKey: String? = null): List<Map<
 
 fun sessionGet(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId", "GET", null, pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}", "GET", null, pk, sk)
 }
 
 fun sessionCreate(networkMode: String? = null, shell: String? = null, publicKey: String? = null, secretKey: String? = null, os: String? = null): Map<String, Any> {
@@ -2123,32 +2164,32 @@ fun sessionCreate(networkMode: String? = null, shell: String? = null, publicKey:
 
 fun sessionDestroy(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId", "DELETE", null, pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}", "DELETE", null, pk, sk)
 }
 
 fun sessionFreeze(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId/freeze", "POST", null, pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/freeze", "POST", null, pk, sk)
 }
 
 fun sessionUnfreeze(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId/unfreeze", "POST", null, pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/unfreeze", "POST", null, pk, sk)
 }
 
 fun sessionBoost(sessionId: String, vcpu: Int = 2, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId/boost", "POST", mapOf("vcpu" to vcpu), pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/boost", "POST", mapOf("vcpu" to vcpu), pk, sk)
 }
 
 fun sessionUnboost(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId/unboost", "POST", null, pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/unboost", "POST", null, pk, sk)
 }
 
 fun sessionExecute(sessionId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/$sessionId/shell", "POST", mapOf("command" to command), pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/shell", "POST", mapOf("command" to command), pk, sk)
 }
 
 // Service functions
@@ -2161,7 +2202,7 @@ fun serviceList(publicKey: String? = null, secretKey: String? = null): List<Map<
 
 fun serviceGet(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId", "GET", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}", "GET", null, pk, sk)
 }
 
 fun serviceCreate(name: String, ports: String? = null, domains: String? = null, bootstrap: String? = null, networkMode: String? = null, publicKey: String? = null, secretKey: String? = null, os: String? = null): String? {
@@ -2179,78 +2220,78 @@ fun serviceCreate(name: String, ports: String? = null, domains: String? = null, 
 
 fun serviceDestroy(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/services/$serviceId", "DELETE", null, pk, sk)
+    return apiRequestDestructive("/services/${pathSeg(serviceId)}", "DELETE", null, pk, sk)
 }
 
 fun serviceFreeze(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/freeze", "POST", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/freeze", "POST", null, pk, sk)
 }
 
 fun serviceUnfreeze(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/unfreeze", "POST", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/unfreeze", "POST", null, pk, sk)
 }
 
 fun serviceLock(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/lock", "POST", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/lock", "POST", null, pk, sk)
 }
 
 fun serviceUnlock(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/services/$serviceId/unlock", "POST", null, pk, sk)
+    return apiRequestDestructive("/services/${pathSeg(serviceId)}/unlock", "POST", null, pk, sk)
 }
 
 fun serviceSetUnfreezeOnDemand(serviceId: String, enabled: Boolean, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestPatch("/services/$serviceId", mapOf("unfreeze_on_demand" to enabled), pk, sk)
+    return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("unfreeze_on_demand" to enabled), pk, sk)
 }
 
 fun serviceRedeploy(serviceId: String, bootstrap: String? = null, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val payload = if (bootstrap != null) mapOf("bootstrap" to bootstrap) else emptyMap()
-    return apiRequest("/services/$serviceId/redeploy", "POST", payload, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/redeploy", "POST", payload, pk, sk)
 }
 
 fun serviceLogs(serviceId: String, allLogs: Boolean = false, publicKey: String? = null, secretKey: String? = null): String? {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val path = if (allLogs) "/services/$serviceId/logs?all=true" else "/services/$serviceId/logs"
+    val path = if (allLogs) "/services/${pathSeg(serviceId)}/logs?all=true" else "/services/${pathSeg(serviceId)}/logs"
     val result = apiRequest(path, "GET", null, pk, sk)
     return result["logs"]?.toString()
 }
 
 fun serviceExecute(serviceId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/execute", "POST", mapOf("command" to command), pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/execute", "POST", mapOf("command" to command), pk, sk)
 }
 
 fun serviceEnvGet(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/env", "GET", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/env", "GET", null, pk, sk)
 }
 
 @JvmName("serviceEnvSetLib")
 fun serviceEnvSet(serviceId: String, envContent: String, publicKey: String? = null, secretKey: String? = null): Boolean {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val (success, _) = apiRequestText("/services/$serviceId/env", "PUT", envContent, pk, sk)
+    val (success, _) = apiRequestText("/services/${pathSeg(serviceId)}/env", "PUT", envContent, pk, sk)
     return success
 }
 
 fun serviceEnvDelete(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/env", "DELETE", null, pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/env", "DELETE", null, pk, sk)
 }
 
 @JvmName("serviceEnvExportLib")
 fun serviceEnvExport(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/$serviceId/env/export", "POST", emptyMap<String, Any>(), pk, sk)
+    return apiRequest("/services/${pathSeg(serviceId)}/env/export", "POST", emptyMap<String, Any>(), pk, sk)
 }
 
 fun serviceResize(serviceId: String, vcpu: Int, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestPatch("/services/$serviceId", mapOf("vcpu" to vcpu), pk, sk)
+    return apiRequestPatch("/services/${pathSeg(serviceId)}", mapOf("vcpu" to vcpu), pk, sk)
 }
 
 // Snapshot functions
@@ -2263,7 +2304,7 @@ fun snapshotList(publicKey: String? = null, secretKey: String? = null): List<Map
 
 fun snapshotGet(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/snapshots/$snapshotId", "GET", null, pk, sk)
+    return apiRequest("/snapshots/${pathSeg(snapshotId)}", "GET", null, pk, sk)
 }
 
 fun snapshotSession(sessionId: String, name: String? = null, hot: Boolean = false, publicKey: String? = null, secretKey: String? = null): String? {
@@ -2284,22 +2325,22 @@ fun snapshotService(serviceId: String, name: String? = null, hot: Boolean = fals
 
 fun snapshotRestore(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/snapshots/$snapshotId/restore", "POST", emptyMap<String, Any>(), pk, sk)
+    return apiRequest("/snapshots/${pathSeg(snapshotId)}/restore", "POST", emptyMap<String, Any>(), pk, sk)
 }
 
 fun snapshotDelete(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/snapshots/$snapshotId", "DELETE", null, pk, sk)
+    return apiRequestDestructive("/snapshots/${pathSeg(snapshotId)}", "DELETE", null, pk, sk)
 }
 
 fun snapshotLock(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/snapshots/$snapshotId/lock", "POST", null, pk, sk)
+    return apiRequest("/snapshots/${pathSeg(snapshotId)}/lock", "POST", null, pk, sk)
 }
 
 fun snapshotUnlock(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/snapshots/$snapshotId/unlock", "POST", null, pk, sk)
+    return apiRequestDestructive("/snapshots/${pathSeg(snapshotId)}/unlock", "POST", null, pk, sk)
 }
 
 fun snapshotClone(snapshotId: String, cloneType: String, name: String? = null, ports: String? = null, shell: String? = null, publicKey: String? = null, secretKey: String? = null): String? {
@@ -2308,14 +2349,14 @@ fun snapshotClone(snapshotId: String, cloneType: String, name: String? = null, p
     if (name != null) payload["name"] = name
     if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
     if (shell != null) payload["shell"] = shell
-    val result = apiRequest("/snapshots/$snapshotId/clone", "POST", payload, pk, sk)
+    val result = apiRequest("/snapshots/${pathSeg(snapshotId)}/clone", "POST", payload, pk, sk)
     return (result["session_id"] ?: result["service_id"])?.toString()
 }
 
 // Image functions
 fun imageList(filter: String? = null, publicKey: String? = null, secretKey: String? = null): List<Map<String, Any>> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val path = if (filter != null) "/images/$filter" else "/images"
+    val path = if (filter != null) "/images/${pathSeg(filter)}" else "/images"
     val result = apiRequest(path, "GET", null, pk, sk)
     @Suppress("UNCHECKED_CAST")
     return result["images"] as? List<Map<String, Any>> ?: emptyList()
@@ -2323,7 +2364,7 @@ fun imageList(filter: String? = null, publicKey: String? = null, secretKey: Stri
 
 fun imageGet(imageId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId", "GET", null, pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}", "GET", null, pk, sk)
 }
 
 fun imagePublish(sourceType: String, sourceId: String, name: String? = null, description: String? = null, publicKey: String? = null, secretKey: String? = null): String? {
@@ -2337,44 +2378,44 @@ fun imagePublish(sourceType: String, sourceId: String, name: String? = null, des
 
 fun imageDelete(imageId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/images/$imageId", "DELETE", null, pk, sk)
+    return apiRequestDestructive("/images/${pathSeg(imageId)}", "DELETE", null, pk, sk)
 }
 
 fun imageLock(imageId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId/lock", "POST", null, pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/lock", "POST", null, pk, sk)
 }
 
 fun imageUnlock(imageId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequestDestructive("/images/$imageId/unlock", "POST", null, pk, sk)
+    return apiRequestDestructive("/images/${pathSeg(imageId)}/unlock", "POST", null, pk, sk)
 }
 
 fun imageSetVisibility(imageId: String, visibility: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId/visibility", "POST", mapOf("visibility" to visibility), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/visibility", "POST", mapOf("visibility" to visibility), pk, sk)
 }
 
 fun imageGrantAccess(imageId: String, trustedApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId/grant", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/grant", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
 }
 
 fun imageRevokeAccess(imageId: String, trustedApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId/revoke", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/revoke", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
 }
 
 fun imageListTrusted(imageId: String, publicKey: String? = null, secretKey: String? = null): List<String> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val result = apiRequest("/images/$imageId/trusted", "GET", null, pk, sk)
+    val result = apiRequest("/images/${pathSeg(imageId)}/trusted", "GET", null, pk, sk)
     @Suppress("UNCHECKED_CAST")
     return result["trusted"] as? List<String> ?: emptyList()
 }
 
 fun imageTransfer(imageId: String, toApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/$imageId/transfer", "POST", mapOf("to_api_key" to toApiKey), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/transfer", "POST", mapOf("to_api_key" to toApiKey), pk, sk)
 }
 
 fun imageSpawn(imageId: String, name: String? = null, ports: String? = null, bootstrap: String? = null, networkMode: String? = null, publicKey: String? = null, secretKey: String? = null): String? {
@@ -2384,7 +2425,7 @@ fun imageSpawn(imageId: String, name: String? = null, ports: String? = null, boo
     if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
     if (bootstrap != null) payload["bootstrap"] = bootstrap
     if (networkMode != null) payload["network_mode"] = networkMode
-    val result = apiRequest("/images/$imageId/spawn", "POST", payload, pk, sk)
+    val result = apiRequest("/images/${pathSeg(imageId)}/spawn", "POST", payload, pk, sk)
     return result["service_id"]?.toString()
 }
 
@@ -2393,7 +2434,7 @@ fun imageClone(imageId: String, name: String? = null, description: String? = nul
     val payload = mutableMapOf<String, Any>()
     if (name != null) payload["name"] = name
     if (description != null) payload["description"] = description
-    val result = apiRequest("/images/$imageId/clone", "POST", payload, pk, sk)
+    val result = apiRequest("/images/${pathSeg(imageId)}/clone", "POST", payload, pk, sk)
     return result["image_id"]?.toString()
 }
 
@@ -2401,7 +2442,7 @@ fun imageClone(imageId: String, name: String? = null, description: String? = nul
 
 /** Portal logs path: /logs/{source}[/stream]. */
 fun logsPath(source: String?, stream: Boolean = false): String =
-    "/logs/" + (if (source.isNullOrEmpty()) "all" else source) + (if (stream) "/stream" else "")
+    "/logs/" + (if (source.isNullOrEmpty()) "all" else pathSeg(source)) + (if (stream) "/stream" else "")
 
 /** Query string from key/value pairs, percent-encoded, empty values skipped. */
 fun logsQuery(vararg kv: Pair<String, String?>): String {
@@ -2587,6 +2628,12 @@ fun cmdPaas(argv: Array<String>): Int {
     // getApiKeys exits with a clean error when no credentials resolve
     val (pk0, sk) = if (pkArg != null && skArg != null) Pair(pkArg, skArg) else getApiKeys(skArg, account)
     val pk = pkArg ?: pk0
+    try {
+        logsPath(source)
+    } catch (e: IllegalArgumentException) {
+        System.err.println("Error: ${e.message}")
+        return 2
+    }
     if (follow) {
         System.err.println("Streaming $source logs... (Ctrl+C to stop)")
         val code = logsFollow(source, grep, level, pk, sk) { s, l ->

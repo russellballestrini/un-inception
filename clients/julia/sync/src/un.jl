@@ -875,8 +875,9 @@ function cmd_service(args)
             if args["dump-file"] !== nothing
                 # Write to file
                 try
-                    write(args["dump-file"], bootstrap)
-                    chmod(args["dump-file"], 0o755)
+                    # Atomic write (symlinks refused); bootstrap is a script: owner-only 0700
+                    write_private_atomic(args["dump-file"], bootstrap)
+                    chmod(args["dump-file"], 0o700)
                     println("Bootstrap saved to $(args["dump-file"])")
                 catch e
                     println(stderr, "$(RED)Error: Could not write to $(args["dump-file"]): $e$(RESET)")
@@ -1073,15 +1074,17 @@ function validate_key(api_key::String, secret_key=nothing)
     return 0
 end
 
-function get_languages_cache_path()::String
-    home = get(ENV, "HOME", ".")
+# nothing when HOME is unset/empty: our cache is skipped (no "." fallback).
+function get_languages_cache_path()::Union{String, Nothing}
+    home = get(ENV, "HOME", "")
+    isempty(home) && return nothing
     return joinpath(home, ".unsandbox", "languages.json")
 end
 
 function load_languages_cache()::Union{Vector{String}, Nothing}
     cache_path = get_languages_cache_path()
 
-    if !isfile(cache_path)
+    if cache_path === nothing || islink(cache_path) || !isfile(cache_path)
         return nothing
     end
 
@@ -1104,20 +1107,22 @@ end
 
 function save_languages_cache(languages::Vector)
     cache_path = get_languages_cache_path()
+    cache_path === nothing && return nothing
     cache_dir = dirname(cache_path)
-
-    # Ensure directory exists
-    mkpath(cache_dir)
 
     timestamp = Int64(floor(time()))
     data = Dict("languages" => languages, "timestamp" => timestamp)
 
     try
-        open(cache_path, "w") do f
-            write(f, JSON.json(data))
+        islink(cache_dir) && error("Refusing symlinked directory: $cache_dir")
+        if !isdir(cache_dir)
+            mkpath(cache_dir)
+            chmod(cache_dir, 0o700)
         end
+        # Atomic 0600 temp + rename; symlinked targets refused
+        write_private_atomic(cache_path, JSON.json(data))
     catch
-        # Ignore write errors
+        # Ignore write errors (best-effort cache)
     end
 end
 
