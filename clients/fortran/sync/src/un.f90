@@ -1355,6 +1355,13 @@ contains
         write(*, '(A)') '  --visibility ID MODE  Set: private/unlisted/public'
         write(*, '(A)') '  --spawn ID          Spawn service from image'
         write(*, '(A)') '  --clone ID          Clone an image'
+        write(*, '(A)') '  --owned             List images you own'
+        write(*, '(A)') '  --shared            List images shared with you'
+        write(*, '(A)') '  --public            List public images'
+        write(*, '(A)') '  --grant ID KEY      Grant API key access to image'
+        write(*, '(A)') '  --revoke ID KEY     Revoke API key access to image'
+        write(*, '(A)') '  --trusted ID        List API keys trusted on image'
+        write(*, '(A)') '  --transfer ID KEY   Transfer image ownership to API key'
         write(*, '(A)') '  --name NAME         Name for spawn/clone'
         write(*, '(A)') '  --ports PORTS       Ports for spawn'
         write(*, '(A)') ''
@@ -2113,6 +2120,7 @@ contains
     subroutine handle_image()
         character(len=8192) :: full_cmd
         character(len=256) :: arg, image_id, operation, source_type, name, ports, visibility_mode
+        character(len=256) :: image_filter, access_key
         character(len=1024) :: public_key, secret_key
         integer :: i, stat
         logical :: list_mode
@@ -2123,6 +2131,8 @@ contains
         name = ''
         ports = ''
         visibility_mode = ''
+        image_filter = ''
+        access_key = ''
         list_mode = .false.
 
         ! Get credentials
@@ -2185,6 +2195,22 @@ contains
                 if (i < arg_count()) then
                     call get_arg(i+1, image_id)
                 end if
+            else if (trim(arg) == '--owned' .or. trim(arg) == '--shared' .or. trim(arg) == '--public') then
+                operation = 'filter'
+                image_filter = arg(3:)
+            else if (trim(arg) == '--grant' .or. trim(arg) == '--revoke' .or. trim(arg) == '--transfer') then
+                operation = arg(3:)
+                if (i < arg_count()) then
+                    call get_arg(i+1, image_id)
+                end if
+                if (i+1 < arg_count()) then
+                    call get_arg(i+2, access_key)
+                end if
+            else if (trim(arg) == '--trusted') then
+                operation = 'trusted'
+                if (i < arg_count()) then
+                    call get_arg(i+1, image_id)
+                end if
             else if (trim(arg) == '--name') then
                 if (i < arg_count()) then
                     call get_arg(i+1, name)
@@ -2202,6 +2228,9 @@ contains
         call set_env('UN_NAME', trim(name))
         call set_env('UN_PORTS', trim(ports))
         call set_env('UN_VIS', trim(visibility_mode))
+        call set_env('UN_IMG_FILTER', trim(image_filter))
+        call set_env('UN_IMG_ACT', trim(operation))
+        call set_env('UN_IMG_KEY', trim(access_key))
 
         if (trim(operation) == 'list') then
             write(full_cmd, '(20A)') &
@@ -2332,8 +2361,48 @@ contains
                 '--data-binary @-) || exit 1; printf "%s\n" "$R" | jq .; ', &
                 'printf "\033[32m%s\033[0m\n" "Image cloned"'
             call run_cli(full_cmd)
+        else if (trim(operation) == 'filter') then
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:GET:/images/$UN_IMG_FILTER:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X GET "$UN_API/images/$UN_IMG_FILTER" ', &
+                ') || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
+        else if ((trim(operation) == 'grant' .or. trim(operation) == 'revoke') .and. &
+                 len_trim(image_id) > 0 .and. len_trim(access_key) > 0) then
+            write(full_cmd, '(25A)') &
+                'BODY=$(jq -cn ''{api_key: env.UN_IMG_KEY}'') || exit 1; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/images/$UN_ID/$UN_IMG_ACT:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/images/$UN_ID/$UN_IMG_ACT" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Image $UN_IMG_ACT ok: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'trusted' .and. len_trim(image_id) > 0) then
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:GET:/images/$UN_ID/trusted:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X GET "$UN_API/images/$UN_ID/trusted" ', &
+                ') || exit 1; printf "%s\n" "$R" | jq ".trusted_keys // .trusted // []"'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'transfer' .and. len_trim(image_id) > 0 .and. len_trim(access_key) > 0) then
+            write(full_cmd, '(25A)') &
+                'BODY=$(jq -cn ''{to_api_key: env.UN_IMG_KEY}'') || exit 1; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/images/$UN_ID/transfer:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/images/$UN_ID/transfer" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Image transferred: $UN_ID"'
+            call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID'
+            write(0, '(A)') '       --owned, --shared, --public, --grant ID KEY, --revoke ID KEY, --trusted ID, --transfer ID KEY'
             stop 1
         end if
     end subroutine handle_image

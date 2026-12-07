@@ -1566,14 +1566,14 @@ func cloneImage(_ imageId: String, name: String? = nil, description: String? = n
 func grantImageAccess(_ imageId: String, trustedApiKey: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(iid)/grant", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/grant", publicKey: pk, secretKey: sk, data: ["api_key": trustedApiKey])
 }
 
 /// Revoke access to an image
 func revokeImageAccess(_ imageId: String, trustedApiKey: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let iid = try validatePathSegment(imageId, name: "imageId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/images/\(iid)/revoke", publicKey: pk, secretKey: sk, data: ["trusted_api_key": trustedApiKey])
+    return try makeRequest(method: "POST", path: "/images/\(iid)/revoke", publicKey: pk, secretKey: sk, data: ["api_key": trustedApiKey])
 }
 
 /// List trusted keys for an image

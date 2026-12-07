@@ -1529,13 +1529,13 @@ let image_set_visibility ?public_key ?secret_key image_id visibility =
 
 (** Grant access to an image *)
 let image_grant_access ?public_key ?secret_key image_id trusted_api_key =
-  let json = Printf.sprintf "{\"trusted_api_key\":\"%s\"}" (escape_json trusted_api_key) in
+  let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json trusted_api_key) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/grant" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Revoke access to an image *)
 let image_revoke_access ?public_key ?secret_key image_id trusted_api_key =
-  let json = Printf.sprintf "{\"trusted_api_key\":\"%s\"}" (escape_json trusted_api_key) in
+  let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json trusted_api_key) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/revoke" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 

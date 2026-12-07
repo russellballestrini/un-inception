@@ -1986,7 +1986,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --grant requires --trusted-key${reset}')
 			exit(1)
 		}
-		json := '{"trusted_api_key":"${escape_json(trusted_key)}"}'
+		json := '{"api_key":"${escape_json(trusted_key)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${grant}/grant', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + grant + '/grant', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
@@ -1999,7 +1999,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --revoke requires --trusted-key${reset}')
 			exit(1)
 		}
-		json := '{"trusted_api_key":"${escape_json(trusted_key)}"}'
+		json := '{"api_key":"${escape_json(trusted_key)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${revoke}/revoke', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + revoke + '/revoke', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)

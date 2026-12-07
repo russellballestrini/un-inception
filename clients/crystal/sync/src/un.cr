@@ -1337,7 +1337,7 @@ def cmd_image(args)
       STDERR.puts "#{RED}Error: --grant requires --trusted-key#{RESET}"
       exit 1
     end
-    payload = JSON.parse({trusted_api_key: trusted_key}.to_json)
+    payload = JSON.parse({api_key: trusted_key}.to_json)
     api_request("/images/#{grant_id}/grant", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Access granted to #{trusted_key}#{RESET}"
     return
@@ -1349,7 +1349,7 @@ def cmd_image(args)
       STDERR.puts "#{RED}Error: --revoke requires --trusted-key#{RESET}"
       exit 1
     end
-    payload = JSON.parse({trusted_api_key: trusted_key}.to_json)
+    payload = JSON.parse({api_key: trusted_key}.to_json)
     api_request("/images/#{revoke_id}/revoke", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Access revoked from #{trusted_key}#{RESET}"
     return

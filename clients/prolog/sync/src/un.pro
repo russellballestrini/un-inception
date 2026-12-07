@@ -958,6 +958,42 @@ image_clone(ImageId, Name) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Image list filtered by ownership: owned, shared or public
+image_list_filter(Filter) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_FILTER'=Filter]),
+    format(atom(Cmd),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/$UN_FILTER:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images/$UN_FILTER" --un-auth | jq .',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Image grant/revoke access: Action is grant or revoke
+image_access(Action, ImageId, Key) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_ID'=ImageId, 'UN_ACTION'=Action, 'UN_ACCESS_KEY'=Key]),
+    format(atom(Cmd),
+        'BODY=$(jq -cn \'{api_key: env.UN_ACCESS_KEY}\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/$UN_ACTION:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/$UN_ACTION" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mImage $UN_ACTION ok: $UN_ID\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Image trusted keys (trusted_keys, falling back to trusted)
+image_trusted(ImageId) :-
+    get_secret_key(SecretKey),
+    setenv('UN_ID', ImageId),
+    format(atom(Cmd),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/$UN_ID/trusted:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images/$UN_ID/trusted" --un-auth | jq ".trusted_keys // .trusted // []"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Image transfer ownership
+image_transfer(ImageId, Key) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_ID'=ImageId, 'UN_ACCESS_KEY'=Key]),
+    format(atom(Cmd),
+        'BODY=$(jq -cn \'{to_api_key: env.UN_ACCESS_KEY}\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/transfer:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/transfer" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mImage transferred: $UN_ID\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Handle image subcommand
 handle_image(['--list'|_]) :- !, image_list.
 handle_image(['-l'|_]) :- !, image_list.
@@ -978,8 +1014,15 @@ handle_image(['--spawn', ImageId|Rest]) :- !,
 handle_image(['--clone', ImageId|Rest]) :- !,
     parse_image_name(Rest, '', Name),
     image_clone(ImageId, Name).
+handle_image(['--owned'|_]) :- !, image_list_filter(owned).
+handle_image(['--shared'|_]) :- !, image_list_filter(shared).
+handle_image(['--public'|_]) :- !, image_list_filter(public).
+handle_image(['--grant', ImageId, Key|_]) :- !, image_access(grant, ImageId, Key).
+handle_image(['--revoke', ImageId, Key|_]) :- !, image_access(revoke, ImageId, Key).
+handle_image(['--trusted', ImageId|_]) :- !, image_trusted(ImageId).
+handle_image(['--transfer', ImageId, Key|_]) :- !, image_transfer(ImageId, Key).
 handle_image(_) :-
-    write(user_error, '\x1b[31mError: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone\x1b[0m\n'),
+    write(user_error, '\x1b[31mError: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --owned, --shared, --public, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY\x1b[0m\n'),
     halt(1).
 
 % Parse --name from arguments
@@ -1247,6 +1290,13 @@ main(Argv) :-
         write(user_error, '  --visibility ID MODE Set visibility\n'),
         write(user_error, '  --spawn ID          Spawn service from image\n'),
         write(user_error, '  --clone ID          Clone an image\n'),
+        write(user_error, '  --owned             List images you own\n'),
+        write(user_error, '  --shared            List images shared with you\n'),
+        write(user_error, '  --public            List public images\n'),
+        write(user_error, '  --grant ID KEY      Grant API key access to image\n'),
+        write(user_error, '  --revoke ID KEY     Revoke API key access to image\n'),
+        write(user_error, '  --trusted ID        List API keys trusted on image\n'),
+        write(user_error, '  --transfer ID KEY   Transfer image ownership to API key\n'),
         write(user_error, '  --name NAME         Name for spawned/cloned\n'),
         write(user_error, '  --ports PORTS       Ports for spawned service\n'),
         halt(1)

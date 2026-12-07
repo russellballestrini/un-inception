@@ -3461,7 +3461,7 @@ public static class Unsandbox
     public static bool ImageGrantAccess(string imageId, string trustedApiKey, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
         try { ApiCall($"/images/{Un.Seg(imageId)}/grant", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
@@ -3469,7 +3469,7 @@ public static class Unsandbox
     public static bool ImageRevokeAccess(string imageId, string trustedApiKey, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
         try { ApiCall($"/images/{Un.Seg(imageId)}/revoke", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
