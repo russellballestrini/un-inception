@@ -2238,7 +2238,7 @@ func portalGet(creds *Credentials, path, query string, client *http.Client) (*ht
 }
 
 // logsFetchRaw fetches {PortalBase}/logs/{source}; returns status and body.
-func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (int, []byte, error) {
+func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (int, http.Header, []byte, error) {
 	if opts == nil {
 		opts = &LogsFetchOptions{}
 	}
@@ -2248,16 +2248,16 @@ func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (in
 	}
 	lp, err := logsPath(source, false)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	q := logsQuery("lines", strconv.Itoa(lines), "since", opts.Since, "grep", opts.Grep, "level", opts.Level)
 	resp, err := portalGet(creds, lp, q, noRedirectClient(120*time.Second))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, body, err
+	return resp.StatusCode, resp.Header, body, err
 }
 
 // LogsFetch fetches batch logs from the portal (GET {portal}/logs/{source}).
@@ -2272,12 +2272,12 @@ func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (in
 //
 //	JSON response with log entries
 func LogsFetch(creds *Credentials, source string, opts *LogsFetchOptions) (map[string]interface{}, error) {
-	status, body, err := logsFetchRaw(creds, source, opts)
+	status, hdr, body, err := logsFetchRaw(creds, source, opts)
 	if err != nil {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, newAPIError(status, nil, body)
+		return nil, newAPIError(status, hdr, body)
 	}
 	var result map[string]interface{}
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -2300,12 +2300,14 @@ func logsStreamOnce(creds *Credentials, source, grep, level, since string, callb
 	// No overall timeout (stream is long-lived), but bound connect and
 	// time-to-first-header so a dead portal cannot hang us forever.
 	client := noRedirectClient(0)
-	client.Transport = &http.Transport{
+	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	client.Transport = tr
+	defer tr.CloseIdleConnections()
 	resp, err := portalGet(creds, lp, q, client)
 	if err != nil {
 		return 0, err
@@ -2349,6 +2351,11 @@ func LogsStream(creds *Credentials, source, grep string, callback LogCallback) e
 
 // LogsStreamLevel is LogsStream with a minimum log level.
 func LogsStreamLevel(creds *Credentials, source, grep, level string, callback LogCallback) error {
+	// Validate our source up front: an invalid source would otherwise come
+	// back from logsStreamOnce as status 0 and be retried forever.
+	if _, err := logsPath(source, true); err != nil {
+		return err
+	}
 	delay := 2
 	rateLimited := 0
 	var lastRecv time.Time
@@ -2543,6 +2550,10 @@ func runPaasLogs(args []string) int {
 			return 0
 		}
 	}
+	if _, err := logsPath(source, follow); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+		return 1
+	}
 	creds, err := ResolveCredentials(pk, sk, account)
 	if err != nil || creds == nil || creds.PublicKey == "" {
 		fmt.Fprint(os.Stderr, "Error: API credentials required.\n  Set UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY env vars, or\n  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n")
@@ -2567,13 +2578,13 @@ func runPaasLogs(args []string) int {
 			since = "5m"
 		}
 	}
-	status, body, err := logsFetchRaw(creds, source, &LogsFetchOptions{Lines: lines, Since: since, Grep: grep, Level: level})
+	status, hdr, body, err := logsFetchRaw(creds, source, &LogsFetchOptions{Lines: lines, Since: since, Grep: grep, Level: level})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: Network error fetching logs: %s\n", err)
 		return 1
 	}
 	if status != 200 {
-		if hint := apiErrorHint(newAPIError(status, nil, body)); hint != "" {
+		if hint := apiErrorHint(newAPIError(status, hdr, body)); hint != "" {
 			fmt.Fprint(os.Stderr, hint)
 			return 1
 		}
@@ -4440,6 +4451,10 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 	var data map[string]interface{}
 	var respHeader http.Header
 	if otpFlag != "" {
+		// Refuse to follow a symlink planted at our challenge path.
+		if fi, lerr := os.Lstat(challengeFile); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return cliError("refusing to read challenge file: "+challengeFile+" is a symlink", ExitInvalidArgs)
+		}
 		raw, err := os.ReadFile(challengeFile)
 		if err != nil {
 			return cliError("no rotation in progress; run: un key --rotate", ExitInvalidArgs)

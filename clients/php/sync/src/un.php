@@ -2025,7 +2025,7 @@ class Unsandbox {
 
     /**
      * Signed GET to the portal. With $onData set, streams the body through it.
-     * Returns [httpCode, body, curlError].
+     * Returns [httpCode, body, curlError, retryAfterSeconds|null].
      */
     private function portalLogsGet(string $path, string $query, string $publicKey, string $secretKey, ?callable $onData = null): array {
         $timestamp = time();
@@ -2056,13 +2056,21 @@ class Unsandbox {
             $opts[CURLOPT_TIMEOUT] = 120;
         }
         $opts[CURLOPT_HTTPHEADER] = $headers;
+        $retryAfter = null;
+        $opts[CURLOPT_HEADERFUNCTION] = function ($h, $line) use (&$retryAfter) {
+            $p = strpos($line, ':');
+            if ($p !== false && strtolower(trim(substr($line, 0, $p))) === 'retry-after') {
+                $retryAfter = self::parseRetryAfter(trim(substr($line, $p + 1)));
+            }
+            return strlen($line);
+        };
         curl_setopt_array($ch, $opts);
         $res = curl_exec($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $err = $res === false ? curl_error($ch) : null;
         curl_close($ch);
         if ($onData === null && is_string($res)) $body = $res;
-        return [$code, $body, $err];
+        return [$code, $body, $err, $retryAfter];
     }
 
     /**
@@ -2113,11 +2121,11 @@ class Unsandbox {
     ): array {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         $lines = max(1, min(10000, $lines));
-        [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source),
+        [$code, $body, $err, $retryAfter] = $this->portalLogsGet(self::logsPath($source),
             self::logsQuery(['lines' => $lines, 'since' => $since, 'grep' => $grep, 'level' => $level]),
             $publicKey, $secretKey);
         if ($err !== null) throw new ApiException("Network error: {$err}");
-        if ($code !== 200) throw ApiException::fromHttp($code, (string)$body);
+        if ($code !== 200) throw ApiException::fromHttp($code, (string)$body, $retryAfter);
         $decoded = json_decode($body, true);
         if (!is_array($decoded)) throw new ApiException('Invalid JSON response');
         return $decoded;
@@ -2155,11 +2163,11 @@ class Unsandbox {
                 fflush(STDOUT);
             }
         });
-        [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source, true),
+        [$code, $body, $err, $retryAfter] = $this->portalLogsGet(self::logsPath($source, true),
             self::logsQuery(['grep' => $grep, 'level' => $level]), $publicKey, $secretKey, $parser);
         if ($code !== 200) {
             if ($err !== null && $code === 0) throw new ApiException("Network error: {$err}");
-            throw ApiException::fromHttp($code, (string)$body);
+            throw ApiException::fromHttp($code, (string)$body, $retryAfter);
         }
     }
 
@@ -2189,12 +2197,20 @@ Options:
 Requires a partner API key with log access enabled.
 HELP;
 
-    private static function logCursorPath(): string {
-        return (getenv('HOME') ?: '') . '/.unsandbox/paas_log_cursor';
+    /**
+     * Cursor file path, or null when HOME is unset/empty (never fall back to
+     * writing under the filesystem root).
+     */
+    private static function logCursorPath(): ?string {
+        $home = getenv('HOME');
+        if ($home === false || $home === '') return null;
+        return $home . '/.unsandbox/paas_log_cursor';
     }
 
     private static function readLogCursor(): ?string {
-        $raw = @file_get_contents(self::logCursorPath());
+        $path = self::logCursorPath();
+        if ($path === null) return null;
+        $raw = @file_get_contents($path);
         if ($raw === false) return null;
         $ts = (int)trim($raw);
         if ($ts <= 0) return null;
@@ -2202,14 +2218,16 @@ HELP;
     }
 
     private static function writeLogCursor(): void {
-        $dir = dirname(self::logCursorPath());
+        $path = self::logCursorPath();
+        if ($path === null) return;
+        $dir = dirname($path);
         if (!is_dir($dir)) @mkdir($dir, 0700, true);
         // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
-        self::writeFileAtomic0600(self::logCursorPath(), time() . "\n");
+        self::writeFileAtomic0600($path, time() . "\n");
     }
 
-    private static function httpErrorText(int $code, string $body): string {
-        $e = ApiException::fromHttp($code, $body);
+    private static function httpErrorText(int $code, string $body, ?int $retryAfter = null): string {
+        $e = ApiException::fromHttp($code, $body, $retryAfter);
         $lines = array_merge(["Error: HTTP {$code} \u{2014} " . $e->getMessage()], $e->hintLines());
         return implode("\n", $lines);
     }
@@ -2255,10 +2273,16 @@ HELP;
             fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
             return 1;
         }
+        try {
+            $logsPath = self::logsPath($source, $follow);
+        } catch (\InvalidArgumentException $e) {
+            fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
+            return 1;
+        }
         if ($since === null) $since = self::readLogCursor() ?? '5m';
         if ($follow) return $this->paasLogsFollow($source, $grep, $level, $publicKey, $secretKey);
 
-        [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source),
+        [$code, $body, $err, $retryAfter] = $this->portalLogsGet($logsPath,
             self::logsQuery(['lines' => $lines, 'since' => $since, 'grep' => $grep, 'level' => $level]),
             $publicKey, $secretKey);
         if ($err !== null) {
@@ -2266,7 +2290,7 @@ HELP;
             return 1;
         }
         if ($code !== 200) {
-            fwrite(STDERR, self::httpErrorText($code, $body) . "\n");
+            fwrite(STDERR, self::httpErrorText($code, $body, $retryAfter) . "\n");
             return 1;
         }
         self::writeLogCursor();
@@ -2291,29 +2315,37 @@ HELP;
     }
 
     private function paasLogsFollow(string $source, ?string $grep, ?string $level, string $publicKey, string $secretKey): int {
+        try {
+            $path = self::logsPath($source, true);
+        } catch (\InvalidArgumentException $e) {
+            fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
+            return 1;
+        }
         fwrite(STDERR, "Streaming {$source} logs... (Ctrl+C to stop)\n");
-        $path = self::logsPath($source, true);
         $delay = 2; $lastRecv = 0; $reconnect = false;
-        $parser = self::sseParser(function ($src, $line) use (&$lastRecv) {
+        $emit = function ($src, $line) use (&$lastRecv) {
             if ($src !== null) printf("%-12s %s\n", $src, $line);
             else echo $line, "\n";
             fflush(STDOUT);
             $lastRecv = time();
-        });
+        };
         while (true) {
+            // Fresh parser per connection: a partial SSE line left in the old
+            // buffer by a dropped stream must never prefix our next line.
+            $parser = self::sseParser($emit);
             $since = ($reconnect && $lastRecv > 0) ? max(10, time() - $lastRecv + 5) . 's' : null;
             $connected = time();
             // fresh signature each connection (timestamps expire)
-            [$code, $body] = $this->portalLogsGet($path,
+            [$code, $body, , $retryAfter] = $this->portalLogsGet($path,
                 self::logsQuery(['grep' => $grep, 'level' => $level, 'since' => $since]),
                 $publicKey, $secretKey, $parser);
             if ($code === 401 || $code === 403) {
                 // credit-required 403 shows API message + upgrade link; otherwise API message
-                fwrite(STDERR, self::httpErrorText($code, (string)$body) . "\n");
+                fwrite(STDERR, self::httpErrorText($code, (string)$body, $retryAfter) . "\n");
                 return 1;
             }
             if ($code !== 0 && $code !== 200 && $code < 500) {
-                fwrite(STDERR, self::httpErrorText($code, $body) . "\n");
+                fwrite(STDERR, self::httpErrorText($code, $body, $retryAfter) . "\n");
                 return 1;
             }
             if (time() - $connected > 30) $delay = 2;

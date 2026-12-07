@@ -3100,32 +3100,46 @@ fn logs_query(url: &mut String, params: &[(&str, Option<&str>)]) {
 }
 
 /// Signed GET to the portal. HMAC covers the path only (server verifies
-/// conn.request_path, no query string). Returns (status, body).
-fn portal_get(path: &str, url: &str, creds: &Credentials, timeout: Option<Duration>) -> Result<reqwest::blocking::Response> {
-    let client = Client::builder()
+/// conn.request_path, no query string).
+///
+/// Our blocking client applies `timeout` per operation (send, then each body
+/// read), so a 120s timeout bounds batch requests and also acts as an idle
+/// read timeout in streaming mode: a half-open SSE connection errors out and
+/// our caller reconnects instead of hanging forever. Streaming mode also sends
+/// `Accept: text/event-stream` and pins HTTP/1.1.
+fn portal_get(path: &str, url: &str, creds: &Credentials, stream: bool) -> Result<reqwest::blocking::Response> {
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
-        .timeout(timeout)
-        .build()?;
+        .timeout(Some(Duration::from_secs(120)));
+    if stream {
+        builder = builder.http1_only();
+    }
+    let client = builder.build()?;
     let timestamp = get_timestamp();
     let signature = sign_request(&creds.secret_key, timestamp, "GET", path, "");
-    Ok(client
+    let mut req = client
         .get(url)
         .header("Authorization", format!("Bearer {}", creds.public_key))
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
-        .header("User-Agent", "un-rust-sync/2.0")
-        .send()?)
+        .header("User-Agent", "un-rust-sync/2.0");
+    if stream {
+        req = req.header("Accept", "text/event-stream");
+    }
+    Ok(req.send()?)
 }
 
-/// Fetch raw JSON from {PORTAL}/logs/{source}. Returns (status, body text).
-fn logs_fetch_raw(source: &str, lines: u32, since: Option<&str>, grep: Option<&str>, level: Option<&str>, creds: &Credentials) -> Result<(u16, String)> {
+/// Fetch raw JSON from {PORTAL}/logs/{source}.
+/// Returns (status, body text, Retry-After seconds).
+fn logs_fetch_raw(source: &str, lines: u32, since: Option<&str>, grep: Option<&str>, level: Option<&str>, creds: &Credentials) -> Result<(u16, String, Option<u64>)> {
     let path = logs_path(source, false)?;
     let mut url = format!("{}{}?lines={}", portal_base(), path, lines);
     logs_query(&mut url, &[("since", since), ("grep", grep), ("level", level)]);
-    let resp = portal_get(&path, &url, creds, Some(Duration::from_secs(120)))?;
+    let resp = portal_get(&path, &url, creds, false)?;
     let status = resp.status().as_u16();
-    Ok((status, resp.text()?))
+    let retry_hdr = retry_after_header(resp.headers());
+    Ok((status, resp.text()?, retry_hdr))
 }
 
 /// Turn a portal logs response into entries: single source {"source","lines":["..."]}
@@ -3170,9 +3184,9 @@ fn parse_logs_response(body: &str) -> Result<Vec<LogsEntry>> {
 pub fn logs_fetch(source: &str, opts: Option<LogsFetchOptions>, creds: &Credentials) -> Result<Vec<LogsEntry>> {
     let opts = opts.unwrap_or_default();
     let lines = opts.lines.unwrap_or(100).clamp(1, 10000);
-    let (status, body) = logs_fetch_raw(source, lines, opts.since.as_deref(), opts.grep.as_deref(), opts.level.as_deref(), creds)?;
+    let (status, body, retry_hdr) = logs_fetch_raw(source, lines, opts.since.as_deref(), opts.grep.as_deref(), opts.level.as_deref(), creds)?;
     if !(200..300).contains(&status) {
-        return Err(api_error(status, body, None));
+        return Err(api_error(status, body, retry_hdr));
     }
     parse_logs_response(&body)
 }
@@ -3194,7 +3208,7 @@ pub fn logs_stream(source: &str, grep: &str, callback: LogCallback, creds: &Cred
     let path = logs_path(source, true)?;
     let mut url = format!("{}{}", portal_base(), path);
     logs_query(&mut url, &[("grep", Some(grep))]);
-    let resp = portal_get(&path, &url, creds, None)?;
+    let resp = portal_get(&path, &url, creds, true)?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let retry_hdr = retry_after_header(resp.headers());
@@ -3345,13 +3359,17 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
     if follow {
         return stream_paas_logs(&creds, &source, grep.as_deref(), level.as_deref());
     }
+    if let Err(e) = logs_path(&source, false) {
+        eprintln!("Error: {}", e);
+        return 1;
+    }
     let since = since.or_else(read_paas_cursor).unwrap_or_else(|| "5m".to_string());
-    let (status, body) = match logs_fetch_raw(&source, lines, Some(&since), grep.as_deref(), level.as_deref(), &creds) {
+    let (status, body, retry_hdr) = match logs_fetch_raw(&source, lines, Some(&since), grep.as_deref(), level.as_deref(), &creds) {
         Ok(r) => r,
         Err(e) => { eprintln!("Error: Network error fetching logs: {}", e); return 1; }
     };
     if status != 200 {
-        eprintln!("Error: {}", api_error(status, body, None));
+        eprintln!("Error: {}", api_error(status, body, retry_hdr));
         return 1;
     }
     write_paas_cursor();
@@ -3397,7 +3415,7 @@ fn stream_paas_logs(creds: &Credentials, source: &str, grep: Option<&str>, level
             url.push_str(&format!("since={}s", gap));
         }
         let connected_at = get_timestamp();
-        let resp = match portal_get(&path, &url, creds, None) {
+        let resp = match portal_get(&path, &url, creds, true) {
             Ok(r) => r,
             Err(e) => {
                 if reconnect {
@@ -5501,6 +5519,70 @@ fn post_rotate_secret(
 }
 
 /// un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
+// O_NOFOLLOW without a libc dependency (values from each platform's fcntl.h).
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0;
+
+/// Read our rotation challenge file, refusing symlinks. Returns an
+/// `InvalidInput` error when our path is a symlink or not a regular file.
+fn read_challenge_nofollow(path: &PathBuf) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file (symlink?)"));
+    }
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        // Ensure our opened file is our lstat'ed file (no swap in between).
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "file changed while opening"));
+        }
+    }
+    let mut s = String::new();
+    io::Read::read_to_string(&mut f, &mut s)?;
+    Ok(s)
+}
+
 fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
     use sha2::Digest;
     use std::io::IsTerminal;
@@ -5519,8 +5601,12 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
     };
 
     let result = if let Some(otp) = opts.key_otp.as_deref() {
-        let challenge = match fs::read_to_string(&challenge_file) {
+        let challenge = match read_challenge_nofollow(&challenge_file) {
             Ok(c) => c.trim().to_string(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                eprintln!("Error: refusing to read challenge file {}: {}", challenge_file.display(), e);
+                return EXIT_INVALID_ARGS;
+            }
             Err(_) => {
                 eprintln!("Error: no rotation in progress; run: un key --rotate");
                 return EXIT_INVALID_ARGS;

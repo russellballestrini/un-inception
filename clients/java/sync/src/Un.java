@@ -3326,6 +3326,9 @@ public class Un {
         return logsStreamOnce(creds, source, grep, null, null, callback, null) == 200;
     }
 
+    /** Idle read timeout for SSE streams: a half-open TCP connection reconnects instead of hanging. */
+    private static final int STREAM_IDLE_TIMEOUT_MS = 120_000;
+
     /**
      * One SSE connection; returns HTTP status (0 on a network error). On a non-200
      * status, errOut (when non-null, length >= 2) receives {body, Retry-After header}.
@@ -3334,7 +3337,8 @@ public class Un {
                                       LogCallback callback, String[] errOut) {
         HttpURLConnection conn = null;
         try {
-            conn = portalGet(creds, logsPath(source, true), logsQuery("grep", grep, "level", level, "since", since), 0);
+            conn = portalGet(creds, logsPath(source, true), logsQuery("grep", grep, "level", level, "since", since),
+                    STREAM_IDLE_TIMEOUT_MS);
             conn.setRequestProperty("Accept", "text/event-stream");
             int code = conn.getResponseCode();
             if (code != 200) {
@@ -3520,6 +3524,12 @@ public class Un {
             System.err.print("Error: API credentials required.\n  Set UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY env vars, or\n  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n");
             return 1;
         }
+        try {
+            logsPath(source, follow);
+        } catch (IllegalArgumentException e) {
+            System.err.println("Error: " + e.getMessage());
+            return 1;
+        }
         if (follow) {
             System.err.println("Streaming " + source + " logs... (Ctrl+C to stop)");
             String[] errOut = new String[2];
@@ -3529,7 +3539,7 @@ public class Un {
                 System.out.flush();
             }, errOut);
             if (code != 0) printLogsHttpError(code, errOut[0], errOut[1]);
-            return 1;
+            return code == 0 ? 0 : 1;
         }
         if (since == null || since.isEmpty()) {
             since = readLogCursor();
@@ -3538,6 +3548,9 @@ public class Un {
         String[] res;
         try {
             res = logsFetchRaw(creds, source, lines, since, grep, level);
+        } catch (IllegalArgumentException e) {
+            System.err.println("Error: " + e.getMessage());
+            return 1;
         } catch (IOException e) {
             System.err.println("Error: Network error fetching logs: " + e.getMessage());
             return 1;

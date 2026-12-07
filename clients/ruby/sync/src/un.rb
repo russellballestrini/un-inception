@@ -2693,12 +2693,27 @@ module Un
       Requires a partner API key with log access enabled.
     HELP
 
+    # Cursor file path, or nil when no home directory can be determined
+    # (an empty HOME must never resolve to '/.unsandbox/paas_log_cursor').
     def log_cursor_path
-      File.join(ENV['HOME'] || Dir.home, '.unsandbox', 'paas_log_cursor')
+      home = ENV['HOME']
+      if home.nil? || home.empty?
+        home = begin
+          Dir.home
+        rescue StandardError
+          nil
+        end
+      end
+      return nil if home.nil? || home.empty?
+
+      File.join(home, '.unsandbox', 'paas_log_cursor')
     end
 
     def read_log_cursor
-      ts = File.read(log_cursor_path).strip.to_i
+      path = log_cursor_path
+      return nil if path.nil?
+
+      ts = File.read(path).strip.to_i
       return nil unless ts.positive?
 
       "#{[Time.now.to_i - ts, 5].max}s"
@@ -2707,9 +2722,12 @@ module Un
     end
 
     def write_log_cursor
-      FileUtils.mkdir_p(File.dirname(log_cursor_path), mode: 0o700)
+      path = log_cursor_path
+      return nil if path.nil?
+
+      FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
       # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
-      write_file_atomic_0600(log_cursor_path, "#{Time.now.to_i}\n")
+      write_file_atomic_0600(path, "#{Time.now.to_i}\n")
     rescue StandardError
       nil
     end
@@ -2767,11 +2785,17 @@ module Un
         $stderr.puts "Error: #{e.message}"
         return 1
       end
+      begin
+        url_path = logs_path(source, follow)
+      rescue ArgumentError => e
+        $stderr.puts "Error: #{e.message}"
+        return 1
+      end
       since ||= read_log_cursor || '5m'
       return paas_logs_follow(source, grep, level, public_key, secret_key) if follow
 
       begin
-        response = portal_logs_get(logs_path(source), logs_query(lines: lines, since: since, grep: grep, level: level),
+        response = portal_logs_get(url_path, logs_query(lines: lines, since: since, grep: grep, level: level),
                                    public_key, secret_key)
       rescue StandardError => e
         $stderr.puts "Error: Network error fetching logs: #{e.message}"
@@ -2812,64 +2836,67 @@ module Un
       last_recv = nil
       reconnect = false
       rate_limited = 0
-      loop do
-        since = reconnect && last_recv ? "#{[(Time.now - last_recv).to_i + 5, 10].max}s" : nil
-        connected = Time.now
-        status = nil
-        body = nil
-        retry_after_header = nil
-        begin
-          # fresh signature each connection (timestamps expire)
-          portal_logs_get(path, logs_query(grep: grep, level: level, since: since), public_key, secret_key,
-                          stream: true) do |response|
-            status = response.code.to_i
-            if status == 200
-              buf = +''
-              response.read_body do |chunk|
-                sse_feed(buf, chunk) do |src, line|
-                  puts(src.nil? ? line.to_s : format('%-12s %s', src, line))
-                  $stdout.flush
-                  last_recv = Time.now
+      begin
+        loop do
+          since = reconnect && last_recv ? "#{[(Time.now - last_recv).to_i + 5, 10].max}s" : nil
+          connected = Time.now
+          status = nil
+          body = nil
+          retry_after_header = nil
+          begin
+            # fresh signature each connection (timestamps expire)
+            portal_logs_get(path, logs_query(grep: grep, level: level, since: since), public_key, secret_key,
+                            stream: true) do |response|
+              status = response.code.to_i
+              if status == 200
+                buf = +''
+                response.read_body do |chunk|
+                  sse_feed(buf, chunk) do |src, line|
+                    puts(src.nil? ? line.to_s : format('%-12s %s', src, line))
+                    $stdout.flush
+                    last_recv = Time.now
+                  end
                 end
+              else
+                retry_after_header = response['Retry-After']
+                body = response.read_body
               end
-            else
-              retry_after_header = response['Retry-After']
-              body = response.read_body
             end
+          rescue StandardError
+            nil # dropped connection: reconnect silently
           end
-        rescue Interrupt
-          return 0
-        rescue StandardError
-          nil # dropped connection: reconnect silently
-        end
-        if status == 401
-          $stderr.puts "Error: HTTP #{status} (auth failed)"
-          return 1
-        end
-        if status == 429
-          rate_limited += 1
-          if rate_limited > MAX_RATE_LIMIT_RETRIES
+          if status == 401
+            $stderr.puts "Error: HTTP #{status} (auth failed)"
+            return 1
+          end
+          if status == 429
+            rate_limited += 1
+            if rate_limited > MAX_RATE_LIMIT_RETRIES
+              $stderr.puts http_error_text(status, body, retry_after_header)
+              return 1
+            end
+            err = APIError.from_http(status, body, retry_after_header: retry_after_header)
+            sleep rate_limit_delay(err, rate_limited)
+            reconnect = true
+            next
+          end
+          rate_limited = 0
+          # 403 may mean credit required (show top-up link) or a real denial:
+          # either way surface our API's message, not a hardcoded label
+          if status && status != 200 && status < 500
             $stderr.puts http_error_text(status, body, retry_after_header)
             return 1
           end
-          sleep rate_limit_delay(APIError.from_http(status, body, retry_after_header: retry_after_header), rate_limited)
+          delay = 2 if Time.now - connected > 30
+          sleep delay
+          delay = [delay * 2, 30].min
           reconnect = true
-          next
         end
-        rate_limited = 0
-        # 403 may mean credit required (show top-up link) or a real denial:
-        # either way surface our API's message, not a hardcoded label
-        if status && status != 200 && status < 500
-          $stderr.puts http_error_text(status, body, retry_after_header)
-          return 1
-        end
-        delay = 2 if Time.now - connected > 30
-        sleep delay
-        delay = [delay * 2, 30].min
-        reconnect = true
+      rescue Interrupt
+        # Ctrl+C anywhere (streaming, 429 backoff, reconnect sleep): exit cleanly
+        write_log_cursor
+        0
       end
-    rescue Interrupt
-      0
     end
 
     # Parse global options from ARGV
