@@ -883,9 +883,10 @@ function Test-UnLink {
 # Write $Content to $Path atomically with mode 0600: refuse a symlink at our
 # target, create a random temp file in our same directory (CreateNew = O_EXCL,
 # created 0600 on Unix), fsync, then rename it over our target. Our temp file
-# is removed on any failure; errors are rethrown.
+# is removed on any failure; errors are rethrown. -Mode (octal, e.g. "700")
+# is applied to our temp BEFORE our rename, so our target never has a looser mode.
 function Write-PrivateFileAtomic {
-    param([string]$Path, [string]$Content)
+    param([string]$Path, [string]$Content, [string]$Mode = "600")
     $full = [System.IO.Path]::GetFullPath($Path)
     if (Test-UnLink $full) { throw "Refusing to write through symlink: $full" }
     $dir = [System.IO.Path]::GetDirectoryName($full)
@@ -905,7 +906,12 @@ function Write-PrivateFileAtomic {
         $fs.Flush($true)
         $fs.Dispose()
         $fs = $null
-        Set-PrivateMode $tmp
+        if ($Mode -eq "600" -or $IsWindows) {
+            Set-PrivateMode $tmp
+        } else {
+            & chmod -- $Mode $tmp
+            if ($LASTEXITCODE -ne 0) { throw "chmod $Mode failed for $tmp" }
+        }
         [System.IO.File]::Move($tmp, $full, $true)
     } catch {
         if ($fs) { try { $fs.Dispose() } catch {} }
@@ -1566,11 +1572,18 @@ function Invoke-Service {
             $bootstrap = $result.stdout
             if ($CmdArgs -contains "--dump-file") {
                 $dumpIdx = [array]::IndexOf($CmdArgs, "--dump-file")
-                $dumpFile = $CmdArgs[$dumpIdx + 1]
-                # Write to file
-                $bootstrap | Set-Content -Path $dumpFile -NoNewline
-                if ($IsLinux -or $IsMacOS) {
-                    & chmod 755 $dumpFile
+                if ($dumpIdx + 1 -ge $CmdArgs.Length -or -not $CmdArgs[$dumpIdx + 1]) {
+                    Write-Error "Error: --dump-file requires a path"
+                    exit 1
+                }
+                $dumpFile = "$($CmdArgs[$dumpIdx + 1])"
+                # Atomic owner-only write (symlink refused); bootstrap scripts are
+                # meant to be run, so 0700 is set on our temp before our rename.
+                try {
+                    Write-PrivateFileAtomic -Path $dumpFile -Content "$bootstrap" -Mode "700"
+                } catch {
+                    Write-Error "Error: Could not write to ${dumpFile}: $_"
+                    exit 1
                 }
                 Write-Host "Bootstrap saved to $dumpFile"
             } else {
@@ -1831,16 +1844,19 @@ function Write-UnLogsHttpError {
     }
 }
 
+# $null when there is no home directory: our cursor is then skipped.
 function Get-UnLogCursorDefault {
-    $homeDir = $env:HOME
-    if (-not $homeDir) { $homeDir = $env:USERPROFILE }
+    $homeDir = Get-HomeDir
+    if (-not $homeDir) { return $null }
     return "$homeDir/.unsandbox/paas_log_cursor"
 }
 
 # "<now - cursor>s" (at least 5s) from our cursor file, or $null.
 function Read-UnLogCursor {
     param([string]$Path)
+    if (-not $Path) { return $null }
     try {
+        if (Test-IsSymlink $Path) { return $null }
         $ts = [long]0
         if (-not [long]::TryParse(([System.IO.File]::ReadAllText($Path)).Trim(), [ref]$ts)) { return $null }
         if ($ts -le 0) { return $null }
@@ -1854,6 +1870,7 @@ function Read-UnLogCursor {
 # Best effort: atomic 0600 write (symlink refused), ~/.unsandbox at 0700.
 function Write-UnLogCursor {
     param([string]$Path)
+    if (-not $Path) { return }
     try {
         if ($Path -eq (Get-UnLogCursorDefault)) {
             $dir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
@@ -2029,6 +2046,7 @@ function Invoke-Paas {
         elseif ($a -ceq "--grep" -and $has) { $i++; $grep = "$($CmdArgs[$i])" }
         elseif (($a -ceq "--level" -or $a -ceq "-l") -and $has) { $i++; $level = "$($CmdArgs[$i])" }
         elseif ($a -ceq "--cursor-file" -and $has) { $i++; $cursorPath = "$($CmdArgs[$i])" }
+        elseif ($a.StartsWith("--cursor-file=")) { $cursorPath = $a.Substring(14) }  # empty -> default
         elseif ($a -ceq "--follow" -or $a -ceq "-f") { $follow = $true }
         elseif ($a -ceq "--json") { $asJson = $true }
         elseif ($a -ceq "-h" -or $a -ceq "--help") {

@@ -399,6 +399,11 @@ function loadAccountsCSV(filePath: string, index: number): { pk: string; sk: str
   }
 }
 
+/** Home directory ($HOME, then %USERPROFILE%), or null when neither is set (never "."). */
+function getHomeDir(): string | null {
+  return process.env.HOME || process.env.USERPROFILE || null;
+}
+
 function getApiKeys(argsPublicKey: string | null, argsSecretKey: string | null, account: number | null): ApiKeys {
   // Tier 1: explicit -p/-k flags
   if (argsPublicKey && argsSecretKey) {
@@ -407,10 +412,9 @@ function getApiKeys(argsPublicKey: string | null, argsSecretKey: string | null, 
 
   // Tier 2: --account N → accounts.csv row N (bypasses env vars)
   if (account !== null) {
-    const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
-    const homeCsv = path.join(homeDir, '.unsandbox', 'accounts.csv');
+    const homeDir = getHomeDir();
     const localCsv = './accounts.csv';
-    const fromHome = loadAccountsCSV(homeCsv, account);
+    const fromHome = homeDir ? loadAccountsCSV(path.join(homeDir, '.unsandbox', 'accounts.csv'), account) : null;
     if (fromHome) return { publicKey: fromHome.pk, secretKey: fromHome.sk };
     const fromLocal = loadAccountsCSV(localCsv, account);
     if (fromLocal) return { publicKey: fromLocal.pk, secretKey: fromLocal.sk };
@@ -426,10 +430,9 @@ function getApiKeys(argsPublicKey: string | null, argsSecretKey: string | null, 
   }
 
   // Tier 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env var)
-  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
+  const homeDir = getHomeDir();
   const accountIndex = process.env.UNSANDBOX_ACCOUNT ? parseInt(process.env.UNSANDBOX_ACCOUNT) : 0;
-  const homeCsv = path.join(homeDir, '.unsandbox', 'accounts.csv');
-  const fromHome = loadAccountsCSV(homeCsv, accountIndex);
+  const fromHome = homeDir ? loadAccountsCSV(path.join(homeDir, '.unsandbox', 'accounts.csv'), accountIndex) : null;
   if (fromHome) return { publicKey: fromHome.pk, secretKey: fromHome.sk };
 
   // Tier 5: ./accounts.csv row 0
@@ -1668,8 +1671,9 @@ function credentialsCsvPath(args: Args): string | null {
   if (args.account === null && process.env.UNSANDBOX_PUBLIC_KEY && process.env.UNSANDBOX_SECRET_KEY) return null;
   const index = args.account !== null ? args.account
     : (process.env.UNSANDBOX_ACCOUNT ? parseInt(process.env.UNSANDBOX_ACCOUNT) : 0);
-  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
-  for (const p of [path.join(homeDir, '.unsandbox', 'accounts.csv'), './accounts.csv']) {
+  const homeDir = getHomeDir();
+  const candidates = homeDir ? [path.join(homeDir, '.unsandbox', 'accounts.csv'), './accounts.csv'] : ['./accounts.csv'];
+  for (const p of candidates) {
     if (loadAccountsCSV(p, index)) return p;
   }
   return null;
@@ -1680,7 +1684,7 @@ function credentialsCsvPath(args: Args): string | null {
  * line, field, comment and the order stay as they are. Temp file (0600) + rename.
  */
 function rewriteAccountsCsv(csvPath: string, publicKey: string, newSecret: string): boolean {
-  const lines = fs.readFileSync(csvPath, 'utf-8').split('\n');
+  const lines = readFileNofollow(csvPath).split('\n');
   let changed = false;
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
@@ -1794,7 +1798,11 @@ function rotatePost(keys: ApiKeys, otp: string | null, challenge: string | null)
 
 /** un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md). */
 async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
-  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
+  const homeDir = getHomeDir();
+  if (!homeDir) {
+    console.error('Error: HOME is not set; cannot store our rotation challenge in ~/.unsandbox');
+    process.exit(2);
+  }
   const unsandboxDir = path.join(homeDir, '.unsandbox');
   const challengeFile = path.join(unsandboxDir,
     'rotate-' + crypto.createHash('sha256').update(keys.publicKey).digest('hex').slice(0, 16) + '.challenge');
@@ -1867,7 +1875,13 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
   }
 
   const csvPath = credentialsCsvPath(args);
-  if (csvPath && rewriteAccountsCsv(csvPath, keys.publicKey, newSecret)) {
+  let rewritten = false;
+  try {
+    rewritten = csvPath !== null && rewriteAccountsCsv(csvPath, keys.publicKey, newSecret);
+  } catch (e: any) {
+    console.error(`Warning: could not update ${csvPath}: ${e && e.message ? e.message : e}`);
+  }
+  if (rewritten) {
     console.log(`Secret rotated. Updated ${csvPath} (public key ${keys.publicKey}).`);
   } else {
     console.log(`New secret (shown once, store it now): ${newSecret}`);
@@ -2060,15 +2074,17 @@ function printLogsHttpError(status: number, body: string, retryAfter?: string | 
   }
 }
 
-function defaultLogCursorPath(): string {
-  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
-  return path.join(homeDir, '.unsandbox', 'paas_log_cursor');
+/** null when there is no home directory: our cursor is then skipped. */
+function defaultLogCursorPath(): string | null {
+  const homeDir = getHomeDir();
+  return homeDir ? path.join(homeDir, '.unsandbox', 'paas_log_cursor') : null;
 }
 
 /** "<now - cursor>s" (at least 5s) from our cursor file, or null. */
-function readLogCursor(cursorPath: string): string | null {
+function readLogCursor(cursorPath: string | null): string | null {
+  if (!cursorPath) return null;
   try {
-    const ts = parseInt(fs.readFileSync(cursorPath, 'utf-8').trim(), 10);
+    const ts = parseInt(readFileNofollow(cursorPath).trim(), 10);
     if (!Number.isFinite(ts) || ts <= 0) return null;
     return `${Math.max(5, Math.floor(Date.now() / 1000) - ts)}s`;
   } catch (e) {
@@ -2077,7 +2093,8 @@ function readLogCursor(cursorPath: string): string | null {
 }
 
 /** Best effort: atomic 0600 write (symlink refused), ~/.unsandbox at 0700. */
-function writeLogCursor(cursorPath: string): void {
+function writeLogCursor(cursorPath: string | null): void {
+  if (!cursorPath) return;
   try {
     const dir = path.dirname(cursorPath);
     if (cursorPath === defaultLogCursorPath()) {
@@ -2127,7 +2144,7 @@ export async function logsFetch(source: string = 'all', lines: number = 100, sin
 const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 async function paasLogsFollow(source: string, grep: string | null, level: string | null,
-                              keys: ApiKeys, cursorPath: string): Promise<number> {
+                              keys: ApiKeys, cursorPath: string | null): Promise<number> {
   console.error(`Streaming ${source} logs... (Ctrl+C to stop)`);
   const logPath = logsPath(source, true);
   let delay = 2;
@@ -2252,6 +2269,7 @@ async function cmdPaas(argv: string[], pre: { pk: string | null; sk: string | nu
     else if (arg === '--grep' && has) grep = a[++i];
     else if ((arg === '--level' || arg === '-l') && has) level = a[++i];
     else if (arg === '--cursor-file' && has) cursorPath = a[++i];
+    else if (arg.startsWith('--cursor-file=')) cursorPath = arg.slice('--cursor-file='.length); // empty -> default
     else if (arg === '--follow' || arg === '-f') follow = true;
     else if (arg === '--json') asJson = true;
     else if (arg === '-h' || arg === '--help') {

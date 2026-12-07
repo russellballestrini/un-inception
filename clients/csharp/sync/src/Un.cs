@@ -2403,6 +2403,7 @@ Requires a partner API key with log access enabled.";
             else if (a == "--grep" && hasNext) grep = rest[++i];
             else if ((a == "--level" || a == "-l") && hasNext) level = rest[++i];
             else if (a == "--cursor-file" && hasNext) cursorFile = rest[++i];
+            else if (a.StartsWith("--cursor-file=")) cursorFile = a.Substring("--cursor-file=".Length); // empty -> default
             else if (a == "--follow" || a == "-f") follow = true;
             else if (a == "--json") json = true;
             else if (a == "-h" || a == "--help") { Console.Error.WriteLine(PAAS_LOGS_HELP); return 0; }
@@ -2517,7 +2518,7 @@ Requires a partner API key with log access enabled.";
         try
         {
             if (path == null || !File.Exists(path)) return null;
-            if (!long.TryParse(File.ReadAllText(path).Trim(), out long ts) || ts <= 0) return null;
+            if (!long.TryParse(Un.ReadPrivateFile(path).Trim(), out long ts) || ts <= 0) return null;
             return $"{Math.Max(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts, 5)}s";
         }
         catch (Exception) { return null; }
@@ -2532,10 +2533,13 @@ Requires a partner API key with log access enabled.";
             string dir = Path.GetDirectoryName(Path.GetFullPath(path));
             string defaultPath = PaasCursorPath(null);
             bool ownDir = defaultPath != null && dir == Path.GetDirectoryName(Path.GetFullPath(defaultPath));
-            bool created = !Directory.Exists(dir);
-            if (created) Directory.CreateDirectory(dir);
-            // ~/.unsandbox (and any directory we create) stays 0700
-            if (IsUnixLike() && (created || ownDir)) chmod(dir, Convert.ToUInt32("700", 8));
+            // Only our own ~/.unsandbox is created / tightened to 0700; a custom
+            // --cursor-file parent is never created or chmod'ed.
+            if (ownDir)
+            {
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                if (IsUnixLike()) chmod(dir, Convert.ToUInt32("700", 8));
+            }
             WritePrivateFile(path, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\n");
         }
         catch (Exception) { }
