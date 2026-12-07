@@ -58,7 +58,7 @@ import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode, createProcess, proc, CreateProcess(std_out), StdStream(CreatePipe), waitForProcess)
 import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose, Handle, hGetLine, hIsEOF, hSetEncoding, mkTextEncoding)
 import System.Directory (createDirectoryIfMissing, setPermissions, getPermissions, setOwnerExecutable, removeFile, getTemporaryDirectory)
-import Data.List (isPrefixOf, intercalate)
+import Data.List (isPrefixOf, intercalate, stripPrefix)
 import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
@@ -2695,6 +2695,8 @@ parsePaasLogs ("--grep":v:rest) o = parsePaasLogs rest o { plGrep = Just v }
 parsePaasLogs ("--cursor-file":v:rest) o = parsePaasLogs rest o { plCursor = Just v }
 parsePaasLogs ("--json":rest) o = parsePaasLogs rest o { plJson = True }
 parsePaasLogs (a:rest) o
+  | Just v <- stripPrefix "--cursor-file=" a =  -- empty value -> our default cursor
+      parsePaasLogs rest o { plCursor = if null v then Nothing else Just v }
   | a `elem` ["-f", "--follow"] = parsePaasLogs rest o { plFollow = True }
   | not (null a) && head a /= '-' = parsePaasLogs rest o { plSource = a }
   | otherwise = parsePaasLogs rest o
@@ -2708,7 +2710,12 @@ defaultLogCursorPath = fmap (++ "/.unsandbox/paas_log_cursor") <$> getHomeDir
 readLogCursor :: Maybe FilePath -> IO (Maybe String)
 readLogCursor Nothing = return Nothing
 readLogCursor (Just path) = do
-  r <- try (BSC.unpack <$> BS.readFile path) :: IO (Either IOError String)
+  -- never follow a symlink planted at our cursor path (missing file -> Nothing)
+  r <- try (do
+      st <- System.Posix.Files.getSymbolicLinkStatus path
+      if System.Posix.Files.isSymbolicLink st
+        then ioError (userError ("refusing to read through symlink: " ++ path))
+        else BSC.unpack <$> BS.readFile path) :: IO (Either IOError String)
   now <- getPOSIXTime
   let nowS = floor now :: Integer
   return $ case r of
@@ -2723,9 +2730,12 @@ writeLogCursor Nothing = return ()
 writeLogCursor (Just path) = do
   _ <- try (do
       let dir = takeDirectory path
-      createDirectoryIfMissing True dir
       defPath <- defaultLogCursorPath
-      when (fmap takeDirectory defPath == Just dir) $ System.Posix.Files.setFileMode dir 0o700
+      -- only our own ~/.unsandbox is created / tightened; a custom
+      -- --cursor-file parent is never created or chmod'ed
+      when (fmap takeDirectory defPath == Just dir) $ do
+        createDirectoryIfMissing True dir
+        System.Posix.Files.setFileMode dir 0o700
       now <- getPOSIXTime
       writePrivateFile path (show (floor now :: Integer) ++ "\n")) :: IO (Either SomeException ())
   return ()

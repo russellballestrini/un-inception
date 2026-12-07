@@ -1124,8 +1124,8 @@ string session_get(const string& session_id, const string& public_key, const str
 string session_create(const string& shell, const string& network, const string& public_key, const string& secret_key, const string& os = "") {
     string os_field, os_err;
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
-    string body = "{\"shell\":\"" + (shell.empty() ? "bash" : shell) + "\"";
-    if (!network.empty()) body += ",\"network\":\"" + network + "\"";
+    string body = "{\"shell\":\"" + escape_json(shell.empty() ? string("bash") : shell) + "\"";
+    if (!network.empty()) body += ",\"network\":\"" + escape_json(network) + "\"";
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/sessions", body, public_key, secret_key);
@@ -1203,7 +1203,7 @@ string service_create(const string& name, const string& ports, const string& boo
     string body = "{\"name\":\"" + escape_json(name) + "\"";
     if (!ports.empty()) body += ",\"ports\":\"" + ports + "\"";
     if (!bootstrap.empty()) body += ",\"bootstrap\":\"" + escape_json(bootstrap) + "\"";
-    if (!network.empty()) body += ",\"network\":\"" + network + "\"";
+    if (!network.empty()) body += ",\"network\":\"" + escape_json(network) + "\"";
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/services", body, public_key, secret_key);
@@ -1268,7 +1268,7 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
             content << file.rdbuf();
             string b64 = base64_encode(content.str());
             string filename = input_files[i].substr(input_files[i].find_last_of("/\\") + 1);
-            json << "{\"filename\":\"" << filename << "\",\"content_base64\":\"" << b64 << "\"}";
+            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
         }
         json << "]";
     }
@@ -1381,7 +1381,7 @@ string snapshot_clone(const string& snapshot_id, const string& clone_type, const
     string body = "{\"type\":\"" + clone_type + "\"";
     if (!name.empty()) body += ",\"name\":\"" + escape_json(name) + "\"";
     if (!ports.empty()) body += ",\"ports\":\"" + ports + "\"";
-    if (!shell.empty()) body += ",\"shell\":\"" + shell + "\"";
+    if (!shell.empty()) body += ",\"shell\":\"" + escape_json(shell) + "\"";
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
@@ -1409,7 +1409,7 @@ string image_get(const string& image_id, const string& public_key, const string&
 }
 
 string image_publish(const string& source_type, const string& source_id, const string& name, const string& description, const string& public_key, const string& secret_key) {
-    string body = "{\"source_type\":\"" + source_type + "\",\"source_id\":\"" + source_id + "\"";
+    string body = "{\"source_type\":\"" + escape_json(source_type) + "\",\"source_id\":\"" + escape_json(source_id) + "\"";
     if (!name.empty()) body += ",\"name\":\"" + escape_json(name) + "\"";
     if (!description.empty()) body += ",\"description\":\"" + escape_json(description) + "\"";
     body += "}";
@@ -1443,7 +1443,7 @@ string image_unlock(const string& image_id, const string& public_key, const stri
 
 string image_set_visibility(const string& image_id, const string& visibility, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/visibility";
-    string body = "{\"visibility\":\"" + visibility + "\"}";
+    string body = "{\"visibility\":\"" + escape_json(visibility) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -1453,7 +1453,7 @@ string image_set_visibility(const string& image_id, const string& visibility, co
 
 string image_grant_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/grant";
-    string body = "{\"trusted_api_key\":\"" + trusted_key + "\"}";
+    string body = "{\"trusted_api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -1463,7 +1463,7 @@ string image_grant_access(const string& image_id, const string& trusted_key, con
 
 string image_revoke_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/revoke";
-    string body = "{\"trusted_api_key\":\"" + trusted_key + "\"}";
+    string body = "{\"trusted_api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -1495,7 +1495,7 @@ string image_spawn(const string& image_id, const string& name, const string& por
     if (!name.empty()) { body += "\"name\":\"" + escape_json(name) + "\""; has_field = true; }
     if (!ports.empty()) { body += string(has_field ? "," : "") + "\"ports\":\"" + ports + "\""; has_field = true; }
     if (!bootstrap.empty()) { body += string(has_field ? "," : "") + "\"bootstrap\":\"" + escape_json(bootstrap) + "\""; has_field = true; }
-    if (!network.empty()) { body += string(has_field ? "," : "") + "\"network\":\"" + network + "\""; }
+    if (!network.empty()) { body += string(has_field ? "," : "") + "\"network\":\"" + escape_json(network) + "\""; }
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
@@ -2013,8 +2013,8 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
     }
 
     if (artifacts) json << ",\"return_artifacts\":true";
-    if (!network.empty()) json << ",\"network\":\"" << network << "\"";
-    if (!TARGET_OS.empty()) json << ",\"os\":\"" << TARGET_OS << "\"";
+    if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+    if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
     json << "}";
 
@@ -2084,9 +2084,9 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
     }
 
     ostringstream json;
-    json << "{\"shell\":\"" << (shell.empty() ? "bash" : shell) << "\"";
-    if (!network.empty()) json << ",\"network\":\"" << network << "\"";
-    if (!TARGET_OS.empty()) json << ",\"os\":\"" << TARGET_OS << "\"";
+    json << "{\"shell\":\"" << escape_json(shell.empty() ? string("bash") : shell) << "\"";
+    if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+    if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
     if (tmux) json << ",\"persistence\":\"tmux\"";
     if (screen) json << ",\"persistence\":\"screen\"";
@@ -2105,7 +2105,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
             content << file.rdbuf();
             string b64 = base64_encode(content.str());
             string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-            json << "{\"filename\":\"" << filename << "\",\"content_base64\":\"" << b64 << "\"}";
+            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
         }
         json << "]";
     }
@@ -2287,7 +2287,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 content << file.rdbuf();
                 string b64 = base64_encode(content.str());
                 string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << filename << "\",\"content_base64\":\"" << b64 << "\"}";
+                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
             }
             json << "]";
         }
@@ -2350,9 +2350,9 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
     if (!name.empty()) {
         ostringstream json;
-        json << "{\"name\":\"" << name << "\"";
+        json << "{\"name\":\"" << escape_json(name) << "\"";
         if (!ports.empty()) json << ",\"ports\":[" << ports << "]";
-        if (!type.empty()) json << ",\"service_type\":\"" << type << "\"";
+        if (!type.empty()) json << ",\"service_type\":\"" << escape_json(type) << "\"";
         if (!bootstrap.empty()) {
             json << ",\"bootstrap\":\"" << escape_json(bootstrap) << "\"";
         }
@@ -2380,12 +2380,12 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 content << file.rdbuf();
                 string b64 = base64_encode(content.str());
                 string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << filename << "\",\"content_base64\":\"" << b64 << "\"}";
+                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
             }
             json << "]";
         }
-        if (!network.empty()) json << ",\"network\":\"" << network << "\"";
-        if (!TARGET_OS.empty()) json << ",\"os\":\"" << TARGET_OS << "\"";
+        if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+        if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
         if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
         if (unfreeze_on_demand >= 0) json << ",\"unfreeze_on_demand\":" << (unfreeze_on_demand ? "true" : "false");
         json << "}";
@@ -2515,7 +2515,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
             exit(1);
         }
         ostringstream json;
-        json << "{\"source_type\":\"" << source_type << "\",\"source_id\":\"" << publish << "\"";
+        json << "{\"source_type\":\"" << escape_json(source_type) << "\",\"source_id\":\"" << escape_json(publish) << "\"";
         if (!name.empty()) {
             json << ",\"name\":\"" << escape_json(name) << "\"";
         }
@@ -2536,7 +2536,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
             exit(1);
         }
         ostringstream json;
-        json << "{\"visibility\":\"" << visibility << "\"}";
+        json << "{\"visibility\":\"" << escape_json(visibility) << "\"}";
         string path = "/images/" + visibility_id + "/visibility";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
         string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
@@ -2883,7 +2883,11 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
         return 3;
     }
     const char* home = getenv("HOME");
-    string dir = string((home && home[0] != '\0') ? home : ".") + "/.unsandbox";
+    if (!home || home[0] == '\0') {
+        cerr << "Error: HOME is not set; cannot store our rotation challenge in ~/.unsandbox" << endl;
+        return 2;
+    }
+    string dir = string(home) + "/.unsandbox";
     string digest = sha256_raw(public_key);
     static const char hex_chars[] = "0123456789abcdef";
     string prefix;
@@ -3009,9 +3013,12 @@ int main(int argc, char* argv[]) {
 
     if (account_index >= 0) {
         // --account N: load from ~/.unsandbox/accounts.csv, bypassing env vars
+        // Skip our home CSV when HOME is unset/empty (never fall back to ".")
         const char* home = getenv("HOME");
-        string csv_path = string((home && home[0] != '\0') ? home : ".") + "/.unsandbox/accounts.csv";
-        auto creds = loadAccountsCSV(csv_path, account_index);
+        bool has_home = home && home[0] != '\0';
+        string csv_path = has_home ? string(home) + "/.unsandbox/accounts.csv" : string();
+        pair<string, string> creds;
+        if (has_home) creds = loadAccountsCSV(csv_path, account_index);
         if (creds.first.empty()) {
             // fall back to ./accounts.csv
             csv_path = "accounts.csv";
@@ -3040,9 +3047,12 @@ int main(int argc, char* argv[]) {
         if (env_acct) env_account = atoi(env_acct);
 
         if (public_key.empty()) {
+            // Skip our home CSV when HOME is unset/empty (never fall back to ".")
             const char* home = getenv("HOME");
-            string csv_path = string((home && home[0] != '\0') ? home : ".") + "/.unsandbox/accounts.csv";
-            auto creds = loadAccountsCSV(csv_path, env_account >= 0 ? env_account : 0);
+            bool has_home = home && home[0] != '\0';
+            string csv_path = has_home ? string(home) + "/.unsandbox/accounts.csv" : string();
+            pair<string, string> creds;
+            if (has_home) creds = loadAccountsCSV(csv_path, env_account >= 0 ? env_account : 0);
             if (creds.first.empty()) {
                 csv_path = "accounts.csv";
                 creds = loadAccountsCSV(csv_path, env_account >= 0 ? env_account : 0);

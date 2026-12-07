@@ -1224,7 +1224,9 @@ let isSymlink (path: string) =
 // random temp name in our target's directory with CreateNew (O_EXCL) under
 // umask 077, write + flush to disk, then rename over our target.
 // Our temp is removed on any failure, so a crash never leaves a partial file.
-let writePrivateFile (path: string) (content: string) =
+// mode (octal string, e.g. "600" / "700") is set on our temp BEFORE our rename,
+// so our target never exists with a looser mode.
+let writePrivateFileMode (path: string) (content: string) (mode: string) =
     let full = Path.GetFullPath(path)
     if isSymlink full then raise (IOException(sprintf "refusing to write through symlink: %s" full))
     let tmp =
@@ -1241,7 +1243,8 @@ let writePrivateFile (path: string) (content: string) =
         finally
             if unix then umask(oldMask) |> ignore
         if unix then
-            chmod(tmp, Convert.ToUInt32("600", 8)) |> ignore
+            if chmod(tmp, Convert.ToUInt32(mode, 8)) <> 0 then
+                raise (IOException(sprintf "chmod failed for %s" tmp))
             if rename(tmp, full) <> 0 then
                 raise (IOException(sprintf "rename failed for %s" full))
         elif File.Exists(full) then
@@ -1251,6 +1254,9 @@ let writePrivateFile (path: string) (content: string) =
     with _ ->
         (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
         reraise ()
+
+let writePrivateFile (path: string) (content: string) =
+    writePrivateFileMode path content "600"
 
 // Home directory: $HOME, then the platform profile folder; None when neither is set.
 let getHomeDir () =
@@ -1508,14 +1514,12 @@ let paasCursorPath (overridePath: string option) =
     match overridePath with
     | Some p when p <> "" -> Some p
     | _ ->
-        let envHome = Environment.GetEnvironmentVariable("HOME")
-        let home = if String.IsNullOrEmpty(envHome) then Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) else envHome
-        if String.IsNullOrEmpty(home) then None else Some (Path.Combine(home, ".unsandbox", "paas_log_cursor"))
+        getHomeDir () |> Option.map (fun home -> Path.Combine(home, ".unsandbox", "paas_log_cursor"))
 
 let paasCursorRead (path: string option) =
     try
         match path with
-        | Some p when File.Exists(p) ->
+        | Some p when File.Exists(p) && not (isSymlink p) ->
             (match Int64.TryParse(File.ReadAllText(p).Trim()) with
              | true, ts when ts > 0L -> Some (sprintf "%ds" (max 5L (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts)))
              | _ -> None)
@@ -1532,11 +1536,11 @@ let paasCursorWrite (path: string option) =
                 match paasCursorPath None with
                 | Some d -> dir = Path.GetDirectoryName(Path.GetFullPath(d))
                 | None -> false
-            let created = not (Directory.Exists(dir))
-            if created then Directory.CreateDirectory(dir) |> ignore
-            // ~/.unsandbox (and any directory we create) stays 0700
-            if isUnixLike () && (created || ownDir) then
-                chmod(dir, Convert.ToUInt32("700", 8)) |> ignore
+            // Only our own ~/.unsandbox is created / tightened to 0700; a custom
+            // --cursor-file parent is never created or chmod'ed.
+            if ownDir then
+                if not (Directory.Exists(dir)) then Directory.CreateDirectory(dir) |> ignore
+                if isUnixLike () then chmod(dir, Convert.ToUInt32("700", 8)) |> ignore
             writePrivateFile p (sprintf "%d\n" (DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
         | None -> ()
     with _ -> ()
@@ -1702,6 +1706,8 @@ let cmdPaas (rest: string[]) =
             | "--grep" when hasNext -> i <- i + 1; grep <- Some rest.[i]
             | "--level" | "-l" when hasNext -> i <- i + 1; level <- Some rest.[i]
             | "--cursor-file" when hasNext -> i <- i + 1; cursorFile <- Some rest.[i]
+            | _ when a.StartsWith("--cursor-file=") ->
+                cursorFile <- Some (a.Substring("--cursor-file=".Length)) // empty -> default
             | "--follow" | "-f" -> follow <- true
             | "--json" -> json <- true
             | "-h" | "--help" -> help <- true
@@ -1991,9 +1997,9 @@ let cmdService (args: Args) =
             let bootstrapText = bootstrap.ToString()
             if args.ServiceDumpFile.IsSome then
                 try
-                    writePrivateFile args.ServiceDumpFile.Value bootstrapText
-                    // bootstrap scripts are meant to be run: owner-only rwx (0700)
-                    if isUnixLike () then chmod(args.ServiceDumpFile.Value, Convert.ToUInt32("700", 8)) |> ignore
+                    // bootstrap scripts are meant to be run: owner-only rwx (0700),
+                    // set on our temp before our rename (no post-rename chmod window)
+                    writePrivateFileMode args.ServiceDumpFile.Value bootstrapText "700"
                     printfn "Bootstrap saved to %s" args.ServiceDumpFile.Value
                 with ex ->
                     eprintfn "%sError: Could not write to %s: %s%s" red args.ServiceDumpFile.Value ex.Message reset

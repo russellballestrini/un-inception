@@ -2176,7 +2176,12 @@ fn cmd_languages(json_output bool, api_key string) {
 // Mirrors resolve_credentials' tiers; call before main injects env vars.
 fn credentials_csv_path(account_index int, explicit_pub_key string) string {
 	home := os.getenv('HOME')
-	home_csv := (if home != '' { home } else { '.' }) + '/.unsandbox/accounts.csv'
+	// Skip our home CSV when HOME is unset/empty (never fall back to '.')
+	mut candidates := []string{}
+	if home != '' {
+		candidates << home + '/.unsandbox/accounts.csv'
+	}
+	candidates << 'accounts.csv'
 	mut row := account_index
 	if row < 0 {
 		if explicit_pub_key != '' || os.getenv('UNSANDBOX_PUBLIC_KEY') != ''
@@ -2186,7 +2191,7 @@ fn credentials_csv_path(account_index int, explicit_pub_key string) string {
 		env_acct := os.getenv('UNSANDBOX_ACCOUNT')
 		row = if env_acct != '' && env_acct.int() >= 0 { env_acct.int() } else { 0 }
 	}
-	for path in [home_csv, 'accounts.csv'] {
+	for path in candidates {
 		if creds := load_accounts_csv(path, row) {
 			_ = creds
 			return path
@@ -2307,7 +2312,11 @@ fn cmd_key_rotate(otp_flag string, creds_csv string) {
 	pub_key := get_public_key()
 	secret_key := get_secret_key()
 	home := os.getenv('HOME')
-	unsandbox_dir := (if home != '' { home } else { '.' }) + '/.unsandbox'
+	if home == '' {
+		eprintln('Error: HOME is not set; cannot store our rotation challenge in ~/.unsandbox')
+		exit(2)
+	}
+	unsandbox_dir := home + '/.unsandbox'
 	challenge_file := '${unsandbox_dir}/rotate-${sha256.hexhash(pub_key)[..16]}.challenge'
 
 	mut status := 0
@@ -2390,10 +2399,12 @@ fn resolve_credentials(account_index int, explicit_pub_key string) (string, stri
 	if account_index >= 0 {
 		// --account N: load from ~/.unsandbox/accounts.csv, bypassing env vars
 		home := os.getenv('HOME')
-		csv_path := (if home != '' { home } else { '.' }) + '/.unsandbox/accounts.csv'
-		if creds := load_accounts_csv(csv_path, account_index) {
-			pk := if explicit_pub_key != '' { explicit_pub_key } else { creds[0] }
-			return pk, creds[1]
+		// Skip our home CSV when HOME is unset/empty (never fall back to '.')
+		if home != '' {
+			if creds := load_accounts_csv(home + '/.unsandbox/accounts.csv', account_index) {
+				pk := if explicit_pub_key != '' { explicit_pub_key } else { creds[0] }
+				return pk, creds[1]
+			}
 		}
 		// fall back to ./accounts.csv
 		if creds := load_accounts_csv('accounts.csv', account_index) {
@@ -2422,11 +2433,13 @@ fn resolve_credentials(account_index int, explicit_pub_key string) (string, stri
 
 	if pub_key == '' {
 		home := os.getenv('HOME')
-		csv_path := (if home != '' { home } else { '.' }) + '/.unsandbox/accounts.csv'
 		row := if env_account >= 0 { env_account } else { 0 }
-		if creds := load_accounts_csv(csv_path, row) {
-			pub_key = creds[0]
-			sec_key = creds[1]
+		// Skip our home CSV when HOME is unset/empty (never fall back to '.')
+		if home != '' {
+			if creds := load_accounts_csv(home + '/.unsandbox/accounts.csv', row) {
+				pub_key = creds[0]
+				sec_key = creds[1]
+			}
 		}
 		if pub_key == '' {
 			if creds2 := load_accounts_csv('accounts.csv', row) {
