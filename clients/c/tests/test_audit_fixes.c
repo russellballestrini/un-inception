@@ -45,6 +45,7 @@ extern int parse_retry_after_header(const char *line, size_t len, long *out);
 extern void print_http_error_ex(long http_code, const char *body, long retry_after_hdr);
 extern char *un_read_log_cursor(const char *custom_path);
 extern int un_write_log_cursor(const char *custom_path);
+extern int un_parse_cursor_file_arg(int argc, char **argv, int *i, const char **out);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -1385,6 +1386,139 @@ static void test_paas_log_cursor_file(void) {
     rmdir(dir);
 }
 
+/* ============================================================================
+ * W21-U3: bounded artifact array parsing, stdin -a, umask-safe exec perms
+ * ============================================================================ */
+
+static int read_exact(const char *path, const char *want) {
+    size_t n = 0;
+    char *d = read_file(path, &n);
+    int ok = d && n == strlen(want) && memcmp(d, want, n) == 0;
+    free(d);
+    return ok;
+}
+
+static void test_artifact_array_bounds(void) {
+    printf("\nTesting W21-U3: bounded artifact JSON parsing & umask-safe perms...\n");
+
+    char tmpl[] = "/tmp/un_audit_bounds_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL, "created temp directory for artifact bound tests");
+    if (!dir) return;
+    char path[512], path2[512];
+    int rc;
+    struct stat st;
+
+    /* 1. Empty array must not walk into a later object's "filename" */
+    const char *empty_json =
+        "{\"exit_code\":0,\"artifacts\":[],\"metadata\":{\"filename\":\"stolen.txt\","
+        "\"content_base64\":\"QUFBQQ==\"}}";
+    rc = parse_and_print_response(empty_json, 1, dir, NULL);
+    snprintf(path, sizeof(path), "%s/stolen.txt", dir);
+    CHECK(rc == 0 && access(path, F_OK) != 0,
+          "\"artifacts\":[] never reads a later metadata object");
+
+    const char *empty_ws_json =
+        "{\"exit_code\":0, \"artifacts\": [ ], \"metadata\": {\"filename\": \"stolen.txt\", "
+        "\"content_base64\": \"QUFBQQ==\"}}";
+    rc = parse_and_print_response(empty_ws_json, 1, dir, NULL);
+    CHECK(rc == 0 && access(path, F_OK) != 0,
+          "\"artifacts\": [ ] (whitespace) never reads a later metadata object");
+
+    /* 2. Whitespace after ':' and inside the array is accepted */
+    const char *ws_json =
+        "{\"exit_code\":0, \"artifacts\" : [ {\"filename\": \"ws.txt\", "
+        "\"content_base64\": \"SGVsbG8=\"} ] }";
+    rc = parse_and_print_response(ws_json, 1, dir, NULL);
+    snprintf(path, sizeof(path), "%s/ws.txt", dir);
+    CHECK(rc == 0 && read_exact(path, "Hello"), "\"artifacts\": [ ... ] with whitespace is saved");
+    unlink(path);
+
+    /* 3. An artifact missing "filename" must not steal the next object's name */
+    const char *iso_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"content_base64\":\"QUFBQQ==\"},"
+        "{\"filename\":\"second.txt\",\"content_base64\":\"QkJCQg==\"}]}";
+    rc = parse_and_print_response(iso_json, 1, dir, NULL);
+    snprintf(path, sizeof(path), "%s/a.out", dir);
+    snprintf(path2, sizeof(path2), "%s/second.txt", dir);
+    CHECK(rc == 0 && read_exact(path, "AAAA"),
+          "artifact missing filename falls back to a.out with its own content");
+    CHECK(read_exact(path2, "BBBB"), "next artifact keeps its own filename and content");
+    unlink(path);
+    unlink(path2);
+
+    /* 4. Nested "filename" inside an artifact never shadows the missing top-level one */
+    const char *nested_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"meta\":{\"filename\":\"nested.txt\"},"
+        "\"content_base64\":\"QUFBQQ==\"}]}";
+    rc = parse_and_print_response(nested_json, 1, dir, NULL);
+    snprintf(path, sizeof(path), "%s/nested.txt", dir);
+    snprintf(path2, sizeof(path2), "%s/a.out", dir);
+    CHECK(rc == 0 && access(path, F_OK) != 0 && read_exact(path2, "AAAA"),
+          "nested filename inside an artifact object is not used");
+    unlink(path2);
+
+    /* 5. Stdin source "-" with an ELF artifact keeps the API filename */
+    const char *elf_json =
+        "{\"exit_code\":0,\"artifacts\":[{\"filename\":\"prog\",\"content_base64\":\"f0VMRgIB\"}]}";
+    mode_t old_mask = umask(0022);
+    rc = parse_and_print_response(elf_json, 1, dir, "-");
+    snprintf(path, sizeof(path), "%s/prog", dir);
+    CHECK(rc == 0 && stat(path, &st) == 0 && st.st_size == 6,
+          "source_file \"-\" (stdin) saves ELF artifact under API filename");
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0755,
+          "executable artifact is 0755 under umask 0022");
+    unlink(path);
+
+    /* 6. umask 0077: executable artifact must be 0700, never widened to 0755 */
+    umask(0077);
+    rc = parse_and_print_response(elf_json, 1, dir, "-");
+    umask(old_mask);
+    CHECK(rc == 0 && stat(path, &st) == 0 && (st.st_mode & 0777) == 0700,
+          "executable artifact is 0700 (not 0755) under umask 0077");
+    unlink(path);
+
+    rmdir(dir);
+}
+
+static void test_cursor_file_arg(void) {
+    printf("\nTesting W21-U3: paas logs --cursor-file argument parsing...\n");
+    const char *out;
+    int i, r;
+
+    char *a1[] = {"un", "--cursor-file=/tmp/ops.cursor"};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(2, a1, &i, &out);
+    CHECK(r == 1 && i == 1 && out && strcmp(out, "/tmp/ops.cursor") == 0,
+          "--cursor-file=PATH sets the path without consuming the next arg");
+
+    char *a2[] = {"un", "--cursor-file", "./ops.cursor"};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(3, a2, &i, &out);
+    CHECK(r == 1 && i == 2 && out && strcmp(out, "./ops.cursor") == 0,
+          "--cursor-file PATH consumes the next arg");
+
+    char *a3[] = {"un", "--cursor-file"};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(2, a3, &i, &out);
+    CHECK(r == -1 && out == NULL, "--cursor-file with no argument is an error");
+
+    char *a4[] = {"un", "--cursor-file="};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(2, a4, &i, &out);
+    CHECK(r == -1 && out == NULL, "--cursor-file= (empty) is an error");
+
+    char *a5[] = {"un", "--cursor-file", ""};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(3, a5, &i, &out);
+    CHECK(r == -1 && out == NULL, "--cursor-file \"\" (empty) is an error");
+
+    char *a6[] = {"un", "--cursor-filex"};
+    i = 1; out = NULL;
+    r = un_parse_cursor_file_arg(2, a6, &i, &out);
+    CHECK(r == 0 && i == 1 && out == NULL, "unrelated flag is not matched");
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1401,6 +1535,8 @@ int main(void) {
     test_empty_home();
     test_base_url_validation();
     test_paas_log_cursor_file();
+    test_artifact_array_bounds();
+    test_cursor_file_arg();
     test_curl_defaults_and_error_ux();
     test_http_and_library_contracts();
 

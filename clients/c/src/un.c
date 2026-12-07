@@ -1452,7 +1452,12 @@ static int write_artifact_file_safe(const char *artifact_dir, const char *fname,
     }
 
     if (make_executable) {
-        if (fchmod(fd, 0755) != 0) {
+        // Add execute bits only where the umask-filtered create mode already
+        // granted read (0644 -> 0755 under umask 022, 0600 -> 0700 under
+        // umask 077): a fixed 0755 would widen a private file to the world.
+        struct stat st;
+        if (fstat(fd, &st) != 0 ||
+            fchmod(fd, (st.st_mode & 0777) | ((st.st_mode & 0444) >> 2)) != 0) {
             fprintf(stderr, "Error: Failed setting permissions on artifact '%s': %s\n", fname, strerror(errno));
             close(fd);
             return -1;
@@ -2351,6 +2356,44 @@ void format_bytes(long long bytes, char *buf, size_t bufsize) {
     }
 }
 
+static const char* json_find_array(const char *json, const char *key);
+
+// Walk the response's "artifacts" array one object at a time, never past the
+// array's closing ']'. *cursor and *arr_end must start NULL. Each artifact
+// {...} is bounded with json_skip_value() and copied out, so a field missing
+// from one object can never be read from a later object or from a sibling key
+// after the array (e.g. "artifacts": [], "metadata": {"filename": ...}).
+// Returns the copied object (caller frees), or NULL when done / absent.
+static char* artifact_next_object(const char *json, const char **cursor, const char **arr_end) {
+    if (!*cursor) {
+        const char *arr = json ? json_find_array(json, "artifacts") : NULL;
+        if (!arr) return NULL;
+        *arr_end = json_skip_value(arr - 1);  // one past the matching ']'
+        *cursor = arr;
+    }
+    const char *p = *cursor;
+    const char *end = *arr_end;
+    while (p && p < end) {
+        p = json_skip_ws(p);
+        if (p >= end || !*p || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        const char *e = json_skip_value(p);
+        if (e <= p || e > end) break;
+        if (*p == '{') {
+            size_t n = (size_t)(e - p);
+            char *obj = malloc(n + 1);
+            if (!obj) break;
+            memcpy(obj, p, n);
+            obj[n] = '\0';
+            *cursor = e;
+            return obj;
+        }
+        p = e;  // skip non-object elements
+    }
+    *cursor = end;
+    return NULL;
+}
+
 // Get basename without extension
 char* get_basename_no_ext(const char *path) {
     const char *base = strrchr(path, '/');
@@ -2395,14 +2438,14 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
 
     // Handle artifacts - API returns "artifacts":[{"filename":"...", "content_base64":"..."}]
     if (save_artifacts) {
-        const char *artifacts_start = strstr(json_response, "\"artifacts\":[");
-        if (artifacts_start) {
-            const char *pos = artifacts_start + 13; // Skip "artifacts":[
-
-            // Process each artifact in array
-            while ((pos = strchr(pos, '{')) != NULL) {
-                char *artifact_data = extract_json_string(pos, "content_base64");
-                char *artifact_filename = extract_json_string(pos, "filename");
+        const char *pos = NULL, *arr_end = NULL;
+        {
+            char *obj;
+            // Process each artifact object, bounded to the artifacts array
+            while ((obj = artifact_next_object(json_response, &pos, &arr_end)) != NULL) {
+                char *artifact_data = json_top_text(obj, "content_base64");
+                char *artifact_filename = json_top_text(obj, "filename");
+                free(obj);
 
                 if (artifact_data) {
                     size_t decoded_len;
@@ -2420,7 +2463,9 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
                                        ((decoded[0] == 0xCF && decoded[1] == 0xFA) ||
                                         (decoded[0] == 0xFE && decoded[1] == 0xED));
 
-                        if ((is_elf || is_pe || is_macho) && source_file) {
+                        // Stdin source ("-") has no basename: keep the API filename
+                        if ((is_elf || is_pe || is_macho) && source_file &&
+                            strcmp(source_file, "-") != 0) {
                             source_basename = get_basename_no_ext(source_file);
                             fname = source_basename;
                         }
@@ -2433,11 +2478,6 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
                             free(decoded);
                             free(artifact_data);
                             if (artifact_filename) free(artifact_filename);
-                            pos++;
-                            const char *next_obj = strchr(pos, '{');
-                            const char *end_arr = strchr(pos, ']');
-                            if (!next_obj || (end_arr && end_arr < next_obj)) break;
-                            pos = next_obj;
                             continue;
                         }
 
@@ -2570,13 +2610,6 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
                     free(artifact_data);
                 }
                 if (artifact_filename) free(artifact_filename);
-
-                // Move to next object
-                pos++;
-                const char *next_obj = strchr(pos, '{');
-                const char *end_arr = strchr(pos, ']');
-                if (!next_obj || (end_arr && end_arr < next_obj)) break;
-                pos = next_obj;
             }
         }
     }
@@ -4054,14 +4087,14 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
 
     if (res == CURLE_OK && response.data && save_artifacts) {
         // Parse artifacts from response with container name for postfixing filenames
-        const char *artifacts_start = strstr(response.data, "\"artifacts\":[");
-        if (artifacts_start) {
-            const char *pos = artifacts_start + 13; // Skip "artifacts":[
-
-            // Process each artifact in array
-            while ((pos = strchr(pos, '{')) != NULL) {
-                char *artifact_data = extract_json_string(pos, "content_base64");
-                char *artifact_filename = extract_json_string(pos, "filename");
+        const char *pos = NULL, *arr_end = NULL;
+        {
+            char *obj;
+            // Process each artifact object, bounded to the artifacts array
+            while ((obj = artifact_next_object(response.data, &pos, &arr_end)) != NULL) {
+                char *artifact_data = json_top_text(obj, "content_base64");
+                char *artifact_filename = json_top_text(obj, "filename");
+                free(obj);
 
                 if (artifact_data) {
                     size_t decoded_len;
@@ -4109,13 +4142,6 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
                     free(artifact_data);
                 }
                 if (artifact_filename) free(artifact_filename);
-
-                // Move to next object
-                pos++;
-                const char *next_obj = strchr(pos, '{');
-                const char *end_arr = strchr(pos, ']');
-                if (!next_obj || (end_arr && end_arr < next_obj)) break;
-                pos = next_obj;
             }
         }
     }
@@ -4523,6 +4549,31 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
 // `paas logs --cursor-file PATH` overrides the location (both batch and
 // --follow mode); g_paas_cursor_file holds that override for the CLI.
 static const char *g_paas_cursor_file = NULL;
+
+// Parse `--cursor-file PATH` / `--cursor-file=PATH` at argv[*i]. Returns 0 when
+// argv[*i] is not this flag, 1 with *out set (and *i advanced past a separate
+// PATH), or -1 after printing an error when the path is missing or empty.
+int un_parse_cursor_file_arg(int argc, char **argv, int *i, const char **out) {
+    const char *a = argv[*i];
+    const char *val;
+    if (strcmp(a, "--cursor-file") == 0) {
+        if (*i + 1 >= argc) {
+            fprintf(stderr, "Error: --cursor-file requires a PATH argument\n");
+            return -1;
+        }
+        val = argv[++*i];
+    } else if (strncmp(a, "--cursor-file=", 14) == 0) {
+        val = a + 14;
+    } else {
+        return 0;
+    }
+    if (!val[0]) {
+        fprintf(stderr, "Error: --cursor-file requires a non-empty path\n");
+        return -1;
+    }
+    *out = val;
+    return 1;
+}
 
 static const char *get_log_cursor_path(void) {
     static char path[512];
@@ -15239,13 +15290,9 @@ jobs_cleanup:
                     do_stream = 1;
                 } else if (strcmp(argv[i], "--json") == 0) {
                     json_output = 1;
-                } else if (strcmp(argv[i], "--cursor-file") == 0 && i + 1 < argc) {
-                    i++;
-                    if (!argv[i][0]) {
-                        fprintf(stderr, "Error: --cursor-file requires a non-empty path\n");
-                        return 1;
-                    }
-                    g_paas_cursor_file = argv[i];
+                } else if (strcmp(argv[i], "--cursor-file") == 0 ||
+                           strncmp(argv[i], "--cursor-file=", 14) == 0) {
+                    if (un_parse_cursor_file_arg(argc, argv, &i, &g_paas_cursor_file) < 0) return 1;
                 } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                     show_help = 1;
                 }
@@ -15269,6 +15316,7 @@ jobs_cleanup:
                 fprintf(stderr, "  --json             Output raw JSON response\n");
                 fprintf(stderr, "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor);\n");
                 fprintf(stderr, "                     read for --since when omitted, written (0600) on success\n");
+                fprintf(stderr, "                     (also accepted as --cursor-file=PATH)\n");
                 fprintf(stderr, "  -p KEY             Public key\n");
                 fprintf(stderr, "  -k KEY             Secret key\n");
                 fprintf(stderr, "  -h                 Show this help\n");
