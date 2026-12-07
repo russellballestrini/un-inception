@@ -350,72 +350,16 @@ P.FOLLOW_NEW3 = '''                    elif status < 500:
                         return 1
 '''
 
-P.CLI_MAIN = '''async def _async_main():
-    """Async main entry point for CLI."""
-    if len(sys.argv) > 1 and sys.argv[1] == "paas":
-        sys.exit(await _paas_command(sys.argv[2:]))
-    argv = sys.argv[1:]
-    parser = _build_parser()
-    first = _first_positional(parser, argv)
-    if first is not None and first not in CLI_SUBCOMMANDS:
-        # Execute mode: un_async.py FILE  or  un_async.py -s LANG 'code'
-        parser = _build_parser(subcommands=False)
-    args = parser.parse_args(argv)
-
-    # Resolve credentials
-    try:
-        public_key, secret_key = _resolve_credentials(
-            args.public_key, args.secret_key, args.account
-        )
-    except CredentialsError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(3)
-
-    try:
-        # Handle subcommands
-        if args.command == "session":
-            await _handle_session_command(args, public_key, secret_key)
-        elif args.command == "service":
-            await _handle_service_command(args, public_key, secret_key)
-        elif args.command == "service-env":
-            await _handle_service_env_command(args, public_key, secret_key)
-        elif args.command == "snapshot":
-            await _handle_snapshot_command(args, public_key, secret_key)
-        elif args.command == "image":
-            await _handle_image_command(args, public_key, secret_key)
-        elif args.command == "key":
-            if getattr(args, "rotate", False):
-                await _handle_key_rotate(args, public_key, secret_key)
-            elif getattr(args, "buy_credit", False):
-                _handle_key_buy_credit(public_key, secret_key)
-            else:
-                await _handle_key_command(public_key, secret_key)
-        elif args.command == "languages":
-            await _handle_languages_command(args, public_key, secret_key)
-        elif args.source or args.shell:
-            await _handle_execute_command(args, public_key, secret_key)
-        else:
-            parser.print_help()
-            sys.exit(2)
-    except CredentialsError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(3)
-    except UnsandboxAPIError as e:
-        print(format_http_error(e), file=sys.stderr)
-        sys.exit(3 if e.status_code == 401 else 4)
-    except aiohttp.ClientResponseError as e:
+# cli_main is derived from sync's cli_main (see derive_cli_main below) so
+# argv handling (leading flags before `paas`, help-before-credentials guard)
+# never drifts. Only our transport-specific error handler differs:
+P.CLI_HTTP_ERROR_OLD = '''    except requests.exceptions.HTTPError as e:
+        if e.response is not None and e.response.status_code == 401:
+'''
+P.CLI_HTTP_ERROR_NEW = '''    except aiohttp.ClientResponseError as e:
         if e.status == 401:
-            print("Error: Authentication failed", file=sys.stderr)
-            sys.exit(3)
-        print(f"Error: API error - {e}", file=sys.stderr)
-        sys.exit(4)
-    except aiohttp.ClientError as e:
-        print(f"Error: Network error - {e}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-
+'''
+P.CLI_WRAPPER = '''
 
 def cli_main():
     """Main entry point for CLI - wraps async main."""
@@ -455,6 +399,22 @@ def replace_functions(text, mapping):
     return "".join(lines)
 
 
+def derive_cli_main(text):
+    """Sync cli_main renamed to _async_main (asyncify adds awaits), plus a sync wrapper."""
+    tree = ast.parse(text)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "cli_main")
+    body = "".join(text.splitlines(keepends=True)[node.lineno - 1:node.end_lineno])
+    body = sub_once(body, "def cli_main():\n", "def _async_main():\n")
+    body = sub_once(body, '"""Main entry point for CLI."""', '"""Async main entry point for CLI."""')
+    body = sub_once(body, P.CLI_HTTP_ERROR_OLD, P.CLI_HTTP_ERROR_NEW)
+    return body + P.CLI_WRAPPER
+
+
+def sub_once(text, old, new):
+    assert text.count(old) == 1, old[:80]
+    return text.replace(old, new)
+
+
 src = replace_functions(src, {
     "_check_requests": P.CHECK,
     "_init_http_error_base": P.INIT_HTTP_ERROR,
@@ -462,16 +422,11 @@ src = replace_functions(src, {
     "_make_request_with_sudo": "",
     "_portal_logs_get": P.PORTAL,
     "_sse_entries": P.SSE,
-    "cli_main": P.CLI_MAIN,
+    "cli_main": derive_cli_main(src),
 })
 
 
 # ---- 3. snippet replacements inside streaming code
-def sub_once(text, old, new):
-    assert text.count(old) == 1, old[:80]
-    return text.replace(old, new)
-
-
 src = sub_once(src, P.LOGS_STREAM_OLD, P.LOGS_STREAM_NEW)
 src = sub_once(src, P.FOLLOW_OLD, P.FOLLOW_NEW)
 src = sub_once(src, P.FOLLOW_OLD2, P.FOLLOW_NEW2)

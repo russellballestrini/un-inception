@@ -3197,13 +3197,24 @@ def logs_stream(
                 print(f"{src:<12} {line}", flush=True)
 
 
-def _log_cursor_path() -> Path:
-    return Path(os.environ.get("HOME", str(Path.home()))) / ".unsandbox" / "paas_log_cursor"
+def _log_cursor_path() -> Optional[Path]:
+    """~/.unsandbox/paas_log_cursor, or None when HOME is unset/empty.
+
+    Never fall back to a relative path: an empty HOME would otherwise put our
+    cursor in the current working directory.
+    """
+    home = os.environ.get("HOME", "")
+    if not home:
+        return None
+    return Path(home) / ".unsandbox" / "paas_log_cursor"
 
 
 def _read_log_cursor() -> Optional[str]:
+    p = _log_cursor_path()
+    if p is None:
+        return None
     try:
-        ts = int(_log_cursor_path().read_text().strip())
+        ts = int(p.read_text().strip())
     except (OSError, ValueError):
         return None
     if ts <= 0:
@@ -3212,8 +3223,10 @@ def _read_log_cursor() -> Optional[str]:
 
 
 def _write_log_cursor() -> None:
+    p = _log_cursor_path()
+    if p is None:
+        return
     try:
-        p = _log_cursor_path()
         p.parent.mkdir(mode=0o700, exist_ok=True)
         try:
             os.chmod(p.parent, 0o700)
