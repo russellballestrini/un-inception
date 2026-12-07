@@ -1524,27 +1524,11 @@ static const char* ci_strstr(const char *haystack, const char *needle) {
     return NULL;
 }
 
-// Extract JSON string value (simple parser)
-char* extract_json_string(const char *json, const char *key) {
-    if (!json || !key) return NULL;
-    // Matches "key":"value" with optional whitespace around the colon
-    char search[256];
-    snprintf(search, sizeof(search), "\"%s\"", key);
-    const char *start = NULL;
-    for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
-        const char *q = p + strlen(search);
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-        if (*q != ':') continue;
-        q++;
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
-        if (*q != '"') continue;
-        start = q + 1;
-        break;
-    }
-    if (!start) return NULL;
-
-    const char *end = scan_json_string_end(start);
-
+// Unescape the JSON string body [start, end) (no surrounding quotes) into a
+// fresh heap string: \n \t \r \b \f \/ \\ \" and \uXXXX (incl. surrogate
+// pairs) become their characters. Caller frees; NULL on OOM.
+static char* json_unescape_range(const char *start, const char *end) {
+    if (!start || !end || end < start) return NULL;
     size_t len = (size_t)(end - start);
     char *result = malloc(len + 1);
     if (!result) return NULL;
@@ -1593,6 +1577,29 @@ char* extract_json_string(const char *json, const char *key) {
     return result;
 }
 
+// Extract JSON string value (simple parser)
+char* extract_json_string(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    // Matches "key":"value" with optional whitespace around the colon
+    char search[256];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+    const char *start = NULL;
+    for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
+        const char *q = p + strlen(search);
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != '"') continue;
+        start = q + 1;
+        break;
+    }
+    if (!start) return NULL;
+
+    const char *end = scan_json_string_end(start);
+    return json_unescape_range(start, end);
+}
+
 // Extract JSON number token as a string (supports integers and decimals, e.g. "12.50").
 // Returns heap-allocated string (caller frees) or NULL if not found / not numeric.
 static char* extract_json_number_str(const char *json, const char *key) {
@@ -1621,30 +1628,39 @@ static char* extract_json_number_str(const char *json, const char *key) {
     return NULL;
 }
 
-// Extract JSON number value (returns -1 if not found or null)
+// Pointer to the first char of the value of "key" (whitespace allowed on
+// both sides of the colon), or NULL when the key is absent.
+static const char* json_key_value_ptr(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char search[256];
+    snprintf(search, sizeof(search), "\"%s\"", key);
+    for (const char *p = strstr(json, search); p; p = strstr(p + 1, search)) {
+        const char *q = p + strlen(search);
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        return q;
+    }
+    return NULL;
+}
+
 // A JSON boolean (true/false; also 1/0): 1, 0, or -1 when absent or null.
 static int extract_json_bool(const char *json, const char *key) {
-    char search[256];
-    snprintf(search, sizeof(search), "\"%s\":", key);
-    const char *start = strstr(json, search);
+    if (!json || !key) return -1;
+    const char *start = json_key_value_ptr(json, key);
     if (!start) return -1;
-    start += strlen(search);
-    while (*start == ' ' || *start == '\t') start++;
     if (strncmp(start, "true", 4) == 0) return 1;
     if (strncmp(start, "false", 5) == 0) return 0;
     if (strncmp(start, "null", 4) == 0) return -1;
     return atoll(start) != 0;
 }
 
+// Extract JSON number value (returns -1 if not found or null)
 long long extract_json_number(const char *json, const char *key) {
-    char search[256];
-    snprintf(search, sizeof(search), "\"%s\":", key);
-    const char *start = strstr(json, search);
+    if (!json || !key) return -1;
+    const char *start = json_key_value_ptr(json, key);
     if (!start) return -1;
-
-    start += strlen(search);
-    // Skip whitespace
-    while (*start == ' ' || *start == '\t') start++;
 
     // Check for null
     if (strncmp(start, "null", 4) == 0) return -1;
@@ -3493,12 +3509,91 @@ static char* load_languages_cache(void) {
     return data;
 }
 
+// Write data to path atomically with permissions `mode`, never following a
+// symlink at path (lstat catches dangling symlinks too): a private temp file
+// is created next to path with mkstemp, fchmod'ed, fully written, fsynced and
+// rename()d over path. The temp file is unlinked on any error. Returns 0 on
+// success, -1 with errno set on failure (ELOOP when path is a symlink).
+static int write_file_atomic_safe(const char *path, const char *data, size_t len, mode_t mode) {
+    if (!path || (!data && len)) { errno = EINVAL; return -1; }
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) { errno = ELOOP; return -1; }
+        if (!S_ISREG(st.st_mode)) { errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 8);
+    if (!tmp) { errno = ENOMEM; return -1; }
+    memcpy(tmp, path, plen);
+    memcpy(tmp + plen, ".XXXXXX", 8);
+
+    mode_t old_umask = umask(077);
+    int fd = mkstemp(tmp);
+    umask(old_umask);
+    if (fd < 0) { int e = errno; free(tmp); errno = e; return -1; }
+
+    int ok = (fchmod(fd, mode) == 0);
+    size_t done = 0;
+    while (ok && done < len) {
+        ssize_t w = write(fd, data + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+        } else {
+            done += (size_t)w;
+        }
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    int saved_errno = ok ? 0 : errno;
+    if (close(fd) != 0 && ok) { ok = 0; saved_errno = errno; }
+    if (ok && rename(tmp, path) != 0) { ok = 0; saved_errno = errno; }
+    if (!ok) unlink(tmp);
+    free(tmp);
+    if (!ok) { errno = saved_errno ? saved_errno : EIO; return -1; }
+    return 0;
+}
+
+// fopen(path, "r") that refuses to follow a symlink at path (O_NOFOLLOW).
+// Returns NULL with errno set (ELOOP for a symlink) on failure.
+static FILE* fopen_read_nofollow(const char *path) {
+    if (!path) { errno = EINVAL; return NULL; }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { int e = errno; close(fd); errno = e; return NULL; }
+    return f;
+}
+
 // Save languages to cache
 static void save_languages_cache(const char *json_response) {
     if (!json_response) return;
 
+    // Extract just the languages array if present, wrap in standard format
+    const char *arr_start = NULL;
+    const char *langs_key = json_key_value_ptr(json_response, "languages");
+    if (langs_key && *langs_key == '[') {
+        arr_start = langs_key;
+    } else {
+        // Try to find raw array
+        arr_start = strchr(json_response, '[');
+    }
+    if (!arr_start) return;
+    const char *arr_end = json_skip_value(arr_start);
+    if (!arr_end || arr_end <= arr_start || arr_end[-1] != ']') return;
+
+    size_t arr_len = (size_t)(arr_end - arr_start);
+    size_t cap = arr_len + 64;
+    char *content = malloc(cap);
+    if (!content) return;
+    int n = snprintf(content, cap, "{\"languages\":%.*s,\"timestamp\":%ld}",
+                     (int)arr_len, arr_start, (long)time(NULL));
+    if (n < 0 || (size_t)n >= cap) { free(content); return; }
+
     char *cache_path = get_languages_cache_path();
-    if (!cache_path) return;
+    if (!cache_path) { free(content); return; }
 
     // Ensure ~/.unsandbox directory exists
     char *dir = strdup(cache_path);
@@ -3511,30 +3606,9 @@ static void save_languages_cache(const char *json_response) {
         free(dir);
     }
 
-    FILE *f = fopen(cache_path, "w");
+    (void)write_file_atomic_safe(cache_path, content, (size_t)n, 0600);
     free(cache_path);
-    if (!f) return;
-
-    // Extract just the languages array if present, wrap in standard format
-    const char *langs_start = strstr(json_response, "\"languages\":[");
-    if (langs_start) {
-        const char *arr_start = strchr(langs_start, '[');
-        const char *arr_end = strchr(arr_start, ']');
-        if (arr_start && arr_end) {
-            fprintf(f, "{\"languages\":%.*s,\"timestamp\":%ld}",
-                    (int)(arr_end - arr_start + 1), arr_start, (long)time(NULL));
-        }
-    } else {
-        // Try to find raw array
-        const char *arr_start = strchr(json_response, '[');
-        const char *arr_end = arr_start ? strchr(arr_start, ']') : NULL;
-        if (arr_start && arr_end) {
-            fprintf(f, "{\"languages\":%.*s,\"timestamp\":%ld}",
-                    (int)(arr_end - arr_start + 1), arr_start, (long)time(NULL));
-        }
-    }
-
-    fclose(f);
+    free(content);
 }
 
 // List supported languages (CLI helper)
@@ -4395,72 +4469,117 @@ static volatile sig_atomic_t stream_interrupted = 0;
 // Track last received log time for reconnect deduplication
 static volatile time_t stream_last_recv_time = 0;
 
-// Streaming write callback — prints SSE data lines to stdout as they arrive
-static size_t stream_sse_callback(void *contents, size_t size, size_t nmemb, void *userp) {
-    size_t realsize = size * nmemb;
-    // Buffer for partial SSE events across calls
-    static char sse_buf[65536];
-    static size_t sse_buf_len = 0;
-    (void)userp;
+// Longest SSE line we buffer; longer lines are discarded rather than wedging
+// the stream.
+#define SSE_LINE_MAX 65536
 
-    // Append new data to buffer
-    size_t space = sizeof(sse_buf) - sse_buf_len - 1;
-    size_t copy = realsize < space ? realsize : space;
-    memcpy(sse_buf + sse_buf_len, contents, copy);
-    sse_buf_len += copy;
-    sse_buf[sse_buf_len] = 0;
+// Per-connection SSE line buffer. Zero-initialize for every new connection so
+// a reconnect never inherits a partial frame from the previous one.
+struct SseLineBuf {
+    char buf[SSE_LINE_MAX + 1];
+    size_t len;
+    int discarding;   // inside an oversized line: drop bytes until next '\n'
+};
 
-    // Process complete SSE events (delimited by \n\n)
-    char *pos = sse_buf;
-    char *event_end;
-    while ((event_end = strstr(pos, "\n\n")) != NULL) {
-        *event_end = 0;
-        // Parse each line in the event
-        char *line = pos;
-        while (*line) {
-            char *nl = strchr(line, '\n');
-            if (nl) *nl = 0;
+// Called once per "data:" line; payload is NUL-terminated at the line end and
+// plen is its true length (it may contain embedded NUL bytes).
+typedef void (*sse_data_fn)(const char *payload, size_t plen, void *ud);
 
-            if (strncmp(line, "data: ", 6) == 0) {
-                const char *payload = line + 6;
-                if (strcmp(payload, ":keepalive") != 0) {
-                    // Try to extract source + line from JSON
-                    // Format: {"source":"api","line":"..."}
-                    char *source = extract_json_string(payload, "source");
-                    char *logline = extract_json_string(payload, "line");
-                    if (source && logline) {
-                        printf("\033[36m%-12s\033[0m %s\n", source, logline);
-                        fflush(stdout);
-                        stream_last_recv_time = time(NULL);
-                    } else if (logline) {
-                        printf("%s\n", logline);
-                        fflush(stdout);
-                        stream_last_recv_time = time(NULL);
-                    } else {
-                        // Plain text payload
-                        printf("%s\n", payload);
-                        fflush(stdout);
-                        stream_last_recv_time = time(NULL);
-                    }
-                    free(source);
-                    free(logline);
-                }
-            }
+// Handle one complete line (without its '\n'): strip a trailing '\r', and
+// dispatch "data:" lines (one optional space after the colon) to fn.
+static void sse_dispatch_line(char *line, size_t len, sse_data_fn fn, void *ud) {
+    if (len > 0 && line[len - 1] == '\r') len--;
+    line[len] = '\0';
+    if (len < 5 || memcmp(line, "data:", 5) != 0) return;  // event:, id:, comments, blank
+    const char *payload = line + 5;
+    if (payload < line + len && *payload == ' ') payload++;
+    size_t plen = len - (size_t)(payload - line);
+    fn(payload, plen, ud);
+}
 
-            if (nl) line = nl + 1;
-            else break;
+// Feed raw bytes from the wire; complete lines are dispatched, a trailing
+// partial line is kept for the next call.
+static void sse_feed(struct SseLineBuf *sb, const char *data, size_t n, sse_data_fn fn, void *ud) {
+    while (n > 0) {
+        const char *nl = memchr(data, '\n', n);
+        size_t seg = nl ? (size_t)(nl - data) : n;
+        if (sb->discarding) {
+            // Rest of an oversized line: drop it
+        } else if (sb->len + seg > SSE_LINE_MAX) {
+            fprintf(stderr, "Warning: discarding oversized SSE line (> %d bytes)\n", SSE_LINE_MAX);
+            sb->len = 0;
+            sb->discarding = 1;
+        } else {
+            memcpy(sb->buf + sb->len, data, seg);
+            sb->len += seg;
         }
-        pos = event_end + 2;
+        if (!nl) break;
+        if (!sb->discarding) sse_dispatch_line(sb->buf, sb->len, fn, ud);
+        sb->len = 0;
+        sb->discarding = 0;
+        data = nl + 1;
+        n -= seg + 1;
     }
+}
 
-    // Move remaining partial data to front of buffer
-    if (pos > sse_buf) {
-        sse_buf_len = strlen(pos);
-        memmove(sse_buf, pos, sse_buf_len + 1);
+// CLI: print one SSE data payload to stdout.
+static void sse_print_payload(const char *payload, size_t plen, void *ud) {
+    (void)ud;
+    if (plen == 10 && memcmp(payload, ":keepalive", 10) == 0) return;
+    // Try to extract source + line from JSON
+    // Format: {"source":"api","line":"..."}
+    char *source = extract_json_string(payload, "source");
+    char *logline = extract_json_string(payload, "line");
+    if (source && logline) {
+        printf("\033[36m%-12s\033[0m %s\n", source, logline);
+    } else if (logline) {
+        printf("%s\n", logline);
+    } else {
+        // Plain text payload (length-aware: may contain NUL bytes)
+        fwrite(payload, 1, plen, stdout);
+        fputc('\n', stdout);
     }
+    fflush(stdout);
+    stream_last_recv_time = time(NULL);
+    free(source);
+    free(logline);
+}
 
-    if (stream_interrupted) return 0;
-    return realsize;
+// libcurl progress callback: abort the transfer at once when Ctrl+C/SIGTERM
+// arrives instead of waiting (up to the low-speed timeout) inside poll().
+static int stream_xferinfo_callback(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                                    curl_off_t ultotal, curl_off_t ulnow) {
+    (void)clientp; (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    return stream_interrupted ? 1 : 0;
+}
+
+// JSON array value of the top-level "key" (whitespace tolerated around ':'):
+// returns a pointer just past the '[', or NULL when absent / not an array.
+// Falls back to the first "key": [ anywhere for non-object documents.
+static const char* json_find_array(const char *json, const char *key) {
+    size_t vlen = 0;
+    const char *v = json_top_value(json, key, &vlen);
+    if (!v) v = json_key_value_ptr(json, key);
+    if (!v || *v != '[') return NULL;
+    return v + 1;
+}
+
+// A log source is one of "all", "api", "portal" or "pool/<seg>" where <seg>
+// is non-empty, not "." or "..", and only [A-Za-z0-9._-]. Anything else could
+// steer the /logs/<source> request path elsewhere. Returns 1 when valid.
+static int validate_log_source(const char *s) {
+    if (!s) return 0;
+    if (strcmp(s, "all") == 0 || strcmp(s, "api") == 0 || strcmp(s, "portal") == 0) return 1;
+    if (strncmp(s, "pool/", 5) != 0) return 0;
+    const char *seg = s + 5;
+    if (!*seg || strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) return 0;
+    if (strlen(seg) > 100) return 0;
+    for (const char *c = seg; *c; c++) {
+        if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+              (*c >= '0' && *c <= '9') || *c == '.' || *c == '_' || *c == '-'))
+            return 0;
+    }
+    return 1;
 }
 
 // Fetch PaaS logs (batch) — returns 0 on success
@@ -4469,6 +4588,11 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
                            const char *source, int lines,
                            const char *since, const char *grep,
                            int json_output, const char *level) {
+    if (!validate_log_source(source)) {
+        fprintf(stderr, "Error: invalid log source '%s' (expected all, api, portal or pool/<name>)\n",
+                source ? source : "");
+        return 1;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 1;
 
@@ -4543,33 +4667,25 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
         return 0;
     }
 
-    // Check if this is an "all" response (has "sources" key)
-    int is_all = (strstr(response.data, "\"sources\"") != NULL);
+    // "lines" is either an array of {"source":..,"line":..} objects (all /
+    // merged sources) or an array of plain strings (single source). Decide by
+    // the first element, not by searching the body for "sources".
+    const char *p = json_find_array(response.data, "lines");
+    if (!p) {
+        fprintf(stderr, "Error: Invalid response format\n");
+        free(response.data);
+        return 1;
+    }
+    p = json_skip_ws(p);
 
-    if (is_all) {
-        // Parse merged lines: "lines":[{"source":"api","line":"..."},...]
-        const char *lines_start = strstr(response.data, "\"lines\":[");
-        if (!lines_start) {
-            fprintf(stderr, "Error: Invalid response format\n");
-            free(response.data);
-            return 1;
-        }
-        const char *p = strchr(lines_start, '[');
-        if (!p) { free(response.data); return 1; }
-        p++; // skip '['
+    while (*p && *p != ']') {
+        if (*p == '{') {
+            // String-aware brace matching: '}' inside a log line never ends the object
+            const char *obj_start = p;
+            const char *obj_end = json_skip_value(obj_start);  // one past the closing '}'
+            if (obj_end <= obj_start || obj_end[-1] != '}') break;
 
-        // Walk through array of objects
-        while (*p) {
-            // Find next object
-            const char *obj_start = strchr(p, '{');
-            if (!obj_start) break;
-
-            // Find matching close brace (simple — no nested objects in log entries)
-            const char *obj_end = strchr(obj_start, '}');
-            if (!obj_end) break;
-
-            // Extract source and line from this object
-            size_t obj_len = obj_end - obj_start + 1;
+            size_t obj_len = (size_t)(obj_end - obj_start);
             char *obj = malloc(obj_len + 1);
             if (!obj) {
                 fprintf(stderr, "Error: out of memory\n");
@@ -4591,32 +4707,26 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
             free(src);
             free(line);
             free(obj);
-            p = obj_end + 1;
-        }
-    } else {
-        // Single source: "lines":["line1","line2",...]
-        const char *lines_start = strstr(response.data, "\"lines\":[");
-        if (!lines_start) {
-            fprintf(stderr, "Error: Invalid response format\n");
-            free(response.data);
-            return 1;
-        }
-        const char *arr_start = strchr(lines_start, '[');
-        if (!arr_start) { free(response.data); return 1; }
-
-        // Parse string array
-        const char *p = arr_start + 1;
-        while (*p && *p != ']') {
-            if (*p == '"') {
-                p++;
-                // Find end of string (handles consecutive backslashes safely)
-                const char *end = scan_json_string_end(p);
-                printf("%.*s\n", (int)(end - p), p);
-                p = *end ? end + 1 : end;
-            } else {
-                p++;
+            p = obj_end;
+        } else if (*p == '"') {
+            const char *str_start = p + 1;
+            const char *end = scan_json_string_end(str_start);
+            char *line = json_unescape_range(str_start, end);
+            if (!line) {
+                fprintf(stderr, "Error: out of memory\n");
+                free(response.data);
+                return 1;
             }
+            printf("%s\n", line);
+            free(line);
+            p = *end ? end + 1 : end;
+        } else {
+            // Separator or unexpected scalar: skip it
+            const char *next = (*p == ',') ? p + 1 : json_skip_value(p);
+            if (next == p) next = p + 1;
+            p = next;
         }
+        p = json_skip_ws(p);
     }
 
     free(response.data);
@@ -4635,6 +4745,7 @@ struct PaasStreamCtx {
     CURL *curl;
     char err[8192];
     size_t err_len;
+    struct SseLineBuf sse;   // fresh per connection (no cross-reconnect frames)
 };
 
 static size_t paas_stream_write_callback(void *contents, size_t size, size_t nmemb, void *userp) {
@@ -4650,7 +4761,9 @@ static size_t paas_stream_write_callback(void *contents, size_t size, size_t nme
         ctx->err[ctx->err_len] = 0;
         return realsize;
     }
-    return stream_sse_callback(contents, size, nmemb, NULL);
+    if (ctx) sse_feed(&ctx->sse, (const char *)contents, realsize, sse_print_payload, NULL);
+    if (stream_interrupted) return 0;
+    return realsize;
 }
 
 // Stream PaaS logs (SSE) — blocks until Ctrl+C, auto-reconnects on drop
@@ -4658,6 +4771,11 @@ __attribute__((unused))
 static int stream_paas_logs(const UnsandboxCredentials *creds,
                             const char *source, const char *grep,
                             const char *level) {
+    if (!validate_log_source(source)) {
+        fprintf(stderr, "Error: invalid log source '%s' (expected all, api, portal or pool/<name>)\n",
+                source ? source : "");
+        return 1;
+    }
     // Build path: /logs/{source}/stream
     char path[256];
     if (strcmp(source, "all") == 0)
@@ -4671,12 +4789,18 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
     append_query_param(url, sizeof(url), &off, "grep", grep);
     append_query_param(url, sizeof(url), &off, "level", level);
 
-    // Install SIGINT handler for clean shutdown
+    // Install SIGINT + SIGTERM handlers for clean shutdown
     stream_interrupted = 0;
-    struct sigaction sa, old_sa;
+    struct sigaction sa, old_sa, old_term_sa;
     memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
     sa.sa_handler = stream_sigint_handler;
     sigaction(SIGINT, &sa, &old_sa);
+    sigaction(SIGTERM, &sa, &old_term_sa);
+#define STREAM_RESTORE_SIGNALS() do { \
+        sigaction(SIGINT, &old_sa, NULL); \
+        sigaction(SIGTERM, &old_term_sa, NULL); \
+    } while (0)
 
     fprintf(stderr, "Streaming %s logs... (Ctrl+C to stop)\n", source);
 
@@ -4686,7 +4810,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
     while (!stream_interrupted) {
         CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
-        if (!curl) { sigaction(SIGINT, &old_sa, NULL); return 1; }
+        if (!curl) { STREAM_RESTORE_SIGNALS(); return 1; }
 
         // Fresh HMAC headers each connection (timestamps expire)
         struct curl_slist *headers = NULL;
@@ -4705,12 +4829,20 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
         curl_easy_setopt(curl, CURLOPT_URL, reconnect_url);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-        struct PaasStreamCtx sctx;
-        memset(&sctx, 0, sizeof(sctx));
-        sctx.curl = curl;
+        // Heap-allocated and zeroed per connection: the SSE line buffer is
+        // 64KB and must never carry a partial frame across reconnects.
+        struct PaasStreamCtx *sctx = calloc(1, sizeof(*sctx));
+        if (!sctx) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            fprintf(stderr, "Error: out of memory\n");
+            STREAM_RESTORE_SIGNALS();
+            return 1;
+        }
+        sctx->curl = curl;
         long stream_retry_after = -1;
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, paas_stream_write_callback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, sctx);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &stream_retry_after);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
@@ -4721,6 +4853,10 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
         // Low-speed limit to detect dead connections (10 bytes in 120s accounts for keepalives)
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);
+        // Abort immediately on Ctrl+C / SIGTERM rather than blocking in poll()
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stream_xferinfo_callback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
 
         time_t connect_time = time(NULL);
         CURLcode res = curl_easy_perform(curl);
@@ -4730,25 +4866,38 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
+        sctx->curl = NULL;
 
         // Reset backoff if we were connected for >30s (healthy connection)
         if (time(NULL) - connect_time > 30) reconnect_delay = 2;
 
         if (stream_interrupted) {
+            free(sctx);
             break;
         }
 
         // Credit / rate limit — explain with Retry-After + buy-credit hint
-        if (is_credit_or_rate_status(http_code, sctx.err)) {
-            print_http_error_ex(http_code, sctx.err, stream_retry_after);
-            sigaction(SIGINT, &old_sa, NULL);
+        if (is_credit_or_rate_status(http_code, sctx->err)) {
+            print_http_error_ex(http_code, sctx->err, stream_retry_after);
+            free(sctx);
+            STREAM_RESTORE_SIGNALS();
             return 1;
         }
 
         // Fatal errors — don't reconnect
         if (http_code == 401 || http_code == 403) {
             fprintf(stderr, "Error: HTTP %ld (auth failed)\n", http_code);
-            sigaction(SIGINT, &old_sa, NULL);
+            free(sctx);
+            STREAM_RESTORE_SIGNALS();
+            return 1;
+        }
+
+        // Any other client error (400, 404, 422, ...) is fatal too: report it
+        // and exit non-zero instead of silently "stopping" with status 0.
+        if (http_code >= 400 && http_code < 500) {
+            print_http_error_ex(http_code, sctx->err, stream_retry_after);
+            free(sctx);
+            STREAM_RESTORE_SIGNALS();
             return 1;
         }
 
@@ -4756,6 +4905,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
         if (res == CURLE_PARTIAL_FILE || res == CURLE_RECV_ERROR ||
             res == CURLE_OPERATION_TIMEDOUT || res == CURLE_GOT_NOTHING ||
             (res == CURLE_OK && http_code == 200)) {
+            free(sctx);
             // Silent reconnect — don't pollute output
             sleep(reconnect_delay);
             if (reconnect_delay < 30) reconnect_delay = reconnect_delay * 2;
@@ -4766,6 +4916,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
         // Transient HTTP errors (502, 503, 504) — silent reconnect
         if (http_code >= 500) {
+            free(sctx);
             sleep(reconnect_delay);
             if (reconnect_delay < 30) reconnect_delay = reconnect_delay * 2;
             if (reconnect_delay > 30) reconnect_delay = 30;
@@ -4773,18 +4924,20 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
             continue;
         }
 
-        // Non-recoverable curl error
-        if (res != CURLE_OK && res != CURLE_WRITE_ERROR) {
+        // Anything else (unexpected status, non-recoverable curl error) is a
+        // real failure — never report it as a clean stop.
+        if (res != CURLE_OK) {
             fprintf(stderr, "Error: Stream error: %s\n", curl_easy_strerror(res));
-            sigaction(SIGINT, &old_sa, NULL);
-            return 1;
+        } else {
+            fprintf(stderr, "Error: Stream ended with unexpected HTTP %ld\n", http_code);
         }
-
-        // CURLE_WRITE_ERROR from our callback returning 0 (shouldn't happen without interrupt)
-        break;
+        free(sctx);
+        STREAM_RESTORE_SIGNALS();
+        return 1;
     }
 
-    sigaction(SIGINT, &old_sa, NULL);
+    STREAM_RESTORE_SIGNALS();
+#undef STREAM_RESTORE_SIGNALS
     write_log_cursor();
     fprintf(stderr, "\nStream stopped.\n");
     return 0;
@@ -5380,6 +5533,7 @@ static int handle_sudo_challenge(const char *response_data,
     struct ResponseBuffer retry_response = {0};
     if (!response_buffer_init(&retry_response)) {
         curl_easy_cleanup(curl);
+        free(challenge_id);
         return 1;
     }
 
@@ -8676,7 +8830,7 @@ static char* credentials_csv_path(const char *cli_pk, const char *cli_sk, int ac
 // Every other line, field, comment and the order stay as they are.
 // Temp file (0600) in the same directory, then rename. Returns 1 on success.
 static int rewrite_accounts_csv(const char *path, const char *public_key, const char *new_secret) {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_read_nofollow(path);  // refuse a symlinked accounts.csv
     if (!f) return 0;
     char *out = NULL;
     size_t out_len = 0;
@@ -8795,7 +8949,7 @@ static int accounts_csv_prepend(const char *path, const char *public_key, const 
     if (!mem) goto done;
     fprintf(mem, "%s,%s\n", public_key, secret_key);
 
-    f = fopen(path, "r");
+    f = fopen_read_nofollow(path);  // refuse a symlinked accounts.csv
     if (!f && errno != ENOENT) {
         fprintf(stderr, "Error: cannot read %s: %s\n", path, strerror(errno));
         goto done;
@@ -9333,6 +9487,18 @@ static int rotate_secret_fail(long http_code, const char *body, long retry_after
     return ret;
 }
 
+// Strip leading and trailing whitespace in place.
+static void trim_ws_inplace(char *s) {
+    if (!s) return;
+    char *start = s;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' ||
+                       start[len - 1] == '\r' || start[len - 1] == '\n')) len--;
+    if (start != s) memmove(s, start, len);
+    s[len] = '\0';
+}
+
 // un key --rotate [--otp CODE]
 __attribute__((unused))
 static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *otp_arg,
@@ -9359,16 +9525,20 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
 
     if (otp_arg) {
         char challenge[512] = {0};
-        FILE *cf = fopen(challenge_file, "r");
+        FILE *cf = fopen_read_nofollow(challenge_file);  // refuse a symlinked challenge
+        if (!cf && errno == ELOOP) {
+            fprintf(stderr, "Error: refusing to follow symlink at %s\n", challenge_file);
+            return 1;
+        }
         if (!cf || !fgets(challenge, sizeof(challenge), cf)) {
             if (cf) fclose(cf);
             fprintf(stderr, "Error: no rotation in progress; run: un key --rotate\n");
             return 2;
         }
         fclose(cf);
-        challenge[strcspn(challenge, " \t\r\n")] = '\0';
+        trim_ws_inplace(challenge);
         snprintf(otp_buf, sizeof(otp_buf), "%s", otp_arg);
-        otp_buf[strcspn(otp_buf, " \t\r\n")] = '\0';
+        trim_ws_inplace(otp_buf);
         code = rotate_secret_post(creds, otp_buf, challenge, &body, &rotate_ra);
         // Keep the challenge on 0 (transport), 400/401/403/429/5xx so the user
         // can retry; only drop it on success or when it is gone (404/410).
@@ -9385,7 +9555,7 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
                 fprintf(stderr, "Code: ");
                 fflush(stderr);
                 if (!fgets(otp_buf, sizeof(otp_buf), stdin)) otp_buf[0] = '\0';
-                otp_buf[strcspn(otp_buf, " \t\r\n")] = '\0';
+                trim_ws_inplace(otp_buf);
                 if (!otp_buf[0]) {
                     fprintf(stderr, "Error: cancelled\n");
                     free(challenge);
@@ -9395,29 +9565,12 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
                 free(challenge);
             } else {
                 mkdir(dir, 0700);
-                // Atomic, symlink-safe write: refuse a symlink at the target,
-                // create a private temp file in the same dir, then rename()
-                // into place (same pattern as rewrite_accounts_csv).
-                int ok = 0;
-                struct stat cst;
-                if (lstat(challenge_file, &cst) == 0 && S_ISLNK(cst.st_mode)) {
+                // Atomic, symlink-safe 0600 write (refuses a symlink, even a dangling one)
+                int ok = (write_file_atomic_safe(challenge_file, challenge, strlen(challenge), 0600) == 0);
+                if (!ok && errno == ELOOP) {
                     fprintf(stderr, "Error: refusing to follow symlink at %s\n", challenge_file);
                     free(challenge);
                     return 1;
-                }
-                char tmp[1216];
-                snprintf(tmp, sizeof(tmp), "%s.XXXXXX", challenge_file);
-                mode_t old_umask = umask(077);
-                int fd = mkstemp(tmp);
-                umask(old_umask);
-                if (fd >= 0) {
-                    size_t len = strlen(challenge);
-                    ok = (fchmod(fd, 0600) == 0);
-                    if (ok) ok = (write(fd, challenge, len) == (ssize_t)len);
-                    if (ok) ok = (fsync(fd) == 0);
-                    if (close(fd) != 0) ok = 0;
-                    if (ok && rename(tmp, challenge_file) != 0) ok = 0;
-                    if (!ok) unlink(tmp);
                 }
                 free(challenge);
                 if (!ok) {
@@ -9432,14 +9585,14 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
 
     if (code != 200) {
         int ret = rotate_secret_fail(code, body, rotate_ra);
-        free(body);
+        secure_free(body);
         return ret;
     }
     char *new_secret = body ? extract_json_string(body, "secret") : NULL;
-    free(body);
+    secure_free(body);  // held the new secret
     if (!new_secret || !*new_secret) {
         fprintf(stderr, "Error: API returned no secret\n");
-        free(new_secret);
+        secure_free(new_secret);
         return 4;
     }
 
@@ -9451,7 +9604,7 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
         printf("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.\n");
     }
     free(csv_path);
-    free(new_secret);
+    secure_free(new_secret);
     return 0;
 }
 
@@ -10496,6 +10649,11 @@ char *unsandbox_logs_fetch(
     const char *grep,
     const char *public_key, const char *secret_key) {
 
+    if (source && !validate_log_source(source)) {
+        set_last_error("Invalid log source (expected all, api, portal or pool/<name>)");
+        return NULL;
+    }
+
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) { set_last_error("No credentials"); return NULL; }
 
@@ -10544,52 +10702,44 @@ char *unsandbox_logs_fetch(
     return response.data; // caller frees
 }
 
-// Streaming callback context for library API
+// Streaming callback context for library API (zeroed per connection)
 struct StreamCallbackCtx {
     unsandbox_log_callback_t callback;
     void *userdata;
+    CURL *curl;
+    char err[1024];          // capped error body when the status is not 200
+    size_t err_len;
+    struct SseLineBuf sse;
 };
+
+static void sse_lib_payload(const char *payload, size_t plen, void *ud) {
+    struct StreamCallbackCtx *ctx = (struct StreamCallbackCtx *)ud;
+    if (!ctx || !ctx->callback) return;
+    if (plen == 10 && memcmp(payload, ":keepalive", 10) == 0) return;
+    char *source = extract_json_string(payload, "source");
+    char *logline = extract_json_string(payload, "line");
+    ctx->callback(source, logline ? logline : payload, ctx->userdata);
+    free(source);
+    free(logline);
+}
 
 static size_t stream_lib_sse_callback(void *contents, size_t size, size_t nmemb, void *userp) {
     size_t realsize = size * nmemb;
     struct StreamCallbackCtx *ctx = (struct StreamCallbackCtx *)userp;
-    static char buf[65536];
-    static size_t buf_len = 0;
 
-    size_t space = sizeof(buf) - buf_len - 1;
-    size_t copy = realsize < space ? realsize : space;
-    memcpy(buf + buf_len, contents, copy);
-    buf_len += copy;
-    buf[buf_len] = 0;
-
-    char *pos = buf;
-    char *event_end;
-    while ((event_end = strstr(pos, "\n\n")) != NULL) {
-        *event_end = 0;
-        char *line = pos;
-        while (*line) {
-            char *nl = strchr(line, '\n');
-            if (nl) *nl = 0;
-            if (strncmp(line, "data: ", 6) == 0) {
-                const char *payload = line + 6;
-                if (strcmp(payload, ":keepalive") != 0 && ctx->callback) {
-                    char *source = extract_json_string(payload, "source");
-                    char *logline = extract_json_string(payload, "line");
-                    ctx->callback(source, logline ? logline : payload, ctx->userdata);
-                    free(source);
-                    free(logline);
-                }
-            }
-            if (nl) line = nl + 1;
-            else break;
-        }
-        pos = event_end + 2;
+    long code = 0;
+    if (ctx->curl) curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &code);
+    if (code != 0 && code != 200) {
+        // Error body: keep it for the error message, never parse as events
+        size_t space = sizeof(ctx->err) - ctx->err_len - 1;
+        size_t copy = realsize < space ? realsize : space;
+        memcpy(ctx->err + ctx->err_len, contents, copy);
+        ctx->err_len += copy;
+        ctx->err[ctx->err_len] = 0;
+        return realsize;
     }
 
-    if (pos > buf) {
-        buf_len = strlen(pos);
-        memmove(buf, pos, buf_len + 1);
-    }
+    sse_feed(&ctx->sse, (const char *)contents, realsize, sse_lib_payload, ctx);
 
     if (stream_interrupted) return 0; // abort
     return realsize;
@@ -10601,6 +10751,11 @@ int unsandbox_logs_stream(
     unsandbox_log_callback_t callback,
     void *userdata,
     const char *public_key, const char *secret_key) {
+
+    if (source && !validate_log_source(source)) {
+        set_last_error("Invalid log source (expected all, api, portal or pool/<name>)");
+        return 1;
+    }
 
     UnsandboxCredentials *creds = get_credentials(public_key, secret_key, -1);
     if (!creds) { set_last_error("No credentials"); return 1; }
@@ -10618,27 +10773,61 @@ int unsandbox_logs_stream(
     int off = snprintf(url, sizeof(url), "%s%s", PORTAL_BASE, path);
     append_query_param(url, sizeof(url), &off, "grep", grep);
 
+    // Heap-allocated (64KB line buffer) and zeroed: no state shared between
+    // calls or threads.
+    struct StreamCallbackCtx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        set_last_error("Out of memory");
+        return 1;
+    }
+    ctx->callback = callback;
+    ctx->userdata = userdata;
+    ctx->curl = curl;
+
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
-
-    struct StreamCallbackCtx ctx = { callback, userdata };
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_lib_sse_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, ctx);
+    // Force HTTP/1.1 — SSE streaming breaks with HTTP/2 framing
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stream_xferinfo_callback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
 
     stream_interrupted = 0;
     CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK && res != CURLE_WRITE_ERROR) {
+    if (http_code != 200) {
+        char errbuf[512];
+        char *detail = ctx->err_len ? extract_json_string(ctx->err, "error") : NULL;
+        if (res != CURLE_OK && http_code == 0) {
+            snprintf(errbuf, sizeof(errbuf), "Stream failed: %s", curl_easy_strerror(res));
+        } else {
+            snprintf(errbuf, sizeof(errbuf), "HTTP %ld%s%s", http_code,
+                     detail ? ": " : "", detail ? detail : "");
+        }
+        free(detail);
+        free(ctx);
+        set_last_error(errbuf);
+        return 1;
+    }
+    free(ctx);
+
+    if (res != CURLE_OK && res != CURLE_WRITE_ERROR && res != CURLE_ABORTED_BY_CALLBACK) {
         set_last_error(curl_easy_strerror(res));
         return 1;
     }
@@ -13565,66 +13754,81 @@ int main(int argc, char *argv[]) {
         if (do_list) {
             char *response = list_images(creds, NULL);
             if (response) {
-                // Parse and display image list from JSON response
-                const char *images_start = strstr(response, "\"images\":[");
-                if (!images_start) {
-                    printf("No images found.\n");
-                    free(response);
-                } else {
-                    // Count images
-                    int count = 0;
-                    const char *p = images_start;
-                    while ((p = strchr(p + 1, '{')) != NULL && strchr(images_start, ']') && p < strchr(images_start, ']')) {
-                        count++;
-                    }
-
-                    if (count == 0) {
-                        printf("No images found.\n");
-                    } else {
-                        printf("%-40s %-20s %-10s %-8s %-10s\n", "ID", "NAME", "VISIBILITY", "LOCKED", "SOURCE");
-                        printf("%-40s %-20s %-10s %-8s %-10s\n", "----------------------------------------",
-                               "--------------------", "----------", "--------", "----------");
-
-                        // Parse each image object
-                        const char *pos = strchr(images_start, '[');
-                        if (pos) {
-                            while ((pos = strchr(pos, '{')) != NULL) {
-                                // Check we haven't passed the end of the array
-                                const char *arr_end = strchr(images_start, ']');
-                                if (arr_end && pos > arr_end) break;
-
-                                char *img_id = extract_json_string(pos, "id");
-                                char *img_name = extract_json_string(pos, "name");
-                                char *img_visibility = extract_json_string(pos, "visibility");
-                                char *img_source = extract_json_string(pos, "source_type");
-
-                                // Extract locked boolean
-                                const char *locked_str = strstr(pos, "\"locked\":");
-                                int locked = 0;
-                                if (locked_str && locked_str < strchr(pos, '}')) {
-                                    locked_str += 9;
-                                    while (*locked_str == ' ') locked_str++;
-                                    locked = (strncmp(locked_str, "true", 4) == 0);
-                                }
-
-                                printf("%-40s %-20s %-10s %-8s %-10s\n",
-                                       img_id ? img_id : "",
-                                       img_name ? img_name : "",
-                                       img_visibility ? img_visibility : "",
-                                       locked ? "yes" : "no",
-                                       img_source ? img_source : "");
-
-                                if (img_id) free(img_id);
-                                if (img_name) free(img_name);
-                                if (img_visibility) free(img_visibility);
-                                if (img_source) free(img_source);
-
-                                pos++;
-                            }
+                // Parse and display image list from JSON response. Each image is
+                // bounded to its own {...} (string-aware), so an absent/null field
+                // never steals a value from the next image and ']' or '}' inside a
+                // string never ends the list early.
+                const char *arr = json_find_array(response, "images");
+                int count = 0;
+                if (arr) {
+                    const char *q = json_skip_ws(arr);
+                    while (*q && *q != ']') {
+                        if (*q == '{') {
+                            const char *e = json_skip_value(q);
+                            if (e <= q || e[-1] != '}') break;
+                            count++;
+                            q = e;
+                        } else {
+                            const char *e = (*q == ',') ? q + 1 : json_skip_value(q);
+                            q = (e == q) ? q + 1 : e;
                         }
+                        q = json_skip_ws(q);
                     }
-                    free(response);
                 }
+
+                if (count == 0) {
+                    printf("No images found.\n");
+                } else {
+                    printf("%-40s %-20s %-10s %-8s %-10s\n", "ID", "NAME", "VISIBILITY", "LOCKED", "SOURCE");
+                    printf("%-40s %-20s %-10s %-8s %-10s\n", "----------------------------------------",
+                           "--------------------", "----------", "--------", "----------");
+
+                    const char *pos = json_skip_ws(arr);
+                    while (*pos && *pos != ']') {
+                        if (*pos != '{') {
+                            const char *e = (*pos == ',') ? pos + 1 : json_skip_value(pos);
+                            pos = json_skip_ws((e == pos) ? pos + 1 : e);
+                            continue;
+                        }
+                        const char *obj_end = json_skip_value(pos);
+                        if (obj_end <= pos || obj_end[-1] != '}') break;
+
+                        size_t obj_len = (size_t)(obj_end - pos);
+                        char *obj = malloc(obj_len + 1);
+                        if (!obj) {
+                            fprintf(stderr, "Error: out of memory\n");
+                            ret = 1;
+                            break;
+                        }
+                        memcpy(obj, pos, obj_len);
+                        obj[obj_len] = '\0';
+
+                        // Top-level fields of this image only
+                        size_t vlen = 0;
+                        const char *v;
+                        char *fields[4] = {NULL, NULL, NULL, NULL};
+                        static const char *field_keys[4] = {"id", "name", "visibility", "source_type"};
+                        for (int f = 0; f < 4; f++) {
+                            v = json_top_value(obj, field_keys[f], &vlen);
+                            if (v && *v == '"' && vlen >= 2)
+                                fields[f] = json_unescape_range(v + 1, v + vlen - 1);
+                        }
+                        v = json_top_value(obj, "locked", &vlen);
+                        int locked = (v && vlen == 4 && strncmp(v, "true", 4) == 0);
+
+                        printf("%-40s %-20s %-10s %-8s %-10s\n",
+                               fields[0] ? fields[0] : "",
+                               fields[1] ? fields[1] : "",
+                               fields[2] ? fields[2] : "",
+                               locked ? "yes" : "no",
+                               fields[3] ? fields[3] : "");
+
+                        for (int f = 0; f < 4; f++) free(fields[f]);
+                        free(obj);
+                        pos = json_skip_ws(obj_end);
+                    }
+                }
+                free(response);
             } else {
                 fprintf(stderr, "Error: Failed to list images\n");
                 ret = 1;
@@ -13997,9 +14201,18 @@ int main(int argc, char *argv[]) {
                 }
             } else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--timeout") == 0) && i + 1 < argc) {
                 i++;
-                execute_timeout = atoi(argv[i]) * 1000;  // Convert seconds to ms
-                if (execute_timeout < 0) execute_timeout = 0;  // 0 = unlimited
-                // No max cap - let it run as long as needed
+                // Parse seconds with strtol and clamp BEFORE converting to ms so
+                // the multiplication can never overflow int (0 = unlimited).
+                char *tend = NULL;
+                errno = 0;
+                long tsec = strtol(argv[i], &tend, 10);
+                if (tend == argv[i] || *tend != '\0') {
+                    fprintf(stderr, "Error: --timeout requires an integer number of seconds (got '%s')\n", argv[i]);
+                    return 1;
+                }
+                if (tsec < 0) tsec = 0;
+                if (errno == ERANGE || tsec > INT_MAX / 1000) tsec = INT_MAX / 1000;
+                execute_timeout = (int)tsec * 1000;  // Convert seconds to ms
             } else if (strcmp(argv[i], "--dump-bootstrap") == 0 && i + 1 < argc) {
                 do_dump_bootstrap = 1;
                 i++;
@@ -14217,14 +14430,12 @@ int main(int argc, char *argv[]) {
             // --download-logs: all logs to file
             char *log = get_service_logs(creds, service_id, 1);
             if (log) {
-                FILE *f = fopen(download_logs_file, "w");
-                if (f) {
-                    fprintf(f, "%s", log);
-                    fclose(f);
+                // Atomic 0600 write; refuses to follow a symlink at the target
+                if (write_file_atomic_safe(download_logs_file, log, strlen(log), 0600) == 0) {
                     printf("Logs saved to %s\n", download_logs_file);
                     ret = 0;
                 } else {
-                    fprintf(stderr, "Error: Could not open file %s for writing\n", download_logs_file);
+                    fprintf(stderr, "Error: Could not write %s: %s\n", download_logs_file, strerror(errno));
                     ret = 1;
                 }
                 free(log);
@@ -14312,17 +14523,13 @@ int main(int argc, char *argv[]) {
             char *bootstrap = execute_service_capture(creds, service_id, "cat /tmp/bootstrap.sh", 30000);
             if (bootstrap) {
                 if (dump_bootstrap_file) {
-                    // Write to file
-                    FILE *f = fopen(dump_bootstrap_file, "w");
-                    if (f) {
-                        fprintf(f, "%s", bootstrap);
-                        fclose(f);
-                        // Make executable
-                        chmod(dump_bootstrap_file, 0755);
+                    // Atomic write, owner-only executable (0700) from the start:
+                    // bootstraps often carry secrets, so never world-readable.
+                    if (write_file_atomic_safe(dump_bootstrap_file, bootstrap, strlen(bootstrap), 0700) == 0) {
                         printf("Bootstrap saved to %s\n", dump_bootstrap_file);
                         ret = 0;
                     } else {
-                        fprintf(stderr, "Error: Could not open file %s for writing\n", dump_bootstrap_file);
+                        fprintf(stderr, "Error: Could not write %s: %s\n", dump_bootstrap_file, strerror(errno));
                         ret = 1;
                     }
                 } else {
@@ -14724,7 +14931,11 @@ jobs_cleanup:
                 } else if (strcmp(argv[i], "--pool") == 0 && i + 1 < argc) {
                     i++;
                     static char pool_source[128];
-                    snprintf(pool_source, sizeof(pool_source), "pool/%s", argv[i]);
+                    int pn = snprintf(pool_source, sizeof(pool_source), "pool/%s", argv[i]);
+                    if (pn < 0 || (size_t)pn >= sizeof(pool_source)) {
+                        fprintf(stderr, "Error: --pool name too long\n");
+                        return 1;
+                    }
                     source = pool_source;
                 } else if (strcmp(argv[i], "--lines") == 0 && i + 1 < argc) {
                     i++;
@@ -14784,6 +14995,13 @@ jobs_cleanup:
                 fprintf(stderr, "  %s paas logs --follow -l warning         # follow warnings+ in real-time\n", argv[0]);
                 fprintf(stderr, "\nRequires a partner API key with log access enabled.\n");
                 return 0;
+            }
+
+            if (!validate_log_source(source)) {
+                fprintf(stderr, "Error: invalid log source '%s' (expected all, api, portal or pool/<name>;\n"
+                                "       pool names may only contain letters, digits, '.', '_' and '-')\n",
+                        source);
+                return 1;
             }
 
             // Get credentials
