@@ -516,6 +516,19 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
   }
 }
 
+/// Quote a value for a curl -K config file: CR/LF/NUL are dropped (so a value
+/// cannot start a new directive) and backslash / double quote are escaped.
+String _curlConfigQuote(String v) {
+  final sb = StringBuffer('"');
+  for (final c in v.split('')) {
+    if (c == '\r' || c == '\n' || c == '\u0000') continue;
+    if (c == '\\' || c == '"') sb.write('\\');
+    sb.write(c);
+  }
+  sb.write('"');
+  return sb.toString();
+}
+
 /// Make authenticated API request returning status code and body
 Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, String? jsonData, String publicKey, String? secretKey, {String? baseUrl, String? sudoOtp, String? sudoChallenge}) async {
   final base = baseUrl ?? apiBase;
@@ -551,10 +564,21 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
       args.addAll(['-H', 'Authorization: Bearer $publicKey']);
     }
 
-    // Add sudo OTP headers if provided
+    // Sudo OTP headers never go on curl's argv (visible in ps): they go into
+    // a 0600 curl config file inside our private 0700 temp dir, read via -K
+    // and removed with that dir in our finally block.
     if (sudoOtp != null && sudoChallenge != null) {
-      args.addAll(['-H', 'X-Sudo-OTP: $sudoOtp']);
-      args.addAll(['-H', 'X-Sudo-Challenge: $sudoChallenge']);
+      final sudoConfig = File('${tempDir.path}/sudo.cfg');
+      sudoConfig.createSync(exclusive: true);
+      final chmodResult = Process.runSync('chmod', ['600', sudoConfig.path]);
+      if (chmodResult.exitCode != 0) {
+        throw FileSystemException('chmod 600 failed', sudoConfig.path);
+      }
+      sudoConfig.writeAsStringSync(
+          'header = ${_curlConfigQuote('X-Sudo-OTP: $sudoOtp')}\n'
+          'header = ${_curlConfigQuote('X-Sudo-Challenge: $sudoChallenge')}\n',
+          flush: true);
+      args.addAll(['-K', sudoConfig.path]);
     }
 
     if (jsonData != null) {

@@ -202,7 +202,7 @@ variable csv-pk-len
 32768 constant SCR-MAX
 create scr-buf SCR-MAX allot
 variable scr-len
-create scr-cmd SCR-MAX 2048 + allot
+create scr-cmd SCR-MAX 4096 + allot
 variable scr-cmd-len
 -77 constant script-fid
 : scr+ ( addr len -- )
@@ -222,7 +222,7 @@ warnings @ warnings off
 ;
 warnings !
 : script-begin ( -- fid )  0 scr-len !  script-fid ;
-SCR-MAX 2048 + constant CMD-MAX
+SCR-MAX 4096 + constant CMD-MAX
 : cmd+ ( addr len -- )
     dup scr-cmd-len @ + CMD-MAX > abort" command script too long"
     >r scr-cmd scr-cmd-len @ + r@ move r> scr-cmd-len +!
@@ -234,9 +234,14 @@ SCR-MAX 2048 + constant CMD-MAX
 \ Retry-After / retry_after_s / retry_after to stderr, then exits non-zero
 \ (USR1 to the script shell, so $(curl ...) and pipelines fail too).
 \ Never passes -L: signed requests are not replayed to redirect targets.
+\ Every -H header (Authorization, X-Signature, X-Sudo-OTP, X-Sudo-Challenge)
+\ moves off curl's argv into a private 0600 -K config file, removed once
+\ curl returns, so credentials and OTPs never show in ps / /proc/PID/cmdline.
 : curl-fn ( -- )
     s\" set -o pipefail; trap 'exit 1' USR1\n" cmd+
-    s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -D \"$h\" \"$@\" >\"$b\"; rc=$?; " cmd+
+    s\" curl() { local h b f a p= rc st ra msg url k v n=(); h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; k=$(umask 077; mktemp) || { rm -f \"$h\" \"$b\"; return 1; }; " cmd+
+    s\" while [ $# -gt 0 ]; do if [ \"$1\" = -H ] && [ $# -gt 1 ]; then v=${2//$'\\r'/}; v=${v//$'\\n'/}; v=${v//\\\\/\\\\\\\\}; v=${v//\\\"/\\\\\\\"}; printf 'header = \"%s\"\\n' \"$v\" >>\"$k\"; shift 2; else n+=(\"$1\"); shift; fi; done; set -- \"${n[@]}\"; " cmd+
+    s\" command curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -K \"$k\" -D \"$h\" \"$@\" >\"$b\"; rc=$?; rm -f \"$k\"; " cmd+
     s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; p=$a; done; " cmd+
     s\" case $st in 402|429) ;; 403) jq -e '((.error // \"\") as $e | [\"credit_required\",\"out_of_credit\",\"payment_required\",\"insufficient_credit\"] | index($e)) or ([.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != \"\")) | length > 0)' \"$f\" >/dev/null 2>&1 || { cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; } ;; " cmd+
     s\" *) cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc ;; esac; msg=$(jq -r '.message // .error // empty' \"$f\" 2>/dev/null); url=$(jq -r '.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty' \"$f\" 2>/dev/null); " cmd+
@@ -878,7 +883,12 @@ variable sa-fid
     \ (we print ours); expiry derives from valid_through (ms). Empty body.
     \ --buy-credit: open our portal's buy credit page (ticket #155).
     if
-        s\" echo 'Opening buy credit page in browser...'; echo \"If browser doesn't open, visit: $PB/buy-credit?key=$PUBLIC_KEY\"; (xdg-open \"$PB/buy-credit?key=$PUBLIC_KEY\" || open \"$PB/buy-credit?key=$PUBLIC_KEY\") >/dev/null 2>&1; exit 0" r@ write-line throw
+        s\" ue() { local LC_ALL=C s=$1 o= c i; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case $c in [a-zA-Z0-9.~_-]) o+=$c ;; *) printf -v c '%%%02X' \"'$c\"; o+=$c ;; esac; done; printf %s \"$o\"; }" r@ write-line throw
+        s\" U=\"$PB/buy-credit?key=$(ue \"$PUBLIC_KEY\")\"; H=${PB#*://}; H=${H%%[/?#]*}" r@ write-line throw
+        s\" case $PB in http://*|https://*) ;; *) echo \"Error: refusing to open non-http(s) portal URL: $PB\" >&2; exit 1 ;; esac" r@ write-line throw
+        s\" case $H in ''|-*|*[[:space:][:cntrl:]]*) echo 'Error: refusing to open portal URL with an empty or invalid host' >&2; exit 1 ;; esac" r@ write-line throw
+        s\" case $U in *[[:space:][:cntrl:]\\\"\\'\\`\\<\\>\\\\]*) echo 'Error: refusing to open portal URL containing whitespace, control or quote characters' >&2; exit 1 ;; esac" r@ write-line throw
+        s\" echo 'Opening buy credit page in browser...'; echo \"If browser doesn't open, visit: $U\"; (xdg-open \"$U\" || open \"$U\") >/dev/null 2>&1; exit 0" r@ write-line throw
     then
     s\" TS=$(date +%s); SIG=$(printf %s \"$TS:POST:/keys/validate:\" | unsb_hmac); PK=$PUBLIC_KEY" r@ write-line throw
     s\" raw=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/keys/validate\" -H \"Authorization: Bearer $PK\" -H \"X-Timestamp: $TS\" -H \"X-Signature: $SIG\") || { echo 'Error: request to /keys/validate failed' >&2; exit 1; }" r@ write-line throw
@@ -2180,7 +2190,7 @@ variable rot-len
     s\"   esac; }" r@ write-line throw
     s\" fmt() { jq -r 'if type == \"object\" then (if .source != null then ((.source | tostring) as $s | $s + ((\" \" * (12 - ($s | length))) // \"\") + \" \" + (.line // \"\" | tostring)) else (.line // \"\" | tostring) end) elif type == \"string\" then . else tostring end'; }" r@ write-line throw
     s\" pg() { local p=$1 q=$2 o=$3 h=$4 ts sig; shift 4; ts=$(date +%s); sig=$(un_sign \"$ts:GET:$p:\")" r@ write-line throw
-    s\"   command curl -s --connect-timeout 30 \"$@\" -D \"$h\" -o \"$o\" \"$PB$p${q:+?$q}\" -H \"Authorization: Bearer $UN_PK\" -H \"X-Timestamp: $ts\" -H \"X-Signature: $sig\"; }" r@ write-line throw
+    s\"   printf 'header = \"Authorization: Bearer %s\"\\nheader = \"X-Timestamp: %s\"\\nheader = \"X-Signature: %s\"\\n' \"$UN_PK\" \"$ts\" \"$sig\" | command curl -s --connect-timeout 30 -K - \"$@\" -D \"$h\" -o \"$o\" \"$PB$p${q:+?$q}\"; }" r@ write-line throw
     s\" TD=$(umask 077; mktemp -d) || exit 1; trap 'rm -rf \"$TD\"' EXIT" r@ write-line throw
     s\" if [ \"$UN_FOLLOW\" != 1 ]; then" r@ write-line throw
     s\"   Q=; qa lines \"$UN_LINES\"; qa since \"$UN_SINCE\"; qa grep \"$UN_GREP\"; qa level \"$UN_LEVEL\"" r@ write-line throw

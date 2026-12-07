@@ -279,6 +279,11 @@ let jsonEscape (s: string) =
         | '\n' -> sb.Append("\\n") |> ignore
         | '\r' -> sb.Append("\\r") |> ignore
         | '\t' -> sb.Append("\\t") |> ignore
+        | '\b' -> sb.Append("\\b") |> ignore
+        | '\u000C' -> sb.Append("\\f") |> ignore
+        | c when c < ' ' || c = '\u007F' ->
+            // Remaining control chars are invalid raw inside JSON strings
+            sb.Append("\\u").Append((int c).ToString("x4")) |> ignore
         | _ -> sb.Append(c) |> ignore
     sb.Append("\"") |> ignore
     sb.ToString()

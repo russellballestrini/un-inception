@@ -279,14 +279,24 @@ let extract_json_int json_str key =
     Some (int_of_string (Str.matched_group 1 json_str))
   with Not_found -> None
 
-(** Get languages cache file path *)
+(** HOME, or None when it is unset or empty. Never falls back to "." (our
+    CWD) or "" (which would resolve to "/.unsandbox"). *)
+let get_home_dir () =
+  match (try Some (Sys.getenv "HOME") with Not_found -> None) with
+  | Some h when h <> "" -> Some h
+  | _ -> None
+
+(** Get languages cache file path; None when HOME is unset or empty *)
 let get_languages_cache_path () =
-  let home = try Sys.getenv "HOME" with Not_found -> "." in
-  Filename.concat home ".unsandbox/languages.json"
+  match get_home_dir () with
+  | Some home -> Some (Filename.concat home ".unsandbox/languages.json")
+  | None -> None
 
 (** Load languages from cache if valid *)
 let load_languages_cache () =
-  let cache_path = get_languages_cache_path () in
+  match get_languages_cache_path () with
+  | None -> None
+  | Some cache_path ->
   if Sys.file_exists cache_path then
     try
       let content = read_file cache_path in
@@ -305,7 +315,9 @@ let load_languages_cache () =
 
 (** Save languages to cache *)
 let save_languages_cache languages_json =
-  let cache_path = get_languages_cache_path () in
+  match get_languages_cache_path () with
+  | None -> ()
+  | Some cache_path ->
   let cache_dir = Filename.dirname cache_path in
   (try Unix.mkdir cache_dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   let timestamp = int_of_float (Unix.time ()) in
@@ -371,9 +383,10 @@ let load_csv_at path account_index =
 
 (** Get credentials from config file ~/.unsandbox/accounts.csv *)
 let get_credentials_from_file ?(account_index=0) () =
-  let home = try Sys.getenv "HOME" with Not_found -> "." in
-  let home_csv = Filename.concat home ".unsandbox/accounts.csv" in
-  match load_csv_at home_csv account_index with
+  let from_home = match get_home_dir () with
+    | Some home -> load_csv_at (Filename.concat home ".unsandbox/accounts.csv") account_index
+    | None -> None in
+  match from_home with
   | Some _ as r -> r
   | None -> load_csv_at "accounts.csv" account_index
 
@@ -760,21 +773,43 @@ let handle_sudo_challenge response method_ endpoint body =
     let (pk, sk) = get_credentials () in
     let auth_headers = build_auth_headers pk sk method_ endpoint body in
 
-    let sudo_headers = " -H " ^ Filename.quote ("X-Sudo-OTP: " ^ otp) in
-    let challenge_header = match challenge_id with
-      | Some cid -> " -H " ^ Filename.quote ("X-Sudo-Challenge: " ^ cid)
-      | None -> ""
-    in
+    (* Sudo headers reach curl through a private (0600) -K config file, never
+       its command line where any local user could read them via ps. *)
+    let config_quote v =
+      let b = Buffer.create (String.length v + 2) in
+      Buffer.add_char b '"';
+      String.iter (fun c ->
+          match c with
+          | '"' | '\\' -> Buffer.add_char b '\\'; Buffer.add_char b c
+          | c when Char.code c < 0x20 || Char.code c = 0x7f -> ()
+          | c -> Buffer.add_char b c) v;
+      Buffer.add_char b '"';
+      Buffer.contents b in
+    let sudo_config =
+      "header = " ^ config_quote ("X-Sudo-OTP: " ^ otp) ^ "\n"
+      ^ (match challenge_id with
+         | Some cid -> "header = " ^ config_quote ("X-Sudo-Challenge: " ^ cid) ^ "\n"
+         | None -> "") in
+    let sudo_file = write_private_temp "un_ocaml_sudo" ".cfg" sudo_config in
+    let sudo_headers = " -K " ^ Filename.quote sudo_file in
 
-    let (_, retry_output) = match method_ with
-      | "DELETE" ->
-        curl_request (Printf.sprintf " -X DELETE %s%s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
-      | "POST" ->
-        curl_request ~data:body
-          (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s%s%s"
-             (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
-      | _ ->
-        curl_request (Printf.sprintf " %s%s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
+    let remove_sudo_file () = try Sys.remove sudo_file with _ -> () in
+    let (_, retry_output) =
+      try
+        let r =
+           match method_ with
+           | "DELETE" ->
+             curl_request (Printf.sprintf " -X DELETE %s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
+           | "POST" ->
+             curl_request ~data:body
+               (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s%s"
+                  (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
+           | _ ->
+             curl_request (Printf.sprintf " %s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
+        in
+        remove_sudo_file ();
+        r
+      with e -> remove_sudo_file (); raise e
     in
 
     let contains_error s =
@@ -1033,29 +1068,6 @@ let list_jobs ?public_key ?secret_key () =
   response
 
 (* ============================================================================
-   Library API - Image Generation
-   ============================================================================ *)
-
-(**
-   Generate images from text prompt.
-
-   @param prompt Text description of the image to generate
-   @param model Model to use (optional)
-   @param size Image size (default "1024x1024")
-   @param quality "standard" or "hd" (default "standard")
-   @param n Number of images to generate (default 1)
-   @param public_key API public key (optional)
-   @param secret_key API secret key (optional)
-   @return JSON response with images
-*)
-let image ?public_key ?secret_key ?(model="") ?(size="1024x1024") ?(quality="standard") ?(n=1) prompt =
-  let model_json = if model = "" then "" else Printf.sprintf ",\"model\":\"%s\"" model in
-  let json = Printf.sprintf "{\"prompt\":\"%s\",\"size\":\"%s\",\"quality\":\"%s\",\"n\":%d%s}"
-    (escape_json prompt) size quality n model_json in
-
-  api_post ?public_key ?secret_key "/image" json
-
-(* ============================================================================
    Library API - Languages
    ============================================================================ *)
 
@@ -1147,10 +1159,6 @@ module Client = struct
   (** List active jobs *)
   let list_jobs client =
     list_jobs ~public_key:client.public_key ~secret_key:client.secret_key ()
-
-  (** Generate image *)
-  let image client ?model ?size ?quality ?n prompt =
-    image ~public_key:client.public_key ~secret_key:client.secret_key ?model ?size ?quality ?n prompt
 
   (** Get supported languages *)
   let languages client =
@@ -2106,9 +2114,10 @@ let credentials_csv_path () =
       if !cli_account_index >= 0 then !cli_account_index
       else (try int_of_string (String.trim (Sys.getenv "UNSANDBOX_ACCOUNT"))
             with Not_found | Failure _ -> 0) in
-    let home = try Sys.getenv "HOME" with Not_found -> "." in
-    let home_csv = Filename.concat home ".unsandbox/accounts.csv" in
-    List.find_opt (fun p -> load_csv_at p index <> None) [home_csv; "accounts.csv"]
+    let home_csvs = match get_home_dir () with
+      | Some home -> [Filename.concat home ".unsandbox/accounts.csv"]
+      | None -> [] in
+    List.find_opt (fun p -> load_csv_at p index <> None) (home_csvs @ ["accounts.csv"])
   end
 
 (** Write content to path with mode 0600, atomically: refuse a symlinked
@@ -2207,7 +2216,11 @@ let rotate_post public_key secret_key sudo =
 
 let key_rotate_command otp =
   let (public_key, secret_key) = get_api_keys () in
-  let home = try Sys.getenv "HOME" with Not_found -> "." in
+  let home = match get_home_dir () with
+    | Some h -> h
+    | None ->
+      prerr_endline "Error: HOME is not set; cannot store our rotation challenge in ~/.unsandbox";
+      exit 2 in
   let unsandbox_dir = Filename.concat home ".unsandbox" in
   let pk_hash =
     let ic = Unix.open_process_in
@@ -2665,11 +2678,15 @@ let paas_logs_help = String.concat "\n" [
 
 (** Shared with every other SDK: ~/.unsandbox/paas_log_cursor *)
 let default_log_cursor_path () =
-  let home = try Sys.getenv "HOME" with Not_found -> "." in
-  Filename.concat (Filename.concat home ".unsandbox") "paas_log_cursor"
+  match get_home_dir () with
+  | Some home -> Some (Filename.concat (Filename.concat home ".unsandbox") "paas_log_cursor")
+  | None -> None
 
 (** "<seconds>s" since our last successful fetch (at least 5s), or None *)
-let read_log_cursor path =
+let read_log_cursor path_opt =
+  match path_opt with
+  | None -> None
+  | Some path ->
   match (try Some (String.trim (read_file path)) with _ -> None) with
   | Some s ->
     (match int_of_string_opt s with
@@ -2679,11 +2696,16 @@ let read_log_cursor path =
   | None -> None
 
 (** Best effort: unix seconds + "\n", 0600, atomic, never through a symlink *)
-let write_log_cursor path =
+let write_log_cursor path_opt =
+  match path_opt with
+  | None -> ()
+  | Some path ->
   try
     let dir = Filename.dirname path in
     (try Unix.mkdir dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
-    if dir = Filename.dirname (default_log_cursor_path ()) then
+    if (match default_log_cursor_path () with
+        | Some d -> Filename.dirname d = dir
+        | None -> false) then
       (try Unix.chmod dir 0o700 with Unix.Unix_error _ -> ());
     write_private_file path (Printf.sprintf "%d\n" (int_of_float (Unix.time ())))
   with _ -> ()
@@ -2848,7 +2870,7 @@ let paas_logs_command args =
     | ("--level" | "-l") :: v :: rest -> level := Some v; parse rest
     | "--json" :: rest -> as_json := true; parse rest
     | ("-f" | "--follow") :: rest -> follow := true; parse rest
-    | "--cursor-file" :: v :: rest -> cursor := v; parse rest
+    | "--cursor-file" :: v :: rest -> cursor := Some v; parse rest
     | arg :: rest when String.length arg > 0 && arg.[0] <> '-' -> source := arg; parse rest
     | _ :: rest -> parse rest
   in

@@ -32,7 +32,14 @@ namespace eval Un {
     variable API_BASE [string trimright [expr {[info exists ::env(UNSANDBOX_API_URL)] && $::env(UNSANDBOX_API_URL) ne "" ? $::env(UNSANDBOX_API_URL) : "https://api.unsandbox.com"}] /]
     variable PORTAL_BASE [string trimright [expr {[info exists ::env(UNSANDBOX_PORTAL_URL)] && $::env(UNSANDBOX_PORTAL_URL) ne "" ? $::env(UNSANDBOX_PORTAL_URL) : "https://unsandbox.com"}] /]
     variable LANGUAGES_CACHE_TTL 3600
-    variable LANGUAGES_CACHE_FILE [file join $::env(HOME) ".unsandbox" "languages.json"]
+    # Our ~/.unsandbox dir, or "" when HOME is unset or empty (never "/.unsandbox" or CWD)
+    proc unsandbox_dir {} {
+        if {[info exists ::env(HOME)] && $::env(HOME) ne ""} {
+            return [file join $::env(HOME) ".unsandbox"]
+        }
+        return ""
+    }
+    variable LANGUAGES_CACHE_FILE [expr {[unsandbox_dir] ne "" ? [file join [unsandbox_dir] "languages.json"] : ""}]
     variable LAST_ERROR ""
     variable ACCOUNT_INDEX -1
     # Set by the CLI: a 402 / 403 / 429 prints its details and exits 1
@@ -159,7 +166,10 @@ namespace eval Un {
             }
             set row [default_account_row]
         }
-        foreach path [list [file join $::env(HOME) ".unsandbox" "accounts.csv"] "./accounts.csv"] {
+        set paths [list]
+        if {[unsandbox_dir] ne ""} { lappend paths [file join [unsandbox_dir] "accounts.csv"] }
+        lappend paths "./accounts.csv"
+        foreach path $paths {
             if {[load_accounts_csv $path $row] ne ""} { return $path }
         }
         return ""
@@ -289,7 +299,11 @@ namespace eval Un {
             puts stderr "${RED}Error: no credentials found${RESET}"
             exit 3
         }
-        set dir [file join $::env(HOME) ".unsandbox"]
+        set dir [unsandbox_dir]
+        if {$dir eq ""} {
+            puts stderr "${RED}Error: HOME is not set; cannot store our rotation challenge${RESET}"
+            exit 2
+        }
         set challenge_file [file join $dir "rotate-[string range [::sha2::sha256 -hex $pk] 0 15].challenge"]
 
         if {$otp_given} {
@@ -376,7 +390,8 @@ namespace eval Un {
         set ai $account_index
         if {$ai < 0} { set ai $ACCOUNT_INDEX }
         if {$ai >= 0} {
-            set creds [load_accounts_csv [file join $::env(HOME) ".unsandbox" "accounts.csv"] $ai]
+            set creds ""
+            if {[unsandbox_dir] ne ""} { set creds [load_accounts_csv [file join [unsandbox_dir] "accounts.csv"] $ai] }
             if {$creds eq ""} { set creds [load_accounts_csv "./accounts.csv" $ai] }
             if {$creds ne ""} {
                 set parts [split $creds ","]
@@ -398,7 +413,8 @@ namespace eval Un {
 
         # Tier 4: Home directory (row UNSANDBOX_ACCOUNT, default 0)
         set row [default_account_row]
-        set creds [load_accounts_csv [file join $::env(HOME) ".unsandbox" "accounts.csv"] $row]
+        set creds ""
+        if {[unsandbox_dir] ne ""} { set creds [load_accounts_csv [file join [unsandbox_dir] "accounts.csv"] $row] }
         if {$creds ne ""} {
             set parts [split $creds ","]
             return [list [lindex $parts 0] [lindex $parts 1]]
@@ -635,7 +651,7 @@ namespace eval Un {
         if {$target_os eq ""} { return $body }
         set os [normalize_os $target_os]
         set body [string trimright $body "\}"]
-        append body ",\"os\":\"$os\"\}"
+        append body ",\"os\":[::json::write string $os]\}"
         return $body
     }
 
@@ -733,7 +749,7 @@ namespace eval Un {
         variable LANGUAGES_CACHE_FILE; variable LANGUAGES_CACHE_TTL
 
         # Check cache
-        if {[file exists $LANGUAGES_CACHE_FILE]} {
+        if {$LANGUAGES_CACHE_FILE ne "" && [file exists $LANGUAGES_CACHE_FILE]} {
             set mtime [file mtime $LANGUAGES_CACHE_FILE]
             set age [expr {[clock seconds] - $mtime}]
             if {$age < $LANGUAGES_CACHE_TTL} {
@@ -750,14 +766,16 @@ namespace eval Un {
         # Fetch from API
         set result [api_request_json "/languages" "GET" "" $public_key $secret_key]
 
-        # Save to cache
-        file mkdir [file dirname $LANGUAGES_CACHE_FILE]
-        set cache_json [::json::write object \
-            languages [dict get $result languages] \
-            timestamp [clock seconds]]
-        set fp [open $LANGUAGES_CACHE_FILE w]
-        puts -nonewline $fp $cache_json
-        close $fp
+        # Save to cache (skipped when HOME is unset or empty)
+        if {$LANGUAGES_CACHE_FILE ne ""} {
+            file mkdir [file dirname $LANGUAGES_CACHE_FILE]
+            set cache_json [::json::write object \
+                languages [dict get $result languages] \
+                timestamp [clock seconds]]
+            set fp [open $LANGUAGES_CACHE_FILE w]
+            puts -nonewline $fp $cache_json
+            close $fp
+        }
 
         return [dict get $result languages]
     }
@@ -779,7 +797,7 @@ namespace eval Un {
         set body [with_os $body $target_os]
         if {$network ne ""} {
             set body [string trimright $body "\}"]
-            append body ",\"network\":\"$network\"\}"
+            append body ",\"network\":[::json::write string $network]\}"
         }
         if {$vcpu ne ""} {
             set body [string trimright $body "\}"]
@@ -835,7 +853,7 @@ namespace eval Un {
         }
         if {$bootstrap ne ""} {
             set body [string trimright $body "\}"]
-            append body ",\"bootstrap\":\"[string map {\" \\\" \\ \\\\} $bootstrap]\"\}"
+            append body ",\"bootstrap\":[::json::write string $bootstrap]\}"
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -924,7 +942,7 @@ namespace eval Un {
         set body "\{\}"
         if {$name ne "" || $hot} {
             set parts [list]
-            if {$name ne ""} { lappend parts "\"name\":\"$name\"" }
+            if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
             if {$hot} { lappend parts "\"hot\":true" }
             set body "\{[join $parts ","]\}"
         }
@@ -935,7 +953,7 @@ namespace eval Un {
         set body "\{\}"
         if {$name ne "" || $hot} {
             set parts [list]
-            if {$name ne ""} { lappend parts "\"name\":\"$name\"" }
+            if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
             if {$hot} { lappend parts "\"hot\":true" }
             set body "\{[join $parts ","]\}"
         }
@@ -959,8 +977,8 @@ namespace eval Un {
     }
 
     proc snapshot_clone {snapshot_id {clone_type "session"} {name ""} {public_key ""} {secret_key ""}} {
-        set parts [list "\"clone_type\":\"$clone_type\""]
-        if {$name ne ""} { lappend parts "\"name\":\"$name\"" }
+        set parts [list "\"clone_type\":[::json::write string $clone_type]"]
+        if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/snapshots/$snapshot_id/clone" "POST" $body $public_key $secret_key]
     }
@@ -982,8 +1000,8 @@ namespace eval Un {
     }
 
     proc image_publish {source_type source_id {name ""} {public_key ""} {secret_key ""}} {
-        set parts [list "\"source_type\":\"$source_type\"" "\"source_id\":\"$source_id\""]
-        if {$name ne ""} { lappend parts "\"name\":\"$name\"" }
+        set parts [list "\"source_type\":[::json::write string $source_type]" "\"source_id\":[::json::write string $source_id]"]
+        if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/images/publish" "POST" $body $public_key $secret_key]
     }
@@ -1001,17 +1019,17 @@ namespace eval Un {
     }
 
     proc image_set_visibility {image_id visibility {public_key ""} {secret_key ""}} {
-        set body "\{\"visibility\":\"$visibility\"\}"
+        set body "\{\"visibility\":[::json::write string $visibility]\}"
         return [api_request_json "/images/$image_id/visibility" "POST" $body $public_key $secret_key]
     }
 
     proc image_grant_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        set body "\{\"trusted_api_key\":\"[string map {\\ \\\\ \" \\\"} $trusted_key]\"\}"
+        set body [::json::write object trusted_api_key [::json::write string $trusted_key]]
         return [api_request_json "/images/$image_id/grant" "POST" $body $public_key $secret_key]
     }
 
     proc image_revoke_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        set body "\{\"trusted_api_key\":\"[string map {\\ \\\\ \" \\\"} $trusted_key]\"\}"
+        set body [::json::write object trusted_api_key [::json::write string $trusted_key]]
         return [api_request_json "/images/$image_id/revoke" "POST" $body $public_key $secret_key]
     }
 
@@ -1020,13 +1038,13 @@ namespace eval Un {
     }
 
     proc image_transfer {image_id to_key {public_key ""} {secret_key ""}} {
-        set body "\{\"to_api_key\":\"$to_key\"\}"
+        set body "\{\"to_api_key\":[::json::write string $to_key]\}"
         return [api_request_json "/images/$image_id/transfer" "POST" $body $public_key $secret_key]
     }
 
     proc image_spawn {image_id {name ""} {ports ""} {public_key ""} {secret_key ""}} {
         set parts [list]
-        if {$name ne ""} { lappend parts "\"name\":\"$name\"" }
+        if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         if {$ports ne ""} { lappend parts "\"ports\":\[$ports\]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/images/$image_id/spawn" "POST" $body $public_key $secret_key]
@@ -1035,7 +1053,7 @@ namespace eval Un {
     proc image_clone {image_id {name ""} {public_key ""} {secret_key ""}} {
         set body "\{\}"
         if {$name ne ""} {
-            set body "\{\"name\":\"$name\"\}"
+            set body "\{\"name\":[::json::write string $name]\}"
         }
         return [api_request_json "/images/$image_id/clone" "POST" $body $public_key $secret_key]
     }
@@ -1113,9 +1131,13 @@ namespace eval Un {
         flush stdout
     }
 
-    proc log_cursor_path {} { return [file join $::env(HOME) ".unsandbox" "paas_log_cursor"] }
+    proc log_cursor_path {} {
+        if {[unsandbox_dir] eq ""} { return "" }
+        return [file join [unsandbox_dir] "paas_log_cursor"]
+    }
 
     proc read_log_cursor {} {
+        if {[log_cursor_path] eq ""} { return "" }
         if {[catch {set fh [open [log_cursor_path] r]}]} { return "" }
         set ts [string trim [gets $fh]]
         close $fh
@@ -1126,7 +1148,8 @@ namespace eval Un {
     }
 
     proc write_log_cursor {} {
-        set dir [file join $::env(HOME) ".unsandbox"]
+        set dir [unsandbox_dir]
+        if {$dir eq ""} { return }
         catch {
             if {![file isdirectory $dir]} { file mkdir $dir; file attributes $dir -permissions 0700 }
             write_private_atomic [log_cursor_path] "[clock seconds]\n"

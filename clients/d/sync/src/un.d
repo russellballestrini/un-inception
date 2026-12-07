@@ -172,7 +172,13 @@ string escapeJson(string s) {
             case '\n': result ~= "\\n"; break;
             case '\r': result ~= "\\r"; break;
             case '\t': result ~= "\\t"; break;
-            default: result ~= c; break;
+            case '\b': result ~= "\\b"; break;
+            case '\f': result ~= "\\f"; break;
+            default:
+                // Remaining C0 control chars (and DEL) are invalid raw in JSON strings
+                if (c < 0x20 || c == 0x7f) result ~= format("\\u%04x", cast(uint) c);
+                else result ~= c;
+                break;
         }
     }
     return result;
@@ -343,6 +349,34 @@ string bodyFile(string body) {
     return shellQuote(f);
 }
 
+// Sudo OTP / challenge headers never go on curl's argv (visible in ps):
+// they land in a 0600 curl config file inside a private 0700 dir, read via
+// -K and deleted with the request bodies after the call. CR/LF and quotes
+// are stripped/escaped so a value cannot inject extra config directives.
+string curlConfigQuote(string v) {
+    string r;
+    foreach (c; v) {
+        if (c == '\r' || c == '\n' || c == '\0') continue;
+        if (c == '\\' || c == '"') r ~= '\\';
+        r ~= c;
+    }
+    return "\"" ~ r ~ "\"";
+}
+
+string sudoHeaderConfig(string otp, string challengeId) {
+    import core.sys.posix.sys.stat : chmod;
+    import std.string : toStringz;
+    string dir = makePrivateDir();
+    pendingBodyDirs ~= dir;
+    string f = buildPath(dir, "sudo.cfg");
+    string cfg = "header = " ~ curlConfigQuote("X-Sudo-OTP: " ~ otp) ~ "\n";
+    if (!challengeId.empty) cfg ~= "header = " ~ curlConfigQuote("X-Sudo-Challenge: " ~ challengeId) ~ "\n";
+    std.file.write(f, "");
+    chmod(f.toStringz, octal!"600");
+    std.file.write(f, cfg);
+    return " -K " ~ shellQuote(f);
+}
+
 void cleanupBodies() {
     foreach (d; pendingBodyDirs) {
         try { std.file.rmdirRecurse(d); } catch (Exception e) {}
@@ -481,7 +515,7 @@ CurlResult curlCapture(string cmd, bool reportAndExit = true) {
     string dir = makePrivateDir();
     scope(exit) cleanupDir(dir);
     string hdrFile = buildPath(dir, "headers");
-    auto result = runShell(cmd ~ " --max-time 120 -D " ~ shellQuote(hdrFile) ~
+    auto result = runShell(cmd ~ " --connect-timeout 30 --max-time 120 -D " ~ shellQuote(hdrFile) ~
                            " -w '\\n__UN_STATUS__%{http_code}'");
     string output = result.output;
     int status = 0;
@@ -557,10 +591,7 @@ bool handleSudoChallenge(string method, string path, string bodyContent, string 
 
     // Retry the request with sudo headers
     string authHeaders = buildAuthHeaders(method, path, bodyContent, publicKey, secretKey);
-    authHeaders ~= " -H " ~ shellQuote("X-Sudo-OTP: " ~ otp);
-    if (!challengeId.empty) {
-        authHeaders ~= " -H " ~ shellQuote("X-Sudo-Challenge: " ~ challengeId);
-    }
+    authHeaders ~= sudoHeaderConfig(otp, challengeId);
 
     string cmd;
     if (method == "DELETE") {
@@ -2213,7 +2244,7 @@ CurlResult rotateSecretPost(string publicKey, string secretKey, string otp, stri
     immutable string body_ = "{}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     if (!otp.empty) {
-        authHeaders ~= " -H " ~ shellQuote("X-Sudo-OTP: " ~ otp) ~ " -H " ~ shellQuote("X-Sudo-Challenge: " ~ challenge);
+        authHeaders ~= sudoHeaderConfig(otp, challenge);
     }
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`,
                         shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
