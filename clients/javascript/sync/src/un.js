@@ -2406,23 +2406,33 @@ function sdkVersion() {
  */
 async function healthCheck() {
   try {
+    const url = new URL(`${API_BASE}/health`);
     if (IS_NODE) {
-      const https = await import('https');
+      // http: for a plain http:// API base (local / staging), https: otherwise.
+      const mod = await import(url.protocol === 'http:' ? 'node:http' : 'node:https');
+      const transport = mod.default || mod;
       return new Promise((resolve) => {
-        const req = https.default.get(`${API_BASE}/health`, (res) => {
-          resolve(res.statusCode === 200);
+        let settled = false;
+        const finish = (ok, err) => {
+          if (settled) return;
+          settled = true;
+          if (err) _lastError = err;
+          resolve(ok);
+        };
+        const req = transport.get(url, (res) => {
+          res.resume();
+          finish(res.statusCode === 200);
         });
-        req.on('error', () => {
-          _lastError = 'Health check failed: network error';
-          resolve(false);
+        req.on('error', (e) => {
+          finish(false, `Health check failed: ${e && e.message ? e.message : 'network error'}`);
         });
         req.setTimeout(10000, () => {
-          _lastError = 'Health check failed: timeout';
-          resolve(false);
+          finish(false, 'Health check failed: timeout');
+          req.destroy();
         });
       });
     } else {
-      const response = await fetch(`${API_BASE}/health`, { redirect: 'manual' });
+      const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
       return response.status === 200;
     }
   } catch (e) {
@@ -3653,6 +3663,8 @@ async function handleKey(opts) {
   const timestamp = Math.floor(Date.now() / 1000);
   let status;
   let data = {};
+  let headers = null;
+  let text = '';
   try {
     const response = await fetch(`${API_BASE}${urlPath}`, {
       method: 'POST',
@@ -3668,19 +3680,21 @@ async function handleKey(opts) {
       signal: AbortSignal.timeout(30000),
     });
     status = response.status;
-    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
+    headers = response.headers;
+    text = await response.text();
+    try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
   } catch (err) {
     console.error(`Error: ${err.message}`);
     process.exit(1);
   }
-  printKeyResult(status, data, pk);
+  printKeyResult(status, data, pk, headers, text);
 }
 
 /**
  * Print a /keys/validate answer per CLI_SPEC.md (`un key` output); exits non-zero
  * unless our key validated.
  */
-function printKeyResult(status, data, pk) {
+function printKeyResult(status, data, pk, headers = null, text = '') {
   let state;
   let reason;
   if (status === 200) {
@@ -3689,6 +3703,10 @@ function printKeyResult(status, data, pk) {
   } else if (status === 401) {
     reason = String(data.error || 'unauthorized');
     state = { ':expired': 'expired', 'expired': 'expired', ':suspended': 'suspended', 'suspended': 'suspended' }[reason] || 'invalid';
+  } else if (status === 402 || status === 403 || status === 429) {
+    // Payment required / credit-403 / rate limit: name our buy URL & Retry-After.
+    console.error(formatHttpError(apiErrorFromParts(status, headers, text)));
+    process.exit(4);
   } else {
     console.error(`Error: HTTP ${status} ${data.error || data.message || ''}`.trim());
     process.exit(4);
@@ -3795,9 +3813,10 @@ async function handleKeyRotate(opts) {
     const response = await fetch(`${API_BASE}${urlPath}`, {
       method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(120000),
     });
+    const text = await response.text();
     let data = {};
-    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
-    return { status: response.status, data };
+    try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
+    return { status: response.status, data, headers: response.headers, text };
   };
 
   const fail = (resp) => {
@@ -3808,6 +3827,10 @@ async function handleKeyRotate(opts) {
     if (resp.status === 401) {
       console.error('Error: authentication failed');
       process.exit(3);
+    }
+    if (resp.status === 402 || resp.status === 403 || resp.status === 429) {
+      console.error(formatHttpError(apiErrorFromParts(resp.status, resp.headers, resp.text)));
+      process.exit(4);
     }
     console.error(`Error: ${resp.data.message || resp.data.error || 'HTTP ' + resp.status}`);
     process.exit(4);

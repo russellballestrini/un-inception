@@ -51,12 +51,13 @@
  * Requires: UNSANDBOX_API_KEY environment variable
  */
 
-import * as fs from 'fs';
-import * as http from 'http';
-import * as https from 'https';
-import * as path from 'path';
-import * as crypto from 'crypto';
-import * as child_process from 'child_process';
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as https from 'node:https';
+import * as path from 'node:path';
+import * as crypto from 'node:crypto';
+import * as child_process from 'node:child_process';
+import * as readline from 'node:readline';
 
 const API_BASE = (process.env.UNSANDBOX_API_URL || "https://api.unsandbox.com").replace(/\/+$/, "");
 const PORTAL_BASE = (process.env.UNSANDBOX_PORTAL_URL || "https://unsandbox.com").replace(/\/+$/, "");
@@ -104,6 +105,7 @@ export async function healthCheck(): Promise<boolean> {
   return new Promise((resolve) => {
     const url = new URL(`${API_BASE}/health`);
     const req = transport(url).get(url, (res) => {
+      res.resume();
       resolve(res.statusCode === 200);
     });
     req.on('error', (e) => {
@@ -112,6 +114,7 @@ export async function healthCheck(): Promise<boolean> {
     });
     req.setTimeout(10000, () => {
       _lastError = 'Health check failed: timeout';
+      req.destroy();
       resolve(false);
     });
   });
@@ -471,6 +474,9 @@ function apiRequest(endpoint: string, method: string = "GET", data: any = null, 
       });
     });
 
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
     req.on('error', (e) => {
       console.error(`${RED}Error: ${e.message}${RESET}`);
       process.exit(1);
@@ -526,7 +532,6 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
 
           console.error(`${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}`);
 
-          const readline = require('readline');
           const rl = readline.createInterface({
             input: process.stdin,
             output: process.stderr
@@ -582,6 +587,9 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
               });
             });
 
+            retryReq.on('timeout', () => {
+              retryReq.destroy(new Error('Request timed out'));
+            });
             retryReq.on('error', (e) => {
               console.error(`${RED}Error: ${e.message}${RESET}`);
               process.exit(1);
@@ -617,6 +625,9 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
       });
     });
 
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
     req.on('error', (e) => {
       console.error(`${RED}Error: ${e.message}${RESET}`);
       process.exit(1);
@@ -667,6 +678,9 @@ function apiRequestSoft(endpoint: string, method: string = "GET", data: any = nu
       });
     });
 
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
     req.on('error', (e) => {
       reject(e);
     });
@@ -716,6 +730,9 @@ function apiRequestText(endpoint: string, method: string, body: string, keys: Ap
       });
     });
 
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
     req.on('error', (e) => {
       resolve({ error: e.message });
     });
@@ -1239,7 +1256,7 @@ function openBrowser(url: string): void {
   });
 }
 
-function keyValidatePost(keys: ApiKeys): Promise<{ status: number; data: any }> {
+function keyValidatePost(keys: ApiKeys): Promise<{ status: number; data: any; retryAfter?: string | string[] }> {
   return new Promise((resolve) => {
     const endpoint = '/keys/validate';
     const url = new URL(API_BASE + endpoint);
@@ -1265,8 +1282,11 @@ function keyValidatePost(keys: ApiKeys): Promise<{ status: number; data: any }> 
       res.on('end', () => {
         let data: any = {};
         try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
-        resolve({ status: res.statusCode || 0, data });
+        resolve({ status: res.statusCode || 0, data, retryAfter: res.headers['retry-after'] });
       });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
     });
     req.on('error', (e) => {
       console.error(`${RED}Error: ${e.message}${RESET}`);
@@ -1288,7 +1308,7 @@ async function validateKey(keys: ApiKeys, shouldBuyCredit: boolean): Promise<voi
     return;
   }
 
-  const { status, data } = await keyValidatePost(keys);
+  const { status, data, retryAfter } = await keyValidatePost(keys);
   let state: string;
   let reason: string;
   if (status === 200) {
@@ -1299,7 +1319,7 @@ async function validateKey(keys: ApiKeys, shouldBuyCredit: boolean): Promise<voi
     const map: Record<string, string> = { ':expired': 'expired', 'expired': 'expired', ':suspended': 'suspended', 'suspended': 'suspended' };
     state = map[reason] || 'invalid';
   } else {
-    if (!printHttpError(status, JSON.stringify(data))) {
+    if (!printHttpError(status, JSON.stringify(data), retryAfter)) {
       console.error(`${RED}Error: HTTP ${status} ${data.error || data.message || ''}${RESET}`);
     }
     process.exit(4);
@@ -1514,7 +1534,7 @@ function rewriteAccountsCsv(csvPath: string, publicKey: string, newSecret: strin
 }
 
 /** POST /keys/self/rotate-secret with body {}, optionally with sudo headers. */
-function rotatePost(keys: ApiKeys, otp: string | null, challenge: string | null): Promise<{ status: number; data: any }> {
+function rotatePost(keys: ApiKeys, otp: string | null, challenge: string | null): Promise<{ status: number; data: any; retryAfter?: string | string[] }> {
   return new Promise((resolve) => {
     const endpoint = '/keys/self/rotate-secret';
     const body = '{}';
@@ -1546,8 +1566,11 @@ function rotatePost(keys: ApiKeys, otp: string | null, challenge: string | null)
       res.on('end', () => {
         let data: any = {};
         try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
-        resolve({ status: res.statusCode || 0, data });
+        resolve({ status: res.statusCode || 0, data, retryAfter: res.headers['retry-after'] });
       });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
     });
     req.on('error', (e) => {
       console.error(`${RED}Error: ${e.message}${RESET}`);
@@ -1565,7 +1588,7 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
   const challengeFile = path.join(unsandboxDir,
     'rotate-' + crypto.createHash('sha256').update(keys.publicKey).digest('hex').slice(0, 16) + '.challenge');
 
-  const fail = (resp: { status: number; data: any }): never => {
+  const fail = (resp: { status: number; data: any; retryAfter?: string | string[] }): never => {
     if (resp.status === 403 && resp.data.error === 'email_required') {
       console.error('Error: this key has no email; add one or use POST /keys/recover');
       process.exit(3);
@@ -1574,11 +1597,12 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
       console.error('Error: authentication failed');
       process.exit(3);
     }
+    if (printHttpError(resp.status, JSON.stringify(resp.data), resp.retryAfter)) process.exit(4);
     console.error(`Error: ${resp.data.message || resp.data.error || 'HTTP ' + resp.status}`);
     process.exit(4);
   };
 
-  let resp: { status: number; data: any };
+  let resp: { status: number; data: any; retryAfter?: string | string[] };
   if (args.otp) {
     let challenge: string;
     try {
@@ -1595,7 +1619,6 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
       const challenge: string = resp.data.challenge_id || '';
       if (process.stdin.isTTY) {
         console.error('One-time code emailed to the key owner.');
-        const readline = await import('readline');
         const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
         const otp: string = await new Promise((resolve) => {
           rl.question('Code: ', (answer: string) => { rl.close(); resolve(answer.trim()); });

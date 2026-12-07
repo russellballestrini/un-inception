@@ -2807,6 +2807,8 @@ async function handleKey(opts) {
   const timestamp = Math.floor(Date.now() / 1000);
   let status;
   let data = {};
+  let headers = null;
+  let text = '';
   try {
     const response = await fetch(`${API_BASE}${urlPath}`, {
       method: 'POST',
@@ -2822,19 +2824,31 @@ async function handleKey(opts) {
       signal: AbortSignal.timeout(30000),
     });
     status = response.status;
-    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
+    headers = response.headers;
+    text = await response.text();
+    try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
   } catch (err) {
     console.error(`Error: ${err.message}`);
     process.exit(1);
   }
-  printKeyResult(status, data, pk);
+  printKeyResult(status, data, pk, headers, text);
+}
+
+/**
+ * Billing from a /keys/validate payload: `billing` when set, else derived from the
+ * deprecated `tier` (-1 free, 0 demo, other credit), else 'N/A'.
+ */
+function keyBilling(data) {
+  if (typeof data.billing === 'string' && data.billing) return data.billing;
+  if (typeof data.tier === 'number') return data.tier === -1 ? 'free' : data.tier === 0 ? 'demo' : 'credit';
+  return 'N/A';
 }
 
 /**
  * Print a /keys/validate answer per CLI_SPEC.md (`un key` output); exits non-zero
  * unless our key validated.
  */
-function printKeyResult(status, data, pk) {
+function printKeyResult(status, data, pk, headers = null, text = '') {
   let state;
   let reason;
   if (status === 200) {
@@ -2843,6 +2857,10 @@ function printKeyResult(status, data, pk) {
   } else if (status === 401) {
     reason = String(data.error || 'unauthorized');
     state = { ':expired': 'expired', 'expired': 'expired', ':suspended': 'suspended', 'suspended': 'suspended' }[reason] || 'invalid';
+  } else if (status === 402 || status === 403 || status === 429) {
+    // Payment required / credit-403 / rate limit: name our buy URL & Retry-After.
+    console.error(formatHttpError(apiErrorFromParts(status, headers, text)));
+    process.exit(4);
   } else {
     console.error(`Error: HTTP ${status} ${data.error || data.message || ''}`.trim());
     process.exit(4);
@@ -2851,7 +2869,7 @@ function printKeyResult(status, data, pk) {
     if (state === 'expired') {
       console.log('Expired');
       console.log(`Public Key: ${pk}`);
-      console.log(`To renew: Visit ${PORTAL_BASE}/keys/extend`);
+      console.log(`To buy credit: Visit ${buyCreditUrl(pk, PORTAL_BASE)}`);
     } else if (state === 'suspended') {
       console.log('Suspended');
       console.log(`Public Key: ${pk}`);
@@ -2873,7 +2891,12 @@ function printKeyResult(status, data, pk) {
   }
   console.log('Valid');
   console.log(`Public Key: ${pk}`);
-  console.log(`Tier: ${data.tier !== undefined && data.tier !== null ? data.tier : 'N/A'}`);
+  const billing = keyBilling(data);
+  console.log(`Billing: ${billing}`);
+  console.log(`Concurrency: ${data.concurrency !== undefined && data.concurrency !== null ? data.concurrency : 'N/A'}`);
+  if (billing === 'credit' && data.credit_balance_usd !== undefined && data.credit_balance_usd !== null) {
+    console.log(`Credit: $${data.credit_balance_usd}`);
+  }
   console.log(`Status: ${data.status || 'N/A'}`);
   console.log(`Expires: ${expires}`);
   console.log(`Time Remaining: ${remaining}`);
@@ -2944,9 +2967,10 @@ async function handleKeyRotate(opts) {
     const response = await fetch(`${API_BASE}${urlPath}`, {
       method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(120000),
     });
+    const text = await response.text();
     let data = {};
-    try { data = JSON.parse(await response.text()) || {}; } catch (e) { data = {}; }
-    return { status: response.status, data };
+    try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
+    return { status: response.status, data, headers: response.headers, text };
   };
 
   const fail = (resp) => {
@@ -2957,6 +2981,10 @@ async function handleKeyRotate(opts) {
     if (resp.status === 401) {
       console.error('Error: authentication failed');
       process.exit(3);
+    }
+    if (resp.status === 402 || resp.status === 403 || resp.status === 429) {
+      console.error(formatHttpError(apiErrorFromParts(resp.status, resp.headers, resp.text)));
+      process.exit(4);
     }
     console.error(`Error: ${resp.data.message || resp.data.error || 'HTTP ' + resp.status}`);
     process.exit(4);
