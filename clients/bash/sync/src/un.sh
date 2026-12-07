@@ -259,7 +259,7 @@ api_request() {
     local method="$1"
     local endpoint="$2"
     local body="${3:-}"
-    local extra_headers="${4:-}"
+    local extra_headers="${4:-}"   # newline-delimited header lines, never eval'd
     local content_type="${5:-application/json}"
 
     local creds
@@ -284,8 +284,17 @@ api_request() {
         curl_args+=(-H "X-Timestamp: $timestamp" -H "X-Signature: $signature")
     fi
 
+    # extra_headers: newline-delimited "Name: value" lines. Each line becomes
+    # one literal -H argument; nothing is ever passed through eval, so header
+    # values containing quotes, $(...), ; or backticks stay inert data.
     if [ -n "$extra_headers" ]; then
-        eval "curl_args+=($extra_headers)"
+        local _hdr_line
+        while IFS= read -r _hdr_line || [ -n "$_hdr_line" ]; do
+            _hdr_line="${_hdr_line%$'\r'}"
+            if [ -n "$_hdr_line" ]; then
+                curl_args+=(-H "$_hdr_line")
+            fi
+        done <<< "$extra_headers"
     fi
 
     if [ -n "$body_str" ]; then

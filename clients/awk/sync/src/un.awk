@@ -52,7 +52,8 @@ BEGIN {
     if (PORTAL_BASE == "") PORTAL_BASE = "https://unsandbox.com"
     sub(/\/+$/, "", PORTAL_BASE)
     LANGUAGES_CACHE_TTL = 3600  # 1 hour cache TTL
-    LANGUAGES_CACHE_FILE = ENVIRON["HOME"] "/.unsandbox/languages.json"
+    # No HOME: no cache (never a shared /.unsandbox or /tmp path).
+    LANGUAGES_CACHE_FILE = ENVIRON["HOME"] != "" ? ENVIRON["HOME"] "/.unsandbox/languages.json" : ""
     LAST_ERROR = ""
 
     # Extension to language map
@@ -95,7 +96,27 @@ BEGIN {
     # signed auth headers cannot leak to another origin. --max-time caps
     # each call at UN_CURL_TIMEOUT seconds (default 120) so a stalled API
     # cannot hang our CLI forever.
-    HTTP_ERR_DIR = ENVIRON["HOME"] != "" ? ENVIRON["HOME"] "/.unsandbox" : (ENVIRON["TMPDIR"] != "" ? ENVIRON["TMPDIR"] : "/tmp")
+    # Without HOME, never fall back to a predictable shared path like
+    # /tmp/.un_awk_http_error.<pid> (another local user could pre-create or
+    # symlink it). Use a private 0700 mktemp dir instead, removed when awk
+    # exits on any path: the cleanup command waits on a pipe that awk holds
+    # open until exit, then rm -rf's the dir.
+    BEGIN_FAILED = 0
+    if (ENVIRON["HOME"] != "") {
+        HTTP_ERR_DIR = ENVIRON["HOME"] "/.unsandbox"
+    } else {
+        _c = "umask 077 && mktemp -d \"${TMPDIR:-/tmp}/un_awk_err.XXXXXXXX\""
+        HTTP_ERR_DIR = ""
+        _c | getline HTTP_ERR_DIR
+        close(_c)
+        if (HTTP_ERR_DIR == "") {
+            print "Error: cannot create private temp dir (HOME is unset)" > "/dev/stderr"
+            BEGIN_FAILED = 1
+            exit 1
+        }
+        HTTP_ERR_CLEANUP = "cat > /dev/null; rm -rf " shq(HTTP_ERR_DIR)
+        printf "" | HTTP_ERR_CLEANUP
+    }
     HTTP_ERR_FILE = HTTP_ERR_DIR "/.un_awk_http_error." PROCINFO["pid"]
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
            "curl --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
@@ -301,7 +322,7 @@ function hmac_sign_stdin(secret, message    , i, b, kh, klen, ip, op, inner, inn
 }
 
 function health_check(    cmd, result) {
-    cmd = CURL " -s -o /dev/null -w '%{http_code}' '" API_BASE "/health'"
+    cmd = CURL " -s -o /dev/null -w '%{http_code}' " shq(API_BASE "/health")
     cmd | getline result
     close(cmd); http_check()
     return (result == "200")
@@ -460,13 +481,13 @@ function execute_code(language, code    , api_key) {
         # HMAC signature: timestamp:METHOD:path:body
         sig_input = timestamp ":POST:/execute:" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE "/execute' " \
+    cmd = CURL " -s -X POST " shq(API_BASE "/execute") " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " api_key "' " \
+          "-H " shq("Authorization: Bearer " api_key) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -514,9 +535,9 @@ function session_list(    timestamp, sig_headers, signature, sig_input, sig_cmd)
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/sessions:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/sessions' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/sessions") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -529,9 +550,9 @@ function session_kill(id    , timestamp, sig_headers, signature, sig_input, sig_
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     api_system(cmd)
     print GREEN "Session terminated: " id RESET
 }
@@ -549,9 +570,9 @@ function session_get(id    , timestamp, sig_headers, signature, sig_input, sig_c
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -564,9 +585,9 @@ function session_freeze(id    , timestamp, sig_headers, signature, sig_input, si
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Session frozen: " id RESET
 }
@@ -579,9 +600,9 @@ function session_unfreeze(id    , timestamp, sig_headers, signature, sig_input, 
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Session unfreezing: " id RESET
 }
@@ -596,10 +617,10 @@ function session_boost(id, vcpu    , timestamp, sig_headers, signature, sig_inpu
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " --data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " --data-binary @" shq(body_tmp)
     api_system(cmd " > /dev/null")
     if (body_tmp != "") body_rm(body_tmp)
     print GREEN "Session boosted: " id RESET
@@ -613,9 +634,9 @@ function session_unboost(id    , timestamp, sig_headers, signature, sig_input, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Session unboosted: " id RESET
 }
@@ -629,10 +650,10 @@ function session_execute(id, command    , timestamp, sig_headers, signature, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -649,9 +670,9 @@ function service_list(    timestamp, sig_headers, signature, sig_input, sig_cmd)
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/services:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/services' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/services") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -664,9 +685,9 @@ function service_get(id    , timestamp, sig_headers, signature, sig_input, sig_c
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -679,9 +700,9 @@ function service_freeze(id    , timestamp, sig_headers, signature, sig_input, si
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Service frozen: " id RESET
 }
@@ -694,9 +715,9 @@ function service_unfreeze(id    , timestamp, sig_headers, signature, sig_input, 
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Service unfreezing: " id RESET
 }
@@ -709,9 +730,9 @@ function service_lock(id    , timestamp, sig_headers, signature, sig_input, sig_
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Service locked: " id RESET
 }
@@ -724,9 +745,9 @@ function service_unlock(id    , timestamp, sig_headers, signature, sig_input, si
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "-d '{}'"
+    cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "-d '{}'"
 
     response = ""
     while ((cmd | getline line) > 0) {
@@ -761,10 +782,10 @@ function service_redeploy(id, bootstrap    , timestamp, sig_headers, signature, 
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " --data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " --data-binary @" shq(body_tmp)
     api_system(cmd " > /dev/null")
     if (body_tmp != "") body_rm(body_tmp)
     print GREEN "Service redeployed: " id RESET
@@ -784,9 +805,9 @@ function service_logs(id, lines    , timestamp, sig_headers, signature, sig_inpu
         sub(/\?.*/, "", sign_path)
         sig_input = timestamp ":GET:" sign_path ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -800,10 +821,10 @@ function service_execute(id, command    , timestamp, sig_headers, signature, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -843,7 +864,7 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":" method ":" endpoint ":" (body != "" ? body : "")
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     sudo_headers = "-H 'X-Sudo-OTP: " otp "' "
@@ -853,13 +874,13 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
 
     body_tmp = (body != "" ? body_file(body) : "")
     if (method == "DELETE") {
-        cmd = CURL " -s -w '\\n%{http_code}' -X DELETE '" API_BASE endpoint "' " \
-              "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+        cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " " \
+              "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
               sig_headers sudo_headers
     } else {
-        cmd = CURL " -s -w '\\n%{http_code}' -X " method " '" API_BASE endpoint "' " \
+        cmd = CURL " -s -w '\\n%{http_code}' -X " method " " shq(API_BASE endpoint) " " \
               "-H 'Content-Type: application/json' " \
-              "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+              "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
               sig_headers sudo_headers \
               (body_tmp != "" ? "--data-binary @" shq(body_tmp) : "")
     }
@@ -891,9 +912,9 @@ function service_destroy(id    , timestamp, sig_headers, signature, sig_input, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
 
     response = ""
     while ((cmd | getline line) > 0) {
@@ -936,12 +957,12 @@ function service_resize(id, vcpu    , endpoint, json, tmp, timestamp, sig_header
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":PATCH:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
-    cmd = CURL " -s -X PATCH '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X PATCH " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     api_system(cmd " > /dev/null")
@@ -967,12 +988,12 @@ function set_unfreeze_on_demand(id, enabled    , endpoint, json, tmp, timestamp,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":PATCH:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
-    cmd = CURL " -s -X PATCH '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X PATCH " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     api_system(cmd " > /dev/null")
@@ -994,14 +1015,14 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json_body
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Build the curl command to execute on the service
           body_tmp = body_file(json_body)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(body_tmp)
 
@@ -1025,7 +1046,7 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
             # Write to file
             print stdout > dump_file
             close(dump_file)
-            system("chmod 755 " dump_file)
+            system("chmod 755 -- " shq(dump_file))
             print "Bootstrap saved to " dump_file
         } else {
             # Print to stdout
@@ -1038,7 +1059,7 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
 }
 
 function read_and_base64(filepath    , cmd, b64) {
-    cmd = "base64 -w0 '" filepath "' 2>/dev/null || base64 '" filepath "'"
+    cmd = "base64 -w0 -- " shq(filepath) " 2>/dev/null || base64 -- " shq(filepath)
     cmd | getline b64
     close(cmd); http_check()
     return b64
@@ -1053,7 +1074,7 @@ function build_input_files_json(files_str    , n, files, i, fname, b64, json) {
         b64 = read_and_base64(fname)
         if (i > 1) json = json ","
         # Get just the basename for filename
-        cmd = "basename '" fname "'"
+        cmd = "basename -- " shq(fname)
         cmd | getline basename
         close(cmd); http_check()
         json = json "{\"filename\":\"" escape_json(basename) "\",\"content\":\"" b64 "\"}"
@@ -1093,13 +1114,13 @@ function session_create(shell, network, vcpu, input_files    , json, tmp, timest
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:/sessions:" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE "/sessions' " \
+    cmd = CURL " -s -X POST " shq(API_BASE "/sessions") " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -1183,13 +1204,13 @@ function service_create(name, ports, domains, service_type, bootstrap, bootstrap
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:/services:" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE "/services' " \
+    cmd = CURL " -s -X POST " shq(API_BASE "/services") " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -1220,7 +1241,7 @@ function validate_key(do_buy_credit    , timestamp, sig_headers, signature, sig_
         print "Opening buy credit page in browser..."
         print "If browser doesn't open, visit: " url
         fflush()
-        system("{ xdg-open '" url "' || open '" url "'; } >/dev/null 2>&1")
+        system("{ xdg-open " shq(url) " || open " shq(url) "; } >/dev/null 2>&1")
         return
     }
 
@@ -1229,13 +1250,13 @@ function validate_key(do_buy_credit    , timestamp, sig_headers, signature, sig_
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:/keys/validate:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl to validate key; last line carries the HTTP status
-    cmd = CURL " -s -w '\\n%{http_code}' -X POST '" API_BASE "/keys/validate' " \
+    cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE "/keys/validate") " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " pk "' " \
+          "-H " shq("Authorization: Bearer " pk) " " \
           sig_headers
 
     response = ""
@@ -1400,7 +1421,7 @@ function rotate_secret_request(otp, challenge    , endpoint, ts, sig, cmd, line,
     cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) \
           " -H 'Content-Type: application/json'" \
           " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) \
-          " -H 'X-Timestamp: " ts "' -H 'X-Signature: " sig "'"
+          " -H " shq("X-Timestamp: " ts) " -H " shq("X-Signature: " sig)
     if (otp != "") cmd = cmd " -H " shq("X-Sudo-OTP: " otp) " -H " shq("X-Sudo-Challenge: " challenge)
     cmd = cmd " -d '{}'"
     n = 0
@@ -1498,7 +1519,8 @@ function cmd_key_rotate(otp_given, otp    , dir, cf, chal, code, msg, new_secret
 
 function read_languages_cache(    cmd, line, cache_content, cache_timestamp, current_time) {
     # Check if cache file exists and is valid
-    cmd = "cat '" LANGUAGES_CACHE_FILE "' 2>/dev/null"
+    if (LANGUAGES_CACHE_FILE == "") return ""
+    cmd = "cat -- " shq(LANGUAGES_CACHE_FILE) " 2>/dev/null"
     cache_content = ""
     while ((cmd | getline line) > 0) {
         cache_content = cache_content line
@@ -1524,10 +1546,11 @@ function write_languages_cache(languages_array    , cmd, cache_json, current_tim
     cache_json = "{\"languages\":" languages_array ",\"timestamp\":" current_time "}"
 
     # Ensure ~/.unsandbox directory exists
-    system("mkdir -p \"" ENVIRON["HOME"] "/.unsandbox\"")
+    if (LANGUAGES_CACHE_FILE == "") return
+    system("umask 077 && mkdir -p -- " shq(ENVIRON["HOME"] "/.unsandbox"))
 
     # Write cache file
-    cmd = "cat > '" LANGUAGES_CACHE_FILE "'"
+    cmd = "cat > " shq(LANGUAGES_CACHE_FILE)
     print cache_json | cmd
     close(cmd); http_check()
 }
@@ -1561,9 +1584,9 @@ function languages_list(json_output    , timestamp, sig_headers, signature, sig_
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/languages:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/languages' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/languages") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -1616,9 +1639,9 @@ function snapshot_list(    timestamp, sig_headers, signature, sig_input, sig_cmd
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/snapshots:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/snapshots' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/snapshots") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -1631,9 +1654,9 @@ function snapshot_info(id    , timestamp, sig_headers, signature, sig_input, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -1646,9 +1669,9 @@ function snapshot_delete(id    , timestamp, sig_headers, signature, sig_input, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
 
     response = ""
     while ((cmd | getline line) > 0) {
@@ -1690,9 +1713,9 @@ function snapshot_lock(id    , timestamp, sig_headers, signature, sig_input, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers " -d '{}'"
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers " -d '{}'"
     api_system(cmd " > /dev/null")
     print GREEN "Snapshot locked: " id RESET
 }
@@ -1705,9 +1728,9 @@ function snapshot_unlock(id    , timestamp, sig_headers, signature, sig_input, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "-d '{}'"
+    cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "-d '{}'"
 
     response = ""
     while ((cmd | getline line) > 0) {
@@ -1743,10 +1766,10 @@ function snapshot_clone(id, clone_type, name    , timestamp, sig_headers, signat
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -1765,9 +1788,9 @@ function image_list(    timestamp, sig_headers, signature, sig_input, sig_cmd) {
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/images:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/images' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/images") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -1780,9 +1803,9 @@ function image_info(id    , timestamp, sig_headers, signature, sig_input, sig_cm
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -1795,9 +1818,9 @@ function image_delete(id    , timestamp, sig_headers, signature, sig_input, sig_
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
 
     response = ""
     while ((cmd | getline line) > 0) {
@@ -1836,11 +1859,11 @@ function image_lock(id    , endpoint, json, tmp, timestamp, sig_headers, signatu
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     api_system(cmd " > /dev/null")
@@ -1858,11 +1881,11 @@ function image_unlock(id    , endpoint, json, tmp, timestamp, sig_headers, signa
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -w '\\n%{http_code}' -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -1909,11 +1932,11 @@ function image_publish(source_id, source_type, name    , endpoint, json, tmp, ti
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     response = ""
@@ -1936,11 +1959,11 @@ function image_visibility(id, visibility    , endpoint, json, tmp, timestamp, si
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     api_system(cmd " > /dev/null")
@@ -1966,11 +1989,11 @@ function image_spawn(id, name, ports    , endpoint, json, tmp, timestamp, sig_he
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     response = ""
@@ -1997,11 +2020,11 @@ function image_clone(id, name    , endpoint, json, tmp, timestamp, sig_headers, 
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
     response = ""
@@ -2028,10 +2051,10 @@ function image_grant_access(image_id, trusted_key    , timestamp, sig_headers, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -2049,9 +2072,9 @@ function image_revoke_access(image_id, trusted_key    , timestamp, sig_headers, 
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     api_system(cmd " > /dev/null")
     print GREEN "Access revoked from " trusted_key RESET
 }
@@ -2064,9 +2087,9 @@ function image_list_trusted(image_id    , timestamp, sig_headers, signature, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -2080,10 +2103,10 @@ function image_transfer(image_id, to_key    , timestamp, sig_headers, signature,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -2107,9 +2130,9 @@ function execute_async(language, code, network_mode    , json, tmp, timestamp, s
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:/execute/async:" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X POST '" API_BASE "/execute/async' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(tmp)
+    cmd = CURL " -s -X POST " shq(API_BASE "/execute/async") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(tmp)
     response = ""
     while ((cmd | getline line) > 0) {
         response = response line
@@ -2127,9 +2150,9 @@ function get_job(job_id    , timestamp, sig_headers, signature, sig_input, sig_c
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -2142,9 +2165,9 @@ function cancel_job(job_id    , timestamp, sig_headers, signature, sig_input, si
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     api_system(cmd " > /dev/null")
     print GREEN "Job cancelled: " job_id RESET
 }
@@ -2156,9 +2179,9 @@ function list_jobs(    timestamp, sig_headers, signature, sig_input, sig_cmd) {
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:/jobs:"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE "/jobs' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE "/jobs") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -2177,9 +2200,9 @@ function wait_job(job_id    , delays, i, job_response, status, delay) {
         if (GLOBAL_SECRET_KEY != "") {
             sig_input = timestamp ":GET:" endpoint ":"
             signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-            sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+            sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
         }
-        cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+        cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
         while ((cmd | getline line) > 0) {
             job_response = job_response line
         }
@@ -2318,7 +2341,7 @@ function portal_get_cmd(path, query, hdr, extra    , ts, sig, sig_headers, url) 
     ts = systime(); sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
         sig = hmac_sign_stdin(GLOBAL_SECRET_KEY, ts ":GET:" path ":")
-        sig_headers = "-H 'X-Timestamp: " ts "' -H 'X-Signature: " sig "' "
+        sig_headers = "-H " shq("X-Timestamp: " ts) " -H " shq("X-Signature: " sig) " "
     }
     url = PORTAL_BASE path (query != "" ? "?" query : "")
     return "curl -s " extra " -D " shq(hdr) " -X GET " shq(url) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
@@ -2591,13 +2614,13 @@ function session_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2629,13 +2652,13 @@ function session_restore(snapshot_id    , endpoint, json, tmp, timestamp, sig_he
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2674,13 +2697,13 @@ function service_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, sig
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2712,13 +2735,13 @@ function service_restore(snapshot_id    , endpoint, json, tmp, timestamp, sig_he
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
     # Call curl
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2766,9 +2789,9 @@ function service_env_status(id    , endpoint, timestamp, sig_headers, signature,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -2785,12 +2808,12 @@ function service_env_set(id, content    , endpoint, tmp, timestamp, sig_headers,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":PUT:" endpoint ":" content
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
-    cmd = CURL " -s -X PUT '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X PUT " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: text/plain' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2815,12 +2838,12 @@ function service_env_export(id    , endpoint, json, tmp, timestamp, sig_headers,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "' "
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
 
-    cmd = CURL " -s -X POST '" API_BASE endpoint "' " \
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " " \
           "-H 'Content-Type: application/json' " \
-          "-H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " \
+          "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
           sig_headers \
           "--data-binary @" shq(tmp)
 
@@ -2849,9 +2872,9 @@ function service_env_delete(id    , endpoint, timestamp, sig_headers, signature,
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H 'X-Timestamp: " timestamp "' -H 'X-Signature: " signature "'"
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s -X DELETE '" API_BASE endpoint "' -H 'Authorization: Bearer " GLOBAL_PUBLIC_KEY "' " sig_headers
+    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     api_system(cmd)
     print GREEN "Vault deleted: " id RESET
 }
@@ -2965,6 +2988,7 @@ function shift_argv(n    , i) {
 }
 
 END {
+    if (BEGIN_FAILED) exit 1
     # Global --os OS / --os=OS (before the subcommand or source file)
     while (ARGC >= 2 && (ARGV[1] == "--os" || substr(ARGV[1], 1, 5) == "--os=")) {
         if (ARGV[1] == "--os") {

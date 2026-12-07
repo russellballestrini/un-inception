@@ -2584,7 +2584,20 @@ cmd_key <- function(args) {
         buy_credit_url <- paste0(PORTAL_BASE, "/buy-credit?key=", public_key)
         cat("Opening buy credit page in browser...\n")
         cat(sprintf("If browser doesn't open, visit: %s\n", buy_credit_url))
-        system(sprintf("xdg-open '%s' 2>/dev/null || open '%s' 2>/dev/null || start '%s'", buy_credit_url, buy_credit_url, buy_credit_url))
+        # system2() pastes args into a /bin/sh command line unquoted, so the
+        # URL (built from UNSANDBOX_PORTAL_URL + key) always goes through
+        # shQuote(); quotes, ;, $(...) stay inert. Windows: shell.exec(), no
+        # cmd.exe parsing.
+        if (.Platform$OS.type == "windows") {
+            try(shell.exec(buy_credit_url), silent = TRUE)
+        } else {
+            rc <- suppressWarnings(system2("xdg-open", args = shQuote(buy_credit_url),
+                                           stdout = FALSE, stderr = FALSE))
+            if (!identical(as.integer(rc), 0L)) {
+                suppressWarnings(system2("open", args = shQuote(buy_credit_url),
+                                         stdout = FALSE, stderr = FALSE))
+            }
+        }
         return(invisible(NULL))
     }
 

@@ -2449,7 +2449,7 @@ def cmdExecute(args) {
             def content = artifact.content_base64.decodeBase64()
             def filepath = new File(outDir, filename)
             filepath.bytes = content
-            "chmod 755 ${filepath.absolutePath}".execute().waitFor()
+            ['chmod', '755', '--', filepath.absolutePath].execute().waitFor()
             System.err.println("${GREEN}Saved: ${filepath.absolutePath}${RESET}")
         }
     }
@@ -3052,7 +3052,7 @@ def cmdService(args) {
             if (args.serviceDumpFile) {
                 try {
                     new File(args.serviceDumpFile).text = output.stdout
-                    "chmod 755 ${args.serviceDumpFile}".execute().waitFor()
+                    ['chmod', '755', '--', args.serviceDumpFile.toString()].execute().waitFor()
                     println("Bootstrap saved to ${args.serviceDumpFile}")
                 } catch (Exception e) {
                     System.err.println("${RED}Error: Could not write to ${args.serviceDumpFile}: ${e.message}${RESET}")

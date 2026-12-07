@@ -120,7 +120,7 @@
 
 (define (base64-encode-file filename)
   "Base64 encode a file using shell command"
-  (let* ((cmd (format #f "base64 -w0 ~a" filename))
+  (let* ((cmd (format #f "base64 -w0 -- ~a" (sh-quote filename)))
          (port (open-input-pipe cmd))
          (result (let loop ((chars '()))
                    (let ((char (read-char port)))
@@ -255,10 +255,10 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
-         (cmd (string-append "curl -s -X POST " api-base endpoint
+         (cmd (string-append "curl -s -X POST " (sh-quote (string-append api-base endpoint))
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
-                            " -d @" tmp-file))
+                            " -d @" (sh-quote tmp-file)))
          (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     ;; Check for clock drift errors
@@ -280,7 +280,7 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "GET" endpoint ""))
-         (cmd (string-append "curl -s " api-base endpoint
+         (cmd (string-append "curl -s " (sh-quote (string-append api-base endpoint))
                             " " (string-join auth-headers " ")))
          (output (run-curl-cmd cmd)))
     ;; Check for clock drift errors
@@ -302,7 +302,7 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
-         (cmd (string-append "curl -s -X DELETE " api-base endpoint
+         (cmd (string-append "curl -s -X DELETE " (sh-quote (string-append api-base endpoint))
                             " " (string-join auth-headers " ")))
          (output (run-curl-cmd cmd)))
     ;; Check for clock drift errors
@@ -340,16 +340,16 @@
         (exit 1))
       ;; Retry the request with sudo headers
       (let* ((auth-headers (build-auth-headers public-key secret-key method endpoint (or body "")))
-             (sudo-otp-header (format #f "-H 'X-Sudo-OTP: ~a'" otp))
-             (sudo-challenge-header (format #f "-H 'X-Sudo-Challenge: ~a'" (or challenge-id "")))
+             (sudo-otp-header (string-append "-H " (sh-quote (format #f "X-Sudo-OTP: ~a" otp))))
+             (sudo-challenge-header (string-append "-H " (sh-quote (format #f "X-Sudo-Challenge: ~a" (or challenge-id "")))))
              (method-flag (cond
                            ((equal? method "DELETE") "-X DELETE")
                            ((equal? method "POST") "-X POST")
                            (else (format #f "-X ~a" method))))
              (content-header (if body "-H 'Content-Type: application/json'" ""))
-             (body-part (if body (format #f "-d '~a'" body) ""))
+             (body-part (if body (string-append "-d " (sh-quote body)) ""))
              (cmd (string-append "curl -s -w '\\n%{http_code}' " method-flag
-                                " " api-base endpoint
+                                " " (sh-quote (string-append api-base endpoint))
                                 " " (string-join auth-headers " ")
                                 " " sudo-otp-header
                                 " " sudo-challenge-header
@@ -372,7 +372,7 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
-         (cmd (string-append "curl -s -w '\\n%{http_code}' -X DELETE " api-base endpoint
+         (cmd (string-append "curl -s -w '\\n%{http_code}' -X DELETE " (sh-quote (string-append api-base endpoint))
                             " " (string-join auth-headers " ")))
          (output (run-curl-cmd cmd)))
     (let* ((parsed (parse-http-response-with-code output))
@@ -396,10 +396,10 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
-         (cmd (string-append "curl -s -w '\\n%{http_code}' -X POST " api-base endpoint
+         (cmd (string-append "curl -s -w '\\n%{http_code}' -X POST " (sh-quote (string-append api-base endpoint))
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
-                            " -d @" tmp-file))
+                            " -d @" (sh-quote tmp-file)))
          (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     (let* ((parsed (parse-http-response-with-code output))
@@ -422,10 +422,10 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "PATCH" endpoint json-data))
-         (cmd (string-append "curl -s -X PATCH " api-base endpoint
+         (cmd (string-append "curl -s -X PATCH " (sh-quote (string-append api-base endpoint))
                             " -H 'Content-Type: application/json' "
                             (string-join auth-headers " ")
-                            " -d @" tmp-file))
+                            " -d @" (sh-quote tmp-file)))
          (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     ;; Check for clock drift errors
@@ -449,10 +449,10 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "PUT" endpoint content))
-         (cmd (string-append "curl -s -X PUT " api-base endpoint
+         (cmd (string-append "curl -s -X PUT " (sh-quote (string-append api-base endpoint))
                             " -H 'Content-Type: text/plain' "
                             (string-join auth-headers " ")
-                            " --data-binary @" tmp-file))
+                            " --data-binary @" (sh-quote tmp-file)))
          (output (run-curl-cmd cmd tmp-file)))
     (delete-file tmp-file)
     output))
@@ -644,16 +644,16 @@
   (if secret-key
       (let* ((timestamp (number->string (quotient (current-time) 1)))
              (signature (make-signature secret-key timestamp method path body)))
-        ;; quoted: callers join these into a shell command line
-        (list "-H" (format #f "'Authorization: Bearer ~a'" public-key)
-              "-H" (format #f "'X-Timestamp: ~a'" timestamp)
-              "-H" (format #f "'X-Signature: ~a'" signature)))
-      (list "-H" (format #f "'Authorization: Bearer ~a'" public-key))))
+        ;; sh-quoted: callers join these into a shell command line
+        (list "-H" (sh-quote (format #f "Authorization: Bearer ~a" public-key))
+              "-H" (sh-quote (format #f "X-Timestamp: ~a" timestamp))
+              "-H" (sh-quote (format #f "X-Signature: ~a" signature))))
+      (list "-H" (sh-quote (format #f "Authorization: Bearer ~a" public-key)))))
 
 (define (json-extract-string json key)
   "Extract string value for key from JSON (simple parser)"
   (let* ((pattern (format #f "\"~a\":\\s*\"([^\"]*)" key))
-         (cmd (format #f "echo '~a' | grep -oP '~a' | sed 's/\"~a\":\\s*\"//'" json pattern key))
+         (cmd (format #f "printf '%s\\n' ~a | grep -oP ~a | sed 's/\"~a\":\\s*\"//'" (sh-quote json) (sh-quote pattern) key))
          (port (open-input-pipe cmd))
          (result (read-line port)))
     (close-pipe port)
@@ -665,14 +665,14 @@
 
 (define (open-browser url)
   "Open URL in browser using xdg-open"
-  (let ((cmd (format #f "xdg-open '~a' 2>/dev/null &" url)))
+  (let ((cmd (format #f "xdg-open ~a 2>/dev/null &" (sh-quote url))))
     (system cmd)))
 
 (define (json-extract-array json key)
   "Extract array values for key from JSON (simple parser)"
   ;; This extracts items from a JSON array like "languages":["python","javascript",...]
   (let* ((pattern (format #f "\"~a\":\\s*\\[([^\\]]*)\\]" key))
-         (cmd (format #f "echo '~a' | grep -oP '\"~a\":\\s*\\[[^]]*\\]' | sed 's/\"~a\":\\s*\\[//' | sed 's/\\]//' | tr ',' '\\n' | sed 's/\"//g' | sed 's/^ *//' | sed 's/ *$//'" json key key))
+         (cmd (format #f "printf '%s\\n' ~a | grep -oP '\"~a\":\\s*\\[[^]]*\\]' | sed 's/\"~a\":\\s*\\[//' | sed 's/\\]//' | tr ',' '\\n' | sed 's/\"//g' | sed 's/^ *//' | sed 's/ *$//'" (sh-quote json) key key))
          (port (open-input-pipe cmd))
          (result (let loop ((lines '()))
                    (let ((line (read-line port)))
@@ -967,7 +967,7 @@
                    (begin
                      (call-with-output-file type
                        (lambda (port) (display stdout-val port)))
-                     (system (format #f "chmod 755 ~a" type))
+                     (chmod type #o755)
                      (format #t "Bootstrap saved to ~a\n" type))
                    (display stdout-val))
                (begin
@@ -1434,7 +1434,7 @@
 
 ;; Utility functions
 (define (health-check)
-  (let* ((cmd (string-append "curl -s --max-time 120 " api-base "/health"))
+  (let* ((cmd (string-append "curl -s --max-time 120 " (sh-quote (string-append api-base "/health"))))
          (port (open-input-pipe cmd))
          (result (let loop ((chars '()))
                    (let ((char (read-char port)))

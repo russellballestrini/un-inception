@@ -4594,8 +4594,15 @@ async def _handle_key_rotate(args, public_key: str, secret_key: str):
         sys.exit(4)
 
     if args.otp:
+        # Never follow a symlink planted at our challenge path: refuse it
+        # outright, and open with O_NOFOLLOW so a swap after the check fails.
+        if challenge_file.is_symlink():
+            print(f"Error: refusing to read {challenge_file}: it is a symlink", file=sys.stderr)
+            sys.exit(2)
         try:
-            challenge = challenge_file.read_text().strip()
+            fd = os.open(challenge_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r") as fh:
+                challenge = fh.read().strip()
         except OSError:
             print("Error: no rotation in progress; run: un key --rotate", file=sys.stderr)
             sys.exit(2)
