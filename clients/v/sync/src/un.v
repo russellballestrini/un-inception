@@ -46,6 +46,7 @@
 import os
 import crypto.hmac
 import crypto.sha256
+import encoding.base64
 import net.http
 import time
 import json2 as vjson
@@ -163,10 +164,13 @@ fn escape_json(s string) string {
 	return result
 }
 
+// Base64-encode a file in-process (no shell, no base64 subprocess).
 fn base64_encode_file(filename string) string {
-	cmd := "base64 -w0 '${filename}'"
-	result := os.execute(cmd)
-	return result.output.trim_space()
+	data := os.read_bytes(filename) or {
+		eprintln('Error: cannot read file: ${filename}')
+		return ''
+	}
+	return base64.encode(data)
 }
 
 fn build_input_files_json(files []string) string {
@@ -191,6 +195,20 @@ fn sign_request(method string, path string, body string, secret_key string) (i64
 	sign_path := path.all_before('?')
 	message := '${ts}:${method}:${sign_path}:${body}'
 	return ts, hmac.new(secret_key.bytes(), message.bytes(), sha256.sum, sha256.block_size).hex()
+}
+
+// POSIX single-quote s for a sh -c command line: every byte is literal.
+fn shell_quote(s string) string {
+	return "'" + s.replace("'", "'\\''") + "'"
+}
+
+// Common curl prefix: method, quoted URL (api_base + path) and quoted
+// Authorization header. Every dynamic value is shell_quote()d so a hostile
+// UNSANDBOX_API_URL, path id or key cannot inject shell syntax.
+fn curl_base(method string, path string, pub_key string) string {
+	url := shell_quote(api_base + path)
+	auth := shell_quote('Authorization: Bearer ' + pub_key)
+	return 'curl -s -X ${method} ${url} -H ${auth}'
 }
 
 // Shell prefix setting TIMESTAMP and SIGNATURE for the curl that follows.
@@ -326,7 +344,7 @@ fn curl_capture(cmd string, body string) CurlResponse {
 		}
 		f.write_string(body) or {}
 		f.close()
-		full = full.replace('@BODYFILE', "@'${path}'")
+		full = full.replace('@BODYFILE', '@' + shell_quote(path))
 	}
 	hdr_path := os.join_path(dir, 'headers')
 	// Pre-create 0600 so curl's -D truncates a private file.
@@ -337,7 +355,7 @@ fn curl_capture(cmd string, body string) CurlResponse {
 		}
 	}
 	hf.close()
-	full += "${curl_max_time} -D '${hdr_path}'${curl_status_suffix}"
+	full += curl_max_time + ' -D ' + shell_quote(hdr_path) + curl_status_suffix
 	result := os.execute(full)
 	resp_body, status := split_curl_status(result.output)
 	headers := os.read_file(hdr_path) or { '' }
@@ -430,20 +448,20 @@ fn handle_sudo_challenge(response_data string, meth string, endpoint string, bod
 	}
 
 	// Build sudo headers
-	otp_header := "-H 'X-Sudo-OTP: ${otp}'"
+	otp_header := '-H ' + shell_quote('X-Sudo-OTP: ' + otp)
 	mut challenge_header := ''
 	if challenge_id != '' {
-		challenge_header = " -H 'X-Sudo-Challenge: ${challenge_id}'"
+		challenge_header = ' -H ' + shell_quote('X-Sudo-Challenge: ' + challenge_id)
 	}
 
 	// Retry with sudo headers
 	mut cmd := ''
 	if meth == 'DELETE' {
 		sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
-		cmd = "${sig_prefix}curl -s -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header}"
+		cmd = sig_prefix + curl_base('DELETE', endpoint, public_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header}"
 	} else if meth == 'POST' {
 		sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
-		cmd = "${sig_prefix}curl -s -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header} --data-binary @BODYFILE"
+		cmd = sig_prefix + curl_base('POST', endpoint, public_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header} --data-binary @BODYFILE"
 	} else {
 		return false
 	}
@@ -464,7 +482,7 @@ fn handle_sudo_challenge(response_data string, meth string, endpoint string, bod
 
 fn exec_curl_delete_with_sudo(endpoint string, public_key string, secret_key string) int {
 	sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
-	cmd := "${sig_prefix}curl -s -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+	cmd := sig_prefix + curl_base('DELETE', endpoint, public_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 	r := curl_capture(cmd, '')
 	exit_on_payment_rate_error(r)
 	status := r.status
@@ -480,7 +498,7 @@ fn exec_curl_delete_with_sudo(endpoint string, public_key string, secret_key str
 
 fn exec_curl_post_with_sudo(endpoint string, body string, public_key string, secret_key string) int {
 	sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
-	cmd := "${sig_prefix}curl -s -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+	cmd := sig_prefix + curl_base('POST', endpoint, public_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 	r := curl_capture(cmd, body)
 	exit_on_payment_rate_error(r)
 	status := r.status
@@ -527,7 +545,7 @@ fn build_env_content(envs []string, env_file string) string {
 
 fn exec_curl_put(endpoint string, body string, public_key string, secret_key string) bool {
 	sig_prefix := signed_shell_prefix('PUT', endpoint, body, secret_key)
-	cmd := "${sig_prefix}curl -s -X PUT '${api_base}${endpoint}' -H 'Content-Type: text/plain' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+	cmd := sig_prefix + curl_base('PUT', endpoint, public_key) + " -H 'Content-Type: text/plain' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 	r := curl_capture(cmd, body)
 	exit_on_payment_rate_error(r)
 	if r.exit_code != 0 || r.status < 200 || r.status >= 300 {
@@ -552,7 +570,7 @@ fn cmd_service_env(action string, target string, svc_envs []string, svc_env_file
 	match action {
 		'status' {
 			sig_prefix := signed_shell_prefix('GET', '/services/${target}/env', '', secret_key)
-			cmd := "${sig_prefix}curl -s -X GET '${api_base}/services/${target}/env' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+			cmd := sig_prefix + curl_base('GET', '/services/' + target + '/env', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 			println(exec_curl(cmd))
 		}
 		'set' {
@@ -571,12 +589,12 @@ fn cmd_service_env(action string, target string, svc_envs []string, svc_env_file
 		}
 		'export' {
 			sig_prefix := signed_shell_prefix('POST', '/services/${target}/env/export', '', secret_key)
-			cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${target}/env/export' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+			cmd := sig_prefix + curl_base('POST', '/services/' + target + '/env/export', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 			println(exec_curl(cmd))
 		}
 		'delete' {
 			sig_prefix := signed_shell_prefix('DELETE', '/services/${target}/env', '', secret_key)
-			cmd := "${sig_prefix}curl -s -X DELETE '${api_base}/services/${target}/env' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+			cmd := sig_prefix + curl_base('DELETE', '/services/' + target + '/env', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 			exec_curl(cmd)
 			println('${green}Vault deleted for service ${target}${reset}')
 		}
@@ -614,14 +632,15 @@ fn cmd_key(buy_credit bool, api_key string) {
 		url := '${portal_base}/buy-credit?key=${pub_key}'
 		println('Opening buy credit page in browser...')
 		println("If browser doesn't open, visit: ${url}")
-		if os.execute('xdg-open "${url}" >/dev/null 2>&1').exit_code != 0 {
-			os.execute('open "${url}" >/dev/null 2>&1')
+		quoted_url := shell_quote(url)
+		if os.execute('xdg-open ${quoted_url} >/dev/null 2>&1').exit_code != 0 {
+			os.execute('open ${quoted_url} >/dev/null 2>&1')
 		}
 		return
 	}
 
 	sig_prefix := signed_shell_prefix('POST', '/keys/validate', '', secret_key)
-	cmd := "${sig_prefix}curl -s -X POST '${api_base}/keys/validate' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+	cmd := sig_prefix + curl_base('POST', '/keys/validate', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 	res := curl_capture(cmd, '')
 	if res.exit_code != 0 || res.status == 0 {
 		eprintln('${red}Error: request to ${api_base}/keys/validate failed${reset}')
@@ -776,7 +795,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	sig_prefix := signed_shell_prefix('POST', '/execute', json, secret_key)
-	cmd := "${sig_prefix}curl -s -X POST '${api_base}/execute' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+	cmd := sig_prefix + curl_base('POST', '/execute', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 	println(exec_curl_body(cmd, json))
 }
 
@@ -786,14 +805,14 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/sessions', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/sessions' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/sessions', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
 
 	if kill != '' {
 		sig_prefix := signed_shell_prefix('DELETE', '/sessions/${kill}', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X DELETE '${api_base}/sessions/${kill}' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('DELETE', '/sessions/' + kill, pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		exec_curl(cmd)
 		println('${green}Session terminated: ${kill}${reset}')
 		return
@@ -821,7 +840,7 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 
 	println('${yellow}Creating session...${reset}')
 	sig_prefix := signed_shell_prefix('POST', '/sessions', json, secret_key)
-	cmd := "${sig_prefix}curl -s -X POST '${api_base}/sessions' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+	cmd := sig_prefix + curl_base('POST', '/sessions', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 	println(exec_curl_body(cmd, json))
 }
 
@@ -831,35 +850,35 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/services', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/services' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/services', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
 
 	if info != '' {
 		sig_prefix := signed_shell_prefix('GET', '/services/${info}', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/services/${info}' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/services/' + info, pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
 
 	if logs != '' {
 		sig_prefix := signed_shell_prefix('GET', '/services/${logs}/logs', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/services/${logs}/logs' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/services/' + logs + '/logs', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		print(exec_curl(cmd))
 		return
 	}
 
 	if tail != '' {
 		sig_prefix := signed_shell_prefix('GET', '/services/${tail}/logs', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/services/${tail}/logs?lines=9000' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/services/' + tail + '/logs?lines=9000', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		print(exec_curl(cmd))
 		return
 	}
 
 	if sleep != '' {
 		sig_prefix := signed_shell_prefix('POST', '/services/${sleep}/freeze', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${sleep}/freeze' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('POST', '/services/' + sleep + '/freeze', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		exec_curl(cmd)
 		println('${green}Service frozen: ${sleep}${reset}')
 		return
@@ -867,7 +886,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 	if wake != '' {
 		sig_prefix := signed_shell_prefix('POST', '/services/${wake}/unfreeze', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${wake}/unfreeze' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('POST', '/services/' + wake + '/unfreeze', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		exec_curl(cmd)
 		println('${green}Service unfreezing: ${wake}${reset}')
 		return
@@ -892,7 +911,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		}
 		json := '{"vcpu":${vcpu}}'
 		sig_prefix := signed_shell_prefix('PATCH', '/services/${resize}', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X PATCH '${api_base}/services/${resize}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('PATCH', '/services/' + resize, pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
 		ram := vcpu * 2
 		println('${green}Service resized to ${vcpu} vCPU, ${ram} GB RAM${reset}')
@@ -902,7 +921,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 	if execute != '' {
 		json := '{"command":"${escape_json(command)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/services/${execute}/execute', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${execute}/execute' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/services/' + execute + '/execute', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 
 		stdout_str := extract_json_string(result, 'stdout')
@@ -922,7 +941,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		enabled_str := if enabled { 'true' } else { 'false' }
 		json := '{"unfreeze_on_demand":${enabled_str}}'
 		sig_prefix := signed_shell_prefix('PATCH', '/services/${set_unfreeze_on_demand_id}', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X PATCH '${api_base}/services/${set_unfreeze_on_demand_id}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('PATCH', '/services/' + set_unfreeze_on_demand_id, pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
 		if enabled {
 			println('${green}Unfreeze-on-demand enabled for service ${set_unfreeze_on_demand_id}${reset}')
@@ -936,7 +955,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		eprintln('Fetching bootstrap script from ${dump_bootstrap}...')
 		json := '{"command":"cat /tmp/bootstrap.sh"}'
 		sig_prefix := signed_shell_prefix('POST', '/services/${dump_bootstrap}/execute', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${dump_bootstrap}/execute' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/services/' + dump_bootstrap + '/execute', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 
 		bootstrap_script := extract_json_string(result, 'stdout')
@@ -998,7 +1017,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 		println('${yellow}Creating service...${reset}')
 		sig_prefix := signed_shell_prefix('POST', '/services', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/services', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println(result)
 
@@ -1081,14 +1100,14 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/snapshots', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/snapshots' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/snapshots', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
 
 	if info != '' {
 		sig_prefix := signed_shell_prefix('GET', '/snapshots/${info}', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/snapshots/${info}' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/snapshots/' + info, pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
@@ -1106,7 +1125,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/sessions/${session}/snapshot', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/sessions/${session}/snapshot' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + session + '/snapshot', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println('${green}Snapshot created${reset}')
 		println(result)
@@ -1126,7 +1145,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/services/${service}/snapshot', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/services/${service}/snapshot' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/services/' + service + '/snapshot', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println('${green}Snapshot created${reset}')
 		println(result)
@@ -1135,7 +1154,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 
 	if restore != '' {
 		sig_prefix := signed_shell_prefix('POST', '/snapshots/${restore}/restore', '{}', secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/snapshots/${restore}/restore' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" -d '{}'"
+		cmd := sig_prefix + curl_base('POST', '/snapshots/' + restore + '/restore', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" -d '{}'"
 		result := exec_curl(cmd)
 		println('${green}Snapshot restored${reset}')
 		println(result)
@@ -1156,7 +1175,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 
 	if lock_id != '' {
 		sig_prefix := signed_shell_prefix('POST', '/snapshots/${lock_id}/lock', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/snapshots/${lock_id}/lock' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('POST', '/snapshots/' + lock_id + '/lock', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		exec_curl(cmd)
 		println('${green}Snapshot locked: ${lock_id}${reset}')
 		return
@@ -1181,7 +1200,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		if ports != '' { json += ',"ports":[${ports}]' }
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/snapshots/${clone}/clone', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/snapshots/${clone}/clone' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/snapshots/' + clone + '/clone', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println('${green}Snapshot cloned${reset}')
 		println(result)
@@ -1577,7 +1596,7 @@ fn cmd_logs(source string, lines int, since string, grep string, follow bool, ap
 }
 
 fn cmd_health() {
-	cmd := "curl -s --max-time 120 -X GET '${api_base}/health'"
+	cmd := 'curl -s --max-time 120 -X GET ' + shell_quote(api_base + '/health')
 	result := os.execute(cmd)
 	if result.output.contains('"status":"healthy"') || result.output.contains('"ok":true') {
 		println('${green}API is healthy${reset}')
@@ -1599,14 +1618,14 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/images', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/images' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/images', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
 
 	if info != '' {
 		sig_prefix := signed_shell_prefix('GET', '/images/${info}', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/images/${info}' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/images/' + info, pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
@@ -1625,7 +1644,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 
 	if lock_id != '' {
 		sig_prefix := signed_shell_prefix('POST', '/images/${lock_id}/lock', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${lock_id}/lock' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('POST', '/images/' + lock_id + '/lock', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		exec_curl(cmd)
 		println('${green}Image locked: ${lock_id}${reset}')
 		return
@@ -1654,7 +1673,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/publish', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/publish' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/publish', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println(result)
 		return
@@ -1667,7 +1686,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json := '{"visibility":"${visibility_mode}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${visibility_id}/visibility', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${visibility_id}/visibility' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/' + visibility_id + '/visibility', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
 		println('${green}Image visibility set to ${visibility_mode}: ${visibility_id}${reset}')
 		return
@@ -1680,7 +1699,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${spawn_id}/spawn', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${spawn_id}/spawn' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/' + spawn_id + '/spawn', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println(result)
 		return
@@ -1693,7 +1712,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${clone}/clone', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${clone}/clone' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/' + clone + '/clone', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println(result)
 		return
@@ -1706,7 +1725,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json := '{"trusted_api_key":"${trusted_key}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${grant}/grant', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${grant}/grant' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/' + grant + '/grant', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
 		println('${green}Access granted to ${trusted_key}${reset}')
 		return
@@ -1719,7 +1738,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		}
 		json := '{"trusted_api_key":"${trusted_key}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${revoke}/revoke', json, secret_key)
-		cmd := "${sig_prefix}curl -s -X POST '${api_base}/images/${revoke}/revoke' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+		cmd := sig_prefix + curl_base('POST', '/images/' + revoke + '/revoke', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
 		println('${green}Access revoked from ${trusted_key}${reset}')
 		return
@@ -1727,7 +1746,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 
 	if trusted != '' {
 		sig_prefix := signed_shell_prefix('GET', '/images/${trusted}/trusted', '', secret_key)
-		cmd := "${sig_prefix}curl -s -X GET '${api_base}/images/${trusted}/trusted' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+		cmd := sig_prefix + curl_base('GET', '/images/' + trusted + '/trusted', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 		println(exec_curl(cmd))
 		return
 	}
@@ -1869,7 +1888,7 @@ fn cmd_languages(json_output bool, api_key string) {
 	secret_key := get_secret_key()
 
 	sig_prefix := signed_shell_prefix('GET', '/languages', '', secret_key)
-	cmd := "${sig_prefix}curl -s -X GET '${api_base}/languages' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+	cmd := sig_prefix + curl_base('GET', '/languages', pub_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 	result := exec_curl(cmd)
 
 	// Parse and cache the languages
