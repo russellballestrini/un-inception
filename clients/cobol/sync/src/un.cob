@@ -203,10 +203,28 @@
       *> captured headers), prints our body on 2xx, and otherwise prints
       *> "Error: HTTP <code>" plus body to stderr and exits 1. Curl
       *> failures (DNS, TLS, timeout) also exit 1.
-       01  WS-REQ-SH           PIC X(1024)
-           VALUE "HF=$(mktemp) && BF=$(mktemp) || exit 1; "
-           & "trap 'rm -f ""$HF"" ""$BF""' EXIT; "
-           & "curl -s --connect-timeout 30 --max-time 120 -D ""$HF"" "
+      *> Secret -H headers (Authorization, X-Timestamp, X-Signature,
+      *> X-Sudo-*) are pulled off curl's argv into a private 0600 -K config
+      *> file (control chars stripped, \ and " escaped as in UNSB_HDR) that
+      *> our EXIT trap removes, so ps / /proc/PID/cmdline never show them.
+       01  WS-REQ-SH           PIC X(2048)
+           VALUE "HF=$(mktemp) && BF=$(mktemp) && "
+           & "KF=$(umask 077; mktemp) || exit 1; "
+           & "trap 'rm -f ""$HF"" ""$BF"" ""$KF""' EXIT; "
+           & "chmod 600 ""$KF"" || exit 1; "
+           & "p=; for a do shift; if [ -n ""$p"" ]; then p=; "
+           & "case ""$a"" in "
+           & "Authorization:*|X-Timestamp:*|X-Signature:*|X-Sudo-*|"
+           & "authorization:*|x-timestamp:*|x-signature:*|x-sudo-*) "
+           & "printf 'header = ""%s""\n' ""$(printf %s ""$a"" | "
+           & "tr -d '\000-\037\177' | sed 's/[\\""]/\\&/g')"" "
+           & ">> ""$KF"" || exit 1;; "
+           & "*) set -- ""$@"" -H ""$a"";; esac; continue; fi; "
+           & "case ""$a"" in -H|--header) p=1;; "
+           & "*) set -- ""$@"" ""$a"";; esac; done; "
+           & "[ -z ""$p"" ] || set -- ""$@"" -H; "
+           & "curl -s --connect-timeout 30 --max-time 120 -K ""$KF"" "
+           & "-D ""$HF"" "
            & "-w '\n%{http_code}' ""$@"" > ""$BF""; "
            & "rc=$?; if [ $rc -ne 0 ]; then "
            & "echo ""Error: request failed (curl exit $rc)"" >&2; "
@@ -220,11 +238,11 @@
       *> Curl config for our auth (and sudo) headers (POSIX sh). Usage:
       *>   sh -c "$UNSB_HDR" _ TS SIG [OTP CHALLENGE] | curl -K - ...
       *> Keeps our public key, signature, OTP and challenge off curl's argv
-      *> (ps shows argv to every user). Each value loses CR/LF and gets \
+      *> (ps shows argv to every user). Each value loses control chars and gets \
       *> and " escaped for curl's quoted config syntax; empty ones are
       *> left out.
        01  WS-HDR-SH           PIC X(512)
-           VALUE "q() { printf %s ""$1"" | tr -d '\r\n' | "
+           VALUE "q() { printf %s ""$1"" | tr -d '\000-\037\177' | "
            & "sed 's/[\\""]/\\&/g'; }; "
            & "h() { [ -z ""$2"" ] || "
            & "printf 'header = ""%s: %s""\n' ""$1"" ""$(q ""$2"")""; }; "
@@ -356,12 +374,13 @@
                DISPLAY "UN_ACCT" UPON ENVIRONMENT-NAME
                DISPLAY WS-ACCOUNT-STR UPON ENVIRONMENT-VALUE
                STRING "umask 077; F=""$UN_CRED_F""; "
-                   "mkdir -p ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
+                   "mkdir -p ""${F%/*}"" && [ ! -L ""${F%/*}"" ] && "
+                   "chmod 700 ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
                    "IDX=""$UN_ACCT""; "
                    "PK=''; SK=''; CNT=-1; "
                    "for CSV in ""$HOME/.unsandbox/accounts.csv"" "
                    """./accounts.csv""; do "
-                   "[ -f ""$CSV"" ] || continue; "
+                   "[ ! -L ""$CSV"" ] && [ -f ""$CSV"" ] || continue; "
                    "while IFS= read -r line || [ -n ""$line"" ]; do "
                    "case ""$line"" in ""#""*|""""|"" ""*) continue ;; esac; "
                    "CNT=$((CNT+1)); "
@@ -373,13 +392,16 @@
                    "if [ -z ""$PK"" ]; then "
                    "printf '\033[31m%s\033[0m\n' ""Error: Account index "
                    "$IDX not found in accounts.csv"" >&2; exit 1; fi; "
-                   "printf '%s\n%s\n%s\n' ""$PK"" ""$SK"" ""$SRC"" "
-                   "> ""$F"""
+                   "T=$(mktemp ""${F%/*}/.creds.XXXXXX"") || exit 1; "
+                   "if chmod 600 ""$T"" && printf '%s\n%s\n%s\n' ""$PK"" "
+                   """$SK"" ""$SRC"" > ""$T"" && mv -f ""$T"" ""$F""; then :; "
+                   "else rm -f ""$T""; exit 1; fi"
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            ELSE
                STRING "umask 077; F=""$UN_CRED_F""; "
-                   "mkdir -p ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
+                   "mkdir -p ""${F%/*}"" && [ ! -L ""${F%/*}"" ] && "
+                   "chmod 700 ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
                    "PK=""$UNSANDBOX_PUBLIC_KEY""; "
                    "SK=""$UNSANDBOX_SECRET_KEY""; "
                    "if [ -z ""$PK"" ]; then PK=""$UNSANDBOX_API_KEY""; SK=''; fi; "
@@ -388,7 +410,7 @@
                    "CNT=-1; "
                    "for CSV in ""$HOME/.unsandbox/accounts.csv"" "
                    """./accounts.csv""; do "
-                   "[ -f ""$CSV"" ] || continue; "
+                   "[ ! -L ""$CSV"" ] && [ -f ""$CSV"" ] || continue; "
                    "while IFS= read -r line || [ -n ""$line"" ]; do "
                    "case ""$line"" in ""#""*|""""|"" ""*) continue ;; esac; "
                    "CNT=$((CNT+1)); "
@@ -400,8 +422,10 @@
                    "if [ -z ""$PK"" ]; then "
                    "printf '\033[31m%s\033[0m\n' 'Error: No credentials found' "
                    ">&2; exit 1; fi; "
-                   "printf '%s\n%s\n%s\n' ""$PK"" ""$SK"" ""$SRC"" "
-                   "> ""$F"""
+                   "T=$(mktemp ""${F%/*}/.creds.XXXXXX"") || exit 1; "
+                   "if chmod 600 ""$T"" && printf '%s\n%s\n%s\n' ""$PK"" "
+                   """$SK"" ""$SRC"" > ""$T"" && mv -f ""$T"" ""$F""; then :; "
+                   "else rm -f ""$T""; exit 1; fi"
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            END-IF.
@@ -709,13 +733,11 @@
                "sh -c ""$UNSB_HMAC""); "
                "HF=$(mktemp) && RF=$(mktemp) || exit 1; "
                "trap 'rm -f ""$HF"" ""$RF""' EXIT; "
-               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API/execute"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
                "--data-binary ""$BODY"") || { echo 'Error: request "
                "to /execute failed' >&2; exit 1; }; "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
@@ -962,9 +984,15 @@
            IF WS-BOOTSTRAP NOT = SPACES
                STRING FUNCTION TRIM(WS-CURL-CMD)
       *> Leading space: TRIM drops our "then " trailing blank
-                   " printf '%s\n' ""$STDOUT"" > ""$UN_BOOTSTRAP"" && "
-                   "chmod 755 ""$UN_BOOTSTRAP"" && "
-                   "echo ""Bootstrap saved to $UN_BOOTSTRAP"" || exit 1; "
+                   " if [ -L ""$UN_BOOTSTRAP"" ]; then echo ""Error: refusing "
+                   "to write through symlink: $UN_BOOTSTRAP"" >&2; exit 1; fi; "
+                   "DT=$(mktemp ""$(dirname -- ""$UN_BOOTSTRAP"")/.un-bootstrap"
+                   ".XXXXXX"") || exit 1; "
+                   "if chmod 600 ""$DT"" && printf '%s\n' ""$STDOUT"" > ""$DT"" "
+                   "&& mv -f -- ""$DT"" ""$UN_BOOTSTRAP""; then "
+                   "echo ""Bootstrap saved to $UN_BOOTSTRAP""; else "
+                   "rm -f -- ""$DT""; echo ""Error: could not write "
+                   "$UN_BOOTSTRAP"" >&2; exit 1; fi; "
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            ELSE
@@ -1281,10 +1309,14 @@
                X"0A"
                "  { printf ""$op""; printf ""$x""; } | $S | cut -c1-64; }"
                X"0A"
+      *> url = value: control chars stripped, \ and " escaped (curl -K syntax)
+               "ce() { local v=$1; v=${v//[[:cntrl:]]/}; v=${v//\\/\\\\}; "
+               "v=${v//\""/\\\""}; printf %s ""$v""; }"
+               X"0A"
                "post() { local ts sig; ts=$(date +%s); sig=$(hmac ""$UN_SK"" """
                "$ts:POST:$P:{}"")"
                X"0A"
-               "  { printf '\''url = ""%s""\nrequest = ""POST""\n'\'' ""$A$P"""
+               "  { printf '\''url = ""%s""\nrequest = ""POST""\n'\'' ""$(ce ""$A$P"")"""
                X"0A"
                "    printf '\''header = ""Content-Type: application/json""\n'\''"
                X"0A"
@@ -1437,10 +1469,10 @@
                X"0A"
                "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT"
                X"0A"
-               "raw=$(curl -s --connect-timeout 30 --max-time 120 "
+               "raw=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST ""$UN_API/keys/"
-               "validate"" -H ""Authorization: Bearer $PK"" -H ""X-Timestamp"
-               ": $TS"" -H ""X-Signature: $SIG"") || { echo 'Error: request"
+               "validate"") || { echo 'Error: request"
                " to /keys/validate failed' >&2; exit 1; }"
                X"0A"
                "code=$(printf '%s\n' ""$raw"" | tail -n 1); resp=$(printf "
@@ -1602,8 +1634,10 @@
            IF WS-JSON-OUTPUT = "true"
       *> JSON output: extract language names as array with caching
                STRING "CACHE_TTL=3600; "
-                   "CACHE_FILE=""$HOME/.unsandbox/languages.json""; "
-                   "if [ -f ""$CACHE_FILE"" ]; then "
+                   "CACHE_DIR=; [ -n ""$HOME"" ] && CACHE_DIR=""$HOME/.unsandbox""; "
+                   "CACHE_FILE=${CACHE_DIR:+$CACHE_DIR/languages.json}; "
+                   "if [ -n ""$CACHE_FILE"" ] && [ ! -L ""$CACHE_FILE"" ] && "
+                   "[ -f ""$CACHE_FILE"" ]; then "
                    "CACHE_TS=$(jq -r '.timestamp // 0' ""$CACHE_FILE"" 2>/dev/null); "
                    "CURRENT_TS=$(date +%s); "
                    "AGE=$((CURRENT_TS - CACHE_TS)); "
@@ -1617,17 +1651,24 @@
                    "-H ""X-Timestamp: $TS"" "
                    "-H ""X-Signature: $SIG"") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
-                   "mkdir -p ""$HOME/.unsandbox""; "
-                   "echo ""{\\""languages\\"":$LANGS,\\""timestamp\\"":$(date +%s)}"" "
-                   "> ""$CACHE_FILE""; "
+                   "if [ -n ""$CACHE_DIR"" ] && mkdir -p ""$CACHE_DIR"" 2>/dev/null "
+                   "&& [ ! -L ""$CACHE_DIR"" ] && chmod 700 ""$CACHE_DIR"" && "
+                   "[ ! -L ""$CACHE_FILE"" ] && CT=$(mktemp "
+                   """$CACHE_DIR/.languages.json.XXXXXX"" 2>/dev/null); then "
+                   "if chmod 600 ""$CT"" && printf '{""languages"":%s,"
+                   """timestamp"":%s}\n' ""$LANGS"" ""$(date +%s)"" > ""$CT"" && "
+                   "mv -f -- ""$CT"" ""$CACHE_FILE""; then :; "
+                   "else rm -f -- ""$CT""; fi; fi; "
                    "echo ""$LANGS"""
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            ELSE
       *> Plain output: one language per line with caching
                STRING "CACHE_TTL=3600; "
-                   "CACHE_FILE=""$HOME/.unsandbox/languages.json""; "
-                   "if [ -f ""$CACHE_FILE"" ]; then "
+                   "CACHE_DIR=; [ -n ""$HOME"" ] && CACHE_DIR=""$HOME/.unsandbox""; "
+                   "CACHE_FILE=${CACHE_DIR:+$CACHE_DIR/languages.json}; "
+                   "if [ -n ""$CACHE_FILE"" ] && [ ! -L ""$CACHE_FILE"" ] && "
+                   "[ -f ""$CACHE_FILE"" ]; then "
                    "CACHE_TS=$(jq -r '.timestamp // 0' ""$CACHE_FILE"" 2>/dev/null); "
                    "CURRENT_TS=$(date +%s); "
                    "AGE=$((CURRENT_TS - CACHE_TS)); "
@@ -1641,9 +1682,14 @@
                    "-H ""X-Timestamp: $TS"" "
                    "-H ""X-Signature: $SIG"") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
-                   "mkdir -p ""$HOME/.unsandbox""; "
-                   "echo ""{\\""languages\\"":$LANGS,\\""timestamp\\"":$(date +%s)}"" "
-                   "> ""$CACHE_FILE""; "
+                   "if [ -n ""$CACHE_DIR"" ] && mkdir -p ""$CACHE_DIR"" 2>/dev/null "
+                   "&& [ ! -L ""$CACHE_DIR"" ] && chmod 700 ""$CACHE_DIR"" && "
+                   "[ ! -L ""$CACHE_FILE"" ] && CT=$(mktemp "
+                   """$CACHE_DIR/.languages.json.XXXXXX"" 2>/dev/null); then "
+                   "if chmod 600 ""$CT"" && printf '{""languages"":%s,"
+                   """timestamp"":%s}\n' ""$LANGS"" ""$(date +%s)"" > ""$CT"" && "
+                   "mv -f -- ""$CT"" ""$CACHE_FILE""; then :; "
+                   "else rm -f -- ""$CT""; fi; fi; "
                    "echo ""$RESP"" | jq -r '.languages[].name'"
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
@@ -2389,11 +2435,9 @@
                X"0A"
                "  TS=$(date +%s); SG=$(sig ""$TS"" ""$P"")"
                X"0A"
-               "  C=$(curl -s --connect-timeout 30 --max-time 120 -D "
+               "  C=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SG"" | "
+               "curl -s --connect-timeout 30 --max-time 120 -K - -D "
                """$HF"" -o ""$BF"" -w '%{http_code}' \"
-               X"0A"
-               "    -H ""Authorization: Bearer $UN_PK"" -H ""X-Timestamp: "
-               "$TS"" -H ""X-Signature: $SG"" \"
                X"0A"
                "    ""$PB$P${Q:+?$Q}"") || { echo ""Error: Network error "
                "fetching logs (curl exit $?)"" >&2; exit 1; }"
@@ -2437,11 +2481,9 @@
                "  : > ""$HF""; : > ""$BF""; rm -f ""$W/t""; ST=$(date +%s); "
                "SG=$(sig ""$ST"" ""$P"")"
                X"0A"
-               "  curl -s -N --connect-timeout 30 -y 120 -Y 1 -D ""$HF"" "
-               "-H ""Accept: text/event-stream"" \"
-               X"0A"
-               "    -H ""Authorization: Bearer $UN_PK"" -H ""X-Timestamp: "
-               "$ST"" -H ""X-Signature: $SG"" ""$@"" \"
+               "  sh -c ""$UNSB_HDR"" _ ""$ST"" ""$SG"" | "
+               "curl -s -N --connect-timeout 30 -y 120 -Y 1 -K - -D ""$HF"" "
+               "-H ""Accept: text/event-stream"" ""$@"" \"
                X"0A"
                "    ""$PB$P${Q:+?$Q}"" 2>/dev/null | while IFS= read -r "
                "LN || [ -n ""$LN"" ]; do LN=${LN%""$CR""}"

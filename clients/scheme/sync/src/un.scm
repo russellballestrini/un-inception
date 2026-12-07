@@ -106,6 +106,11 @@
                ((char=? c #\newline) "\\n")
                ((char=? c #\return) "\\r")
                ((char=? c #\tab) "\\t")
+               ((char=? c (integer->char 8)) "\\b")
+               ((char=? c (integer->char 12)) "\\f")
+               ((< (char->integer c) 32)
+                (let ((n (char->integer c)))
+                  (string-append "\\u00" (if (< n 16) "0" "") (number->string n 16))))
                (else (string c))))
            (string->list s)))))
 
@@ -120,7 +125,9 @@
 
 (define (base64-encode-file filename)
   "Base64 encode a file using shell command"
-  (let* ((cmd (format #f "base64 -w0 -- ~a" (sh-quote filename)))
+  ;; Plain base64 wraps its output (GNU at 76 cols); strip every CR/LF so a
+  ;; non-GNU base64 never yields a broken multi-line content string.
+  (let* ((cmd (format #f "base64 -- ~a | tr -d '\\r\\n'" (sh-quote filename)))
          (port (open-input-pipe cmd))
          (result (let loop ((chars '()))
                    (let ((char (read-char port)))
@@ -138,7 +145,7 @@
                             (let* ((basename (basename f))
                                    (content (base64-encode-file f)))
                               (format #f "{\"filename\":\"~a\",\"content\":\"~a\"}"
-                                      basename content)))
+                                      (escape-json basename) content)))
                           files)))
         (format #f ",\"input_files\":[~a]" (string-join entries ",")))))
 
@@ -186,6 +193,17 @@
   "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
   (let ((h (getenv "HOME")))
     (if (and h (> (string-length h) 0)) h ".")))
+
+(define (regular-file-no-symlink? path)
+  "#t when PATH itself (lstat, never following a link) is a regular file."
+  (false-if-exception (eq? (stat:type (lstat path)) 'regular)))
+
+(define (ensure-private-dir dir)
+  "Create DIR 0700 if missing; refuse a symlinked DIR; force mode 0700."
+  (when (false-if-exception (eq? (stat:type (lstat dir)) 'symlink))
+    (error "Refusing to follow symlink:" dir))
+  (unless (file-exists? dir) (mkdir dir #o700))
+  (chmod dir #o700))
 
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) are thrown as
 ;; (throw 'unsandbox-api-error status message url retry-after) so library
@@ -751,7 +769,7 @@
 (define (load-languages-cache)
   "Load languages from cache if valid"
   (let ((cache-path (get-languages-cache-path)))
-    (if (file-exists? cache-path)
+    (if (regular-file-no-symlink? cache-path)
         (catch #t
           (lambda ()
             (let* ((content (read-file cache-path))
@@ -770,14 +788,15 @@
   "Save languages to cache"
   (let* ((cache-path (get-languages-cache-path))
          (cache-dir (dirname cache-path)))
-    ;; Create directory if it doesn't exist
+    ;; Private 0700 dir (no symlinks), then an atomic 0600 write that refuses
+    ;; a symlinked cache file. A cache we cannot write is simply skipped.
     (catch #t
-      (lambda () (mkdir cache-dir))
-      (lambda args #f))
-    (let* ((timestamp (current-time))
-           (cache-content (format #f "{\"languages\":~a,\"timestamp\":~a}" languages-json timestamp)))
-      (call-with-output-file cache-path
-        (lambda (port) (display cache-content port))))))
+      (lambda ()
+        (ensure-private-dir cache-dir)
+        (let* ((timestamp (current-time))
+               (cache-content (format #f "{\"languages\":~a,\"timestamp\":~a}" languages-json timestamp)))
+          (write-private-file cache-path cache-content)))
+      (lambda args #f))))
 
 (define (languages-cmd json-output)
   (let* ((api-key (get-api-key))
@@ -1306,7 +1325,8 @@
   ;; seconds since our last successful fetch as "Ns" (min 5), or #f
   (catch #t
     (lambda ()
-      (let* ((line (call-with-input-file (log-cursor-path) read-line))
+      (let* ((line (and (regular-file-no-symlink? (log-cursor-path))
+                        (call-with-input-file (log-cursor-path) read-line)))
              (ts (and (string? line) (string->number (string-trim-both line)))))
         (and ts (> ts 0) (format #f "~as" (max 5 (- (current-time) ts))))))
     (lambda args #f)))
@@ -1315,7 +1335,7 @@
   (catch #t
     (lambda ()
       (let ((dir (string-append (home-dir) "/.unsandbox")))
-        (unless (file-exists? dir) (mkdir dir #o700))
+        (ensure-private-dir dir)
         (write-private-file (log-cursor-path) (format #f "~a\n" (current-time)))))
     (lambda args #f)))
 
@@ -1765,9 +1785,9 @@
       (exit 3))
     (let ((resp
            (if otp-arg
-               (let ((challenge (and (file-exists? challenge-file)
+               (let ((challenge (and (regular-file-no-symlink? challenge-file)
                                      (string-trim-both (read-file-raw challenge-file)))))
-                 (unless challenge
+                 (unless (and challenge (> (string-length challenge) 0))
                    (display "Error: no rotation in progress; run: un key --rotate\n" (current-error-port))
                    (exit 2))
                  (let* ((r (rotate-post public-key secret-key (string-trim-both otp-arg) challenge))
@@ -1793,9 +1813,7 @@
                                  (exit 1))
                                (rotate-post public-key secret-key otp challenge)))
                            (begin
-                             (unless (file-exists? unsandbox-dir)
-                               (mkdir unsandbox-dir #o700))
-                             (chmod unsandbox-dir #o700)
+                             (ensure-private-dir unsandbox-dir)
                              (write-private-file challenge-file challenge)
                              (display "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n")
                              (exit 0))))

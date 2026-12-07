@@ -49,6 +49,18 @@ set_error() {
     LAST_ERROR="$1"
 }
 
+# Resource IDs become URL path segments: refuse anything that could change
+# our path or query (/, .., ?, #), whitespace and control characters.
+_valid_id() {
+    case "$1" in
+        ''|*/*|*..*|*'?'*|*'#'*|*[[:space:]]*|*[[:cntrl:]]*)
+            set_error "Invalid resource ID: $1"
+            echo "Error: invalid resource ID: $(printf %q "$1")" >&2
+            return 1 ;;
+    esac
+    return 0
+}
+
 # Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 detect_language() {
     local file="$1"
@@ -537,6 +549,7 @@ execute_async() {
 
 wait_job() {
     local job_id="$1"
+    _valid_id "$job_id" || return 1
     local delays=(300 450 700 900 650 1600 2000)
 
     for i in $(seq 0 119); do
@@ -559,11 +572,13 @@ wait_job() {
 
 get_job() {
     local job_id="$1"
+    _valid_id "$job_id" || return 1
     api_request "GET" "/jobs/$job_id" ""
 }
 
 cancel_job() {
     local job_id="$1"
+    _valid_id "$job_id" || return 1
     api_request "DELETE" "/jobs/$job_id" ""
 }
 
@@ -579,7 +594,7 @@ get_languages() {
     fi
     local cache_ttl=3600
 
-    if [ -n "$cache_path" ] && [ -f "$cache_path" ]; then
+    if [ -n "$cache_path" ] && [ ! -L "$cache_path" ] && [ -f "$cache_path" ]; then
         local age
         age=$(($(date +%s) - $(stat -f%m "$cache_path" 2>/dev/null || stat -c%Y "$cache_path" 2>/dev/null || echo 0)))
         if [ "$age" -lt "$cache_ttl" ]; then
@@ -590,8 +605,17 @@ get_languages() {
 
     local result
     result=$(api_request "GET" "/languages" "")
-    if [ -n "$cache_dir" ] && mkdir -p "$cache_dir" 2>/dev/null; then
-        echo "$result" | jq '.languages' > "$cache_path" || true
+    if [ -n "$cache_dir" ] && mkdir -p "$cache_dir" 2>/dev/null && [ ! -L "$cache_dir" ] \
+        && chmod 700 "$cache_dir" 2>/dev/null && [ ! -L "$cache_path" ]; then
+        local cache_tmp
+        if cache_tmp=$(mktemp "$cache_dir/.languages.json.XXXXXX" 2>/dev/null); then
+            if chmod 600 "$cache_tmp" && echo "$result" | jq '.languages' > "$cache_tmp" \
+                && mv -f -- "$cache_tmp" "$cache_path"; then
+                :
+            else
+                rm -f -- "$cache_tmp"
+            fi
+        fi
     fi
     echo "$result" | jq '.languages'
 }
@@ -606,6 +630,7 @@ session_list() {
 
 session_get() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     api_request "GET" "/sessions/$session_id" ""
 }
 
@@ -631,32 +656,38 @@ session_create() {
 
 session_destroy() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     api_request "DELETE" "/sessions/$session_id" ""
 }
 
 session_freeze() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     api_request "POST" "/sessions/$session_id/freeze" "{}"
 }
 
 session_unfreeze() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     api_request "POST" "/sessions/$session_id/unfreeze" "{}"
 }
 
 session_boost() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     local vcpu="${2:-2}"
     api_request "POST" "/sessions/$session_id/boost" "{\"vcpu\":$vcpu}"
 }
 
 session_unboost() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     api_request "POST" "/sessions/$session_id/unboost" "{}"
 }
 
 session_execute() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     local command="$2"
     api_request "POST" "/sessions/$session_id/execute" "{\"command\":$(echo "$command" | jq -Rs .)}"
 }
@@ -671,6 +702,7 @@ service_list() {
 
 service_get() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "GET" "/services/$service_id" ""
 }
 
@@ -700,37 +732,44 @@ service_create() {
 
 service_destroy() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request_with_sudo "DELETE" "/services/$service_id" ""
 }
 
 service_freeze() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "POST" "/services/$service_id/freeze" "{}"
 }
 
 service_unfreeze() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "POST" "/services/$service_id/unfreeze" "{}"
 }
 
 service_lock() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "POST" "/services/$service_id/lock" "{}"
 }
 
 service_unlock() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request_with_sudo "POST" "/services/$service_id/unlock" "{}"
 }
 
 service_set_unfreeze_on_demand() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local enabled="$2"
     api_request "PATCH" "/services/$service_id" "{\"unfreeze_on_demand\":$enabled}"
 }
 
 service_redeploy() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local bootstrap="${2:-}"
     local input_files_json="${3:-}"
     local body="{}"
@@ -745,6 +784,7 @@ service_redeploy() {
 
 service_logs() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local lines="${2:-}"
     local endpoint="/services/$service_id/logs"
     [ -n "$lines" ] && endpoint="$endpoint?lines=$lines"
@@ -753,33 +793,39 @@ service_logs() {
 
 service_execute() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local command="$2"
     api_request "POST" "/services/$service_id/execute" "{\"command\":$(echo "$command" | jq -Rs .)}"
 }
 
 service_env_get() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "GET" "/services/$service_id/env" ""
 }
 
 service_env_set() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local env_content="$2"
     api_request "PUT" "/services/$service_id/env" "$env_content" "" "text/plain"
 }
 
 service_env_delete() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "DELETE" "/services/$service_id/env" ""
 }
 
 service_env_export() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     api_request "POST" "/services/$service_id/env/export" "{}"
 }
 
 service_resize() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local vcpu="$2"
     api_request "PATCH" "/services/$service_id" "{\"vcpu\":$vcpu}"
 }
@@ -794,11 +840,13 @@ snapshot_list() {
 
 snapshot_get() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     api_request "GET" "/snapshots/$snapshot_id" ""
 }
 
 snapshot_session() {
     local session_id="$1"
+    _valid_id "$session_id" || return 1
     local name="${2:-}"
     local hot="${3:-false}"
 
@@ -813,6 +861,7 @@ snapshot_session() {
 
 snapshot_service() {
     local service_id="$1"
+    _valid_id "$service_id" || return 1
     local name="${2:-}"
     local hot="${3:-false}"
 
@@ -827,26 +876,31 @@ snapshot_service() {
 
 snapshot_restore() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     api_request "POST" "/snapshots/$snapshot_id/restore" "{}"
 }
 
 snapshot_delete() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     api_request_with_sudo "DELETE" "/snapshots/$snapshot_id" ""
 }
 
 snapshot_lock() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     api_request "POST" "/snapshots/$snapshot_id/lock" "{}"
 }
 
 snapshot_unlock() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     api_request_with_sudo "POST" "/snapshots/$snapshot_id/unlock" "{}"
 }
 
 snapshot_clone() {
     local snapshot_id="$1"
+    _valid_id "$snapshot_id" || return 1
     local clone_type="${2:-session}"
     local name="${3:-}"
 
@@ -873,6 +927,7 @@ image_list() {
 
 image_get() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     api_request "GET" "/images/$image_id" ""
 }
 
@@ -890,21 +945,25 @@ image_publish() {
 
 image_delete() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     api_request_with_sudo "DELETE" "/images/$image_id" ""
 }
 
 image_lock() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     api_request "POST" "/images/$image_id/lock" "{}"
 }
 
 image_unlock() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     api_request_with_sudo "POST" "/images/$image_id/unlock" "{}"
 }
 
 image_set_visibility() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local visibility="$2"
     local body
     body=$(jq -n --arg v "$visibility" '{visibility: $v}') || return 1
@@ -913,6 +972,7 @@ image_set_visibility() {
 
 image_grant_access() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local trusted_key="$2"
     local body
     body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
@@ -921,6 +981,7 @@ image_grant_access() {
 
 image_revoke_access() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local trusted_key="$2"
     local body
     body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
@@ -929,11 +990,13 @@ image_revoke_access() {
 
 image_list_trusted() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     api_request "GET" "/images/$image_id/trusted" ""
 }
 
 image_transfer() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local to_key="$2"
     local body
     body=$(jq -n --arg k "$to_key" '{to_api_key: $k}') || return 1
@@ -942,6 +1005,7 @@ image_transfer() {
 
 image_spawn() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local name="${2:-}"
     local ports="${3:-}"
 
@@ -960,6 +1024,7 @@ image_spawn() {
 
 image_clone() {
     local image_id="$1"
+    _valid_id "$image_id" || return 1
     local name="${2:-}"
 
     local body
@@ -1777,7 +1842,7 @@ cmd_service() {
                 exit 1
             fi
             local encoded
-            encoded=$(base64 -w0 "$fpath" 2>/dev/null || base64 "$fpath" 2>/dev/null)
+            encoded=$(base64 -- "$fpath" 2>/dev/null | tr -d '\r\n')
             local fname
             fname=$(basename "$fpath")
             [ "$first" -eq 0 ] && input_files_json="$input_files_json,"
