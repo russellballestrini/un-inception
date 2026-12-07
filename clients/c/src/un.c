@@ -15625,7 +15625,7 @@ jobs_cleanup:
         } else if ((strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--shell") == 0) && i + 1 < argc) {
             i++;
             shell = argv[i];
-        } else if (argv[i][0] != '-') {
+        } else if (argv[i][0] != '-' || strcmp(argv[i], "-") == 0) {
             filename = argv[i];
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
@@ -15664,27 +15664,32 @@ jobs_cleanup:
         return 1;
     }
 
-    // Get code: if -s is given OR file doesn't exist, treat as inline code
-    size_t code_size;
-    char *code;
+    // Get code: '-' reads from stdin; otherwise if -s is given OR file doesn't exist, treat as inline code
+    size_t code_size = 0;
+    char *code = NULL;
     int inline_mode = 0;
-    if (shell) {
-        // Explicit -s flag: treat as inline code
-        inline_mode = 1;
-    } else if (access(filename, F_OK) != 0) {
-        // File doesn't exist: assume bash inline code
-        shell = "bash";
-        inline_mode = 1;
-    }
-
-    if (inline_mode) {
-        // Inline code mode: argument is the code itself
-        code = strdup(filename);
-        code_size = strlen(code);
-    } else {
-        // File mode: read code from file
-        code = read_file(filename, &code_size);
+    if (strcmp(filename, "-") == 0) {
+        code = read_stream_capped(stdin, MAX_FILE_SIZE, &code_size, "stdin");
         if (!code) return 1;
+    } else {
+        if (shell) {
+            // Explicit -s flag: treat as inline code
+            inline_mode = 1;
+        } else if (access(filename, F_OK) != 0) {
+            // File doesn't exist: assume bash inline code
+            shell = "bash";
+            inline_mode = 1;
+        }
+
+        if (inline_mode) {
+            // Inline code mode: argument is the code itself
+            code = strdup(filename);
+            code_size = strlen(code);
+        } else {
+            // File mode: read code from file
+            code = read_file(filename, &code_size);
+            if (!code) return 1;
+        }
     }
 
     // Detect language (use -s/--shell if provided, otherwise auto-detect)

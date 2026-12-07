@@ -787,7 +787,7 @@ elif [ "$SDK_PRESENT" = true ]; then
         # (#!/usr/bin/env ts-node) -> typescript (Node). Send the contents
         # inline with -s so the code really runs under dotnet / deno.
         run_inception_test "exec_sdk_inception" \
-            'build/un -n semitrusted -s "$LANG" "$(cat "$INCEPTION_FILE")"'
+            'build/un -n semitrusted -s "$LANG" - < "$INCEPTION_FILE"'
     else
         run_inception_test "exec_sdk_inception" \
             "build/un -n semitrusted '$INCEPTION_FILE'"
