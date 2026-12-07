@@ -253,12 +253,12 @@ fn signed_shell_prefix(method string, path string, body string, secret_key strin
 
 // Every curl_capture call appends -w so our status code arrives on the last
 // output line, -D so our response headers land in a private dump (Retry-After),
-// and --max-time so a stalled API cannot hang us; 402/429 are reported and exit
+// and --connect-timeout/--max-time so a stalled API cannot hang us; 402/429 are reported and exit
 // non-zero. No -L is ever passed: redirects are not followed, so HMAC headers
 // cannot leak.
 const curl_status_suffix = " -w '\\n%{http_code}'"
 
-const curl_max_time = ' --max-time 120'
+const curl_max_time = ' --connect-timeout 30 --max-time 120'
 
 fn split_curl_status(output string) (string, int) {
 	idx := output.last_index('\n') or { return output, 0 }
@@ -357,6 +357,19 @@ struct CurlResponse {
 // beside it: it never passes through shell quoting (quotes, backslashes,
 // newlines, $ survive intact) and never reaches an argv.
 fn curl_capture(cmd string, body string) CurlResponse {
+	return curl_capture_cfg(cmd, body, '')
+}
+
+// Quote a value for a curl -K config file: double-quoted with \ and "
+// escaped; CR/LF are dropped so a value can never start a new directive.
+fn curl_cfg_quote(s string) string {
+	return '"' + s.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '') + '"'
+}
+
+// Like curl_capture, but when cfg is non-empty it is written to a 0600 file in
+// our private temp dir and handed to curl with -K, so secrets such as sudo OTP
+// headers never appear on curl's argv (visible in ps / /proc).
+fn curl_capture_cfg(cmd string, body string, cfg string) CurlResponse {
 	dir := os.join_path(os.temp_dir(), 'un_v_${os.getpid()}_${time.now().unix_nano()}')
 	os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
 		eprintln('Error: cannot create temp dir: ${err}')
@@ -389,6 +402,18 @@ fn curl_capture(cmd string, body string) CurlResponse {
 		}
 	}
 	hf.close()
+	if cfg != '' {
+		cfg_path := os.join_path(dir, 'config')
+		mut cf := os.open_file(cfg_path, 'w', 0o600) or {
+			eprintln('Error: cannot write temp file: ${err}')
+			return CurlResponse{
+				exit_code: 1
+			}
+		}
+		cf.write_string(cfg) or {}
+		cf.close()
+		full += ' -K ' + shell_quote(cfg_path)
+	}
 	full += curl_max_time + ' -D ' + shell_quote(hdr_path) + curl_status_suffix
 	result := os.execute(full)
 	resp_body, status := split_curl_status(result.output)
@@ -481,27 +506,26 @@ fn handle_sudo_challenge(response_data string, meth string, endpoint string, bod
 		return false
 	}
 
-	// Build sudo headers
-	otp_header := '-H ' + shell_quote('X-Sudo-OTP: ' + otp)
-	mut challenge_header := ''
+	// Build sudo headers into a curl -K config (kept off argv)
+	mut sudo_cfg := 'header = ' + curl_cfg_quote('X-Sudo-OTP: ' + otp) + '\n'
 	if challenge_id != '' {
-		challenge_header = ' -H ' + shell_quote('X-Sudo-Challenge: ' + challenge_id)
+		sudo_cfg += 'header = ' + curl_cfg_quote('X-Sudo-Challenge: ' + challenge_id) + '\n'
 	}
 
 	// Retry with sudo headers
 	mut cmd := ''
 	if meth == 'DELETE' {
 		sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
-		cmd = sig_prefix + curl_base('DELETE', endpoint, public_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header}"
+		cmd = sig_prefix + curl_base('DELETE', endpoint, public_key) + " -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
 	} else if meth == 'POST' {
 		sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
-		cmd = sig_prefix + curl_base('POST', endpoint, public_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header} --data-binary @BODYFILE"
+		cmd = sig_prefix + curl_base('POST', endpoint, public_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 	} else {
 		return false
 	}
 
 	send_body := if meth == 'POST' { body } else { '' }
-	r := curl_capture(cmd, send_body)
+	r := curl_capture_cfg(cmd, send_body, sudo_cfg)
 	exit_on_payment_rate_error(r)
 	if r.status >= 200 && r.status < 300 {
 		println('${green}Operation completed successfully${reset}')
@@ -655,6 +679,51 @@ fn extract_json_bare(json string, key string) string {
 	return if v == 'null' { '' } else { v.trim('"') }
 }
 
+// Strict browser-launch URL check: http(s) scheme, non-empty host, no
+// userinfo, and no whitespace or control bytes anywhere.
+fn is_safe_browser_url(url string) bool {
+	for c in url.bytes() {
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	rest := if url.starts_with('https://') {
+		url[8..]
+	} else if url.starts_with('http://') {
+		url[7..]
+	} else {
+		return false
+	}
+	mut end := rest.len
+	for i, c in rest.bytes() {
+		if c == `/` || c == `?` || c == `#` {
+			end = i
+			break
+		}
+	}
+	authority := rest[..end]
+	if authority.contains('@') {
+		return false
+	}
+	colon := authority.last_index(':') or { -1 }
+	host := if colon >= 0 { authority[..colon] } else { authority }
+	return host.len > 0
+}
+
+// Launch opener with url as a lone argv element (no shell). Returns true
+// when the opener was found and exited 0.
+fn open_browser_argv(opener string, url string) bool {
+	exe := os.find_abs_path_of_executable(opener) or { return false }
+	mut p := os.new_process(exe)
+	p.set_args([url])
+	p.set_redirect_stdio()
+	p.run()
+	p.wait()
+	code := p.code
+	p.close()
+	return code == 0
+}
+
 // Display per CLI_SPEC.md "`un key` output": the API returns no public key, so
 // we print ours; expiry derives from valid_through (ms since epoch).
 fn cmd_key(buy_credit bool, api_key string) {
@@ -663,12 +732,15 @@ fn cmd_key(buy_credit bool, api_key string) {
 
 	// --buy-credit: open our portal's buy credit page
 	if buy_credit {
-		url := '${portal_base}/buy-credit?key=${pub_key}'
+		url := '${portal_base}/buy-credit?key=${pct_encode(pub_key)}'
+		if !is_safe_browser_url(url) {
+			eprintln('${red}Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)${reset}')
+			exit(1)
+		}
 		println('Opening buy credit page in browser...')
 		println("If browser doesn't open, visit: ${url}")
-		quoted_url := shell_quote(url)
-		if os.execute('xdg-open ${quoted_url} >/dev/null 2>&1').exit_code != 0 {
-			os.execute('open ${quoted_url} >/dev/null 2>&1')
+		if !open_browser_argv('xdg-open', url) {
+			open_browser_argv('open', url)
 		}
 		return
 	}
@@ -1670,7 +1742,7 @@ fn cmd_logs(source string, lines int, since string, grep string, follow bool, ap
 }
 
 fn cmd_health() {
-	cmd := 'curl -s --max-time 120 -X GET ' + shell_quote(api_base + '/health')
+	cmd := 'curl -s --connect-timeout 30 --max-time 120 -X GET ' + shell_quote(api_base + '/health')
 	result := os.execute(cmd)
 	if result.output.contains('"status":"healthy"') || result.output.contains('"ok":true') {
 		println('${green}API is healthy${reset}')

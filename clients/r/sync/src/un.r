@@ -780,25 +780,6 @@ run_async <- function(filepath, env = NULL, network = "zerotrust",
                          public_key = public_key, secret_key = secret_key))
 }
 
-#' Get Container Image Information
-#'
-#' Retrieves information about the execution environment image.
-#'
-#' @param public_key API public key (optional)
-#' @param secret_key API secret key (optional)
-#' @return A list containing image version and installed packages
-#' @export
-#' @examples
-#' \dontrun{
-#' info <- image()
-#' cat("Image version:", info$version)
-#' }
-image <- function(public_key = NULL, secret_key = NULL) {
-    creds <- get_credentials(public_key, secret_key)
-    result <- api_request("/image", creds$public_key, creds$secret_key)
-    return(result)
-}
-
 #' List Supported Languages
 #'
 #' Retrieves the list of supported programming languages.
@@ -1472,7 +1453,7 @@ image_set_visibility <- function(image_id, visibility, public_key = NULL, secret
 #' @export
 image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/access"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", image_id, "/grant"), creds$public_key, creds$secret_key,
                 method = "POST", data = list(trusted_api_key = trusted_api_key))
     return(TRUE)
 }
@@ -1487,8 +1468,8 @@ image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, sec
 #' @export
 image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/access/", trusted_api_key), creds$public_key, creds$secret_key,
-                method = "DELETE")
+    api_request(paste0("/images/", image_id, "/revoke"), creds$public_key, creds$secret_key,
+                method = "POST", data = list(trusted_api_key = trusted_api_key))
     return(TRUE)
 }
 
@@ -1501,7 +1482,7 @@ image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, se
 #' @export
 image_list_trusted <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/images/", image_id, "/access"), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/images/", image_id, "/trusted"), creds$public_key, creds$secret_key)
     return(result$trusted_keys %||% list())
 }
 
@@ -2018,11 +1999,6 @@ if (requireNamespace("R6", quietly = TRUE)) {
                 run_async(filepath, env, network, self$public_key, self$secret_key)
             },
 
-            #' @description Get image information
-            image = function() {
-                image(self$public_key, self$secret_key)
-            },
-
             #' @description List supported languages
             languages = function() {
                 languages(self$public_key, self$secret_key)
@@ -2327,14 +2303,13 @@ cmd_session <- function(args) {
 #'
 #' Returns the path to the languages cache file.
 #'
-#' @return Path to ~/.unsandbox/languages.json
+#' @return Path to ~/.unsandbox/languages.json, or NULL when HOME is unset or
+#'   empty (no cache then: never fall back to "." or a shared directory)
 #' @keywords internal
 get_languages_cache_path <- function() {
-    home <- Sys.getenv("HOME")
-    if (home == "") {
-        home <- "."
-    }
-    return(file.path(home, ".unsandbox", "languages.json"))
+    dir <- unsandbox_home_dir()
+    if (is.null(dir)) return(NULL)
+    return(file.path(dir, "languages.json"))
 }
 
 #' Load Languages Cache
@@ -2346,7 +2321,11 @@ get_languages_cache_path <- function() {
 load_languages_cache <- function() {
     cache_path <- get_languages_cache_path()
 
-    if (!file.exists(cache_path)) {
+    if (is.null(cache_path) || !file.exists(cache_path)) {
+        return(NULL)
+    }
+    # Refuse symlinks (base R has no O_NOFOLLOW) and anything but a regular file
+    if (nzchar(Sys.readlink(cache_path)) || isTRUE(file.info(cache_path)$isdir)) {
         return(NULL)
     }
 
@@ -2374,18 +2353,21 @@ load_languages_cache <- function() {
 #' @keywords internal
 save_languages_cache <- function(languages) {
     cache_path <- get_languages_cache_path()
+    if (is.null(cache_path)) return(invisible(NULL))
     cache_dir <- dirname(cache_path)
 
-    # Ensure directory exists
+    # Ensure our private (0700) directory exists
     if (!dir.exists(cache_dir)) {
-        dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+        dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+        Sys.chmod(cache_dir, "0700", use_umask = FALSE)
     }
 
     timestamp <- as.integer(Sys.time())
     data <- list(languages = languages, timestamp = timestamp)
 
+    # Atomic 0600 temp + rename; refuses a symlink at cache_path
     tryCatch({
-        writeLines(toJSON(data, auto_unbox = TRUE), cache_path)
+        write_private_atomic(cache_path, paste0(toJSON(data, auto_unbox = TRUE), "\n"))
     }, error = function(e) {
         # Ignore write errors
     })
@@ -2596,6 +2578,19 @@ cmd_key_rotate <- function(args) {
     invisible(NULL)
 }
 
+# Strict browser-launch check: http(s) scheme, non-empty host, no userinfo,
+# and no whitespace or control characters anywhere in the URL.
+is_safe_browser_url <- function(url) {
+    if (!is.character(url) || length(url) != 1 || is.na(url)) return(FALSE)
+    if (grepl("[[:cntrl:][:space:]]", url) || grepl("\x7f", url, useBytes = TRUE)) return(FALSE)
+    m <- regmatches(url, regexec("^[Hh][Tt][Tt][Pp][Ss]?://([^/?#]*)", url))[[1]]
+    if (length(m) < 2) return(FALSE)
+    authority <- m[2]
+    if (grepl("@", authority, fixed = TRUE)) return(FALSE)
+    host <- sub(":[0-9]*$", "", authority)
+    nzchar(host)
+}
+
 cmd_key <- function(args) {
     if (!is.null(args$rotate) && args$rotate) {
         return(invisible(cmd_key_rotate(args)))
@@ -2606,15 +2601,21 @@ cmd_key <- function(args) {
 
     # --buy-credit: open our portal's buy credit page
     if (!is.null(args$buy_credit) && args$buy_credit) {
-        buy_credit_url <- paste0(PORTAL_BASE, "/buy-credit?key=", public_key)
+        buy_credit_url <- paste0(PORTAL_BASE, "/buy-credit?key=",
+                                 URLencode(as.character(public_key %||% ""), reserved = TRUE))
+        if (!is_safe_browser_url(buy_credit_url)) {
+            cat(sprintf("%sError: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
         cat("Opening buy credit page in browser...\n")
         cat(sprintf("If browser doesn't open, visit: %s\n", buy_credit_url))
         # system2() pastes args into a /bin/sh command line unquoted, so the
         # URL (built from UNSANDBOX_PORTAL_URL + key) always goes through
-        # shQuote(); quotes, ;, $(...) stay inert. Windows: shell.exec(), no
-        # cmd.exe parsing.
+        # shQuote(); quotes, ;, $(...) stay inert. Windows: rundll32's
+        # url.dll FileProtocolHandler (no ShellExecute verb/file guessing).
         if (.Platform$OS.type == "windows") {
-            try(shell.exec(buy_credit_url), silent = TRUE)
+            try(suppressWarnings(system2("rundll32", args = c("url.dll,FileProtocolHandler", buy_credit_url),
+                                         stdout = FALSE, stderr = FALSE, wait = FALSE)), silent = TRUE)
         } else {
             rc <- suppressWarnings(system2("xdg-open", args = shQuote(buy_credit_url),
                                            stdout = FALSE, stderr = FALSE))

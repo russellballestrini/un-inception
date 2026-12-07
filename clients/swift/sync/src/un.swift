@@ -43,8 +43,6 @@ Library Usage:
     // Key validation
     let validation = try validateKeys()
 
-    // Image generation
-    let result = try image(prompt: "A sunset over mountains")
 
 Authentication Priority (4-tier):
     1. Function arguments (publicKey, secretKey)
@@ -1792,31 +1790,6 @@ func validateKeys(publicKey: String? = nil, secretKey: String? = nil) throws -> 
     return result ?? [:]
 }
 
-// MARK: - Image Generation (AI)
-
-/// Generate images from text prompt using AI
-func image(
-    prompt: String,
-    model: String? = nil,
-    size: String = "1024x1024",
-    quality: String = "standard",
-    n: Int = 1,
-    publicKey: String? = nil,
-    secretKey: String? = nil
-) throws -> [String: Any] {
-    let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    var payload: [String: Any] = [
-        "prompt": prompt,
-        "size": size,
-        "quality": quality,
-        "n": n
-    ]
-    if let model = model {
-        payload["model"] = model
-    }
-    return try makeRequest(method: "POST", path: "/image", publicKey: pk, secretKey: sk, data: payload)
-}
-
 // MARK: - CLI Implementation
 
 /// Parse a .env file into a dictionary
@@ -3280,9 +3253,38 @@ func handleKeyRotate(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     }
 }
 
+/// Strict browser-launch check: http(s) scheme, non-empty host, no userinfo,
+/// and no whitespace or control characters anywhere in the URL.
+func isSafeBrowserURL(_ url: String) -> Bool {
+    for scalar in url.unicodeScalars where scalar.value <= 0x20 || scalar.value == 0x7f {
+        return false
+    }
+    let rest: Substring
+    if url.hasPrefix("https://") {
+        rest = url.dropFirst(8)
+    } else if url.hasPrefix("http://") {
+        rest = url.dropFirst(7)
+    } else {
+        return false
+    }
+    let authority = rest.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
+    if authority.contains("@") { return false }
+    let host: Substring
+    if let colon = authority.lastIndex(of: ":") {
+        host = authority[authority.startIndex..<colon]
+    } else {
+        host = authority
+    }
+    return !host.isEmpty
+}
+
 /// un key --buy-credit: open our portal's buy credit page.
 func handleKeyBuyCredit(_ pk: String) {
-    let url = "\(PORTAL_BASE)/buy-credit?key=\(pk)"
+    let url = "\(PORTAL_BASE)/buy-credit?key=\(paasQueryEncode(pk))"
+    guard isSafeBrowserURL(url) else {
+        fputs("Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)\n", stderr)
+        exit(1)
+    }
     print("Opening buy credit page in browser...")
     print("If browser doesn't open, visit: \(url)")
     let proc = Process()

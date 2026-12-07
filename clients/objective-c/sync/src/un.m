@@ -1252,23 +1252,6 @@ NSString* UNDetectLanguage(NSString* filename) {
 - (NSArray*)listJobs;
 
 /**
- * Generate images from text prompt.
- *
- * @param prompt Text description of the image to generate
- * @return Dictionary with images array, created_at
- */
-- (NSDictionary*)image:(NSString*)prompt;
-
-/**
- * Generate images with options.
- *
- * @param prompt Text prompt
- * @param options Dictionary with optional keys: model, size, quality, n
- * @return Dictionary with images array
- */
-- (NSDictionary*)image:(NSString*)prompt options:(NSDictionary*)options;
-
-/**
  * Get list of supported programming languages.
  * Results are cached in ~/.unsandbox/languages.json for 1 hour.
  *
@@ -1533,23 +1516,6 @@ NSString* UNDetectLanguage(NSString* filename) {
     return [NSArray array];
 }
 
-- (NSDictionary*)image:(NSString*)prompt {
-    return [self image:prompt options:nil];
-}
-
-- (NSDictionary*)image:(NSString*)prompt options:(NSDictionary*)options {
-    NSMutableDictionary* payload = [NSMutableDictionary dictionaryWithDictionary:[NSDictionary dictionaryWithObjectsAndKeys:
-        prompt, @"prompt",
-        [options objectForKey:@"size"] ?: @"1024x1024", @"size",
-        [options objectForKey:@"quality"] ?: @"standard", @"quality",
-        [options objectForKey:@"n"] ?: [NSNumber numberWithInt:1], @"n",
-        nil]];
-
-    if ([options objectForKey:@"model"]) [payload setObject:[options objectForKey:@"model"] forKey:@"model"];
-
-    return [self apiRequest:@"/image" method:@"POST" data:payload];
-}
-
 - (NSDictionary*)languages {
     // Check cache first
     if (UNIsCacheValid()) {
@@ -1639,14 +1605,6 @@ NSDictionary* UNCancelJob(NSString* jobId) {
 NSArray* UNListJobs(void) {
     UNClient* client = UN_AUTORELEASE([[UNClient alloc] init]);
     return [client listJobs];
-}
-
-/**
- * Generate image (standalone function).
- */
-NSDictionary* UNImage(NSString* prompt, NSDictionary* options) {
-    UNClient* client = UN_AUTORELEASE([[UNClient alloc] init]);
-    return [client image:prompt options:options];
 }
 
 /**
@@ -2689,6 +2647,74 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
     }
 }
 
+/* Strict browser-launch URL check: http(s) scheme, non-empty host, no
+ * userinfo, and no whitespace or control characters anywhere. */
+static BOOL UNIsSafeBrowserUrl(NSString* url) {
+    NSUInteger i, n, hostEnd;
+    NSString* rest;
+    NSString* authority;
+    NSRange colon;
+    unichar c;
+
+    if (url == nil) return NO;
+    n = [url length];
+    for (i = 0; i < n; i++) {
+        c = [url characterAtIndex:i];
+        if (c <= 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)) return NO;
+    }
+    if ([url hasPrefix:@"https://"]) {
+        rest = [url substringFromIndex:8];
+    } else if ([url hasPrefix:@"http://"]) {
+        rest = [url substringFromIndex:7];
+    } else {
+        return NO;
+    }
+    hostEnd = [rest rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]].location;
+    authority = (hostEnd == NSNotFound) ? rest : [rest substringToIndex:hostEnd];
+    if ([authority rangeOfString:@"@"].location != NSNotFound) return NO;
+    colon = [authority rangeOfString:@":" options:NSBackwardsSearch];
+    if (colon.location != NSNotFound) authority = [authority substringToIndex:colon.location];
+    return [authority length] > 0;
+}
+
+/* Percent-encode everything outside RFC 3986 unreserved characters. */
+static NSString* UNPctEncodeComponent(NSString* v) {
+    NSCharacterSet* ok;
+    NSString* enc;
+
+    ok = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"];
+    enc = [v stringByAddingPercentEncodingWithAllowedCharacters:ok];
+    return enc ? enc : @"";
+}
+
+/* Launch our system browser with url as a lone argv element (no shell). */
+static BOOL UNOpenBrowser(NSString* url) {
+    NSTask* task;
+    NSArray* argv;
+    BOOL ok;
+
+    if (!UNIsSafeBrowserUrl(url)) return NO;
+#ifdef __APPLE__
+    argv = [NSArray arrayWithObjects:@"open", url, nil];
+#else
+    argv = [NSArray arrayWithObjects:@"xdg-open", url, nil];
+#endif
+    ok = NO;
+    task = UN_AUTORELEASE([[NSTask alloc] init]);
+    [task setLaunchPath:@"/usr/bin/env"];
+    [task setArguments:argv];
+    [task setStandardOutput:[NSFileHandle fileHandleWithNullDevice]];
+    [task setStandardError:[NSFileHandle fileHandleWithNullDevice]];
+    @try {
+        [task launch];
+        ok = YES;
+    } @catch (NSException* e) {
+        ok = NO;
+    }
+    return ok;
+}
+
 /** String or integer field of a /keys/validate response, as a string; nil otherwise. */
 static NSString* UNKeyField(NSDictionary* result, NSString* k) {
     id v = [result objectForKey:k];
@@ -2723,17 +2749,15 @@ void cmdKey(NSArray* args) {
     }
     if (buyCredit) {
         // Open our portal's buy credit page (CLI_SPEC.md "un key --buy-credit").
-        NSString* url = [NSString stringWithFormat:@"%@/buy-credit?key=%@", UN_PORTAL_BASE, publicKey];
+        NSString* url = [NSString stringWithFormat:@"%@/buy-credit?key=%@", UN_PORTAL_BASE, UNPctEncodeComponent(publicKey)];
+        if (!UNIsSafeBrowserUrl(url)) {
+            fprintf(stderr, "%sError: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)%s\n",
+                    [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
         printf("Opening buy credit page in browser...\n");
         printf("If browser doesn't open, visit: %s\n", [url UTF8String]);
-        if ([url rangeOfString:@"'"].location == NSNotFound) {
-#ifdef __APPLE__
-            NSString* cmd = [NSString stringWithFormat:@"open '%@' >/dev/null 2>&1", url];
-#else
-            NSString* cmd = [NSString stringWithFormat:@"xdg-open '%@' >/dev/null 2>&1", url];
-#endif
-            if (system([cmd UTF8String]) != 0) { /* ignore */ }
-        }
+        UNOpenBrowser(url);
         return;
     }
 

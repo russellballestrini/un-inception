@@ -850,25 +850,49 @@ fun cmdImage(args: Args) {
     exitProcess(1)
 }
 
+/** Strict browser-launch check: http(s) scheme, non-empty host, no userinfo,
+ *  and no whitespace or control characters anywhere in the URL. */
+fun isSafeBrowserUrl(url: String): Boolean {
+    if (url.any { it.code <= 0x20 || it.code == 0x7f }) return false
+    val rest = when {
+        url.startsWith("https://") -> url.substring(8)
+        url.startsWith("http://") -> url.substring(7)
+        else -> return false
+    }
+    val end = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+    val authority = rest.substring(0, end)
+    if (authority.contains('@')) return false
+    val colon = authority.lastIndexOf(':')
+    val host = if (colon >= 0) authority.substring(0, colon) else authority
+    return host.isNotEmpty()
+}
+
 fun cmdKey(args: Args) {
     val (publicKeyOpt, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
     val publicKey = publicKeyOpt ?: ""
 
     if (args.keyBuyCredit) {
-        val buyCreditUrl = "$PORTAL_BASE/buy-credit?key=$publicKey"
+        val encodedKey = java.net.URLEncoder.encode(publicKey, "UTF-8").replace("+", "%20")
+        val buyCreditUrl = "$PORTAL_BASE/buy-credit?key=$encodedKey"
+        if (!isSafeBrowserUrl(buyCreditUrl)) {
+            System.err.println("${RED}Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)${RESET}")
+            exitProcess(1)
+        }
         println("Opening buy credit page in browser...")
         println("If browser doesn't open, visit: $buyCreditUrl")
 
-        // Try to open browser using common commands
+        // Open the browser with the URL as a lone argv element (no shell).
+        // "start" is a cmd.exe builtin, not an executable, so Windows uses
+        // url.dll's FileProtocolHandler via rundll32 instead.
         val osName = System.getProperty("os.name").lowercase()
-        val openCmd = when {
-            osName.contains("mac") || osName.contains("darwin") -> "open"
-            osName.contains("win") -> "start"
-            else -> "xdg-open"
+        val openArgv = when {
+            osName.contains("mac") || osName.contains("darwin") -> arrayOf("open", buyCreditUrl)
+            osName.contains("win") -> arrayOf("rundll32", "url.dll,FileProtocolHandler", buyCreditUrl)
+            else -> arrayOf("xdg-open", buyCreditUrl)
         }
 
         try {
-            Runtime.getRuntime().exec(arrayOf(openCmd, buyCreditUrl))
+            Runtime.getRuntime().exec(openArgv)
         } catch (e: Exception) {
             // no browser: the URL above is enough
         }
