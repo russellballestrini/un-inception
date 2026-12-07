@@ -774,38 +774,6 @@ let apiRequestText (endpoint: string) (method: string) (body: string) (publicKey
         exitOnCreditOrRateError statusCode errorMsg retryAfter
         failwithf "HTTP error - %s" errorMsg
 
-let getLanguagesCachePath () =
-    let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-    Path.Combine(home, ".unsandbox", "languages.json")
-
-let loadLanguagesCache () =
-    let cachePath = getLanguagesCachePath ()
-    if File.Exists(cachePath) then
-        try
-            let content = File.ReadAllText(cachePath)
-            let timestamp = extractJsonValue content "timestamp"
-            match timestamp with
-            | Some ts ->
-                let cacheTime = int64 ts
-                let now = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-                if now - cacheTime < int64 languagesCacheTtl then
-                    Some content
-                else
-                    None
-            | None -> None
-        with _ -> None
-    else
-        None
-
-let saveLanguagesCache (languages: string) =
-    let cachePath = getLanguagesCachePath ()
-    let cacheDir = Path.GetDirectoryName(cachePath)
-    if not (Directory.Exists(cacheDir)) then
-        Directory.CreateDirectory(cacheDir) |> ignore
-    let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-    let cacheContent = sprintf "{\"languages\":%s,\"timestamp\":%d}" languages timestamp
-    File.WriteAllText(cachePath, cacheContent)
-
 let readEnvFile (path: string) =
     if not (File.Exists(path)) then
         failwithf "Env file not found: %s" path
@@ -1283,6 +1251,52 @@ let writePrivateFile (path: string) (content: string) =
     with _ ->
         (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
         reraise ()
+
+// Home directory: $HOME, then the platform profile folder; None when neither is set.
+let getHomeDir () =
+    let envHome = Environment.GetEnvironmentVariable("HOME")
+    if not (String.IsNullOrEmpty(envHome)) then Some envHome
+    else
+        let profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        if String.IsNullOrEmpty(profile) then None else Some profile
+
+// None when there is no home directory: our cache is then skipped entirely.
+let getLanguagesCachePath () =
+    getHomeDir () |> Option.map (fun home -> Path.Combine(home, ".unsandbox", "languages.json"))
+
+let loadLanguagesCache () =
+    match getLanguagesCachePath () with
+    | Some cachePath when not (isSymlink cachePath) && File.Exists(cachePath) ->
+        try
+            let content = File.ReadAllText(cachePath)
+            let timestamp = extractJsonValue content "timestamp"
+            match timestamp with
+            | Some ts ->
+                let cacheTime = int64 ts
+                let now = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                if now - cacheTime < int64 languagesCacheTtl then
+                    Some content
+                else
+                    None
+            | None -> None
+        with _ -> None
+    | _ -> None
+
+// Best effort: atomic 0600 write (symlinks refused); failures stay silent.
+let saveLanguagesCache (languages: string) =
+    match getLanguagesCachePath () with
+    | Some cachePath ->
+        try
+            let cacheDir = Path.GetDirectoryName(cachePath)
+            if isSymlink cacheDir then raise (IOException(sprintf "refusing symlinked directory: %s" cacheDir))
+            if not (Directory.Exists(cacheDir)) then
+                Directory.CreateDirectory(cacheDir) |> ignore
+                if isUnixLike () then chmod(cacheDir, Convert.ToUInt32("700", 8)) |> ignore
+            let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            let cacheContent = sprintf "{\"languages\":%s,\"timestamp\":%d}" languages timestamp
+            writePrivateFile cachePath cacheContent
+        with _ -> ()
+    | None -> ()
 
 // Replace the secret on the line whose first field is publicKey. Every other
 // line, field, comment and the order stay as they are. Atomic 0600 write (writePrivateFile).
@@ -1977,7 +1991,9 @@ let cmdService (args: Args) =
             let bootstrapText = bootstrap.ToString()
             if args.ServiceDumpFile.IsSome then
                 try
-                    File.WriteAllText(args.ServiceDumpFile.Value, bootstrapText)
+                    writePrivateFile args.ServiceDumpFile.Value bootstrapText
+                    // bootstrap scripts are meant to be run: owner-only rwx (0700)
+                    if isUnixLike () then chmod(args.ServiceDumpFile.Value, Convert.ToUInt32("700", 8)) |> ignore
                     printfn "Bootstrap saved to %s" args.ServiceDumpFile.Value
                 with ex ->
                     eprintfn "%sError: Could not write to %s: %s%s" red args.ServiceDumpFile.Value ex.Message reset
