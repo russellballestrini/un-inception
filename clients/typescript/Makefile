@@ -10,6 +10,10 @@ RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
+# Type checker: pinned typescript + @types/node via npx (fails loudly if unavailable)
+TSC := npx --yes -p typescript@5 -p @types/node tsc
+TSC_FLAGS := --skipLibCheck --target es2022 --module nodenext --moduleResolution nodenext --types node
+
 .DEFAULT_GOAL := help
 
 help:
@@ -28,20 +32,17 @@ build:
 		cd $(SYNC_DIR) && npx tsc && echo "$(GREEN)✓$(NC) Sync SDK compiled"; \
 	else echo "$(YELLOW)⊘$(NC) No tsconfig.json found"; fi
 
-test: test-cli test-library test-integration test-functional
-	@echo "$(GREEN)✓ TypeScript Client: All 4 test modes complete$(NC)"
+test: test-cli test-library test-os test-key test-integration test-functional
+	@echo "$(GREEN)✓ TypeScript Client: All test modes complete$(NC)"
 
 test-cli:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing TypeScript CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.ts" ]; then \
-		npx tsc --noEmit "$(ROOT_DIR)/un.ts" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Type check passed (un.ts)" || echo "  $(YELLOW)⊘$(NC) CLI: Type errors or tsc not installed"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/un.ts" ]; then \
-		npx tsc --noEmit "$(SYNC_DIR)/src/un.ts" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK type check passed"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.ts" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.ts not found"; exit 1; fi
+	@$(TSC) --noEmit $(TSC_FLAGS) "$(SYNC_DIR)/src/un.ts" || { echo "  $(RED)✗$(NC) CLI: Type check failed (un.ts)"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Sync SDK type check passed"
 
 test-library:
 	@echo ""
@@ -49,8 +50,9 @@ test-library:
 	@echo "LIBRARY MODE: Testing TypeScript imports"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@if [ -f "$(SYNC_DIR)/package.json" ]; then \
-		cd $(SYNC_DIR) && npm test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Run npm install first"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No package.json"; fi
+		cd $(SYNC_DIR) && npm test || { echo "  $(RED)✗$(NC) Library: npm test failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Library: tests passed"; \
+	else echo "  $(YELLOW)SKIP$(NC) Library: no package.json / test suite in $(SYNC_DIR)"; fi
 
 test-integration:
 	@echo ""

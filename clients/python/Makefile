@@ -102,18 +102,20 @@ test-cli: $(VENV)/.deps-installed
 	@echo "CLI MODE: Testing Python CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
+	@set -e; \
+	for f in "$(SYNC_DIR)/src/un.py" "$(ASYNC_DIR)/src/un_async.py"; do \
+		if [ ! -f "$$f" ]; then echo "  $(RED)✗$(NC) CLI: $$f not found"; exit 1; fi; \
+		$(PYTHON) -m py_compile "$$f" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $$f"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($$f)"; \
+	done
 	@if [ -f "$(ROOT_DIR)/un.py" ]; then \
-		$(PYTHON) -m py_compile "$(ROOT_DIR)/un.py" && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.py)"; \
-		$(PYTHON) "$(ROOT_DIR)/un.py" --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (may need API)"; \
-	else \
-		echo "  $(YELLOW)⊘$(NC) Root un.py not found"; \
+		$(PYTHON) -m py_compile "$(ROOT_DIR)/un.py" || { echo "  $(RED)✗$(NC) CLI: Syntax error in root un.py"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid (root un.py)"; \
 	fi
-	@if [ -f "$(SYNC_DIR)/src/unsandbox/__main__.py" ]; then \
-		$(PYTHON) -m py_compile "$(SYNC_DIR)/src/unsandbox/__main__.py" && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid"; \
-	fi
-	@if [ -f "$(ASYNC_DIR)/src/un_async/__main__.py" ]; then \
-		$(PYTHON) -m py_compile "$(ASYNC_DIR)/src/un_async/__main__.py" && echo "  $(GREEN)✓$(NC) CLI: Async SDK syntax valid"; \
-	fi
+	@$(PYTHON) "$(SYNC_DIR)/src/un.py" --help > /dev/null || { echo "  $(RED)✗$(NC) CLI: sync --help failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: sync --help works"
+	@$(PYTHON) "$(ASYNC_DIR)/src/un_async.py" --help > /dev/null || { echo "  $(RED)✗$(NC) CLI: async --help failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: async --help works"
 
 # ============================================================================
 # TEST: Library Mode
@@ -125,20 +127,18 @@ test-library: $(VENV)/.deps-installed
 	@echo "LIBRARY MODE: Testing Python imports"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@if [ -d "$(SYNC_DIR)/src/unsandbox" ]; then \
-		cd $(SYNC_DIR) && PYTHONPATH=src ../$(PYTHON) -c "from unsandbox import UnsandboxClient; print('  ✓ Library: Sync UnsandboxClient importable')" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Sync import failed"; \
-	fi
-	@if [ -d "$(ASYNC_DIR)/src/un_async" ]; then \
-		cd $(ASYNC_DIR) && PYTHONPATH=src ../$(PYTHON) -c "from un_async import AsyncUnsandboxClient; print('  ✓ Library: Async AsyncUnsandboxClient importable')" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Async import failed"; \
-	fi
+	@cd $(SYNC_DIR)/src && ../../$(PYTHON) -c "import un; assert callable(un.execute_code)" || { echo "  $(RED)✗$(NC) Library: Sync import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Sync un importable"
+	@cd $(ASYNC_DIR)/src && ../../$(PYTHON) -c "import un_async" || { echo "  $(RED)✗$(NC) Library: Async import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Async un_async importable"
 	@echo ""
 	@echo "Running unit tests..."
-	@if [ -d "$(SYNC_DIR)/tests" ]; then \
-		cd $(SYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/ -q --tb=short 2>&1 && echo "  $(GREEN)✓$(NC) Sync SDK tests passed" || echo "  $(RED)✗$(NC) Sync tests failed"; \
-	fi
-	@if [ -d "$(ASYNC_DIR)/tests" ]; then \
-		cd $(ASYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/ -q --tb=short 2>&1 && echo "  $(GREEN)✓$(NC) Async SDK tests passed" || echo "  $(RED)✗$(NC) Async tests failed"; \
-	fi
+	@cd $(SYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/ -q --tb=short || { echo "  $(RED)✗$(NC) Sync SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Sync SDK tests passed"
+	@cd $(ASYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/ -q --tb=short || { echo "  $(RED)✗$(NC) Async SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Async SDK tests passed"
+	@$(PYTEST) tests/test_audit_fixes.py -q --tb=short || { echo "  $(RED)✗$(NC) Audit regression tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Audit regression tests passed"
 
 # ============================================================================
 # TEST: un key output + --buy-credit (offline, mock API; ticket #155)
@@ -163,7 +163,7 @@ test-integration: $(VENV)/.deps-installed
 		echo "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY"; \
 	else \
 		echo "  Testing API authentication..."; \
-		$(PYTHON) -c "import sys; sys.path.insert(0, '$(SYNC_DIR)/src'); from unsandbox import UnsandboxClient; c = UnsandboxClient(); r = c.execute('python', 'print(42)'); print('  ✓ Integration: API auth works') if r else print('  ✗ Integration: API auth failed')" 2>/dev/null || echo "  $(RED)✗$(NC) Integration: SDK error"; \
+		$(PYTHON) -c "import sys; sys.path.insert(0, '$(SYNC_DIR)/src'); import un; r = un.execute_code('python', 'print(42)'); assert '42' in (r.get('stdout') or ''), r; print('  ✓ Integration: API auth works')" || { echo "  $(RED)✗$(NC) Integration: API call failed"; exit 1; }; \
 	fi
 
 # ============================================================================
@@ -180,7 +180,8 @@ test-functional: $(VENV)/.deps-installed
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else \
 		echo "  Running functional tests..."; \
-		cd $(SYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/test_functional.py -v 2>&1 && echo "  $(GREEN)✓$(NC) Functional: Sync SDK verified" || echo "  $(RED)✗$(NC) Functional: Sync verification failed"; \
+		cd $(SYNC_DIR) && PYTHONPATH=src ../$(PYTEST) tests/test_functional.py -v || { echo "  $(RED)✗$(NC) Functional: Sync verification failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Functional: Sync SDK verified"; \
 	fi
 
 # ============================================================================

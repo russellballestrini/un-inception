@@ -27,6 +27,9 @@ ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 ASYNC_DIR := async
 
+# phpunit: project-local (composer install) first, then PATH; fail loudly if neither.
+PHPUNIT_CMD := sh -c 'if [ -x ./vendor/bin/phpunit ]; then exec ./vendor/bin/phpunit "$$@"; elif command -v phpunit >/dev/null 2>&1; then exec phpunit "$$@"; else echo "phpunit not found (run: composer install)" >&2; exit 1; fi' phpunit
+
 # Colors
 GREEN := \033[32m
 RED := \033[31m
@@ -94,19 +97,14 @@ test-cli:
 	@echo "CLI MODE: Testing PHP CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test root-level un.php if it exists
+	@for f in "$(SYNC_DIR)/src/un.php" "$(ASYNC_DIR)/src/UnsandboxAsync.php"; do \
+		if [ ! -f "$$f" ]; then echo "  $(RED)✗$(NC) CLI: $$f not found"; exit 1; fi; \
+		php -l "$$f" > /dev/null || { echo "  $(RED)✗$(NC) CLI: Syntax error in $$f"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($$f)"; \
+	done
 	@if [ -f "$(ROOT_DIR)/un.php" ]; then \
-		php -l "$(ROOT_DIR)/un.php" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.php)" || echo "  $(RED)✗$(NC) CLI: Syntax error in un.php"; \
-	fi
-	@# Test sync SDK syntax
-	@if [ -f "$(SYNC_DIR)/src/Unsandbox.php" ]; then \
-		php -l "$(SYNC_DIR)/src/Unsandbox.php" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync SDK syntax error"; \
-	elif [ -f "$(SYNC_DIR)/src/un.php" ]; then \
-		php -l "$(SYNC_DIR)/src/un.php" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync SDK syntax error"; \
-	fi
-	@# Test async SDK syntax
-	@if [ -f "$(ASYNC_DIR)/src/Unsandbox.php" ]; then \
-		php -l "$(ASYNC_DIR)/src/Unsandbox.php" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Async SDK syntax valid" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet implemented"; \
+		php -l "$(ROOT_DIR)/un.php" > /dev/null || { echo "  $(RED)✗$(NC) CLI: Syntax error in root un.php"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid (root un.php)"; \
 	fi
 
 # ============================================================================
@@ -119,25 +117,14 @@ test-library:
 	@echo "LIBRARY MODE: Testing PHP imports"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test sync SDK import
-	@if [ -f "$(SYNC_DIR)/src/Unsandbox.php" ]; then \
-		php -r "require '$(SYNC_DIR)/src/Unsandbox.php'; echo '  ✓ Library: Sync SDK importable\n';" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Sync import needs dependencies"; \
-	elif [ -f "$(SYNC_DIR)/src/un.php" ]; then \
-		php -r "require '$(SYNC_DIR)/src/un.php'; echo '  ✓ Library: Sync SDK importable\n';" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Sync import needs dependencies"; \
-	fi
-	@# Test async SDK import
-	@if [ -f "$(ASYNC_DIR)/src/Unsandbox.php" ]; then \
-		php -r "require '$(ASYNC_DIR)/src/Unsandbox.php'; echo '  ✓ Library: Async SDK importable\n';" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Async import needs dependencies"; \
-	fi
-	@# Run phpunit tests
+	@php -r "require '$(SYNC_DIR)/src/un.php'; if (!class_exists('Unsandbox\\Unsandbox')) { fwrite(STDERR, \"class Unsandbox\\\\Unsandbox missing\\n\"); exit(1); }" || { echo "  $(RED)✗$(NC) Library: Sync import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Sync SDK importable"
+	@php -r "require '$(ASYNC_DIR)/src/UnsandboxAsync.php'; if (!class_exists('Unsandbox\\UnsandboxAsync', false)) { fwrite(STDERR, \"class Unsandbox\\\\UnsandboxAsync missing\\n\"); exit(1); }" || { echo "  $(RED)✗$(NC) Library: Async import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Async SDK importable"
 	@echo ""
 	@echo "Running unit tests..."
-	@if [ -d "$(SYNC_DIR)/tests" ] && [ -f "$(SYNC_DIR)/composer.json" ]; then \
-		cd $(SYNC_DIR) && ./vendor/bin/phpunit tests/ 2>/dev/null && echo "  $(GREEN)✓$(NC) Sync SDK tests passed" || echo "  $(YELLOW)⊘$(NC) Sync tests need: composer install"; \
-	fi
-	@if [ -d "$(ASYNC_DIR)/tests" ] && [ -f "$(ASYNC_DIR)/composer.json" ]; then \
-		cd $(ASYNC_DIR) && ./vendor/bin/phpunit tests/ 2>/dev/null && echo "  $(GREEN)✓$(NC) Async SDK tests passed" || echo "  $(YELLOW)⊘$(NC) Async tests need: composer install"; \
-	fi
+	@cd $(SYNC_DIR) && $(PHPUNIT_CMD) tests/ || { echo "  $(RED)✗$(NC) Sync SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Sync SDK tests passed"
 
 # ============================================================================
 # TEST: Integration Mode
@@ -171,9 +158,8 @@ test-functional:
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else \
 		echo "  Running functional tests..."; \
-		if [ -f "$(SYNC_DIR)/tests/FunctionalTest.php" ]; then \
-			cd $(SYNC_DIR) && php vendor/bin/phpunit tests/FunctionalTest.php 2>&1 && echo "  $(GREEN)✓$(NC) Functional: All tests passed" || echo "  $(RED)✗$(NC) Functional: Tests failed"; \
-		fi; \
+		(cd $(SYNC_DIR) && $(PHPUNIT_CMD) tests/FunctionalTest.php) || { echo "  $(RED)✗$(NC) Functional: Tests failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Functional: All tests passed"; \
 	fi
 
 # ============================================================================

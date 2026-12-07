@@ -104,6 +104,58 @@ done
 export UNSANDBOX_API_KEY="$API_KEY"
 export UNSANDBOX_API_URL="$API_URL"
 
+# Temp scripts live in a private scratch dir, never inside tests/.
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+# Known-answer vector: HMAC-SHA256("test-sk", "1704067200:POST:/execute:{}")
+HMAC_KEY="test-sk"
+HMAC_MSG="1704067200:POST:/execute:{}"
+HMAC_EXPECTED="9d188aed56e360f4a2f8791bf642e557df1e21c590a2d944c27afdd54dc8457a"
+export HMAC_KEY HMAC_MSG HMAC_EXPECTED
+
+FAILED_SUITES=()
+PASSED_SUITES=()
+SKIPPED_SUITES=()
+
+# want_lang LANG: true if LANG was requested (or no explicit list given)
+want_lang() {
+    [ -z "${LANGUAGES// /}" ] && return 0
+    case " $LANGUAGES " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+# explicit_lang LANG: true only if LANG was explicitly requested
+explicit_lang() {
+    case " $LANGUAGES " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+# run_suite NAME CMD...: run a suite, record PASS/FAIL by its exit code
+run_suite() {
+    local name="$1"; shift
+    local rc=0
+    "$@" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo -e "${GREEN}PASS${RESET}: $name"
+        PASSED_SUITES+=("$name")
+    else
+        echo -e "${RED}FAIL${RESET}: $name (exit $rc)"
+        FAILED_SUITES+=("$name")
+    fi
+}
+
+# missing_tool LANG TOOL: SKIP if not requested, FAIL if explicitly requested
+missing_tool() {
+    if explicit_lang "$1"; then
+        echo -e "${RED}FAIL${RESET}: $1 requested but $2 not found"
+        FAILED_SUITES+=("$1 ($2 missing)")
+    else
+        echo -e "${YELLOW}SKIP${RESET}: $1 ($2 not found)"
+        SKIPPED_SUITES+=("$1")
+    fi
+}
+
 # Print header
 echo -e "${BLUE}"
 echo "=========================================="
@@ -113,169 +165,127 @@ echo -e "${RESET}"
 
 echo "Test Type: $TEST_TYPE"
 if [ -z "$API_KEY" ]; then
-    echo "Integration Tests: ${YELLOW}SKIPPED${RESET} (no API key)"
+    echo -e "Integration Tests: ${YELLOW}SKIPPED${RESET} (no API key)"
 else
-    echo "Integration Tests: ${GREEN}ENABLED${RESET}"
+    echo -e "Integration Tests: ${GREEN}ENABLED${RESET}"
 fi
 echo "API URL: $API_URL"
 echo ""
 
 # Run Python SDK tests
-echo -e "${BLUE}Running Python SDK tests...${RESET}"
-if command -v python3 &> /dev/null; then
-    if [ "$TEST_TYPE" = "all" ] || [ "$TEST_TYPE" = "unit" ]; then
-        python3 "$SCRIPT_DIR/test_sdk_library.py" --languages python 2>&1 || true
+if want_lang python; then
+    echo -e "${BLUE}Running Python SDK tests...${RESET}"
+    if command -v python3 &> /dev/null; then
+        if [ "$TEST_TYPE" = "all" ] || [ "$TEST_TYPE" = "unit" ]; then
+            run_suite "python" python3 "$SCRIPT_DIR/test_sdk_library.py" --languages python
+        fi
+    else
+        missing_tool python python3
     fi
-else
-    echo -e "${YELLOW}⚠ Python 3 not found${RESET}"
 fi
 
 # Run JavaScript SDK tests
-echo -e "${BLUE}Running JavaScript SDK tests...${RESET}"
-if command -v node &> /dev/null; then
-    # Create test script for JavaScript
-    JS_TEST_SCRIPT="$SCRIPT_DIR/test_sdk_library.js"
-    cat > "$JS_TEST_SCRIPT" << 'EOJS'
-#!/usr/bin/env node
+if want_lang javascript; then
+    echo -e "${BLUE}Running JavaScript SDK tests...${RESET}"
+    if command -v node &> /dev/null; then
+        JS_TEST_SCRIPT="$WORK_DIR/test_sdk_library.mjs"
+        cat > "$JS_TEST_SCRIPT" << 'EOJS'
 /**
  * JavaScript SDK library tests
- * Tests verify SDK functions work correctly
+ * Tests verify exported SDK functions work correctly (un.js is an ES module)
  */
+import { pathToFileURL } from 'node:url';
 
-const un = require('../un.js');
-const crypto = require('crypto');
-const fs = require('fs');
+const un = await import(pathToFileURL(process.env.UN_JS_PATH).href);
 
-class TestResults {
-    constructor() {
-        this.passed = 0;
-        this.failed = 0;
-        this.skipped = 0;
-    }
+let passed = 0;
+let failed = 0;
+const pass = (name) => { console.log(`✓ PASS: ${name}`); passed++; };
+const fail = (name, error) => { console.log(`✗ FAIL: ${name} - ${error}`); failed++; };
 
-    pass(name) {
-        console.log(`✓ PASS: ${name}`);
-        this.passed++;
-    }
-
-    fail(name, error) {
-        console.log(`✗ FAIL: ${name} - ${error}`);
-        this.failed++;
-    }
-
-    skip(name, reason) {
-        console.log(`⊘ SKIP: ${name} - ${reason}`);
-        this.skipped++;
-    }
-
-    summary() {
-        console.log(`\n✓ ${this.passed} passed, ✗ ${this.failed} failed, ⊘ ${this.skipped} skipped\n`);
-        return this.failed === 0;
-    }
-}
-
-const results = new TestResults();
-
-// Test 1: HMAC signature generation
+// Test 1: HMAC signature generation (known-answer vector)
 try {
-    const sig = un._signRequest('test-sk', '1704067200', 'POST', '/execute', '{}');
-    if (sig && sig.length === 64 && /^[0-9a-f]+$/.test(sig)) {
-        results.pass('HMAC-SHA256 signature generation');
+    const sig = await un.hmacSign(process.env.HMAC_KEY, process.env.HMAC_MSG);
+    if (sig === process.env.HMAC_EXPECTED) {
+        pass('HMAC-SHA256 signature generation');
     } else {
-        results.fail('HMAC-SHA256 signature generation', `Invalid signature: ${sig}`);
+        fail('HMAC-SHA256 signature generation', `expected ${process.env.HMAC_EXPECTED}, got ${sig}`);
     }
 } catch (e) {
-    results.fail('HMAC-SHA256 signature generation', e.message);
+    fail('HMAC-SHA256 signature generation', e.message);
 }
 
-// Test 2: Client class exists
-try {
-    if (typeof un.Client === 'function') {
-        results.pass('Client class exists');
+// Tests 2-4: core exported functions exist
+for (const fn of ['executeCode', 'executeAsync', 'waitForJob']) {
+    if (typeof un[fn] === 'function') {
+        pass(`${fn} function exported`);
     } else {
-        results.fail('Client class exists', 'Not a function');
+        fail(`${fn} function exported`, `typeof is ${typeof un[fn]}`);
     }
-} catch (e) {
-    results.fail('Client class exists', e.message);
 }
 
-// Test 3: execute function exists
-try {
-    if (typeof un.execute === 'function') {
-        results.pass('execute function exists');
-    } else {
-        results.fail('execute function exists', 'Not a function');
-    }
-} catch (e) {
-    results.fail('execute function exists', e.message);
-}
-
-// Test 4: executeAsync function exists
-try {
-    if (typeof un.executeAsync === 'function') {
-        results.pass('executeAsync function exists');
-    } else {
-        results.fail('executeAsync function exists', 'Not a function');
-    }
-} catch (e) {
-    results.fail('executeAsync function exists', e.message);
-}
-
-// Print summary
-const success = results.summary();
-process.exit(success ? 0 : 1);
+console.log(`\n✓ ${passed} passed, ✗ ${failed} failed\n`);
+process.exit(failed === 0 ? 0 : 1);
 EOJS
-
-    chmod +x "$JS_TEST_SCRIPT" 2>/dev/null || true
-    node "$JS_TEST_SCRIPT" 2>&1 || true
-    rm -f "$JS_TEST_SCRIPT"
-else
-    echo -e "${YELLOW}⚠ Node.js not found${RESET}"
+        export UN_JS_PATH="$PROJECT_ROOT/clients/javascript/sync/src/un.js"
+        run_suite "javascript" node --input-type=module < "$JS_TEST_SCRIPT"
+    else
+        missing_tool javascript node
+    fi
 fi
 
 # Run Go SDK tests
-echo -e "${BLUE}Running Go SDK tests...${RESET}"
-if command -v go &> /dev/null; then
-    GO_TEST_FILE="$SCRIPT_DIR/test_go_sdk.go"
-    cat > "$GO_TEST_FILE" << 'EOGO'
+if want_lang go; then
+    echo -e "${BLUE}Running Go SDK tests...${RESET}"
+    if command -v go &> /dev/null; then
+        GO_TEST_DIR="$WORK_DIR/go_sdk_test"
+        GO_SDK_MOD="github.com/russellballestrini/un-inception/clients/go/sync/src"
+        mkdir -p "$GO_TEST_DIR"
+        cat > "$GO_TEST_DIR/main.go" << 'EOGO'
 package main
 
 import (
     "fmt"
-    "crypto/hmac"
-    "crypto/sha256"
-    "encoding/hex"
+    "os"
+
+    un "github.com/russellballestrini/un-inception/clients/go/sync/src"
 )
 
 func main() {
-    // Test 1: HMAC signature
-    key := []byte("test-sk")
-    message := "1704067200:POST:/execute:{}"
-    h := hmac.New(sha256.New, key)
-    h.Write([]byte(message))
-    sig := hex.EncodeToString(h.Sum(nil))
-
-    if len(sig) == 64 {
-        fmt.Println("✓ PASS: HMAC-SHA256 signature generation")
-    } else {
-        fmt.Printf("✗ FAIL: HMAC-SHA256 signature generation - invalid length %d\n", len(sig))
+    // Test 1: HMAC signature via the real exported SDK function
+    sig := un.HmacSign(os.Getenv("HMAC_KEY"), os.Getenv("HMAC_MSG"))
+    if sig != os.Getenv("HMAC_EXPECTED") {
+        fmt.Printf("✗ FAIL: HMAC-SHA256 signature generation - expected %s, got %s\n", os.Getenv("HMAC_EXPECTED"), sig)
+        os.Exit(1)
     }
+    fmt.Println("✓ PASS: HMAC-SHA256 signature generation")
 }
 EOGO
-
-    go run "$GO_TEST_FILE" 2>&1 || true
-    rm -f "$GO_TEST_FILE"
-else
-    echo -e "${YELLOW}⚠ Go not found${RESET}"
+        printf 'module unsdktest\n\ngo 1.23.6\n\nrequire %s v0.0.0\n\nreplace %s => %s\n' \
+            "$GO_SDK_MOD" "$GO_SDK_MOD" "$PROJECT_ROOT/clients/go/sync/src" > "$GO_TEST_DIR/go.mod"
+        run_suite "go" go -C "$GO_TEST_DIR" run .
+    else
+        missing_tool go go
+    fi
 fi
 
 # Print final summary
 echo ""
 echo -e "${BLUE}=========================================="
 echo "Test run complete"
-echo "==========================================${RESET}"
+echo -e "==========================================${RESET}"
+echo ""
+echo "Passed:  ${#PASSED_SUITES[@]} ${PASSED_SUITES[*]}"
+echo "Skipped: ${#SKIPPED_SUITES[@]} ${SKIPPED_SUITES[*]}"
+echo "Failed:  ${#FAILED_SUITES[@]} ${FAILED_SUITES[*]}"
 echo ""
 echo "To run integration tests with real API calls:"
 echo "  export UNSANDBOX_API_KEY='your-key-here'"
 echo "  $0 --integration"
 echo ""
+
+if [ "${#FAILED_SUITES[@]}" -gt 0 ]; then
+    echo -e "${RED}FAIL: ${#FAILED_SUITES[@]} SDK suite(s) failed${RESET}"
+    exit 1
+fi
+exit 0
