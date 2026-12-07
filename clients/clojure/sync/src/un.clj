@@ -741,9 +741,9 @@
                                              env-vars))
                           "}"))
           artifacts-json (if artifacts ",\"return_artifacts\":true" "")
-          network-json (if network (str ",\"network\":\"" network "\"") "")
+          network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
           vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
-          json (str "{\"language\":\"" language "\",\"code\":\"" (escape-json code) "\""
+          json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
                     env-json artifacts-json network-json vcpu-json (os-json) "}")]
       (let [response (curl-post api-key "/execute" json)
             stdout-val (extract-field "stdout" response)
@@ -758,6 +758,8 @@
             (flush)))
         (System/exit exit-code)))))
 
+(declare write-owner-only)
+
 (defn session-command [action sid shell network vcpu input-files]
   (let [api-key (get-api-key)]
     (case action
@@ -766,10 +768,10 @@
               (curl-delete api-key (str "/sessions/" sid))
               (println (str green "Session terminated: " sid reset)))
       :create (let [sh (or shell "bash")
-                    network-json (if network (str ",\"network\":\"" network "\"") "")
+                    network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
                     vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
                     input-files-json (build-input-files-json input-files)
-                    json (str "{\"shell\":\"" sh "\"" network-json vcpu-json (os-json) input-files-json "}")]
+                    json (str "{\"shell\":\"" (escape-json sh) "\"" network-json vcpu-json (os-json) input-files-json "}")]
                 (println (str yellow "Session created (WebSocket required)" reset))
                 (println (curl-post api-key "/sessions" json))))))
 
@@ -822,8 +824,13 @@
                             (let [script (unescape-json stdout-val)]
                               (if service-type
                                 (do
-                                  (spit service-type script)
-                                  (sh "chmod" "755" service-type)
+                                  (try
+                                    (write-owner-only (java.nio.file.Paths/get service-type (make-array String 0))
+                                                      script "rwx------")
+                                    (catch java.io.IOException e
+                                      (binding [*out* *err*]
+                                        (println (str red "Error: cannot write " service-type ": " (.getMessage e) reset)))
+                                      (System/exit 1)))
                                   (println (str "Bootstrap saved to " service-type)))
                                 (print script)))
                             (do
@@ -836,12 +843,12 @@
                       bootstrap-content-json (if bootstrap-file
                                                (str ",\"bootstrap_content\":\"" (escape-json (slurp bootstrap-file)) "\"")
                                                "")
-                      service-type-json (if service-type (str ",\"service_type\":\"" service-type "\"") "")
-                      network-json (if network (str ",\"network\":\"" network "\"") "")
+                      service-type-json (if service-type (str ",\"service_type\":\"" (escape-json service-type) "\"") "")
+                      network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
                       vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
                       unfreeze-on-demand-json (if (some? unfreeze-on-demand) (str ",\"unfreeze_on_demand\":" (if unfreeze-on-demand "true" "false")) "")
                       input-files-json (build-input-files-json input-files)
-                      json (str "{\"name\":\"" name "\"" ports-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
+                      json (str "{\"name\":\"" (escape-json name) "\"" ports-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
                       response (curl-post api-key "/services" json)
                       service-id (extract-field "id" response)]
                   (println (str green "Service created" reset))
@@ -1010,9 +1017,14 @@
 (defn- write-owner-only
   "Atomic private write: refuse symlinks (dangling ones too), create a random
   CREATE_NEW (O_CREAT|O_EXCL) 0600 temp in path's directory BEFORE writing
-  content, then atomically rename over path. Our temp is removed on any error."
-  [^java.nio.file.Path path ^String content]
-  (let [^java.nio.file.Path path (.toAbsolutePath path)]
+  content, then atomically rename over path. Our temp is removed on any error.
+  Optional perms (e.g. \"rwx------\" for an executable bootstrap) are applied
+  to our temp before our rename; default is 0600."
+  ([^java.nio.file.Path path ^String content]
+   (write-owner-only path content "rw-------"))
+  ([^java.nio.file.Path path ^String content ^String perms]
+  (let [^java.nio.file.Path path (.toAbsolutePath path)
+        final-perms (java.nio.file.attribute.PosixFilePermissions/fromString perms)]
     (when (java.nio.file.Files/isSymbolicLink path)
       (throw (java.io.IOException. (str "Refusing to follow symlink: " path))))
     (let [prefix (str "." (.getFileName path) ".")
@@ -1034,12 +1046,21 @@
             (.setReadable f false false) (.setReadable f true true)
             (.setWritable f false false) (.setWritable f true true)))
         (java.nio.file.Files/write tmp (.getBytes content "UTF-8") (make-array java.nio.file.OpenOption 0))
-        (java.nio.file.Files/move tmp path
-          (into-array java.nio.file.CopyOption
-                      [java.nio.file.StandardCopyOption/ATOMIC_MOVE
-                       java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+        (if posix?
+          (java.nio.file.Files/setPosixFilePermissions tmp final-perms)
+          (when (.contains perms "x")
+            (.setExecutable (.toFile tmp) true true)))
+        (try
+          (java.nio.file.Files/move tmp path
+            (into-array java.nio.file.CopyOption
+                        [java.nio.file.StandardCopyOption/ATOMIC_MOVE
+                         java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+          (catch java.nio.file.AtomicMoveNotSupportedException _
+            (java.nio.file.Files/move tmp path
+              (into-array java.nio.file.CopyOption
+                          [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))
         (finally
-          (java.nio.file.Files/deleteIfExists tmp))))))
+          (java.nio.file.Files/deleteIfExists tmp)))))))
 
 (defn- credentials-csv-path []
   "The accounts.csv the credentials came from, or nil (env vars). Mirrors get-api-keys."
@@ -1076,6 +1097,11 @@
         (write-owner-only path (str/join "\n" updated))
         true))))
 
+(defn- strip-header-ctl
+  "Remove CR, LF and NUL so a value cannot inject extra HTTP headers."
+  [s]
+  (str/replace (str s) #"[\r\n\u0000]" ""))
+
 (defn- rotate-post
   "POST /keys/self/rotate-secret; returns [http-code body retry-after]. Sudo
   headers travel through a 0600 header file, never the command line. 402 /
@@ -1089,7 +1115,8 @@
                    (let [f (java.nio.file.Files/createTempFile "un_clj_sudo" ".hdr"
                              (into-array java.nio.file.attribute.FileAttribute
                                          [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))]
-                     (spit (.toFile f) (str "X-Sudo-OTP: " otp "\nX-Sudo-Challenge: " (or challenge "") "\n"))
+                     (spit (.toFile f) (str "X-Sudo-OTP: " (strip-header-ctl otp)
+                                            "\nX-Sudo-Challenge: " (strip-header-ctl (or challenge "")) "\n"))
                      f))]
     (try
       (let [args (concat ["curl" "-s" "-X" "POST"
@@ -1272,7 +1299,7 @@
 
 (defn image-publish [source-id source-type name]
   (let [api-key (get-api-key)
-        json (str "{\"source_type\":\"" source-type "\",\"source_id\":\"" source-id "\""
+        json (str "{\"source_type\":\"" (escape-json source-type) "\",\"source_id\":\"" (escape-json source-id) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   "}")]
     (println (str green "Image published" reset))
@@ -1280,7 +1307,7 @@
 
 (defn image-visibility [id visibility]
   (let [api-key (get-api-key)
-        json (str "{\"visibility\":\"" visibility "\"}")]
+        json (str "{\"visibility\":\"" (escape-json visibility) "\"}")]
     (curl-post api-key (str "/images/" id "/visibility") json)
     (println (str green "Image visibility set to: " visibility reset))))
 
@@ -1303,14 +1330,14 @@
 ;; Image access management functions
 (defn image-grant-access [id trusted-key]
   (let [api-key (get-api-key)
-        json (str "{\"trusted_api_key\":\"" trusted-key "\"}")]
-    (curl-post api-key (str "/images/" id "/grant-access") json)
+        json (str "{\"trusted_api_key\":\"" (escape-json trusted-key) "\"}")]
+    (curl-post api-key (str "/images/" id "/grant") json)
     (println (str green "Access granted to: " trusted-key reset))))
 
 (defn image-revoke-access [id trusted-key]
   (let [api-key (get-api-key)
-        json (str "{\"trusted_api_key\":\"" trusted-key "\"}")]
-    (curl-post api-key (str "/images/" id "/revoke-access") json)
+        json (str "{\"trusted_api_key\":\"" (escape-json trusted-key) "\"}")]
+    (curl-post api-key (str "/images/" id "/revoke") json)
     (println (str green "Access revoked from: " trusted-key reset))))
 
 (defn image-list-trusted [id]
@@ -1319,7 +1346,7 @@
 
 (defn image-transfer [id to-key]
   (let [api-key (get-api-key)
-        json (str "{\"to_api_key\":\"" to-key "\"}")]
+        json (str "{\"to_api_key\":\"" (escape-json to-key) "\"}")]
     (curl-post api-key (str "/images/" id "/transfer") json)
     (println (str green "Image transferred to: " to-key reset))))
 
@@ -1334,7 +1361,7 @@
 
 (defn snapshot-session [session-id name hot]
   (let [api-key (get-api-key)
-        json (str "{\"session_id\":\"" session-id "\""
+        json (str "{\"session_id\":\"" (escape-json session-id) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   (if hot ",\"hot\":true" "")
                   "}")]
@@ -1343,7 +1370,7 @@
 
 (defn snapshot-service [service-id name hot]
   (let [api-key (get-api-key)
-        json (str "{\"service_id\":\"" service-id "\""
+        json (str "{\"service_id\":\"" (escape-json service-id) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   (if hot ",\"hot\":true" "")
                   "}")]
@@ -1382,10 +1409,10 @@
 
 (defn snapshot-clone [id clone-type name ports shell]
   (let [api-key (get-api-key)
-        json (str "{\"clone_type\":\"" clone-type "\""
+        json (str "{\"clone_type\":\"" (escape-json clone-type) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   (if ports (str ",\"ports\":[" ports "]") "")
-                  (if shell (str ",\"shell\":\"" shell "\"") "")
+                  (if shell (str ",\"shell\":\"" (escape-json shell) "\"") "")
                   "}")]
     (println (str green "Snapshot cloned" reset))
     (println (curl-post api-key (str "/snapshots/" id "/clone") json))))

@@ -1361,13 +1361,13 @@ Future<void> cmdImage(Args args) async {
 // Image access management functions
 Future<void> imageGrantAccess(String id, String trustedKey, String publicKey, String? secretKey) async {
   final payload = {'trusted_api_key': trustedKey};
-  await apiRequestCurl('/images/$id/grant-access', 'POST', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/images/$id/grant', 'POST', jsonEncode(payload), publicKey, secretKey);
   print('${green}Access granted to: $trustedKey$reset');
 }
 
 Future<void> imageRevokeAccess(String id, String trustedKey, String publicKey, String? secretKey) async {
   final payload = {'trusted_api_key': trustedKey};
-  await apiRequestCurl('/images/$id/revoke-access', 'POST', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/images/$id/revoke', 'POST', jsonEncode(payload), publicKey, secretKey);
   print('${green}Access revoked from: $trustedKey$reset');
 }
 

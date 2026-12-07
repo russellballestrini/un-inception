@@ -1186,13 +1186,13 @@
 (defun image-grant-access (id trusted-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
-    (curl-post api-key (format nil "/images/~a/grant-access" id) json)
+    (curl-post api-key (format nil "/images/~a/grant" id) json)
     (format t "~aAccess granted to: ~a~a~%" *green* trusted-key *reset*)))
 
 (defun image-revoke-access (id trusted-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
-    (curl-post api-key (format nil "/images/~a/revoke-access" id) json)
+    (curl-post api-key (format nil "/images/~a/revoke" id) json)
     (format t "~aAccess revoked from: ~a~a~%" *green* trusted-key *reset*)))
 
 (defun image-list-trusted (id)

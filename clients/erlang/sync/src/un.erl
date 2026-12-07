@@ -814,8 +814,13 @@ paas_write_cursor() ->
 %% Write Data to Path as a private (0600) file, atomically: refuse to replace a
 %% symlink, create an unguessable temp in the same directory exclusively, chmod
 %% before any content lands, then rename over Path. Returns ok | {error, Reason};
-%% the temp file is removed on any failure.
+%% the temp file is removed on any failure. write_private_atomic/3 takes a
+%% final Mode (e.g. 8#700 for an executable bootstrap) applied to our temp
+%% after writing and before our rename.
 write_private_atomic(Path, Data) ->
+    write_private_atomic(Path, Data, 8#600).
+
+write_private_atomic(Path, Data, Mode) ->
     case file:read_link_info(Path) of
         {ok, Info} when element(3, Info) =:= symlink -> {error, symlink};
         _ ->
@@ -827,7 +832,7 @@ write_private_atomic(Path, Data) ->
                         case file:change_mode(Tmp, 8#600) of
                             ok ->
                                 case file:write(Fd, unicode:characters_to_binary(Data)) of
-                                    ok -> ok;
+                                    ok -> file:change_mode(Tmp, Mode);
                                     E1 -> E1
                                 end;
                             E2 -> E2
@@ -1263,9 +1268,13 @@ service_command(["--dump-bootstrap", ServiceId, File | _]) ->
             io:format(standard_error, "\033[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\033[0m~n", []),
             halt(1);
         Script ->
-            file:write_file(File, Script),
-            file:change_mode(File, 8#755),
-            io:format("Bootstrap saved to ~s~n", [File])
+            case write_private_atomic(File, Script, 8#700) of
+                ok ->
+                    io:format("Bootstrap saved to ~s~n", [File]);
+                {error, Why} ->
+                    io:format(standard_error, "\033[31mError: cannot write ~s: ~p\033[0m~n", [File, Why]),
+                    halt(1)
+            end
     end;
 
 service_command(["--dump-bootstrap", ServiceId | _]) ->
@@ -1648,10 +1657,12 @@ save_languages_cache(CachePath, Languages) ->
     CacheDir = filename:dirname(CachePath),
     filelib:ensure_dir(CachePath),
     file:make_dir(CacheDir),
+    file:change_mode(CacheDir, 8#700),
     Timestamp = erlang:system_time(second),
-    LanguagesJson = "[" ++ string:join(["\"" ++ L ++ "\"" || L <- Languages], ",") ++ "]",
+    LanguagesJson = "[" ++ string:join(["\"" ++ escape_json(L) ++ "\"" || L <- Languages], ",") ++ "]",
     Json = "{\"languages\":" ++ LanguagesJson ++ ",\"timestamp\":" ++ integer_to_list(Timestamp) ++ "}",
-    file:write_file(CachePath, Json).
+    %% Refuses symlinks; random exclusive 0600 temp + rename
+    write_private_atomic(CachePath, Json).
 
 %% Extract JSON number field
 extract_json_number(Json, Field) ->
