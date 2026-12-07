@@ -50,6 +50,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.InvalidKeyException;
@@ -338,6 +339,23 @@ public class Un {
     }
 
     /**
+     * Read a private file as UTF-8 without following symlinks. Rejects a
+     * symlink or non-regular file, then opens with NOFOLLOW_LINKS (O_NOFOLLOW
+     * on POSIX) so a symlink swapped in after the check is also refused.
+     */
+    static String readPrivateNoFollow(Path p) throws IOException {
+        if (Files.isSymbolicLink(p)) {
+            throw new IOException("Refusing to follow symlink: " + p);
+        }
+        if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Not a regular file: " + p);
+        }
+        try (InputStream is = Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)) {
+            return new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /**
      * Atomically write sensitive file contents with 0600 permissions using an
      * unpredictable random temp filename opened with CREATE_NEW (O_CREAT|O_EXCL),
      * refusing symlinks.
@@ -420,7 +438,7 @@ public class Un {
             return null;
         }
 
-        try (BufferedReader reader = Files.newBufferedReader(csvPath)) {
+        try (BufferedReader reader = new BufferedReader(new StringReader(readPrivateNoFollow(csvPath)))) {
             String line;
             int lineIndex = 0;
             while ((line = reader.readLine()) != null) {
@@ -1066,7 +1084,7 @@ public class Un {
                 return null;
             }
 
-            String content = new String(Files.readAllBytes(cachePath), StandardCharsets.UTF_8);
+            String content = readPrivateNoFollow(cachePath);
             Map<String, Object> data = parseJson(content);
             Object languages = data.get("languages");
             if (languages instanceof List) {
@@ -1090,7 +1108,7 @@ public class Un {
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("languages", languages);
             data.put("timestamp", System.currentTimeMillis() / 1000);
-            Files.write(cachePath, mapToJson(data).getBytes(StandardCharsets.UTF_8));
+            writeFileAtomic0600(cachePath, mapToJson(data).getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             // Cache failure is non-fatal
         }
@@ -3434,7 +3452,7 @@ public class Un {
 
     private static String readLogCursor() {
         try {
-            long ts = Long.parseLong(new String(Files.readAllBytes(logCursorPath()), StandardCharsets.UTF_8).trim());
+            long ts = Long.parseLong(readPrivateNoFollow(logCursorPath()).trim());
             if (ts <= 0) return null;
             long ago = Math.max(System.currentTimeMillis() / 1000 - ts, 5);
             return ago + "s";
@@ -3715,52 +3733,6 @@ public class Un {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("vcpu", vcpu);
         return makeRequestWithMethod("PATCH", "/services/" + sid, creds[0], creds[1], data);
-    }
-
-    // ========================================================================
-    // Image Generation API
-    // ========================================================================
-
-    /**
-     * Generate images from text prompt using AI.
-     *
-     * @param prompt Text description of the image to generate
-     * @param model Model to use (optional, can be null)
-     * @param size Image size (e.g., "1024x1024")
-     * @param quality "standard" or "hd"
-     * @param n Number of images to generate
-     * @param publicKey API public key (optional)
-     * @param secretKey API secret key (optional)
-     * @return Map containing "images" (List of base64/URLs) and "created_at"
-     * @throws IOException on network errors
-     * @throws CredentialsException if credentials cannot be found
-     * @throws ApiException if API returns an error
-     */
-    public static Map<String, Object> image(
-        String prompt,
-        String model,
-        String size,
-        String quality,
-        int n,
-        String publicKey,
-        String secretKey
-    ) throws IOException {
-        String[] creds = resolveCredentials(publicKey, secretKey);
-
-        if (size == null) size = "1024x1024";
-        if (quality == null) quality = "standard";
-        if (n <= 0) n = 1;
-
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("prompt", prompt);
-        data.put("size", size);
-        data.put("quality", quality);
-        data.put("n", n);
-        if (model != null && !model.isEmpty()) {
-            data.put("model", model);
-        }
-
-        return makeRequest("POST", "/image", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -5085,7 +5057,7 @@ public class Un {
      * line, field, comment and the order stay as they are. Temp file (0600) + rename.
      */
     private static boolean rewriteAccountsCsv(Path path, String publicKey, String newSecret) throws IOException {
-        String content = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+        String content = readPrivateNoFollow(path);
         String[] lines = content.split("\n", -1);
         boolean changed = false;
         for (int j = 0; j < lines.length; j++) {
@@ -5187,7 +5159,7 @@ public class Un {
                 if (Files.isSymbolicLink(challengeFile)) {
                     throw new IOException("Refusing to follow symlink: " + challengeFile);
                 }
-                challenge = new String(Files.readAllBytes(challengeFile), StandardCharsets.UTF_8).trim();
+                challenge = readPrivateNoFollow(challengeFile).trim();
             } catch (IOException e) {
                 System.err.println("Error: no rotation in progress; run: un key --rotate");
                 System.exit(2);

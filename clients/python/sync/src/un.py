@@ -3044,53 +3044,6 @@ def create_invoice(
 
 
 # =============================================================================
-# Image Generation
-# =============================================================================
-
-
-def image(
-    prompt: str,
-    *,
-    model: str = None,
-    size: str = "1024x1024",
-    quality: str = "standard",
-    n: int = 1,
-    public_key: str = None,
-    secret_key: str = None,
-) -> Dict[str, Any]:
-    """
-    Generate images from text prompt using AI.
-
-    Args:
-        prompt: Text description of the image to generate
-        model: Model to use (optional, uses default)
-        size: Image size (e.g., "1024x1024", "512x512")
-        quality: "standard" or "hd"
-        n: Number of images to generate
-        public_key: API public key (optional)
-        secret_key: API secret key (optional)
-
-    Returns:
-        dict with keys: images (list of base64 or URLs), created_at
-
-    Example:
-        >>> result = image("A sunset over mountains")
-        >>> print(result["images"][0])
-    """
-    public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    payload = {
-        "prompt": prompt,
-        "size": size,
-        "quality": quality,
-        "n": n,
-    }
-    if model:
-        payload["model"] = model
-
-    return _make_request("POST", "/image", public_key, secret_key, payload)
-
-
-# =============================================================================
 # PaaS Logs Functions
 # =============================================================================
 
@@ -3249,8 +3202,9 @@ def _log_cursor_path() -> Optional[Path]:
     return Path(home) / ".unsandbox" / "paas_log_cursor"
 
 
-def _read_log_cursor() -> Optional[str]:
-    p = _log_cursor_path()
+def _read_log_cursor(cursor_file: Optional[str] = None) -> Optional[str]:
+    """Since-window from our cursor (--cursor-file PATH, else ~/.unsandbox/paas_log_cursor)."""
+    p = Path(cursor_file) if cursor_file else _log_cursor_path()
     if p is None:
         return None
     try:
@@ -3262,16 +3216,23 @@ def _read_log_cursor() -> Optional[str]:
     return f"{max(5, int(time.time()) - ts)}s"
 
 
-def _write_log_cursor() -> None:
-    p = _log_cursor_path()
+def _write_log_cursor(cursor_file: Optional[str] = None) -> None:
+    """Record now as our cursor: unix seconds + newline, written atomically 0600.
+
+    A symlink at our cursor path is refused, never followed. Only our default
+    ~/.unsandbox directory is created & tightened to 0700; a --cursor-file
+    PATH's directory is left as the caller made it.
+    """
+    p = Path(cursor_file) if cursor_file else _log_cursor_path()
     if p is None:
         return
     try:
-        p.parent.mkdir(mode=0o700, exist_ok=True)
-        try:
-            os.chmod(p.parent, 0o700)
-        except OSError:
-            pass
+        if not cursor_file:
+            p.parent.mkdir(mode=0o700, exist_ok=True)
+            try:
+                os.chmod(p.parent, 0o700)
+            except OSError:
+                pass
         _write_private_atomic(p, f"{int(time.time())}\n")
     except OSError:
         pass
@@ -3299,8 +3260,10 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
+  --account N        Use row N of accounts.csv
   -h                 Show this help
 
 Requires a partner API key with log access enabled."""
@@ -3319,6 +3282,7 @@ def _paas_command(argv: List[str]) -> int:
     follow = as_json = False
     pk = sk = None
     account = None
+    cursor_file = None
     args = argv[1:]
     i = 0
     def nxt():
@@ -3350,6 +3314,7 @@ def _paas_command(argv: List[str]) -> int:
         elif a in ("--level", "-l") and has: level = nxt()
         elif a in ("--follow", "-f"): follow = True
         elif a == "--json": as_json = True
+        elif a == "--cursor-file" and has: cursor_file = nxt()
         elif a in ("-h", "--help"):
             print(_PAAS_LOGS_HELP, file=sys.stderr)
             return 0
@@ -3360,7 +3325,7 @@ def _paas_command(argv: List[str]) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     if since is None:
-        since = _read_log_cursor() or "5m"
+        since = _read_log_cursor(cursor_file) or "5m"
     _check_requests()
     try:
         log_path = _logs_path(source, stream=follow)
@@ -3368,7 +3333,7 @@ def _paas_command(argv: List[str]) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     if follow:
-        return _paas_logs_follow(source, grep, level, public_key, secret_key)
+        return _paas_logs_follow(source, grep, level, public_key, secret_key, cursor_file)
     try:
         response = _portal_logs_get(log_path,
                                     _logs_query(lines=lines, since=since, grep=grep, level=level),
@@ -3379,7 +3344,7 @@ def _paas_command(argv: List[str]) -> int:
     if response.status_code != 200:
         print(_http_error_text(response), file=sys.stderr)
         return 1
-    _write_log_cursor()
+    _write_log_cursor(cursor_file)
     if as_json:
         print(response.text)
         return 0
@@ -3400,7 +3365,7 @@ def _paas_command(argv: List[str]) -> int:
     return 0
 
 
-def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
+def _paas_logs_follow(source, grep, level, public_key, secret_key, cursor_file=None) -> int:
     print(f"Streaming {source} logs... (Ctrl+C to stop)", file=sys.stderr)
     path = _logs_path(source, stream=True)
     delay, last_recv, reconnect = 2, 0.0, False
@@ -3441,7 +3406,7 @@ def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
             delay = min(30, delay * 2)
             reconnect = True
     except KeyboardInterrupt:
-        _write_log_cursor()
+        _write_log_cursor(cursor_file)
         return 0
 
 

@@ -67,7 +67,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -599,28 +599,6 @@ pub struct ServiceUpdateOptions {
     pub vcpu: Option<u32>,
 }
 
-/// Options for AI image generation
-#[derive(Debug, Clone, Default)]
-pub struct ImageOptions {
-    /// Model to use (optional)
-    pub model: Option<String>,
-    /// Image size (default: "1024x1024")
-    pub size: Option<String>,
-    /// Quality: "standard" or "hd" (default: "standard")
-    pub quality: Option<String>,
-    /// Number of images to generate (default: 1)
-    pub n: Option<i32>,
-}
-
-/// Result of image generation
-#[derive(Debug, Clone, Deserialize)]
-pub struct ImageResult {
-    /// Generated images (base64 or URLs)
-    pub images: Vec<String>,
-    /// Timestamp when images were created
-    pub created_at: String,
-}
-
 /// LXD container image information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LxdImage {
@@ -865,6 +843,72 @@ fn get_unsandbox_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".unsandbox"))
 }
 
+// O_NOFOLLOW without a libc dependency (values from each platform's fcntl.h).
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0;
+
+/// Read a private file (credentials, caches, cursors, challenges), refusing
+/// symlinks: lstat first, open with O_NOFOLLOW (unix), then verify our opened
+/// file is our lstat'ed file. Returns an `InvalidInput` error when our path is
+/// a symlink or not a regular file; missing files surface as `NotFound`.
+fn read_private_nofollow(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file (symlink?)"));
+    }
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        // Ensure our opened file is our lstat'ed file (no swap in between).
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "file changed while opening"));
+        }
+    }
+    let mut s = String::new();
+    io::Read::read_to_string(&mut f, &mut s)?;
+    Ok(s)
+}
+
 /// Create a directory recursively with mode 0700 (unix) and verify permissions.
 fn ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -912,11 +956,10 @@ fn ensure_unsandbox_dir() -> Option<PathBuf> {
 
 /// Load credentials from a CSV file (public_key,secret_key per line)
 fn load_credentials_from_csv(path: &PathBuf, account_index: usize) -> Option<Credentials> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let content = read_private_nofollow(path).ok()?;
     let mut current_index = 0;
 
-    for line in reader.lines().map_while(|l| l.ok()) {
+    for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1267,7 +1310,7 @@ fn get_languages_cache_path() -> Option<PathBuf> {
 /// Load languages from cache if valid (< 1 hour old)
 fn load_languages_cache() -> Option<Vec<String>> {
     let cache_path = get_languages_cache_path()?;
-    let content = fs::read_to_string(&cache_path).ok()?;
+    let content = read_private_nofollow(&cache_path).ok()?;
     let cache: LanguagesCache = serde_json::from_str(&content).ok()?;
 
     let now = get_timestamp();
@@ -1288,7 +1331,7 @@ fn save_languages_cache(languages: &[String]) {
             timestamp: get_timestamp(),
         };
         if let Ok(content) = serde_json::to_string_pretty(&cache) {
-            let _ = fs::write(cache_path, content);
+            let _ = write_private_atomic(&cache_path, content.as_bytes());
         }
     }
 }
@@ -2975,51 +3018,6 @@ pub fn validate_keys(creds: &Credentials) -> Result<KeysValid> {
 }
 
 // =============================================================================
-// AI Image Generation API Functions
-// =============================================================================
-
-/// Generate images from a text prompt using AI.
-///
-/// # Arguments
-/// * `prompt` - Text description of the image to generate
-/// * `creds` - API credentials
-/// * `opts` - Optional generation parameters
-///
-/// # Returns
-/// * `Result<ImageResult>` - Generated images
-///
-/// # Examples
-/// ```ignore
-/// let creds = resolve_credentials(None, None, None)?;
-/// let result = image("A sunset over mountains", &creds, None)?;
-/// for img in result.images {
-///     println!("Image: {}", img);
-/// }
-///
-/// // With options
-/// let opts = ImageOptions {
-///     size: Some("512x512".to_string()),
-///     quality: Some("hd".to_string()),
-///     n: Some(2),
-///     ..Default::default()
-/// };
-/// let result = image("A futuristic city", &creds, Some(opts))?;
-/// ```
-pub fn image(prompt: &str, creds: &Credentials, opts: Option<ImageOptions>) -> Result<ImageResult> {
-    let opts = opts.unwrap_or_default();
-
-    let payload = serde_json::json!({
-        "prompt": prompt,
-        "size": opts.size.unwrap_or_else(|| "1024x1024".to_string()),
-        "quality": opts.quality.unwrap_or_else(|| "standard".to_string()),
-        "n": opts.n.unwrap_or(1),
-        "model": opts.model,
-    });
-
-    make_request("POST", "/image", creds, Some(&payload))
-}
-
-// =============================================================================
 // PaaS Logs API Functions
 // =============================================================================
 
@@ -3249,7 +3247,7 @@ fn paas_cursor_path() -> Option<PathBuf> {
 
 /// Seconds since the last successful fetch as "Ns" (minimum 5s), or None.
 fn read_paas_cursor() -> Option<String> {
-    let ts: i64 = fs::read_to_string(paas_cursor_path()?).ok()?.trim().parse().ok()?;
+    let ts: i64 = read_private_nofollow(&paas_cursor_path()?).ok()?.trim().parse().ok()?;
     if ts <= 0 { return None; }
     let ago = (get_timestamp() as i64 - ts).max(5);
     Some(format!("{}s", ago))
@@ -5427,7 +5425,7 @@ fn credentials_csv_path(opts: &CliOptions) -> Option<PathBuf> {
 /// Replace the secret on the line whose first field is public_key. Every other
 /// line, field, comment and the order stay as they are. Temp file (0600) + rename.
 fn rewrite_accounts_csv(path: &PathBuf, public_key: &str, new_secret: &str) -> bool {
-    let content = match fs::read_to_string(path) {
+    let content = match read_private_nofollow(path) {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -5486,8 +5484,17 @@ fn open_private_exclusive(path: &PathBuf) -> io::Result<fs::File> {
     o.open(path)
 }
 
-/// Atomically write content to target via an exclusive 0600 random temp file.
+/// Atomically write content to target via an exclusive 0600 random temp file
+/// in our same directory + rename. Refuses a symlink (or non-file) at target.
 fn write_private_atomic(target: &PathBuf, content: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to replace a symlink or non-regular file"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -5551,70 +5558,6 @@ fn post_rotate_secret(
 }
 
 /// un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
-// O_NOFOLLOW without a libc dependency (values from each platform's fcntl.h).
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
-))]
-const O_NOFOLLOW_FLAG: i32 = 0o100000;
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64"))
-))]
-const O_NOFOLLOW_FLAG: i32 = 0o400000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW_FLAG: i32 = 0x100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const O_NOFOLLOW_FLAG: i32 = 0;
-
-/// Read our rotation challenge file, refusing symlinks. Returns an
-/// `InvalidInput` error when our path is a symlink or not a regular file.
-fn read_challenge_nofollow(path: &PathBuf) -> io::Result<String> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file (symlink?)"));
-    }
-    let mut o = fs::OpenOptions::new();
-    o.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(O_NOFOLLOW_FLAG);
-    }
-    let mut f = o.open(path)?;
-    #[cfg(unix)]
-    {
-        // Ensure our opened file is our lstat'ed file (no swap in between).
-        use std::os::unix::fs::MetadataExt;
-        let opened = f.metadata()?;
-        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "file changed while opening"));
-        }
-    }
-    let mut s = String::new();
-    io::Read::read_to_string(&mut f, &mut s)?;
-    Ok(s)
-}
-
 fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
     use sha2::Digest;
     use std::io::IsTerminal;
@@ -5633,7 +5576,7 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
     };
 
     let result = if let Some(otp) = opts.key_otp.as_deref() {
-        let challenge = match read_challenge_nofollow(&challenge_file) {
+        let challenge = match read_private_nofollow(&challenge_file) {
             Ok(c) => c.trim().to_string(),
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
                 eprintln!("Error: refusing to read challenge file {}: {}", challenge_file.display(), e);

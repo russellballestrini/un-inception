@@ -388,6 +388,29 @@ class TestPrivateReadsRefuseSymlinks(unittest.TestCase):
             os.symlink(target, cursor)
             self.assertIsNone(un._read_log_cursor())
 
+    def test_cursor_file_override_is_private_and_refuses_symlink(self):
+        custom = self.tmp / "my_cursor"
+        with patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            un._write_log_cursor(str(custom))
+            self.assertFalse((self.tmp / ".unsandbox" / "paas_log_cursor").exists())
+        self.assertEqual(stat.S_IMODE(custom.stat().st_mode), 0o600)
+        self.assertRegex(custom.read_text(), r"^\d+\n$")
+        self.assertIsNotNone(un._read_log_cursor(str(custom)))
+        link = self._symlink("cursor_link", custom)
+        self.assertIsNone(un._read_log_cursor(str(link)))
+        un._write_log_cursor(str(link))  # refused (OSError swallowed), never followed
+        self.assertTrue(link.is_symlink())
+
+    def test_paas_logs_parses_cursor_file(self):
+        custom = self.tmp / "parsed_cursor"
+        seen = {}
+        with patch.object(un, "_resolve_credentials", return_value=("pk", "sk")), \
+             patch.object(un, "_read_log_cursor", side_effect=lambda cf=None: seen.setdefault("read", cf)), \
+             patch.object(un, "_check_requests", side_effect=SystemExit(7)):
+            with self.assertRaises(SystemExit):
+                un._paas_command(["logs", "--cursor-file", str(custom)])
+        self.assertEqual(seen["read"], str(custom))
+
     def test_rewrite_accounts_csv_refuses_symlink(self):
         link = self._symlink("accounts.csv")
         with self.assertRaises(OSError):

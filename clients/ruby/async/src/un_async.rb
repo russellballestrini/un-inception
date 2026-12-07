@@ -1575,38 +1575,6 @@ module UnAsync
       raise
     end
 
-    # Generate images from text prompt using AI.
-    #
-    # @param prompt [String] Text description of the image to generate
-    # @param model [String, nil] Model to use (optional)
-    # @param size [String] Image size (default: "1024x1024")
-    # @param quality [String] "standard" or "hd" (default: "standard")
-    # @param n [Integer] Number of images to generate (default: 1)
-    # @param public_key [String, nil] API public key
-    # @param secret_key [String, nil] API secret key
-    # @return [Future<Hash>] Future resolving to result with :images array and :created_at
-    # @raise [CredentialsError] If no credentials found (on .value)
-    # @raise [APIError] If API request fails (on .value)
-    #
-    # @example
-    #     result = UnAsync.image("A sunset over mountains").value
-    #     puts result["images"]  # Array of image data/URLs
-    def image(prompt, model: nil, size: '1024x1024', quality: 'standard', n: 1,
-              public_key: nil, secret_key: nil)
-      Future.new do
-        pk, sk = resolve_credentials(public_key, secret_key)
-        payload = {
-          prompt: prompt,
-          size: size,
-          quality: quality,
-          n: n
-        }
-        payload[:model] = model if model
-
-        make_request_sync('POST', '/image', pk, sk, payload)
-      end
-    end
-
     # Execute multiple futures concurrently and wait for all to complete
     #
     # @param futures [Array<Future>] Array of futures to wait for
@@ -1888,6 +1856,28 @@ module UnAsync
       end
     end
 
+    # Read a private file (credentials, cursor, cache, challenge) without
+    # following symlinks. Raises Errno::ELOOP for a symlink, Errno::ENOENT /
+    # Errno::EINVAL for a missing or non-regular file, and Errno::EINVAL when
+    # our opened handle's dev/ino differ from lstat of our path (swapped).
+    def read_private_nofollow(path)
+      raise Errno::ELOOP, "Refusing to follow symlink: #{path}" if File.symlink?(path)
+      raise Errno::ENOENT, path unless File.exist?(path)
+      raise Errno::EINVAL, "Not a regular file: #{path}" unless File.file?(path)
+
+      flags = File::RDONLY
+      flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+      File.open(path, flags) do |f|
+        st = f.stat
+        lst = File.lstat(path)
+        unless st.file? && lst.file? && st.dev == lst.dev && st.ino == lst.ino
+          raise Errno::EINVAL, "File changed while opening: #{path}"
+        end
+
+        f.read
+      end
+    end
+
     # Load credentials from CSV file (public_key,secret_key per line)
     #
     # @param csv_path [String] Path to CSV file
@@ -1897,7 +1887,7 @@ module UnAsync
       return nil unless File.exist?(csv_path)
 
       current_index = 0
-      File.foreach(csv_path) do |line|
+      read_private_nofollow(csv_path).each_line do |line|
         line = line.strip
         next if line.empty? || line.start_with?('#')
 
@@ -2161,7 +2151,7 @@ module UnAsync
       age_seconds = Time.now - File.mtime(cache_path)
       return nil if age_seconds >= LANGUAGES_CACHE_TTL
 
-      data = JSON.parse(File.read(cache_path))
+      data = JSON.parse(read_private_nofollow(cache_path))
       data['languages']
     rescue StandardError
       nil
@@ -2173,10 +2163,11 @@ module UnAsync
     # @return [void]
     def save_languages_cache(languages)
       cache_path = languages_cache_path
-      File.write(cache_path, JSON.generate({
-                                             languages: languages,
-                                             timestamp: Time.now.to_i
-                                           }))
+      # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
+      write_file_atomic_0600(cache_path, JSON.generate({
+                                                         languages: languages,
+                                                         timestamp: Time.now.to_i
+                                                       }))
     rescue StandardError
       # Cache failures are non-fatal
       nil
@@ -2404,9 +2395,7 @@ module UnAsync
 
     # Refuses symlinks (treated as no cursor)
     def read_log_cursor(path = log_cursor_path)
-      return nil if File.symlink?(path)
-
-      ts = File.read(path).strip.to_i
+      ts = read_private_nofollow(path).strip.to_i
       return nil unless ts.positive?
 
       "#{[Time.now.to_i - ts, 5].max}s"
@@ -3436,7 +3425,7 @@ module UnAsync
     # Replace the secret on the line whose first field is public_key. Every other
     # line, field, comment and the order stay as they are. Temp file (0600) + rename.
     def rewrite_accounts_csv(path, public_key, new_secret)
-      lines = File.read(path).split("\n", -1)
+      lines = read_private_nofollow(path).split("\n", -1)
       idx = lines.index do |line|
         stripped = line.strip
         next false if stripped.empty? || stripped.start_with?('#')
@@ -3491,9 +3480,7 @@ module UnAsync
 
       if options[:otp]
         challenge = begin
-          raise Errno::ELOOP if File.symlink?(challenge_file)
-
-          File.read(challenge_file).strip
+          read_private_nofollow(challenge_file).strip
         rescue SystemCallError
           $stderr.puts 'Error: no rotation in progress; run: un key --rotate'
           exit(EXIT_INVALID_ARGS)

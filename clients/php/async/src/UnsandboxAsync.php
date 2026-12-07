@@ -1537,46 +1537,6 @@ class UnsandboxAsync {
         );
     }
 
-    // =========================================================================
-    // Image Generation
-    // =========================================================================
-
-    /**
-     * Generate images from text prompt using AI.
-     *
-     * @param string $prompt Text description of the image to generate
-     * @param string|null $model Model to use (optional)
-     * @param string $size Image size (default: "1024x1024")
-     * @param string $quality "standard" or "hd" (default: "standard")
-     * @param int $n Number of images to generate (default: 1)
-     * @param string|null $publicKey API public key
-     * @param string|null $secretKey API secret key
-     * @return PromiseInterface Resolves to result with 'images' array and 'created_at'
-     */
-    public function image(
-        string $prompt,
-        ?string $model = null,
-        string $size = "1024x1024",
-        string $quality = "standard",
-        int $n = 1,
-        ?string $publicKey = null,
-        ?string $secretKey = null
-    ): PromiseInterface {
-        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-
-        $payload = [
-            'prompt' => $prompt,
-            'size' => $size,
-            'quality' => $quality,
-            'n' => $n,
-        ];
-        if ($model !== null) {
-            $payload['model'] = $model;
-        }
-
-        return $this->makeRequest('POST', '/image', $publicKey, $secretKey, $payload);
-    }
-
     private static function validatePathSegment(string $value, string $name = 'id'): string {
         if ($value === '' || $value === '.' || $value === '..' || !preg_match('/^[A-Za-z0-9._-]+$/', $value)) {
             throw new \InvalidArgumentException("Invalid {$name}: must match ^[A-Za-z0-9._-]+$");
@@ -1653,6 +1613,34 @@ class UnsandboxAsync {
     }
 
     /**
+     * Read a private file (credentials, cursor, cache, challenge) without
+     * following symlinks. Returns null when the path is a symlink, is not a
+     * regular file, cannot be read, or was swapped between open and check
+     * (fstat dev/ino of our open handle must match lstat of our path).
+     */
+    private static function readPrivateNoFollow(string $path): ?string {
+        clearstatcache(true, $path);
+        if (is_link($path) || !is_file($path)) {
+            return null;
+        }
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            return null;
+        }
+        $fst = @fstat($fp);
+        $content = @stream_get_contents($fp);
+        fclose($fp);
+        clearstatcache(true, $path);
+        $lst = @lstat($path);
+        if ($content === false || $fst === false || $lst === false
+            || ($lst['mode'] & 0170000) !== 0100000
+            || $fst['dev'] !== $lst['dev'] || $fst['ino'] !== $lst['ino']) {
+            return null;
+        }
+        return $content;
+    }
+
+    /**
      * Load credentials from a CSV file.
      *
      * @param string $csvPath Path to CSV file
@@ -1660,17 +1648,13 @@ class UnsandboxAsync {
      * @return array|null [publicKey, secretKey] or null if not found
      */
     private function loadCredentialsFromCsv(string $csvPath, int $accountIndex = 0): ?array {
-        if (!file_exists($csvPath)) {
-            return null;
-        }
-
-        $handle = fopen($csvPath, 'r');
-        if ($handle === false) {
+        $content = self::readPrivateNoFollow($csvPath);
+        if ($content === null) {
             return null;
         }
 
         $currentIndex = 0;
-        while (($line = fgets($handle)) !== false) {
+        foreach (explode("\n", $content) as $line) {
             $line = trim($line);
             if (empty($line) || $line[0] === '#') {
                 continue;
@@ -1681,14 +1665,12 @@ class UnsandboxAsync {
                 if (count($parts) >= 2) {
                     $publicKey = trim($parts[0]);
                     $secretKey = trim($parts[1]);
-                    fclose($handle);
                     return [$publicKey, $secretKey];
                 }
             }
             $currentIndex++;
         }
 
-        fclose($handle);
         return null;
     }
 
@@ -1974,8 +1956,8 @@ class UnsandboxAsync {
             return null;
         }
 
-        $content = file_get_contents($cachePath);
-        if ($content === false) {
+        $content = self::readPrivateNoFollow($cachePath);
+        if ($content === null) {
             return null;
         }
 
@@ -1998,7 +1980,12 @@ class UnsandboxAsync {
             'languages' => $languages,
             'timestamp' => time(),
         ];
-        file_put_contents($cachePath, json_encode($data));
+        $json = json_encode($data);
+        if ($json === false) {
+            return;
+        }
+        // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
+        self::writeFileAtomic0600($cachePath, $json);
     }
 
     // =========================================================================
@@ -2146,11 +2133,11 @@ HELP;
     }
 
     private static function readLogCursor(string $path): ?string {
-        if ($path === '' || is_link($path)) {
+        if ($path === '') {
             return null;
         }
-        $raw = @file_get_contents($path);
-        if ($raw === false) {
+        $raw = self::readPrivateNoFollow($path);
+        if ($raw === null) {
             return null;
         }
         $ts = (int)trim($raw);
@@ -3412,11 +3399,8 @@ HELP;
      * refusing symlinks.
      */
     private function rewriteAccountsCsv(string $path, string $publicKey, string $newSecret): bool {
-        if (is_link($path)) {
-            return false;
-        }
-        $content = file_get_contents($path);
-        if ($content === false) {
+        $content = self::readPrivateNoFollow($path);
+        if ($content === null) {
             return false;
         }
         $lines = explode("\n", $content);
@@ -3497,8 +3481,8 @@ HELP;
         $challengeFile = $dir . '/rotate-' . substr(hash('sha256', $pk), 0, 16) . '.challenge';
 
         if ($opts['otp'] !== null) {
-            $challenge = is_link($challengeFile) ? false : @file_get_contents($challengeFile);
-            if ($challenge === false) {
+            $challenge = self::readPrivateNoFollow($challengeFile);
+            if ($challenge === null) {
                 fwrite(STDERR, "Error: no rotation in progress; run: un key --rotate\n");
                 exit(2);
             }

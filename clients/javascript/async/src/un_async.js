@@ -501,32 +501,66 @@ function writePrivateAtomic(targetPath, content) {
 }
 
 /**
+ * Read a private file as utf8 without following symlinks. Throws when the path
+ * is a symlink or not a regular file, or when it was swapped between lstat and
+ * open (dev/ino mismatch). Callers treat a throw as "missing/unreadable".
+ */
+function readPrivateNoFollow(p) {
+  const st = fs.lstatSync(p);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error('Refusing to read non-regular file: ' + p);
+  }
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const fst = fs.fstatSync(fd);
+    if (fst.dev !== st.dev || fst.ino !== st.ino) {
+      throw new Error('File changed while opening: ' + p);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * Get ~/.unsandbox directory path, creating if necessary. [Node.js only]
+ * Returns null (never throws) when not on Node.js or HOME/USERPROFILE is
+ * unset/empty, so callers skip the home tier instead of crashing.
  */
 function getUnsandboxDir() {
   if (!IS_NODE) return null;
   const home = process.env.HOME || process.env.USERPROFILE;
-  if (!home) {
-    throw new Error('Could not determine home directory');
-  }
+  if (!home) return null;
   const dir = path.join(home, '.unsandbox');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+  } catch (e) {
+    // Best effort: reads below fail harmlessly if the dir is missing
   }
   return dir;
+}
+
+/**
+ * Path to ~/.unsandbox/accounts.csv, or null when there is no home dir.
+ */
+function homeAccountsCsvPath() {
+  const dir = getUnsandboxDir();
+  return dir ? path.join(dir, 'accounts.csv') : null;
 }
 
 /**
  * Load credentials from CSV file (public_key,secret_key per line). [Node.js only]
  */
 function loadCredentialsFromCsv(csvPath, accountIndex = 0) {
-  if (!IS_NODE || !fs) return null;
+  if (!IS_NODE || !fs || !csvPath) return null;
   if (!fs.existsSync(csvPath)) {
     return null;
   }
 
   try {
-    const lines = fs.readFileSync(csvPath, 'utf-8').split('\n');
+    const lines = readPrivateNoFollow(csvPath).split('\n');
     let currentIndex = 0;
     for (const line of lines) {
       const trimmed = line.trim();
@@ -610,8 +644,7 @@ function resolveCredentials(publicKey, secretKey, accountIndex) {
 
     // Tier 4: ~/.unsandbox/accounts.csv
     try {
-      const unsandboxDir = getUnsandboxDir();
-      const creds = loadCredentialsFromCsv(path.join(unsandboxDir, 'accounts.csv'), accountIndex);
+      const creds = loadCredentialsFromCsv(homeAccountsCsvPath(), accountIndex);
       if (creds) {
         return creds;
       }
@@ -747,13 +780,13 @@ function loadLanguagesCache() {
       return null;
     }
 
-    const stat = fs.statSync(cachePath);
+    const stat = fs.lstatSync(cachePath);
     const ageSeconds = (Date.now() - stat.mtimeMs) / 1000;
     if (ageSeconds >= LANGUAGES_CACHE_TTL) {
       return null;
     }
 
-    const data = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+    const data = JSON.parse(readPrivateNoFollow(cachePath));
     return data.languages || null;
   } catch (e) {
     return null;
@@ -772,7 +805,7 @@ function saveLanguagesCache(languages) {
       languages,
       timestamp: Math.floor(Date.now() / 1000),
     };
-    fs.writeFileSync(cachePath, JSON.stringify(data, null, 2), 'utf-8');
+    writePrivateAtomic(cachePath, JSON.stringify(data, null, 2));
   } catch (e) {
     // Cache failures are non-fatal
   }
@@ -1854,30 +1887,6 @@ async function createInvoice(amountUsd, paymentMethod = 'CARD', publicKey = null
 // Image Generation
 // ============================================================================
 
-/**
- * Generate images from text prompt using AI.
- *
- * Args:
- *   prompt: Text description of the image to generate
- *   options: Generation options:
- *     - model: Model to use (optional)
- *     - size: Image size (default: "1024x1024")
- *     - quality: "standard" or "hd" (default: "standard")
- *     - n: Number of images (default: 1)
- *     - publicKey: API public key
- *     - secretKey: API secret key
- *
- * Returns: Promise<Object> (result with images array and created_at)
- */
-async function image(prompt, options = {}) {
-  const { model, size = "1024x1024", quality = "standard", n = 1, publicKey, secretKey } = options;
-  const [pk, sk] = resolveCredentials(publicKey, secretKey);
-
-  const payload = { prompt, size, quality, n };
-  if (model) payload.model = model;
-
-  return makeRequest('POST', '/image', pk, sk, payload);
-}
 
 // ES Module exports
 // ============================================================================
@@ -2103,8 +2112,6 @@ export {
   logsFetch,
   logsStream,
   INVOICE_COIN_MINIMUMS,
-  // Image generation
-  image,
   // Errors
   CredentialsError,
   TimeoutError,
@@ -2182,8 +2189,6 @@ export default {
   logsFetch,
   logsStream,
   INVOICE_COIN_MINIMUMS,
-  // Image generation
-  image,
   // Errors
   CredentialsError,
   TimeoutError,
@@ -3122,8 +3127,8 @@ function credentialsCsvPath(opts) {
   const hasAccount = opts.accountIndex !== undefined && opts.accountIndex >= 0;
   if (!hasAccount && process.env.UNSANDBOX_PUBLIC_KEY && process.env.UNSANDBOX_SECRET_KEY) return null;
   const index = hasAccount ? opts.accountIndex : parseInt(process.env.UNSANDBOX_ACCOUNT || '0', 10);
-  for (const p of [path.join(getUnsandboxDir(), 'accounts.csv'), 'accounts.csv']) {
-    if (loadCredentialsFromCsv(p, index)) return p;
+  for (const p of [homeAccountsCsvPath(), 'accounts.csv']) {
+    if (p && loadCredentialsFromCsv(p, index)) return p;
   }
   return null;
 }
@@ -3133,7 +3138,7 @@ function credentialsCsvPath(opts) {
  * line, field, comment and the order stay as they are. Temp file (0600) + rename.
  */
 function rewriteAccountsCsv(csvPath, publicKey, newSecret) {
-  const lines = fs.readFileSync(csvPath, 'utf-8').split('\n');
+  const lines = readPrivateNoFollow(csvPath).split('\n');
   let changed = false;
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
@@ -3158,8 +3163,9 @@ async function handleKeyRotate(opts) {
   const [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
   const urlPath = '/keys/self/rotate-secret';
   const body = '{}';
+  // null when HOME is unset/empty: no challenge file can be stored or read
   const unsandboxDir = getUnsandboxDir();
-  const challengeFile = path.join(unsandboxDir,
+  const challengeFile = unsandboxDir && path.join(unsandboxDir,
     'rotate-' + crypto.createHash('sha256').update(pk).digest('hex').slice(0, 16) + '.challenge');
 
   const post = async (otp, challenge) => {
@@ -3205,11 +3211,9 @@ async function handleKeyRotate(opts) {
   if (opts.otp) {
     let challenge;
     try {
+      if (!challengeFile) throw new Error('No home directory');
       // Refuse to follow a symlink planted at the challenge path
-      if (fs.lstatSync(challengeFile).isSymbolicLink()) {
-        throw new Error('Refusing to follow symlink: ' + challengeFile);
-      }
-      challenge = fs.readFileSync(challengeFile, 'utf-8').trim();
+      challenge = readPrivateNoFollow(challengeFile).trim();
     } catch (e) {
       console.error('Error: no rotation in progress; run: un key --rotate');
       process.exit(2);
@@ -3245,6 +3249,10 @@ async function handleKeyRotate(opts) {
         }
         resp = await post(otp, challenge);
       } else {
+        if (!challengeFile) {
+          console.error('Error: HOME is not set; cannot store the rotation challenge. Re-run from a terminal to enter the code.');
+          process.exit(2);
+        }
         fs.mkdirSync(unsandboxDir, { recursive: true, mode: 0o700 });
         fs.chmodSync(unsandboxDir, 0o700);
         writePrivateAtomic(challengeFile, challenge);
@@ -3397,15 +3405,18 @@ Options:
 
 Requires a partner API key with log access enabled.`;
 
+/** Default cursor path, or null when HOME/USERPROFILE is unset/empty (never CWD). */
 function defaultLogCursorPath() {
-  return path.join(process.env.HOME || process.env.USERPROFILE || '', '.unsandbox', 'paas_log_cursor');
+  const home = process.env.HOME || process.env.USERPROFILE;
+  if (!home) return null;
+  return path.join(home, '.unsandbox', 'paas_log_cursor');
 }
 
 function readLogCursor(cursorPath) {
+  if (!cursorPath) return null;
   try {
     // Never read through a symlink
-    if (fs.lstatSync(cursorPath).isSymbolicLink()) return null;
-    const ts = parseInt(fs.readFileSync(cursorPath, 'utf8').trim(), 10);
+    const ts = parseInt(readPrivateNoFollow(cursorPath).trim(), 10);
     if (!(ts > 0)) return null;
     return `${Math.max(5, Math.floor(Date.now() / 1000) - ts)}s`;
   } catch (e) {
@@ -3414,6 +3425,7 @@ function readLogCursor(cursorPath) {
 }
 
 function writeLogCursor(cursorPath) {
+  if (!cursorPath) return;
   try {
     fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
     writePrivateAtomic(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);

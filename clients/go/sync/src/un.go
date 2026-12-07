@@ -289,7 +289,7 @@ func getUnsandboxDir() (string, error) {
 
 // loadCredentialsFromCsv loads credentials from CSV file (public_key,secret_key per line)
 func loadCredentialsFromCsv(csvPath string, accountIndex int) *Credentials {
-	data, err := os.ReadFile(csvPath)
+	data, err := readPrivateNoFollow(csvPath)
 	if err != nil {
 		return nil
 	}
@@ -461,6 +461,46 @@ func writePrivateAtomic(targetPath string, content []byte) error {
 		return err
 	}
 	return nil
+}
+
+// maxPrivateFileSize caps reads of private files (credentials, caches, cursors).
+const maxPrivateFileSize = 1 << 20
+
+// readPrivateNoFollow reads a private file without following symlinks.
+// Symlinks and non-regular files are refused. Our opened file must be our same
+// file Lstat saw (os.SameFile), so a symlink swapped in between is detected.
+// Portable (no O_NOFOLLOW) so it builds on Windows too. Reads are capped at 1 MiB.
+func readPrivateNoFollow(path string) ([]byte, error) {
+	li, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if li.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to follow symlink at %s", path)
+	}
+	if !li.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(li, fi) || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read %s: file changed during open", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPrivateFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPrivateFileSize {
+		return nil, fmt.Errorf("refusing to read %s: larger than %d bytes", path, maxPrivateFileSize)
+	}
+	return data, nil
 }
 
 // makeRequestRawContext makes an authenticated HTTP request to the API with context support
@@ -710,12 +750,12 @@ func loadLanguagesCache() ([]string, bool) {
 		return nil, false
 	}
 
-	data, err := os.ReadFile(cachePath)
+	data, err := readPrivateNoFollow(cachePath)
 	if err != nil {
 		return nil, false
 	}
 
-	stat, err := os.Stat(cachePath)
+	stat, err := os.Lstat(cachePath)
 	if err != nil {
 		return nil, false
 	}
@@ -760,7 +800,7 @@ func saveLanguagesCache(languages []string) {
 		return
 	}
 
-	_ = os.WriteFile(cachePath, data, 0600)
+	_ = writePrivateAtomic(cachePath, data)
 }
 
 // ExecuteCode executes code synchronously (blocks until completion)
@@ -1676,75 +1716,6 @@ func ValidateKeys(creds *Credentials) (map[string]interface{}, error) {
 }
 
 // ============================================================================
-// Image Generation
-// ============================================================================
-
-// ImageOptions contains options for image generation
-type ImageOptions struct {
-	Model   string
-	Size    string // default "1024x1024"
-	Quality string // "standard" or "hd"
-	N       int    // number of images
-}
-
-// ImageResult contains the generated images
-type ImageResult struct {
-	Images    []string `json:"images"`
-	CreatedAt string   `json:"created_at"`
-}
-
-// Image generates images from a text prompt using AI.
-func Image(creds *Credentials, prompt string, opts *ImageOptions) (*ImageResult, error) {
-	if opts == nil {
-		opts = &ImageOptions{}
-	}
-	if opts.Size == "" {
-		opts.Size = "1024x1024"
-	}
-	if opts.Quality == "" {
-		opts.Quality = "standard"
-	}
-	if opts.N == 0 {
-		opts.N = 1
-	}
-
-	payload := map[string]interface{}{
-		"prompt":  prompt,
-		"size":    opts.Size,
-		"quality": opts.Quality,
-		"n":       opts.N,
-	}
-	if opts.Model != "" {
-		payload["model"] = opts.Model
-	}
-
-	response, err := makeRequest("POST", "/image", creds, payload)
-	if err != nil {
-		return nil, err
-	}
-
-	// Extract images array from response
-	var images []string
-	if imagesInterface, ok := response["images"].([]interface{}); ok {
-		for _, img := range imagesInterface {
-			if s, ok := img.(string); ok {
-				images = append(images, s)
-			}
-		}
-	}
-
-	createdAt := ""
-	if ca, ok := response["created_at"].(string); ok {
-		createdAt = ca
-	}
-
-	return &ImageResult{
-		Images:    images,
-		CreatedAt: createdAt,
-	}, nil
-}
-
-// ============================================================================
 // Snapshot Info
 // ============================================================================
 
@@ -2420,7 +2391,7 @@ func readLogCursor() string {
 	if p == "" {
 		return ""
 	}
-	b, err := os.ReadFile(p)
+	b, err := readPrivateNoFollow(p)
 	if err != nil {
 		return ""
 	}
@@ -4365,7 +4336,7 @@ func credentialsCsvPath(opts *CLIOptions) string {
 // rewriteAccountsCsv replaces the secret on the line whose first field is publicKey.
 // Every other line, field, comment and the order stay as they are. Temp file (0600) + rename.
 func rewriteAccountsCsv(path, publicKey, newSecret string) bool {
-	data, err := os.ReadFile(path)
+	data, err := readPrivateNoFollow(path)
 	if err != nil {
 		return false
 	}
@@ -4459,7 +4430,7 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 		if fi, lerr := os.Lstat(challengeFile); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 			return cliError("refusing to read challenge file: "+challengeFile+" is a symlink", ExitInvalidArgs)
 		}
-		raw, err := os.ReadFile(challengeFile)
+		raw, err := readPrivateNoFollow(challengeFile)
 		if err != nil {
 			return cliError("no rotation in progress; run: un key --rotate", ExitInvalidArgs)
 		}
