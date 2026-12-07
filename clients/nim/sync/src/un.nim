@@ -322,32 +322,79 @@ proc printPaymentRateError(status: int, body: string, retryAfterHeader = "") =
   if buyUrl != "": stderr.writeLine("  Buy credit: " & buyUrl)
 
 const CURL_STATUS_MARK = "__UNSB_CURL_STATUS__"
+const CURL_MAX_TIME = " --max-time 120"
 
-proc execCurl(cmd: string): string =
-  # Every caller passes one plain curl invocation, so append a status
-  # trailer (-w) and a header dump (-D, for Retry-After) to it. 402/429
-  # are reported via printPaymentRateError and exit non-zero.
-  let hdrFile = getTempDir() / ("un_nim_hdr_" & $getCurrentProcessId() & ".txt")
-  let raw = execProcess(cmd & " -D " & quoteShell(hdrFile) &
+proc c_mkdtemp(tmpl: cstring): cstring {.importc: "mkdtemp", header: "<stdlib.h>".}
+
+proc makePrivateDir(): string =
+  ## Fresh 0700 temp dir via mkdtemp(3): unpredictable name, owner-only.
+  var tmpl = getTempDir() / "un_nim_XXXXXX"
+  let res = c_mkdtemp(tmpl.cstring)
+  if res.isNil:
+    stderr.writeLine(RED & "Error: cannot create private temp dir" & RESET)
+    quit(1)
+  result = $res
+
+type CurlResult = object
+  status: int        ## HTTP status; 0 = curl never got a response
+  body: string       ## response body without our status trailer
+  retryAfter: string ## Retry-After header value ("" when absent)
+
+proc parseRetryAfter(headers: string): string =
+  for line in headers.splitLines():
+    if line.toLowerAscii().startsWith("retry-after:"):
+      result = line.split(':', 1)[1].strip()
+
+proc curlCapture(cmd: string, body = "", bodyFile = false): CurlResult =
+  ## Run one plain curl invocation inside a fresh 0700 temp dir (removed on
+  ## return). We append --max-time, a header dump (-D, for Retry-After) and a
+  ## status trailer (-w). With bodyFile, our request body goes to a 0600 file
+  ## there and replaces the @BODYFILE placeholder in cmd.
+  let dir = makePrivateDir()
+  defer:
+    try: removeDir(dir)
+    except OSError: discard
+  let hdrFile = dir / "headers"
+  var full = cmd
+  if bodyFile:
+    let bf = dir / "body"
+    writeFile(bf, body)
+    setFilePermissions(bf, {fpUserRead, fpUserWrite})
+    full = full.replace("@BODYFILE", "@" & quoteShell(bf))
+  let raw = execProcess(full & CURL_MAX_TIME & " -D " & quoteShell(hdrFile) &
                         " -w '\\n" & CURL_STATUS_MARK & "%{http_code}'")
-  result = raw
-  var status = 0
+  result.body = raw
   let idx = raw.rfind("\n" & CURL_STATUS_MARK)
   if idx >= 0:
-    status = try: parseInt(raw[idx + 1 + CURL_STATUS_MARK.len .. ^1].strip()) except ValueError: 0
-    result = raw[0 ..< idx]
-  var retryAfter = ""
+    result.status = try: parseInt(raw[idx + 1 + CURL_STATUS_MARK.len .. ^1].strip()) except ValueError: 0
+    result.body = raw[0 ..< idx]
   if fileExists(hdrFile):
     try:
-      for line in readFile(hdrFile).splitLines():
-        if line.toLowerAscii().startsWith("retry-after:"):
-          retryAfter = line.split(':', 1)[1].strip()
-      removeFile(hdrFile)
+      result.retryAfter = parseRetryAfter(readFile(hdrFile))
     except CatchableError:
       discard
-  if status == 402 or status == 429:
-    printPaymentRateError(status, result, retryAfter)
+
+proc quitOnPaymentRate(r: CurlResult) =
+  ## Report HTTP 402 / 429 (honoring Retry-After) and exit non-zero.
+  if r.status == 402 or r.status == 429:
+    printPaymentRateError(r.status, r.body, r.retryAfter)
     quit(1)
+
+proc isOk(r: CurlResult): bool = r.status >= 200 and r.status < 300
+
+proc reportHttpFailure(r: CurlResult) =
+  if r.status == 0:
+    stderr.writeLine(RED & "Error: request failed (no HTTP response)" & RESET)
+  else:
+    stderr.writeLine(RED & "Error: HTTP " & $r.status & RESET)
+  if r.body.strip() != "": stderr.writeLine(r.body.strip())
+
+proc execCurl(cmd: string): string =
+  # Every caller passes one plain curl invocation; 402/429 are reported via
+  # printPaymentRateError and exit non-zero.
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  result = r.body
 
   # Check for timestamp authentication errors
   if result.contains("timestamp") and
@@ -361,17 +408,15 @@ proc execCurl(cmd: string): string =
     quit(1)
 
 proc execCurlPut(endpoint, body, publicKey, secretKey: string): bool =
-  let tmpFile = fmt"/tmp/un_nim_{epochTime().int mod 999999}.txt"
-  writeFile(tmpFile, body)
+  # Our body travels through a 0600 file inside a private mkdtemp dir.
   let authHeaders = buildAuthHeaders("PUT", endpoint, body, publicKey, secretKey)
-  let cmd = fmt"""curl -s -o /dev/null -w '%{{http_code}}' -X PUT '{API_BASE}{endpoint}' -H 'Content-Type: text/plain' {authHeaders} --data-binary @{tmpFile}"""
-  let output = execProcess(cmd).strip()
-  removeFile(tmpFile)
-  try:
-    let status = parseInt(output)
-    return status >= 200 and status < 300
-  except:
+  let cmd = fmt"""curl -s -X PUT '{API_BASE}{endpoint}' -H 'Content-Type: text/plain' {authHeaders} --data-binary @BODYFILE"""
+  let r = curlCapture(cmd, body, bodyFile = true)
+  quitOnPaymentRate(r)
+  if not r.isOk:
+    reportHttpFailure(r)
     return false
+  return true
 
 const MAX_ENV_CONTENT_SIZE = 65536
 
@@ -416,13 +461,13 @@ proc serviceEnvExport(serviceId, publicKey, secretKey: string): string =
 proc serviceEnvDelete(serviceId, publicKey, secretKey: string): bool =
   let path = fmt"/services/{serviceId}/env"
   let authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey)
-  let cmd = fmt"""curl -s -o /dev/null -w '%{{http_code}}' -X DELETE '{API_BASE}/services/{serviceId}/env' {authHeaders}"""
-  let output = execProcess(cmd).strip()
-  try:
-    let status = parseInt(output)
-    return status >= 200 and status < 300
-  except:
+  let cmd = fmt"""curl -s -X DELETE '{API_BASE}/services/{serviceId}/env' {authHeaders}"""
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  if not r.isOk:
+    reportHttpFailure(r)
     return false
+  return true
 
 proc extractJsonField(response, field: string): string =
   let fieldStart = response.find("\"" & field & "\":\"")
@@ -469,79 +514,48 @@ proc handleSudoChallenge(responseData, meth, endpoint, body, publicKey, secretKe
   let authHeaders = buildAuthHeaders(meth, endpoint, body, publicKey, secretKey)
   var cmd: string
   if meth == "DELETE":
-    cmd = fmt"""curl -s -o /dev/null -w '%{{http_code}}' -X DELETE '{API_BASE}{endpoint}' {authHeaders} {otpHeader}{challengeHeader}"""
+    cmd = fmt"""curl -s -X DELETE '{API_BASE}{endpoint}' {authHeaders} {otpHeader}{challengeHeader}"""
   elif meth == "POST":
     let contentType = if body != "": "-H 'Content-Type: application/json'" else: ""
-    cmd = fmt"""curl -s -o /dev/null -w '%{{http_code}}' -X POST '{API_BASE}{endpoint}' {contentType} {authHeaders} {otpHeader}{challengeHeader} --data-binary {quoteShell($body)}"""
+    cmd = fmt"""curl -s -X POST '{API_BASE}{endpoint}' {contentType} {authHeaders} {otpHeader}{challengeHeader} --data-binary {quoteShell($body)}"""
   else:
     return false
 
-  let output = execProcess(cmd).strip()
-  try:
-    let status = parseInt(output)
-    if status >= 200 and status < 300:
-      echo GREEN & "Operation completed successfully" & RESET
-      return true
-    else:
-      stderr.writeLine(RED & "Error: HTTP " & $status & RESET)
-      return false
-  except:
-    stderr.writeLine(RED & "Error: Failed to retry operation" & RESET)
-    return false
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  if r.isOk:
+    echo GREEN & "Operation completed successfully" & RESET
+    return true
+  reportHttpFailure(r)
+  return false
 
 proc execCurlDeleteWithSudo(endpoint, publicKey, secretKey: string): int =
   let authHeaders = buildAuthHeaders("DELETE", endpoint, "", publicKey, secretKey)
-  let cmd = fmt"""curl -s -w '\n%{{http_code}}' -X DELETE '{API_BASE}{endpoint}' {authHeaders}"""
-  let output = execProcess(cmd)
-
-  # Parse response body and status code
-  let lines = output.strip().split('\n')
-  if lines.len < 1:
+  let cmd = fmt"""curl -s -X DELETE '{API_BASE}{endpoint}' {authHeaders}"""
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  if r.status == 0:
     return 500
-
-  let statusLine = lines[^1]
-  let responseBody = if lines.len > 1: lines[0..^2].join("\n") else: ""
-
-  try:
-    let status = parseInt(statusLine)
-    if status == 402 or status == 429:
-      printPaymentRateError(status, responseBody)
-      quit(1)
-    if status == 428:
-      if handleSudoChallenge(responseBody, "DELETE", endpoint, "", publicKey, secretKey):
-        return 200
-      else:
-        return 428
-    return status
-  except:
-    return 500
+  if r.status == 428:
+    if handleSudoChallenge(r.body, "DELETE", endpoint, "", publicKey, secretKey):
+      return 200
+    else:
+      return 428
+  return r.status
 
 proc execCurlPostWithSudo(endpoint, body, publicKey, secretKey: string): int =
   let authHeaders = buildAuthHeaders("POST", endpoint, body, publicKey, secretKey)
-  let cmd = fmt"""curl -s -w '\n%{{http_code}}' -X POST '{API_BASE}{endpoint}' -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($body)}"""
-  let output = execProcess(cmd)
-
-  # Parse response body and status code
-  let lines = output.strip().split('\n')
-  if lines.len < 1:
+  let cmd = fmt"""curl -s -X POST '{API_BASE}{endpoint}' -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($body)}"""
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  if r.status == 0:
     return 500
-
-  let statusLine = lines[^1]
-  let responseBody = if lines.len > 1: lines[0..^2].join("\n") else: ""
-
-  try:
-    let status = parseInt(statusLine)
-    if status == 402 or status == 429:
-      printPaymentRateError(status, responseBody)
-      quit(1)
-    if status == 428:
-      if handleSudoChallenge(responseBody, "POST", endpoint, body, publicKey, secretKey):
-        return 200
-      else:
-        return 428
-    return status
-  except:
-    return 500
+  if r.status == 428:
+    if handleSudoChallenge(r.body, "POST", endpoint, body, publicKey, secretKey):
+      return 200
+    else:
+      return 428
+  return r.status
 
 proc cmdServiceEnv(action, target: string, envs: seq[string], envFile, publicKey, secretKey: string) =
   case action
@@ -732,13 +746,13 @@ proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: str
   let json = fmt"""{{"unfreeze_on_demand":{enabledStr}}}"""
   let path = fmt"/services/{serviceId}"
   let authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey)
-  let cmd = fmt"""curl -s -o /dev/null -w '%{{http_code}}' -X PATCH '{API_BASE}/services/{serviceId}' -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($json)}"""
-  let output = execProcess(cmd).strip()
-  try:
-    let status = parseInt(output)
-    return status >= 200 and status < 300
-  except:
+  let cmd = fmt"""curl -s -X PATCH '{API_BASE}/services/{serviceId}' -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($json)}"""
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  if not r.isOk:
+    reportHttpFailure(r)
     return false
+  return true
 
 proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string) =
   # Handle env subcommand
@@ -991,17 +1005,16 @@ proc cmdKey(buyCredit: bool, publicKey: string, secretKey: string) =
   # Display per CLI_SPEC.md "`un key` output": the API returns no public key,
   # so we print ours; expiry derives from valid_through (ms since epoch).
   let authHeaders = buildAuthHeaders("POST", "/keys/validate", "", publicKey, secretKey)
-  let cmd = "curl -s -w '\\n%{http_code}' -X POST '" & API_BASE & "/keys/validate' " & authHeaders
-  let (rawOut, rc) = execCmdEx(cmd)
-  let raw = rawOut.strip(leading = false, chars = {'\n', '\r'})  # execCmdEx appends a newline
-  let nl = raw.rfind('\n')
-  if rc != 0 or nl < 0:
+  let cmd = "curl -s -X POST '" & API_BASE & "/keys/validate' " & authHeaders
+  let r = curlCapture(cmd)
+  if r.status == 0:
     stderr.writeLine(RED & "Error: request to " & API_BASE & "/keys/validate failed" & RESET)
     quit(1)
-  let code = raw[nl+1..^1].strip()
+  quitOnPaymentRate(r)
+  let code = $r.status
   var kr = newJObject()
   try:
-    let parsed = parseJson(raw[0..<nl])
+    let parsed = parseJson(r.body)
     if parsed.kind == JObject: kr = parsed
   except CatchableError:
     discard
@@ -1259,7 +1272,7 @@ proc logsFetchRaw(source: string, lines: int, since, grep, level, publicKey, sec
   url.addQuery("since", since)
   url.addQuery("grep", grep)
   url.addQuery("level", level)
-  let args = @["-s", "-X", "GET", url] & portalAuthArgs(path, publicKey, secretKey) &
+  let args = @["-s", "--max-time", "120", "-X", "GET", url] & portalAuthArgs(path, publicKey, secretKey) &
              @["-A", "un-cli/2.0", "-w", "\n" & STATUS_MARK & "%{http_code}"]
   var output = ""
   try:
@@ -1479,7 +1492,7 @@ proc cmdLogs(source: string, lines: int, since, grep: string, follow: bool, publ
   if rc != 0: quit(rc)
 
 proc cmdHealth() =
-  let cmd = fmt"""curl -s -X GET '{API_BASE}/health'"""
+  let cmd = fmt"""curl -s --max-time 120 -X GET '{API_BASE}/health'"""
   let response = execProcess(cmd)
   if response.contains("\"status\":\"healthy\"") or response.contains("\"ok\":true"):
     echo GREEN & "API is healthy" & RESET
@@ -1768,16 +1781,11 @@ proc postRotateSecret(publicKey, secretKey, otp, challenge: string): (int, strin
       stderr.writeLine("Error: invalid one-time code or challenge")
       quit(2)
     sudoHeaders = fmt"-H 'X-Sudo-OTP: {otp}' -H 'X-Sudo-Challenge: {challenge}'"
-  let cmd = fmt"""curl -s -w '\n%{{http_code}}' -X POST '{API_BASE}{path}' -H 'Content-Type: application/json' {authHeaders} {sudoHeaders} -d '{{}}'"""
-  let output = execProcess(cmd).strip(leading = false)
-  let nl = output.rfind('\n')
-  let statusStr = if nl >= 0: output[nl+1 .. ^1] else: output
-  let body = if nl >= 0: output[0 ..< nl] else: ""
-  var status = 0
-  try:
-    status = parseInt(statusStr.strip())
-  except ValueError:
-    status = 0
+  let cmd = fmt"""curl -s -X POST '{API_BASE}{path}' -H 'Content-Type: application/json' {authHeaders} {sudoHeaders} -d '{{}}'"""
+  let r = curlCapture(cmd)
+  quitOnPaymentRate(r)
+  let body = r.body
+  let status = r.status
   return (status, body)
 
 proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
