@@ -1541,7 +1541,9 @@ let service_env_delete service_id =
   try
     let _ = curl_delete api_key (Printf.sprintf "/services/%s/env" service_id) in
     true
-  with _ -> false
+  with
+  | Api_error _ as e -> raise e
+  | _ -> false
 
 let service_env_command action target envs env_file =
   match action with
@@ -1692,8 +1694,9 @@ let key_validate_post public_key secret_key =
   Unix.chmod hdr_file 0o600;
   output_string oc headers;
   close_out oc;
-  let cmd = Printf.sprintf "curl -s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s"
-      api_base endpoint (Filename.quote hdr_file) in
+  let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
+  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s"
+      (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
     try let line = input_line ic in read_all (line :: acc)
@@ -1702,10 +1705,14 @@ let key_validate_post public_key secret_key =
   let rev_lines = read_all [] in
   let _ = Unix.close_process_in ic in
   (try Sys.remove hdr_file with _ -> ());
-  match rev_lines with
-  | code :: rest ->
-    ((try int_of_string (String.trim code) with Failure _ -> 0), String.concat "\n" (List.rev rest))
-  | [] -> (0, "")
+  let resp_headers = try read_file resp_hdr_file with _ -> "" in
+  (try Sys.remove resp_hdr_file with _ -> ());
+  let (code, resp_body) = match rev_lines with
+    | code :: rest ->
+      ((try int_of_string (String.trim code) with Failure _ -> 0), String.concat "\n" (List.rev rest))
+    | [] -> (0, "") in
+  check_http_limits code resp_body resp_headers;
+  (code, resp_body)
 
 (* Display key info (CLI_SPEC.md "un key output") *)
 let display_key_result code response public_key =
@@ -1872,8 +1879,9 @@ let rotate_post public_key secret_key sudo =
   let body_file = Filename.temp_file "un_ocaml_body" ".json" in
   write_private_file hdr_file headers;
   write_private_file body_file body;
-  let cmd = Printf.sprintf "curl -s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s --data-binary @%s"
-      api_base endpoint (Filename.quote hdr_file) (Filename.quote body_file) in
+  let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
+  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s --data-binary @%s"
+      (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) (Filename.quote body_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
     try let line = input_line ic in read_all (line :: acc)
@@ -1883,10 +1891,14 @@ let rotate_post public_key secret_key sudo =
   let _ = Unix.close_process_in ic in
   (try Sys.remove hdr_file with _ -> ());
   (try Sys.remove body_file with _ -> ());
-  match rev_lines with
-  | code :: rest ->
-    ((try int_of_string (String.trim code) with Failure _ -> 0), String.concat "\n" (List.rev rest))
-  | [] -> (0, "")
+  let resp_headers = try read_file resp_hdr_file with _ -> "" in
+  (try Sys.remove resp_hdr_file with _ -> ());
+  let (code, resp_body) = match rev_lines with
+    | code :: rest ->
+      ((try int_of_string (String.trim code) with Failure _ -> 0), String.concat "\n" (List.rev rest))
+    | [] -> (0, "") in
+  check_http_limits code resp_body resp_headers;
+  (code, resp_body)
 
 let key_rotate_command otp =
   let (public_key, secret_key) = get_api_keys () in

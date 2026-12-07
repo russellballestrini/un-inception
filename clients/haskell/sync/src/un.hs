@@ -62,7 +62,7 @@ import Data.List (isPrefixOf, intercalate)
 import Data.Char (isDigit, ord, toLower)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
-import Control.Exception (try, catch, Exception, throwIO)
+import Control.Exception (try, catch, Exception, throwIO, finally)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
@@ -1981,6 +1981,29 @@ keyCommand opts = do
     then buyCreditKey apiKey
     else validateKey apiKey
 
+-- | POST a curl config (on stdin, -K -) with extra args; response headers go
+-- to a private temp file (-D, always removed). Throws ApiError on 402 / 429.
+-- Returns (curl exit code, HTTP status, body).
+curlConfigPost :: [String] -> String -> IO (ExitCode, Int, String)
+curlConfigPost args config = do
+  tmpDir <- getTemporaryDirectory
+  (hdrPath, h) <- openTempFile tmpDir "un_hs_resp.hdr"
+  hClose h
+  (ec, out, hdrs) <- (do
+      (ec', out', _) <- readProcessWithExitCode "curl"
+        (["-s", "-D", hdrPath, "-X", "POST", "-w", "\n%{http_code}", "-K", "-"] ++ args) config
+      hdrs' <- BSC.readFile hdrPath
+      return (ec', out', BSC.unpack hdrs'))
+    `finally` (removeFile hdrPath `catch` (\(_ :: IOError) -> return ()))
+  let allLines = lines out
+      (bodyLines, statusLines) = splitAt (length allLines - 1) allLines
+      code = case statusLines of
+        [st] | not (null (filter isDigit st)) -> read (filter isDigit st)
+        _ -> 0
+      body = intercalate "\n" bodyLines
+  checkHttpLimits code body hdrs
+  return (ec, code, body)
+
 -- POST /keys/validate, empty body, signed; headers reach curl on stdin (-K -)
 keyValidatePost :: String -> Maybe String -> IO (Int, String)
 keyValidatePost publicKey mSecret = do
@@ -1991,14 +2014,8 @@ keyValidatePost publicKey mSecret = do
       pairs [] = []
       headers = ["Content-Type: application/json"] ++ pairs authHeaders
       config = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
-  (ec, out, _) <- readProcessWithExitCode "curl"
-    [ "-s", "-X", "POST", "-w", "\n%{http_code}", "-K", "-", apiBase ++ path ] config
-  let allLines = lines out
-      (bodyLines, statusLines) = splitAt (length allLines - 1) allLines
-      code = case statusLines of
-        [st] | not (null (filter isDigit st)) -> read (filter isDigit st)
-        _ -> 0
-  return (if ec /= ExitSuccess && code == 0 then 0 else code, intercalate "\n" bodyLines)
+  (ec, code, body) <- curlConfigPost [apiBase ++ path] config
+  return (if ec /= ExitSuccess && code == 0 then 0 else code, body)
 
 -- Validate API key and show status (CLI_SPEC.md "un key output")
 validateKey :: String -> IO ()
@@ -2183,15 +2200,8 @@ rotatePost publicKey secretKey sudo = do
         Nothing -> []
       headers = ["Content-Type: application/json"] ++ pairs authHeaders ++ sudoHeaders
       config = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
-  (_, out, _) <- readProcessWithExitCode "curl"
-    [ "-s", "-X", "POST", "-w", "\n%{http_code}", "-K", "-", "--data-binary", body
-    , apiBase ++ path ] config
-  let allLines = lines out
-      (bodyLines, statusLines) = splitAt (length allLines - 1) allLines
-      code = case statusLines of
-        [st] | not (null (filter isDigit st)) -> read (filter isDigit st)
-        _ -> 0
-  return (code, intercalate "\n" bodyLines)
+  (_, code, respBody) <- curlConfigPost ["--data-binary", body, apiBase ++ path] config
+  return (code, respBody)
 
 rotateKeyCommand :: Maybe String -> IO ()
 rotateKeyCommand mOtp = do
