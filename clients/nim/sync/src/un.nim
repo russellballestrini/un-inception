@@ -1441,9 +1441,15 @@ proc paasCursorPath(): string =
   let home = getEnv("HOME", "")
   if home == "": "" else: home / ".unsandbox" / "paas_log_cursor"
 
-proc readPaasCursor(): string =
-  let p = paasCursorPath()
-  if p == "" or not fileExists(p): return ""
+proc resolvePaasCursorPath(cursorFile: string): string =
+  ## A non-empty --cursor-file wins and never consults HOME; an empty value
+  ## falls back to the default ~/.unsandbox/paas_log_cursor.
+  if cursorFile != "": cursorFile else: paasCursorPath()
+
+proc readPaasCursor(cursorFile = ""): string =
+  let p = resolvePaasCursorPath(cursorFile)
+  # symlinkExists uses lstat: refuse a (possibly dangling) symlinked cursor.
+  if p == "" or symlinkExists(p) or not fileExists(p): return ""
   try:
     let ts = parseBiggestInt(readFile(p).strip())
     if ts <= 0: return ""
@@ -1453,11 +1459,17 @@ proc readPaasCursor(): string =
   except CatchableError:
     return ""
 
-proc writePaasCursor() =
-  let p = paasCursorPath()
+proc writePaasCursor(cursorFile = "") =
+  let p = resolvePaasCursorPath(cursorFile)
   if p == "": return
   try:
-    createDir(parentDir(p))
+    if cursorFile == "":
+      # Default path only: create/chmod ~/.unsandbox as 0700. A custom
+      # --cursor-file never creates or chmods its parent directory.
+      let dir = parentDir(p)
+      if symlinkExists(dir): return
+      createDir(dir)
+      discard posix.chmod(dir.cstring, posix.Mode(0o700))
     discard writePrivateFile(p, $epochTime().int64 & "\n")
   except CatchableError:
     discard
@@ -1472,7 +1484,7 @@ proc printPaasError(status: int, body: string) =
   if msg != "": stderr.writeLine("Error: HTTP " & $status & " — " & msg)
   else: stderr.writeLine("Error: HTTP " & $status)
 
-proc fetchPaasLogs(source: string, lines: int, since, grep: string, jsonOut: bool, level, publicKey, secretKey: string): int =
+proc fetchPaasLogs(source: string, lines: int, since, grep: string, jsonOut: bool, level, publicKey, secretKey: string, cursorFile = ""): int =
   let (status, body) = logsFetchRaw(source, lines, since, grep, level, publicKey, secretKey)
   if status == 0:
     stderr.writeLine("Error: Network error fetching logs")
@@ -1480,7 +1492,7 @@ proc fetchPaasLogs(source: string, lines: int, since, grep: string, jsonOut: boo
   if status != 200:
     printPaasError(status, body)
     return 1
-  writePaasCursor()
+  writePaasCursor(cursorFile)
   if jsonOut:
     echo body
     return 0
@@ -1588,6 +1600,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1608,7 +1621,7 @@ Requires a partner API key with log access enabled.
 proc cmdPaasLogs(args: seq[string], publicKey, secretKey: string): int =
   var source = "all"
   var lines = 100
-  var since, grep, level = ""
+  var since, grep, level, cursorFile = ""
   var follow, jsonOut = false
   var i = 0
   while i < args.len:
@@ -1628,6 +1641,8 @@ proc cmdPaasLogs(args: seq[string], publicKey, secretKey: string): int =
     elif a in ["--level", "-l"] and hasNext: level = args[i+1]; inc i
     elif a in ["--follow", "-f"]: follow = true
     elif a == "--json": jsonOut = true
+    elif a == "--cursor-file" and hasNext: cursorFile = args[i+1]; inc i
+    elif a.startsWith("--cursor-file="): cursorFile = a["--cursor-file=".len .. ^1]
     elif a in ["-h", "--help"]:
       paasLogsHelp()
       return 0
@@ -1637,9 +1652,9 @@ proc cmdPaasLogs(args: seq[string], publicKey, secretKey: string): int =
     return 1
   if follow: return streamPaasLogs(source, grep, level, publicKey, secretKey)
   if since == "":
-    since = readPaasCursor()
+    since = readPaasCursor(cursorFile)
     if since == "": since = "5m"
-  return fetchPaasLogs(source, lines, since, grep, jsonOut, level, publicKey, secretKey)
+  return fetchPaasLogs(source, lines, since, grep, jsonOut, level, publicKey, secretKey, cursorFile)
 
 proc cmdLogs(source: string, lines: int, since, grep: string, follow: bool, publicKey, secretKey: string) =
   ## Library-style entry kept for compatibility: portal /logs/{source}.

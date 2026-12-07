@@ -1141,11 +1141,21 @@ fn paasCursorPath(allocator: std.mem.Allocator) !?[]u8 {
     return try std.fmt.allocPrint(allocator, "{s}/.unsandbox/paas_log_cursor", .{home});
 }
 
+// A non-empty --cursor-file wins and never consults HOME; null/empty falls
+// back to the default ~/.unsandbox/paas_log_cursor. Caller frees.
+fn resolvePaasCursorPath(allocator: std.mem.Allocator, cursor_file: ?[]const u8) !?[]u8 {
+    if (cursor_file) |c| {
+        if (c.len > 0) return try allocator.dupe(u8, c);
+    }
+    return try paasCursorPath(allocator);
+}
+
 // Seconds since the last successful fetch as "Ns" (min 5), or null. Caller frees.
-fn readPaasCursor(allocator: std.mem.Allocator) !?[]u8 {
-    const p = (try paasCursorPath(allocator)) orelse return null;
+fn readPaasCursor(allocator: std.mem.Allocator, cursor_file: ?[]const u8) !?[]u8 {
+    const p = (try resolvePaasCursorPath(allocator, cursor_file)) orelse return null;
     defer allocator.free(p);
-    const data = fs.cwd().readFileAlloc(allocator, p, 64) catch return null;
+    // O_NOFOLLOW: a symlinked cursor is refused.
+    const data = readFileNoFollow(allocator, p, 64) orelse return null;
     defer allocator.free(data);
     const ts = std.fmt.parseInt(i64, mem.trim(u8, data, &std.ascii.whitespace), 10) catch return null;
     if (ts <= 0) return null;
@@ -1225,10 +1235,23 @@ fn writePrivateAtomicMode(allocator: std.mem.Allocator, path: []const u8, conten
     return false;
 }
 
-fn writePaasCursor(allocator: std.mem.Allocator) void {
-    const p = (paasCursorPath(allocator) catch return) orelse return;
+fn writePaasCursor(allocator: std.mem.Allocator, cursor_file: ?[]const u8) void {
+    const custom = if (cursor_file) |c| c.len > 0 else false;
+    const p = (resolvePaasCursorPath(allocator, cursor_file) catch return) orelse return;
     defer allocator.free(p);
-    if (fs.path.dirname(p)) |d| fs.cwd().makePath(d) catch {};
+    if (!custom) {
+        // Default path only: create/chmod ~/.unsandbox as 0700. A custom
+        // --cursor-file never creates or chmods its parent directory.
+        if (fs.path.dirname(p)) |d| {
+            std.posix.mkdir(d, 0o700) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return,
+            };
+            var dir = fs.cwd().openDir(d, .{ .no_follow = true }) catch return;
+            defer dir.close();
+            dir.chmod(0o700) catch {};
+        }
+    }
     var buf: [32]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, "{d}\n", .{std.time.timestamp()}) catch return;
     _ = writePrivateAtomic(allocator, p, line);
@@ -1272,6 +1295,7 @@ fn paasLogsHelp() void {
         \\  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
         \\  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
         \\  --json             Output raw JSON response
+        \\  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
         \\  -p KEY             Public key
         \\  -k KEY             Secret key
         \\  -h                 Show this help
@@ -1306,6 +1330,7 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
     var since: ?[]const u8 = null;
     var grep: ?[]const u8 = null;
     var level: ?[]const u8 = null;
+    var cursor_file: ?[]const u8 = null;
     var follow = false;
     var json_out = false;
     var i: usize = 3;
@@ -1343,6 +1368,11 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
             follow = true;
         } else if (mem.eql(u8, a, "--json")) {
             json_out = true;
+        } else if (mem.eql(u8, a, "--cursor-file") and has_next) {
+            i += 1;
+            cursor_file = args[i];
+        } else if (mem.startsWith(u8, a, "--cursor-file=")) {
+            cursor_file = a["--cursor-file=".len..];
         } else if (mem.eql(u8, a, "-h") or mem.eql(u8, a, "--help")) {
             paasLogsHelp();
             return 0;
@@ -1354,7 +1384,7 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
     }
     if (follow) return try streamPaasLogs(allocator, source, grep, level, public_key, secret_key);
 
-    const cursor = if (since == null) try readPaasCursor(allocator) else null;
+    const cursor = if (since == null) try readPaasCursor(allocator, cursor_file) else null;
     defer if (cursor) |c| allocator.free(c);
     const eff_since: []const u8 = since orelse (cursor orelse "5m");
     const r = try logsFetchRaw(allocator, source, lines, eff_since, grep, level, public_key, secret_key);
@@ -1368,7 +1398,7 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
         if (!isPaymentRateError(r.status, r.body)) printPaasError(allocator, r.status, r.body);
         return 1;
     }
-    writePaasCursor(allocator);
+    writePaasCursor(allocator, cursor_file);
     const stdout = std.io.getStdOut().writer();
     if (json_out) {
         try stdout.print("{s}\n", .{r.body});
