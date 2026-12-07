@@ -1828,7 +1828,7 @@ health_check <- function() {
 #' @return Version string
 #' @export
 sdk_version <- function() {
-    return("1.0.0")
+    return("4.4.0")
 }
 
 #' HMAC Sign

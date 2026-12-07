@@ -1416,7 +1416,7 @@ sub health-check(Str :$public-key, Str :$secret-key) returns Bool is export {
 
 #| Get SDK version
 sub version() returns Str is export {
-    return '0.1.0';
+    return '4.4.0';
 }
 
 #| Detect programming language from file extension or shebang

@@ -66,7 +66,7 @@
 
 -define(API_BASE, api_base()).
 -define(PORTAL_BASE, portal_base()).
--define(VERSION, "4.2.0").
+-define(VERSION, "4.4.0").
 -define(LANGUAGES_CACHE_TTL, 3600).
 
 %% ============================================================================

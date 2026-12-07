@@ -1555,7 +1555,7 @@
     (catch Exception _ false)))
 
 (defn version []
-  "4.2.0")
+  "4.4.0")
 
 (defn image-command [action id source-type visibility name ports]
   (case action

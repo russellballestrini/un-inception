@@ -414,7 +414,7 @@ parseExecute args =
 
 -- SDK Version
 sdkVersion :: String
-sdkVersion = "4.2.0"
+sdkVersion = "4.4.0"
 
 -- | Return the SDK version
 version :: String

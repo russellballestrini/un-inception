@@ -1660,6 +1660,14 @@ static int json_number_field(const char *json, const char *key, long long *out) 
     return 0;
 }
 
+// Body fallback for the Retry-After header: the API sends "retry_after_s"
+// (seconds) on retryable service/session errors; older bodies used
+// "retry_after". Prefer the documented key, then the legacy one.
+static int json_retry_after_field(const char *json, long long *out) {
+    if (json_number_field(json, "retry_after_s", out)) return 1;
+    return json_number_field(json, "retry_after", out);
+}
+
 static char* json_top_raw(const char *json, const char *key);
 static char* json_top_text(const char *json, const char *key);
 
@@ -1683,7 +1691,7 @@ static void print_upgrade_hint(const char *body) {
 
 // Format and print structured HTTP error responses (especially 402, 409, 429, 503).
 // retry_after_hdr: seconds from the Retry-After response header, or -1 if absent.
-// The header wins over a body "retry_after" field when both are present.
+// The header wins over a body "retry_after_s" / "retry_after" field when both are present.
 void print_http_error_ex(long http_code, const char *body, long retry_after_hdr) {
     const char *b = body ? body : "";
     char *error = extract_json_string(b, "error");
@@ -1751,7 +1759,7 @@ void print_http_error_ex(long http_code, const char *body, long retry_after_hdr)
         long long retry_after = 0;
         if (retry_after_hdr >= 0) {
             fprintf(stderr, "  Retry after %ld seconds.\n", retry_after_hdr);
-        } else if (json_number_field(b, "retry_after", &retry_after) && retry_after > 0) {
+        } else if (json_retry_after_field(b, &retry_after) && retry_after > 0) {
             fprintf(stderr, "  Retry after %lld seconds.\n", retry_after);
         }
     } else if (http_code == 503) {
@@ -1762,7 +1770,12 @@ void print_http_error_ex(long http_code, const char *body, long retry_after_hdr)
         } else {
             fprintf(stderr, "Error: Service temporarily unavailable (HTTP 503). Please try again shortly.\n");
         }
-        if (retry_after_hdr >= 0) fprintf(stderr, "  Retry after %ld seconds.\n", retry_after_hdr);
+        long long retry_after_503 = 0;
+        if (retry_after_hdr >= 0) {
+            fprintf(stderr, "  Retry after %ld seconds.\n", retry_after_hdr);
+        } else if (json_retry_after_field(b, &retry_after_503) && retry_after_503 > 0) {
+            fprintf(stderr, "  Retry after %lld seconds.\n", retry_after_503);
+        }
     } else {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (message && message[0]) {
@@ -2532,7 +2545,7 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
             long long json_ra = 0;
             if (hdr_info.has_retry_after) {
                 delay_ms = hdr_info.retry_after_sec > 0 ? hdr_info.retry_after_sec * 1000L : 50L;
-            } else if (json_number_field(response.data, "retry_after", &json_ra) && json_ra >= 0) {
+            } else if (json_retry_after_field(response.data, &json_ra) && json_ra >= 0) {
                 long clamped = json_ra > 60 ? 60 : (long)json_ra;
                 delay_ms = clamped > 0 ? clamped * 1000L : 50L;
             } else {
@@ -2560,8 +2573,12 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
                 free(response.data);
                 break;
             }
+            long long json_ra5 = 0;
             if (hdr_info.has_retry_after) {
                 custom_backoff_ms = hdr_info.retry_after_sec > 0 ? hdr_info.retry_after_sec * 1000L : 50L;
+            } else if (json_retry_after_field(response.data, &json_ra5) && json_ra5 >= 0) {
+                long clamped = json_ra5 > 60 ? 60 : (long)json_ra5;
+                custom_backoff_ms = clamped > 0 ? clamped * 1000L : 50L;
             }
             char *msg = extract_json_string(response.data, "message");
             fprintf(stderr, "Server error %ld%s%s, retrying... (%d/%d)\n",
@@ -3715,7 +3732,7 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
             long long body_ra = 0;
             if (session_retry_after >= 0) {
                 fprintf(stderr, "  Retry after %ld seconds.\n", session_retry_after);
-            } else if (json_number_field(response.data, "retry_after", &body_ra) && body_ra > 0) {
+            } else if (json_retry_after_field(response.data, &body_ra) && body_ra > 0) {
                 fprintf(stderr, "  Retry after %lld seconds.\n", body_ra);
             }
             print_upgrade_hint(response.data);

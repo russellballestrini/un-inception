@@ -1875,7 +1875,7 @@ fun parseArgs(args: Array<String>): Args {
 /**
  * SDK version string.
  */
-fun version(): String = "4.2.0"
+fun version(): String = "4.4.0"
 
 /**
  * Check API health status.

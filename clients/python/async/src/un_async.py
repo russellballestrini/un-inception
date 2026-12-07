@@ -3455,7 +3455,7 @@ async def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
 # Utility Functions
 # =============================================================================
 
-SDK_VERSION = "4.2.0"
+SDK_VERSION = "4.4.0"
 
 
 def version() -> str:
@@ -3463,7 +3463,7 @@ def version() -> str:
     Get the SDK version string.
 
     Returns:
-        Version string (e.g., "4.2.0")
+        Version string (e.g., "4.4.0")
     """
     return SDK_VERSION
 

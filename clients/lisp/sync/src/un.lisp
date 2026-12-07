@@ -1407,7 +1407,7 @@
     (search "ok" result)))
 
 (defun sdk-version ()
-  "4.2.0")
+  "4.4.0")
 
 (defun image-cmd (action id name ports source-type visibility-mode)
   (let ((api-key (get-api-key)))

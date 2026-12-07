@@ -3444,7 +3444,7 @@ fn stream_paas_logs(creds: &Credentials, source: &str, grep: Option<&str>, level
 // =============================================================================
 
 /// SDK version string
-pub const SDK_VERSION: &str = "4.2.0";
+pub const SDK_VERSION: &str = "4.4.0";
 
 /// Compute HMAC-SHA256 signature for a message.
 ///
@@ -3499,7 +3499,7 @@ pub fn health_check() -> bool {
 /// Get the SDK version string.
 ///
 /// # Returns
-/// Version string (e.g., "4.2.0")
+/// Version string (e.g., "4.4.0")
 pub fn version() -> &'static str {
     SDK_VERSION
 }

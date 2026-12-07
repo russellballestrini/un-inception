@@ -641,7 +641,7 @@ string extractJsonField(string response, string field) {
 // Library Functions for D SDK (matching C reference un.h)
 // ============================================================================
 
-immutable string SDK_VERSION = "4.2.0";
+immutable string SDK_VERSION = "4.4.0";
 
 // Execute code synchronously
 // os: "" (API default), "linux" or "freebsd"

@@ -1719,7 +1719,7 @@ func healthCheck() throws -> [String: Any] {
 /// Get SDK version information
 func getVersion() -> [String: String] {
     return [
-        "version": "1.0.0",
+        "version": "4.4.0",
         "api": API_BASE,
         "portal": PORTAL_BASE
     ]

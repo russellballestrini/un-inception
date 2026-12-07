@@ -73,7 +73,7 @@ defmodule Un do
   @reset "\e[0m"
 
   @languages_cache_ttl 3600
-  @version "4.2.0"
+  @version "4.4.0"
 
   # ============================================================================
   # Types

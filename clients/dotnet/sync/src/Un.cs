@@ -2469,7 +2469,7 @@ public static class Unsandbox
         catch { return false; }
     }
 
-    public static string Version() => "4.2.50";
+    public static string Version() => "4.4.0";
 
     public static string? LastError() => _lastError;
 

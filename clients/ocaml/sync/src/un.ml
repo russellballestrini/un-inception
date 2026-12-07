@@ -1127,7 +1127,7 @@ end
    ============================================================================ *)
 
 (** SDK version *)
-let sdk_version = "4.2.0"
+let sdk_version = "4.4.0"
 
 (** Return the SDK version *)
 let version () = sdk_version

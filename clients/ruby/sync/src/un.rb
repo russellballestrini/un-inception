@@ -1896,7 +1896,7 @@ module Un
     # Utility Functions
     # ============================================================================
 
-    SDK_VERSION = '4.2.0'
+    SDK_VERSION = '4.4.0'
 
     # Thread-local storage for last error
     @last_error = nil
@@ -1914,10 +1914,10 @@ module Un
 
     # Get the SDK version string
     #
-    # @return [String] Version string (e.g., "4.2.0")
+    # @return [String] Version string (e.g., "4.4.0")
     #
     # @example
-    #     puts Un.version  # "4.2.0"
+    #     puts Un.version  # "4.4.0"
     def version
       SDK_VERSION
     end

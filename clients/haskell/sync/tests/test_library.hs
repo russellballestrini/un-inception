@@ -53,7 +53,7 @@ extToLang ext = lookup ext extMap
              ]
 
 sdkVersion :: String
-sdkVersion = "4.2.0"
+sdkVersion = "4.4.0"
 
 detectLanguage :: String -> Maybe String
 detectLanguage filename = extToLang (takeExtension filename)

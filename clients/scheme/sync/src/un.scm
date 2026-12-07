@@ -1427,7 +1427,7 @@
     (string-contains result "ok")))
 
 (define (sdk-version)
-  "4.2.0")
+  "4.4.0")
 
 (define (image-cmd action id source-type visibility-mode name ports)
   (let ((api-key (get-api-key)))

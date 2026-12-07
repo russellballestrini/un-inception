@@ -517,7 +517,7 @@ fn execCurlPut(allocator: std.mem.Allocator, endpoint: []const u8, body: []const
 // Library Functions for Zig SDK (matching C reference un.h)
 // ============================================================================
 
-pub const SDK_VERSION = "4.2.0";
+pub const SDK_VERSION = "4.4.0";
 
 // Generic API request helper
 fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {

@@ -1792,7 +1792,7 @@ Future<bool> healthCheck() async {
 }
 
 String sdkVersion() {
-  return '4.2.0';
+  return '4.4.0';
 }
 
 /// The accounts.csv the credentials came from, or null (flags / environment

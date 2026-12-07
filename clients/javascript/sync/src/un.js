@@ -2388,12 +2388,12 @@ async function logsStream(source = 'all', grep = null, callback = null, publicKe
 // Utility Functions
 // ============================================================================
 
-const SDK_VERSION = '4.2.0';
+const SDK_VERSION = '4.4.0';
 
 /**
  * Get the SDK version string.
  *
- * Returns: string (e.g., "4.2.0")
+ * Returns: string (e.g., "4.4.0")
  */
 function sdkVersion() {
   return SDK_VERSION;

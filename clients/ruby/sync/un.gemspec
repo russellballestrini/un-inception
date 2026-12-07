@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |spec|
   spec.name          = 'un'
-  spec.version       = '0.1.0'
+  spec.version       = '4.4.0'
   spec.authors       = ['Unsandbox']
   spec.email         = ['support@unsandbox.com']
 

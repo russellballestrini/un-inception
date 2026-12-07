@@ -1823,7 +1823,7 @@ end
 # Library API Functions (for import/use as a module)
 # =============================================================================
 
-const VERSION = "1.0.0"
+const VERSION = "4.4.0"
 
 """
     execute(language::String, code::String; kwargs...) -> Dict

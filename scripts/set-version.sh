@@ -15,9 +15,15 @@
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
-# Set version across VERSION file and all client source files
-# Usage: scripts/set-version.sh 4.2.0
-# Or: make set-version VERSION=4.2.0
+# Set version across VERSION file and every SDK / package / test version
+# location in clients/.
+# Usage: scripts/set-version.sh 4.4.0
+# Or: make set-version VERSION=4.4.0
+#
+# Each location is declared as a literal PREFIX and SUFFIX surrounding an
+# X.Y.Z version. The script requires exactly one matching line per location
+# (so a renamed constant fails loudly instead of being silently skipped) and
+# verifies the new string afterwards. Any miss exits non-zero.
 
 set -e
 
@@ -25,161 +31,123 @@ VERSION="${1:-}"
 
 if [ -z "$VERSION" ]; then
     echo "Usage: $0 <version>"
-    echo "Example: $0 4.2.0"
+    echo "Example: $0 4.4.0"
     exit 1
 fi
 
 # Validate version format (X.Y.Z)
 if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-    echo "Error: Version must be in format X.Y.Z (e.g., 4.2.0)"
+    echo "Error: Version must be in format X.Y.Z (e.g., 4.4.0)"
     exit 1
 fi
 
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
 echo "Setting version to $VERSION..."
 
-# Track files updated
 UPDATED=0
+FAILED=0
+SEMVER='[0-9]\+\.[0-9]\+\.[0-9]\+'
 
-# 1. VERSION file
+# Escape a literal for use inside a sed BRE pattern.
+re_escape() { printf '%s' "$1" | sed 's/[]\/$*.^[]/\\&/g'; }
+# Escape a literal for use inside a sed replacement.
+repl_escape() { printf '%s' "$1" | sed 's/[\/&]/\\&/g'; }
+
+# bump FILE PREFIX SUFFIX [anchor]
+#   Replace PREFIX<semver>SUFFIX with PREFIX$VERSION SUFFIX in FILE.
+#   With "anchor", PREFIX must start the line (e.g. Cargo.toml [package]).
+bump() {
+    local file="$1" prefix="$2" suffix="$3" anchor="${4:-}"
+    local pre suf rpre rsuf start="" pattern count
+    if [ ! -f "$file" ]; then
+        echo "  ✗ $file (missing)"
+        FAILED=$((FAILED + 1))
+        return 0
+    fi
+    pre=$(re_escape "$prefix")
+    suf=$(re_escape "$suffix")
+    rpre=$(repl_escape "$prefix")
+    rsuf=$(repl_escape "$suffix")
+    [ "$anchor" = "anchor" ] && start='^'
+    pattern="${start}${pre}${SEMVER}${suf}"
+    count=$(grep -c -- "$pattern" "$file" || true)
+    if [ "$count" != "1" ]; then
+        echo "  ✗ $file: expected 1 match for '${prefix}X.Y.Z${suffix}', found $count"
+        FAILED=$((FAILED + 1))
+        return 0
+    fi
+    sed -i "s/${pattern}/${rpre}$(repl_escape "$VERSION")${rsuf}/" "$file"
+    if ! grep -qF -- "${prefix}${VERSION}${suffix}" "$file"; then
+        echo "  ✗ $file: '${prefix}${VERSION}${suffix}' not present after update"
+        FAILED=$((FAILED + 1))
+        return 0
+    fi
+    echo "  ✓ $file"
+    UPDATED=$((UPDATED + 1))
+}
+
+# VERSION file (source of truth)
 echo "$VERSION" > VERSION
 echo "  ✓ VERSION"
 UPDATED=$((UPDATED + 1))
 
-# 2. C SDK - unsandbox_version() return value
-if [ -f "clients/c/src/un.c" ]; then
-    sed -i "s/return \"[0-9]\+\.[0-9]\+\.[0-9]\+\";/return \"$VERSION\";/" clients/c/src/un.c
-    echo "  ✓ clients/c/src/un.c"
-    UPDATED=$((UPDATED + 1))
-fi
+# --- Package manifests -------------------------------------------------------
+bump clients/python/sync/setup.py            'version="'             '",'
+bump clients/python/async/setup.py           'version="'             '",'
+bump clients/javascript/sync/package.json    '"version": "'          '"'
+bump clients/javascript/async/package.json   '"version": "'          '"'
+bump clients/rust/sync/Cargo.toml            'version = "'           '"'   anchor
+bump clients/rust/async/Cargo.toml           'version = "'           '"'   anchor
+bump clients/ruby/sync/un.gemspec            "spec.version       = '" "'"
 
-# 3. Python sync __init__.py
-if [ -f "clients/python/sync/src/__init__.py" ]; then
-    sed -i "s/__version__ = \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/__version__ = \"$VERSION\"/" clients/python/sync/src/__init__.py
-    echo "  ✓ clients/python/sync/src/__init__.py"
-    UPDATED=$((UPDATED + 1))
-fi
+# --- SDK version constants / functions --------------------------------------
+bump clients/c/src/un.c                      '    return "'           '";'
+bump clients/python/sync/src/__init__.py     '__version__ = "'       '"'
+bump clients/python/sync/src/un.py           'SDK_VERSION = "'       '"'
+bump clients/python/async/src/un_async.py    'SDK_VERSION = "'       '"'
+bump clients/javascript/sync/src/un.js       "const SDK_VERSION = '" "';"
+bump clients/typescript/sync/src/un.ts       'const SDK_VERSION = "' '";'
+bump clients/go/sync/src/un.go               'const SDKVersion = "'  '"'
+bump clients/rust/sync/src/lib.rs            'pub const SDK_VERSION: &str = "' '";'
+bump clients/java/sync/src/Un.java           '        return "'       '";'
+bump clients/kotlin/sync/src/un.kt           'fun version(): String = "' '"'
+bump clients/groovy/sync/src/un.groovy       '    return "'           '"'
+bump clients/groovy/sync/src/un.groovy       ' * @version '          ''
+bump clients/ruby/sync/src/un.rb             "SDK_VERSION = '"       "'"
+bump clients/php/sync/src/un.php             "public const SDK_VERSION = '" "';"
+bump clients/perl/sync/src/un.pl             'our $VERSION = "'      '";'
+bump clients/lua/sync/src/un.lua             'Un.VERSION = "'        '"'
+bump clients/cpp/sync/src/un.cpp             'const string SDK_VERSION = "' '";'
+bump clients/d/sync/src/un.d                 'immutable string SDK_VERSION = "' '";'
+bump clients/dart/sync/src/un.dart           "  return '"            "';"
+bump clients/zig/sync/src/un.zig             'pub const SDK_VERSION = "' '";'
+bump clients/elixir/sync/src/un.ex           '@version "'            '"'
+bump clients/erlang/sync/src/un.erl          '-define(VERSION, "'    '").'
+bump clients/haskell/sync/src/un.hs          'sdkVersion = "'        '"'
+bump clients/ocaml/sync/src/un.ml            'let sdk_version = "'   '"'
+bump clients/clojure/sync/src/un.clj         '  "'                   '")'
+bump clients/lisp/sync/src/un.lisp           '  "'                   '")'
+bump clients/scheme/sync/src/un.scm          '  "'                   '")'
+bump clients/raku/sync/src/un.raku           "    return '"          "';"
+bump clients/awk/sync/src/un.awk             'VERSION = "'           '"'
+bump clients/bash/sync/src/un.sh             'VERSION="'             '"'   anchor
+bump clients/tcl/sync/src/un.tcl             'variable VERSION "'    '"'
+bump clients/julia/sync/src/un.jl            'const VERSION = "'     '"'
+bump clients/r/sync/src/un.r                 '    return("'          '")'
+bump clients/swift/sync/src/un.swift         '"version": "'          '",'
+bump clients/dotnet/sync/src/Un.cs           'const string VERSION = "' '";'
+bump clients/dotnet/sync/src/Un.cs           'public static string Version() => "' '";'
+bump clients/dotnet/async/src/Un.cs          'const string VERSION = "' '";'
+bump clients/csharp/sync/src/Un.cs           'private const string VERSION = "' '";'
 
-# 4. Python sync setup.py
-if [ -f "clients/python/sync/setup.py" ]; then
-    sed -i "s/version=\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/version=\"$VERSION\"/" clients/python/sync/setup.py
-    echo "  ✓ clients/python/sync/setup.py"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 5. Python async setup.py
-if [ -f "clients/python/async/setup.py" ]; then
-    sed -i "s/version=\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/version=\"$VERSION\"/" clients/python/async/setup.py
-    echo "  ✓ clients/python/async/setup.py"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 6. Lua SDK
-if [ -f "clients/lua/sync/src/un.lua" ]; then
-    sed -i "s/Un\.VERSION = \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/Un.VERSION = \"$VERSION\"/" clients/lua/sync/src/un.lua
-    echo "  ✓ clients/lua/sync/src/un.lua"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 7. Perl SDK
-if [ -f "clients/perl/sync/src/un.pl" ]; then
-    sed -i "s/our \$VERSION = \"[0-9]\+\.[0-9]\+\.[0-9]\+\";/our \$VERSION = \"$VERSION\";/" clients/perl/sync/src/un.pl
-    echo "  ✓ clients/perl/sync/src/un.pl"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 8. Groovy SDK (javadoc @version tag)
-if [ -f "clients/groovy/sync/src/un.groovy" ]; then
-    sed -i "s/@version [0-9]\+\.[0-9]\+\.[0-9]\+/@version $VERSION/" clients/groovy/sync/src/un.groovy
-    echo "  ✓ clients/groovy/sync/src/un.groovy"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 9. JavaScript package.json (if exists)
-if [ -f "clients/javascript/sync/package.json" ]; then
-    sed -i "s/\"version\": \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/\"version\": \"$VERSION\"/" clients/javascript/sync/package.json
-    echo "  ✓ clients/javascript/sync/package.json"
-    UPDATED=$((UPDATED + 1))
-fi
-
-if [ -f "clients/javascript/async/package.json" ]; then
-    sed -i "s/\"version\": \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/\"version\": \"$VERSION\"/" clients/javascript/async/package.json
-    echo "  ✓ clients/javascript/async/package.json"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 10. TypeScript package.json (if exists)
-if [ -f "clients/typescript/sync/package.json" ]; then
-    sed -i "s/\"version\": \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/\"version\": \"$VERSION\"/" clients/typescript/sync/package.json
-    echo "  ✓ clients/typescript/sync/package.json"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 11. Rust Cargo.toml (if exists)
-if [ -f "clients/rust/sync/Cargo.toml" ]; then
-    sed -i "s/^version = \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/version = \"$VERSION\"/" clients/rust/sync/Cargo.toml
-    echo "  ✓ clients/rust/sync/Cargo.toml"
-    UPDATED=$((UPDATED + 1))
-fi
-
-if [ -f "clients/rust/async/Cargo.toml" ]; then
-    sed -i "s/^version = \"[0-9]\+\.[0-9]\+\.[0-9]\+\"/version = \"$VERSION\"/" clients/rust/async/Cargo.toml
-    echo "  ✓ clients/rust/async/Cargo.toml"
-    UPDATED=$((UPDATED + 1))
-fi
-
-# 12. Go module (if has version constant)
-for gofile in clients/go/sync/src/un.go clients/go/async/src/un_async.go; do
-    if [ -f "$gofile" ]; then
-        if grep -q 'Version.*=.*"[0-9]\+\.[0-9]\+\.[0-9]\+"' "$gofile"; then
-            sed -i "s/Version.*=.*\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/Version = \"$VERSION\"/" "$gofile"
-            echo "  ✓ $gofile"
-            UPDATED=$((UPDATED + 1))
-        fi
-    fi
-done
-
-# 13. Ruby gemspec or version constant
-if [ -f "clients/ruby/sync/src/un.rb" ]; then
-    if grep -q 'VERSION.*=.*"[0-9]\+\.[0-9]\+\.[0-9]\+"' "clients/ruby/sync/src/un.rb"; then
-        sed -i "s/VERSION.*=.*\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/VERSION = \"$VERSION\"/" clients/ruby/sync/src/un.rb
-        echo "  ✓ clients/ruby/sync/src/un.rb"
-        UPDATED=$((UPDATED + 1))
-    fi
-fi
-
-# 14. Java/Kotlin version in source (if exists)
-for javafile in clients/java/sync/src/Un.java clients/kotlin/sync/src/un.kt; do
-    if [ -f "$javafile" ]; then
-        if grep -q 'VERSION.*=.*"[0-9]\+\.[0-9]\+\.[0-9]\+"' "$javafile"; then
-            sed -i "s/VERSION.*=.*\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/VERSION = \"$VERSION\"/" "$javafile"
-            echo "  ✓ $javafile"
-            UPDATED=$((UPDATED + 1))
-        fi
-    fi
-done
-
-# 15. .NET 10 (dotnet) - const string VERSION = "X.Y.Z";
-for dotnetfile in clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
-    if [ -f "$dotnetfile" ]; then
-        sed -i "s/const string VERSION = \"[0-9]\+\.[0-9]\+\.[0-9]\+\";/const string VERSION = \"$VERSION\";/" "$dotnetfile"
-        echo "  ✓ $dotnetfile"
-        UPDATED=$((UPDATED + 1))
-    fi
-done
-
-# 16. C# Mono - VERSION constant (if exists)
-for csharpfile in clients/csharp/sync/src/Un.cs clients/csharp/async/src/Un.cs; do
-    if [ -f "$csharpfile" ]; then
-        if grep -q 'VERSION.*=.*"[0-9]\+\.[0-9]\+\.[0-9]\+"' "$csharpfile"; then
-            sed -i "s/VERSION.*=.*\"[0-9]\+\.[0-9]\+\.[0-9]\+\"/VERSION = \"$VERSION\"/" "$csharpfile"
-            echo "  ✓ $csharpfile"
-            UPDATED=$((UPDATED + 1))
-        fi
-    fi
-done
+# --- Tests that pin the SDK version ------------------------------------------
+bump clients/haskell/sync/tests/test_library.hs 'sdkVersion = "'     '"'
+bump clients/ocaml/sync/tests/test_library.ml   'let sdk_version = "' '"'
 
 echo ""
-echo "Done! Updated $UPDATED files to version $VERSION"
-echo ""
-echo "Verify with:"
-echo "  grep -rn '$VERSION' VERSION clients/*/sync/src/* clients/*/async/src/* 2>/dev/null | grep -v node_modules | head -20"
+if [ "$FAILED" -gt 0 ]; then
+    echo "FAILED: $FAILED location(s) could not be updated ($UPDATED updated)"
+    exit 1
+fi
+echo "Done! Updated $UPDATED locations to version $VERSION"

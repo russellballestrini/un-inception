@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-VERSION="4.2.50"
+VERSION="4.4.0"
 API_BASE="${UNSANDBOX_API_URL:-https://api.unsandbox.com}"
 while [ "${API_BASE%/}" != "$API_BASE" ]; do API_BASE="${API_BASE%/}"; done
 PORTAL_BASE="${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}"

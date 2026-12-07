@@ -44,7 +44,7 @@
 # Requires: UNSANDBOX_API_KEY environment variable
 
 BEGIN {
-    VERSION = "4.2.50"
+    VERSION = "4.4.0"
     API_BASE = ENVIRON["UNSANDBOX_API_URL"]
     if (API_BASE == "") API_BASE = "https://api.unsandbox.com"
     sub(/\/+$/, "", API_BASE)

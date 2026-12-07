@@ -61,7 +61,7 @@ import * as child_process from 'child_process';
 const API_BASE = (process.env.UNSANDBOX_API_URL || "https://api.unsandbox.com").replace(/\/+$/, "");
 const PORTAL_BASE = (process.env.UNSANDBOX_PORTAL_URL || "https://unsandbox.com").replace(/\/+$/, "");
 const LANGUAGES_CACHE_TTL = 3600;  // 1 hour in seconds
-const SDK_VERSION = "4.2.0";
+const SDK_VERSION = "4.4.0";
 
 // Thread-local error storage
 let _lastError: string | null = null;

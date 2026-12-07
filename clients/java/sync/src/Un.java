@@ -3602,10 +3602,10 @@ public class Un {
     /**
      * Get SDK version string.
      *
-     * @return Version string (e.g., "4.2.0")
+     * @return Version string (e.g., "4.4.0")
      */
     public static String version() {
-        return "4.2.0";
+        return "4.4.0";
     }
 
     /**

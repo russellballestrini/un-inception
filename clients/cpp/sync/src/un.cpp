@@ -771,7 +771,7 @@ void set_unfreeze_on_demand(const string& service_id, bool enabled, const string
 // Library Functions for C++ SDK (matching C reference un.h)
 // ============================================================================
 
-const string SDK_VERSION = "4.2.0";
+const string SDK_VERSION = "4.4.0";
 
 // Execute code synchronously
 // os: optional target OS, "linux" or "freebsd" ("" = omitted, API default linux)

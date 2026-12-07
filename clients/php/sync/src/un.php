@@ -2324,12 +2324,12 @@ HELP;
     // Utility Functions
     // =========================================================================
 
-    public const SDK_VERSION = '4.2.0';
+    public const SDK_VERSION = '4.4.0';
 
     /**
      * Get the SDK version string.
      *
-     * @return string Version string (e.g., "4.2.0")
+     * @return string Version string (e.g., "4.4.0")
      */
     public static function version(): string {
         return self::SDK_VERSION;

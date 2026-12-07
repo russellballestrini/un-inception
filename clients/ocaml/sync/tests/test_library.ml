@@ -15,7 +15,7 @@ let yellow = "\x1b[33m"
 let reset = "\x1b[0m"
 
 (* Inline implementation for testing (matches un.ml) *)
-let sdk_version = "4.2.0"
+let sdk_version = "4.4.0"
 
 let ext_to_lang ext =
   match ext with

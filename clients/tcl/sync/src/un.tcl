@@ -28,7 +28,7 @@ package require sha256
 ::http::register https 443 ::tls::socket
 
 namespace eval Un {
-    variable VERSION "4.2.50"
+    variable VERSION "4.4.0"
     variable API_BASE [string trimright [expr {[info exists ::env(UNSANDBOX_API_URL)] && $::env(UNSANDBOX_API_URL) ne "" ? $::env(UNSANDBOX_API_URL) : "https://api.unsandbox.com"}] /]
     variable PORTAL_BASE [string trimright [expr {[info exists ::env(UNSANDBOX_PORTAL_URL)] && $::env(UNSANDBOX_PORTAL_URL) ne "" ? $::env(UNSANDBOX_PORTAL_URL) : "https://unsandbox.com"}] /]
     variable LANGUAGES_CACHE_TTL 3600
