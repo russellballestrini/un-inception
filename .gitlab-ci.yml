@@ -292,6 +292,20 @@ report:
   stage: report
   needs:
     - generate-documentation
+    # filter-results.sh aggregates these jobs' JUnit XML + JSON artifacts.
+    # optional: true so a pipeline where one is absent does not block report.
+    - job: validate-examples
+      artifacts: true
+      optional: true
+    - job: science-validate-examples
+      artifacts: true
+      optional: true
+    - job: science-lint-sdks
+      artifacts: true
+      optional: true
+    - job: science-benchmark-clients
+      artifacts: true
+      optional: true
   script:
     - bash scripts/filter-results.sh
     - |
@@ -462,6 +476,8 @@ perf-aggregate-report:
   stage: report
   needs:
     - perf-report
+    - job: build
+      artifacts: true
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: 0

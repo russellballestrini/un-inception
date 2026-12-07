@@ -50,6 +50,8 @@ EXAMPLES_DIR="${PROJECT_ROOT}/clients"
 UNSANDBOX_API_URL="${UNSANDBOX_API_URL:-https://api.unsandbox.com}"
 PARALLEL_JOBS="${PARALLEL_JOBS:-4}"
 TIMEOUT_SECONDS=30
+# Native build+run (gcc / go run / cargo run) includes compile time
+NATIVE_TIMEOUT_SECONDS="${NATIVE_TIMEOUT_SECONDS:-600}"
 VERBOSE="${VERBOSE:-0}"
 
 # Colors for output
@@ -63,6 +65,7 @@ NC='\033[0m' # No Color
 TOTAL_EXAMPLES=0
 TOTAL_VALIDATED=0
 TOTAL_FAILED=0
+TOTAL_SKIPPED=0
 
 # Check if we have valid API credentials
 has_api_credentials() {
@@ -355,6 +358,70 @@ execute_local_file() {
     esac
 }
 
+# Helper: Multi-file / crate SDK examples that cannot compile through a
+# single-file POST /execute (they link against our SDK sources). These are
+# validated via their native local build+run step instead.
+# Prints: c | go-async | rust-sync (or nothing)
+native_build_kind() {
+    local file=$1
+    case "$file" in
+        */clients/c/examples/*.c) echo "c" ;;
+        */clients/go/async/examples/*.go) echo "go-async" ;;
+        */clients/rust/sync/examples/*.rs) echo "rust-sync" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Helper: Print our missing toolchain binary for a native kind (empty if present)
+native_toolchain_missing() {
+    local kind=$1
+    local tool
+    case "$kind" in
+        c) tool="gcc" ;;
+        go-async) tool="go" ;;
+        rust-sync) tool="cargo" ;;
+        *) echo "unknown"; return ;;
+    esac
+    command -v "$tool" >/dev/null 2>&1 || echo "$tool"
+}
+
+# Helper: Build and run a native SDK example locally. Real API calls happen
+# inside our example using UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY from env.
+# stdout+stderr of build and run go to stdout; returns build/run exit code.
+run_native_example() {
+    local kind=$1
+    local example=$2
+    local REPO_ROOT="$PROJECT_ROOT"
+    local rc
+
+    case "$kind" in
+        c)
+            local tmpbin
+            tmpbin=$(mktemp "${TEMP_DIR}/native-c-XXXXXX")
+            if ! gcc -DUNSANDBOX_LIBRARY -I"$REPO_ROOT/clients/c/src" "$example" "$REPO_ROOT/clients/c/src/un.c" \
+                    -lcurl -lwebsockets -lssl -lcrypto -o "$tmpbin" 2>&1; then
+                rm -f "$tmpbin"
+                echo "gcc compilation failed for $example"
+                return 1
+            fi
+            timeout "$NATIVE_TIMEOUT_SECONDS" "$tmpbin" 2>&1
+            rc=$?
+            rm -f "$tmpbin"
+            return $rc
+            ;;
+        go-async)
+            (cd "$REPO_ROOT/clients/go/async" && timeout "$NATIVE_TIMEOUT_SECONDS" go run "examples/$(basename "$example")") 2>&1
+            return $?
+            ;;
+        rust-sync)
+            (cd "$REPO_ROOT/clients/rust/sync" && timeout "$NATIVE_TIMEOUT_SECONDS" cargo run --quiet --example "$(basename "$example" .rs)") 2>&1
+            return $?
+            ;;
+    esac
+    echo "unknown native build kind: $kind"
+    return 1
+}
+
 # Main validation function for a single example file
 validate_example() {
     local example_file=$1
@@ -398,9 +465,38 @@ validate_example() {
     # Measure execution time
     start_time=$(date +%s%N)
 
+    # Multi-file / crate SDK examples build and run natively on our runner
+    local native_kind
+    native_kind=$(native_build_kind "$example_file")
+    if [[ -n "$native_kind" ]]; then
+        execution_method="native"
+        local missing_tool
+        missing_tool=$(native_toolchain_missing "$native_kind")
+        if [[ -n "$missing_tool" ]]; then
+            # Honest skip: we did NOT verify this example, so it is neither pass nor fail
+            log_warn "[SKIP] $example_file ($language) - toolchain '$missing_tool' not installed on runner"
+            jq -n \
+                --arg file "$example_file" \
+                --arg language "$language" \
+                --arg reason "toolchain '$missing_tool' not installed on runner" \
+                '{
+                    file: $file,
+                    language: $language,
+                    execution_method: "native",
+                    status: "skipped",
+                    skip_reason: $reason,
+                    execution_time_ms: 0,
+                    exit_code: 0,
+                    stdout_preview: "",
+                    stderr_preview: ""
+                }' > "$result_file"
+            return 0
+        fi
+    fi
+
     # Determine execution method
     # If no credentials, try local execution for C and Python
-    if ! has_api_credentials; then
+    if [[ "$execution_method" != "native" ]] && ! has_api_credentials; then
         case "$language" in
             c|python)
                 debug "No credentials - attempting local execution for $language"
@@ -413,8 +509,18 @@ validate_example() {
         esac
     fi
 
-    # Execute via local method or API
-    if [[ "$execution_method" == "local" ]]; then
+    # Execute via native build, local method, or API
+    if [[ "$execution_method" == "native" ]]; then
+        local native_output
+        native_output=$(run_native_example "$native_kind" "$example_file")
+        exit_code=$?
+        stdout_content="$native_output"
+        stderr_content=""
+        if [[ $exit_code -ne 0 ]]; then
+            # Show our tail (compiler / runtime errors live at our end)
+            stderr_content=$(printf '%s' "$native_output" | tail -c 400)
+        fi
+    elif [[ "$execution_method" == "local" ]]; then
         # Local execution for C and Python
         api_response=$(execute_local_file "$example_file" "$language")
         exit_code=$?
@@ -446,7 +552,7 @@ validate_example() {
         local req_network="zerotrust"
         # Only request semitrusted egress for examples that actually call the SDK
         # or make outbound network requests (standalone scripts stay zerotrust).
-        if printf '%s' "$code" | grep -qE 'from un(_async)? import|un_async\.js|/tmp/input/un|Un\.(execute|waitFor|list|get)|https?://'; then
+        if printf '%s' "$code" | grep -qE 'from un(_async)? import|un_async\.|/tmp/input/un|Un\.(execute|waitFor|list|get)|un\.h|unsandbox_|un::|https?://'; then
             req_network="semitrusted"
         fi
         if [[ -n "$input_files_json" && "$input_files_json" != "[]" ]]; then
@@ -680,6 +786,7 @@ aggregate_results() {
     local result_file
     TOTAL_VALIDATED=0
     TOTAL_FAILED=0
+    TOTAL_SKIPPED=0
 
     # Count result files and their status
     debug "Looking for result files in $TEMP_DIR"
@@ -701,10 +808,12 @@ aggregate_results() {
             EXECUTION_TIMES[$lang]=$((${EXECUTION_TIMES[$lang]:-0} + time_ms))
         elif [[ "$status" == "fail" ]]; then
             TOTAL_FAILED=$((TOTAL_FAILED + 1))
+        elif [[ "$status" == "skipped" ]]; then
+            TOTAL_SKIPPED=$((TOTAL_SKIPPED + 1))
         fi
     done
 
-    debug "Aggregated: $TOTAL_VALIDATED validated, $TOTAL_FAILED failed"
+    debug "Aggregated: $TOTAL_VALIDATED validated, $TOTAL_FAILED failed, $TOTAL_SKIPPED skipped"
 }
 
 # Find all example files
@@ -758,12 +867,13 @@ generate_json_report() {
         "total_examples": $TOTAL_EXAMPLES,
         "total_validated": $TOTAL_VALIDATED,
         "total_failed": $TOTAL_FAILED,
+        "total_skipped": $TOTAL_SKIPPED,
         "success_rate": "$success_rate%"
     },
     "language_stats": [
 $(IFS=,; echo "${lang_times[*]}")
     ],
-    "notes": "Examples validated through unsandbox API. Each example executed with ${TIMEOUT_SECONDS}s timeout."
+    "notes": "Examples validated through unsandbox API (multi-file C / Go async / Rust crate examples via native gcc / go run / cargo run; skipped when toolchain missing). Each example executed with ${TIMEOUT_SECONDS}s timeout."
 }
 EOF
 
@@ -998,12 +1108,12 @@ HTMLEOF
 generate_junit_xml() {
     local junit_file="${PROJECT_ROOT}/science-results.xml"
     local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    local total=$((TOTAL_VALIDATED + TOTAL_FAILED))
+    local total=$((TOTAL_VALIDATED + TOTAL_FAILED + TOTAL_SKIPPED))
 
     cat > "$junit_file" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="SDK Examples Validation" tests="$total" failures="$TOTAL_FAILED" time="0" timestamp="$timestamp">
-  <testsuite name="examples" tests="$total" failures="$TOTAL_FAILED">
+<testsuites name="SDK Examples Validation" tests="$total" failures="$TOTAL_FAILED" skipped="$TOTAL_SKIPPED" time="0" timestamp="$timestamp">
+  <testsuite name="examples" tests="$total" failures="$TOTAL_FAILED" skipped="$TOTAL_SKIPPED">
 EOF
 
     # Add individual test cases from result files
@@ -1029,6 +1139,14 @@ EOF
         if [[ "$status" == "pass" ]]; then
             cat >> "$junit_file" <<EOF
     <testcase classname="$lang" name="$safe_file" time="$time_sec" />
+EOF
+        elif [[ "$status" == "skipped" ]]; then
+            local safe_reason
+            safe_reason=$(jq -r '.skip_reason // "skipped"' "$result_file" 2>/dev/null | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g')
+            cat >> "$junit_file" <<EOF
+    <testcase classname="$lang" name="$safe_file" time="0">
+      <skipped message="$safe_reason" />
+    </testcase>
 EOF
         else
             local safe_stderr
@@ -1094,6 +1212,7 @@ main() {
     echo "Total Examples:    $TOTAL_EXAMPLES"
     echo "Validated:         $TOTAL_VALIDATED"
     echo "Failed:            $TOTAL_FAILED"
+    echo "Skipped:           $TOTAL_SKIPPED (toolchain not installed - NOT verified)"
     if [[ $((TOTAL_VALIDATED + TOTAL_FAILED)) -gt 0 ]]; then
         local success_rate=$(echo "scale=1; $TOTAL_VALIDATED * 100 / ($TOTAL_VALIDATED + $TOTAL_FAILED)" | bc 2>/dev/null || echo "0")
         echo "Success Rate:      $success_rate%"
