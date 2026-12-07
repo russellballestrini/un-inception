@@ -268,7 +268,7 @@ fn api_error(status: u16, body: String, retry_after_hdr: Option<u64>) -> Unsandb
     });
     let retry_after = retry_after_hdr.or_else(|| {
         json.as_ref().and_then(|v| {
-            let r = v.get("retry_after_s")?;
+            let r = v.get("retry_after_s").or_else(|| v.get("retry_after"))?;
             r.as_u64()
                 .or_else(|| r.as_f64().filter(|f| *f >= 0.0).map(|f| f.ceil() as u64))
                 .or_else(|| r.as_str().and_then(|t| t.trim().parse().ok()))

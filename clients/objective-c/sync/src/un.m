@@ -1442,7 +1442,8 @@ NSDictionary* apiRequestWithStatusCLI(NSString* endpoint, NSString* method, NSDi
     // Fold a numeric Retry-After header into the body so callers read one field
     NSString* retryHeader = UNRetryAfterHeader(response);
     NSInteger retry = UNExtractRetryAfter(retryHeader, nil);
-    if (retry >= 0 && !result[@"retry_after_s"]) {
+    // HTTP Retry-After header always wins over a body retry_after_s
+    if (retry >= 0) {
         NSMutableDictionary* m = [result mutableCopy];
         m[@"retry_after_s"] = @(retry);
         result = m;
@@ -2139,7 +2140,7 @@ BOOL UNRewriteAccountsCsv(NSString* path, NSString* publicKey, NSString* newSecr
 /**
  * POST /keys/self/rotate-secret with body {} (HMAC-signed), optionally with sudo OTP headers.
  */
-static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSString* otp, NSString* challenge, NSInteger* outStatus) {
+static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSString* otp, NSString* challenge, NSInteger* outStatus, NSString** outRetryAfter) {
     NSString* path = @"/keys/self/rotate-secret";
     NSString* body = @"{}";
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[UN_API_BASE stringByAppendingString:path]]];
@@ -2163,6 +2164,7 @@ static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSSt
         fprintf(stderr, "Error: %s\n", [[error localizedDescription] ?: @"request failed" UTF8String]);
         exit(4);
     }
+    if (outRetryAfter) *outRetryAfter = UNRetryAfterHeader(response);
     id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     return [json isKindOfClass:[NSDictionary class]] ? json : @{};
 }
@@ -2181,6 +2183,7 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
 
     NSInteger status = 0;
     NSDictionary* resp = nil;
+    NSString* retryAfter = nil;
     if (otpArg) {
         NSString* challenge = [NSString stringWithContentsOfFile:challengeFile encoding:NSUTF8StringEncoding error:nil];
         if (!challenge) {
@@ -2189,10 +2192,10 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
         }
         challenge = [challenge stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString* otp = [otpArg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        resp = UNRotatePost(publicKey, secretKey, otp, challenge, &status);
+        resp = UNRotatePost(publicKey, secretKey, otp, challenge, &status, &retryAfter);
         unlink([challengeFile fileSystemRepresentation]);
     } else {
-        resp = UNRotatePost(publicKey, secretKey, nil, nil, &status);
+        resp = UNRotatePost(publicKey, secretKey, nil, nil, &status, &retryAfter);
         if (status == 428) {
             NSString* challenge = [resp[@"challenge_id"] isKindOfClass:[NSString class]] ? resp[@"challenge_id"] : @"";
             if (isatty(STDIN_FILENO)) {
@@ -2206,7 +2209,7 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
                     fprintf(stderr, "Error: cancelled\n");
                     exit(1);
                 }
-                resp = UNRotatePost(publicKey, secretKey, otp, challenge, &status);
+                resp = UNRotatePost(publicKey, secretKey, otp, challenge, &status, &retryAfter);
             } else {
                 mkdir([dir fileSystemRepresentation], 0700);
                 int fd = open([challengeFile fileSystemRepresentation], O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -2230,6 +2233,8 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
             fprintf(stderr, "Error: authentication failed\n");
             exit(3);
         }
+        // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
+        if (UNPrintErrorHint(status, resp, retryAfter)) exit(4);
         id msg = resp[@"message"] ?: resp[@"error"];
         NSString* text = [msg isKindOfClass:[NSString class]] ? msg : [NSString stringWithFormat:@"HTTP %ld", (long)status];
         fprintf(stderr, "Error: %s\n", [text UTF8String]);
@@ -2903,6 +2908,8 @@ static void UNPaasTagged(NSString* src, NSString* line) {
 @property (nonatomic) BOOL failed;
 @property (nonatomic, strong) NSDate* lastRecv;
 @property (nonatomic, strong) NSMutableData* buf;
+@property (nonatomic, strong) NSMutableData* errBody;
+@property (nonatomic, copy) NSString* retryAfter;
 @property (nonatomic) dispatch_semaphore_t done;
 @end
 
@@ -2910,10 +2917,16 @@ static void UNPaasTagged(NSString* src, NSString* line) {
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask
     didReceiveResponse:(NSURLResponse*)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     self.status = [(NSHTTPURLResponse*)response statusCode];
+    self.retryAfter = UNRetryAfterHeader((NSHTTPURLResponse*)response);
     completionHandler(NSURLSessionResponseAllow);
 }
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask didReceiveData:(NSData*)data {
-    if (self.status != 200) return;
+    if (self.status != 200) {
+        // Keep the (bounded) error body so we can show our API's message
+        if (!self.errBody) self.errBody = [NSMutableData data];
+        if ([self.errBody length] < 65536) [self.errBody appendData:data];
+        return;
+    }
     if (!self.buf) self.buf = [NSMutableData data];
     [self.buf appendData:data];
     NSData* sep = [@"\n\n" dataUsingEncoding:NSUTF8StringEncoding];
@@ -2981,6 +2994,8 @@ static int UNPaasStream(NSString* source, NSString* grep, NSString* level, NSStr
         lastRecv = d.lastRecv;
         if (-[started timeIntervalSinceNow] > 30) delay = 2;
         NSInteger st = d.status;
+        // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
+        if (st != 200 && UNPrintErrorHint(st, UNParseErrorBody(d.errBody), d.retryAfter)) return 1;
         if (st == 401 || st == 403) {
             fprintf(stderr, "Error: HTTP %ld (auth failed)\n", (long)st);
             return 1;
@@ -3070,7 +3085,10 @@ int cmdPaasLogs(NSArray* args) {
     }
     id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (status != 200) {
-        NSString* err = [obj isKindOfClass:[NSDictionary class]] ? obj[@"error"] : nil;
+        NSDictionary* errJson = [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+        // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
+        if (UNPrintErrorHint(status, errJson, UNRetryAfterHeader(response))) return 1;
+        NSString* err = errJson[@"error"];
         if ([err isKindOfClass:[NSString class]]) fprintf(stderr, "Error: HTTP %ld — %s\n", (long)status, [err UTF8String]);
         else fprintf(stderr, "Error: HTTP %ld\n", (long)status);
         return 1;

@@ -728,10 +728,21 @@ struct EnvVar {
     char *value;
 };
 
+// Upper bound on a single buffered HTTP response body
+#define UN_MAX_RESPONSE_BYTES (256UL * 1024UL * 1024UL)
+
 // Write callback for libcurl
 static size_t write_callback(void *contents, size_t size, size_t nmemb, void *userp) {
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) return 0;
     size_t realsize = size * nmemb;
     struct ResponseBuffer *mem = (struct ResponseBuffer *)userp;
+
+    // Overflow guard + hard cap on total response size
+    if (realsize > SIZE_MAX - mem->size - 1 ||
+        mem->size + realsize > UN_MAX_RESPONSE_BYTES) {
+        fprintf(stderr, "Error: response exceeds %lu bytes\n", (unsigned long)UN_MAX_RESPONSE_BYTES);
+        return 0;
+    }
 
     char *ptr = realloc(mem->data, mem->size + realsize + 1);
     if (!ptr) {
@@ -1797,6 +1808,18 @@ static void print_http_error(long http_code, const char *body) {
     print_http_error_ex(http_code, body, -1);
 }
 
+// 402, 429, or a 403 whose body says credit is required: statuses that
+// print_http_error_ex() explains with Retry-After and a buy-credit hint.
+static int is_credit_or_rate_status(long http_code, const char *body) {
+    if (http_code == 402 || http_code == 429) return 1;
+    if (http_code != 403 || !body) return 0;
+    char *error = extract_json_string(body, "error");
+    int hit = error && (strcmp(error, "credit_required") == 0 ||
+                        strcmp(error, "out_of_credit") == 0);
+    free(error);
+    return hit;
+}
+
 // ============================================================================
 // JSON Array Helpers (for Library API)
 // ============================================================================
@@ -2536,7 +2559,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
         if (http_code == 429) {
             consecutive_errors++;
             if (consecutive_errors >= POLL_MAX_CONSECUTIVE_ERRORS) {
-                print_http_error(http_code, response.data);
+                print_http_error_ex(http_code, response.data,
+                                    hdr_info.has_retry_after ? hdr_info.retry_after_sec : -1);
                 fprintf(stderr, "Job ID: %s — check later with: un jobs --get %s\n", job_id, job_id);
                 free(response.data);
                 break;
@@ -2568,7 +2592,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
             consecutive_errors++;
             saw_server_errors = 1;
             if (consecutive_errors >= POLL_MAX_CONSECUTIVE_ERRORS) {
-                print_http_error(http_code, response.data);
+                print_http_error_ex(http_code, response.data,
+                                    hdr_info.has_retry_after ? hdr_info.retry_after_sec : -1);
                 fprintf(stderr, "Job ID: %s — check later with: un jobs --get %s\n", job_id, job_id);
                 free(response.data);
                 break;
@@ -2590,7 +2615,8 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
 
         if (http_code != 200) {
             // 4xx (non-404, non-429) — not transient, bail immediately with structured error
-            print_http_error(http_code, response.data);
+            print_http_error_ex(http_code, response.data,
+                                    hdr_info.has_retry_after ? hdr_info.retry_after_sec : -1);
             free(response.data);
             break;
         }
@@ -4433,6 +4459,9 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
+    long logs_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &logs_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
@@ -4443,6 +4472,12 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
 
     if (res != CURLE_OK) {
         fprintf(stderr, "Error: Network error fetching logs: %s\n", curl_easy_strerror(res));
+        free(response.data);
+        return 1;
+    }
+
+    if (is_credit_or_rate_status(http_code, response.data)) {
+        print_http_error_ex(http_code, response.data, logs_retry_after);
         free(response.data);
         return 1;
     }
@@ -4494,6 +4529,11 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
             // Extract source and line from this object
             size_t obj_len = obj_end - obj_start + 1;
             char *obj = malloc(obj_len + 1);
+            if (!obj) {
+                fprintf(stderr, "Error: out of memory\n");
+                free(response.data);
+                return 1;
+            }
             memcpy(obj, obj_start, obj_len);
             obj[obj_len] = 0;
 
@@ -4544,6 +4584,31 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
 static void stream_sigint_handler(int sig) {
     (void)sig;
     stream_interrupted = 1;
+}
+
+// Per-connection state for the SSE stream: once the status is known to be
+// non-200, the body is kept (capped) for the error message instead of being
+// parsed as events.
+struct PaasStreamCtx {
+    CURL *curl;
+    char err[8192];
+    size_t err_len;
+};
+
+static size_t paas_stream_write_callback(void *contents, size_t size, size_t nmemb, void *userp) {
+    struct PaasStreamCtx *ctx = (struct PaasStreamCtx *)userp;
+    size_t realsize = size * nmemb;
+    long code = 0;
+    if (ctx && ctx->curl) curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &code);
+    if (code != 0 && code != 200) {
+        size_t space = sizeof(ctx->err) - ctx->err_len - 1;
+        size_t copy = realsize < space ? realsize : space;
+        memcpy(ctx->err + ctx->err_len, contents, copy);
+        ctx->err_len += copy;
+        ctx->err[ctx->err_len] = 0;
+        return realsize;
+    }
+    return stream_sse_callback(contents, size, nmemb, NULL);
 }
 
 // Stream PaaS logs (SSE) — blocks until Ctrl+C, auto-reconnects on drop
@@ -4598,8 +4663,14 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
         curl_easy_setopt(curl, CURLOPT_URL, reconnect_url);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_sse_callback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, NULL);
+        struct PaasStreamCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        sctx.curl = curl;
+        long stream_retry_after = -1;
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, paas_stream_write_callback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &stream_retry_after);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
         // Force HTTP/1.1 — SSE streaming breaks with HTTP/2 framing
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
@@ -4623,6 +4694,13 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
 
         if (stream_interrupted) {
             break;
+        }
+
+        // Credit / rate limit — explain with Retry-After + buy-credit hint
+        if (is_credit_or_rate_status(http_code, sctx.err)) {
+            print_http_error_ex(http_code, sctx.err, stream_retry_after);
+            sigaction(SIGINT, &old_sa, NULL);
+            return 1;
         }
 
         // Fatal errors — don't reconnect
@@ -8588,24 +8666,36 @@ static int rewrite_accounts_csv(const char *path, const char *public_key, const 
         }
         fwrite(line, 1, (size_t)n, mem);
     }
-    free(line);
+    // getline buffers held secrets: wipe before free
+    if (line) { memset(line, 0, cap); free(line); }
     fclose(f);
-    fclose(mem);
-    if (!changed) { free(out); return 0; }
+    if (fclose(mem) != 0) {
+        if (out) { memset(out, 0, out_len); free(out); }
+        return 0;
+    }
+    if (!changed) {
+        if (out) { memset(out, 0, out_len); free(out); }
+        return 0;
+    }
 
-    char *tmp = malloc(strlen(path) + 64);
-    if (!tmp) { free(out); return 0; }
-    sprintf(tmp, "%s.%d.tmp", path, (int)getpid());
+    char *tmp = malloc(strlen(path) + 16);
+    if (!tmp) { memset(out, 0, out_len); free(out); return 0; }
+    sprintf(tmp, "%s.XXXXXX", path);
     int ok = 0;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    mode_t old_umask = umask(077);
+    int fd = mkstemp(tmp);
+    umask(old_umask);
     if (fd >= 0) {
-        ok = (write(fd, out, out_len) == (ssize_t)out_len);
-        fchmod(fd, 0600);
+        ok = (fchmod(fd, 0600) == 0);
+        if (ok) ok = (write(fd, out, out_len) == (ssize_t)out_len);
+        if (ok) ok = (fsync(fd) == 0);
         if (close(fd) != 0) ok = 0;
         if (ok && rename(tmp, path) != 0) ok = 0;
         if (!ok) unlink(tmp);
+        if (ok) chmod(path, 0600);
     }
     free(tmp);
+    memset(out, 0, out_len);
     free(out);
     return ok;
 }
@@ -8762,6 +8852,9 @@ static int key_free_bootstrap(const char *email) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    long mint_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &mint_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
@@ -8777,7 +8870,12 @@ static int key_free_bootstrap(const char *email) {
     }
     const char *r = response.data ? response.data : "";
 
-    if (http_code == 400 || http_code == 429) {
+    if (is_credit_or_rate_status(http_code, r)) {
+        print_http_error_ex(http_code, r, mint_retry_after);
+        free(response.data);
+        return 1;
+    }
+    if (http_code == 400) {
         char *msg = extract_json_string(r, "message");
         char *err = extract_json_string(r, "error");
         char *buy = extract_json_string(r, "buy_credit_url");
@@ -8790,7 +8888,7 @@ static int key_free_bootstrap(const char *email) {
         return 1;
     }
     if (http_code != 201 && http_code != 200) {
-        print_http_error(http_code, r);
+        print_http_error_ex(http_code, r, mint_retry_after);
         free(response.data);
         return 4;
     }
@@ -8844,8 +8942,10 @@ out:
 // Unauthenticated JSON request to an absolute portal URL. body NULL = GET.
 // Returns the HTTP status (0 on transport failure, error printed); *out gets
 // the response body (caller frees).
-static long portal_json_request(const char *url, const char *body, char **out) {
+// retry_after (nullable): set to the Retry-After header seconds, or -1 if absent.
+static long portal_json_request(const char *url, const char *body, char **out, long *retry_after) {
     *out = NULL;
+    if (retry_after) *retry_after = -1;
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
     struct ResponseBuffer response = {0};
@@ -8866,6 +8966,9 @@ static long portal_json_request(const char *url, const char *body, char **out) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    long portal_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &portal_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
@@ -8878,6 +8981,7 @@ static long portal_json_request(const char *url, const char *body, char **out) {
         free(response.data);
         return 0;
     }
+    if (retry_after) *retry_after = portal_retry_after;
     *out = response.data;
     return http_code;
 }
@@ -8966,7 +9070,8 @@ static int key_buy_poll(const char *status_url, int interval, int json_output) {
     fflush(tty);
     for (;;) {
         char *resp = NULL;
-        long code = portal_json_request(url, NULL, &resp);
+        long poll_retry_after = -1;
+        long code = portal_json_request(url, NULL, &resp, &poll_retry_after);
         if (code >= 200 && code < 300 && resp) {
             char *status = invoice_field(resp, "status");
             if (status && strcmp(status, last) != 0) {
@@ -8988,7 +9093,7 @@ static int key_buy_poll(const char *status_url, int interval, int json_output) {
             }
             free(status);
         } else if (code == 404 || code == 410) {
-            print_http_error(code, resp);
+            print_http_error_ex(code, resp, poll_retry_after);
             free(resp);
             timed_out = 0;
             break;
@@ -9052,14 +9157,15 @@ static int key_buy_credit(const char *amount_arg, const char *coin_arg, const ch
     char url[600];
     snprintf(url, sizeof(url), "%s/api/invoices", PORTAL_BASE);
     char *resp = NULL;
-    long code = portal_json_request(url, body, &resp);
+    long buy_retry_after = -1;
+    long code = portal_json_request(url, body, &resp, &buy_retry_after);
     free(body);
     if (code == 0) return 1;
     const char *r = resp ? resp : "";
 
     if (code < 200 || code >= 300) {
         if (json_output && *r) printf("%s\n", r);
-        print_http_error(code, r);
+        print_http_error_ex(code, r, buy_retry_after);
         free(resp);
         return 1;
     }
@@ -9105,9 +9211,10 @@ static int key_buy_credit(const char *amount_arg, const char *coin_arg, const ch
 // POST /keys/self/rotate-secret with body {} (fresh signature each call).
 // Returns HTTP status (0 on transport failure); *body receives the response (caller frees).
 static long rotate_secret_post(const UnsandboxCredentials *creds, const char *otp,
-                               const char *challenge, char **body) {
+                               const char *challenge, char **body, long *retry_after) {
     const char *path = "/keys/self/rotate-secret";
     *body = NULL;
+    if (retry_after) *retry_after = -1;
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
 
@@ -9138,6 +9245,9 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    long rotate_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &rotate_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
@@ -9150,12 +9260,13 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
         free(response.data);
         return 0;
     }
+    if (retry_after) *retry_after = rotate_retry_after;
     *body = response.data;
     return http_code;
 }
 
 // Map a non-200 rotation answer to the spec's message and exit code.
-static int rotate_secret_fail(long http_code, const char *body) {
+static int rotate_secret_fail(long http_code, const char *body, long retry_after) {
     if (http_code == 0) return 4;
     char *error = body ? extract_json_string(body, "error") : NULL;
     char *message = body ? extract_json_string(body, "message") : NULL;
@@ -9166,6 +9277,9 @@ static int rotate_secret_fail(long http_code, const char *body) {
     } else if (http_code == 401) {
         fprintf(stderr, "Error: authentication failed\n");
         ret = 3;
+    } else if (is_credit_or_rate_status(http_code, body)) {
+        print_http_error_ex(http_code, body, retry_after);
+        ret = 4;
     } else {
         if (message && *message) fprintf(stderr, "Error: %s\n", message);
         else if (error && *error) fprintf(stderr, "Error: %s\n", error);
@@ -9198,6 +9312,7 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
 
     char *body = NULL;
     long code;
+    long rotate_ra = -1;
     char otp_buf[256];
 
     if (otp_arg) {
@@ -9212,10 +9327,10 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
         challenge[strcspn(challenge, " \t\r\n")] = '\0';
         snprintf(otp_buf, sizeof(otp_buf), "%s", otp_arg);
         otp_buf[strcspn(otp_buf, " \t\r\n")] = '\0';
-        code = rotate_secret_post(creds, otp_buf, challenge, &body);
+        code = rotate_secret_post(creds, otp_buf, challenge, &body, &rotate_ra);
         unlink(challenge_file);
     } else {
-        code = rotate_secret_post(creds, NULL, NULL, &body);
+        code = rotate_secret_post(creds, NULL, NULL, &body, &rotate_ra);
         if (code == 428) {
             char *challenge = body ? extract_json_string(body, "challenge_id") : NULL;
             free(body);
@@ -9232,7 +9347,7 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
                     free(challenge);
                     return 1;
                 }
-                code = rotate_secret_post(creds, otp_buf, challenge, &body);
+                code = rotate_secret_post(creds, otp_buf, challenge, &body, &rotate_ra);
                 free(challenge);
             } else {
                 mkdir(dir, 0700);
@@ -9256,7 +9371,7 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
     }
 
     if (code != 200) {
-        int ret = rotate_secret_fail(code, body);
+        int ret = rotate_secret_fail(code, body, rotate_ra);
         free(body);
         return ret;
     }
@@ -9404,6 +9519,9 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    long validate_retry_after = -1;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &validate_retry_after);
 
     CURLcode res = curl_easy_perform(curl);
 
@@ -9464,7 +9582,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
             state = strdup("invalid");
         free(msg);
     } else {
-        print_http_error(http_code, body);
+        print_http_error_ex(http_code, body, validate_retry_after);
         free(response.data);
         return 4;
     }
