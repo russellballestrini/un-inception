@@ -93,17 +93,22 @@ parallel_destroy() {
         fi
 
         # Destroy in parallel using xargs
-        # Capture failures by writing failed IDs to a temp file
+        # Capture failures by writing failed IDs to a temp file.
+        # Every value reaches our inner shell as a positional argument
+        # ($1 CLI, $2 resource type, $3 destroy flag, $4 resource ID) or env
+        # var (FAIL_FILE); nothing is spliced into its script text, so IDs,
+        # paths, or API output containing quotes / $() cannot inject commands.
         FAIL_FILE=$(mktemp)
-        echo "$IDS" | xargs -P "$PARALLEL_JOBS" -I {} sh -c "
-            OUTPUT=\$($UN_CLI $resource_type $destroy_cmd '{}' 2>&1)
-            if [ \$? -eq 0 ] && ! echo \"\$OUTPUT\" | grep -qiE 'HTTP [45][0-9][0-9]|error|unavailable|failed'; then
-                echo 'Destroyed: {}'
+        printf '%s\n' "$IDS" | tr '\n' '\0' | FAIL_FILE="$FAIL_FILE" \
+            xargs -0 -P "$PARALLEL_JOBS" -n 1 sh -c '
+            OUTPUT=$("$1" "$2" "$3" "$4" 2>&1)
+            if [ $? -eq 0 ] && ! printf "%s\n" "$OUTPUT" | grep -qiE "HTTP [45][0-9][0-9]|error|unavailable|failed"; then
+                printf "Destroyed: %s\n" "$4"
             else
-                echo '{}' >> '$FAIL_FILE'
-                echo 'Failed: {} -' \$(echo \"\$OUTPUT\" | head -1)
+                printf "%s\n" "$4" >> "$FAIL_FILE"
+                printf "Failed: %s - %s\n" "$4" "$(printf "%s\n" "$OUTPUT" | head -1)"
             fi
-        "
+        ' _ "$UN_CLI" "$resource_type" "$destroy_cmd"
 
         FAILED_COUNT=0
         if [ -s "$FAIL_FILE" ]; then
