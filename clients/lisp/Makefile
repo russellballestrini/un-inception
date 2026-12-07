@@ -1,6 +1,6 @@
 # UN Common Lisp Client - Build and Test
 
-.PHONY: all test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: all test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -27,10 +27,13 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Common Lisp CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/src/un.lisp" ]; then \
-		which sbcl > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: SBCL available" || echo "  $(YELLOW)⊘$(NC) CLI: SBCL not found (apt install sbcl)"; \
-		sbcl --noinform --non-interactive --load "$(SYNC_DIR)/src/un.lisp" --eval '(sb-ext:exit)' 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Loads without error" || echo "  $(RED)✗$(NC) CLI: Load error"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.lisp" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.lisp not found"; exit 1; fi
+	@command -v sbcl > /dev/null || { echo "  $(RED)✗$(NC) CLI: sbcl not installed (apt install sbcl)"; exit 1; }
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	sbcl --noinform --non-interactive --eval '(require :asdf)' --eval '(require :sb-posix)' \
+		--eval "(multiple-value-bind (out warn fail) (compile-file \"$(SYNC_DIR)/src/un.lisp\" :output-file \"$$tmp/un.fasl\") (declare (ignore warn)) (sb-ext:exit :code (if (and out (not fail)) 0 1)))" \
+		|| { echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.lisp failed to compile"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Compiles without errors or warnings ($(SYNC_DIR)/src/un.lisp)"
 
 test-library:
 	@echo ""
@@ -58,6 +61,10 @@ test-functional:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else echo "  $(YELLOW)⊘$(NC) Functional: Not yet implemented"; fi
+
+# Offline: global --os flag request bodies against a local mock API (no credentials)
+test-os:
+	@bash $(ROOT_DIR)/tests/os_flag_cli.sh sbcl --script $(SYNC_DIR)/src/un.lisp
 
 clean:
 	rm -f *.fasl *.fas *.lib

@@ -1,10 +1,16 @@
-# UN Scala Client - Build and Test
+# UN Scala Client - NOT IMPLEMENTED
+#
+# clients/scala/ has no source yet: sync/src/ and async/src/ are empty and
+# there is no un.scala. Our root Makefile leaves scala out of CLIENT_DIRS
+# (UNIMPLEMENTED_CLIENTS), so `make test-clients` never counts it as a pass.
+#
+# Running a test target here directly fails on purpose: an SDK that does not
+# exist cannot pass a test. Add sync/src/un.scala (plus build.sbt) and real
+# test targets to bring this client online.
 
-.PHONY: all build test test-cli test-library test-integration test-functional clean help
+.PHONY: all build test test-cli test-library test-integration test-functional test-os test-key clean help
 
-ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
-GREEN := \033[32m
 RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
@@ -12,57 +18,16 @@ NC := \033[0m
 .DEFAULT_GOAL := help
 
 help:
-	@echo "UN Scala Client - Build and Test"
+	@echo "UN Scala Client - NOT IMPLEMENTED"
 	@echo ""
-	@echo "  make build            Compile with sbt"
-	@echo "  make test             All 4 test modes"
+	@echo "  No source in $(SYNC_DIR)/src/ (un.scala missing)."
+	@echo "  All build/test targets exit non-zero until our SDK exists."
 	@echo ""
 
-build:
-	@if [ -f "$(SYNC_DIR)/build.sbt" ]; then \
-		cd $(SYNC_DIR) && sbt compile && echo "$(GREEN)✓$(NC) Sync SDK compiled"; \
-	else echo "$(YELLOW)⊘$(NC) No build.sbt found"; fi
-
-test: test-cli test-library test-integration test-functional
-	@echo "$(GREEN)✓ Scala Client: All 4 test modes complete$(NC)"
-
-test-cli:
-	@echo ""
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "CLI MODE: Testing Scala CLI"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.scala" ]; then \
-		scala "$(ROOT_DIR)/un.scala" --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: scala not installed or error"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/build.sbt" ]; then \
-		cd $(SYNC_DIR) && sbt compile 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Compile failed"; \
-	fi
-
-test-library:
-	@echo ""
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "LIBRARY MODE: Testing Scala classes"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/build.sbt" ]; then \
-		cd $(SYNC_DIR) && sbt test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Tests incomplete"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No build.sbt"; fi
-
-test-integration:
-	@echo ""
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "INTEGRATION MODE: Testing API contract"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
-	else echo "  $(YELLOW)⊘$(NC) Integration: Not yet implemented"; fi
-
-test-functional:
-	@echo ""
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "FUNCTIONAL MODE: Real-world scenarios"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
-	else echo "  $(YELLOW)⊘$(NC) Functional: Not yet implemented"; fi
+all build test test-cli test-library test-integration test-functional test-os test-key:
+	@echo "  $(YELLOW)⊘$(NC) Scala client not implemented: $(SYNC_DIR)/src/un.scala does not exist"
+	@echo "  $(RED)✗$(NC) $@: nothing to build or test"
+	@exit 1
 
 clean:
-	@rm -rf $(SYNC_DIR)/target 2>/dev/null || true
-	@echo "$(GREEN)✓$(NC) Cleaned Scala artifacts"
+	@rm -rf $(SYNC_DIR)/target

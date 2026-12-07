@@ -1,6 +1,6 @@
 # UN Kotlin Client - Build and Test
 
-.PHONY: all build test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: all build test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -35,21 +35,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Kotlin CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.kt" ]; then \
-		kotlinc -script "$(ROOT_DIR)/un.kt" -- --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: kotlinc not installed or error"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/build.gradle.kts" ]; then \
-		cd $(SYNC_DIR) && gradle compileKotlin -q 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Compile failed"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.kt" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.kt not found"; exit 1; fi
+	@command -v kotlinc > /dev/null || { echo "  $(RED)✗$(NC) CLI: kotlinc not installed"; exit 1; }
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	kotlinc "$(SYNC_DIR)/src/un.kt" -d "$$tmp" || { echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.kt failed to compile"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Compiles ($(SYNC_DIR)/src/un.kt)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Kotlin classes"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/build.gradle.kts" ]; then \
-		cd $(SYNC_DIR) && gradle test -q 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Tests incomplete"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No build config"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no gradle project; sync/tests/UnTest.kt (JUnit) not wired"
 
 # un key output + --buy-credit (offline, local mock API; ticket #155). Needs kotlinc.
 test-key:
@@ -70,6 +67,10 @@ test-functional:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else echo "  $(YELLOW)⊘$(NC) Functional: Not yet implemented"; fi
+
+# Offline: global --os flag request bodies against a local mock API (no credentials). Needs kotlinc.
+test-os:
+	@OS_FLAG_TIMEOUT=$${OS_FLAG_TIMEOUT:-300} bash $(ROOT_DIR)/tests/os_flag_cli.sh kotlinc -script $(SYNC_DIR)/src/un.kt --
 
 clean:
 	@rm -rf $(SYNC_DIR)/build $(ASYNC_DIR)/build 2>/dev/null || true

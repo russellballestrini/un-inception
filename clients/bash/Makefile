@@ -37,25 +37,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Bash CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.sh" ]; then \
-		bash -n "$(ROOT_DIR)/un.sh" && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.sh)" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-		"$(ROOT_DIR)/un.sh" --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/un.sh" ]; then \
-		bash -n "$(SYNC_DIR)/src/un.sh" && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync syntax error"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.sh" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.sh not found"; exit 1; fi
+	@command -v bash > /dev/null || { echo "  $(RED)✗$(NC) CLI: bash not installed"; exit 1; }
+	@bash -n "$(SYNC_DIR)/src/un.sh" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.sh"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.sh)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Bash functions"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.sh" ]; then \
-		bash -c "source $(ROOT_DIR)/un.sh 2>/dev/null; type un_execute >/dev/null 2>&1" && echo "  $(GREEN)✓$(NC) Library: un_execute function exists" || echo "  $(YELLOW)⊘$(NC) Library: un_execute not exported"; \
-	fi
-	@if [ -d "$(SYNC_DIR)/tests" ]; then \
-		cd $(SYNC_DIR) && bats tests/ 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Install bats for testing"; \
-	fi
+	@bash tests/test_library.sh || { echo "  $(RED)✗$(NC) Library: tests/test_library.sh failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_library.sh passed"
 
 test-integration:
 	@echo ""
@@ -81,8 +74,8 @@ test-functional:
 
 lint:
 	@echo "Linting Bash..."
-	@if [ -f "$(ROOT_DIR)/un.sh" ]; then shellcheck "$(ROOT_DIR)/un.sh" || true; fi
-	@if [ -f "$(SYNC_DIR)/src/un.sh" ]; then shellcheck "$(SYNC_DIR)/src/un.sh" || true; fi
+	@command -v shellcheck > /dev/null || { echo "  $(RED)✗$(NC) shellcheck not installed"; exit 1; }
+	@shellcheck "$(SYNC_DIR)/src/un.sh"
 
 # Offline: global --os flag request bodies against a local mock API (no credentials)
 test-os:

@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -20,13 +21,17 @@ test: test-cli test-library test-integration test-functional
 test-cli:
 	@echo ""
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.jl" ]; then julia --compile=min -e "include(\"$(ROOT_DIR)/un.jl\")" 2>/dev/null && echo "  $(GREEN)✓$(NC) Syntax valid" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.jl" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.jl not found"; exit 1; fi
+	@command -v julia > /dev/null || { echo "  $(RED)✗$(NC) CLI: julia not installed"; exit 1; }
+	@julia --compile=min -e 'include("$(SYNC_DIR)/src/un.jl")' || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.jl"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.jl)"
 
 test-library:
 	@echo ""
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/src/Unsandbox.jl" ]; then julia -e "include(\"$(SYNC_DIR)/src/Unsandbox.jl\")" 2>/dev/null && echo "  $(GREEN)✓$(NC) Module loads" || echo "  $(YELLOW)⊘$(NC) Check dependencies"; fi
-	@if [ -f "$(SYNC_DIR)/Project.toml" ]; then cd $(SYNC_DIR) && julia --project -e "using Pkg; Pkg.test()" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Run Pkg.instantiate()"; fi
+	@command -v julia > /dev/null || { echo "  $(RED)✗$(NC) Library: julia not installed"; exit 1; }
+	@julia tests/test_un.jl || { echo "  $(RED)✗$(NC) Library: tests/test_un.jl failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_un.jl passed"
 
 test-integration:
 	@echo ""

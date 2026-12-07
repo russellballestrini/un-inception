@@ -27,25 +27,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Lua CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.lua" ]; then \
-		luac -p "$(ROOT_DIR)/un.lua" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.lua)" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-		lua "$(ROOT_DIR)/un.lua" --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/unsandbox.lua" ]; then \
-		luac -p "$(SYNC_DIR)/src/unsandbox.lua" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync module syntax valid"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.lua" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.lua not found"; exit 1; fi
+	@command -v lua > /dev/null || { echo "  $(RED)✗$(NC) CLI: lua not installed"; exit 1; }
+	@lua -e 'assert(loadfile("$(SYNC_DIR)/src/un.lua"))' || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.lua"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.lua)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Lua module"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/src/unsandbox.lua" ]; then \
-		lua -e "package.path='$(SYNC_DIR)/src/?.lua;'..package.path; local un = require('unsandbox'); print('  ✓ Library: Module importable')" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Module import failed"; \
-	fi
-	@if [ -d "$(SYNC_DIR)/spec" ]; then \
-		cd $(SYNC_DIR) && busted spec/ 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Install busted for testing"; \
-	fi
+	@lua tests/test_library.lua || { echo "  $(RED)✗$(NC) Library: tests/test_library.lua failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_library.lua passed"
 
 test-integration:
 	@echo ""

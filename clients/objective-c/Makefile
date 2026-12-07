@@ -1,6 +1,6 @@
 # UN Objective-C Client - Build and Test
 
-.PHONY: all test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: all test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -44,12 +44,10 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Objective-C CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SRC)" ]; then \
-		$(CC) -fsyntax-only $(CFLAGS) $(SRC) 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-	fi
-	@if [ -f "$(BIN)" ]; then \
-		./$(BIN) --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
+	@if [ ! -f "$(SRC)" ]; then echo "  $(RED)✗$(NC) CLI: $(SRC) not found"; exit 1; fi
+	@command -v $(CC) > /dev/null || { echo "  $(RED)✗$(NC) CLI: $(CC) not installed"; exit 1; }
+	@$(CC) -fsyntax-only $(CFLAGS) "$(SRC)" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SRC)"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SRC))"
 
 test-library:
 	@echo ""
@@ -76,6 +74,10 @@ test-functional:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else echo "  $(YELLOW)⊘$(NC) Functional: Not yet implemented"; fi
+
+# Offline: global --os flag request bodies against a local mock API (no credentials)
+test-os: $(BIN)
+	@bash $(ROOT_DIR)/tests/os_flag_cli.sh ./$(BIN)
 
 clean:
 	rm -f $(BIN)

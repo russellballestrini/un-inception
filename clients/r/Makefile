@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -20,13 +21,17 @@ test: test-cli test-library test-integration test-functional
 test-cli:
 	@echo ""
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.r" ]; then Rscript --vanilla -e "source('$(ROOT_DIR)/un.r')" 2>/dev/null && echo "  $(GREEN)✓$(NC) Syntax valid" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.r" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.r not found"; exit 1; fi
+	@command -v Rscript > /dev/null || { echo "  $(RED)✗$(NC) CLI: Rscript not installed"; exit 1; }
+	@Rscript --vanilla -e 'invisible(parse(file = "$(SYNC_DIR)/src/un.r"))' || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.r"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.r)"
 
 test-library:
 	@echo ""
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/R/unsandbox.R" ]; then Rscript -e "source('$(SYNC_DIR)/R/unsandbox.R')" 2>/dev/null && echo "  $(GREEN)✓$(NC) Module loads" || echo "  $(YELLOW)⊘$(NC) Check dependencies"; fi
-	@if [ -d "$(SYNC_DIR)/tests" ]; then cd $(SYNC_DIR) && Rscript -e "testthat::test_dir('tests')" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Install testthat"; fi
+	@command -v Rscript > /dev/null || { echo "  $(RED)✗$(NC) Library: Rscript not installed"; exit 1; }
+	@Rscript tests/test_un.r || { echo "  $(RED)✗$(NC) Library: tests/test_un.r failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_un.r passed"
 
 test-integration:
 	@echo ""

@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -20,13 +21,20 @@ test: test-cli test-library test-integration test-functional
 test-cli:
 	@echo ""
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.ml" ]; then ocamlopt -c "$(ROOT_DIR)/un.ml" -o /tmp/un.cmx 2>/dev/null && echo "  $(GREEN)✓$(NC) Compiles" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
-	@if [ -f "$(SYNC_DIR)/dune-project" ]; then cd $(SYNC_DIR) && dune build 2>/dev/null && echo "  $(GREEN)✓$(NC) SDK compiles" || echo "  $(YELLOW)⊘$(NC) Run opam install . --deps-only"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.ml" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.ml not found"; exit 1; fi
+	@command -v ocamlopt > /dev/null || { echo "  $(RED)✗$(NC) CLI: ocamlopt not installed"; exit 1; }
+	@# un.ml is a toplevel script (shebang + #load directives): blank those
+	@# lines (keeping line numbers) and compile the copy in a private temp dir.
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	sed -e '1s/^#!.*//' -e 's/^#load .*//' "$(SYNC_DIR)/src/un.ml" > "$$tmp/un.ml" && \
+	ocamlopt -I +unix -I +str -c "$$tmp/un.ml" -o "$$tmp/un.cmx" \
+		|| { echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.ml failed to compile"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Compiles ($(SYNC_DIR)/src/un.ml)"
 
 test-library:
 	@echo ""
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/dune-project" ]; then cd $(SYNC_DIR) && dune runtest 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Tests incomplete"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no dune project; sync/tests/test_library.ml not wired"
 
 test-integration:
 	@echo ""

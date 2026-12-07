@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -13,12 +14,14 @@ test: test-cli test-library test-integration test-functional
 
 test-cli:
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.ps1" ]; then pwsh -NoProfile -Command "& { . '$(ROOT_DIR)/un.ps1' }" 2>/dev/null && echo "  $(GREEN)✓$(NC) Syntax valid" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.ps1" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.ps1 not found"; exit 1; fi
+	@command -v pwsh > /dev/null || { echo "  $(RED)✗$(NC) CLI: pwsh not installed"; exit 1; }
+	@pwsh -NoProfile -Command '$$e = $$null; [System.Management.Automation.Language.Parser]::ParseFile("$(SYNC_DIR)/src/un.ps1", [ref]$$null, [ref]$$e) | Out-Null; if ($$e.Count) { $$e | ForEach-Object { Write-Host $$_ }; exit 1 }' || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.ps1"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.ps1)"
 
 test-library:
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/Unsandbox.psm1" ]; then pwsh -c "Import-Module ./$(SYNC_DIR)/Unsandbox.psm1" 2>/dev/null && echo "  $(GREEN)✓$(NC) Module imports" || echo "  $(YELLOW)⊘$(NC) Check module"; fi
-	@if [ -d "$(SYNC_DIR)/Tests" ]; then pwsh -c "Invoke-Pester $(SYNC_DIR)/Tests" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Install Pester"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: tests/Test-Unsandbox.ps1 does not exit non-zero on failure, so it is not wired"
 
 test-integration:
 	@echo "━━━ INTEGRATION MODE ━━━"

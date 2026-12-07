@@ -32,21 +32,17 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Elixir CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.exs" ]; then \
-		elixir "$(ROOT_DIR)/un.exs" --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: Check implementation"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/mix.exs" ]; then \
-		cd $(SYNC_DIR) && mix compile 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Compile failed"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.ex" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.ex not found"; exit 1; fi
+	@command -v elixir > /dev/null || { echo "  $(RED)✗$(NC) CLI: elixir not installed"; exit 1; }
+	@elixir -e 'File.read!("$(SYNC_DIR)/src/un.ex") |> Code.string_to_quoted!()' || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.ex"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.ex)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Elixir modules"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/mix.exs" ]; then \
-		cd $(SYNC_DIR) && mix test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Run mix deps.get first"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No mix.exs"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: sync/tests/test_library.exs needs API credentials (not wired here)"
 
 test-integration:
 	@echo ""

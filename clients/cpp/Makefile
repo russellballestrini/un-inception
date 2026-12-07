@@ -45,19 +45,17 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing C++ CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SRC)" ]; then \
-		$(CXX) -fsyntax-only $(CXXFLAGS) $(SRC) 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-	fi
-	@if [ -f "$(BIN)" ]; then \
-		./$(BIN) --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
+	@if [ ! -f "$(SRC)" ]; then echo "  $(RED)✗$(NC) CLI: $(SRC) not found"; exit 1; fi
+	@command -v $(CXX) > /dev/null || { echo "  $(RED)✗$(NC) CLI: $(CXX) not installed"; exit 1; }
+	@$(CXX) -fsyntax-only $(CXXFLAGS) "$(SRC)" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SRC)"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SRC))"
 
-test-library:
+test-library: test-unit
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "LIBRARY MODE: Testing C++ module"
+	@echo "LIBRARY MODE: Testing C++ SDK functions (sync/tests/test_un.cpp)"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "  $(YELLOW)⊘$(NC) Library: Requires header separation (un.h)"
+	@echo "  $(GREEN)✓$(NC) Library: sync/tests/test_un.cpp passed"
 
 test-integration:
 	@echo ""

@@ -27,17 +27,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing AWK CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/src/un.awk" ]; then \
-		awk --version > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: AWK available" || echo "  $(RED)✗$(NC) CLI: AWK not found"; \
-		awk -f "$(SYNC_DIR)/src/un.awk" -- --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.awk" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.awk not found"; exit 1; fi
+	@command -v gawk > /dev/null || { echo "  $(RED)✗$(NC) CLI: gawk not installed"; exit 1; }
+	@gawk --pretty-print=/dev/null -f "$(SYNC_DIR)/src/un.awk" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.awk"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.awk)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "LIBRARY MODE: Testing AWK module"
+	@echo "LIBRARY MODE: Testing AWK functions"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "  $(YELLOW)⊘$(NC) Library: AWK is script-based, no module system"
+	@PWD="$(CURDIR)" awk -f tests/test_library.awk || { echo "  $(RED)✗$(NC) Library: tests/test_library.awk failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_library.awk passed"
 
 test-integration:
 	@echo ""

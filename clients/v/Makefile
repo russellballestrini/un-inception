@@ -1,6 +1,6 @@
 # UN V Client - Build and Test
 
-.PHONY: all test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: all test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -39,13 +39,10 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing V CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SRC)" ]; then \
-		which v > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: V compiler available" || echo "  $(YELLOW)⊘$(NC) CLI: V not found (https://vlang.io)"; \
-		v check "$(SRC)" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-	fi
-	@if [ -f "$(BIN)" ]; then \
-		./$(BIN) --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
+	@if [ ! -f "$(SRC)" ]; then echo "  $(RED)✗$(NC) CLI: $(SRC) not found"; exit 1; fi
+	@command -v v > /dev/null || { echo "  $(RED)✗$(NC) CLI: v not installed (https://vlang.io)"; exit 1; }
+	@v -check "$(SRC)" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SRC)"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SRC))"
 
 test-library:
 	@echo ""
@@ -73,6 +70,10 @@ test-functional:
 # Offline: un key output + --buy-credit against a local mock API (ticket #155)
 test-key: $(BIN)
 	@bash $(ROOT_DIR)/tests/key_output_cli.sh ./$(BIN)
+
+# Offline: global --os flag request bodies against a local mock API (no credentials)
+test-os: $(BIN)
+	@bash $(ROOT_DIR)/tests/os_flag_cli.sh ./$(BIN)
 
 clean:
 	rm -f $(BIN)
