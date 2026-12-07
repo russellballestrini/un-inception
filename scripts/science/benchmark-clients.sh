@@ -72,9 +72,9 @@ bench_lang() {
     code=$(fib30_code "$lang")
     while :; do
         start=$(date +%s%N)
-        build/un -s "$lang" "$code" > "$out" 2>&1
+        NO_COLOR=1 build/un -s "$lang" "$code" > "$out" 2>&1
         end=$(date +%s%N)
-        if grep -qE "^${EXPECTED}[[:space:]]*$" "$out"; then
+        if sed 's/\x1b\[[0-9;]*m//g' "$out" | grep -qE "^${EXPECTED}[[:space:]]*$"; then
             echo $(( (end - start) / 1000000 )) > "$RESULTS_DIR/$lang.time"
             echo pass > "$RESULTS_DIR/$lang.status"
             break
