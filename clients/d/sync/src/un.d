@@ -439,14 +439,16 @@ long parseRetryAfter(string headers) {
     return retry > 0 ? retry : 0;
 }
 
+void cleanupDir(string dir) {
+    try { std.file.rmdirRecurse(dir); } catch (Exception) {}
+}
+
 // Run one plain curl invocation with --max-time, a status trailer (-w) and a
 // header dump (-D) into a private 0700 mkdtemp dir removed on exit. HTTP 402 /
 // 429 are reported (honoring Retry-After) and exit non-zero.
 CurlResult curlCapture(string cmd) {
     string dir = makePrivateDir();
-    scope(exit) {
-        try { std.file.rmdirRecurse(dir); } catch (Exception) {}
-    }
+    scope(exit) cleanupDir(dir);
     string hdrFile = buildPath(dir, "headers");
     auto result = runShell(cmd ~ " --max-time 120 -D " ~ shellQuote(hdrFile) ~
                            " -w '\\n__UN_STATUS__%{http_code}'");
