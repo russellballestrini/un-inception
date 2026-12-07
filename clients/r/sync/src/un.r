@@ -116,9 +116,13 @@ format_http_error <- function(status, response_text, response = NULL) {
         lines <- c(lines, if (msg != "") paste0("Rate limit exceeded (HTTP 429): ", msg)
                           else if (err != "") paste0("Rate limit exceeded (HTTP 429): ", err)
                           else "Too many requests (HTTP 429). Please wait and try again.")
-        ra <- str_of(data$retry_after)
-        if (ra == "") ra <- str_of(data$retry_after_s)
-        if (ra == "" && !is.null(response)) ra <- str_of(httr::headers(response)[["retry-after"]])
+        # A numeric Retry-After header wins, then body retry_after_s / retry_after
+        # (matching clients/c/src/un.c)
+        is_num <- function(v) grepl("^[0-9]+(\\.[0-9]+)?$", v)
+        ra <- if (!is.null(response)) trimws(str_of(httr::headers(response)[["retry-after"]])) else ""
+        if (!is_num(ra)) ra <- str_of(data$retry_after_s)
+        if (!is_num(ra)) ra <- str_of(data$retry_after)
+        if (!is_num(ra)) ra <- ""
         if (ra != "" && ra != "0") lines <- c(lines, paste0("  Retry after ", ra, " seconds."))
     } else {
         lines <- c(lines, paste0("HTTP 403: ", if (msg != "") msg else if (err != "") err else "Forbidden"))

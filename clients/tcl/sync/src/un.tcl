@@ -37,6 +37,10 @@ namespace eval Un {
     variable ACCOUNT_INDEX -1
     # Set by the CLI: a 402 / 403 / 429 prints its details and exits 1
     variable CLI_MODE 0
+    # HTTP status of the last failed request and, for a 429, the seconds to
+    # wait (Retry-After header first, then body retry_after_s / retry_after)
+    variable LAST_STATUS 0
+    variable LAST_RETRY_AFTER ""
     # Target OS (--os): "" = API default (linux), else linux | freebsd
     variable TARGET_OS ""
 
@@ -414,6 +418,21 @@ namespace eval Un {
         return [list $ncode $response $retry_after]
     }
 
+    # Seconds to wait from a 429: a numeric Retry-After header wins, then the
+    # body's retry_after_s / retry_after (matching clients/c/src/un.c).
+    # Returns "" if none is usable.
+    proc retry_after_of {data {retry_after ""}} {
+        set h [string trim $retry_after]
+        if {[regexp {^[0-9]+(\.[0-9]+)?$} $h]} { return $h }
+        foreach k {retry_after_s retry_after} {
+            if {[catch {dict exists $data $k} has] == 0 && $has} {
+                set v [string trim [dict get $data $k]]
+                if {[regexp {^[0-9]+(\.[0-9]+)?$} $v]} { return $v }
+            }
+        }
+        return ""
+    }
+
     # Describe an HTTP error. For 402 / 403 / 429 this surfaces the API
     # message, the buy-credit URL (buy_credit_url, fund.card_url, topup_url)
     # and Retry-After / retry_after(_s), matching print_http_error() in
@@ -451,15 +470,8 @@ namespace eval Un {
             } else {
                 lappend lines "Too many requests (HTTP 429). Please wait and try again."
             }
-            set ra ""
-            if {[dict exists $data retry_after]} {
-                set ra [dict get $data retry_after]
-            } elseif {[dict exists $data retry_after_s]} {
-                set ra [dict get $data retry_after_s]
-            } else {
-                set ra $retry_after
-            }
-            if {$ra ne "" && $ra ne "0" && $ra ne "null"} { lappend lines "  Retry after $ra seconds." }
+            set ra [retry_after_of $data $retry_after]
+            if {$ra ne "" && $ra ne "0"} { lappend lines "  Retry after $ra seconds." }
         } elseif {$ncode == 403} {
             if {$msg ne ""} {
                 lappend lines "HTTP 403: $msg"
@@ -486,6 +498,14 @@ namespace eval Un {
     # final: print the details and exit 1.
     proc fail_http {ncode response {retry_after ""}} {
         variable CLI_MODE; variable RED; variable RESET
+        variable LAST_STATUS; variable LAST_RETRY_AFTER
+        set LAST_STATUS $ncode
+        set LAST_RETRY_AFTER ""
+        if {$ncode == 429} {
+            set data {}
+            catch {set data [::json::json2dict $response]}
+            set LAST_RETRY_AFTER [retry_after_of $data $retry_after]
+        }
         set_error [describe_http_error $ncode $response $retry_after]
         if {$CLI_MODE && ($ncode == 402 || $ncode == 403 || $ncode == 429)} {
             puts stderr "${RED}Error: [last_error]${RESET}"
@@ -595,9 +615,46 @@ namespace eval Un {
     }
 
     proc wait_job {job_id {public_key ""} {secret_key ""}} {
+        variable CLI_MODE; variable RED; variable RESET
+        variable LAST_STATUS; variable LAST_RETRY_AFTER
         set delays {300 450 700 900 650 1600 2000}
+        set cli $CLI_MODE
+        set rate_limited 0
+        set max_429 6
         for {set i 0} {$i < 120} {incr i} {
-            set job [get_job $job_id $public_key $secret_key]
+            # Suppress the CLI's immediate exit so a transient 429 can be retried.
+            set LAST_STATUS 0
+            set CLI_MODE 0
+            set rc [catch {get_job $job_id $public_key $secret_key} job opts]
+            set CLI_MODE $cli
+            if {$rc != 0} {
+                if {$LAST_STATUS == 429} {
+                    incr rate_limited
+                    if {$rate_limited > $max_429} {
+                        set_error "[last_error]\n  Giving up after $max_429 rate-limit retries."
+                        if {$cli} {
+                            puts stderr "${RED}Error: [last_error]${RESET}"
+                            exit 1
+                        }
+                        error "Rate limited (HTTP 429)"
+                    }
+                    if {$LAST_RETRY_AFTER ne ""} {
+                        set wait $LAST_RETRY_AFTER
+                    } else {
+                        set wait [expr {2 ** $rate_limited}]
+                    }
+                    if {$wait < 1} { set wait 1 }
+                    if {$wait > 30} { set wait 30 }
+                    after [expr {int($wait * 1000)}]
+                    continue
+                }
+                if {$cli && ($LAST_STATUS == 402 || $LAST_STATUS == 403)} {
+                    puts stderr "${RED}Error: [last_error]${RESET}"
+                    exit 1
+                }
+                return -options $opts $job
+            }
+            set rate_limited 0
             set status [dict get $job status]
             if {$status eq "completed"} { return $job }
             if {$status eq "failed"} {

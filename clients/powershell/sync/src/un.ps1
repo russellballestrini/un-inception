@@ -227,10 +227,12 @@ function Write-HttpErrorDetail {
         if ($msg) { [Console]::Error.WriteLine("Error: Rate limit exceeded (HTTP 429): $msg") }
         elseif ($err) { [Console]::Error.WriteLine("Error: Rate limit exceeded (HTTP 429): $err") }
         else { [Console]::Error.WriteLine("Error: Too many requests (HTTP 429). Please wait and try again.") }
+        # A numeric Retry-After header wins, then body retry_after_s / retry_after
+        # (matching clients/c/src/un.c)
         $ra = $null
-        if ($data -and $null -ne $data.retry_after) { $ra = $data.retry_after }
-        elseif ($data -and $null -ne $data.retry_after_s) { $ra = $data.retry_after_s }
-        elseif ($null -ne $RetryAfter -and "$RetryAfter" -ne "") { $ra = $RetryAfter }
+        if ($null -ne $RetryAfter -and "$RetryAfter".Trim() -match '^\d+(\.\d+)?$') { $ra = "$RetryAfter".Trim() }
+        elseif ($data -and "$($data.retry_after_s)" -match '^\d+(\.\d+)?$') { $ra = $data.retry_after_s }
+        elseif ($data -and "$($data.retry_after)" -match '^\d+(\.\d+)?$') { $ra = $data.retry_after }
         if ($null -ne $ra -and "$ra" -ne "" -and "$ra" -ne "0") { [Console]::Error.WriteLine("  Retry after $ra seconds.") }
     } else {
         if ($msg) { [Console]::Error.WriteLine("Error: HTTP 403: $msg") }

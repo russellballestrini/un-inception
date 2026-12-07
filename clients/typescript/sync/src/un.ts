@@ -244,7 +244,10 @@ function printHttpError(status: number | undefined, body: string, retryAfterHead
     else if (err) console.error(`${RED}Error: Rate limit exceeded (HTTP 429): ${err}${RESET}`);
     else console.error(`${RED}Error: Too many requests (HTTP 429). Please wait and try again.${RESET}`);
     const hdr = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
-    const ra = str(data.retry_after) || str(data.retry_after_s) || str(hdr);
+    // A numeric Retry-After header wins, then body retry_after_s / retry_after
+    // (matching clients/c/src/un.c)
+    const num = (v: string): string => (/^\d+(\.\d+)?$/.test(v) ? v : '');
+    const ra = num(str(hdr).trim()) || num(str(data.retry_after_s).trim()) || num(str(data.retry_after).trim());
     if (ra && ra !== '0') console.error(`  Retry after ${ra} seconds.`);
   } else {
     console.error(`${RED}Error: HTTP 403: ${msg || err || 'Forbidden'}${RESET}`);

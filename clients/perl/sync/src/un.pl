@@ -52,6 +52,8 @@ our $PORTAL_BASE = ($ENV{UNSANDBOX_PORTAL_URL} || 'https://unsandbox.com') =~ s{
 # Thread-local error storage
 our $LAST_ERROR = "";
 our $CLI_MODE = 0;  # set by the CLI: 402 / 403 / 429 print details and exit 1
+our $LAST_STATUS = 0;        # HTTP status of the last failed api_request (0 = none)
+our $LAST_RETRY_AFTER = '';  # seconds to wait from the last 429 (header first, then body)
 our $ACCOUNT_INDEX = -1;  # -1 means not set; set to N to use accounts.csv row N
 
 # Colors
@@ -199,8 +201,8 @@ sub describe_http_error {
         push @lines, $msg ne '' ? "Rate limit exceeded (HTTP 429): $msg"
                    : $err ne '' ? "Rate limit exceeded (HTTP 429): $err"
                    : "Too many requests (HTTP 429). Please wait and try again.";
-        my $ra = $data->{retry_after} // $data->{retry_after_s} // $res->header('Retry-After');
-        push @lines, "  Retry after $ra seconds." if defined $ra && !ref($ra) && $ra ne '' && $ra ne '0';
+        my $ra = _retry_after($res, $data);
+        push @lines, "  Retry after $ra seconds." if $ra ne '' && $ra ne '0';
     } elsif ($code == 403) {
         push @lines, "HTTP 403: " . ($msg ne '' ? $msg : $err ne '' ? $err : 'Forbidden');
     } else {
@@ -214,6 +216,22 @@ sub describe_http_error {
         push @lines, "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url";
     }
     return join("\n", @lines);
+}
+
+# Seconds to wait from a 429: a numeric Retry-After header wins, then the
+# body's retry_after_s / retry_after (matching clients/c/src/un.c). '' if none.
+sub _retry_after {
+    my ($res, $data) = @_;
+    my $hdr = $res->header('Retry-After');
+    if (defined $hdr) {
+        $hdr =~ s/^\s+|\s+$//g;
+        return $hdr if $hdr =~ /^\d+(?:\.\d+)?$/;
+    }
+    for my $k (qw(retry_after_s retry_after)) {
+        my $v = $data->{$k};
+        return "$v" if defined $v && !ref($v) && $v =~ /^\d+(?:\.\d+)?$/;
+    }
+    return '';
 }
 
 # CLI only: a 402 / 403 / 429 is final, so print the details and stop.
@@ -271,6 +289,11 @@ sub api_request {
     my $res = $ua->request($req);
 
     unless ($res->is_success) {
+        $LAST_STATUS = $res->code;
+        if ($res->code == 429) {
+            my $data = eval { decode_json($res->content // '') };
+            $LAST_RETRY_AFTER = _retry_after($res, ref($data) eq 'HASH' ? $data : {});
+        }
         set_error(describe_http_error($res));
         _cli_http_exit($res);
         return undef;
@@ -403,8 +426,33 @@ sub wait_job {
     my $timeout = $opts{timeout} || 120;
     my @delays = (300, 450, 700, 900, 650, 1600, 2000);
 
+    my $cli = $CLI_MODE;
+    my $rate_limited = 0;
+    my $max_429 = 6;
+
     for my $i (0..119) {
-        my $job = get_job($job_id, %opts);
+        # Suppress the CLI's immediate exit so a transient 429 can be retried.
+        $LAST_STATUS = 0;
+        $LAST_RETRY_AFTER = '';
+        my $job = do { local $CLI_MODE = 0; get_job($job_id, %opts) };
+        if (!$job && ($LAST_STATUS == 402 || $LAST_STATUS == 403)) {
+            if ($cli) { print STDERR "${RED}Error: $LAST_ERROR${RESET}\n"; exit 1; }
+            return undef;
+        }
+        if (!$job && $LAST_STATUS == 429) {
+            $rate_limited++;
+            if ($rate_limited > $max_429) {
+                set_error("$LAST_ERROR\n  Giving up after $max_429 rate-limit retries.");
+                if ($cli) { print STDERR "${RED}Error: $LAST_ERROR${RESET}\n"; exit 1; }
+                return undef;
+            }
+            my $wait = $LAST_RETRY_AFTER ne '' ? $LAST_RETRY_AFTER : 2 ** $rate_limited;
+            $wait = 1 if $wait < 1;
+            $wait = 30 if $wait > 30;
+            sleep($wait);
+            next;
+        }
+        $rate_limited = 0 if $job;
         return $job if $job && $job->{status} eq 'completed';
         if ($job && $job->{status} eq 'failed') {
             set_error("Job failed: " . ($job->{error} || 'unknown'));
