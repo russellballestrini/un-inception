@@ -473,8 +473,10 @@ validate_example() {
         local curl_exit=0
         local resp_file
         local err_file
+        local hdr_file
         resp_file=$(mktemp "${TEMP_DIR}/resp-XXXXXX.json")
         err_file=$(mktemp "${TEMP_DIR}/err-XXXXXX.txt")
+        hdr_file=$(mktemp "${TEMP_DIR}/hdr-XXXXXX.txt")
 
         while [[ $attempt -lt $max_retries ]]; do
             local timestamp
@@ -483,7 +485,8 @@ validate_example() {
             signature=$(generate_hmac_signature "POST" "/execute" "$body" "$timestamp")
 
             debug "Executing $example_file ($api_lang) via API (attempt $((attempt + 1))/$max_retries)"
-            http_code=$(printf '%s' "$body" | curl -sS -o "$resp_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
+            : > "$hdr_file"
+            http_code=$(printf '%s' "$body" | curl -sS -o "$resp_file" -D "$hdr_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
                 -H "Authorization: Bearer ${UNSANDBOX_PUBLIC_KEY}" \
                 -H "X-Timestamp: ${timestamp}" \
                 -H "X-Signature: ${signature}" \
@@ -504,8 +507,22 @@ validate_example() {
             if [[ $curl_exit -ne 0 || "$http_code" == "429" || "$http_code" =~ ^5[0-9][0-9]$ || $transient_internal -eq 1 ]]; then
                 attempt=$((attempt + 1))
                 if [[ $attempt -lt $max_retries ]]; then
-                    debug "Transient API failure (curl=$curl_exit, http=$http_code), retrying in ${retry_delay}s"
-                    sleep "$retry_delay"
+                    # On 429, honor the server's hint (Retry-After header or
+                    # retry_after_s in the JSON body) when it exceeds our backoff.
+                    local sleep_for=$retry_delay
+                    if [[ "$http_code" == "429" ]]; then
+                        local retry_after
+                        retry_after=$(grep -i '^retry-after:' "$hdr_file" 2>/dev/null | tail -1 | tr -dc '0-9')
+                        if [[ -z "$retry_after" ]]; then
+                            retry_after=$(jq -r '(.retry_after_s // .retry_after // empty) | floor? // empty' "$resp_file" 2>/dev/null | tr -dc '0-9')
+                        fi
+                        if [[ -n "$retry_after" ]]; then
+                            [[ $retry_after -gt 300 ]] && retry_after=300
+                            [[ $retry_after -gt $sleep_for ]] && sleep_for=$retry_after
+                        fi
+                    fi
+                    debug "Transient API failure (curl=$curl_exit, http=$http_code), retrying in ${sleep_for}s"
+                    sleep "$sleep_for"
                     retry_delay=$((retry_delay * 2))
                     if [[ $retry_delay -gt 60 ]]; then
                         retry_delay=60
@@ -519,7 +536,7 @@ validate_example() {
         api_response=$(cat "$resp_file" 2>/dev/null || echo "")
         local curl_err
         curl_err=$(cat "$err_file" 2>/dev/null || echo "")
-        rm -f "$resp_file" "$err_file"
+        rm -f "$resp_file" "$err_file" "$hdr_file"
 
         # Require curl exit 0, HTTP 200, and explicit numeric exit_code in response
         if [[ $curl_exit -ne 0 ]]; then

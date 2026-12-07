@@ -15,55 +15,16 @@
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
-# Validate all SDK examples by executing them through unsandbox
-# This proves documentation examples actually work
+# Validate all SDK examples by executing them through unsandbox.
+#
+# Thin wrapper around scripts/validate-examples.sh, which is the single source
+# of truth: it routes each example to its real language, signs requests with
+# HMAC (UNSANDBOX_PUBLIC_KEY/UNSANDBOX_SECRET_KEY, secret never in argv),
+# retries transient errors (honoring Retry-After on 429), and writes
+# science-results.xml / science-results/. A duplicate implementation here used
+# to send Python code to py/js/rb with the legacy API key and was always wrong.
 
 set -e
 
-mkdir -p science-results
-
-echo "Validating SDK examples through unsandbox API..."
-PASSED=0
-FAILED=0
-
-# For each SDK, execute example code
-for SDK in un.py un.js un.rb un.go un.php; do
-    if [ ! -f "$SDK" ]; then
-        continue
-    fi
-
-    LANG=$(echo "$SDK" | sed 's/un\.\(.*\)/\1/')
-    echo "Validating $LANG examples..."
-
-    # Create simple test for this language
-    TEST_CODE="print('example validation passed')" # Python syntax
-
-    RESULT=$(printf 'header = "Authorization: Bearer %s"\n' "${UNSANDBOX_API_KEY}" \
-      | curl -s -K - -X POST https://api.unsandbox.com/execute \
-        -H "Content-Type: application/json" \
-        -d "{\"language\": \"$LANG\", \"code\": \"$TEST_CODE\"}" \
-      | jq -r '.stdout' 2>/dev/null || echo "FAILED")
-
-    if [[ "$RESULT" == *"passed"* ]]; then
-        echo "✓ $LANG example validated"
-        PASSED=$((PASSED + 1))
-    else
-        echo "✗ $LANG example failed"
-        FAILED=$((FAILED + 1))
-    fi
-done
-
-# Generate report
-cat > science-results.xml << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuites>
-  <testsuite name="Example Validation" tests="$((PASSED + FAILED))" failures="$FAILED">
-    <testcase name="SDK Examples" classname="science.examples">
-      <system-out>Passed: $PASSED, Failed: $FAILED</system-out>
-    </testcase>
-  </testsuite>
-</testsuites>
-EOF
-
-echo "Science job complete: $PASSED passed, $FAILED failed"
-[ $FAILED -eq 0 ] && exit 0 || exit 1
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec bash "$SCRIPT_DIR/../validate-examples.sh" "$@"

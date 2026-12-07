@@ -11,7 +11,10 @@ RULES='dgst[^|]*-hmac	openssl -hmac takes the key as an argument
 hexkey:	openssl -macopt hexkey: takes the key as an argument
 --arg[[:space:]]+sk[[:space:]]	jq --arg puts the value in argv; use env.NAME
 -e[[:space:]]+UNSANDBOX_SECRET_KEY=	-e KEY=VALUE puts the secret in argv
-/tmp/unsandbox_curl_response	fixed /tmp response file can hold a rotated secret'
+/tmp/unsandbox_curl_response	fixed /tmp response file can hold a rotated secret
+/tmp/unsandbox_resp\.json	fixed /tmp response file can hold a rotated secret; use mktemp
+/tmp/un_(clj|lisp|scm|nim|request)_	predictable /tmp temp path (symlink/race, secret leak); use mktemp
+Authorization: Bearer[^"]*\$\{?UNSANDBOX_(API|SECRET)_KEY	secret key in a curl -H argv header; sign with the public key or pass headers via -K - / stdin'
 
 FILES=$(ls un.* Un.* clients/c/src/* clients/*/sync/src/* clients/*/async/src/* scripts/*.sh scripts/science/*.sh .gitlab-ci.yml .unforge/workflows/*.yml 2>/dev/null | grep -v '^scripts/lint-secret-argv.sh$')
 

@@ -15,73 +15,133 @@
 # This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
-# Benchmark SDK performance across implementations
-# Burns pool with parallel execution of stress tests
+# Benchmark execution latency across languages (science job: burns idle pool
+# capacity with real work). Each language computes fib(30) recursively through
+# build/un (HMAC-signed C CLI, credentials from env/accounts.csv - never argv)
+# and MUST print 832040. Wrong/missing output is a FAILURE, counted honestly in
+# benchmark-results.xml. Transient API errors (429/5xx/timeouts) are retried
+# with exponential backoff (2s..60s, max 10 attempts), then FAIL.
+#
+# test/fib.* only print fib(0..10), too light to benchmark and without 832040,
+# so the fib(30) workloads live here.
 
-set -e
+set -o pipefail
 
-mkdir -p benchmark-results
-
-echo "Benchmarking SDK clients in parallel..."
-
-# Run parallel benchmarks using unsandbox
-# This burns idle pool capacity with valuable work
-PIDS=()
+RESULTS_DIR="benchmark-results"
+REPORT="benchmark-results.xml"
+EXPECTED="832040"
 LANGS=(python javascript ruby go rust java)
 
-for LANG in "${LANGS[@]}"; do
-    (
-        echo "Benchmarking $LANG..."
+mkdir -p "$RESULTS_DIR"
 
-        # Stress test: fibonacci calculation
-        CODE='
-def fib(n):
-    if n <= 1: return n
-    return fib(n-1) + fib(n-2)
-print(fib(30))
-        '
+xml_escape() {
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
 
-        START=$(date +%s%N)
-        curl -s -X POST https://api.unsandbox.com/execute \
-          -H "Authorization: Bearer ${UNSANDBOX_API_KEY}" \
-          -H "Content-Type: application/json" \
-          -d "{\"language\": \"$LANG\", \"code\": \"$CODE\"}" \
-          > "benchmark-results/$LANG.json"
-        END=$(date +%s%N)
-
-        ELAPSED=$(( (END - START) / 1000000 ))  # Convert to ms
-        RESULT=$(cat "benchmark-results/$LANG.json" | jq -r '.stdout' 2>/dev/null || echo "ERROR")
-
-        echo "$LANG: ${ELAPSED}ms - $RESULT"
-        echo "$ELAPSED" > "benchmark-results/$LANG.time"
-    ) &
-    PIDS+=($!)
-done
-
-# Wait for all benchmarks
-wait "${PIDS[@]}"
-
-# Aggregate results
-TOTAL_TIME=0
-SAMPLES=0
-for FILE in benchmark-results/*.time; do
-    TIME=$(cat "$FILE")
-    TOTAL_TIME=$((TOTAL_TIME + TIME))
-    SAMPLES=$((SAMPLES + 1))
-done
-
-AVG_TIME=$((TOTAL_TIME / SAMPLES))
-
-# Generate report
-cat > benchmark-results.xml << EOF
+if [ ! -x build/un ]; then
+    echo "SKIP: build/un not found (run build-clients.sh first); no benchmark run"
+    cat > "$REPORT" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
-  <testsuite name="Client Benchmarks" tests="$SAMPLES" failures="0">
+  <testsuite name="Client Benchmarks" tests="1" failures="0" skipped="1">
     <testcase name="Parallel Execution" classname="science.benchmark">
-      <system-out>Average latency: ${AVG_TIME}ms across $SAMPLES languages</system-out>
+      <skipped message="build/un not found; benchmark not run"/>
     </testcase>
   </testsuite>
 </testsuites>
 EOF
+    exit 0
+fi
 
-echo "Benchmarking complete: $SAMPLES languages, avg ${AVG_TIME}ms"
+fib30_code() {
+    case "$1" in
+        python)     printf '%s\n' 'def fib(n):' '    return n if n <= 1 else fib(n-1) + fib(n-2)' 'print(fib(30))' ;;
+        javascript) printf '%s\n' 'function fib(n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }' 'console.log(fib(30));' ;;
+        ruby)       printf '%s\n' 'def fib(n)' '  n <= 1 ? n : fib(n-1) + fib(n-2)' 'end' 'puts fib(30)' ;;
+        go)         printf '%s\n' 'package main' 'import "fmt"' 'func fib(n int) int { if n <= 1 { return n }; return fib(n-1) + fib(n-2) }' 'func main() { fmt.Println(fib(30)) }' ;;
+        rust)       printf '%s\n' 'fn fib(n: u32) -> u32 { if n <= 1 { n } else { fib(n-1) + fib(n-2) } }' 'fn main() { println!("{}", fib(30)); }' ;;
+        java)       printf '%s\n' 'public class Main {' '    static int fib(int n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }' '    public static void main(String[] a) { System.out.println(fib(30)); }' '}' ;;
+    esac
+}
+
+# Writes $RESULTS_DIR/$LANG.{out,time,status,attempts}
+bench_lang() {
+    local lang="$1"
+    local code out="$RESULTS_DIR/$lang.out"
+    local attempt=0 max_retries=10 delay=2 start end
+    code=$(fib30_code "$lang")
+    while :; do
+        start=$(date +%s%N)
+        build/un -s "$lang" "$code" > "$out" 2>&1
+        end=$(date +%s%N)
+        if grep -qE "^${EXPECTED}[[:space:]]*$" "$out"; then
+            echo $(( (end - start) / 1000000 )) > "$RESULTS_DIR/$lang.time"
+            echo pass > "$RESULTS_DIR/$lang.status"
+            break
+        fi
+        if grep -qiE 'HTTP (429|5[0-9][0-9])|concurrency_limit|rate.limit|bad gateway|service unavailable|gateway timeout|no execution capacity|timed out|ETIMEDOUT|connection (refused|reset)|request failed' "$out" \
+           && [ $((attempt + 1)) -lt $max_retries ]; then
+            attempt=$((attempt + 1))
+            sleep "$delay"
+            delay=$((delay * 2)); [ "$delay" -gt 60 ] && delay=60
+            continue
+        fi
+        echo fail > "$RESULTS_DIR/$lang.status"
+        break
+    done
+    echo "$attempt" > "$RESULTS_DIR/$lang.attempts"
+}
+
+echo "Benchmarking fib(30) across ${#LANGS[@]} languages in parallel via build/un..."
+PIDS=()
+for LANG in "${LANGS[@]}"; do
+    rm -f "$RESULTS_DIR/$LANG".{out,time,status,attempts}
+    bench_lang "$LANG" &
+    PIDS+=($!)
+done
+wait "${PIDS[@]}"
+
+TOTAL_TIME=0
+PASSED=0
+FAILURES=0
+CASES=""
+for LANG in "${LANGS[@]}"; do
+    STATUS=$(cat "$RESULTS_DIR/$LANG.status" 2>/dev/null || echo fail)
+    RETRIES=$(cat "$RESULTS_DIR/$LANG.attempts" 2>/dev/null || echo 0)
+    if [ "$STATUS" = "pass" ]; then
+        MS=$(cat "$RESULTS_DIR/$LANG.time")
+        TOTAL_TIME=$((TOTAL_TIME + MS))
+        PASSED=$((PASSED + 1))
+        echo "PASS $LANG: ${MS}ms (retries: $RETRIES)"
+        CASES="$CASES    <testcase name=\"fib30_$LANG\" classname=\"science.benchmark\" time=\"$(awk "BEGIN{printf \"%.3f\", $MS/1000}")\">
+      <system-out>$LANG fib(30)=$EXPECTED in ${MS}ms (retries: $RETRIES)</system-out>
+    </testcase>
+"
+    else
+        FAILURES=$((FAILURES + 1))
+        echo "FAIL $LANG: expected $EXPECTED (retries: $RETRIES)"
+        echo "  --- output ($LANG) ---"
+        head -10 "$RESULTS_DIR/$LANG.out" 2>/dev/null || echo "  (no output)"
+        DETAIL=$(head -c 2000 "$RESULTS_DIR/$LANG.out" 2>/dev/null | xml_escape)
+        CASES="$CASES    <testcase name=\"fib30_$LANG\" classname=\"science.benchmark\">
+      <failure message=\"expected $EXPECTED (retries: $RETRIES)\">$DETAIL</failure>
+    </testcase>
+"
+    fi
+done
+
+AVG_TIME=0
+[ "$PASSED" -gt 0 ] && AVG_TIME=$((TOTAL_TIME / PASSED))
+
+{
+    echo '<?xml version="1.0" encoding="UTF-8"?>'
+    echo '<testsuites>'
+    echo "  <testsuite name=\"Client Benchmarks\" tests=\"${#LANGS[@]}\" failures=\"$FAILURES\">"
+    printf '%s' "$CASES"
+    echo "    <system-out>Average latency: ${AVG_TIME}ms across $PASSED passing languages</system-out>"
+    echo '  </testsuite>'
+    echo '</testsuites>'
+} > "$REPORT"
+
+echo "Benchmarking complete: $PASSED/${#LANGS[@]} passed, $FAILURES failed, avg ${AVG_TIME}ms"
+[ "$FAILURES" -eq 0 ]
