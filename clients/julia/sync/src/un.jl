@@ -252,6 +252,7 @@ function api_error_from_response(status::Integer, body::AbstractString, retry_af
             retry_s = parse(Int, h)
         else
             ra = get(data, "retry_after_s", nothing)
+            (ra isa Real && !(ra isa Bool)) || (ra = get(data, "retry_after", nothing))
             (ra isa Real && !(ra isa Bool)) && (retry_s = Int(ceil(ra)))
         end
     end
@@ -1233,9 +1234,18 @@ function cmd_key_rotate(args)
             else
                 mkpath(unsandbox_dir; mode=0o700)
                 chmod(unsandbox_dir, 0o700)
-                open(challenge_file, "w") do io
-                    chmod(challenge_file, 0o600)
-                    write(io, challenge)
+                # Private temp file in the same dir, then atomic rename into place
+                (tmp_path, tmp_io) = mktemp(unsandbox_dir; cleanup=false)
+                try
+                    chmod(tmp_path, 0o600)
+                    write(tmp_io, challenge)
+                    flush(tmp_io)
+                    close(tmp_io)
+                    mv(tmp_path, challenge_file; force=true)
+                catch
+                    isopen(tmp_io) && close(tmp_io)
+                    rm(tmp_path; force=true)
+                    rethrow()
                 end
                 chmod(challenge_file, 0o600)
                 println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
@@ -3054,7 +3064,8 @@ function paas_logs_fetch(public_key::String, secret_key, source::String, lines::
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
     local resp
     try
-        resp = HTTP.get(url, logs_headers(public_key, secret_key, path); status_exception=false, retry=false, redirect=false)
+        resp = HTTP.get(url, logs_headers(public_key, secret_key, path); status_exception=false, retry=false, redirect=false,
+                        connect_timeout=30, readtimeout=120)
     catch e
         println(stderr, "Error: Network error fetching logs: $(sprint(showerror, e))")
         return 1
@@ -3106,9 +3117,11 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
         url = logs_query(PORTAL_BASE * path, [("grep", grep), ("level", level), ("since", since)])
         started = time()
         code = 0
+        err_body = ""
+        retry_after_hdr = ""
         try
             HTTP.open("GET", url, vcat(logs_headers(public_key, secret_key, path), ["Accept" => "text/event-stream"]);
-                      status_exception=false, retry=false, redirect=false) do http
+                      status_exception=false, retry=false, redirect=false, connect_timeout=30) do http
                 r = HTTP.startread(http)
                 code = r.status
                 if code == 200
@@ -3128,11 +3141,16 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
                         end
                     end
                 else
-                    read(http)
+                    retry_after_hdr = HTTP.header(r, "Retry-After", "")
+                    err_body = String(read(http))
                 end
             end
         catch e
             e isa InterruptException && return 0
+        end
+        if is_credit_or_rate_status(code)
+            print_api_error(api_error_from_response(code, err_body, retry_after_hdr))
+            return 1
         end
         if code == 401 || code == 403
             println(stderr, "Error: HTTP $code (auth failed)")
@@ -3143,7 +3161,7 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
             delay = min(30, delay * 2)
             reconnect = true
         else
-            println(stderr, "Error: HTTP $code")
+            println(stderr, "Error: HTTP $code$(logs_error_text(err_body))")
             return 1
         end
     end
@@ -3238,7 +3256,8 @@ function logs_fetch(source::String;
     end
     path = "/logs/$source"
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
-    resp = HTTP.get(url, logs_headers(pk, sk, path); status_exception=false, retry=false, redirect=false)
+    resp = HTTP.get(url, logs_headers(pk, sk, path); status_exception=false, retry=false, redirect=false,
+                    connect_timeout=30, readtimeout=120)
     if is_credit_or_rate_status(resp.status)
         throw(api_error_from_response(resp))
     end

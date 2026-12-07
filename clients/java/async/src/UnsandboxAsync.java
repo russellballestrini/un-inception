@@ -262,6 +262,7 @@ public class UnsandboxAsync {
             }
         }
         Object v = json.get("retry_after_s");
+        if (v == null) v = json.get("retry_after");
         if (v instanceof Number) {
             return Math.max(0, (int) Math.ceil(((Number) v).doubleValue()));
         }
@@ -3386,7 +3387,17 @@ public class UnsandboxAsync {
     }
 
     private static void handleKey(String publicKey, String secretKey) throws Exception {
-        Map<String, Object> result = validateKeys(publicKey, secretKey).get();
+        Map<String, Object> result;
+        try {
+            result = validateKeys(publicKey, secretKey).get();
+        } catch (ExecutionException e) {
+            ApiException api = findApiException(e);
+            if (api == null || !(api.isCreditRequired() || api.isRateLimited())) throw e;
+            // 402/403 credit and 429 limits surface our API message, top-up URL, Retry-After hint
+            System.err.println(api.formatHint().replaceFirst("^Error: ", "Error: HTTP " + api.getStatusCode() + " "));
+            System.exit(4);
+            return;
+        }
         printMap(result);
     }
 

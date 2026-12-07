@@ -191,6 +191,8 @@ func newAPIError(status int, header http.Header, body []byte) *APIError {
 	if e.RetryAfter == 0 && data != nil {
 		if v, ok := data["retry_after_s"].(float64); ok && v > 0 {
 			e.RetryAfter = int(v + 0.999)
+		} else if v, ok := data["retry_after"].(float64); ok && v > 0 {
+			e.RetryAfter = int(v + 0.999)
 		}
 	}
 

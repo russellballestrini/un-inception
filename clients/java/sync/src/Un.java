@@ -231,6 +231,7 @@ public class Un {
             }
         }
         Object v = json.get("retry_after_s");
+        if (v == null) v = json.get("retry_after");
         if (v instanceof Number) {
             return Math.max(0, (int) Math.ceil(((Number) v).doubleValue()));
         }
@@ -4949,7 +4950,7 @@ public class Un {
         } else {
             // 402/403 credit and 429 limits surface our API message, top-up URL, retry hint
             System.err.println(formatErrorHint(code, extractApiMessage(data), extractUpgradeUrl(data),
-                extractRetryAfter(null, data)).replaceFirst("^Error: ", "Error: HTTP " + code + " "));
+                extractRetryAfter((String) resp[2], data)).replaceFirst("^Error: ", "Error: HTTP " + code + " "));
             System.exit(4);
             return;
         }
@@ -5068,17 +5069,18 @@ public class Un {
         return true;
     }
 
-    /** POST /keys/self/rotate-secret with body {}; returns {status, body}. */
+    /** POST /keys/self/rotate-secret with body {}; returns {status, body, Retry-After header}. */
     private static Object[] rotatePost(String publicKey, String secretKey, String otp, String challenge) throws IOException {
         return signedPost(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge);
     }
 
-    /** Signed POST; returns {statusCode, parsed JSON map} for any status (non-2xx bodies included). */
+    /** Signed POST; returns {statusCode, parsed JSON map, Retry-After header or null} for any status (non-2xx bodies included). */
     private static Object[] signedPost(String publicKey, String secretKey, String path, String body, String otp, String challenge) throws IOException {
         long timestamp = System.currentTimeMillis() / 1000;
         HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + path).openConnection();
         int code;
         String text;
+        String retryAfter;
         try {
             // Never follow redirects: HMAC headers must not leak to another host
             conn.setInstanceFollowRedirects(false);
@@ -5098,6 +5100,7 @@ public class Un {
                 os.write(body.getBytes(StandardCharsets.UTF_8));
             }
             code = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
             text = readBody((code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream());
         } finally {
             conn.disconnect();
@@ -5111,7 +5114,7 @@ public class Un {
         if (json == null) {
             json = new HashMap<>();
         }
-        return new Object[]{code, json};
+        return new Object[]{code, json, retryAfter};
     }
 
     private static boolean stdinIsTerminal() {
@@ -5187,6 +5190,12 @@ public class Un {
             if (status == 401) {
                 System.err.println("Error: authentication failed");
                 System.exit(3);
+            }
+            if (status == 429 || creditRequiredFor(status, data)) {
+                // 402/403 credit and 429 limits surface our API message, top-up URL, retry hint
+                System.err.println(formatErrorHint(status, extractApiMessage(data), extractUpgradeUrl(data),
+                    extractRetryAfter((String) resp[2], data)));
+                System.exit(4);
             }
             Object msg = data.get("message");
             if (msg == null) {

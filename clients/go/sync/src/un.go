@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -197,6 +198,8 @@ func newAPIError(status int, header http.Header, body []byte) *APIError {
 	}
 	if e.RetryAfter == 0 && data != nil {
 		if v, ok := data["retry_after_s"].(float64); ok && v > 0 {
+			e.RetryAfter = int(v + 0.999)
+		} else if v, ok := data["retry_after"].(float64); ok && v > 0 {
 			e.RetryAfter = int(v + 0.999)
 		}
 	}
@@ -2290,7 +2293,16 @@ func logsStreamOnce(creds *Credentials, source, grep, level, since string, callb
 		return 0, err
 	}
 	q := logsQuery("grep", grep, "level", level, "since", since)
-	resp, err := portalGet(creds, lp, q, noRedirectClient(0))
+	// No overall timeout (stream is long-lived), but bound connect and
+	// time-to-first-header so a dead portal cannot hang us forever.
+	client := noRedirectClient(0)
+	client.Transport = &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	resp, err := portalGet(creds, lp, q, client)
 	if err != nil {
 		return 0, err
 	}
@@ -4364,11 +4376,11 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 	pkHash := sha256.Sum256([]byte(creds.PublicKey))
 	challengeFile := filepath.Join(unsandboxDir, "rotate-"+hex.EncodeToString(pkHash[:])[:16]+".challenge")
 
-	post := func(otp, challenge string) (int, map[string]interface{}, error) {
+	post := func(otp, challenge string) (int, map[string]interface{}, http.Header, error) {
 		timestamp := time.Now().Unix()
 		req, err := http.NewRequest("POST", APIBase+path, bytes.NewReader(body))
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", creds.PublicKey))
 		req.Header.Set("X-Timestamp", fmt.Sprintf("%d", timestamp))
@@ -4382,7 +4394,7 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 		client := noRedirectClient(120 * time.Second)
 		resp, err := client.Do(req)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		defer resp.Body.Close()
 		respBody, _ := io.ReadAll(resp.Body)
@@ -4391,7 +4403,7 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 		if data == nil {
 			data = map[string]interface{}{}
 		}
-		return resp.StatusCode, data, nil
+		return resp.StatusCode, data, resp.Header, nil
 	}
 
 	str := func(data map[string]interface{}, key string) string {
@@ -4403,18 +4415,19 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 
 	var status int
 	var data map[string]interface{}
+	var respHeader http.Header
 	if otpFlag != "" {
 		raw, err := os.ReadFile(challengeFile)
 		if err != nil {
 			return cliError("no rotation in progress; run: un key --rotate", ExitInvalidArgs)
 		}
-		status, data, err = post(strings.TrimSpace(otpFlag), strings.TrimSpace(string(raw)))
+		status, data, respHeader, err = post(strings.TrimSpace(otpFlag), strings.TrimSpace(string(raw)))
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
 		os.Remove(challengeFile)
 	} else {
-		status, data, err = post("", "")
+		status, data, respHeader, err = post("", "")
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
@@ -4428,7 +4441,7 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 				if otp == "" {
 					return cliError("cancelled", ExitGeneralError)
 				}
-				status, data, err = post(otp, challenge)
+				status, data, respHeader, err = post(otp, challenge)
 				if err != nil {
 					return cliErrorFrom(err, ExitAPIError)
 				}
@@ -4450,7 +4463,7 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 
 	if status != 200 {
 		if raw, merr := json.Marshal(data); merr == nil {
-			if hint := apiErrorHint(newAPIError(status, nil, raw)); hint != "" {
+			if hint := apiErrorHint(newAPIError(status, respHeader, raw)); hint != "" {
 				fmt.Fprint(os.Stderr, hint)
 				return ExitAPIError
 			}

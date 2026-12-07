@@ -264,7 +264,7 @@ fn api_error(status: u16, body: String, retry_after_hdr: Option<u64>) -> Unsandb
     });
     let retry_after = retry_after_hdr.or_else(|| {
         json.as_ref().and_then(|v| {
-            let r = v.get("retry_after_s")?;
+            let r = v.get("retry_after_s").or_else(|| v.get("retry_after"))?;
             r.as_u64()
                 .or_else(|| r.as_f64().filter(|f| *f >= 0.0).map(|f| f.ceil() as u64))
                 .or_else(|| r.as_str().and_then(|t| t.trim().parse().ok()))
@@ -3102,7 +3102,11 @@ fn logs_query(url: &mut String, params: &[(&str, Option<&str>)]) {
 /// Signed GET to the portal. HMAC covers the path only (server verifies
 /// conn.request_path, no query string). Returns (status, body).
 fn portal_get(path: &str, url: &str, creds: &Credentials, timeout: Option<Duration>) -> Result<reqwest::blocking::Response> {
-    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(timeout).build()?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(timeout)
+        .build()?;
     let timestamp = get_timestamp();
     let signature = sign_request(&creds.secret_key, timestamp, "GET", path, "");
     Ok(client
@@ -5465,12 +5469,12 @@ fn set_private(path: &PathBuf) -> io::Result<()> {
 }
 
 /// POST /keys/self/rotate-secret with body {} (fresh signature each call).
-/// Returns (status, parsed JSON body).
+/// Returns (status, parsed JSON body, Retry-After header seconds, raw body).
 fn post_rotate_secret(
     creds: &Credentials,
     otp: Option<&str>,
     challenge: &str,
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<(u16, serde_json::Value, Option<u64>, String)> {
     let path = "/keys/self/rotate-secret";
     let body = "{}";
     let client = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build()?;
@@ -5490,9 +5494,10 @@ fn post_rotate_secret(
     }
     let resp = req.send()?;
     let status = resp.status().as_u16();
+    let retry_hdr = retry_after_header(resp.headers());
     let text = resp.text().unwrap_or_default();
     let data = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    Ok((status, data))
+    Ok((status, data, retry_hdr, text))
 }
 
 /// un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -5528,7 +5533,7 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
         r
     } else {
         match post_rotate_secret(creds, None, "") {
-            Ok((428, data)) => {
+            Ok((428, data, _, _)) => {
                 let challenge = field(&data, "challenge_id");
                 if io::stdin().is_terminal() {
                     eprintln!("One-time code emailed to the key owner.");
@@ -5559,7 +5564,7 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
         }
     };
 
-    let (status, data) = match result {
+    let (status, data, retry_hdr, raw_body) = match result {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -5567,6 +5572,12 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
         }
     };
     if status != 200 {
+        // 402 / 429 / credit-403: show top-up URL and Retry-After hint.
+        let err = api_error(status, raw_body, retry_hdr);
+        if status == 429 || err.is_payment_required() {
+            eprintln!("Error: {}", err);
+            return EXIT_API_ERROR;
+        }
         if status == 403 && field(&data, "error") == "email_required" {
             eprintln!("Error: this key has no email; add one or use POST /keys/recover");
             return EXIT_AUTH_ERROR;
