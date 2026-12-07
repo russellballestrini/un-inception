@@ -2405,6 +2405,8 @@ HELP;
                 case 'key':
                     if ($opts['rotate']) {
                         $this->cliHandleKeyRotate($opts);
+                    } elseif ($opts['buy_credit']) {
+                        $this->cliHandleKeyBuyCredit();
                     } else {
                         $this->cliHandleKey($opts);
                     }
@@ -2457,6 +2459,7 @@ HELP;
             'help' => false,
             'account' => null,
             'rotate' => false,
+            'buy_credit' => false,
             'otp' => null,
         ];
         $args = [];
@@ -2533,6 +2536,8 @@ HELP;
                 }
             } elseif ($arg === '--rotate') {
                 $opts['rotate'] = true;
+            } elseif ($arg === '--buy-credit') {
+                $opts['buy_credit'] = true;
             } elseif ($arg === '--otp') {
                 $i++;
                 $opts['otp'] = $argv[$i] ?? null;
@@ -3308,6 +3313,58 @@ HELP;
         if (isset($result['email'])) {
             echo "Email: " . $result['email'] . "\n";
         }
+        if (($result['status'] ?? null) === 'expired' || !empty($result['expired'])) {
+            [$pk] = $this->resolveCredentials(null, null);
+            echo "To buy credit: Visit " . self::buyCreditUrl($pk) . "\n";
+        }
+    }
+
+    /**
+     * Handle key --buy-credit: open our portal's buy credit page.
+     * Runs before (and without) key validation; credentials are optional.
+     */
+    private function cliHandleKeyBuyCredit(): void {
+        try {
+            [$pk] = $this->resolveCredentials(null, null);
+        } catch (\Throwable $e) {
+            $env = getenv('UNSANDBOX_PUBLIC_KEY');
+            $pk = ($env !== false && $env !== '') ? $env : null;
+        }
+        try {
+            $url = self::buyCreditUrl($pk);
+        } catch (\InvalidArgumentException $e) {
+            fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
+            exit(1);
+        }
+        // Only hand an absolute http(s) URL with no whitespace / control chars
+        // to our opener, and never through a shell: proc_open with an argv
+        // array execs directly on both Unix and Windows.
+        $parts = parse_url($url);
+        if (preg_match('#^https?://#i', $url) !== 1
+            || preg_match('/[\s\x00-\x1f\x7f]/', $url) === 1
+            || !is_array($parts)
+            || !isset($parts['scheme'], $parts['host'])
+            || !in_array(strtolower($parts['scheme']), ['http', 'https'], true)
+            || $parts['host'] === '') {
+            fwrite(STDERR, "Error: refusing to open unexpected URL\n");
+            exit(1);
+        }
+        echo "Opening buy credit page in browser...\n";
+        echo "If browser doesn't open, visit: {$url}\n";
+        if (PHP_OS_FAMILY === 'Darwin') {
+            $openArgv = ['open', $url];
+        } elseif (PHP_OS_FAMILY === 'Windows') {
+            $openArgv = ['rundll32', 'url.dll,FileProtocolHandler', $url];
+        } else {
+            $openArgv = ['xdg-open', $url];
+        }
+        $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+        // Launch failure is not fatal: the URL was already printed.
+        $proc = @proc_open($openArgv, [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']], $pipes);
+        if (is_resource($proc)) {
+            proc_close($proc);
+        }
+        exit(0);
     }
 
     /**
@@ -3639,6 +3696,7 @@ USAGE:
     php UnsandboxAsync.php snapshot [options]
     php UnsandboxAsync.php key
     php UnsandboxAsync.php key --rotate [--otp CODE]
+    php UnsandboxAsync.php key --buy-credit
     php UnsandboxAsync.php paas logs [options]
 
 GLOBAL OPTIONS:
@@ -3663,6 +3721,7 @@ COMMANDS:
     snapshot                Manage snapshots
     key                     Validate API key
     key --rotate [--otp CODE]  Rotate key secret (sudo OTP; updates accounts.csv)
+    key --buy-credit        Buy credit in browser
     paas logs               Platform logs (partner keys; -h for options)
 
 SESSION OPTIONS:

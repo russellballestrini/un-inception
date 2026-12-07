@@ -31,7 +31,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -2708,6 +2710,7 @@ Usage:
   un snapshot [options]             Manage snapshots
   un key                            Check API key
   un key --rotate [--otp CODE]      Rotate API secret (sudo OTP)
+  un key --buy-credit               Open portal to buy credit
   un paas logs [options]            Fetch or stream PaaS logs
 
 Global Options:
@@ -4143,6 +4146,54 @@ func runPaasLogs(args []string) int {
 }
 
 // ============================================================================
+// Buy credit (`un key --buy-credit`)
+// ============================================================================
+
+// safeBrowserURL reports whether u parses as an absolute http(s) URL with a
+// host and contains no whitespace or control characters, so it is safe to
+// hand to an OS browser launcher.
+func safeBrowserURL(u string) bool {
+	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+		return false
+	}
+	for _, r := range u {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return false
+	}
+	return parsed.Scheme == "https" || parsed.Scheme == "http"
+}
+
+// runKeyBuyCredit handles `un key --buy-credit`: open our portal's
+// buy credit page (CLI_SPEC.md "`un key --buy-credit`").
+func runKeyBuyCredit(creds *Credentials) int {
+	link := BuyCreditURL(creds.PublicKey)
+	if !safeBrowserURL(link) {
+		fmt.Fprintln(os.Stderr, "Error: refusing to open unsafe URL")
+		return ExitGeneralError
+	}
+	fmt.Println("Opening buy credit page in browser...")
+	fmt.Printf("If browser doesn't open, visit: %s\n", link)
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", link)
+	case "windows":
+		// rundll32 takes the URL as a plain argument: no cmd.exe parsing of & | ^ etc.
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", link)
+	default:
+		cmd = exec.Command("xdg-open", link)
+	}
+	// Launch failure is not fatal: our URL was printed above.
+	_ = cmd.Run()
+	return ExitSuccess
+}
+
+// ============================================================================
 // Key rotation (`un key --rotate [--otp CODE]`)
 // ============================================================================
 
@@ -4562,9 +4613,11 @@ func CliMain() {
 	case "snapshot":
 		exitCode = runSnapshot(creds, cmdArgs, opts)
 	case "key":
-		rotate, otp := false, ""
+		rotate, buyCredit, otp := false, false, ""
 		for i := 0; i < len(cmdArgs); i++ {
 			switch cmdArgs[i] {
+			case "--buy-credit":
+				buyCredit = true
 			case "--rotate":
 				rotate = true
 			case "--otp":
@@ -4576,6 +4629,8 @@ func CliMain() {
 		}
 		if rotate {
 			exitCode = runKeyRotate(creds, opts, otp)
+		} else if buyCredit {
+			exitCode = runKeyBuyCredit(creds)
 		} else {
 			exitCode = runKey(creds)
 		}

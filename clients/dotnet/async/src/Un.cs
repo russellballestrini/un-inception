@@ -10,8 +10,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-const string API_BASE = "https://api.unsandbox.com";
-const string PORTAL_BASE = "https://unsandbox.com";
+// API base URL: UNSANDBOX_API_URL (default https://api.unsandbox.com, no trailing slash)
+var API_BASE = (Environment.GetEnvironmentVariable("UNSANDBOX_API_URL") is { Length: > 0 } apiUrlEnv ? apiUrlEnv : "https://api.unsandbox.com").TrimEnd('/');
+// Portal base URL: UNSANDBOX_PORTAL_URL (default https://unsandbox.com, no trailing slash)
+var PORTAL_BASE = (Environment.GetEnvironmentVariable("UNSANDBOX_PORTAL_URL") is { Length: > 0 } portalUrlEnv ? portalUrlEnv : "https://unsandbox.com").TrimEnd('/');
 const string VERSION = "4.4.0";
 
 // ANSI colors
@@ -266,7 +268,7 @@ async Task CmdKeyAsync(Args args)
     if (args.KeyBuyCredit)
     {
         // key --buy-credit: open our portal's buy credit page
-        var buyCreditUrl = $"{PORTAL_BASE}/buy-credit?key={publicKey}";
+        var buyCreditUrl = BuyCreditUrl(publicKey);
         Console.WriteLine("Opening buy credit page in browser...");
         Console.WriteLine($"If browser doesn't open, visit: {buyCreditUrl}");
         try { OpenBrowser(buyCreditUrl); } catch (Exception) { }
@@ -306,7 +308,7 @@ async Task CmdKeyAsync(Args args)
         Console.WriteLine($"{RED}Expired{RESET}");
         Console.WriteLine($"Public Key: {publicKey}");
         if (result.TryGetValue("expired_at", out var expAt) && expAt is JsonElement expAtEl) Console.WriteLine($"Expired: {expAtEl.GetString()}");
-        Console.WriteLine($"{YELLOW}To buy credit: Visit {PORTAL_BASE}/buy-credit?key={publicKey}{RESET}");
+        Console.WriteLine($"{YELLOW}To buy credit: Visit {BuyCreditUrl(publicKey)}{RESET}");
     }
     else
     {
@@ -562,9 +564,16 @@ async Task CmdKeyRotateAsync(Args args)
     }
 }
 
+// {PORTAL_BASE}/buy-credit?key={percent-encoded public key}, or
+// {PORTAL_BASE}/buy-credit when no key is known.
+string BuyCreditUrl(string? publicKey) =>
+    string.IsNullOrEmpty(publicKey)
+        ? $"{PORTAL_BASE}/buy-credit"
+        : $"{PORTAL_BASE}/buy-credit?key={Uri.EscapeDataString(publicKey)}";
+
 // Only absolute http(s) URLs with no control or whitespace characters are
-// handed to a browser launcher (UseShellExecute would otherwise run files,
-// file:// or custom protocol handlers, and spaces could split arguments).
+// handed to a browser launcher (a shell or ShellExecute would otherwise run
+// files, file:// or custom protocol handlers, and spaces could split arguments).
 bool IsSafeBrowserUrl(string url)
 {
     if (string.IsNullOrEmpty(url)) return false;
@@ -583,9 +592,10 @@ void OpenBrowser(string url)
     }
     try
     {
+        // argv-only launches: no shell ever sees the URL
         if (OperatingSystem.IsWindows())
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-        else if (OperatingSystem.IsLinux())
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("rundll32") { ArgumentList = { "url.dll,FileProtocolHandler", url }, UseShellExecute = false });
+        else if (OperatingSystem.IsLinux() || OperatingSystem.IsFreeBSD())
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("xdg-open") { ArgumentList = { url }, UseShellExecute = false });
         else if (OperatingSystem.IsMacOS())
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("open") { ArgumentList = { url }, UseShellExecute = false });
@@ -1907,7 +1917,7 @@ public class UnsandboxApiException : Exception
         });
         if (msg != null) sb.Append(": ").Append(msg);
         if (status is (402 or 403 or 429) && ExtractUpgradeUrl(json) is { } url)
-            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy 20 --coin CARD)");
+            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
         if (status == 429 && ExtractRetryAfter(retryAfterHeader, json) is var retry and >= 0)
             sb.Append($"\nRetry after {retry}s");
         return sb.ToString();

@@ -3488,7 +3488,7 @@ static char* load_languages_cache(void) {
         return NULL;
     }
 
-    FILE *f = fopen(cache_path, "r");
+    FILE *f = fopen_read_nofollow(cache_path);  // refuse a symlinked languages cache
     free(cache_path);
     if (!f) return NULL;
 
@@ -4410,7 +4410,7 @@ static char *read_log_cursor(void) {
     const char *path = get_log_cursor_path();
     if (!path) return NULL;
 
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_read_nofollow(path);  // refuse a symlinked cursor file
     if (!f) return NULL;
 
     char buf[64];

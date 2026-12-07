@@ -260,7 +260,7 @@ func cliErrorFrom(err error, code int) int {
 		fmt.Fprint(os.Stderr, hint)
 		return code
 	}
-	return cliErrorFrom(err, code)
+	return cliError(err.Error(), code)
 }
 
 // Credentials holds the public and secret API keys

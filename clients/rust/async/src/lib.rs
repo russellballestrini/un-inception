@@ -3122,6 +3122,7 @@ struct CliOptions {
     vcpu: Option<u32>,             // -v, --vcpu
     yes: bool,                     // -y, --yes
     key_rotate: bool,              // key --rotate
+    key_buy_credit: bool,          // key --buy-credit
     key_otp: Option<String>,       // key --rotate --otp CODE
     help: bool,                    // -h, --help
 
@@ -3192,6 +3193,7 @@ USAGE:
     un snapshot [OPTIONS]                Manage snapshots
     un key                               Check API key
     un key --rotate [--otp CODE]         Rotate API secret (sudo OTP)
+    un key --buy-credit                  Buy credit in browser
     un paas logs [OPTIONS]               Fetch or stream PaaS logs (un paas logs -h)
 
 GLOBAL OPTIONS:
@@ -3246,6 +3248,7 @@ KEY COMMANDS:
     un key                         Validate API keys
     un key --rotate                Rotate secret; emails a one-time code
     un key --rotate --otp CODE     Finish rotation with the emailed code
+    un key --buy-credit            Open buy credit page in browser
 
 PAAS COMMANDS:
     un paas logs                   Last 100 lines from all sources
@@ -3367,6 +3370,10 @@ fn parse_args(args: &[String]) -> CliOptions {
             }
             "--rotate" => {
                 opts.key_rotate = true;
+                i += 1;
+            }
+            "--buy-credit" => {
+                opts.key_buy_credit = true;
                 i += 1;
             }
             "--otp" => {
@@ -4441,6 +4448,10 @@ async fn cmd_key(opts: &CliOptions) -> i32 {
         return cmd_key_rotate(opts, &creds).await;
     }
 
+    if opts.key_buy_credit {
+        return cmd_key_buy_credit(&creds);
+    }
+
     match validate_keys(&creds).await {
         Ok(result) => {
             if result.valid {
@@ -4466,6 +4477,54 @@ async fn cmd_key(opts: &CliOptions) -> i32 {
             EXIT_API_ERROR
         }
     }
+}
+
+/// True when `url` is an absolute http:// or https:// URL with a non-empty
+/// host and no control or whitespace characters (safe to hand to a browser
+/// opener as a single argv element).
+fn is_safe_browser_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('-')
+}
+
+/// un key --buy-credit: open our portal's buy credit page in a browser.
+/// Launches the opener directly via argv (never a shell); launch failure is
+/// not fatal since we also print our URL.
+fn cmd_key_buy_credit(creds: &Credentials) -> i32 {
+    let url = buy_credit_url(&creds.public_key);
+    if !is_safe_browser_url(&url) {
+        eprintln!("Error: refusing to open unsafe buy credit URL (must be http:// or https://, no whitespace or control characters)");
+        return EXIT_ERROR;
+    }
+    println!("Opening buy credit page in browser...");
+    println!("If browser doesn't open, visit: {}", url);
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let _ = cmd
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    EXIT_SUCCESS
 }
 
 /// The accounts.csv the CLI's credentials came from, or None (flags / env vars).
@@ -4753,6 +4812,19 @@ pub fn cli_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_safe_browser_url() {
+        assert!(is_safe_browser_url("https://unsandbox.com/buy-credit?key=unsb-pk-x"));
+        assert!(is_safe_browser_url("http://localhost:8080/buy-credit"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_url("https://"));
+        assert!(!is_safe_browser_url("https://-evil/buy-credit"));
+        assert!(!is_safe_browser_url("https://x.com/a b"));
+        assert!(!is_safe_browser_url("https://x.com/a\nb"));
+        assert!(!is_safe_browser_url("https://x.com/\u{7f}"));
+    }
 
     #[test]
     fn test_detect_language() {

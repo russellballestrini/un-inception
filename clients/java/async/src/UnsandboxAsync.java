@@ -3118,6 +3118,7 @@ public class UnsandboxAsync {
         List<String> positionalArgs = new ArrayList<>();
         boolean showHelp = false;
         boolean rotateKey = false;
+        boolean buyCreditKey = false;
         String otpCode = null;
 
         int i = 0;
@@ -3210,6 +3211,9 @@ public class UnsandboxAsync {
             } else if (arg.equals("--rotate") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
                 rotateKey = true;
                 i++;
+            } else if (arg.equals("--buy-credit") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
+                buyCreditKey = true;
+                i++;
             } else if (arg.startsWith("-")) {
                 System.err.println("Error: Unknown option: " + arg);
                 System.exit(2);
@@ -3242,6 +3246,9 @@ public class UnsandboxAsync {
                     if (rotateKey) {
                         String[] creds = resolveCredentials(publicKey, secretKey);
                         handleKeyRotate(creds[0], creds[1], otpCode, credentialsCsvPath(publicKey, secretKey, -1));
+                    } else if (buyCreditKey) {
+                        // Before key validation: a portal link needs no API round trip
+                        handleKeyBuyCredit(buyCreditPublicKey(publicKey, secretKey));
                     } else {
                         handleKey(publicKey, secretKey);
                     }
@@ -3267,6 +3274,7 @@ public class UnsandboxAsync {
         System.out.println("  java UnsandboxAsync snapshot [options]             Manage snapshots");
         System.out.println("  java UnsandboxAsync key                            Check API key");
         System.out.println("  java UnsandboxAsync key --rotate [--otp CODE]      Rotate API key secret (emailed OTP)");
+        System.out.println("  java UnsandboxAsync key --buy-credit               Open portal to buy credit");
         System.out.println("  java UnsandboxAsync paas logs [options]            Fetch or stream PaaS logs (paas logs -h)");
         System.out.println();
         System.out.println("Global Options:");
@@ -3326,6 +3334,7 @@ public class UnsandboxAsync {
         System.out.println("Key Options:");
         System.out.println("  --rotate              Rotate this key's secret (one-time code emailed to owner)");
         System.out.println("  --otp CODE            Finish a pending rotation with the emailed code");
+        System.out.println("  --buy-credit          Open our portal's buy credit page in a browser");
         System.out.println();
         System.out.println("PaaS Logs Options (java UnsandboxAsync paas logs ...):");
         System.out.println("  --all | --api | --portal | --pool NODE | --source SRC");
@@ -3940,6 +3949,66 @@ public class UnsandboxAsync {
             return;
         }
         printMap(result);
+        if ("expired".equals(String.valueOf(result.get("status")))) {
+            System.out.println("To buy credit: Visit " + buyCreditUrl(buyCreditPublicKey(publicKey, secretKey)));
+        }
+    }
+
+    /**
+     * Public key for our buy-credit link: -p flag, else resolved credentials, else
+     * null (plain /buy-credit page). Missing credentials are not an error here.
+     */
+    private static String buyCreditPublicKey(String publicKey, String secretKey) {
+        if (publicKey != null && !publicKey.isEmpty()) return publicKey;
+        try {
+            return resolveCredentials(publicKey, secretKey)[0];
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * True only for an absolute http:// or https:// URL with a host and no
+     * control or whitespace characters (safe to hand to a browser launcher).
+     */
+    private static boolean isSafeBrowserUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        for (int j = 0; j < url.length(); j++) {
+            char c = url.charAt(j);
+            if (Character.isISOControl(c) || Character.isWhitespace(c) || Character.isSpaceChar(c)) return false;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String scheme = uri.getScheme();
+            if (!uri.isAbsolute() || scheme == null) return false;
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            if (!scheme.equals("http") && !scheme.equals("https")) return false;
+            return uri.getHost() != null && !uri.getHost().isEmpty();
+        } catch (java.net.URISyntaxException e) {
+            return false;
+        }
+    }
+
+    /** un key --buy-credit: open our portal's buy credit page (argv launch, never a shell). */
+    private static void handleKeyBuyCredit(String publicKey) {
+        String url = buyCreditUrl(publicKey);
+        if (!isSafeBrowserUrl(url)) {
+            System.err.println("Error: refusing to open buy credit URL (must be absolute http(s) with no whitespace or control characters); check UNSANDBOX_PORTAL_URL");
+            System.exit(1);
+            return;
+        }
+        System.out.println("Opening buy credit page in browser...");
+        System.out.println("If browser doesn't open, visit: " + url);
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String[] cmd = os.contains("mac") ? new String[] {"open", url}
+            : os.contains("win") ? new String[] {"rundll32", "url.dll,FileProtocolHandler", url}
+            : new String[] {"xdg-open", url};
+        try {
+            new ProcessBuilder(cmd).redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        } catch (IOException | SecurityException e) {
+            // no browser: the URL above is enough
+        }
     }
 
     /**
