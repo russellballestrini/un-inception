@@ -302,15 +302,12 @@ interface Args {
   buyCredit: boolean;
   snapshot: string | null;
   restore: string | null;
-  from: string | null;
   snapshotName: string | null;
   hot: boolean;
   deleteSnapshot: string | null;
+  snapshotLock: string | null;
+  snapshotUnlock: string | null;
   clone: string | null;
-  cloneType: string | null;
-  cloneName: string | null;
-  cloneShell: string | null;
-  clonePorts: string | null;
   dumpBootstrap: string | null;
   dumpFile: string | null;
   envFile: string | null;
@@ -991,6 +988,14 @@ async function cmdSession(args: Args): Promise<void> {
     return;
   }
 
+  if (args.snapshot) {
+    const payload: any = { hot: args.hot };
+    if (args.snapshotName) payload.name = args.snapshotName;
+    const result = await apiRequest(`/sessions/${encodeURIComponent(args.snapshot)}/snapshot`, "POST", payload, keys);
+    console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
+    return;
+  }
+
   if (args.kill) {
     await apiRequest(`/sessions/${args.kill}`, "DELETE", null, keys);
     console.log(`${GREEN}Session terminated: ${args.kill}${RESET}`);
@@ -1049,6 +1054,14 @@ async function cmdService(args: Args): Promise<void> {
         console.log(`${(s.id || 'N/A').padEnd(20)} ${(s.name || 'N/A').padEnd(15)} ${(s.status || 'N/A').padEnd(10)} ${ports.padEnd(15)} ${domains}`);
       });
     }
+    return;
+  }
+
+  if (args.snapshot) {
+    const payload: any = { hot: args.hot };
+    if (args.snapshotName) payload.name = args.snapshotName;
+    const result = await apiRequest(`/services/${encodeURIComponent(args.snapshot)}/snapshot`, "POST", payload, keys);
+    console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
     return;
   }
 
@@ -1482,6 +1495,77 @@ async function cmdImage(args: Args): Promise<void> {
   process.exit(1);
 }
 
+/**
+ * un snapshot --list | --info ID | --restore ID | --delete ID | --lock ID |
+ * --unlock ID | --clone ID [--type T] [--name N] [--shell S] [--ports P]
+ * Mirrors clients/javascript/sync/src/un.js handleSnapshot (plus --restore).
+ */
+async function cmdSnapshot(args: Args): Promise<void> {
+  const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
+  const seg = (id: string): string => encodeURIComponent(id);
+
+  if (args.list) {
+    const result = await apiRequest("/snapshots", "GET", null, keys);
+    const snapshots = result.snapshots || [];
+    if (snapshots.length === 0) {
+      console.log("No snapshots found");
+    } else {
+      console.log(`${'ID'.padEnd(40)} ${'Name'.padEnd(20)} ${'Type'.padEnd(10)} Created`);
+      snapshots.forEach((snap: any) => {
+        const id = snap.snapshot_id || snap.id || 'N/A';
+        console.log(`${String(id).padEnd(40)} ${(snap.name || '-').padEnd(20)} ${(snap.type || 'N/A').padEnd(10)} ${snap.created_at || 'N/A'}`);
+      });
+    }
+    return;
+  }
+
+  if (args.info) {
+    const result = await apiRequest(`/snapshots/${seg(args.info)}`, "GET", null, keys);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (args.restore) {
+    const result = await apiRequest(`/snapshots/${seg(args.restore)}/restore`, "POST", {}, keys);
+    console.log(`${GREEN}Snapshot ${args.restore} restored${RESET}`);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (args.deleteSnapshot) {
+    await apiRequestWithSudo(`/snapshots/${seg(args.deleteSnapshot)}`, "DELETE", null, keys);
+    console.log(`${GREEN}Snapshot ${args.deleteSnapshot} deleted${RESET}`);
+    return;
+  }
+
+  if (args.snapshotLock) {
+    await apiRequest(`/snapshots/${seg(args.snapshotLock)}/lock`, "POST", {}, keys);
+    console.log(`${GREEN}Snapshot ${args.snapshotLock} locked${RESET}`);
+    return;
+  }
+
+  if (args.snapshotUnlock) {
+    await apiRequestWithSudo(`/snapshots/${seg(args.snapshotUnlock)}/unlock`, "POST", {}, keys);
+    console.log(`${GREEN}Snapshot ${args.snapshotUnlock} unlocked${RESET}`);
+    return;
+  }
+
+  if (args.clone) {
+    const payload: any = {};
+    if (args.name) payload.name = args.name;
+    if (args.type) payload.type = args.type;
+    if (args.shell) payload.shell = args.shell;
+    if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim(), 10));
+    const result = await apiRequest(`/snapshots/${seg(args.clone)}/clone`, "POST", payload, keys);
+    console.log(`${GREEN}Snapshot cloned${RESET}`);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  console.error(`${RED}Error: Specify --list, --info ID, --restore ID, --delete ID, --lock ID, --unlock ID, or --clone ID${RESET}`);
+  process.exit(2);
+}
+
 async function cmdKey(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
   if (args.rotate) {
@@ -1526,11 +1610,35 @@ function rewriteAccountsCsv(csvPath: string, publicKey: string, newSecret: strin
     }
   }
   if (!changed) return false;
-  const tmp = path.join(path.dirname(csvPath), `.${path.basename(csvPath)}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, lines.join('\n'), { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, csvPath);
+  writeFileAtomic0600(csvPath, lines.join('\n'));
   return true;
+}
+
+/**
+ * Write content to targetPath atomically with mode 0600: refuse a symlink at
+ * the target, write a fresh temp file (O_EXCL, random suffix) in the same
+ * directory, then rename() it into place. The temp file is removed on error.
+ */
+function writeFileAtomic0600(targetPath: string, content: string): void {
+  let st: fs.Stats | null = null;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch (e: any) {
+    if (!e || e.code !== 'ENOENT') throw e;
+  }
+  if (st && st.isSymbolicLink()) {
+    throw new Error(`Refusing to write through symlink: ${targetPath}`);
+  }
+  const tmp = path.join(path.dirname(targetPath),
+    `.${path.basename(targetPath)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, targetPath);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* never created or already moved */ }
+    throw e;
+  }
 }
 
 /** POST /keys/self/rotate-secret with body {}, optionally with sudo headers. */
@@ -1606,13 +1714,21 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
   if (args.otp) {
     let challenge: string;
     try {
+      // Refuse to follow a symlink planted at the challenge path
+      if (fs.lstatSync(challengeFile).isSymbolicLink()) {
+        throw new Error('Refusing to follow symlink: ' + challengeFile);
+      }
       challenge = fs.readFileSync(challengeFile, 'utf-8').trim();
     } catch (e) {
       console.error('Error: no rotation in progress; run: un key --rotate');
       process.exit(2);
     }
     resp = await rotatePost(keys, args.otp.trim(), challenge);
-    try { fs.unlinkSync(challengeFile); } catch (e) { /* already gone */ }
+    // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+    // drop it on success or when the server says it is gone (404/410).
+    if ((resp.status >= 200 && resp.status < 300) || resp.status === 404 || resp.status === 410) {
+      try { fs.unlinkSync(challengeFile); } catch (e) { /* already gone */ }
+    }
   } else {
     resp = await rotatePost(keys, null, null);
     if (resp.status === 428) {
@@ -1630,8 +1746,12 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
         resp = await rotatePost(keys, otp, challenge);
       } else {
         fs.mkdirSync(unsandboxDir, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(challengeFile, challenge, { mode: 0o600 });
-        fs.chmodSync(challengeFile, 0o600);
+        try {
+          writeFileAtomic0600(challengeFile, challenge);
+        } catch (e: any) {
+          console.error(`Error: cannot save challenge to ${challengeFile}: ${e && e.message ? e.message : e}`);
+          process.exit(1);
+        }
         console.log('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE');
         return;
       }
@@ -1714,13 +1834,21 @@ function parseArgs(argv: string[]): Args {
     rotate: false,
     otp: null,
     os: null,
+    snapshot: null,
+    restore: null,
+    snapshotName: null,
+    hot: false,
+    deleteSnapshot: null,
+    snapshotLock: null,
+    snapshotUnlock: null,
+    clone: null,
   };
 
   let i = 2;
   while (i < argv.length) {
     const arg = argv[i];
 
-    if (arg === 'session' || arg === 'service' || arg === 'key' || arg === 'languages' || arg === 'image') {
+    if (args.command === null && (arg === 'session' || arg === 'service' || arg === 'snapshot' || arg === 'key' || arg === 'languages' || arg === 'image')) {
       args.command = arg;
       i++;
     } else if (arg === '--json') {
@@ -1829,13 +1957,37 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--delete' && i + 1 < argv.length) {
       if (args.command === 'image') {
         args.imageDelete = argv[++i];
+      } else if (args.command === 'snapshot') {
+        args.deleteSnapshot = argv[++i];
+      } else {
+        i++;
       }
       i++;
     } else if (arg === '--lock' && i + 1 < argv.length) {
-      args.imageLock = argv[++i];
+      if (args.command === 'snapshot') {
+        args.snapshotLock = argv[++i];
+      } else {
+        args.imageLock = argv[++i];
+      }
       i++;
     } else if (arg === '--unlock' && i + 1 < argv.length) {
-      args.imageUnlock = argv[++i];
+      if (args.command === 'snapshot') {
+        args.snapshotUnlock = argv[++i];
+      } else {
+        args.imageUnlock = argv[++i];
+      }
+      i++;
+    } else if (arg === '--restore' && i + 1 < argv.length) {
+      args.restore = argv[++i];
+      i++;
+    } else if (arg === '--snapshot' && i + 1 < argv.length) {
+      args.snapshot = argv[++i];
+      i++;
+    } else if (arg === '--snapshot-name' && i + 1 < argv.length) {
+      args.snapshotName = argv[++i];
+      i++;
+    } else if (arg === '--hot') {
+      args.hot = true;
       i++;
     } else if (arg === '--publish' && i + 1 < argv.length) {
       args.imagePublish = argv[++i];
@@ -1939,6 +2091,8 @@ async function main(): Promise<void> {
     } else {
       await cmdService(args);
     }
+  } else if (args.command === 'snapshot') {
+    await cmdSnapshot(args);
   } else if (args.command === 'image') {
     await cmdImage(args);
   } else if (args.command === 'key') {
@@ -1954,6 +2108,7 @@ Usage:
   ${process.argv[1]} [options] <source_file>
   ${process.argv[1]} session [options]
   ${process.argv[1]} service [options]
+  ${process.argv[1]} snapshot [options]
   ${process.argv[1]} image [options]
   ${process.argv[1]} key [options]
   ${process.argv[1]} languages [--json]
@@ -1979,6 +2134,7 @@ Session options:
   --audit          Record session
   --tmux           Enable tmux persistence
   --screen         Enable screen persistence
+  --snapshot ID    Create snapshot of session (with --snapshot-name, --hot)
 
 Service options:
   --name NAME      Service name
@@ -2004,6 +2160,22 @@ Service options:
   --set-unfreeze-on-demand ID  Set unfreeze on demand for service
   --show-freeze-page Enable show freeze page (with --name or --set-show-freeze-page)
   --set-show-freeze-page ID  Set show freeze page for service
+  --snapshot ID    Create snapshot of service (with --snapshot-name, --hot)
+  --snapshot-name NAME  Name for snapshot
+  --hot            Live snapshot (no freeze)
+
+Snapshot options:
+  -l, --list       List all snapshots
+  --info ID        Get snapshot details
+  --restore ID     Restore snapshot
+  --delete ID      Delete snapshot
+  --lock ID        Prevent deletion
+  --unlock ID      Allow deletion
+  --clone ID       Clone snapshot to new session/service
+  --type TYPE      Clone type: session or service
+  --name NAME      Name for cloned service
+  -s, --shell SHELL  Shell for cloned session
+  --ports PORTS    Ports for cloned service
 
 Image options:
   --list           List all images

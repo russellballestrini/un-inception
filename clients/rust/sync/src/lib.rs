@@ -5527,7 +5527,9 @@ fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
             }
         };
         let r = post_rotate_secret(creds, Some(otp.trim()), &challenge);
-        if r.is_ok() {
+        // Keep the challenge on 400/401/403/429/5xx/transport failure so the
+        // user can retry; only drop it on success or when it is gone (404/410).
+        if matches!(r, Ok((200..=299 | 404 | 410, ..))) {
             let _ = fs::remove_file(&challenge_file);
         }
         r

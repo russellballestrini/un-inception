@@ -222,8 +222,37 @@ function Base.showerror(io::IO, e::UnsandboxAPIError)
     e.retry_after !== nothing && print(io, " (retry after $(e.retry_after)s)")
 end
 
-# True for statuses that surface as UnsandboxAPIError
+# True for statuses that surface as UnsandboxAPIError (status alone; see
+# is_credit_or_rate_response for the 403 credit-required body check)
 is_credit_or_rate_status(status::Integer) = status == 402 || status == 429
+
+const CREDIT_REQUIRED_ERRORS = ("credit_required", "out_of_credit", "payment_required", "insufficient_credit")
+
+# True for 402 / 429, and for a 403 whose JSON body names a credit error
+# (error/code in CREDIT_REQUIRED_ERRORS) or carries a buy URL
+# (buy_credit_url, fund.card_url, topup_url) — matches Python/Go/Rust/JS.
+function is_credit_or_rate_response(status::Integer, body::AbstractString)
+    is_credit_or_rate_status(status) && return true
+    status == 403 || return false
+    data = try
+        JSON.parse(body)
+    catch
+        nothing
+    end
+    data isa AbstractDict || return false
+    nonempty(v) = v isa AbstractString && !isempty(strip(v))
+    for k in ("error", "code")
+        v = get(data, k, nothing)
+        v isa AbstractString && strip(v) in CREDIT_REQUIRED_ERRORS && return true
+    end
+    fund = get(data, "fund", nothing)
+    fund_url = fund isa AbstractDict ? get(fund, "card_url", nothing) : nothing
+    return nonempty(get(data, "buy_credit_url", nothing)) || nonempty(fund_url) ||
+           nonempty(get(data, "topup_url", nothing))
+end
+
+is_credit_or_rate_response(resp::HTTP.Response) =
+    is_credit_or_rate_response(resp.status, String(copy(resp.body)))
 
 function api_error_from_response(status::Integer, body::AbstractString, retry_after_header)::UnsandboxAPIError
     data = try
@@ -297,11 +326,11 @@ function api_request(endpoint::String, public_key::String, secret_key::String; m
 
     try
         if method == "GET"
-            response = HTTP.get(url, headers, redirect=false, readtimeout=300)
+            response = HTTP.get(url, headers, redirect=false, connect_timeout=30, readtimeout=300)
         elseif method == "POST"
-            response = HTTP.post(url, headers, body, redirect=false, readtimeout=300)
+            response = HTTP.post(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         elseif method == "DELETE"
-            response = HTTP.delete(url, headers, body, redirect=false, readtimeout=300)
+            response = HTTP.delete(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         else
             error("Unsupported method: $method")
         end
@@ -309,7 +338,7 @@ function api_request(endpoint::String, public_key::String, secret_key::String; m
         return JSON.parse(String(response.body))
     catch e
         if isa(e, HTTP.ExceptionRequest.StatusError)
-            is_credit_or_rate_status(e.status) && throw(api_error_from_response(e.response))
+            is_credit_or_rate_response(e.response) && throw(api_error_from_response(e.response))
             error_body = String(e.response.body)
             if e.status == 401 && occursin("timestamp", lowercase(error_body))
                 println(stderr, "$(RED)Error: Request timestamp expired (must be within 5 minutes of server time)$(RESET)")
@@ -368,11 +397,11 @@ function api_request_with_sudo(endpoint::String, public_key::String, secret_key:
 
     try
         if method == "GET"
-            response = HTTP.get(url, headers, redirect=false, readtimeout=300, status_exception=false)
+            response = HTTP.get(url, headers, redirect=false, connect_timeout=30, readtimeout=300, status_exception=false)
         elseif method == "POST"
-            response = HTTP.post(url, headers, body, redirect=false, readtimeout=300, status_exception=false)
+            response = HTTP.post(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300, status_exception=false)
         elseif method == "DELETE"
-            response = HTTP.delete(url, headers, body, redirect=false, readtimeout=300, status_exception=false)
+            response = HTTP.delete(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300, status_exception=false)
         else
             error("Unsupported method: $method")
         end
@@ -384,9 +413,10 @@ function api_request_with_sudo(endpoint::String, public_key::String, secret_key:
             return handle_sudo_challenge(endpoint, public_key, secret_key, method, data, response_body)
         end
 
-        # 402 credit required / 429 rate limited: typed error with details
-        if is_credit_or_rate_status(response.status)
-            throw(api_error_from_response(response))
+        # 402 credit required / 403 credit / 429 rate limited: typed error with details.
+        # response.body was consumed by String() above, so reuse response_body.
+        if is_credit_or_rate_response(response.status, response_body)
+            throw(api_error_from_response(response.status, response_body, HTTP.header(response, "Retry-After", "")))
         end
 
         # Handle other errors
@@ -430,11 +460,11 @@ function api_request_patch(endpoint::String, public_key::String, secret_key::Str
     ]
 
     try
-        response = HTTP.request("PATCH", url, headers, body, redirect=false, readtimeout=300)
+        response = HTTP.request("PATCH", url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         return JSON.parse(String(response.body))
     catch e
         if isa(e, HTTP.ExceptionRequest.StatusError)
-            is_credit_or_rate_status(e.status) && throw(api_error_from_response(e.response))
+            is_credit_or_rate_response(e.response) && throw(api_error_from_response(e.response))
             error_body = String(e.response.body)
             if e.status == 401 && occursin("timestamp", lowercase(error_body))
                 println(stderr, "$(RED)Error: Request timestamp expired (must be within 5 minutes of server time)$(RESET)")
@@ -466,10 +496,10 @@ function api_request_text(endpoint::String, public_key::String, secret_key::Stri
     ]
 
     try
-        response = HTTP.put(url, headers, body, redirect=false, readtimeout=300)
+        response = HTTP.put(url, headers, body, redirect=false, connect_timeout=30, readtimeout=300)
         return response.status >= 200 && response.status < 300
     catch e
-        if e isa HTTP.ExceptionRequest.StatusError && is_credit_or_rate_status(e.status)
+        if e isa HTTP.ExceptionRequest.StatusError && is_credit_or_rate_response(e.response)
             throw(api_error_from_response(e.response))
         end
         return false
@@ -966,7 +996,7 @@ function validate_key(api_key::String, secret_key=nothing)
     headers = key_validate_headers(api_key, secret_key)
 
     response = try
-        HTTP.post(url, headers, "", redirect=false, readtimeout=300, status_exception=false, retry=false)
+        HTTP.post(url, headers, "", redirect=false, connect_timeout=30, readtimeout=300, status_exception=false, retry=false)
     catch e
         println(stderr, "$(RED)Error: request to $url failed: $e$(RESET)")
         return 1
@@ -986,7 +1016,7 @@ function validate_key(api_key::String, secret_key=nothing)
         reason = string(get(data, "error", "unauthorized"))
         state = reason in (":expired", "expired") ? "expired" :
                 reason in (":suspended", "suspended") ? "suspended" : "invalid"
-    elseif is_credit_or_rate_status(code)
+    elseif is_credit_or_rate_response(code, JSON.json(data))
         # response.body was consumed by String() above; rebuild from parsed data
         print_api_error(api_error_from_response(code, JSON.json(data), HTTP.header(response, "Retry-After", "")))
         return 4
@@ -1177,7 +1207,7 @@ function cmd_key_rotate(args)
             push!(headers, "X-Sudo-OTP" => otp)
             push!(headers, "X-Sudo-Challenge" => something(challenge, ""))
         end
-        return HTTP.post(API_BASE * path, headers, body; redirect=false, readtimeout=120, status_exception=false)
+        return HTTP.post(API_BASE * path, headers, body; redirect=false, connect_timeout=30, readtimeout=120, status_exception=false)
     end
 
     function parse_body(resp)
@@ -1199,7 +1229,7 @@ function cmd_key_rotate(args)
             println(stderr, "Error: authentication failed")
             exit(3)
         end
-        if is_credit_or_rate_status(resp.status)
+        if is_credit_or_rate_response(resp)
             print_api_error(api_error_from_response(resp))
             exit(4)
         end
@@ -1216,7 +1246,11 @@ function cmd_key_rotate(args)
         end
         challenge = strip(read(challenge_file, String))
         resp = post(String(strip(otp_arg)), String(challenge))
-        rm(challenge_file; force=true)
+        # Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+        # drop it on success or when the server says it is gone (404/410).
+        if (200 <= resp.status < 300) || resp.status == 404 || resp.status == 410
+            rm(challenge_file; force=true)
+        end
     else
         resp = post()
         if resp.status == 428
@@ -3070,7 +3104,7 @@ function paas_logs_fetch(public_key::String, secret_key, source::String, lines::
         println(stderr, "Error: Network error fetching logs: $(sprint(showerror, e))")
         return 1
     end
-    if is_credit_or_rate_status(resp.status)
+    if is_credit_or_rate_response(resp)
         print_api_error(api_error_from_response(resp))
         return 1
     end
@@ -3148,7 +3182,7 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
         catch e
             e isa InterruptException && return 0
         end
-        if is_credit_or_rate_status(code)
+        if is_credit_or_rate_response(code, err_body)
             print_api_error(api_error_from_response(code, err_body, retry_after_hdr))
             return 1
         end
@@ -3258,7 +3292,7 @@ function logs_fetch(source::String;
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
     resp = HTTP.get(url, logs_headers(pk, sk, path); status_exception=false, retry=false, redirect=false,
                     connect_timeout=30, readtimeout=120)
-    if is_credit_or_rate_status(resp.status)
+    if is_credit_or_rate_response(resp)
         throw(api_error_from_response(resp))
     end
     if resp.status != 200
@@ -3296,7 +3330,7 @@ function validate_keys(;
     ]
 
     try
-        response = HTTP.post(url, headers, body, redirect=false, readtimeout=30)
+        response = HTTP.post(url, headers, body, redirect=false, connect_timeout=30, readtimeout=30)
         return JSON.parse(String(response.body))
     catch e
         return Dict("valid" => false, "error" => string(e))
@@ -3310,7 +3344,7 @@ Check if the API is healthy.
 """
 function health_check()
     try
-        response = HTTP.get("$API_BASE/health", redirect=false, readtimeout=10)
+        response = HTTP.get("$API_BASE/health", redirect=false, connect_timeout=10, readtimeout=10)
         return response.status == 200
     catch
         return false

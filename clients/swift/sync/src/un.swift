@@ -3222,7 +3222,11 @@ func handleKeyRotate(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         }
         let challenge = saved.trimmingCharacters(in: .whitespacesAndNewlines)
         (status, json) = try rotateSecretPost(pk, sk, otp: otpArg.trimmingCharacters(in: .whitespacesAndNewlines), challenge: challenge)
-        unlink(challengeFile)
+        // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+        // drop it on success or when the server says it is gone (404/410).
+        if (200..<300).contains(status) || status == 404 || status == 410 {
+            unlink(challengeFile)
+        }
     } else {
         (status, json) = try rotateSecretPost(pk, sk)
         if status == 428 {

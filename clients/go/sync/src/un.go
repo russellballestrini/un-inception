@@ -4425,7 +4425,11 @@ func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
-		os.Remove(challengeFile)
+		// Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+		// drop it on success or when the server says it is gone (404/410).
+		if (status >= 200 && status < 300) || status == 404 || status == 410 {
+			os.Remove(challengeFile)
+		}
 	} else {
 		status, data, respHeader, err = post("", "")
 		if err != nil {

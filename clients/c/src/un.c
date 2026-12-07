@@ -1808,16 +1808,40 @@ static void print_http_error(long http_code, const char *body) {
     print_http_error_ex(http_code, body, -1);
 }
 
-// 402, 429, or a 403 whose body says credit is required: statuses that
-// print_http_error_ex() explains with Retry-After and a buy-credit hint.
+// True when a JSON string field names a credit-required error.
+static int is_credit_error_code(const char *s) {
+    return s && (strcmp(s, "credit_required") == 0 ||
+                 strcmp(s, "out_of_credit") == 0 ||
+                 strcmp(s, "payment_required") == 0 ||
+                 strcmp(s, "insufficient_credit") == 0);
+}
+
+// True when the body carries a non-empty string for key (searched anywhere,
+// so "card_url" also matches the nested "fund": {"card_url": ...}).
+static int json_has_nonempty_string(const char *body, const char *key) {
+    char *v = extract_json_string(body, key);
+    int hit = v && v[0] != '\0';
+    free(v);
+    return hit;
+}
+
+// 402, 429, or a 403 whose body says credit is required (error/code is one
+// of credit_required/out_of_credit/payment_required/insufficient_credit, or
+// a buy URL is present: buy_credit_url, fund.card_url, topup_url): statuses
+// that print_http_error_ex() explains with Retry-After and a buy-credit hint.
+// Matches Python/Go/Rust/JS.
 static int is_credit_or_rate_status(long http_code, const char *body) {
     if (http_code == 402 || http_code == 429) return 1;
     if (http_code != 403 || !body) return 0;
     char *error = extract_json_string(body, "error");
-    int hit = error && (strcmp(error, "credit_required") == 0 ||
-                        strcmp(error, "out_of_credit") == 0);
+    char *code = extract_json_string(body, "code");
+    int hit = is_credit_error_code(error) || is_credit_error_code(code);
     free(error);
-    return hit;
+    free(code);
+    if (hit) return 1;
+    return json_has_nonempty_string(body, "buy_credit_url") ||
+           json_has_nonempty_string(body, "card_url") ||
+           json_has_nonempty_string(body, "topup_url");
 }
 
 // ============================================================================
@@ -9328,7 +9352,9 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
         snprintf(otp_buf, sizeof(otp_buf), "%s", otp_arg);
         otp_buf[strcspn(otp_buf, " \t\r\n")] = '\0';
         code = rotate_secret_post(creds, otp_buf, challenge, &body, &rotate_ra);
-        unlink(challenge_file);
+        // Keep the challenge on 0 (transport), 400/401/403/429/5xx so the user
+        // can retry; only drop it on success or when it is gone (404/410).
+        if ((code >= 200 && code < 300) || code == 404 || code == 410) unlink(challenge_file);
     } else {
         code = rotate_secret_post(creds, NULL, NULL, &body, &rotate_ra);
         if (code == 428) {
@@ -9351,13 +9377,29 @@ static int rotate_api_key_secret(const UnsandboxCredentials *creds, const char *
                 free(challenge);
             } else {
                 mkdir(dir, 0700);
-                int fd = open(challenge_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                // Atomic, symlink-safe write: refuse a symlink at the target,
+                // create a private temp file in the same dir, then rename()
+                // into place (same pattern as rewrite_accounts_csv).
                 int ok = 0;
+                struct stat cst;
+                if (lstat(challenge_file, &cst) == 0 && S_ISLNK(cst.st_mode)) {
+                    fprintf(stderr, "Error: refusing to follow symlink at %s\n", challenge_file);
+                    free(challenge);
+                    return 1;
+                }
+                char tmp[1216];
+                snprintf(tmp, sizeof(tmp), "%s.XXXXXX", challenge_file);
+                mode_t old_umask = umask(077);
+                int fd = mkstemp(tmp);
+                umask(old_umask);
                 if (fd >= 0) {
                     size_t len = strlen(challenge);
-                    ok = (write(fd, challenge, len) == (ssize_t)len);
-                    fchmod(fd, 0600);
+                    ok = (fchmod(fd, 0600) == 0);
+                    if (ok) ok = (write(fd, challenge, len) == (ssize_t)len);
+                    if (ok) ok = (fsync(fd) == 0);
                     if (close(fd) != 0) ok = 0;
+                    if (ok && rename(tmp, challenge_file) != 0) ok = 0;
+                    if (!ok) unlink(tmp);
                 }
                 free(challenge);
                 if (!ok) {

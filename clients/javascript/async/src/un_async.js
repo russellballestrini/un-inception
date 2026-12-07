@@ -2994,20 +2994,28 @@ async function handleKeyRotate(opts) {
   if (opts.otp) {
     let challenge;
     try {
+      // Refuse to follow a symlink planted at the challenge path
+      if (fs.lstatSync(challengeFile).isSymbolicLink()) {
+        throw new Error('Refusing to follow symlink: ' + challengeFile);
+      }
       challenge = fs.readFileSync(challengeFile, 'utf-8').trim();
     } catch (e) {
       console.error('Error: no rotation in progress; run: un key --rotate');
       process.exit(2);
     }
     resp = await post(opts.otp.trim(), challenge);
-    try { fs.unlinkSync(challengeFile); } catch (e) { /* already gone */ }
+    // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+    // drop it on success or when the server says it is gone (404/410).
+    if ((resp.status >= 200 && resp.status < 300) || resp.status === 404 || resp.status === 410) {
+      try { fs.unlinkSync(challengeFile); } catch (e) { /* already gone */ }
+    }
   } else {
     resp = await post();
     if (resp.status === 428) {
       const challenge = resp.data.challenge_id || '';
       if (process.stdin && process.stdin.isTTY) {
         console.error('One-time code emailed to the key owner.');
-        const readline = await import('readline');
+        const readline = await import('node:readline');
         const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
         const otp = await new Promise((resolve) => {
           let settled = false;

@@ -2193,7 +2193,11 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
         challenge = [challenge stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString* otp = [otpArg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         resp = UNRotatePost(publicKey, secretKey, otp, challenge, &status, &retryAfter);
-        unlink([challengeFile fileSystemRepresentation]);
+        // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+        // drop it on success or when the server says it is gone (404/410).
+        if ((status >= 200 && status < 300) || status == 404 || status == 410) {
+            unlink([challengeFile fileSystemRepresentation]);
+        }
     } else {
         resp = UNRotatePost(publicKey, secretKey, nil, nil, &status, &retryAfter);
         if (status == 428) {

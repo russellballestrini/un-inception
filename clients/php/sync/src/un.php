@@ -4442,7 +4442,11 @@ HELP;
                 exit(2);
             }
             [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk, trim($opts['otp']), trim($challenge));
-            @unlink($challengeFile);
+            // Keep the challenge on 400/401/403/429/5xx/transport failure so the
+            // user can retry; only drop it on success or when it is gone (404/410).
+            if (($status >= 200 && $status < 300) || $status === 404 || $status === 410) {
+                @unlink($challengeFile);
+            }
         } else {
             [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk);
             if ($status === 428) {

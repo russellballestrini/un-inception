@@ -4050,7 +4050,11 @@ module Un
           exit(EXIT_INVALID_ARGS)
         end
         status, data, raw_body, retry_after = rotate_post(pk, sk, options[:otp].strip, challenge)
-        File.delete(challenge_file) if File.exist?(challenge_file)
+        # Keep the challenge on 400/401/403/429/5xx so the user can retry; it is
+        # only spent on success or when the server says it is gone (404/410).
+        if (status >= 200 && status < 300) || status == 404 || status == 410
+          File.delete(challenge_file) if File.exist?(challenge_file)
+        end
       else
         status, data, raw_body, retry_after = rotate_post(pk, sk)
         if status == 428

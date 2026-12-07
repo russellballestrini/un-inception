@@ -5155,7 +5155,12 @@ public class Un {
                 return;
             }
             resp = rotatePost(publicKey, secretKey, otp.trim(), challenge);
-            Files.deleteIfExists(challengeFile);
+            // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+            // drop it on success or when the server says it is gone (404/410).
+            int otpStatus = (Integer) resp[0];
+            if ((otpStatus >= 200 && otpStatus < 300) || otpStatus == 404 || otpStatus == 410) {
+                Files.deleteIfExists(challengeFile);
+            }
         } else {
             resp = rotatePost(publicKey, secretKey, null, null);
             if ((Integer) resp[0] == 428) {
