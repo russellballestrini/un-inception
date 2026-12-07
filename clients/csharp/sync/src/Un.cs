@@ -115,6 +115,13 @@ class Un
     {
         try
         {
+            if (args.Length >= 1 && args[0] == "paas")
+            {
+                var rest = new string[args.Length - 1];
+                Array.Copy(args, 1, rest, 0, rest.Length);
+                Environment.Exit(CmdPaas(rest));
+            }
+
             var parsedArgs = ParseArgs(args);
 
             if (parsedArgs.Command == "session")
@@ -424,7 +431,7 @@ class Un
     }
 
     // Replace the secret on the line whose first field is publicKey. Every other
-    // line, field, comment and the order stay as they are. Temp file (0600) + rename.
+    // line, field, comment and the order stay as they are. Atomic 0600 write (WritePrivateFile).
     static bool RewriteAccountsCsv(string path, string publicKey, string newSecret)
     {
         string[] lines = File.ReadAllText(path).Split('\n');
@@ -443,31 +450,83 @@ class Un
             }
         }
         if (!changed) return false;
-        string full = Path.GetFullPath(path);
-        string tmp = Path.Combine(Path.GetDirectoryName(full),
-            "." + Path.GetFileName(full) + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp");
-        WritePrivateFile(tmp, string.Join("\n", lines));
-        if (rename(tmp, full) != 0)
-        {
-            File.Delete(tmp);
-            throw new IOException($"rename failed for {full}");
-        }
+        WritePrivateFile(path, string.Join("\n", lines));
         return true;
     }
 
-    // Write a file created with mode 0600 (umask 077 during creation, then chmod).
-    static void WritePrivateFile(string path, string content)
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    static extern IntPtr readlink(string path, byte[] buf, IntPtr bufsiz);
+
+    static bool IsUnixLike()
     {
-        uint old = umask(Convert.ToUInt32("077", 8));
+        return Environment.OSVersion.Platform == PlatformID.Unix || Environment.OSVersion.Platform == PlatformID.MacOSX;
+    }
+
+    // True when path itself is a symlink (dangling ones included); never follows it.
+    static bool IsSymlink(string path)
+    {
+        if (IsUnixLike())
+        {
+            try
+            {
+                if (readlink(path, new byte[1], new IntPtr(1)).ToInt64() >= 0) return true;
+            }
+            catch (Exception) { } // libc unavailable: fall back to our attributes check
+        }
         try
         {
-            File.WriteAllText(path, content, new UTF8Encoding(false));
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
         }
-        finally
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    // Write a private (0600) file atomically: refuse a symlinked target, create a
+    // random temp name in our target's directory with CreateNew (O_EXCL) under
+    // umask 077, write + flush to disk, then rename over our target. Our temp is
+    // removed on any failure, so a crash never leaves a half-written file behind.
+    static void WritePrivateFile(string path, string content)
+    {
+        string full = Path.GetFullPath(path);
+        if (IsSymlink(full)) throw new IOException($"refusing to write through symlink: {full}");
+        string tmp = Path.Combine(Path.GetDirectoryName(full),
+            "." + Path.GetFileName(full) + "." + Path.GetRandomFileName() + ".tmp");
+        bool unix = IsUnixLike();
+        try
         {
-            umask(old);
+            uint old = unix ? umask(Convert.ToUInt32("077", 8)) : 0;
+            try
+            {
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(content);
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+            }
+            finally
+            {
+                if (unix) umask(old);
+            }
+            if (unix)
+            {
+                chmod(tmp, Convert.ToUInt32("600", 8));
+                if (rename(tmp, full) != 0) throw new IOException($"rename failed for {full}");
+            }
+            else if (File.Exists(full))
+            {
+                File.Replace(tmp, full, null);
+            }
+            else
+            {
+                File.Move(tmp, full);
+            }
         }
-        chmod(path, Convert.ToUInt32("600", 8));
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+            throw;
+        }
     }
 
     // POST /keys/self/rotate-secret with body {}; returns (status, json).
@@ -638,7 +697,14 @@ class Un
             Environment.Exit(4);
         }
         string csvPath = CredentialsCsvPath(args);
-        if (csvPath != null && RewriteAccountsCsv(csvPath, publicKey, newSecret))
+        bool csvUpdated = false;
+        if (csvPath != null)
+        {
+            // Our secret is already rotated server-side: never lose it to a write error
+            try { csvUpdated = RewriteAccountsCsv(csvPath, publicKey, newSecret); }
+            catch (Exception ex) { Console.Error.WriteLine($"Warning: could not update {csvPath}: {ex.Message}"); }
+        }
+        if (csvUpdated)
         {
             Console.WriteLine($"Secret rotated. Updated {csvPath} (public key {publicKey}).");
         }
@@ -1572,6 +1638,14 @@ class Un
                         case 't': sb.Append('\t'); break;
                         case '"': sb.Append('"'); break;
                         case '\\': sb.Append('\\'); break;
+                        case 'u':
+                            if (i + 4 < json.Length && int.TryParse(json.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber, null, out int cp))
+                            {
+                                sb.Append((char)cp);
+                                i += 4;
+                            }
+                            else sb.Append(c);
+                            break;
                         default: sb.Append(c); break;
                     }
                     escaped = false;
@@ -1595,9 +1669,17 @@ class Un
         {
             int depth = 1;
             int objStart = i++;
+            bool inString = false;
             while (i < json.Length && depth > 0)
             {
-                if (json[i] == '{') depth++;
+                // Braces inside string values (log lines, messages) do not nest
+                if (inString)
+                {
+                    if (json[i] == '\\') i++;
+                    else if (json[i] == '"') inString = false;
+                }
+                else if (json[i] == '"') inString = true;
+                else if (json[i] == '{') depth++;
                 else if (json[i] == '}') depth--;
                 i++;
             }
@@ -1843,6 +1925,305 @@ class Un
         }
     }
 
+    // =========================================================================
+    // un paas logs: portal GET /logs/{source}[/stream] (partner log access)
+    // =========================================================================
+
+    const string PAAS_LOGS_HELP = @"Usage: Un paas logs [options] [SOURCE]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.";
+
+    static int CmdPaas(string[] rest)
+    {
+        if (rest.Length == 0)
+        {
+            Console.Error.WriteLine("Usage: Un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs");
+            return 1;
+        }
+        if (rest[0] != "logs")
+        {
+            Console.Error.WriteLine($"Error: Unknown paas command '{rest[0]}'");
+            Console.Error.WriteLine("Usage: Un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs");
+            return 1;
+        }
+        string source = "all";
+        string since = null, grep = null, level = null, cliPk = null, cliSk = null, cursorFile = null;
+        int lines = 100, account = -1;
+        bool follow = false, json = false;
+        for (int i = 1; i < rest.Length; i++)
+        {
+            string a = rest[i];
+            bool hasNext = i + 1 < rest.Length;
+            if (a == "-p" && hasNext) cliPk = rest[++i];
+            else if (a == "-k" && hasNext) cliSk = rest[++i];
+            else if (a == "--account" && hasNext) account = int.TryParse(rest[++i], out int n) ? n : 0;
+            else if (a == "--source" && hasNext) source = rest[++i];
+            else if (a == "--all") source = "all";
+            else if (a == "--api") source = "api";
+            else if (a == "--portal") source = "portal";
+            else if (a == "--pool" && hasNext) source = "pool/" + rest[++i];
+            else if ((a == "--lines" || a == "-n") && hasNext)
+                lines = Math.Max(1, Math.Min(10000, int.TryParse(rest[++i], out int l) ? l : 1));
+            else if (a == "--since" && hasNext) since = rest[++i];
+            else if (a == "--grep" && hasNext) grep = rest[++i];
+            else if ((a == "--level" || a == "-l") && hasNext) level = rest[++i];
+            else if (a == "--cursor-file" && hasNext) cursorFile = rest[++i];
+            else if (a == "--follow" || a == "-f") follow = true;
+            else if (a == "--json") json = true;
+            else if (a == "-h" || a == "--help") { Console.Error.WriteLine(PAAS_LOGS_HELP); return 0; }
+            else if (!a.StartsWith("-")) source = a; // bare positional source: paas logs api
+        }
+
+        string path;
+        try { path = Unsandbox.LogsPath(source, follow); }
+        catch (ArgumentException ex) { Console.Error.WriteLine($"Error: {ex.Message}"); return 1; }
+
+        string pk, sk;
+        if (!string.IsNullOrEmpty(cliPk) && !string.IsNullOrEmpty(cliSk)) { pk = cliPk; sk = cliSk; }
+        else
+        {
+            (pk, sk) = GetApiKeys(null, account);
+            if (!string.IsNullOrEmpty(cliPk)) pk = cliPk;
+            if (!string.IsNullOrEmpty(cliSk)) sk = cliSk;
+        }
+        if (string.IsNullOrEmpty(pk) || string.IsNullOrEmpty(sk))
+        {
+            Console.Error.WriteLine("Error: paas logs needs HMAC keys (UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY, -p/-k, or accounts.csv)");
+            return 1;
+        }
+
+        string cursorPath = PaasCursorPath(cursorFile);
+        if (follow) return PaasLogsStream(source, path, grep, level, pk, sk, cursorPath);
+
+        if (since == null) since = PaasCursorRead(cursorPath) ?? "5m";
+        int status; string body; string retryAfter;
+        try { (status, body, retryAfter) = Unsandbox.PortalGet(path, Unsandbox.PaasLogsQuery(lines, since, grep, level), pk, sk); }
+        catch (Exception ex) { Console.Error.WriteLine($"Error: Network error fetching logs: {ex.Message}"); return 1; }
+        if (status != 200)
+        {
+            PaasHttpError(status, body, retryAfter);
+            return 1;
+        }
+        PaasCursorWrite(cursorPath);
+        if (json) { Console.WriteLine(body); return 0; }
+        List<object> entries = null;
+        try
+        {
+            var root = ParseJson(body ?? "");
+            if (root.ContainsKey("lines")) entries = root["lines"] as List<object>;
+        }
+        catch (Exception) { entries = null; }
+        if (entries == null)
+        {
+            Console.Error.WriteLine("Error: Invalid response format");
+            return 1;
+        }
+        foreach (var entry in entries) PaasPrintEntry(entry);
+        return 0;
+    }
+
+    // String entries print as-is; {source,line} objects as "%-12s %s"; {line} alone as line.
+    static void PaasPrintEntry(object entry)
+    {
+        if (entry is Dictionary<string, object> d)
+        {
+            string line = d.ContainsKey("line") && d["line"] != null ? d["line"].ToString() : "";
+            if (d.ContainsKey("source") && d["source"] != null)
+                Console.WriteLine($"{d["source"].ToString().PadRight(12)} {line}");
+            else
+                Console.WriteLine(line);
+        }
+        else if (entry is bool b) Console.WriteLine(b ? "true" : "false");
+        else if (entry != null) Console.WriteLine(Convert.ToString(entry, System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // 401 auth / 402 + credit-403 buy-credit hint / 403 log access / 429 retry / other HTTP N.
+    static void PaasHttpError(int status, string body, string retryAfter)
+    {
+        var err = new UnsandboxApiException(status, body, retryAfter);
+        var parsed = Unsandbox.ParseErrorBody(body);
+        string apiErr = parsed.ContainsKey("error") && parsed["error"] is string es && es.Length > 0 ? es : err.ApiMessage;
+        if (status == 401)
+        {
+            Console.Error.WriteLine("Error: HTTP 401 — authentication failed (check your public/secret key)");
+        }
+        else if (status == 402 || (status == 403 && err.CreditRequired))
+        {
+            Console.Error.WriteLine($"{RED}Error: {err.Message}{RESET}");
+            if (err.UpgradeUrl == null)
+                Console.Error.WriteLine($"Payment required: Visit {Unsandbox.PortalBase}/buy-credit (or: un key --buy 20 --coin CARD)");
+        }
+        else if (status == 403)
+        {
+            Console.Error.WriteLine("Error: HTTP 403 — forbidden (log access not enabled for this key)");
+        }
+        else if (status == 429)
+        {
+            Console.Error.WriteLine(err.RetryAfterSeconds >= 0
+                ? $"Error: HTTP 429 — rate limited, retry later (retry after {err.RetryAfterSeconds}s)"
+                : "Error: HTTP 429 — rate limited, retry later");
+        }
+        else
+        {
+            Console.Error.WriteLine(apiErr != null ? $"Error: HTTP {status} — {apiErr}" : $"Error: HTTP {status}");
+        }
+    }
+
+    // Cursor shared with every other SDK: $HOME/.unsandbox/paas_log_cursor (or --cursor-file).
+    static string PaasCursorPath(string overridePath)
+    {
+        if (!string.IsNullOrEmpty(overridePath)) return overridePath;
+        string home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetEnvironmentVariable("USERPROFILE");
+        return string.IsNullOrEmpty(home) ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
+    }
+
+    static string PaasCursorRead(string path)
+    {
+        try
+        {
+            if (path == null || !File.Exists(path)) return null;
+            if (!long.TryParse(File.ReadAllText(path).Trim(), out long ts) || ts <= 0) return null;
+            return $"{Math.Max(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts, 5)}s";
+        }
+        catch (Exception) { return null; }
+    }
+
+    // Best effort: atomic 0600 write (symlinks refused); failures stay silent.
+    static void PaasCursorWrite(string path)
+    {
+        try
+        {
+            if (path == null) return;
+            string dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            string defaultPath = PaasCursorPath(null);
+            bool ownDir = defaultPath != null && dir == Path.GetDirectoryName(Path.GetFullPath(defaultPath));
+            bool created = !Directory.Exists(dir);
+            if (created) Directory.CreateDirectory(dir);
+            // ~/.unsandbox (and any directory we create) stays 0700
+            if (IsUnixLike() && (created || ownDir)) chmod(dir, Convert.ToUInt32("700", 8));
+            WritePrivateFile(path, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\n");
+        }
+        catch (Exception) { }
+    }
+
+    // SSE follow loop: fresh HMAC per connection, reconnect with since / since_id,
+    // backoff 2s doubling to 30s (reset after a connection that lived > 30s).
+    static int PaasLogsStream(string source, string path, string grep, string level, string pk, string sk, string cursorPath)
+    {
+        Console.Error.WriteLine($"Streaming {source} logs... (Ctrl+C to stop)");
+        Console.CancelKeyPress += (sender, e) => PaasCursorWrite(cursorPath);
+        int delay = 2;
+        DateTime? lastRecv = null;
+        string lastId = null;
+        bool reconnect = false;
+        while (true)
+        {
+            string since = null;
+            if (reconnect && lastRecv.HasValue)
+                since = $"{Math.Max((int)(DateTime.UtcNow - lastRecv.Value).TotalSeconds + 5, 10)}s";
+            string sinceId = reconnect ? lastId : null;
+            // Fresh HMAC headers each connection (timestamps expire)
+            HttpWebRequest request = Unsandbox.PortalRequest(path, Unsandbox.PaasLogsQuery(null, since, grep, level, sinceId), pk, sk, true);
+            if (sinceId != null) request.Headers.Add("Last-Event-ID", sinceId);
+            int status = 0;
+            string errBody = "";
+            string retryAfter = null;
+            DateTime started = DateTime.UtcNow;
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    status = (int)response.StatusCode;
+                    if (status == 200)
+                    {
+                        using (var reader = new StreamReader(response.GetResponseStream(), new UTF8Encoding(false)))
+                        {
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                if (line.StartsWith("id:"))
+                                {
+                                    string id = line.Substring(3).Trim();
+                                    if (id.Length > 0) lastId = id;
+                                    continue;
+                                }
+                                if (!line.StartsWith("data:")) continue;
+                                string payload = line.Substring(5);
+                                if (payload.StartsWith(" ")) payload = payload.Substring(1);
+                                if (payload == ":keepalive") continue;
+                                lastRecv = DateTime.UtcNow;
+                                PaasPrintEvent(payload);
+                            }
+                        }
+                        PaasCursorWrite(cursorPath);
+                    }
+                }
+            }
+            catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
+            {
+                status = (int)errResponse.StatusCode;
+                retryAfter = errResponse.Headers["Retry-After"];
+                try
+                {
+                    using (var reader = new StreamReader(errResponse.GetResponseStream()))
+                        errBody = reader.ReadToEnd();
+                }
+                catch (Exception) { }
+            }
+            catch (Exception)
+            {
+                // Dropped connection, connect timeout or idle read timeout: reconnect
+                if (status == 200) PaasCursorWrite(cursorPath);
+            }
+            if ((DateTime.UtcNow - started).TotalSeconds > 30) delay = 2;
+            if (status == 200 || status == 0 || status == 429 || status >= 500)
+            {
+                System.Threading.Thread.Sleep(delay * 1000);
+                delay = Math.Min(delay * 2, 30);
+                reconnect = true;
+                continue;
+            }
+            PaasHttpError(status, errBody, retryAfter);
+            return 1;
+        }
+    }
+
+    // One SSE data payload: JSON {source,line} like batch output, other JSON
+    // objects skipped, non-JSON printed raw.
+    static void PaasPrintEvent(string payload)
+    {
+        if (!payload.TrimStart().StartsWith("{"))
+        {
+            Console.WriteLine(payload);
+            return;
+        }
+        Dictionary<string, object> ev;
+        try { ev = ParseJson(payload); }
+        catch (Exception) { Console.WriteLine(payload); return; }
+        if (ev.ContainsKey("line")) PaasPrintEntry(ev);
+    }
+
     static void PrintHelp()
     {
         Console.WriteLine(@"Usage: Un [options] <source_file>
@@ -1851,6 +2232,10 @@ class Un
        Un service env <action> <service_id> [options]
        Un key [options]
        Un languages [--json]
+       Un paas logs [options]
+
+Commands:
+  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)
 
 Execute options:
   -e KEY=VALUE      Set environment variable
@@ -2695,6 +3080,122 @@ public static class Unsandbox
         {
             var result = ApiCall($"/images/{imageId}/clone", "POST", payload, pk, sk);
             return GetString(result, "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    // --- PaaS Logs ---
+
+    /// <summary>Portal base URL: UNSANDBOX_PORTAL_URL (default https://unsandbox.com, no trailing slash)</summary>
+    public static readonly string PortalBase = ResolvePortalBase();
+
+    private static string ResolvePortalBase()
+    {
+        string url = Environment.GetEnvironmentVariable("UNSANDBOX_PORTAL_URL");
+        if (string.IsNullOrEmpty(url)) url = "https://unsandbox.com";
+        return url.TrimEnd('/');
+    }
+
+    /// <summary>
+    /// "/logs/{source}" (or ".../stream") for all, api, portal or pool/NODE, where
+    /// NODE is [A-Za-z0-9._-]+ and not "." / "..". Throws ArgumentException otherwise.
+    /// </summary>
+    public static string LogsPath(string source, bool stream = false)
+    {
+        string raw = string.IsNullOrEmpty(source) ? "all" : source;
+        bool ok = raw == "all" || raw == "api" || raw == "portal";
+        if (!ok && raw.StartsWith("pool/"))
+        {
+            string node = raw.Substring(5);
+            ok = node.Length > 0 && node != "." && node != "..";
+            foreach (char c in node)
+            {
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) throw new ArgumentException($"Invalid log source: {source}");
+        return "/logs/" + raw + (stream ? "/stream" : "");
+    }
+
+    /// <summary>"?lines=..&amp;since=..&amp;grep=..&amp;level=..&amp;since_id=.." percent-encoded, empty values omitted</summary>
+    public static string PaasLogsQuery(int? lines, string since, string grep, string level, string sinceId = null)
+    {
+        var parts = new List<string>();
+        if (lines.HasValue) parts.Add($"lines={lines.Value}");
+        var pairs = new[] { new[] { "since", since }, new[] { "grep", grep }, new[] { "level", level }, new[] { "since_id", sinceId } };
+        foreach (var kv in pairs)
+            if (!string.IsNullOrEmpty(kv[1])) parts.Add($"{kv[0]}={Uri.EscapeDataString(kv[1])}");
+        return parts.Count > 0 ? "?" + string.Join("&", parts) : "";
+    }
+
+    /// <summary>
+    /// Signed GET on our portal; HMAC covers "{ts}:GET:{path}:" (path only, no query).
+    /// Redirects are never followed. Batch: 120s timeout. Stream (SSE): 30s to
+    /// response headers, then a 120s idle read guard and no overall limit.
+    /// </summary>
+    public static HttpWebRequest PortalRequest(string path, string query, string publicKey, string secretKey, bool stream = false)
+    {
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+        var request = (HttpWebRequest)WebRequest.Create(PortalBase + path + query);
+        request.AllowAutoRedirect = false; // never forward HMAC headers to a redirect target
+        request.Method = "GET";
+        request.Timeout = stream ? 30000 : 120000;
+        request.ReadWriteTimeout = 120000;
+        long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        request.Headers.Add("X-Timestamp", timestamp.ToString());
+        request.Headers.Add("X-Signature", HmacSign(secretKey, $"{timestamp}:GET:{path}:"));
+        if (stream) request.Accept = "text/event-stream";
+        return request;
+    }
+
+    /// <summary>Signed batch GET; returns (status, body, Retry-After header) for any status.</summary>
+    public static (int, string, string) PortalGet(string path, string query, string publicKey, string secretKey)
+    {
+        var request = PortalRequest(path, query, publicKey, secretKey, false);
+        try
+        {
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream()))
+                return ((int)response.StatusCode, reader.ReadToEnd(), response.Headers["Retry-After"]);
+        }
+        catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
+        {
+            string body = "";
+            try
+            {
+                using (var reader = new StreamReader(errResponse.GetResponseStream()))
+                    body = reader.ReadToEnd();
+            }
+            catch (Exception) { }
+            return ((int)errResponse.StatusCode, body, errResponse.Headers["Retry-After"]);
+        }
+    }
+
+    /// <summary>
+    /// Fetch platform logs (partner keys with log access): GET {portal}/logs/{source}
+    /// with source all, api, portal or pool/NODE. Returns our raw JSON body
+    /// ({"lines":[...]}), or null with LastError() set (402 / credit-403 / 429
+    /// carry our API message and top-up hint).
+    /// </summary>
+    public static string LogsFetch(string source = "all", int lines = 100, string since = "5m", string grep = null, string level = null, string publicKey = null, string secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            string path = LogsPath(source, false);
+            int clamped = Math.Max(1, Math.Min(10000, lines));
+            var (status, body, retryAfter) = PortalGet(path, PaasLogsQuery(clamped, string.IsNullOrEmpty(since) ? "5m" : since, grep, level), pk, sk);
+            if (status != 200)
+            {
+                _lastError = new UnsandboxApiException(status, body, retryAfter).Message;
+                return null;
+            }
+            return body;
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }

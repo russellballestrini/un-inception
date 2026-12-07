@@ -807,6 +807,56 @@ function Set-PrivateMode {
     [System.IO.File]::SetUnixFileMode($Path, [System.IO.UnixFileMode]$mode)
 }
 
+# True when $Path is a symlink / reparse point (dangling links included).
+function Test-UnLink {
+    param([string]$Path)
+    $fi = [System.IO.FileInfo]::new($Path)
+    try { if ($fi.LinkTarget) { return $true } } catch {}
+    try {
+        $attr = [int]$fi.Attributes
+        if ($attr -ne -1 -and ($attr -band [int][System.IO.FileAttributes]::ReparsePoint)) { return $true }
+    } catch {}
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.LinkType -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $true }
+    } catch {}
+    return $false
+}
+
+# Write $Content to $Path atomically with mode 0600: refuse a symlink at our
+# target, create a random temp file in our same directory (CreateNew = O_EXCL,
+# created 0600 on Unix), fsync, then rename it over our target. Our temp file
+# is removed on any failure; errors are rethrown.
+function Write-PrivateFileAtomic {
+    param([string]$Path, [string]$Content)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (Test-UnLink $full) { throw "Refusing to write through symlink: $full" }
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    $tmp = Join-Path $dir (".$([System.IO.Path]::GetFileName($full)).$([System.IO.Path]::GetRandomFileName()).tmp")
+    $fs = $null
+    try {
+        $opts = [System.IO.FileStreamOptions]::new()
+        $opts.Mode = [System.IO.FileMode]::CreateNew
+        $opts.Access = [System.IO.FileAccess]::Write
+        $opts.Share = [System.IO.FileShare]::None
+        if (-not $IsWindows) {
+            $opts.UnixCreateMode = [System.IO.UnixFileMode]"UserRead, UserWrite"
+        }
+        $fs = [System.IO.FileStream]::new($tmp, $opts)
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Content)
+        $fs.Write($bytes, 0, $bytes.Length)
+        $fs.Flush($true)
+        $fs.Dispose()
+        $fs = $null
+        Set-PrivateMode $tmp
+        [System.IO.File]::Move($tmp, $full, $true)
+    } catch {
+        if ($fs) { try { $fs.Dispose() } catch {} }
+        try { [System.IO.File]::Delete($tmp) } catch {}
+        throw
+    }
+}
+
 # Replace the secret (2nd field) on the line whose 1st field is the public key.
 # Every other line, field, comment and the order stay as they are. Temp file (0600) + rename.
 function Update-AccountsCsv {
@@ -826,11 +876,12 @@ function Update-AccountsCsv {
         }
     }
     if (-not $changed) { return $false }
-    $tmp = Join-Path ([System.IO.Path]::GetDirectoryName($full)) ".accounts.csv.$PID.tmp"
-    [System.IO.File]::WriteAllText($tmp, "")
-    Set-PrivateMode $tmp
-    [System.IO.File]::WriteAllText($tmp, ($lines -join "`n"))
-    [System.IO.File]::Move($tmp, $full, $true)
+    try {
+        Write-PrivateFileAtomic -Path $full -Content ($lines -join "`n")
+    } catch {
+        [Console]::Error.WriteLine("Error: cannot update ${full}: $($_.Exception.Message)")
+        return $false
+    }
     return $true
 }
 
@@ -883,7 +934,8 @@ function Invoke-KeyRotate {
     }
 
     if ($Otp) {
-        if (-not (Test-Path $challengeFile)) {
+        # Refuse to follow a symlink planted at our challenge path
+        if ((Test-UnLink $challengeFile) -or -not (Test-Path -LiteralPath $challengeFile -PathType Leaf)) {
             [Console]::Error.WriteLine("Error: no rotation in progress; run: un key --rotate")
             exit 2
         }
@@ -913,9 +965,12 @@ function Invoke-KeyRotate {
                     New-Item -ItemType Directory -Path $dir -Force | Out-Null
                     Set-PrivateMode $dir -Directory
                 }
-                [System.IO.File]::WriteAllText($challengeFile, "")
-                Set-PrivateMode $challengeFile
-                [System.IO.File]::WriteAllText($challengeFile, $challenge)
+                try {
+                    Write-PrivateFileAtomic -Path $challengeFile -Content $challenge
+                } catch {
+                    [Console]::Error.WriteLine("Error: cannot save challenge to ${challengeFile}: $($_.Exception.Message)")
+                    exit 1
+                }
                 Write-Output "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"
                 exit 0
             }
@@ -964,12 +1019,14 @@ function Invoke-Key {
     $publicKey, $secretKey = Get-ApiKeys
 
     if ($buyCredit) {
-        $url = "$PORTAL_BASE/buy-credit?key=$publicKey"
+        $url = "$PORTAL_BASE/buy-credit?key=$([Uri]::EscapeDataString("$publicKey"))"
         Write-Host "Opening buy credit page in browser..."
         Write-Host "If browser doesn't open, visit: $url"
         try {
             if ($IsWindows) {
-                Start-Process $url
+                # Hand our URL to the URL protocol handler as one argument; never
+                # ShellExecute a raw string (it could name a local program).
+                Start-Process -FilePath "rundll32.exe" -ArgumentList @("url.dll,FileProtocolHandler", $url)
             } elseif ($IsMacOS) {
                 & open $url 2>$null
             } elseif ($IsLinux) {
@@ -1534,6 +1591,422 @@ function Invoke-Service {
     exit 1
 }
 
+# =============================================================================
+# PaaS logs (portal, partner keys): GET {PORTAL_BASE}/logs/{source}[/stream]
+# HMAC signs our path only ("ts:GET:path:"), never our query string.
+# =============================================================================
+
+$script:PaasLogsHelp = @'
+Usage: pwsh un.ps1 paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.
+'@
+
+# Validate a log source and return our request path; throws on anything else.
+function Get-UnLogsPath {
+    param([string]$Source, [switch]$Stream)
+    $raw = if ([string]::IsNullOrEmpty($Source)) { "all" } else { $Source }
+    if ($raw -ceq "all" -or $raw -ceq "api" -or $raw -ceq "portal") {
+        $normalized = $raw
+    } elseif ($raw.StartsWith("pool/", [System.StringComparison]::Ordinal)) {
+        $node = $raw.Substring(5)
+        if ($node -cnotmatch '^[A-Za-z0-9._-]+$' -or $node -eq "." -or $node -eq "..") {
+            throw "Invalid log source: $raw"
+        }
+        $normalized = "pool/$node"
+    } else {
+        throw "Invalid log source: $raw"
+    }
+    $p = "/logs/$normalized"
+    if ($Stream) { $p += "/stream" }
+    return $p
+}
+
+# "?k=v&..." with RFC 3986 percent-encoding; empty / $null values dropped.
+# $Pairs is a flat array: key, value, key, value, ...
+function Get-UnLogsQuery {
+    param([object[]]$Pairs)
+    $parts = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i + 1 -lt $Pairs.Count; $i += 2) {
+        $v = $Pairs[$i + 1]
+        if ($null -eq $v -or "$v" -eq "") { continue }
+        $parts.Add("$($Pairs[$i])=$([Uri]::EscapeDataString("$v"))")
+    }
+    if ($parts.Count -eq 0) { return "" }
+    return "?" + ($parts -join "&")
+}
+
+function Get-UnLogsLines {
+    param($Value)
+    $n = 0
+    if (-not [int]::TryParse("$Value", [ref]$n)) { $n = 1 }
+    return [Math]::Max(1, [Math]::Min(10000, $n))
+}
+
+# HttpClient for our portal logs: never follows redirects, 30s connect
+# timeout; $TotalSeconds = 0 means no overall deadline (SSE).
+function New-UnLogsHttpClient {
+    param([int]$TotalSeconds)
+    $handler = New-Object System.Net.Http.SocketsHttpHandler
+    $handler.AllowAutoRedirect = $false
+    $handler.ConnectTimeout = [TimeSpan]::FromSeconds(30)
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    if ($TotalSeconds -gt 0) {
+        $client.Timeout = [TimeSpan]::FromSeconds($TotalSeconds)
+    } else {
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+    }
+    return $client
+}
+
+# Signed GET request message for our portal.
+function New-UnLogsRequest {
+    param([string]$LogPath, [string]$Query, [string]$PublicKey, [string]$SecretKey, [switch]$Stream, [string]$LastEventId)
+    $timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    $hmac.Key = [System.Text.Encoding]::UTF8.GetBytes($SecretKey)
+    $hash = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("${timestamp}:GET:${LogPath}:"))
+    $signature = [System.BitConverter]::ToString($hash).Replace("-", "").ToLower()
+    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, "$PORTAL_BASE$LogPath$Query")
+    $req.Headers.TryAddWithoutValidation("Authorization", "Bearer $PublicKey") | Out-Null
+    $req.Headers.Add("X-Timestamp", "$timestamp")
+    $req.Headers.Add("X-Signature", $signature)
+    if ($Stream) {
+        $req.Headers.TryAddWithoutValidation("Accept", "text/event-stream") | Out-Null
+        if ($LastEventId) { $req.Headers.TryAddWithoutValidation("Last-Event-ID", $LastEventId) | Out-Null }
+    }
+    return $req
+}
+
+# Batch GET: @{ Status; Body; RetryAfter }. Throws on network errors / timeouts.
+function Invoke-UnLogsGet {
+    param([string]$LogPath, [string]$Query, [string]$PublicKey, [string]$SecretKey)
+    $client = New-UnLogsHttpClient -TotalSeconds 120
+    try {
+        $req = New-UnLogsRequest -LogPath $LogPath -Query $Query -PublicKey $PublicKey -SecretKey $SecretKey
+        $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+        $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $retryAfter = $null
+        try {
+            $ra = $resp.Headers.RetryAfter
+            if ($ra -and $ra.Delta) { $retryAfter = [int]$ra.Delta.TotalSeconds }
+        } catch {}
+        return @{ Status = [int]$resp.StatusCode; Body = $text; RetryAfter = $retryAfter }
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Get-UnErrorText {
+    param([string]$Body)
+    try {
+        $d = $Body | ConvertFrom-Json -ErrorAction Stop
+        if ($d -is [System.Management.Automation.PSCustomObject]) {
+            if ($d.message) { return "$($d.message)" }
+            if ($d.error) { return "$($d.error)" }
+        }
+    } catch {}
+    $t = "$Body".Trim()
+    if ($t.Length -gt 500) { $t = $t.Substring(0, 500) }
+    return $t
+}
+
+# Print our error for a non-200 logs response (to stderr).
+function Write-UnLogsHttpError {
+    param([int]$Status, [string]$Body, $RetryAfter = $null)
+    if ($Status -eq 401) {
+        [Console]::Error.WriteLine("Error: HTTP 401 (auth failed)")
+    } elseif ($Status -eq 402 -or ($Status -eq 403 -and (Test-PaymentRateResponse -StatusCode $Status -Body $Body))) {
+        Write-HttpErrorDetail -StatusCode $Status -Body $Body -RetryAfter $RetryAfter | Out-Null
+        [Console]::Error.WriteLine("To buy credit: Visit $PORTAL_BASE/buy-credit")
+    } elseif ($Status -eq 403) {
+        [Console]::Error.WriteLine("Error: HTTP 403: forbidden (log access not enabled for this key)")
+    } elseif ($Status -eq 429) {
+        [Console]::Error.WriteLine("Error: HTTP 429: rate limited, retry later")
+        if ($null -ne $RetryAfter -and "$RetryAfter" -match '^\d+$') {
+            [Console]::Error.WriteLine("  Retry after $RetryAfter seconds.")
+        }
+    } else {
+        $t = Get-UnErrorText $Body
+        if (-not $t) { $t = "request failed" }
+        [Console]::Error.WriteLine("Error: HTTP $Status $([char]0x2014) $t")
+    }
+}
+
+function Get-UnLogCursorDefault {
+    $homeDir = $env:HOME
+    if (-not $homeDir) { $homeDir = $env:USERPROFILE }
+    return "$homeDir/.unsandbox/paas_log_cursor"
+}
+
+# "<now - cursor>s" (at least 5s) from our cursor file, or $null.
+function Read-UnLogCursor {
+    param([string]$Path)
+    try {
+        $ts = [long]0
+        if (-not [long]::TryParse(([System.IO.File]::ReadAllText($Path)).Trim(), [ref]$ts)) { return $null }
+        if ($ts -le 0) { return $null }
+        $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $ts
+        return "$([Math]::Max([long]5, $age))s"
+    } catch {
+        return $null
+    }
+}
+
+# Best effort: atomic 0600 write (symlink refused), ~/.unsandbox at 0700.
+function Write-UnLogCursor {
+    param([string]$Path)
+    try {
+        if ($Path -eq (Get-UnLogCursorDefault)) {
+            $dir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+            if (-not (Test-Path -LiteralPath $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            }
+            try { Set-PrivateMode $dir -Directory } catch {}
+        }
+        Write-PrivateFileAtomic -Path $Path -Content "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n"
+    } catch {
+        # cursor write failure is silent
+    }
+}
+
+function Write-UnLogEntry {
+    param($Entry)
+    if ($Entry -is [System.Management.Automation.PSCustomObject]) {
+        $line = if ($null -ne $Entry.line) { "$($Entry.line)" } else { "" }
+        if ($null -ne $Entry.source) {
+            [Console]::Out.WriteLine(("{0,-12} {1}" -f "$($Entry.source)", $line))
+        } else {
+            [Console]::Out.WriteLine($line)
+        }
+    } else {
+        [Console]::Out.WriteLine("$Entry")
+    }
+}
+
+# Library: fetch batch logs from our portal (partner log access).
+# Source: all | api | portal | pool/NODE. Returns our parsed JSON body;
+# throws on a non-200 status or network error.
+function Get-UnsandboxLogs {
+    param(
+        [string]$Source = "all",
+        [int]$Lines = 100,
+        [string]$Since = "5m",
+        [string]$Grep = $null,
+        [string]$Level = $null,
+        [string]$PublicKey = $null,
+        [string]$SecretKey = $null
+    )
+    if (-not ($PublicKey -and $SecretKey)) { $PublicKey, $SecretKey = Get-ApiKeys }
+    if (-not $SecretKey) { throw "A secret key is required to sign log requests" }
+    $logPath = Get-UnLogsPath -Source $Source
+    $query = Get-UnLogsQuery @("lines", (Get-UnLogsLines $Lines), "since", $Since, "grep", $Grep, "level", $Level)
+    $r = Invoke-UnLogsGet -LogPath $logPath -Query $query -PublicKey $PublicKey -SecretKey $SecretKey
+    if ($r.Status -ne 200) { throw "HTTP $($r.Status): $(Get-UnErrorText $r.Body)" }
+    return ($r.Body | ConvertFrom-Json)
+}
+
+# SSE follow loop; returns our exit code.
+function Invoke-UnLogsFollow {
+    param([string]$Source, [string]$Grep, [string]$Level, [string]$PublicKey, [string]$SecretKey, [string]$CursorPath)
+    [Console]::Error.WriteLine("Streaming $Source logs... (Ctrl+C to stop)")
+    $logPath = Get-UnLogsPath -Source $Source -Stream
+    $delay = 2
+    $lastRecv = $null
+    $lastId = $null
+    $reconnect = $false
+    try {
+        while ($true) {
+            $since = $null
+            $sinceId = $null
+            if ($reconnect -and $null -ne $lastRecv) {
+                $gap = [int]([DateTime]::UtcNow - $lastRecv).TotalSeconds + 5
+                $since = "$([Math]::Max(10, $gap))s"
+                $sinceId = $lastId
+            }
+            $connected = [DateTime]::UtcNow
+            $client = New-UnLogsHttpClient -TotalSeconds 0
+            $resp = $null
+            try {
+                # fresh signature each connection (timestamps expire)
+                $query = Get-UnLogsQuery @("grep", $Grep, "level", $Level, "since", $since, "since_id", $sinceId)
+                $req = New-UnLogsRequest -LogPath $logPath -Query $query -PublicKey $PublicKey -SecretKey $SecretKey -Stream -LastEventId $lastId
+                $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                $status = [int]$resp.StatusCode
+                if ($status -ne 200) {
+                    $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ($status -eq 401 -or $status -eq 403) {
+                        if ($status -eq 403 -and (Test-PaymentRateResponse -StatusCode $status -Body $body)) {
+                            Write-UnLogsHttpError -Status $status -Body $body
+                        } else {
+                            [Console]::Error.WriteLine("Error: HTTP $status (auth failed)")
+                        }
+                        return 1
+                    }
+                    if ($status -lt 500 -and $status -ne 429) {
+                        Write-UnLogsHttpError -Status $status -Body $body
+                        return 1
+                    }
+                } else {
+                    $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                    $lastActivity = [DateTime]::UtcNow
+                    while ($true) {
+                        $task = $reader.ReadLineAsync()
+                        # Short waits keep Ctrl+C responsive; 120s of silence = stalled
+                        $stalled = $false
+                        while (-not $task.Wait(500)) {
+                            if (([DateTime]::UtcNow - $lastActivity).TotalSeconds -gt 120) { $stalled = $true; break }
+                        }
+                        if ($stalled) { break }
+                        $raw = $task.Result
+                        if ($null -eq $raw) { break }
+                        $lastActivity = [DateTime]::UtcNow
+                        if ($raw.StartsWith("id:")) {
+                            $id = $raw.Substring(3).Trim()
+                            if ($id) { $lastId = $id }
+                            continue
+                        }
+                        if (-not $raw.StartsWith("data: ")) { continue }
+                        $data = $raw.Substring(6)
+                        if ($data -eq ":keepalive") { continue }
+                        $lastRecv = [DateTime]::UtcNow
+                        $entry = $null
+                        $parsed = $false
+                        try { $entry = $data | ConvertFrom-Json -ErrorAction Stop; $parsed = $true } catch {}
+                        if (-not $parsed) {
+                            [Console]::Out.WriteLine($data)
+                        } elseif ($entry -is [System.Management.Automation.PSCustomObject]) {
+                            if ($entry.PSObject.Properties["line"]) { Write-UnLogEntry $entry }
+                        } else {
+                            [Console]::Out.WriteLine($data)
+                        }
+                    }
+                    if ($null -ne $lastRecv) { Write-UnLogCursor $CursorPath }
+                }
+            } catch {
+                # dropped / timed out / refused: reconnect
+            } finally {
+                if ($resp) { try { $resp.Dispose() } catch {} }
+                $client.Dispose()
+            }
+            if (([DateTime]::UtcNow - $connected).TotalSeconds -gt 30) { $delay = 2 }
+            Start-Sleep -Seconds $delay
+            $delay = [Math]::Min(30, $delay * 2)
+            $reconnect = $true
+        }
+    } finally {
+        # Also runs on Ctrl+C
+        if ($null -ne $lastRecv) { Write-UnLogCursor $CursorPath }
+    }
+}
+
+# un paas logs ...: flags, output and exit codes match our other SDKs.
+# Returns our exit code.
+function Invoke-Paas {
+    param([object[]]$CmdArgs)
+    $CmdArgs = @($CmdArgs | Where-Object { $null -ne $_ })
+    if ($CmdArgs.Count -eq 0) {
+        [Console]::Error.WriteLine("Usage: pwsh un.ps1 paas <command> [options]`n`nCommands:`n  logs    Fetch or stream production logs")
+        return 1
+    }
+    if ("$($CmdArgs[0])" -ne "logs") {
+        [Console]::Error.WriteLine("Error: Unknown paas command '$($CmdArgs[0])'")
+        return 1
+    }
+    $source = "all"; $lines = 100; $since = $null; $grep = $null; $level = $null
+    $follow = $false; $asJson = $false; $cursorPath = $null; $pk = $null; $sk = $null
+    for ($i = 1; $i -lt $CmdArgs.Count; $i++) {
+        $a = "$($CmdArgs[$i])"
+        $has = ($i + 1) -lt $CmdArgs.Count
+        if ($a -ceq "-p" -and $has) { $i++; $pk = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "-k" -and $has) { $i++; $sk = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "--source" -and $has) { $i++; $source = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "--all") { $source = "all" }
+        elseif ($a -ceq "--api") { $source = "api" }
+        elseif ($a -ceq "--portal") { $source = "portal" }
+        elseif ($a -ceq "--pool" -and $has) { $i++; $source = "pool/$($CmdArgs[$i])" }
+        elseif (($a -ceq "--lines" -or $a -ceq "-n") -and $has) { $i++; $lines = Get-UnLogsLines $CmdArgs[$i] }
+        elseif ($a -ceq "--since" -and $has) { $i++; $since = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "--grep" -and $has) { $i++; $grep = "$($CmdArgs[$i])" }
+        elseif (($a -ceq "--level" -or $a -ceq "-l") -and $has) { $i++; $level = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "--cursor-file" -and $has) { $i++; $cursorPath = "$($CmdArgs[$i])" }
+        elseif ($a -ceq "--follow" -or $a -ceq "-f") { $follow = $true }
+        elseif ($a -ceq "--json") { $asJson = $true }
+        elseif ($a -ceq "-h" -or $a -ceq "--help") {
+            [Console]::Error.WriteLine($script:PaasLogsHelp)
+            return 0
+        }
+        elseif (-not $a.StartsWith("-")) { $source = $a }
+    }
+    try {
+        $logPath = Get-UnLogsPath -Source $source -Stream:$follow
+    } catch {
+        [Console]::Error.WriteLine("Error: $($_.Exception.Message)")
+        return 1
+    }
+    if ($pk -and $sk) { $publicKey = $pk; $secretKey = $sk } else { $publicKey, $secretKey = Get-ApiKeys }
+    if (-not $secretKey) {
+        [Console]::Error.WriteLine("Error: a secret key is required to sign log requests (-k or UNSANDBOX_SECRET_KEY)")
+        return 1
+    }
+    if (-not $cursorPath) { $cursorPath = Get-UnLogCursorDefault }
+    if ($follow) {
+        return (Invoke-UnLogsFollow -Source $source -Grep $grep -Level $level -PublicKey $publicKey -SecretKey $secretKey -CursorPath $cursorPath)
+    }
+    if (-not $since) {
+        $since = Read-UnLogCursor $cursorPath
+        if (-not $since) { $since = "5m" }
+    }
+    try {
+        $query = Get-UnLogsQuery @("lines", $lines, "since", $since, "grep", $grep, "level", $level)
+        $r = Invoke-UnLogsGet -LogPath $logPath -Query $query -PublicKey $publicKey -SecretKey $secretKey
+    } catch {
+        [Console]::Error.WriteLine("Error: Network error fetching logs: $($_.Exception.Message)")
+        return 1
+    }
+    if ($r.Status -ne 200) {
+        Write-UnLogsHttpError -Status $r.Status -Body $r.Body -RetryAfter $r.RetryAfter
+        return 1
+    }
+    Write-UnLogCursor $cursorPath
+    if ($asJson) {
+        [Console]::Out.WriteLine($r.Body)
+        return 0
+    }
+    $data = $null
+    try { $data = $r.Body | ConvertFrom-Json -ErrorAction Stop } catch {}
+    if (-not ($data -is [System.Management.Automation.PSCustomObject]) -or
+        -not $data.PSObject.Properties["lines"] -or
+        -not ($data.lines -is [array])) {
+        [Console]::Error.WriteLine("Error: Invalid response format")
+        return 1
+    }
+    foreach ($e in $data.lines) { Write-UnLogEntry $e }
+    return 0
+}
+
 # Main
 # Dot-sourced (. ./un.ps1) as a library: define functions only, skip the CLI
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -1548,6 +2021,10 @@ Usage: pwsh un.ps1 [options] <source_file>
        pwsh un.ps1 image [options]
        pwsh un.ps1 languages [--json]
        pwsh un.ps1 key [options]
+       pwsh un.ps1 paas logs [options]
+
+Commands:
+  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)
 
 Global options:
   --os OS             Target OS: linux (default) or freebsd (execute, session, service)
@@ -1663,6 +2140,8 @@ if ($effectiveArgs[0] -eq "session") {
     Invoke-Snapshot -CmdArgs $effectiveArgs[1..($effectiveArgs.Count-1)]
 } elseif ($effectiveArgs[0] -eq "image") {
     Invoke-Image -CmdArgs $effectiveArgs[1..($effectiveArgs.Count-1)]
+} elseif ($effectiveArgs[0] -eq "paas") {
+    exit (Invoke-Paas -CmdArgs @($effectiveArgs | Select-Object -Skip 1))
 } elseif ($effectiveArgs[0] -eq "languages") {
     Invoke-Languages -CmdArgs $effectiveArgs[1..($effectiveArgs.Count-1)]
 } elseif ($effectiveArgs[0] -eq "key" -and $effectiveArgs -contains "--rotate") {

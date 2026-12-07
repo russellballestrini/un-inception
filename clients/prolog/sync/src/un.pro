@@ -306,12 +306,30 @@ hmac_prelude(Prelude) :-
     '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
     ], '\n', Prelude).
 
+% POSIX single-quote any atomic value as one shell word: wrap it in '...'
+% and turn each ' into '\'' so no value can end our quoting.
+sh_quote(Value, Quoted) :-
+    format(atom(Atom), '~w', [Value]),
+    atomic_list_concat(Parts, '\'', Atom),
+    atomic_list_concat(Parts, '\'\\\'\'', Inner),
+    atomic_list_concat(['\'', Inner, '\''], Quoted).
+
+% Export Name=Value pairs for our next bash script. Request scripts reference
+% dynamic values only as "$UN_*" variables, never as interpolated text.
+un_env([]).
+un_env([Name=Value|Rest]) :-
+    setenv(Name, Value),
+    un_env(Rest).
+
 % Run a request command under bash with our hmac helper. Our secret reaches
-% it only through the UN_SK environment variable, never a command line.
+% it only through the UN_SK environment variable, never a command line; our
+% public key goes the same way as UN_PK.
 signed_shell(SecretKey, Cmd) :-
     signed_shell(SecretKey, Cmd, 0).
 
 signed_shell(SecretKey, Cmd, Status) :-
+    get_public_key(PublicKey),
+    setenv('UN_PK', PublicKey),
     setenv('UN_SK', SecretKey),
     hmac_prelude(Prelude),
     atomic_list_concat([Prelude, Cmd], '\n', Script),
@@ -340,7 +358,7 @@ rotate_script(Script) :-
     '  if [ "$CODE" = 428 ]; then CH=$(jq -r \'.challenge_id // empty\' "$RB")',
     '    if [ -t 0 ]; then echo "One-time code emailed to the key owner." >&2; printf \'Code: \' >&2; read -r OTP',
     '      [ -n "$OTP" ] || { echo "Error: cancelled" >&2; exit 1; }; CODE=$(post "$OTP" "$CH")',
-    '    else (umask 077; mkdir -p "$D" && printf %s "$CH" > "$CF") && chmod 600 "$CF" || exit 1',
+    '    else T=; { mkdir -p "$D" && chmod 700 "$D" && [ ! -L "$CF" ] && T=$(mktemp "$D/.challenge.XXXXXX") && chmod 600 "$T" && printf %s "$CH" > "$T" && mv -f "$T" "$CF"; } || { [ -n "$T" ] && rm -f "$T"; echo "Error: could not save rotation challenge to $CF" >&2; exit 1; }',
     '      echo "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"; exit 0; fi; fi',
     'fi',
     'if [ "$CODE" != 200 ]; then',
@@ -389,49 +407,49 @@ execute_inline(Language, Code) :-
 
 execute_source(Language, Filename) :-
     % Get API keys
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
 
     % Build and execute curl command with HMAC
     format(atom(Cmd),
-        'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT; BODY=$(jq -Rs \'{language: "~w", code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\' < "~w"); TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/execute -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" -o "$RF"; RESP=$(cat "$RF"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi; jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2; rm -f "$RF"',
-        [Language, Filename, PublicKey]),
+        'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT; BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\' < "$UN_FILE"); TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/execute" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" -o "$RF"; RESP=$(cat "$RF"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi; jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2; rm -f "$RF"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Session list
 session_list :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/sessions:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET $UN_API/sessions -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; exit 1; fi; echo "$RESP" | jq -r \'.sessions[] | "\\(.id) \\(.shell) \\(.status) \\(.created_at)"\' 2>/dev/null || echo "No active sessions"',
-        [PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/sessions:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET "$UN_API/sessions" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; exit 1; fi; echo "$RESP" | jq -r \'.sessions[] | "\\(.id) \\(.shell) \\(.status) \\(.created_at)"\' 2>/dev/null || echo "No active sessions"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Session kill
 session_kill(SessionId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', SessionId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/sessions/~w:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE $UN_API/sessions/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mSession terminated: ~w\\x1b[0m"',
-        [SessionId, SessionId, PublicKey, SessionId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/sessions/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/sessions/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mSession terminated: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Session create with optional input files
 session_create(Shell, InputFiles) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
     (   Shell \= ''
     ->  ShellVal = Shell
     ;   ShellVal = 'bash'
     ),
+    setenv('UN_SHELL', ShellVal),
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; SHELL_VAL="~w"; INPUT_FILES=""; ~w if [ -n "$INPUT_FILES" ]; then BODY="{\\\"shell\\\":\\\"$SHELL_VAL\\\",\\\"input_files\\\":[$INPUT_FILES]${UN_OS:+,\\\"os\\\":\\\"$UN_OS\\\"}}"; else BODY="{\\\"shell\\\":\\\"$SHELL_VAL\\\"${UN_OS:+,\\\"os\\\":\\\"$UN_OS\\\"}}"; fi; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/sessions -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq .',
-        [ShellVal, FileArgs, PublicKey]),
+        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq .',
+        [FileArgs]),
     signed_shell(SecretKey, Cmd, 0).
 
-% Build bash commands to base64 encode files
+% Build bash commands to base64 encode files. Paths and basenames enter our
+% script only as sh_quote/2 words; jq builds each JSON object.
 build_file_args([], '').
 build_file_args(Files, Args) :-
     Files \= [],
@@ -440,168 +458,171 @@ build_file_args(Files, Args) :-
 
 build_single_file_arg(FilePath, Arg) :-
     file_base_name(FilePath, Basename),
-    format(atom(Arg), 'CONTENT=$(base64 -w0 "~w"); if [ -z "$INPUT_FILES" ]; then INPUT_FILES="{\\\"filename\\\":\\\"~w\\\",\\\"content\\\":\\\"$CONTENT\\\"}"; else INPUT_FILES="$INPUT_FILES,{\\\"filename\\\":\\\"~w\\\",\\\"content\\\":\\\"$CONTENT\\\"}"; fi;', [FilePath, Basename, Basename]).
+    sh_quote(FilePath, QPath),
+    sh_quote(Basename, QBase),
+    format(atom(Arg), 'ONE=$(base64 -w0 ~w | jq -Rsc --arg n ~w \'{filename: $n, content: .}\') || exit 1; INPUT_FILES="${INPUT_FILES:+$INPUT_FILES,}$ONE";', [QPath, QBase]).
 
 % Service list
 service_list :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET $UN_API/services -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; exit 1; fi; echo "$RESP" | jq -r \'.services[] | "\\(.id) \\(.name) \\(.status)"\' 2>/dev/null || echo "No services"',
-        [PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET "$UN_API/services" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; exit 1; fi; echo "$RESP" | jq -r \'.services[] | "\\(.id) \\(.name) \\(.status)"\' 2>/dev/null || echo "No services"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service info
 service_info(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/~w:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET $UN_API/services/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
-        [ServiceId, ServiceId, PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service logs
 service_logs(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/~w/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET $UN_API/services/~w/logs -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq -r ".logs"',
-        [ServiceId, ServiceId, PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq -r ".logs"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service sleep
 service_sleep(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/~w/freeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/services/~w/freeze -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mService frozen: ~w\\x1b[0m"',
-        [ServiceId, ServiceId, PublicKey, ServiceId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/freeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/freeze" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mService frozen: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service wake
 service_wake(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/~w/unfreeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/services/~w/unfreeze -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mService unfreezing: ~w\\x1b[0m"',
-        [ServiceId, ServiceId, PublicKey, ServiceId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/unfreeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/unfreeze" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mService unfreezing: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service destroy
 service_destroy(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/~w:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE $UN_API/services/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/services/~w:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE $UN_API/services/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService destroyed: ~w\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mService destroyed: ~w\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
-        [ServiceId, ServiceId, PublicKey, ServiceId, ServiceId, PublicKey, ServiceId, ServiceId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/services/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service resize
 service_resize(ServiceId, Vcpu) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     Ram is Vcpu * 2,
     format(atom(Cmd),
-        'BODY=\'{\"vcpu\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/~w:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH $UN_API/services/~w -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mService resized to ~w vCPU, ~w GB RAM\\x1b[0m"',
-        [Vcpu, ServiceId, ServiceId, PublicKey, Vcpu, Ram]),
+        'BODY=\'{\"vcpu\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/$UN_ID:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH "$UN_API/services/$UN_ID" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mService resized to ~w vCPU, ~w GB RAM\\x1b[0m"',
+        [Vcpu, Vcpu, Ram]),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service set unfreeze on demand
 service_set_unfreeze_on_demand(ServiceId, Enabled) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     (   Enabled = true
     ->  EnabledStr = 'true', Msg = 'enabled'
     ;   EnabledStr = 'false', Msg = 'disabled'
     ),
     format(atom(Cmd),
-        'BODY=\'{\"unfreeze_on_demand\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/~w:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH $UN_API/services/~w -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mUnfreeze-on-demand ~w for service: ~w\\x1b[0m"',
-        [EnabledStr, ServiceId, ServiceId, PublicKey, Msg, ServiceId]),
+        'BODY=\'{\"unfreeze_on_demand\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/$UN_ID:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH "$UN_API/services/$UN_ID" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mUnfreeze-on-demand ~w for service: $UN_ID\\x1b[0m"',
+        [EnabledStr, Msg]),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service env status
 service_env_status(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/~w/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/~w/env" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
-        [ServiceId, ServiceId, PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/env" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service env set
 service_env_set(ServiceId, Envs, EnvFile) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    un_env(['UN_ID'=ServiceId, 'UN_ENVS'=Envs, 'UN_ENV_FILE'=EnvFile]),
     format(atom(Cmd),
-        'ENV_CONTENT=""; ENV_LINES="~w"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="~w"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -z "$ENV_CONTENT" ]; then echo -e "\\x1b[31mError: No environment variables to set\\x1b[0m" >&2; exit 1; fi; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PUT:/services/~w/env:$ENV_CONTENT"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PUT "$UN_API/services/~w/env" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -H "Content-Type: text/plain" --data-binary "$ENV_CONTENT" | jq .',
-        [Envs, EnvFile, ServiceId, ServiceId, PublicKey]),
+        'ENV_CONTENT=""; ENV_LINES="$UN_ENVS"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="$UN_ENV_FILE"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -z "$ENV_CONTENT" ]; then echo -e "\\x1b[31mError: No environment variables to set\\x1b[0m" >&2; exit 1; fi; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PUT:/services/$UN_ID/env:$ENV_CONTENT"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PUT "$UN_API/services/$UN_ID/env" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -H "Content-Type: text/plain" --data-binary "$ENV_CONTENT" | jq .',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service env export
 service_env_export(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/~w/env/export:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/~w/env/export" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq -r ".content // empty"',
-        [ServiceId, ServiceId, PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/env/export:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/env/export" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq -r ".content // empty"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service env delete
 service_env_delete(ServiceId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/~w/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/services/~w/env" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mVault deleted for: ~w\\x1b[0m"',
-        [ServiceId, ServiceId, PublicKey, ServiceId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/services/$UN_ID/env" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mVault deleted for: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service dump bootstrap
 service_dump_bootstrap(ServiceId, DumpFile) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    un_env(['UN_ID'=ServiceId, 'UN_DUMP_FILE'=DumpFile]),
     (   DumpFile = ''
     ->  % No file specified, print to stdout
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from ~w..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/~w/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST $UN_API/services/~w/execute -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
-            [ServiceId, ServiceId, ServiceId, PublicKey])
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            [])
     ;   % File specified, save to file
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from ~w..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/~w/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST $UN_API/services/~w/execute -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT" > "~w" && chmod 755 "~w" && echo "Bootstrap saved to ~w"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
-            [ServiceId, ServiceId, ServiceId, PublicKey, DumpFile, DumpFile, DumpFile])
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT" > "$UN_DUMP_FILE" && chmod 755 "$UN_DUMP_FILE" && echo "Bootstrap saved to $UN_DUMP_FILE"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            [])
     ),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service create JSON: our values travel as UN_* environment variables and
+% jq builds the body, so names, ports, bootstrap text and types can neither
+% break out of our script nor out of their JSON strings.
+service_body_env(Name, Ports, Bootstrap, BootstrapFile, ServiceType) :-
+    (   BootstrapFile \= '', \+ exists_file(BootstrapFile)
+    ->  format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
+        halt(1)
+    ;   true
+    ),
+    un_env(['UN_NAME'=Name, 'UN_PORTS'=Ports, 'UN_BOOTSTRAP'=Bootstrap,
+            'UN_BOOTSTRAP_FILE'=BootstrapFile, 'UN_STYPE'=ServiceType]).
+
+service_body_cmd(Cmd) :-
+    atomic_list_concat([
+    'BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{name: env.UN_NAME}',
+    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)',
+    ' + (if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end)',
+    ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
+    ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
+    ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\') || exit 1;',
+    ' if [ -n "$UN_BOOTSTRAP_FILE" ]; then BODY=$(printf %s "$BODY" | jq -c --rawfile b "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $b}\') || exit 1; fi;'
+    ], Cmd).
+
 % Service create with optional input files
 service_create(Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    % Build JSON payload
-    (   Ports \= ''
-    ->  format(atom(PortsJson), ',\\\"ports\\\":[~w]', [Ports])
-    ;   PortsJson = ''
-    ),
-    (   Bootstrap \= ''
-    ->  format(atom(BootstrapJson), ',\\\"bootstrap\\\":\\\"~w\\\"', [Bootstrap])
-    ;   BootstrapJson = ''
-    ),
-    (   BootstrapFile \= ''
-    ->  (   exists_file(BootstrapFile)
-        ->  read_file_content(BootstrapFile, BootstrapContent),
-            format(atom(BootstrapContentJson), ',\\\"bootstrap_content\\\":\\\"~w\\\"', [BootstrapContent])
-        ;   format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
-            halt(1)
-        )
-    ;   BootstrapContentJson = ''
-    ),
-    (   ServiceType \= ''
-    ->  format(atom(ServiceTypeJson), ',\\\"service_type\\\":\\\"~w\\\"', [ServiceType])
-    ;   ServiceTypeJson = ''
-    ),
+    service_body_env(Name, Ports, Bootstrap, BootstrapFile, ServiceType),
+    service_body_cmd(BodyCmd),
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w if [ -n "$INPUT_FILES" ]; then INPUT_FILES_JSON=",\\\"input_files\\\":[$INPUT_FILES]"; else INPUT_FILES_JSON=""; fi; BODY="{\\\"name\\\":\\\"~w\\\"~w~w~w~w$INPUT_FILES_JSON${UN_OS:+,\\\"os\\\":\\\"$UN_OS\\\"}}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/services -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mService created\\x1b[0m"',
-        [FileArgs, Name, PortsJson, BootstrapJson, BootstrapContentJson, ServiceTypeJson, PublicKey]),
+        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w ~w TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mService created\\x1b[0m"',
+        [FileArgs, BodyCmd]),
     signed_shell(SecretKey, Cmd, 0).
 
 % Key validate: POST /keys/validate (empty body, signed), display per
@@ -665,9 +686,10 @@ read_languages_cache(Languages) :-
     exists_file(CacheFile),
     languages_cache_ttl(TTL),
     % Read cache file and check timestamp
+    sh_quote(CacheFile, QCacheFile),
     format(atom(Cmd),
-        'CACHE=$(cat "~w" 2>/dev/null); if [ -n "$CACHE" ]; then TIMESTAMP=$(echo "$CACHE" | jq -r ".timestamp // 0"); CURRENT=$(date +%s); AGE=$((CURRENT - TIMESTAMP)); if [ $AGE -lt ~w ]; then echo "$CACHE" | jq -c ".languages // []"; fi; fi',
-        [CacheFile, TTL]),
+        'CACHE=$(cat ~w 2>/dev/null); if [ -n "$CACHE" ]; then TIMESTAMP=$(echo "$CACHE" | jq -r ".timestamp // 0"); CURRENT=$(date +%s); AGE=$((CURRENT - TIMESTAMP)); if [ $AGE -lt ~w ]; then echo "$CACHE" | jq -c ".languages // []"; fi; fi',
+        [QCacheFile, TTL]),
     setup_call_cleanup(
         process_create(path(sh), ['-c', Cmd], [stdout(pipe(Out))]),
         read_string(Out, _, Output),
@@ -682,11 +704,14 @@ write_languages_cache(LanguagesJson) :-
     languages_cache_file(CacheFile),
     getenv('HOME', Home),
     atomic_list_concat([Home, '/.unsandbox'], CacheDir),
-    format(atom(MkdirCmd), 'mkdir -p "~w"', [CacheDir]),
+    sh_quote(CacheDir, QCacheDir),
+    sh_quote(LanguagesJson, QLanguagesJson),
+    sh_quote(CacheFile, QCacheFile),
+    format(atom(MkdirCmd), 'mkdir -p ~w', [QCacheDir]),
     shell(MkdirCmd, 0),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); echo \'{"languages":~w,"timestamp":\'$TIMESTAMP\'}\'> "~w"',
-        [LanguagesJson, CacheFile]),
+        'printf \'{"languages":%s,"timestamp":%s}\\n\' ~w "$(date +%s)" > ~w',
+        [QLanguagesJson, QCacheFile]),
     shell(Cmd, 0).
 
 % Languages command with caching
@@ -698,21 +723,21 @@ languages_command(JsonOutput) :-
         (   JsonOutput = true
         ->  format('~w~n', [CachedLangs])
         ;   % Parse and print one per line
-            format(atom(Cmd), 'echo \'~w\' | jq -r ".[]"', [CachedLangs]),
+            sh_quote(CachedLangs, QCachedLangs),
+            format(atom(Cmd), 'printf \'%s\\n\' ~w | jq -r ".[]"', [QCachedLangs]),
             shell(Cmd, 0)
         )
     ;   % No valid cache, fetch from API
-        get_public_key(PublicKey),
         get_secret_key(SecretKey),
         (   JsonOutput = true
         ->  % Output as JSON array and cache
             format(atom(Cmd),
-                'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/languages:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET $UN_API/languages -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); LANGS=$(echo "$RESP" | jq -c ".languages // []"); echo "$LANGS"; CACHE_DIR="$HOME/.unsandbox"; mkdir -p "$CACHE_DIR"; echo "{\\\"languages\\\":$LANGS,\\\"timestamp\\\":$(date +%s)}" > "$CACHE_DIR/languages.json"',
-                [PublicKey])
+                'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/languages:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET "$UN_API/languages" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); LANGS=$(echo "$RESP" | jq -c ".languages // []"); echo "$LANGS"; CACHE_DIR="$HOME/.unsandbox"; mkdir -p "$CACHE_DIR"; echo "{\\\"languages\\\":$LANGS,\\\"timestamp\\\":$(date +%s)}" > "$CACHE_DIR/languages.json"',
+                [])
         ;   % Output one language per line and cache
             format(atom(Cmd),
-                'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/languages:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET $UN_API/languages -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); LANGS=$(echo "$RESP" | jq -c ".languages // []"); echo "$RESP" | jq -r ".languages[]"; CACHE_DIR="$HOME/.unsandbox"; mkdir -p "$CACHE_DIR"; echo "{\\\"languages\\\":$LANGS,\\\"timestamp\\\":$(date +%s)}" > "$CACHE_DIR/languages.json"',
-                [PublicKey])
+                'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/languages:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X GET "$UN_API/languages" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); LANGS=$(echo "$RESP" | jq -c ".languages // []"); echo "$RESP" | jq -r ".languages[]"; CACHE_DIR="$HOME/.unsandbox"; mkdir -p "$CACHE_DIR"; echo "{\\\"languages\\\":$LANGS,\\\"timestamp\\\":$(date +%s)}" > "$CACHE_DIR/languages.json"',
+                [])
         ),
         signed_shell(SecretKey, Cmd, 0)
     ).
@@ -728,102 +753,82 @@ handle_key(_) :- validate_key(false).
 
 % Image list
 image_list :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET $UN_API/images -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
-        [PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image info
 image_info(ImageId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/~w:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET $UN_API/images/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
-        [ImageId, ImageId, PublicKey]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" | jq .',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image delete
 image_delete(ImageId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/images/~w:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE $UN_API/images/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/images/~w:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE $UN_API/images/~w -H "Authorization: Bearer ~w" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage deleted: ~w\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage deleted: ~w\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
-        [ImageId, ImageId, PublicKey, ImageId, ImageId, PublicKey, ImageId, ImageId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/images/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image lock
 image_lock(ImageId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/~w/lock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/images/~w/lock -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mImage locked: ~w\\x1b[0m"',
-        [ImageId, ImageId, PublicKey, ImageId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/lock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/lock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" >/dev/null && echo -e "\\x1b[32mImage locked: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image unlock
 image_unlock(ImageId) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/~w/unlock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X POST $UN_API/images/~w/unlock -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:POST:/images/~w/unlock:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X POST $UN_API/images/~w/unlock -H "Authorization: Bearer ~w" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage unlocked: ~w\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage unlocked: ~w\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
-        [ImageId, ImageId, PublicKey, ImageId, ImageId, PublicKey, ImageId, ImageId]),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/unlock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:POST:/images/$UN_ID/unlock:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image publish
 image_publish(SourceId, SourceType, Name) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    (   Name \= ''
-    ->  format(atom(NameJson), ',\\\"name\\\":\\\"~w\\\"', [Name])
-    ;   NameJson = ''
-    ),
+    un_env(['UN_SRC_ID'=SourceId, 'UN_SRC_TYPE'=SourceType, 'UN_NAME'=Name]),
     format(atom(Cmd),
-        'BODY="{\\\"source_type\\\":\\\"~w\\\",\\\"source_id\\\":\\\"~w\\\"~w}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/publish:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/images/publish -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mImage published\\x1b[0m"',
-        [SourceType, SourceId, NameJson, PublicKey]),
+        'BODY=$(jq -cn \'{source_type: env.UN_SRC_TYPE, source_id: env.UN_SRC_ID} + (if env.UN_NAME != "" then {name: env.UN_NAME} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/publish:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/publish" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mImage published\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image visibility
 image_visibility(ImageId, Mode) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
+    un_env(['UN_ID'=ImageId, 'UN_MODE'=Mode]),
     format(atom(Cmd),
-        'BODY="{\\\"visibility\\\":\\\"~w\\\"}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/~w/visibility:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/images/~w/visibility -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mImage visibility set to ~w: ~w\\x1b[0m"',
-        [Mode, ImageId, ImageId, PublicKey, Mode, ImageId]),
+        'BODY=$(jq -cn \'{visibility: env.UN_MODE}\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/visibility:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/visibility" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" >/dev/null && echo -e "\\x1b[32mImage visibility set to $UN_MODE: $UN_ID\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image spawn
 image_spawn(ImageId, Name, Ports) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    (   Name \= ''
-    ->  format(atom(NameJson), '\\\"name\\\":\\\"~w\\\"', [Name])
-    ;   NameJson = ''
-    ),
-    (   Ports \= ''
-    ->  (   Name \= ''
-        ->  format(atom(PortsJson), ',\\\"ports\\\":[~w]', [Ports])
-        ;   format(atom(PortsJson), '\\\"ports\\\":[~w]', [Ports])
-        )
-    ;   PortsJson = ''
-    ),
+    un_env(['UN_ID'=ImageId, 'UN_NAME'=Name, 'UN_PORTS'=Ports]),
     format(atom(Cmd),
-        'BODY="{~w~w}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/~w/spawn:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/images/~w/spawn -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mService spawned from image\\x1b[0m"',
-        [NameJson, PortsJson, ImageId, ImageId, PublicKey]),
+        'BODY=$(jq -cn \'(if env.UN_NAME != "" then {name: env.UN_NAME} else {} end) + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/spawn:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/spawn" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mService spawned from image\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image clone
 image_clone(ImageId, Name) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    (   Name \= ''
-    ->  format(atom(NameJson), '\\\"name\\\":\\\"~w\\\"', [Name])
-    ;   NameJson = ''
-    ),
+    un_env(['UN_ID'=ImageId, 'UN_NAME'=Name]),
     format(atom(Cmd),
-        'BODY="{~w}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/~w/clone:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/images/~w/clone -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mImage cloned\\x1b[0m"',
-        [NameJson, ImageId, ImageId, PublicKey]),
+        'BODY=$(jq -cn \'if env.UN_NAME != "" then {name: env.UN_NAME} else {} end\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/clone:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/clone" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" | jq . && echo -e "\\x1b[32mImage cloned\\x1b[0m"',
+        []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Handle image subcommand
@@ -1018,35 +1023,15 @@ execute_service_action(_, _).
 
 % Service create with auto-vault
 service_create_with_vault(Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    % Build JSON payload
-    (   Ports \= ''
-    ->  format(atom(PortsJson), ',\\\"ports\\\":[~w]', [Ports])
-    ;   PortsJson = ''
-    ),
-    (   Bootstrap \= ''
-    ->  format(atom(BootstrapJson), ',\\\"bootstrap\\\":\\\"~w\\\"', [Bootstrap])
-    ;   BootstrapJson = ''
-    ),
-    (   BootstrapFile \= ''
-    ->  (   exists_file(BootstrapFile)
-        ->  read_file_content(BootstrapFile, BootstrapContent),
-            format(atom(BootstrapContentJson), ',\\\"bootstrap_content\\\":\\\"~w\\\"', [BootstrapContent])
-        ;   format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
-            halt(1)
-        )
-    ;   BootstrapContentJson = ''
-    ),
-    (   ServiceType \= ''
-    ->  format(atom(ServiceTypeJson), ',\\\"service_type\\\":\\\"~w\\\"', [ServiceType])
-    ;   ServiceTypeJson = ''
-    ),
+    service_body_env(Name, Ports, Bootstrap, BootstrapFile, ServiceType),
+    service_body_cmd(BodyCmd),
+    un_env(['UN_ENVS'=Envs, 'UN_ENV_FILE'=EnvFile]),
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w if [ -n "$INPUT_FILES" ]; then INPUT_FILES_JSON=",\\\"input_files\\\":[$INPUT_FILES]"; else INPUT_FILES_JSON=""; fi; BODY="{\\\"name\\\":\\\"~w\\\"~w~w~w~w$INPUT_FILES_JSON${UN_OS:+,\\\"os\\\":\\\"$UN_OS\\\"}}"; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST $UN_API/services -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); if [ -n "$SVC_ID" ]; then echo -e "\\x1b[32m$SVC_ID created\\x1b[0m"; ENV_CONTENT=""; ENV_LINES="~w"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="~w"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -n "$ENV_CONTENT" ]; then TS2=$(date +%s); SIG2=$(hmac "$UN_SK" "$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"); curl -s -X PUT "$UN_API/services/$SVC_ID/env" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "Content-Type: text/plain" --data-binary "$ENV_CONTENT" >/dev/null && echo -e "\\x1b[32mVault configured\\x1b[0m"; fi; else echo "$RESP" | jq .; fi',
-        [FileArgs, Name, PortsJson, BootstrapJson, BootstrapContentJson, ServiceTypeJson, PublicKey, Envs, EnvFile, PublicKey]),
+        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w ~w TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services" -H "Content-Type: application/json" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY"); SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); if [ -n "$SVC_ID" ]; then echo -e "\\x1b[32m$SVC_ID created\\x1b[0m"; ENV_CONTENT=""; ENV_LINES="$UN_ENVS"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="$UN_ENV_FILE"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -n "$ENV_CONTENT" ]; then TS2=$(date +%s); SIG2=$(hmac "$UN_SK" "$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"); curl -s -X PUT "$UN_API/services/$SVC_ID/env" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "Content-Type: text/plain" --data-binary "$ENV_CONTENT" >/dev/null && echo -e "\\x1b[32mVault configured\\x1b[0m"; fi; else echo "$RESP" | jq .; fi',
+        [FileArgs, BodyCmd]),
     signed_shell(SecretKey, Cmd, 0).
 
 % Global --os OS / --os=OS (linux | freebsd, case-insensitive). Strips our
@@ -1104,6 +1089,10 @@ main(Argv) :-
         write(user_error, '       un.pro key [options]\n'),
         write(user_error, '       un.pro key --buy-credit (buy credit)\n'),
         write(user_error, '       un.pro key --rotate [--otp CODE]\n'),
+        write(user_error, '       un.pro paas logs [options]\n'),
+        write(user_error, '\n'),
+        write(user_error, 'Commands:\n'),
+        write(user_error, '  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)\n'),
         write(user_error, '\n'),
         write(user_error, 'Global options:\n'),
         write(user_error, '  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n'),
@@ -1150,6 +1139,8 @@ main(Argv) :-
     ->  handle_languages(Rest)
     ;   ActualArgv = ['key'|Rest]
     ->  handle_key(Rest)
+    ;   ActualArgv = ['paas'|Rest]
+    ->  handle_paas(Rest)
     ;   ActualArgv = ['-s', Language, Code|_]
     ->  execute_inline(Language, Code)
     ;   ActualArgv = ['--shell', Language, Code|_]
@@ -1161,45 +1152,257 @@ main(Argv) :-
     ).
 
 % =============================================================================
+% paas logs: platform logs from our portal (partner keys with log access).
+% GET {UNSANDBOX_PORTAL_URL}/logs/{all|api|portal|pool/NODE}[/stream]; our
+% HMAC signs "ts:GET:path:" (path only, no query). Every option reaches bash
+% as a UN_* environment variable, never as script text.
+% =============================================================================
+
+paas_usage :-
+    write(user_error, 'Usage: un.pro paas <command> [options]\n\n'),
+    write(user_error, 'Commands:\n'),
+    write(user_error, '  logs    Fetch or stream production logs\n\n'),
+    write(user_error, 'Run \'un.pro paas <command> -h\' for help on a specific command.\n').
+
+paas_logs_help :-
+    forall(member(Line, [
+        'Usage: un.pro paas logs [options]',
+        '',
+        'Fetch or stream PaaS production logs.',
+        '',
+        'Sources:',
+        '  --all              All sources (default)',
+        '  --api              API server logs',
+        '  --portal           Portal server logs',
+        '  --pool NODE        Pool node logs (e.g., cammy, ai)',
+        '  --source SOURCE    Source string (api, portal, pool/cammy, all)',
+        '',
+        'Options:',
+        '  --lines N, -n N    Number of lines (default: 100, max: 10000)',
+        '  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)',
+        '  --grep PATTERN     Filter log lines by pattern',
+        '  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit',
+        '  --follow, -f       Follow logs in real-time (Ctrl+C to stop)',
+        '  --json             Output raw JSON response',
+        '  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)',
+        '  -p KEY             Public key',
+        '  -k KEY             Secret key',
+        '  -h                 Show this help',
+        '',
+        'Requires a partner API key with log access enabled.'
+    ]), format(user_error, '~w~n', [Line])).
+
+handle_paas([]) :- !,
+    paas_usage,
+    halt(1).
+handle_paas(['logs'|Args]) :- !,
+    paas_logs(Args).
+handle_paas([Cmd|_]) :-
+    format(user_error, 'Error: Unknown paas command \'~w\'~n', [Cmd]),
+    write(user_error, 'Run \'un.pro paas\' for available commands.\n'),
+    halt(1).
+
+% Options taking a value, and switches; later flags win (newest first in Opts)
+paas_value_flag('-p', pk).
+paas_value_flag('-k', sk).
+paas_value_flag('--source', src).
+paas_value_flag('--pool', pool).
+paas_value_flag('--lines', lines).
+paas_value_flag('-n', lines).
+paas_value_flag('--since', since).
+paas_value_flag('--grep', grep).
+paas_value_flag('--level', level).
+paas_value_flag('-l', level).
+paas_value_flag('--cursor-file', cursor).
+
+paas_switch('--all', src=all).
+paas_switch('--api', src=api).
+paas_switch('--portal', src=portal).
+paas_switch('--follow', follow='1').
+paas_switch('-f', follow='1').
+paas_switch('--json', json='1').
+paas_switch('-h', help='1').
+paas_switch('--help', help='1').
+
+paas_logs_args([], Opts, Opts).
+paas_logs_args([Flag, Value|Rest], Acc, Opts) :-
+    paas_value_flag(Flag, Key), !,
+    (   Key == pool
+    ->  atom_concat('pool/', Value, Src), Opt = (src=Src)
+    ;   Opt = (Key=Value)
+    ),
+    paas_logs_args(Rest, [Opt|Acc], Opts).
+paas_logs_args([Flag|Rest], Acc, Opts) :-
+    paas_switch(Flag, Opt), !,
+    paas_logs_args(Rest, [Opt|Acc], Opts).
+paas_logs_args([Arg|Rest], Acc, Opts) :-
+    % a bare word is our source (paas logs api); unknown flags are ignored
+    (   sub_atom(Arg, 0, 1, _, '-')
+    ->  Acc1 = Acc
+    ;   Acc1 = [src=Arg|Acc]
+    ),
+    paas_logs_args(Rest, Acc1, Opts).
+
+paas_opt(Key, Opts, Default, Value) :-
+    (   memberchk(Key=V0, Opts) -> Value = V0 ; Value = Default ).
+
+paas_logs(Args) :-
+    paas_logs_args(Args, [], Opts),
+    (   memberchk(help=_, Opts)
+    ->  paas_logs_help,
+        halt(0)
+    ;   true
+    ),
+    (   memberchk(pk=PublicKey, Opts) -> true ; get_public_key(PublicKey) ),
+    (   memberchk(sk=SecretKey, Opts) -> true ; get_secret_key(SecretKey) ),
+    (   SecretKey == ''
+    ->  write(user_error, 'Error: API credentials required (UNSANDBOX_SECRET_KEY, -k KEY, or ~/.unsandbox/accounts.csv)\n'),
+        halt(1)
+    ;   true
+    ),
+    paas_opt(src, Opts, all, Src),
+    paas_opt(lines, Opts, '100', Lines),
+    paas_opt(since, Opts, '', Since),
+    paas_opt(grep, Opts, '', Grep),
+    paas_opt(level, Opts, '', Level),
+    paas_opt(json, Opts, '0', Json),
+    paas_opt(follow, Opts, '0', Follow),
+    paas_opt(cursor, Opts, '', Cursor),
+    un_env(['UN_PK'=PublicKey, 'UN_SK'=SecretKey, 'UN_SRC'=Src, 'UN_LINES'=Lines,
+            'UN_SINCE'=Since, 'UN_GREP'=Grep, 'UN_LEVEL'=Level, 'UN_JSON'=Json,
+            'UN_FOLLOW'=Follow, 'UN_CURSOR'=Cursor]),
+    hmac_prelude(Prelude),
+    paas_logs_script(Body),
+    atomic_list_concat([Prelude, 'un_sign() { hmac "$UN_SK" "$1"; }', Body], '\n', Script),
+    process_create(path(bash), ['-c', Script],
+                   [stdin(std), stdout(std), stderr(std), process(Pid)]),
+    process_wait(Pid, Status),
+    (   Status = exit(Code) -> halt(Code) ; halt(1) ).
+
+% Batch: one signed GET (30s connect, 120s total), cursor written atomically
+% (0600, temp + rename, symlinks refused) after a 200. Follow: SSE with a
+% fresh signature per connection, 120s idle detection (no overall max-time),
+% reconnect backoff 2s doubling to 30s, since / since_id resume.
+paas_logs_script(Script) :-
+    atomic_list_concat([
+    'PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while [ "${PB%/}" != "$PB" ]; do PB=${PB%/}; done',
+    'DASH=$(printf \'\\342\\200\\224\'); UN_SRC=${UN_SRC:-all}',
+    'case $UN_SRC in',
+    '  all|api|portal) ;;',
+    '  pool/*) N=${UN_SRC#pool/}; case $N in \'\'|.|..|*[!A-Za-z0-9._-]*) echo "Error: Invalid log source: $UN_SRC" >&2; exit 1 ;; esac ;;',
+    '  *) echo "Error: Invalid log source: $UN_SRC" >&2; exit 1 ;;',
+    'esac',
+    'N=0; if [[ $UN_LINES =~ ^[[:space:]]*(-?)([0-9]{1,9}) ]]; then N=$((10#${BASH_REMATCH[2]})); [ -n "${BASH_REMATCH[1]}" ] && N=$((-N)); fi',
+    '[ -z "$UN_LINES" ] && N=100; [ "$N" -lt 1 ] && N=1; [ "$N" -gt 10000 ] && N=10000; UN_LINES=$N',
+    'CUR=${UN_CURSOR:-$HOME/.unsandbox/paas_log_cursor}',
+    'if [ -z "$UN_SINCE" ]; then UN_SINCE=5m; T0=$(head -n1 "$CUR" 2>/dev/null)',
+    '  case $T0 in \'\'|*[!0-9]*) ;; *) if [ "${#T0}" -le 12 ] && [ "$T0" -gt 0 ]; then A=$(( $(date +%s) - T0 )); [ "$A" -lt 5 ] && A=5; UN_SINCE=${A}s; fi ;; esac',
+    'fi',
+    'ue() { local LC_ALL=C s=$1 o= c i; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case $c in [a-zA-Z0-9.~_-]) o+=$c ;; *) printf -v c \'%%%02X\' "\'$c"; o+=$c ;; esac; done; printf %s "$o"; }',
+    'qa() { [ -n "$2" ] && Q="$Q${Q:+&}$1=$(ue "$2")"; return 0; }',
+    'wcur() { local d t; d=$(dirname "$CUR"); [ -z "$UN_CURSOR" ] && { mkdir -p "$d" && chmod 700 "$d"; } 2>/dev/null',
+    '  [ -L "$CUR" ] && return 0; t=$(mktemp "$d/.paas_log_cursor.XXXXXX" 2>/dev/null) || return 0',
+    '  { chmod 600 "$t" && date +%s > "$t" && mv -f "$t" "$CUR"; } 2>/dev/null || rm -f "$t"; return 0; }',
+    'st() { awk \'substr($1,1,5)=="HTTP/"{c=$2} END{print c+0}\' "$1" 2>/dev/null; }',
+    'credit() { jq -e \'(.error // "") as $e | (["credit_required","out_of_credit","payment_required","insufficient_credit"] | index([$e])) or ((.buy_credit_url // (.fund | objects | .card_url) // .topup_url // "") | tostring | length > 0)\' "$1" >/dev/null 2>&1; }',
+    'herr() { local e m ra; e=$(jq -r \'.error // empty\' "$2" 2>/dev/null); m=$(jq -r \'.message // .error // empty\' "$2" 2>/dev/null)',
+    '  case $1 in',
+    '    401) echo "Error: HTTP 401 $DASH authentication failed${m:+ ($m)}" >&2 ;;',
+    '    402) echo "Error: HTTP 402 $DASH payment required${m:+: $m}" >&2; echo "Visit $PB/buy-credit to add credit" >&2 ;;',
+    '    403) if credit "$2"; then echo "Error: HTTP 403 $DASH ${m:-credit required}" >&2; echo "Visit $PB/buy-credit to add credit" >&2',
+    '         else echo "Error: HTTP 403 $DASH forbidden (log access not enabled for this key)" >&2; fi ;;',
+    '    429) ra=$(awk \'tolower($1)=="retry-after:"{v=$2} END{print v}\' "$3" 2>/dev/null | tr -dc 0-9)',
+    '         echo "Error: HTTP 429 $DASH rate limited, retry later${ra:+ (Retry-After: ${ra}s)}" >&2 ;;',
+    '    0) echo "Error: Network error fetching logs" >&2 ;;',
+    '    *) echo "Error: HTTP $1${e:+ $DASH $e}" >&2 ;;',
+    '  esac; }',
+    'fmt() { jq -r \'if type == "object" then (if .source != null then ((.source | tostring) as $s | $s + ((" " * (12 - ($s | length))) // "") + " " + (.line // "" | tostring)) else (.line // "" | tostring) end) elif type == "string" then . else tostring end\'; }',
+    'pg() { local p=$1 q=$2 o=$3 h=$4 ts sig; shift 4; ts=$(date +%s); sig=$(un_sign "$ts:GET:$p:")',
+    '  command curl -s --connect-timeout 30 "$@" -D "$h" -o "$o" "$PB$p${q:+?$q}" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $ts" -H "X-Signature: $sig"; }',
+    'TD=$(umask 077; mktemp -d) || exit 1; trap \'rm -rf "$TD"\' EXIT',
+    'if [ "$UN_FOLLOW" != 1 ]; then',
+    '  Q=; qa lines "$UN_LINES"; qa since "$UN_SINCE"; qa grep "$UN_GREP"; qa level "$UN_LEVEL"',
+    '  pg "/logs/$UN_SRC" "$Q" "$TD/b" "$TD/h" --max-time 120 || { echo "Error: Network error fetching logs" >&2; exit 1; }',
+    '  C=$(st "$TD/h"); [ "$C" = 200 ] || { herr "$C" "$TD/b" "$TD/h"; exit 1; }',
+    '  wcur',
+    '  if [ "$UN_JSON" = 1 ]; then cat "$TD/b"; echo; exit 0; fi',
+    '  jq -e \'.lines | type == "array"\' "$TD/b" >/dev/null 2>&1 || { echo "Error: Invalid response format" >&2; exit 1; }',
+    '  jq -c \'.lines[]\' "$TD/b" | fmt; exit 0',
+    'fi',
+    'echo "Streaming $UN_SRC logs... (Ctrl+C to stop)" >&2',
+    'trap \'rm -rf "$TD"; wcur; echo >&2; echo "Stream stopped." >&2; exit 0\' INT TERM',
+    'DL=2; LR=0; SID=; RC=0',
+    'while :; do',
+    '  Q=; qa grep "$UN_GREP"; qa level "$UN_LEVEL"',
+    '  if [ "$RC" = 1 ] && [ "$LR" -gt 0 ]; then G=$(( $(date +%s) - LR + 5 )); [ "$G" -lt 10 ] && G=10; qa since "${G}s"; fi',
+    '  [ "$RC" = 1 ] && qa since_id "$SID"',
+    '  : > "$TD/h"; : > "$TD/b"; rm -f "$TD/l" "$TD/i"; T0=$(date +%s)',
+    '  pg "/logs/$UN_SRC/stream" "$Q" - "$TD/h" -N --http1.1 -y 120 -Y 1 -H "Accept: text/event-stream" ${SID:+-H "Last-Event-ID: $SID"} | while IFS= read -r L; do',
+    '    L=${L%$\'\\r\'}',
+    '    case $L in',
+    '      id:*) L=${L#id:}; printf %s "${L# }" | tr -cd \'A-Za-z0-9._:-\' > "$TD/i"; continue ;;',
+    '      data:*) D=${L#data:}; D=${D# } ;;',
+    '      "{"*) printf \'%s\\n\' "$L" > "$TD/b"; continue ;;',
+    '      *) continue ;;',
+    '    esac',
+    '    [ "$D" = :keepalive ] && continue',
+    '    date +%s > "$TD/l"',
+    '    if printf %s "$D" | jq -e \'type == "object"\' >/dev/null 2>&1; then printf %s "$D" | jq -c \'select(has("line"))\' | fmt',
+    '    else printf \'%s\\n\' "$D"; fi',
+    '  done',
+    '  [ -s "$TD/l" ] && LR=$(cat "$TD/l"); [ -s "$TD/i" ] && SID=$(cat "$TD/i")',
+    '  C=$(st "$TD/h"); [ $(( $(date +%s) - T0 )) -gt 30 ] && DL=2',
+    '  case $C in',
+    '    0|200|429|5??) ;;',
+    '    401) echo "Error: HTTP 401 (auth failed)" >&2; exit 1 ;;',
+    '    403) if [ -s "$TD/b" ] && credit "$TD/b"; then herr 403 "$TD/b" "$TD/h"; else echo "Error: HTTP 403 (auth failed)" >&2; fi; exit 1 ;;',
+    '    *) herr "$C" "$TD/b" "$TD/h"; exit 1 ;;',
+    '  esac',
+    '  sleep "$DL"; DL=$((DL * 2)); [ "$DL" -gt 30 ] && DL=30; RC=1',
+    'done'
+    ], '\n', Script).
+
+% =============================================================================
 % Snapshot handlers
 % =============================================================================
 
 handle_snapshot(Args) :-
-    get_public_key(PublicKey),
     get_secret_key(SecretKey),
-    handle_snapshot_cmd(Args, PublicKey, SecretKey).
+    handle_snapshot_cmd(Args, SecretKey).
 
-handle_snapshot_cmd(['--list'|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--list'|_], SecretKey) :- !,
     atomic_list_concat([
         'TS=$(date +%s); ',
         'SIG=$(hmac "$UN_SK" "$TS:GET:/snapshots:"); ',
         'curl -s -X GET "$UN_API/snapshots" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" | jq .'
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['-l'|_], PublicKey, SecretKey) :- !,
-    handle_snapshot_cmd(['--list'], PublicKey, SecretKey).
+handle_snapshot_cmd(['-l'|_], SecretKey) :- !,
+    handle_snapshot_cmd(['--list'], SecretKey).
 
-handle_snapshot_cmd(['--info', Id|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--info', Id|_], SecretKey) :- !,
+    setenv('UN_ID', Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
-        'SIG=$(hmac "$UN_SK" "$TS:GET:/snapshots/', Id, ':"); ',
-        'curl -s -X GET "$UN_API/snapshots/', Id, '" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        'SIG=$(hmac "$UN_SK" "$TS:GET:/snapshots/$UN_ID:"); ',
+        'curl -s -X GET "$UN_API/snapshots/$UN_ID" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" | jq .'
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['--delete', Id|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--delete', Id|_], SecretKey) :- !,
+    setenv('UN_ID', Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
-        'SIG=$(hmac "$UN_SK" "$TS:DELETE:/snapshots/', Id, ':"); ',
-        'RESP=$(curl -s -w "\\n%{http_code}" -X DELETE "$UN_API/snapshots/', Id, '" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        'SIG=$(hmac "$UN_SK" "$TS:DELETE:/snapshots/$UN_ID:"); ',
+        'RESP=$(curl -s -w "\\n%{http_code}" -X DELETE "$UN_API/snapshots/$UN_ID" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG"); ',
         'HTTP_CODE=$(echo "$RESP" | tail -1); ',
@@ -1208,9 +1411,9 @@ handle_snapshot_cmd(['--delete', Id|_], PublicKey, SecretKey) :- !,
         'OTP=$(echo "$BODY" | jq -r ".otp // empty"); ',
         'if [ -n "$OTP" ]; then ',
         'TS2=$(date +%s); ',
-        'SIG2=$(hmac "$UN_SK" "$TS2:DELETE:/snapshots/', Id, ':"); ',
-        'curl -s -X DELETE "$UN_API/snapshots/', Id, '" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        'SIG2=$(hmac "$UN_SK" "$TS2:DELETE:/snapshots/$UN_ID:"); ',
+        'curl -s -X DELETE "$UN_API/snapshots/$UN_ID" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS2" ',
         '-H "X-Signature: $SIG2" ',
         '-H "X-Sudo-OTP: $OTP" | jq .; ',
@@ -1219,26 +1422,28 @@ handle_snapshot_cmd(['--delete', Id|_], PublicKey, SecretKey) :- !,
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['--lock', Id|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--lock', Id|_], SecretKey) :- !,
+    setenv('UN_ID', Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
-        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/', Id, '/lock:"); ',
-        'curl -s -X POST "$UN_API/snapshots/', Id, '/lock" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/$UN_ID/lock:"); ',
+        'curl -s -X POST "$UN_API/snapshots/$UN_ID/lock" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" | jq . && ',
         'echo -e "\\x1b[32mSnapshot locked\\x1b[0m"'
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['--unlock', Id|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--unlock', Id|_], SecretKey) :- !,
+    setenv('UN_ID', Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'BODY="{}"; ',
-        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/', Id, '/unlock:$BODY"); ',
-        'RESP=$(curl -s -w "\\n%{http_code}" -X POST "$UN_API/snapshots/', Id, '/unlock" ',
+        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/$UN_ID/unlock:$BODY"); ',
+        'RESP=$(curl -s -w "\\n%{http_code}" -X POST "$UN_API/snapshots/$UN_ID/unlock" ',
         '-H "Content-Type: application/json" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" ',
         '-d "$BODY"); ',
@@ -1248,10 +1453,10 @@ handle_snapshot_cmd(['--unlock', Id|_], PublicKey, SecretKey) :- !,
         'OTP=$(echo "$BODY_RESP" | jq -r ".otp // empty"); ',
         'if [ -n "$OTP" ]; then ',
         'TS2=$(date +%s); ',
-        'SIG2=$(hmac "$UN_SK" "$TS2:POST:/snapshots/', Id, '/unlock:$BODY"); ',
-        'curl -s -X POST "$UN_API/snapshots/', Id, '/unlock" ',
+        'SIG2=$(hmac "$UN_SK" "$TS2:POST:/snapshots/$UN_ID/unlock:$BODY"); ',
+        'curl -s -X POST "$UN_API/snapshots/$UN_ID/unlock" ',
         '-H "Content-Type: application/json" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS2" ',
         '-H "X-Signature: $SIG2" ',
         '-H "X-Sudo-OTP: $OTP" ',
@@ -1261,14 +1466,15 @@ handle_snapshot_cmd(['--unlock', Id|_], PublicKey, SecretKey) :- !,
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['--restore', Id|_], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--restore', Id|_], SecretKey) :- !,
+    setenv('UN_ID', Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'BODY="{}"; ',
-        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/', Id, '/restore:$BODY"); ',
-        'curl -s -X POST "$UN_API/snapshots/', Id, '/restore" ',
+        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/$UN_ID/restore:$BODY"); ',
+        'curl -s -X POST "$UN_API/snapshots/$UN_ID/restore" ',
         '-H "Content-Type: application/json" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" ',
         '-d "$BODY" | jq . && ',
@@ -1276,21 +1482,23 @@ handle_snapshot_cmd(['--restore', Id|_], PublicKey, SecretKey) :- !,
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(['--clone', Id|Rest], PublicKey, SecretKey) :- !,
+handle_snapshot_cmd(['--clone', Id|Rest], SecretKey) :- !,
+    setenv('UN_ID', Id),
     parse_snapshot_clone_args(Rest, Type, Name, Ports, Shell),
     (   Type = ''
     ->  write(user_error, '\x1b[31mError: --type required for --clone (session or service)\x1b[0m\n'),
         halt(1)
     ;   true
     ),
-    build_snapshot_clone_body(Type, Name, Ports, Shell, Body),
+    un_env(['UN_CTYPE'=Type, 'UN_NAME'=Name, 'UN_PORTS'=Ports, 'UN_SHELL'=Shell]),
+    snapshot_clone_body_cmd(BodyCmd),
     atomic_list_concat([
         'TS=$(date +%s); ',
-        'BODY=''', Body, '''; ',
-        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/', Id, '/clone:$BODY"); ',
-        'curl -s -X POST "$UN_API/snapshots/', Id, '/clone" ',
+        BodyCmd, ' ',
+        'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/$UN_ID/clone:$BODY"); ',
+        'curl -s -X POST "$UN_API/snapshots/$UN_ID/clone" ',
         '-H "Content-Type: application/json" ',
-        '-H "Authorization: Bearer ', PublicKey, '" ',
+        '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS" ',
         '-H "X-Signature: $SIG" ',
         '-d "$BODY" | jq . && ',
@@ -1298,7 +1506,7 @@ handle_snapshot_cmd(['--clone', Id|Rest], PublicKey, SecretKey) :- !,
     ], Cmd),
     signed_shell(SecretKey, Cmd).
 
-handle_snapshot_cmd(_, _, _) :-
+handle_snapshot_cmd(_, _) :-
     write(user_error, '\x1b[31mError: Use --list, --info, --delete, --lock, --unlock, --restore, or --clone\x1b[0m\n'),
     halt(1).
 
@@ -1314,18 +1522,11 @@ parse_snapshot_clone_args(['--shell', Shell|Rest], Type, Name, Ports, Shell) :- 
 parse_snapshot_clone_args([_|Rest], Type, Name, Ports, Shell) :-
     parse_snapshot_clone_args(Rest, Type, Name, Ports, Shell).
 
-build_snapshot_clone_body(Type, Name, Ports, Shell, Body) :-
-    atomic_list_concat(['{"type":"', Type, '"'], Base),
-    (   Name \= ''
-    ->  atomic_list_concat([Base, ',"name":"', Name, '"'], Base2)
-    ;   Base2 = Base
-    ),
-    (   Ports \= ''
-    ->  atomic_list_concat([Base2, ',"ports":[', Ports, ']'], Base3)
-    ;   Base3 = Base2
-    ),
-    (   Shell \= ''
-    ->  atomic_list_concat([Base3, ',"shell":"', Shell, '"'], Base4)
-    ;   Base4 = Base3
-    ),
-    atomic_list_concat([Base4, '}'], Body).
+% Clone JSON from our UN_* environment variables (jq quotes every value)
+snapshot_clone_body_cmd(Cmd) :-
+    atomic_list_concat([
+    'BODY=$(jq -cn \'{type: env.UN_CTYPE}',
+    ' + (if env.UN_NAME != "" then {name: env.UN_NAME} else {} end)',
+    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)',
+    ' + (if env.UN_SHELL != "" then {shell: env.UN_SHELL} else {} end)\') || exit 1;'
+    ], Cmd).

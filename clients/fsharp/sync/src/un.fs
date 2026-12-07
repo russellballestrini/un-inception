@@ -1166,12 +1166,6 @@ let cmdKey (args: Args) =
 [<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
 extern int chmod(string path, uint32 mode)
 
-[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
-extern int rename(string oldpath, string newpath)
-
-[<System.Runtime.InteropServices.DllImport("libc")>]
-extern uint32 umask(uint32 mask)
-
 // The accounts.csv the CLI's credentials came from, or None (env vars / legacy key).
 // Mirrors getApiKeys' tiers.
 let credentialsCsvPath (args: Args) =
@@ -1195,17 +1189,39 @@ let credentialsCsvPath (args: Args) =
                 else match System.Int32.TryParse(envIdx) with | (true, n) -> n | _ -> 0
             findIn idx
 
-// Write a file created with mode 0600 (umask 077 during creation, then chmod).
+// True when path itself is a symlink (dangling ones included); never follows it.
+let isSymlink (path: string) =
+    let fi = FileInfo(path)
+    // LinkTarget is read with readlink: non-null for any symlink, even a dangling one
+    not (isNull fi.LinkTarget) || (fi.Exists && fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+
+// Write a private (0600) file atomically: refuse a symlinked target, create a
+// random temp name in our target's directory with CreateNew (O_EXCL) and
+// UnixCreateMode 0600, write + flush to disk, then move over our target.
+// Our temp is removed on any failure, so a crash never leaves a partial file.
 let writePrivateFile (path: string) (content: string) =
-    let oldMask = umask (Convert.ToUInt32("077", 8))
+    let full = Path.GetFullPath(path)
+    if isSymlink full then raise (IOException(sprintf "refusing to write through symlink: %s" full))
+    let tmp =
+        Path.Combine(Path.GetDirectoryName(full),
+                     sprintf ".%s.%s.tmp" (Path.GetFileName(full)) (Path.GetRandomFileName()))
     try
-        File.WriteAllText(path, content, UTF8Encoding(false))
-    finally
-        umask oldMask |> ignore
-    chmod(path, Convert.ToUInt32("600", 8)) |> ignore
+        let opts = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None)
+        if not (OperatingSystem.IsWindows()) then
+            opts.UnixCreateMode <- Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+        let writeTmp () =
+            use fs = new FileStream(tmp, opts)
+            let bytes = UTF8Encoding(false).GetBytes(content)
+            fs.Write(bytes, 0, bytes.Length)
+            fs.Flush(true)
+        writeTmp ()
+        File.Move(tmp, full, true)
+    with _ ->
+        (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
+        reraise ()
 
 // Replace the secret on the line whose first field is publicKey. Every other
-// line, field, comment and the order stay as they are. Temp file (0600) + rename.
+// line, field, comment and the order stay as they are. Atomic 0600 write (writePrivateFile).
 let rewriteAccountsCsv (path: string) (publicKey: string) (newSecret: string) =
     let lines = File.ReadAllText(path).Split('\n')
     let target =
@@ -1220,14 +1236,7 @@ let rewriteAccountsCsv (path: string) (publicKey: string) (newSecret: string) =
         let fields = lines.[j].Split(',')
         fields.[1] <- newSecret
         lines.[j] <- String.Join(",", fields)
-        let full = Path.GetFullPath(path)
-        let tmp =
-            Path.Combine(Path.GetDirectoryName(full),
-                         sprintf ".%s.%d.tmp" (Path.GetFileName(full)) (System.Diagnostics.Process.GetCurrentProcess().Id))
-        writePrivateFile tmp (String.Join("\n", lines))
-        if rename(tmp, full) <> 0 then
-            File.Delete(tmp)
-            raise (IOException(sprintf "rename failed for %s" full))
+        writePrivateFile path (String.Join("\n", lines))
         true
 
 // POST /keys/self/rotate-secret with body {}; returns (status, raw JSON body,
@@ -1308,12 +1317,371 @@ let cmdKeyRotate (args: Args) =
             eprintfn "Error: API returned no secret"
             exit 4
         | Some newSecret ->
-            match credentialsCsvPath args with
-            | Some csvPath when rewriteAccountsCsv csvPath publicKey newSecret ->
+            // Our secret is already rotated server-side: never lose it to a write error
+            let updated =
+                match credentialsCsvPath args with
+                | Some csvPath ->
+                    (try (if rewriteAccountsCsv csvPath publicKey newSecret then Some csvPath else None)
+                     with ex ->
+                        eprintfn "Warning: could not update %s: %s" csvPath ex.Message
+                        None)
+                | None -> None
+            match updated with
+            | Some csvPath ->
                 printfn "Secret rotated. Updated %s (public key %s)." csvPath publicKey
-            | _ ->
+            | None ->
                 printfn "New secret (shown once, store it now): %s" newSecret
                 printfn "Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret."
+
+// =============================================================================
+// un paas logs: portal GET /logs/{source}[/stream] (partner log access)
+// =============================================================================
+
+// Portal base for platform logs: UNSANDBOX_PORTAL_URL (default https://unsandbox.com)
+let logsPortalBase =
+    let fromEnv = Environment.GetEnvironmentVariable("UNSANDBOX_PORTAL_URL")
+    (if String.IsNullOrEmpty(fromEnv) then "https://unsandbox.com" else fromEnv).TrimEnd('/')
+
+// "/logs/{source}" (or ".../stream") for all, api, portal or pool/NODE, where NODE
+// is [A-Za-z0-9._-]+ and not "." / "..". Raises ArgumentException otherwise.
+let logsPath (source: string) (stream: bool) =
+    let raw = if String.IsNullOrEmpty(source) then "all" else source
+    let nodeChar (c: char) =
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '.' || c = '_' || c = '-'
+    let validNode (n: string) =
+        n.Length > 0 && n <> "." && n <> ".." && Seq.forall nodeChar n
+    let ok =
+        raw = "all" || raw = "api" || raw = "portal"
+        || (raw.StartsWith("pool/") && validNode (raw.Substring(5)))
+    if not ok then raise (ArgumentException(sprintf "Invalid log source: %s" source))
+    "/logs/" + raw + (if stream then "/stream" else "")
+
+// "?lines=..&since=..&grep=..&level=..&since_id=.." percent-encoded, empty values omitted.
+let paasLogsQuery (lines: int option) (since: string option) (grep: string option) (level: string option) (sinceId: string option) =
+    let parts = ResizeArray<string>()
+    lines |> Option.iter (fun n -> parts.Add(sprintf "lines=%d" n))
+    for (k, v) in [ ("since", since); ("grep", grep); ("level", level); ("since_id", sinceId) ] do
+        match v with
+        | Some text when text <> "" -> parts.Add(sprintf "%s=%s" k (Uri.EscapeDataString(text)))
+        | _ -> ()
+    if parts.Count = 0 then "" else "?" + String.Join("&", parts)
+
+// Redirects never followed (HMAC headers must not leak); 30s connect timeout.
+let makePortalClient (timeout: TimeSpan) =
+    let handler = new System.Net.Http.SocketsHttpHandler(AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(30.0))
+    new System.Net.Http.HttpClient(handler, Timeout = timeout)
+
+// Batch: 120s overall. Stream (SSE): no overall limit, idle guard in paasLogsStream.
+let portalBatchClient = lazy (makePortalClient (TimeSpan.FromSeconds(120.0)))
+let portalStreamClient = lazy (makePortalClient System.Threading.Timeout.InfiniteTimeSpan)
+
+// Signed GET on our portal; HMAC covers "{ts}:GET:{path}:" (path only, no query).
+let portalRequest (path: string) (query: string) (publicKey: string) (secretKey: string) (stream: bool) =
+    let request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, logsPortalBase + path + query)
+    let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+    use hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey))
+    let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(sprintf "%d:GET:%s:" timestamp path))
+    request.Headers.Add("Authorization", sprintf "Bearer %s" publicKey)
+    request.Headers.Add("X-Timestamp", timestamp.ToString())
+    request.Headers.Add("X-Signature", BitConverter.ToString(hash).Replace("-", "").ToLower())
+    if stream then request.Headers.Add("Accept", "text/event-stream")
+    request
+
+let retryAfterText (response: System.Net.Http.HttpResponseMessage) =
+    match response.Headers.RetryAfter with
+    | null -> ""
+    | ra when ra.Delta.HasValue -> string (int ra.Delta.Value.TotalSeconds)
+    | ra -> ra.ToString()
+
+// Signed batch GET; (status, body, Retry-After header) for any status.
+let portalGet (path: string) (query: string) (publicKey: string) (secretKey: string) =
+    use request = portalRequest path query publicKey secretKey false
+    use response = portalBatchClient.Force().Send(request)
+    use reader = new StreamReader(response.Content.ReadAsStream())
+    let body = reader.ReadToEnd()
+    (int response.StatusCode, body, retryAfterText response)
+
+/// Library: fetch platform logs (partner keys with log access) from
+/// GET {portal}/logs/{source}, source = all, api, portal or pool/NODE.
+/// Returns our raw JSON body ({"lines":[...]}); raises HttpException(status, body)
+/// on any non-200 and ArgumentException on an invalid source.
+let logsFetch (source: string) (lines: int) (since: string option) (grep: string option) (level: string option) (publicKey: string) (secretKey: string) =
+    let path = logsPath source false
+    let clamped = max 1 (min 10000 lines)
+    let window = match since with | Some w when w <> "" -> w | _ -> "5m"
+    let (status, body, _) = portalGet path (paasLogsQuery (Some clamped) (Some window) grep level None) publicKey secretKey
+    if status <> 200 then raise (HttpException(status, body))
+    body
+
+// 401 auth / 402 + credit-403 buy-credit hint / 403 log access / 429 retry / other HTTP N.
+let paasHttpError (status: int) (body: string) (retryAfter: string) =
+    let body = if isNull body then "" else body
+    if status = 401 then
+        eprintfn "Error: HTTP 401 — authentication failed (check your public/secret key)"
+    elif printCreditOrRateError status body retryAfter then
+        let hasUrl =
+            (jsonTopText body "buy_credit_url").IsSome || (jsonTopRaw body "fund").IsSome || (jsonTopText body "topup_url").IsSome
+        if status <> 429 && not hasUrl then
+            eprintfn "  Payment required: Visit %s/buy-credit (or: un key --buy 20 --coin CARD)" logsPortalBase
+    elif status = 403 then
+        eprintfn "Error: HTTP 403 — forbidden (log access not enabled for this key)"
+    else
+        match jsonTopText body "error" |> Option.orElse (jsonTopText body "message") with
+        | Some e -> eprintfn "Error: HTTP %d — %s" status e
+        | None -> eprintfn "Error: HTTP %d" status
+
+// Cursor shared with every other SDK: $HOME/.unsandbox/paas_log_cursor (or --cursor-file).
+let paasCursorPath (overridePath: string option) =
+    match overridePath with
+    | Some p when p <> "" -> Some p
+    | _ ->
+        let envHome = Environment.GetEnvironmentVariable("HOME")
+        let home = if String.IsNullOrEmpty(envHome) then Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) else envHome
+        if String.IsNullOrEmpty(home) then None else Some (Path.Combine(home, ".unsandbox", "paas_log_cursor"))
+
+let paasCursorRead (path: string option) =
+    try
+        match path with
+        | Some p when File.Exists(p) ->
+            (match Int64.TryParse(File.ReadAllText(p).Trim()) with
+             | true, ts when ts > 0L -> Some (sprintf "%ds" (max 5L (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts)))
+             | _ -> None)
+        | _ -> None
+    with _ -> None
+
+// Best effort: atomic 0600 write (symlinks refused); failures stay silent.
+let paasCursorWrite (path: string option) =
+    try
+        match path with
+        | Some p ->
+            let dir = Path.GetDirectoryName(Path.GetFullPath(p))
+            let ownDir =
+                match paasCursorPath None with
+                | Some d -> dir = Path.GetDirectoryName(Path.GetFullPath(d))
+                | None -> false
+            let created = not (Directory.Exists(dir))
+            if created then Directory.CreateDirectory(dir) |> ignore
+            // ~/.unsandbox (and any directory we create) stays 0700
+            if not (OperatingSystem.IsWindows()) && (created || ownDir) then
+                chmod(dir, Convert.ToUInt32("700", 8)) |> ignore
+            writePrivateFile p (sprintf "%d\n" (DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+        | None -> ()
+    with _ -> ()
+
+// String entries print as-is; {source,line} objects as "%-12s %s"; {line} alone as line.
+let paasPrintEntry (raw: string) =
+    let r = raw.Trim()
+    if r.StartsWith("{") then
+        let line = jsonTopRaw r "line" |> Option.map jsonUnquote |> Option.defaultValue ""
+        match jsonTopRaw r "source" with
+        | Some src when src <> "null" -> printfn "%-12s %s" (jsonUnquote src) line
+        | _ -> printfn "%s" line
+    elif r.StartsWith("\"") then printfn "%s" (jsonUnquote r)
+    elif r <> "" && r <> "null" then printfn "%s" r
+
+// One SSE data payload: JSON {source,line} like batch output, other JSON
+// objects skipped, non-JSON printed raw.
+let paasPrintEvent (payload: string) =
+    let p = payload.Trim()
+    if p.StartsWith("{") && p.EndsWith("}") then
+        if (jsonTopRaw p "line").IsSome then paasPrintEntry p
+    else printfn "%s" payload
+
+// SSE follow loop: fresh HMAC per connection, reconnect with since / since_id,
+// backoff 2s doubling to 30s (reset after a connection that lived > 30s).
+let paasLogsStream (source: string) (path: string) (grep: string option) (level: string option) (publicKey: string) (secretKey: string) (cursorPath: string option) =
+    eprintfn "Streaming %s logs... (Ctrl+C to stop)" source
+    Console.CancelKeyPress.Add(fun _ -> paasCursorWrite cursorPath)
+    let mutable delay = 2
+    let mutable lastRecv : DateTime option = None
+    let mutable lastId : string option = None
+    let mutable reconnect = false
+    let mutable result : int option = None
+    while result.IsNone do
+        let since =
+            match lastRecv with
+            | Some lr when reconnect -> Some (sprintf "%ds" (max 10 (int (DateTime.UtcNow - lr).TotalSeconds + 5)))
+            | _ -> None
+        let sinceId = if reconnect then lastId else None
+        let started = DateTime.UtcNow
+        let mutable status = 0
+        let mutable errBody = ""
+        let mutable retryAfter = ""
+        try
+            // Fresh HMAC headers each connection (timestamps expire)
+            use request = portalRequest path (paasLogsQuery None since grep level sinceId) publicKey secretKey true
+            match sinceId with
+            | Some id -> request.Headers.TryAddWithoutValidation("Last-Event-ID", id) |> ignore
+            | None -> ()
+            // 30s to response headers (TCP connect is capped by our handler's ConnectTimeout)
+            use headersCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30.0))
+            use response =
+                portalStreamClient.Force().Send(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, headersCts.Token)
+            headersCts.CancelAfter(System.Threading.Timeout.InfiniteTimeSpan)
+            status <- int response.StatusCode
+            if status = 200 then
+                use reader = new StreamReader(response.Content.ReadAsStream(), UTF8Encoding(false))
+                // Idle guard: 120s without a byte (keepalives included) drops our connection
+                use idle = new System.Threading.CancellationTokenSource()
+                let mutable fin = false
+                while not fin do
+                    idle.CancelAfter(TimeSpan.FromSeconds(120.0))
+                    let line = reader.ReadLineAsync(idle.Token).AsTask().GetAwaiter().GetResult()
+                    if isNull line then fin <- true
+                    elif line.StartsWith("id:") then
+                        let id = line.Substring(3).Trim()
+                        if id <> "" then lastId <- Some id
+                    elif line.StartsWith("data:") then
+                        let rawPayload = line.Substring(5)
+                        let payload = if rawPayload.StartsWith(" ") then rawPayload.Substring(1) else rawPayload
+                        if payload <> ":keepalive" then
+                            lastRecv <- Some DateTime.UtcNow
+                            paasPrintEvent payload
+                paasCursorWrite cursorPath
+            else
+                retryAfter <- retryAfterText response
+                use bodyCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30.0))
+                use reader = new StreamReader(response.Content.ReadAsStream())
+                errBody <- reader.ReadToEndAsync(bodyCts.Token).GetAwaiter().GetResult()
+        with _ ->
+            // Dropped connection, connect / header timeout or idle timeout: reconnect
+            if status = 200 then paasCursorWrite cursorPath
+        if (DateTime.UtcNow - started).TotalSeconds > 30.0 then delay <- 2
+        if status = 200 || status = 0 || status = 429 || status >= 500 then
+            System.Threading.Thread.Sleep(delay * 1000)
+            delay <- min (delay * 2) 30
+            reconnect <- true
+        else
+            paasHttpError status errBody retryAfter
+            result <- Some 1
+    defaultArg result 1
+
+let paasLogsHelp = """Usage: un paas logs [options] [SOURCE]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Requires a partner API key with log access enabled."""
+
+let paasUsage () =
+    eprintfn "Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs"
+
+// un paas logs [options]: batch fetch (cursor-aware) or SSE follow; returns exit code.
+let cmdPaas (rest: string[]) =
+    if rest.Length = 0 then
+        paasUsage ()
+        1
+    elif rest.[0] <> "logs" then
+        eprintfn "Error: Unknown paas command '%s'" rest.[0]
+        paasUsage ()
+        1
+    else
+        let mutable source = "all"
+        let mutable since : string option = None
+        let mutable grep : string option = None
+        let mutable level : string option = None
+        let mutable cliPk : string option = None
+        let mutable cliSk : string option = None
+        let mutable cursorFile : string option = None
+        let mutable account : int option = None
+        let mutable lines = 100
+        let mutable follow = false
+        let mutable json = false
+        let mutable help = false
+        let mutable i = 1
+        while i < rest.Length do
+            let a = rest.[i]
+            let hasNext = i + 1 < rest.Length
+            match a with
+            | "-p" when hasNext -> i <- i + 1; cliPk <- Some rest.[i]
+            | "-k" when hasNext -> i <- i + 1; cliSk <- Some rest.[i]
+            | "--account" when hasNext ->
+                i <- i + 1
+                account <- (match Int32.TryParse(rest.[i]) with | true, n -> Some n | _ -> Some 0)
+            | "--source" when hasNext -> i <- i + 1; source <- rest.[i]
+            | "--all" -> source <- "all"
+            | "--api" -> source <- "api"
+            | "--portal" -> source <- "portal"
+            | "--pool" when hasNext -> i <- i + 1; source <- "pool/" + rest.[i]
+            | "--lines" | "-n" when hasNext ->
+                i <- i + 1
+                lines <- (match Int32.TryParse(rest.[i]) with | true, n -> max 1 (min 10000 n) | _ -> 1)
+            | "--since" when hasNext -> i <- i + 1; since <- Some rest.[i]
+            | "--grep" when hasNext -> i <- i + 1; grep <- Some rest.[i]
+            | "--level" | "-l" when hasNext -> i <- i + 1; level <- Some rest.[i]
+            | "--cursor-file" when hasNext -> i <- i + 1; cursorFile <- Some rest.[i]
+            | "--follow" | "-f" -> follow <- true
+            | "--json" -> json <- true
+            | "-h" | "--help" -> help <- true
+            | _ when not (a.StartsWith("-")) -> source <- a // bare positional source: paas logs api
+            | _ -> ()
+            i <- i + 1
+        if help then
+            eprintfn "%s" paasLogsHelp
+            0
+        else
+            match (try Ok (logsPath source follow) with ex -> Error ex.Message) with
+            | Error msg ->
+                eprintfn "Error: %s" msg
+                1
+            | Ok path ->
+                let (pk, sk) =
+                    match cliPk, cliSk with
+                    | Some p, Some k -> (p, k)
+                    | _ ->
+                        let (p0, k0) = getApiKeys None account
+                        (defaultArg cliPk p0, defaultArg cliSk k0)
+                if String.IsNullOrEmpty(pk) || String.IsNullOrEmpty(sk) then
+                    eprintfn "Error: paas logs needs HMAC keys (UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY, -p/-k, or accounts.csv)"
+                    1
+                else
+                    let cursorPath = paasCursorPath cursorFile
+                    if follow then
+                        paasLogsStream source path grep level pk sk cursorPath
+                    else
+                        let window =
+                            match since with
+                            | Some w -> w
+                            | None -> defaultArg (paasCursorRead cursorPath) "5m"
+                        let query = paasLogsQuery (Some lines) (Some window) grep level None
+                        match (try Ok (portalGet path query pk sk) with ex -> Error ex.Message) with
+                        | Error msg ->
+                            eprintfn "Error: Network error fetching logs: %s" msg
+                            1
+                        | Ok (status, body, retryAfter) when status <> 200 ->
+                            paasHttpError status body retryAfter
+                            1
+                        | Ok (_, body, _) ->
+                            paasCursorWrite cursorPath
+                            if json then
+                                printfn "%s" body
+                                0
+                            else
+                                match jsonTopRaw body "lines" with
+                                | Some raw when raw.StartsWith("[") ->
+                                    for item in jsonArrayItems raw do paasPrintEntry item
+                                    0
+                                | _ ->
+                                    eprintfn "Error: Invalid response format"
+                                    1
 
 let cmdLanguages (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
@@ -1891,6 +2259,10 @@ let printHelp () =
     printfn "       un image [options]"
     printfn "       un key [options]"
     printfn "       un languages [--json]"
+    printfn "       un paas logs [options]"
+    printfn ""
+    printfn "Commands:"
+    printfn "  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)"
     printfn ""
     printfn "Execute options:"
     printfn "  -e KEY=VALUE      Set environment variable"
@@ -1968,19 +2340,22 @@ let printHelp () =
 #endif
 let main argv =
     try
-        let args = parseArgs argv
+        if argv.Length >= 1 && argv.[0] = "paas" then
+            cmdPaas (Array.skip 1 argv)
+        else
+            let args = parseArgs argv
 
-        match args.Command with
-        | Some "session" -> cmdSession args; 0
-        | Some "service" -> cmdService args; 0
-        | Some "snapshot" -> cmdSnapshot args; 0
-        | Some "image" -> cmdImage args; 0
-        | Some "key" -> (if args.KeyRotate then cmdKeyRotate args else cmdKey args); 0
-        | Some "languages" -> cmdLanguages args; 0
-        | _ ->
-            match args.SourceFile with
-            | Some _ -> cmdExecute args; 0
-            | None -> printHelp(); 1
+            match args.Command with
+            | Some "session" -> cmdSession args; 0
+            | Some "service" -> cmdService args; 0
+            | Some "snapshot" -> cmdSnapshot args; 0
+            | Some "image" -> cmdImage args; 0
+            | Some "key" -> (if args.KeyRotate then cmdKeyRotate args else cmdKey args); 0
+            | Some "languages" -> cmdLanguages args; 0
+            | _ ->
+                match args.SourceFile with
+                | Some _ -> cmdExecute args; 0
+                | None -> printHelp(); 1
     with ex ->
         eprintfn "%sError: %s%s" red ex.Message reset
         1

@@ -525,8 +525,10 @@ let make_signature secret_key timestamp method_ path body =
 let build_auth_headers public_key secret_key method_ path body =
   let timestamp = string_of_int (int_of_float (Unix.time ())) in
   let signature = make_signature secret_key timestamp method_ path body in
-  Printf.sprintf " -H 'Authorization: Bearer %s' -H 'X-Timestamp: %s' -H 'X-Signature: %s'"
-    public_key timestamp signature
+  (* Each header value is shell-quoted: keys come from files / env / flags *)
+  " -H " ^ Filename.quote ("Authorization: Bearer " ^ public_key)
+  ^ " -H " ^ Filename.quote ("X-Timestamp: " ^ timestamp)
+  ^ " -H " ^ Filename.quote ("X-Signature: " ^ signature)
 
 (** Check for clock drift errors in API response *)
 let check_clock_drift response =
@@ -705,7 +707,7 @@ let api_post ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
   let (_, output) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   check_clock_drift output;
   output
 
@@ -713,7 +715,7 @@ let api_post ?public_key ?secret_key endpoint json =
 let api_get ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "GET" endpoint "" in
-  let (_, output) = curl_request (Printf.sprintf " %s%s%s" api_base endpoint auth_headers) in
+  let (_, output) = curl_request (Printf.sprintf " %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   check_clock_drift output;
   output
 
@@ -721,7 +723,7 @@ let api_get ?public_key ?secret_key endpoint =
 let api_delete ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let (_, output) = curl_request (Printf.sprintf " -X DELETE %s%s%s" api_base endpoint auth_headers) in
+  let (_, output) = curl_request (Printf.sprintf " -X DELETE %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   check_clock_drift output;
   output
 
@@ -747,21 +749,21 @@ let handle_sudo_challenge response method_ endpoint body =
     let (pk, sk) = get_credentials () in
     let auth_headers = build_auth_headers pk sk method_ endpoint body in
 
-    let sudo_headers = Printf.sprintf " -H 'X-Sudo-OTP: %s'" otp in
+    let sudo_headers = " -H " ^ Filename.quote ("X-Sudo-OTP: " ^ otp) in
     let challenge_header = match challenge_id with
-      | Some cid -> Printf.sprintf " -H 'X-Sudo-Challenge: %s'" cid
+      | Some cid -> " -H " ^ Filename.quote ("X-Sudo-Challenge: " ^ cid)
       | None -> ""
     in
 
     let (_, retry_output) = match method_ with
       | "DELETE" ->
-        curl_request (Printf.sprintf " -X DELETE %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header)
+        curl_request (Printf.sprintf " -X DELETE %s%s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
       | "POST" ->
         curl_request ~data:body
-          (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s%s%s"
-             api_base endpoint auth_headers sudo_headers challenge_header)
+          (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s%s%s"
+             (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
       | _ ->
-        curl_request (Printf.sprintf " %s%s%s%s%s" api_base endpoint auth_headers sudo_headers challenge_header)
+        curl_request (Printf.sprintf " %s%s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers challenge_header)
     in
 
     let contains_error s =
@@ -779,7 +781,7 @@ let handle_sudo_challenge response method_ endpoint body =
 let api_delete_with_sudo ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let (http_code, body) = curl_request (Printf.sprintf " -X DELETE %s%s%s" api_base endpoint auth_headers) in
+  let (http_code, body) = curl_request (Printf.sprintf " -X DELETE %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
 
   check_clock_drift body;
 
@@ -793,7 +795,7 @@ let api_post_with_sudo ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
   let (http_code, body) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
 
   check_clock_drift body;
 
@@ -899,7 +901,7 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
   let (_, response) = curl_request ~data:code
-    (Printf.sprintf " -X POST %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   check_clock_drift response;
 
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
@@ -923,7 +925,7 @@ let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
   let (_, response) = curl_request ~data:code
-    (Printf.sprintf " -X POST %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   check_clock_drift response;
 
   let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
@@ -1211,7 +1213,7 @@ let session_boost ?public_key ?secret_key session_id vcpu =
   let endpoint = Printf.sprintf "/sessions/%s" session_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
   let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unboost session *)
@@ -1284,7 +1286,7 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
   let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Redeploy a service *)
@@ -1322,7 +1324,7 @@ let service_env_set_lib ?public_key ?secret_key service_id env_content =
   let endpoint = Printf.sprintf "/services/%s/env" service_id in
   let auth_headers = build_auth_headers pk sk "PUT" endpoint env_content in
   let (code, _) = curl_request ~data:env_content
-    (Printf.sprintf " -X PUT %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   code >= 200 && code < 300
 
 (** Delete service environment vault *)
@@ -1344,7 +1346,7 @@ let service_resize ?public_key ?secret_key service_id vcpu =
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
   let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (* ============================================================================
@@ -1495,6 +1497,216 @@ let validate_keys ?public_key ?secret_key () =
   api_post ?public_key ?secret_key "/keys/validate" "{}"
 
 (* ============================================================================
+   Library API - Platform Logs (paas logs, partner keys)
+   Logs live on our portal, not our API host:
+   GET {portal_base}/logs/{all|api|portal|pool/NODE}[/stream]?query.
+   HMAC signs our path only ("ts:GET:path:"), never our query string.
+   ============================================================================ *)
+
+(** Minimal JSON value, enough to read our logs response *)
+type json =
+  | JNull
+  | JBool of bool
+  | JNum of string
+  | JStr of string
+  | JArr of json list
+  | JObj of (string * json) list
+
+exception Json_error
+
+(** Parse a complete JSON document; raises [Json_error] on malformed input *)
+let json_parse (s : string) : json =
+  let n = String.length s in
+  let pos = ref 0 in
+  let peek () = if !pos < n then s.[!pos] else '\000' in
+  let rec ws () =
+    if !pos < n && (match s.[!pos] with ' ' | '\t' | '\n' | '\r' -> true | _ -> false) then begin
+      incr pos; ws ()
+    end
+  in
+  let expect c = ws (); if peek () = c then incr pos else raise Json_error in
+  let hex4 () =
+    if !pos + 4 > n then raise Json_error;
+    let v = int_of_string_opt ("0x" ^ String.sub s !pos 4) in
+    pos := !pos + 4;
+    match v with Some v -> v | None -> raise Json_error
+  in
+  let parse_string () =
+    if peek () <> '"' then raise Json_error;
+    incr pos;
+    let buf = Buffer.create 64 in
+    let rec loop () =
+      if !pos >= n then raise Json_error;
+      let c = s.[!pos] in
+      incr pos;
+      if c = '"' then ()
+      else if c = '\\' then begin
+        if !pos >= n then raise Json_error;
+        let e = s.[!pos] in
+        incr pos;
+        (match e with
+         | '"' -> Buffer.add_char buf '"'
+         | '\\' -> Buffer.add_char buf '\\'
+         | '/' -> Buffer.add_char buf '/'
+         | 'b' -> Buffer.add_char buf '\b'
+         | 'f' -> Buffer.add_char buf '\012'
+         | 'n' -> Buffer.add_char buf '\n'
+         | 'r' -> Buffer.add_char buf '\r'
+         | 't' -> Buffer.add_char buf '\t'
+         | 'u' ->
+           let cp = hex4 () in
+           let cp =
+             if cp >= 0xD800 && cp <= 0xDBFF && !pos + 6 <= n
+                && s.[!pos] = '\\' && s.[!pos + 1] = 'u' then begin
+               pos := !pos + 2;
+               let lo = hex4 () in
+               if lo >= 0xDC00 && lo <= 0xDFFF
+               then 0x10000 + ((cp - 0xD800) lsl 10) + (lo - 0xDC00)
+               else 0xFFFD
+             end
+             else if cp >= 0xD800 && cp <= 0xDFFF then 0xFFFD
+             else cp in
+           Buffer.add_utf_8_uchar buf (Uchar.of_int cp)
+         | _ -> raise Json_error);
+        loop ()
+      end else begin
+        Buffer.add_char buf c;
+        loop ()
+      end
+    in
+    loop ();
+    Buffer.contents buf
+  in
+  let literal word v =
+    let l = String.length word in
+    if !pos + l <= n && String.sub s !pos l = word then begin pos := !pos + l; v end
+    else raise Json_error
+  in
+  let rec value () =
+    ws ();
+    match peek () with
+    | '"' -> JStr (parse_string ())
+    | '{' ->
+      incr pos;
+      ws ();
+      if peek () = '}' then begin incr pos; JObj [] end
+      else begin
+        let rec members acc =
+          ws ();
+          let k = parse_string () in
+          expect ':';
+          let v = value () in
+          ws ();
+          match peek () with
+          | ',' -> incr pos; members ((k, v) :: acc)
+          | '}' -> incr pos; JObj (List.rev ((k, v) :: acc))
+          | _ -> raise Json_error
+        in
+        members []
+      end
+    | '[' ->
+      incr pos;
+      ws ();
+      if peek () = ']' then begin incr pos; JArr [] end
+      else begin
+        let rec elements acc =
+          let v = value () in
+          ws ();
+          match peek () with
+          | ',' -> incr pos; elements (v :: acc)
+          | ']' -> incr pos; JArr (List.rev (v :: acc))
+          | _ -> raise Json_error
+        in
+        elements []
+      end
+    | 't' -> literal "true" (JBool true)
+    | 'f' -> literal "false" (JBool false)
+    | 'n' -> literal "null" JNull
+    | _ ->
+      let start = !pos in
+      while !pos < n && (match s.[!pos] with
+          | '0' .. '9' | '-' | '+' | '.' | 'e' | 'E' -> true
+          | _ -> false) do
+        incr pos
+      done;
+      if !pos = start then raise Json_error;
+      JNum (String.sub s start (!pos - start))
+  in
+  let v = value () in
+  ws ();
+  if !pos <> n then raise Json_error;
+  v
+
+(** Percent-encode a query value (RFC 3986 unreserved characters kept) *)
+let url_encode s =
+  let b = Buffer.create (String.length s * 3) in
+  String.iter (fun c ->
+    match c with
+    | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' -> Buffer.add_char b c
+    | _ -> Buffer.add_string b (Printf.sprintf "%%%02X" (Char.code c))) s;
+  Buffer.contents b
+
+(** Pool node names: [A-Za-z0-9._-]+, never "." or ".." *)
+let valid_pool_node node =
+  let re = Str.regexp "[A-Za-z0-9._-]+" in
+  node <> "." && node <> ".."
+  && Str.string_match re node 0 && Str.match_end () = String.length node
+
+(** Logs path for [source] (all, api, portal, pool/NODE); "" means all.
+    @raise Invalid_argument "Invalid log source: X" for anything else *)
+let logs_path ?(stream=false) source =
+  let src = if source = "" then "all" else source in
+  let ok = match src with
+    | "all" | "api" | "portal" -> true
+    | _ ->
+      String.length src > 5 && String.sub src 0 5 = "pool/"
+      && valid_pool_node (String.sub src 5 (String.length src - 5)) in
+  if not ok then invalid_arg ("Invalid log source: " ^ source);
+  "/logs/" ^ src ^ (if stream then "/stream" else "")
+
+(** "?k=v&..." from (key, value option) pairs; None / "" values are dropped *)
+let logs_query params =
+  let parts = List.filter_map (fun (k, v) ->
+    match v with
+    | Some v when v <> "" -> Some (k ^ "=" ^ url_encode v)
+    | _ -> None) params in
+  if parts = [] then "" else "?" ^ String.concat "&" parts
+
+(** Signed GET to our portal (batch logs). Returns (status, body); status 0
+    on a network failure. Like every curl_request call: 30s connect timeout,
+    120s total, no redirects, raises [Api_error] on 402 / credit-403 / 429. *)
+let portal_logs_get ?public_key ?secret_key path query =
+  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  let auth_headers = build_auth_headers pk sk "GET" path "" in
+  curl_request (Printf.sprintf " %s%s" (Filename.quote (portal_base ^ path ^ query)) auth_headers)
+
+(**
+   Fetch batch platform logs (partner keys with log access).
+
+   @param source "all" (default), "api", "portal" or "pool/NODE"
+   @param lines Number of lines, clamped to 1..10000 (default 100)
+   @param since Time window like "5m" or an ISO timestamp (default "5m")
+   @param grep Optional filter pattern
+   @param level Optional minimum level (debug, info, notice, warning, err, crit)
+   @return Raw JSON body: {"source","lines":[...]} or, for "all", lines of {"source","line"}
+   @raise Invalid_argument on a bad source
+   @raise Api_error on 402 / credit-403 / 429
+   @raise Failure on any other non-200 status
+*)
+let logs_fetch ?public_key ?secret_key ?(source="all") ?(lines=100) ?(since="5m") ?grep ?level () =
+  let lines = max 1 (min 10000 lines) in
+  let path = logs_path source in
+  let query = logs_query [
+      ("lines", Some (string_of_int lines));
+      ("since", Some since);
+      ("grep", grep);
+      ("level", level);
+    ] in
+  let (status, body) = portal_logs_get ?public_key ?secret_key path query in
+  if status <> 200 then failwith (Printf.sprintf "HTTP %d: %s" status body);
+  body
+
+(* ============================================================================
    CLI - Legacy curl-based functions for CLI
    ============================================================================ *)
 
@@ -1514,7 +1726,7 @@ let curl_put_text endpoint body =
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "PUT" endpoint body in
   let (code, _) = curl_request ~data:body
-    (Printf.sprintf " -X PUT %s%s -H 'Content-Type: text/plain'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   code >= 200 && code < 300
 
 let max_env_content_size = 65536
@@ -1557,7 +1769,7 @@ let service_env_export service_id =
   let endpoint = Printf.sprintf "/services/%s/env/export" service_id in
   let auth_headers = build_auth_headers public_key secret_key "POST" endpoint "{}" in
   let (_, response) = curl_request ~data:"{}"
-    (Printf.sprintf " -X POST %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   response
 
 let service_env_delete service_id =
@@ -1639,14 +1851,15 @@ let service_env_command action target envs env_file =
 (* Open browser *)
 let open_browser url =
   Printf.printf "%sOpening browser: %s%s\n" blue url reset;
+  (* Our url is shell-quoted: it carries a public key from files / env / flags *)
+  let q = Filename.quote url in
   let _ = match Sys.os_type with
     | "Unix" | "Cygwin" ->
-      (try Sys.command (Printf.sprintf "xdg-open '%s' 2>/dev/null" url)
-       with _ ->
-         try Sys.command (Printf.sprintf "open '%s' 2>/dev/null" url)
-         with _ -> 1)
+      let rc = (try Sys.command (Printf.sprintf "xdg-open %s 2>/dev/null" q) with _ -> 1) in
+      if rc = 0 then 0
+      else (try Sys.command (Printf.sprintf "open %s 2>/dev/null" q) with _ -> 1)
     | "Win32" ->
-      Sys.command (Printf.sprintf "start '%s'" url)
+      Sys.command (Printf.sprintf "start \"\" %s" q)
     | _ -> 1
   in ()
 
@@ -1689,7 +1902,7 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
   let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s/execute -H 'Content-Type: application/json'%s" api_base auth_headers) in
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ "/execute")) auth_headers) in
 
   (* Parse response *)
   (match extract_field "stdout" response with
@@ -1719,8 +1932,8 @@ let key_validate_post public_key secret_key =
   output_string oc headers;
   close_out oc;
   let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
-  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s"
-      (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) in
+  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST %s -H @%s"
+      (Filename.quote resp_hdr_file) (Filename.quote (api_base ^ endpoint)) (Filename.quote hdr_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
     try let line = input_line ic in read_all (line :: acc)
@@ -1855,12 +2068,38 @@ let credentials_csv_path () =
     List.find_opt (fun p -> load_csv_at p index <> None) [home_csv; "accounts.csv"]
   end
 
-(** Write content to path with mode 0600 *)
+(** Write content to path with mode 0600, atomically: refuse a symlinked
+    target, write a random O_EXCL temp (0600) in our same directory, fsync,
+    then rename over path. Our temp is removed on any failure. *)
 let write_private_file path content =
-  let oc = open_out_gen [Open_wronly; Open_creat; Open_trunc; Open_binary] 0o600 path in
-  output_string oc content;
-  close_out oc;
-  Unix.chmod path 0o600
+  (match (try Some (Unix.lstat path) with Unix.Unix_error (Unix.ENOENT, _, _) -> None) with
+   | Some { Unix.st_kind = Unix.S_LNK; _ } ->
+     raise (Sys_error (path ^ ": refusing to write through a symlink"))
+   | _ -> ());
+  let dir = Filename.dirname path in
+  let base = Filename.basename path in
+  let rng = Random.State.make_self_init () in
+  let rec open_temp tries =
+    let tmp = Filename.concat dir
+        (Printf.sprintf ".%s.%d.%08x.tmp" base (Unix.getpid ()) (Random.State.bits rng)) in
+    match Unix.openfile tmp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC] 0o600 with
+    | fd -> (tmp, fd)
+    | exception Unix.Unix_error (Unix.EEXIST, _, _) when tries > 0 -> open_temp (tries - 1)
+  in
+  let (tmp, fd) = open_temp 16 in
+  try
+    let len = String.length content in
+    let rec write_all off =
+      if off < len then write_all (off + Unix.single_write_substring fd content off (len - off))
+    in
+    write_all 0;
+    (try Unix.fsync fd with Unix.Unix_error _ -> ());
+    Unix.close fd;
+    Sys.rename tmp path
+  with e ->
+    (try Unix.close fd with Unix.Unix_error _ -> ());
+    (try Sys.remove tmp with Sys_error _ -> ());
+    raise e
 
 (** Replace the secret on the line whose first field equals public_key. Every
     other line, field, comment and our order stay as they are. Temp file (0600)
@@ -1879,10 +2118,8 @@ let rewrite_accounts_csv path public_key new_secret =
   ) lines in
   if not !changed then false
   else begin
-    let tmp = Filename.concat (Filename.dirname path)
-        (Printf.sprintf ".%s.%d.tmp" (Filename.basename path) (Unix.getpid ())) in
-    write_private_file tmp (String.concat "\n" lines);
-    Unix.rename tmp path;
+    (* write_private_file: 0600 random temp in our same directory + rename *)
+    write_private_file path (String.concat "\n" lines);
     true
   end
 
@@ -1904,8 +2141,8 @@ let rotate_post public_key secret_key sudo =
   write_private_file hdr_file headers;
   write_private_file body_file body;
   let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
-  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s --data-binary @%s"
-      (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) (Filename.quote body_file) in
+  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST %s -H @%s --data-binary @%s"
+      (Filename.quote resp_hdr_file) (Filename.quote (api_base ^ endpoint)) (Filename.quote hdr_file) (Filename.quote body_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
     try let line = input_line ic in read_all (line :: acc)
@@ -2047,7 +2284,7 @@ let set_service_unfreeze_on_demand service_id enabled =
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
   let (_, body) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
   print_string body;
   true
 
@@ -2122,7 +2359,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        let (public_key, secret_key) = get_api_keys () in
        let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
        let (_, body) = curl_request ~data:json
-         (Printf.sprintf " -X PATCH %s%s -H 'Content-Type: application/json'%s" api_base endpoint auth_headers) in
+         (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
        print_string body;
        let ram = v * 2 in
        Printf.printf "%sService resized to %d vCPU, %d GB RAM%s\n" green v ram reset
@@ -2352,6 +2589,290 @@ let image_command args =
   in
   parse_args false "" "" "" "" "" "" "" "" "" "" "" "" args
 
+(* ============================================================================
+   CLI - paas logs (platform logs, partner keys)
+   ============================================================================ *)
+
+let paas_logs_help = String.concat "\n" [
+    "Usage: un.ml paas logs [options]";
+    "";
+    "Fetch or stream PaaS production logs.";
+    "";
+    "Sources:";
+    "  --all              All sources (default)";
+    "  --api              API server logs";
+    "  --portal           Portal server logs";
+    "  --pool NODE        Pool node logs (e.g., cammy, ai)";
+    "  --source SOURCE    Source string (api, portal, pool/cammy, all)";
+    "";
+    "Options:";
+    "  --lines N, -n N    Number of lines (default: 100, max: 10000)";
+    "  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)";
+    "  --grep PATTERN     Filter log lines by pattern";
+    "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit";
+    "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)";
+    "  --json             Output raw JSON response";
+    "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)";
+    "  -p KEY             Public key";
+    "  -k KEY             Secret key";
+    "  -h                 Show this help";
+    "";
+    "Requires a partner API key with log access enabled.";
+  ]
+
+(** Shared with every other SDK: ~/.unsandbox/paas_log_cursor *)
+let default_log_cursor_path () =
+  let home = try Sys.getenv "HOME" with Not_found -> "." in
+  Filename.concat (Filename.concat home ".unsandbox") "paas_log_cursor"
+
+(** "<seconds>s" since our last successful fetch (at least 5s), or None *)
+let read_log_cursor path =
+  match (try Some (String.trim (read_file path)) with _ -> None) with
+  | Some s ->
+    (match int_of_string_opt s with
+     | Some ts when ts > 0 ->
+       Some (Printf.sprintf "%ds" (max 5 (int_of_float (Unix.time ()) - ts)))
+     | _ -> None)
+  | None -> None
+
+(** Best effort: unix seconds + "\n", 0600, atomic, never through a symlink *)
+let write_log_cursor path =
+  try
+    let dir = Filename.dirname path in
+    (try Unix.mkdir dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    if dir = Filename.dirname (default_log_cursor_path ()) then
+      (try Unix.chmod dir 0o700 with Unix.Unix_error _ -> ());
+    write_private_file path (Printf.sprintf "%d\n" (int_of_float (Unix.time ())))
+  with _ -> ()
+
+(** One log entry: strings as-is, {source,line} as "%-12s %s", {line} as line *)
+let print_log_entry entry =
+  let scalar = function
+    | JStr s -> s
+    | JNum n -> n
+    | JBool b -> string_of_bool b
+    | JNull -> ""
+    | JArr _ | JObj _ -> "" in
+  match entry with
+  | JObj fields ->
+    let line = match List.assoc_opt "line" fields with Some v -> scalar v | None -> "" in
+    (match List.assoc_opt "source" fields with
+     | Some (JStr src) -> Printf.printf "%-12s %s\n" src line
+     | _ -> print_endline line)
+  | JNull -> print_endline "null"
+  | other -> print_endline (scalar other)
+
+(** stderr lines for a 402 / credit-403 / 429 [Api_error] *)
+let paas_limit_lines status message url retry_after =
+  if status = 429 then
+    "Error: rate limited, retry later"
+    :: (match retry_after with Some n -> [Printf.sprintf "Retry after %ds" n] | None -> [])
+  else
+    [Printf.sprintf "Error: HTTP %d payment required: %s" status message;
+     (match url with
+      | Some u -> Printf.sprintf "Top up credit: %s" u
+      | None -> Printf.sprintf "Visit %s/buy-credit to add credit" portal_base)]
+
+(** stderr lines for a non-200 logs response *)
+let paas_error_lines status body headers =
+  try
+    check_http_limits status body headers;
+    let detail =
+      match extract_json_value body "message", extract_json_value body "error" with
+      | Some m, _ when String.trim m <> "" -> Some (unescape_json m)
+      | _, Some e when String.trim e <> "" -> Some (unescape_json e)
+      | _ -> None in
+    (match status, detail with
+     | 0, _ -> ["Error: Network error fetching logs"]
+     | 401, _ -> ["Error: HTTP 401 (auth failed)"]
+     | 403, _ -> ["Error: HTTP 403 forbidden (log access not enabled for this key)"]
+     | _, Some d -> [Printf.sprintf "Error: HTTP %d \xe2\x80\x94 %s" status d]
+     | _, None -> [Printf.sprintf "Error: HTTP %d" status])
+  with Api_error { status; message; url; retry_after } ->
+    paas_limit_lines status message url retry_after
+
+let print_error_lines lines = List.iter (fun l -> Printf.eprintf "%s\n%!" l) lines
+
+(** paas logs --follow: SSE via curl -N, reconnecting with backoff
+    (2s doubling to 30s, reset after a connection that lived > 30s). Fresh
+    HMAC per connection. Never an overall max-time: curl -y 120 -Y 1 aborts
+    a stream idle for 120s instead. *)
+let paas_logs_follow public_key secret_key cursor source grep level =
+  let path = logs_path ~stream:true source in
+  Printf.eprintf "Streaming %s logs... (Ctrl+C to stop)\n%!" source;
+  Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ ->
+    write_log_cursor cursor;
+    exit 0));
+  let marker = "UNSB_HTTP_STATUS:" in
+  let ml = String.length marker in
+  let starts_with p l = String.length l >= String.length p && String.sub l 0 (String.length p) = p in
+  let after p l = String.sub l (String.length p) (String.length l - String.length p) in
+  let rec loop delay last_recv last_id reconnect =
+    let since =
+      if reconnect && last_recv > 0.0 then
+        Some (Printf.sprintf "%ds" (max 10 (int_of_float (Unix.time () -. last_recv) + 5)))
+      else None in
+    let query = logs_query [("grep", grep); ("level", level); ("since", since); ("since_id", last_id)] in
+    let auth_headers = build_auth_headers public_key secret_key "GET" path "" in
+    let last_id_header = match last_id with
+      | Some id -> " -H " ^ Filename.quote ("Last-Event-ID: " ^ id)
+      | None -> "" in
+    let cmd = Printf.sprintf "curl -sN --connect-timeout 30 -y 120 -Y 1 -w %s %s%s -H %s%s"
+        (Filename.quote ("\n" ^ marker ^ "%{http_code}\n"))
+        (Filename.quote (portal_base ^ path ^ query))
+        auth_headers (Filename.quote "Accept: text/event-stream") last_id_header in
+    let connected = Unix.time () in
+    let status = ref 0 in
+    let body = Buffer.create 256 in
+    let last_recv = ref last_recv in
+    let last_id = ref last_id in
+    let ic = Unix.open_process_in cmd in
+    (try
+       while true do
+         let line = input_line ic in
+         let len = String.length line in
+         let line = if len > 0 && line.[len - 1] = '\r' then String.sub line 0 (len - 1) else line in
+         if starts_with marker line then
+           status := (match int_of_string_opt (String.trim (String.sub line ml (String.length line - ml))) with
+               | Some n -> n
+               | None -> 0)
+         else if starts_with "id:" line then
+           last_id := Some (String.trim (after "id:" line))
+         else if starts_with "data: " line then begin
+           let data = after "data: " line in
+           if data <> ":keepalive" then begin
+             (match (try Some (json_parse data) with Json_error -> None) with
+              | Some (JObj fields) ->
+                if List.mem_assoc "line" fields then print_log_entry (JObj fields)
+              | Some _ | None -> print_endline data);
+             flush stdout;
+             last_recv := Unix.time ()
+           end
+         end
+         else if Buffer.length body < 65536 then begin
+           Buffer.add_string body line;
+           Buffer.add_char body '\n'
+         end
+       done
+     with End_of_file -> ());
+    let _ = Unix.close_process_in ic in
+    let status = !status in
+    let body = Buffer.contents body in
+    if status = 401 || status = 403 || status = 402
+       || (status >= 400 && status < 500 && status <> 429) then begin
+      print_error_lines (paas_error_lines status body "");
+      exit 1
+    end;
+    if status = 200 then write_log_cursor cursor;
+    (* 200 end / network drop / idle timeout / 5xx / 429: back off, reconnect *)
+    let delay = if Unix.time () -. connected > 30.0 then 2 else delay in
+    Unix.sleepf (float_of_int delay);
+    loop (min 30 (delay * 2)) !last_recv !last_id true
+  in
+  loop 2 0.0 None false
+
+(** un.ml paas logs [options] *)
+let paas_logs_command args =
+  let source = ref "all" in
+  let lines = ref 100 in
+  let since = ref None in
+  let grep = ref None in
+  let level = ref None in
+  let as_json = ref false in
+  let follow = ref false in
+  let cursor = ref (default_log_cursor_path ()) in
+  let pk = ref None in
+  let sk = ref None in
+  let clamp v =
+    match int_of_string_opt (String.trim v) with
+    | Some n -> max 1 (min 10000 n)
+    | None -> 1 in
+  let rec parse = function
+    | [] -> ()
+    | ("-h" | "--help") :: _ ->
+      prerr_endline paas_logs_help;
+      exit 0
+    | "-p" :: v :: rest -> pk := Some v; parse rest
+    | "-k" :: v :: rest -> sk := Some v; parse rest
+    | "--source" :: v :: rest -> source := v; parse rest
+    | "--all" :: rest -> source := "all"; parse rest
+    | "--api" :: rest -> source := "api"; parse rest
+    | "--portal" :: rest -> source := "portal"; parse rest
+    | "--pool" :: v :: rest -> source := "pool/" ^ v; parse rest
+    | ("--lines" | "-n") :: v :: rest -> lines := clamp v; parse rest
+    | "--since" :: v :: rest -> since := Some v; parse rest
+    | "--grep" :: v :: rest -> grep := Some v; parse rest
+    | ("--level" | "-l") :: v :: rest -> level := Some v; parse rest
+    | "--json" :: rest -> as_json := true; parse rest
+    | ("-f" | "--follow") :: rest -> follow := true; parse rest
+    | "--cursor-file" :: v :: rest -> cursor := v; parse rest
+    | arg :: rest when String.length arg > 0 && arg.[0] <> '-' -> source := arg; parse rest
+    | _ :: rest -> parse rest
+  in
+  parse args;
+  (* Validate our source before touching credentials or our network *)
+  (try ignore (logs_path ~stream:(!follow) !source)
+   with Invalid_argument msg ->
+     Printf.eprintf "Error: %s\n" msg;
+     exit 1);
+  let (public_key, secret_key) =
+    match !pk, !sk with
+    | Some p, Some s -> (p, s)
+    | _ ->
+      (try get_credentials ?public_key:(!pk) ?secret_key:(!sk) ()
+       with Failure msg ->
+         Printf.eprintf "Error: %s\n" msg;
+         exit 1) in
+  if !follow then paas_logs_follow public_key secret_key !cursor !source !grep !level
+  else begin
+    let since = match !since with
+      | Some s -> s
+      | None -> (match read_log_cursor !cursor with Some s -> s | None -> "5m") in
+    let path = logs_path !source in
+    let query = logs_query [
+        ("lines", Some (string_of_int !lines));
+        ("since", Some since);
+        ("grep", !grep);
+        ("level", !level);
+      ] in
+    let (status, body) =
+      try portal_logs_get ~public_key ~secret_key path query
+      with Api_error { status; message; url; retry_after } ->
+        print_error_lines (paas_limit_lines status message url retry_after);
+        exit 1 in
+    if status <> 200 then begin
+      print_error_lines (paas_error_lines status body "");
+      exit 1
+    end;
+    write_log_cursor !cursor;
+    if !as_json then print_endline body
+    else begin
+      let entries =
+        match (try Some (json_parse body) with Json_error -> None) with
+        | Some (JObj fields) ->
+          (match List.assoc_opt "lines" fields with
+           | Some (JArr entries) -> Some entries
+           | _ -> None)
+        | _ -> None in
+      match entries with
+      | Some entries -> List.iter print_log_entry entries
+      | None ->
+        Printf.eprintf "Error: Invalid response format\n";
+        exit 1
+    end
+  end
+
+(** un.ml paas <command> *)
+let paas_command args =
+  match args with
+  | "logs" :: rest -> paas_logs_command rest
+  | [] ->
+    Printf.eprintf "Usage: un.ml paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n";
+    exit 1
+  | cmd :: _ ->
+    Printf.eprintf "Error: Unknown paas command '%s'\n" cmd;
+    exit 1
+
 let strip_account_arg args =
   let rec aux = function
     | [] -> []
@@ -2383,7 +2904,7 @@ let strip_os_arg args =
     | "--os" :: value :: rest -> set_os value; aux rest
     | arg :: rest when String.length arg >= 5 && String.sub arg 0 5 = "--os=" ->
       set_os (String.sub arg 5 (String.length arg - 5)); aux rest
-    | ("session" | "service" | "key" | "image" | "languages") as sub :: rest -> sub :: rest
+    | ("session" | "service" | "key" | "image" | "languages" | "paas") as sub :: rest -> sub :: rest
     | arg :: rest -> arg :: aux rest
   in
   aux args
@@ -2401,7 +2922,10 @@ let main () =
     Printf.printf "       un.ml [--account N] service env <action> <service_id>\n";
     Printf.printf "       un.ml languages [--json]\n";
     Printf.printf "       un.ml key [--buy-credit]      (buy credit)\n";
-    Printf.printf "       un.ml key --rotate [--otp CODE]\n\n";
+    Printf.printf "       un.ml key --rotate [--otp CODE]\n";
+    Printf.printf "       un.ml paas logs [options]\n\n";
+    Printf.printf "Commands:\n";
+    Printf.printf "  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)\n\n";
     Printf.printf "Global options:\n";
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
@@ -2417,6 +2941,8 @@ let main () =
     languages_command json_output
   | "image" :: rest ->
     image_command rest
+  | "paas" :: rest ->
+    paas_command rest
   | "key" :: rest ->
     let buy_credit = List.mem "--buy-credit" rest in
     let rec find_otp = function
