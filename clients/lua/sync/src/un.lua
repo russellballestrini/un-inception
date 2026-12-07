@@ -900,6 +900,50 @@ local function shell_quote(s)
     return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
+-- Write content to path as a private (0600) file, atomically: refuse a symlink
+-- (or directory) at path, mktemp an unguessable 0600 file in the same
+-- directory, write it, then mv -f over path. The temp is removed on failure.
+-- Returns true on success, false otherwise.
+local function write_private_file(path, content)
+    local dir = path:match("^(.*)/[^/]*$") or "."
+    if dir == "" then dir = "/" end
+    local qp = shell_quote(path)
+    local p = io.popen("if [ -L " .. qp .. " ] || [ -d " .. qp .. " ]; then exit 1; fi; " ..
+                       "umask 077; t=$(mktemp " .. shell_quote(dir .. "/.un.XXXXXX") .. ") || exit 1; " ..
+                       "chmod 600 \"$t\" && printf '%s' \"$t\"")
+    if not p then return false end
+    local tmp = p:read("*a") or ""
+    p:close()
+    if tmp == "" then return false end
+    local f = io.open(tmp, "wb")
+    if not f then os.remove(tmp); return false end
+    local wok = f:write(content)
+    local cok = f:close()
+    if not wok or not cok then os.remove(tmp); return false end
+    local r = os.execute("mv -f " .. shell_quote(tmp) .. " " .. qp)
+    if r == true or r == 0 then return true end
+    os.remove(tmp)
+    return false
+end
+
+-- LuaSocket / LuaSec have no curl-style --max-time / --speed-time: their
+-- TIMEOUT is per operation (connect and each send / receive). Set it on both
+-- modules for the duration of fn, then restore. Returns fn's results.
+local function with_net_timeout(secs, fn)
+    local saved = {}
+    for _, name in ipairs({ "socket.http", "ssl.https" }) do
+        local ok, m = pcall(require, name)
+        if ok and type(m) == "table" then
+            saved[#saved + 1] = { m, m.TIMEOUT }
+            m.TIMEOUT = secs
+        end
+    end
+    local ok, a, b, c, d = pcall(fn)
+    for _, e in ipairs(saved) do e[1].TIMEOUT = e[2] end
+    if not ok then error(a, 0) end
+    return a, b, c, d
+end
+
 function Un.get_languages(opts)
     opts = opts or {}
     local cache_ttl = opts.cache_ttl or 3600
@@ -1246,7 +1290,17 @@ function Un.portal_logs_get(source, lines, since, grep, level, opts)
     local headers = portal_headers(path, opts)
     if not headers then return nil, nil end
     local resp_body = {}
-    local _, status = transport_request({ url = url, method = "GET", headers = headers, sink = ltn12.sink.table(resp_body) })
+    -- 30s per connect / read (cf. curl --connect-timeout 30) and a 120s
+    -- overall deadline (cf. curl --max-time 120), enforced in the sink.
+    local deadline = os.time() + 120
+    local table_sink = ltn12.sink.table(resp_body)
+    local sink = function(chunk, err)
+        if os.time() > deadline then return nil, "timeout (120s)" end
+        return table_sink(chunk, err)
+    end
+    local _, status = with_net_timeout(30, function()
+        return transport_request({ url = url, method = "GET", headers = headers, sink = sink })
+    end)
     if type(status) ~= "number" then
         Un.set_error("Network error fetching logs: " .. tostring(status))
         return nil, nil
@@ -1301,7 +1355,11 @@ local function stream_once(source, grep, level, since_arg, on_line, opts, last_r
         end
         return 1
     end
-    local _, status = transport_request({ url = url, method = "GET", headers = headers, sink = sink })
+    -- 120s without any bytes (keepalives included) aborts the connection so
+    -- the caller reconnects (cf. curl --speed-time 120 --speed-limit 1).
+    local _, status = with_net_timeout(120, function()
+        return transport_request({ url = url, method = "GET", headers = headers, sink = sink })
+    end)
     if type(status) ~= "number" then status = 0 end
     return status, last_recv
 end
@@ -1353,14 +1411,9 @@ end
 local function paas_write_cursor()
     local p = paas_cursor_path()
     if not p then return end
-    local f = io.open(p, "w")
-    if not f then
-        os.execute("mkdir -p -m 700 '" .. os.getenv("HOME"):gsub("'", "'\\''") .. "/.unsandbox'")
-        f = io.open(p, "w")
-        if not f then return end
-    end
-    f:write(tostring(os.time()) .. "\n")
-    f:close()
+    local dir = p:match("^(.*)/[^/]*$")
+    if dir then os.execute("mkdir -p -m 700 " .. shell_quote(dir)) end
+    write_private_file(p, tostring(os.time()) .. "\n")
 end
 
 local function paas_print_tagged(src, line)
@@ -1555,17 +1608,6 @@ local function run_file(filename, target_os)
     end
 end
 
--- Write content to path with mode 0600 from creation onward
-local function write_private_file(path, content)
-    os.execute("umask 077 && : > " .. shell_quote(path))
-    local f = io.open(path, "w")
-    if not f then return false end
-    f:write(content)
-    f:close()
-    os.execute("chmod 600 " .. shell_quote(path))
-    return true
-end
-
 local function stdin_is_tty()
     local r = os.execute("test -t 0")
     return r == true or r == 0
@@ -1613,16 +1655,7 @@ local function rewrite_accounts_csv(path, public_key, new_secret)
     end
     if not changed then return false end
 
-    local dir, base = path:match("^(.*)/([^/]+)$")
-    if not dir then dir, base = ".", path end
-    local tmp = dir .. "/." .. base .. "." .. tostring(os.time()) .. tostring(math.random(100000, 999999)) .. ".tmp"
-    if not write_private_file(tmp, table.concat(lines, "\n")) then
-        os.remove(tmp)
-        return false
-    end
-    local ok = os.rename(tmp, path)
-    if not ok then os.remove(tmp) end
-    return ok and true or false
+    return write_private_file(path, table.concat(lines, "\n"))
 end
 
 -- POST /keys/self/rotate-secret with body {}, optionally with sudo headers.

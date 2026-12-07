@@ -234,7 +234,7 @@ SCR-MAX 2048 + constant CMD-MAX
 \ Never passes -L: signed requests are not replayed to redirect targets.
 : curl-fn ( -- )
     s\" trap 'exit 1' USR1\n" cmd+
-    s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl -D \"$h\" \"$@\" >\"$b\"; rc=$?; " cmd+
+    s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -D \"$h\" \"$@\" >\"$b\"; rc=$?; " cmd+
     s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; p=$a; done; " cmd+
     s\" case $st in 402|429) ;; 403) jq -e '((.error // \"\") as $e | [\"credit_required\",\"out_of_credit\",\"payment_required\",\"insufficient_credit\"] | index($e)) or ([.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != \"\")) | length > 0)' \"$f\" >/dev/null 2>&1 || { cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; } ;; " cmd+
     s\" *) cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc ;; esac; msg=$(jq -r '.message // .error // empty' \"$f\" 2>/dev/null); url=$(jq -r '.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty' \"$f\" 2>/dev/null); " cmd+
@@ -249,7 +249,11 @@ SCR-MAX 2048 + constant CMD-MAX
     s\" \nUNSB_EOF\n)\"" cmd+
     scr-cmd scr-cmd-len @
 ;
-: script-run ( -- )  script-cmd system ;
+\ Exit status of our last request script (0 until one runs): handlers and
+\ main exit with it, so a failing request never reports success.
+variable last-rc
+0 last-rc !
+: script-run ( -- )  script-cmd system $? 8 rshift 255 and last-rc ! ;
 : idx-str ( -- addr len )
     account-index @ dup 0< if drop s\" -1" else 0 <# #s #> then
 ;
@@ -300,6 +304,20 @@ variable sq-fid
         endcase
     loop
     s\" '" sq-fid @ write-file throw
+;
+
+\ Emit "set --" plus args start-idx .. argc-1 as quoted shell words: our
+\ request script runs under `bash -c` with no positional args, so this is
+\ how our handlers' options reach $1 $2 ... (never as script text).
+variable sa-fid
+: write-set-args ( start-idx fid -- )
+    sa-fid !
+    s\" set --" sa-fid @ write-file throw
+    argc @ arg-shift @ - over max swap ?do
+        s\"  " sa-fid @ write-file throw
+        i sarg sa-fid @ write-sh-quoted
+    loop
+    s\" \n" sa-fid @ write-file throw
 ;
 
 \ Load the public key from accounts.csv row n into csv-pk-buf (bash prints
@@ -403,11 +421,13 @@ variable sq-fid
     s\" fi" r@ write-line throw
     s\" jq -r '.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
     s\" jq -r '.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
+    s\" EC=$(jq -r 'if (.exit_code | type) == \"number\" then .exit_code elif .error then 1 else 0 end' \"$RESP_FILE\" 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
     s\" rm -f \"$RESP_FILE\"" r@ write-line throw
+    s\" exit $((EC > 255 ? 255 : EC))" r@ write-line throw
     r> close-file throw
 
     script-run
-    (bye)
+    last-rc @ (bye)
 ;
 
 \ Session list
@@ -649,29 +669,30 @@ variable sq-fid
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" SERVICE_ID=''; ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
-    s\" i=4" r@ write-line throw
-    s\" SERVICE_ID=$3" r@ write-line throw
-    s\" while [ $i -le $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     -e) ((i++)); VAL=${!i}" r@ write-line throw
-    s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\\n$VAL\"; else ENV_CONTENT=\"$VAL\"; fi ;;" r@ write-line throw
-    s\"     --env-file) ((i++)); ENV_FILE=${!i} ;;" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    4 sarg r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    5 r@ write-set-args
+    s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     -e) shift; VAL=${1-}" r@ write-line throw
+    s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$VAL\"; else ENV_CONTENT=$VAL; fi ;;" r@ write-line throw
+    s\"     --env-file) shift; ENV_FILE=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" if [ -n \"$ENV_FILE\" ] && [ -f \"$ENV_FILE\" ]; then" r@ write-line throw
     s\"   while IFS= read -r line || [ -n \"$line\" ]; do" r@ write-line throw
     s\"     case \"$line\" in \"#\"*|\"\") continue ;; esac" r@ write-line throw
-    s\"     if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\\n$line\"; else ENV_CONTENT=\"$line\"; fi" r@ write-line throw
+    s\"     if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$line\"; else ENV_CONTENT=$line; fi" r@ write-line throw
     s\"   done < \"$ENV_FILE\"" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ -z \"$ENV_CONTENT\" ]; then echo -e '\\x1b[31mError: No environment variables to set\\x1b[0m' >&2; exit 1; fi" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/env:$ENV_CONTENT\"" r@ write-line throw
-    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" echo -e \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -746,7 +767,9 @@ variable sq-fid
         s\"   DUMP_FILE=" r@ write-file throw
         r@ write-sh-quoted
         s\" \n" r@ write-file throw
-        s\"   printf '%s\\n' \"$STDOUT\" > \"$DUMP_FILE\" && chmod 755 \"$DUMP_FILE\" && echo \"Bootstrap saved to $DUMP_FILE\"" r@ write-line throw
+        s\"   if [ -L \"$DUMP_FILE\" ]; then echo \"Error: refusing to write through symlink: $DUMP_FILE\" >&2; exit 1; fi" r@ write-line throw
+        s\"   DUMP_TMP=$(mktemp \"$(dirname -- \"$DUMP_FILE\")/.un-bootstrap.XXXXXX\") || exit 1" r@ write-line throw
+        s\"   if chmod 600 \"$DUMP_TMP\" && printf '%s\\n' \"$STDOUT\" > \"$DUMP_TMP\" && mv -f -- \"$DUMP_TMP\" \"$DUMP_FILE\"; then echo \"Bootstrap saved to $DUMP_FILE\"; else rm -f -- \"$DUMP_TMP\"; echo \"Error: could not write $DUMP_FILE\" >&2; exit 1; fi" r@ write-line throw
     then
     s\" else" r@ write-line throw
     s\"   echo -e '\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m' >&2" r@ write-line throw
@@ -770,40 +793,35 @@ variable sq-fid
     r@ write-sk
     s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''" r@ write-line throw
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
-    s\" i=3" r@ write-line throw
-    s\" while [ $i -lt $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     --name) ((i++)); NAME=${!i} ;;" r@ write-line throw
-    s\"     --ports) ((i++)); PORTS=${!i} ;;" r@ write-line throw
-    s\"     --domains) ((i++)); DOMAINS=${!i} ;;" r@ write-line throw
-    s\"     --type) ((i++)); TYPE=${!i} ;;" r@ write-line throw
-    s\"     --bootstrap) ((i++)); BOOTSTRAP=${!i} ;;" r@ write-line throw
-    s\"     --bootstrap-file) ((i++)); BOOTSTRAP_FILE=${!i} ;;" r@ write-line throw
-    s\"     -e) ((i++)); VAL=${!i}" r@ write-line throw
-    s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\\n$VAL\"; else ENV_CONTENT=\"$VAL\"; fi ;;" r@ write-line throw
-    s\"     --env-file) ((i++)); ENV_FILE=${!i} ;;" r@ write-line throw
-    s\"     -f) ((i++)); FILE=${!i}" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
+    s\"     --ports) shift; PORTS=${1-} ;;" r@ write-line throw
+    s\"     --domains) shift; DOMAINS=${1-} ;;" r@ write-line throw
+    s\"     --type) shift; TYPE=${1-} ;;" r@ write-line throw
+    s\"     --bootstrap) shift; BOOTSTRAP=${1-} ;;" r@ write-line throw
+    s\"     --bootstrap-file) shift; BOOTSTRAP_FILE=${1-} ;;" r@ write-line throw
+    s\"     -e) shift; VAL=${1-}" r@ write-line throw
+    s\"       if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$VAL\"; else ENV_CONTENT=$VAL; fi ;;" r@ write-line throw
+    s\"     --env-file) shift; ENV_FILE=${1-} ;;" r@ write-line throw
+    s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
-    s\"         BASENAME=$(basename \"$FILE\")" r@ write-line throw
-    s\"         CONTENT=$(base64 -w0 \"$FILE\")" r@ write-line throw
-    s\"         if [ -z \"$INPUT_FILES\" ]; then" r@ write-line throw
-    s\"           INPUT_FILES=\"{\\\"filename\\\":\\\"$BASENAME\\\",\\\"content\\\":\\\"$CONTENT\\\"}\"" r@ write-line throw
-    s\"         else" r@ write-line throw
-    s\"           INPUT_FILES=\"$INPUT_FILES,{\\\"filename\\\":\\\"$BASENAME\\\",\\\"content\\\":\\\"$CONTENT\\\"}\"" r@ write-line throw
-    s\"         fi" r@ write-line throw
+    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
+    s\"         OBJ=$(base64 -w0 -- \"$FILE\" | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
+    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
     s\"       else" r@ write-line throw
     s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
     s\"         exit 1" r@ write-line throw
     s\"       fi ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" # Parse env file if specified" r@ write-line throw
     s\" if [ -n \"$ENV_FILE\" ] && [ -f \"$ENV_FILE\" ]; then" r@ write-line throw
     s\"   while IFS= read -r line || [ -n \"$line\" ]; do" r@ write-line throw
     s\"     case \"$line\" in \"#\"*|\"\") continue ;; esac" r@ write-line throw
-    s\"     if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\\n$line\"; else ENV_CONTENT=\"$line\"; fi" r@ write-line throw
+    s\"     if [ -n \"$ENV_CONTENT\" ]; then ENV_CONTENT=\"$ENV_CONTENT\"$'\\n'\"$line\"; else ENV_CONTENT=$line; fi" r@ write-line throw
     s\"   done < \"$ENV_FILE\"" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" [ -z \"$NAME\" ] && echo 'Error: --name required' && exit 1" r@ write-line throw
@@ -832,8 +850,8 @@ variable sq-fid
     s\"     echo -e '\\x1b[33mSetting vault for service...\\x1b[0m'" r@ write-line throw
     s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"     MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/env:$ENV_CONTENT\"" r@ write-line throw
-    s\"     SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"     echo -e \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"     printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
     s\"   fi" r@ write-line throw
     s\" fi" r@ write-line throw
     r> close-file throw
@@ -869,7 +887,7 @@ variable sq-fid
     s\" if [ \"$billing\" = credit ] && [ -n \"$credit\" ]; then printf 'Credit: $%s\\n' \"$credit\"; fi" r@ write-line throw
     s\" printf 'Status: %s\\nExpires: %s\\nTime Remaining: %s\\n' \"$status\" \"$exp\" \"$rem\"" r@ write-line throw
     r> close-file throw
-    script-run $? 8 rshift 255 and (bye)
+    script-run last-rc @ (bye)
 ;
 
 \ Handle key subcommand
@@ -982,18 +1000,18 @@ variable rot-len
 
     argc @ 3 < if
         0 validate-key
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2 sarg 2dup s\" --buy-credit" compare 0= if
         2drop
         1 validate-key
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2drop
     0 validate-key
-    0 (bye)
+    last-rc @ (bye)
 ;
 
 \ Session create with input_files support
@@ -1005,30 +1023,27 @@ variable rot-len
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" SHELL='bash'" r@ write-line throw
+    s\" UN_SHELL='bash'" r@ write-line throw
     s\" INPUT_FILES=''" r@ write-line throw
-    s\" for ((i=2; i<$#; i++)); do" r@ write-line throw
-    s\"   case ${!i} in" r@ write-line throw
-    s\"     --shell|-s) ((i++)); SHELL=${!i} ;;" r@ write-line throw
-    s\"     -f) ((i++)); FILE=${!i}" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --shell|-s) shift; UN_SHELL=${1-} ;;" r@ write-line throw
+    s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
-    s\"         BASENAME=$(basename \"$FILE\")" r@ write-line throw
-    s\"         CONTENT=$(base64 -w0 \"$FILE\")" r@ write-line throw
-    s\"         if [ -z \"$INPUT_FILES\" ]; then" r@ write-line throw
-    s\"           INPUT_FILES=\"{\\\"filename\\\":\\\"$BASENAME\\\",\\\"content\\\":\\\"$CONTENT\\\"}\"" r@ write-line throw
-    s\"         else" r@ write-line throw
-    s\"           INPUT_FILES=\"$INPUT_FILES,{\\\"filename\\\":\\\"$BASENAME\\\",\\\"content\\\":\\\"$CONTENT\\\"}\"" r@ write-line throw
-    s\"         fi" r@ write-line throw
+    s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
+    s\"         OBJ=$(base64 -w0 -- \"$FILE\" | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
+    s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
     s\"       else" r@ write-line throw
     s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
     s\"         exit 1" r@ write-line throw
     s\"       fi ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
+    s\" BODY=$(jq -cn --arg s \"$UN_SHELL\" '{shell: $s}')" r@ write-line throw
     s\" if [ -n \"$INPUT_FILES\" ]; then" r@ write-line throw
-    s\"   BODY=\"{\\\"shell\\\":\\\"$SHELL\\\",\\\"input_files\\\":[$INPUT_FILES]}\"" r@ write-line throw
-    s\" else" r@ write-line throw
-    s\"   BODY=\"{\\\"shell\\\":\\\"$SHELL\\\"}\"" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" BODY" r@ write-os
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
@@ -1049,12 +1064,12 @@ variable rot-len
 
     2 sarg 2dup s\" --list" compare 0= if
         2drop session-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -l" compare 0= if
         2drop session-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --kill" compare 0= if
@@ -1064,23 +1079,23 @@ variable rot-len
             1 (bye)
         then
         3 sarg session-kill
-        0 (bye)
+        last-rc @ (bye)
     then
 
     \ Check for --shell or -f flags (create session)
     2dup s\" --shell" compare 0= if
         2drop session-create
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -s" compare 0= if
         2drop session-create
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -f" compare 0= if
         2drop session-create
-        0 (bye)
+        last-rc @ (bye)
     then
 
     \ Check if argument starts with '-'
@@ -1093,7 +1108,7 @@ variable rot-len
 
     2drop
     session-create
-    0 (bye)
+    last-rc @ (bye)
 ;
 
 \ Handle service subcommand
@@ -1105,17 +1120,17 @@ variable rot-len
 
     2 sarg 2dup s\" --list" compare 0= if
         2drop service-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -l" compare 0= if
         2drop service-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --name" compare 0= if
         2drop service-create
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --info" compare 0= if
@@ -1125,7 +1140,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-info
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --logs" compare 0= if
@@ -1135,7 +1150,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-logs
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --freeze" compare 0= if
@@ -1145,7 +1160,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-sleep
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --unfreeze" compare 0= if
@@ -1155,7 +1170,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-wake
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --destroy" compare 0= if
@@ -1165,7 +1180,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-destroy
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --resize" compare 0= if
@@ -1186,7 +1201,7 @@ variable rot-len
                 1 (bye)
             then
             3 sarg 5 sarg service-resize
-            0 (bye)
+            last-rc @ (bye)
         then
         2dup s\" -v" compare 0= if
             2drop
@@ -1195,7 +1210,7 @@ variable rot-len
                 1 (bye)
             then
             3 sarg 5 sarg service-resize
-            0 (bye)
+            last-rc @ (bye)
         then
         2drop
         s\" Error: --resize requires --vcpu N" type cr
@@ -1225,7 +1240,7 @@ variable rot-len
             0 0
         then
         service-dump-bootstrap
-        0 (bye)
+        last-rc @ (bye)
     then
 
     \ Handle env subcommand: service env <action> <service_id> [options]
@@ -1242,7 +1257,7 @@ variable rot-len
                 1 (bye)
             then
             4 sarg service-env-status
-            0 (bye)
+            last-rc @ (bye)
         then
         2dup s\" set" compare 0= if
             2drop
@@ -1251,7 +1266,7 @@ variable rot-len
                 1 (bye)
             then
             service-env-set
-            0 (bye)
+            last-rc @ (bye)
         then
         2dup s\" export" compare 0= if
             2drop
@@ -1260,7 +1275,7 @@ variable rot-len
                 1 (bye)
             then
             4 sarg service-env-export
-            0 (bye)
+            last-rc @ (bye)
         then
         2dup s\" delete" compare 0= if
             2drop
@@ -1269,7 +1284,7 @@ variable rot-len
                 1 (bye)
             then
             4 sarg service-env-delete
-            0 (bye)
+            last-rc @ (bye)
         then
         2drop
         s\" Error: Unknown env action. Use status, set, export, or delete" type cr
@@ -1287,7 +1302,7 @@ variable rot-len
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" CACHE_TTL=3600" r@ write-line throw
-    s\" CACHE_FILE=\"$HOME/.unsandbox/languages.json\"" r@ write-line throw
+    s\" if [ -n \"$HOME\" ]; then CACHE_DIR=\"$HOME/.unsandbox\"; CACHE_FILE=\"$CACHE_DIR/languages.json\"; else CACHE_DIR=; CACHE_FILE=; fi" r@ write-line throw
     s\" JSON_OUTPUT=" r@ write-file throw
     if
         s\" 1" r@ write-line throw
@@ -1299,7 +1314,7 @@ variable rot-len
     s\" \n" r@ write-file throw
     r@ write-sk
     \ Check cache first
-    s\" if [ -f \"$CACHE_FILE\" ]; then" r@ write-line throw
+    s\" if [ -n \"$CACHE_FILE\" ] && [ ! -L \"$CACHE_FILE\" ] && [ -f \"$CACHE_FILE\" ]; then" r@ write-line throw
     s\"     CACHE_TS=$(jq -r '.timestamp // 0' \"$CACHE_FILE\" 2>/dev/null)" r@ write-line throw
     s\"     CURRENT_TS=$(date +%s)" r@ write-line throw
     s\"     AGE=$((CURRENT_TS - CACHE_TS))" r@ write-line throw
@@ -1319,8 +1334,11 @@ variable rot-len
     s\" RESP=$(curl -s -X GET \"$UN_API/languages\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\")" r@ write-line throw
     s\" LANGS=$(echo \"$RESP\" | jq -c '.languages // []')" r@ write-line throw
     \ Save to cache
-    s\" mkdir -p \"$HOME/.unsandbox\"" r@ write-line throw
-    s\" echo \"{\\\"languages\\\":$LANGS,\\\"timestamp\\\":$(date +%s)}\" > \"$CACHE_FILE\"" r@ write-line throw
+    s\" if [ -n \"$CACHE_FILE\" ] && [ -n \"$LANGS\" ] && mkdir -p -- \"$CACHE_DIR\" && [ ! -L \"$CACHE_FILE\" ]; then" r@ write-line throw
+    s\"     CACHE_TMP=$(mktemp \"$CACHE_DIR/.languages.XXXXXX\") && {" r@ write-line throw
+    s\"         jq -cn --argjson l \"$LANGS\" --argjson t \"$(date +%s)\" '{languages: $l, timestamp: $t}' > \"$CACHE_TMP\" && mv -f -- \"$CACHE_TMP\" \"$CACHE_FILE\" || rm -f -- \"$CACHE_TMP\"" r@ write-line throw
+    s\"     }" r@ write-line throw
+    s\" fi" r@ write-line throw
     \ Output
     s\" if [ \"$JSON_OUTPUT\" = \"1\" ]; then" r@ write-line throw
     s\"     echo \"$LANGS\"" r@ write-line throw
@@ -1335,18 +1353,18 @@ variable rot-len
 : handle-languages ( -- )
     argc @ 3 < if
         0 languages-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2 sarg 2dup s\" --json" compare 0= if
         2drop
         1 languages-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2drop
     0 languages-list
-    0 (bye)
+    last-rc @ (bye)
 ;
 
 \ Image list
@@ -1529,14 +1547,13 @@ variable rot-len
     s\" \n" r@ write-file throw
     r@ write-sk
     s\" NAME=''; PORTS=''" r@ write-line throw
-    s\" i=4" r@ write-line throw
-    s\" while [ $i -le $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     --name) ((i++)); NAME=${!i} ;;" r@ write-line throw
-    s\"     --ports) ((i++)); PORTS=${!i} ;;" r@ write-line throw
+    4 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
+    s\"     --ports) shift; PORTS=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" BODY='{}'" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
@@ -1563,13 +1580,12 @@ variable rot-len
     s\" \n" r@ write-file throw
     r@ write-sk
     s\" NAME=''" r@ write-line throw
-    s\" i=4" r@ write-line throw
-    s\" while [ $i -le $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     --name) ((i++)); NAME=${!i} ;;" r@ write-line throw
+    4 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" BODY='{}'" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
@@ -1592,15 +1608,14 @@ variable rot-len
     s\" \n" r@ write-file throw
     r@ write-sk
     s\" SOURCE_ID=''; SOURCE_TYPE=''; NAME=''" r@ write-line throw
-    s\" i=3" r@ write-line throw
-    s\" while [ $i -le $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     --publish) ((i++)); SOURCE_ID=${!i} ;;" r@ write-line throw
-    s\"     --source-type) ((i++)); SOURCE_TYPE=${!i} ;;" r@ write-line throw
-    s\"     --name) ((i++)); NAME=${!i} ;;" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --publish) shift; SOURCE_ID=${1-} ;;" r@ write-line throw
+    s\"     --source-type) shift; SOURCE_TYPE=${1-} ;;" r@ write-line throw
+    s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" [ -z \"$SOURCE_TYPE\" ] && echo -e '\\x1b[31mError: --source-type required (service or snapshot)\\x1b[0m' >&2 && exit 1" r@ write-line throw
     s\" BODY=$(jq -cn --arg t \"$SOURCE_TYPE\" --arg i \"$SOURCE_ID\" '{source_type: $t, source_id: $i}')" r@ write-line throw
@@ -1859,22 +1874,21 @@ variable rot-len
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" CLONE_TYPE='session'; NAME=''; PORTS=''; SHELL=''" r@ write-line throw
-    s\" i=4" r@ write-line throw
-    s\" while [ $i -le $# ]; do" r@ write-line throw
-    s\"   arg=${!i}" r@ write-line throw
-    s\"   case \"$arg\" in" r@ write-line throw
-    s\"     --type) ((i++)); CLONE_TYPE=${!i} ;;" r@ write-line throw
-    s\"     --name) ((i++)); NAME=${!i} ;;" r@ write-line throw
-    s\"     --ports) ((i++)); PORTS=${!i} ;;" r@ write-line throw
-    s\"     --shell) ((i++)); SHELL=${!i} ;;" r@ write-line throw
+    s\" CLONE_TYPE='session'; NAME=''; PORTS=''; UN_SHELL=''" r@ write-line throw
+    4 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --type) shift; CLONE_TYPE=${1-} ;;" r@ write-line throw
+    s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
+    s\"     --ports) shift; PORTS=${1-} ;;" r@ write-line throw
+    s\"     --shell) shift; UN_SHELL=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
-    s\"   ((i++))" r@ write-line throw
+    s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
     s\" BODY=$(jq -cn --arg t \"$CLONE_TYPE\" '{clone_type: $t}')" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
     s\" [ -n \"$PORTS\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
-    s\" [ -n \"$SHELL\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg s \"$SHELL\" '. + {shell: $s}')" r@ write-line throw
+    s\" [ -n \"$UN_SHELL\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg s \"$UN_SHELL\" '. + {shell: $s}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/clone:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -1888,17 +1902,17 @@ variable rot-len
 : handle-snapshot ( -- )
     argc @ 3 < if
         snapshot-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2 sarg 2dup s\" --list" compare 0= if
         2drop snapshot-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -l" compare 0= if
         2drop snapshot-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --info" compare 0= if
@@ -1908,7 +1922,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-info
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --restore" compare 0= if
@@ -1918,7 +1932,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-restore
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --delete" compare 0= if
@@ -1928,7 +1942,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-delete
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --lock" compare 0= if
@@ -1938,7 +1952,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-lock
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --unlock" compare 0= if
@@ -1948,7 +1962,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-unlock
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --clone" compare 0= if
@@ -1958,7 +1972,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg snapshot-clone
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2drop
@@ -1975,12 +1989,12 @@ variable rot-len
 
     2 sarg 2dup s\" --list" compare 0= if
         2drop image-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" -l" compare 0= if
         2drop image-list
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --info" compare 0= if
@@ -1990,7 +2004,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-info
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --delete" compare 0= if
@@ -2000,7 +2014,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-delete
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --lock" compare 0= if
@@ -2010,7 +2024,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-lock
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --unlock" compare 0= if
@@ -2020,7 +2034,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-unlock
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --publish" compare 0= if
@@ -2030,7 +2044,7 @@ variable rot-len
             1 (bye)
         then
         image-publish
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --visibility" compare 0= if
@@ -2040,7 +2054,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg 4 sarg image-visibility
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --spawn" compare 0= if
@@ -2050,7 +2064,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-spawn
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" --clone" compare 0= if
@@ -2060,7 +2074,7 @@ variable rot-len
             1 (bye)
         then
         3 sarg image-clone
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2drop
@@ -2203,7 +2217,7 @@ variable rot-len
     s\"   sleep \"$DL\"; DL=$((DL * 2)); [ \"$DL\" -gt 30 ] && DL=30; RC=1" r@ write-line throw
     s\" done" r@ write-line throw
     r> close-file throw
-    script-run $? 8 rshift 255 and (bye)
+    script-run last-rc @ (bye)
 ;
 
 : paas-usage ( -- )
@@ -2264,7 +2278,7 @@ variable rot-len
     \ -h / --help: print usage and exit 0
     1 arg 2dup s\" -h" compare 0= >r s\" --help" compare 0= r> or if
         print-usage
-        0 (bye)
+        last-rc @ (bye)
     then
 
     \ Global options before our subcommand: --account N, --os OS, --os=OS
@@ -2306,37 +2320,37 @@ variable rot-len
     \ Check for subcommands
     2dup s\" session" compare 0= if
         2drop handle-session
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" service" compare 0= if
         2drop handle-service
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" image" compare 0= if
         2drop handle-image
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" snapshot" compare 0= if
         2drop handle-snapshot
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" key" compare 0= if
         2drop handle-key
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" languages" compare 0= if
         2drop handle-languages
-        0 (bye)
+        last-rc @ (bye)
     then
 
     2dup s\" paas" compare 0= if
         2drop handle-paas
-        0 (bye)
+        last-rc @ (bye)
     then
 
     \ Default: execute file

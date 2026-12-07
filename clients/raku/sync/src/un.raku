@@ -1555,7 +1555,7 @@ sub logs-query(@pairs) {
 sub portal-curl-args(Str $path, Str $url, @extra, Str :$public-key, Str :$secret-key, Int :$account-index = -1) {
     my ($pk, $sk) = ($public-key.defined && $secret-key.defined)
         ?? ($public-key, $secret-key) !! get-credentials(:$account-index);
-    my @args = 'curl', '-s', |@extra, '-H', 'User-Agent: un-cli/2.0', '-H', "Authorization: Bearer $pk";
+    my @args = 'curl', '-s', '--connect-timeout', '30', |@extra, '-H', 'User-Agent: un-cli/2.0', '-H', "Authorization: Bearer $pk";
     if $sk {
         my $timestamp = now.Int;
         @args.append: '-H', "X-Timestamp: $timestamp", '-H', "X-Signature: {sign-request($sk, $timestamp, 'GET', $path, '')}";
@@ -1568,7 +1568,7 @@ sub portal-curl-args(Str $path, Str $url, @extra, Str :$public-key, Str :$secret
 sub portal-logs-get(Str $source, Int $lines, $since, $grep, $level, *%cred) is export {
     my $path = "/logs/$source";
     my $url = $PORTAL_BASE ~ $path ~ logs-query((lines => $lines.Str, since => $since, grep => $grep, level => $level));
-    my $proc = CORE::<&run>(|portal-curl-args($path, $url, (), |%cred), :out);
+    my $proc = CORE::<&run>(|portal-curl-args($path, $url, ('--max-time', '120'), |%cred), :out);
     my $out = $proc.out.slurp(:close);
     if $out ~~ / ^ (.*) \n '__UN_HTTP__' (\d+) \n? $ / {
         return ($1.Int, ~$0);
@@ -1597,7 +1597,7 @@ sub logs-fetch(
 sub logs-stream-once(Str $source, $grep, $level, $since, &callback, Int $last-recv is copy, *%cred) {
     my $path = "/logs/$source/stream";
     my $url = $PORTAL_BASE ~ $path ~ logs-query((grep => $grep, level => $level, since => $since));
-    my @args = portal-curl-args($path, $url, ('-N', '--http1.1', '-H', 'Accept: text/event-stream', '-Y', '1', '-y', '120'), |%cred);
+    my @args = portal-curl-args($path, $url, ('-N', '--http1.1', '-H', 'Accept: text/event-stream', '--speed-time', '120', '--speed-limit', '1'), |%cred);
     my $proc = CORE::<&run>(|@args, :out);
     my $code = 0;
     for $proc.out.lines -> $line {
@@ -2409,12 +2409,36 @@ sub rewrite-accounts-csv(IO::Path $path, Str $public-key, Str $new-secret) retur
     my @fields = @lines[$idx].split(',');
     @fields[1] = $new-secret;
     @lines[$idx] = @fields.join(',');
-    my $tmp = $path.absolute.IO.parent.add(".{$path.basename}.{$*PID}.tmp");
-    $tmp.spurt('');
-    $tmp.chmod(0o600);
-    $tmp.spurt(@lines.join("\n"));
-    $tmp.rename($path);
+    write-private-atomic($path, @lines.join("\n"));
     return True;
+}
+
+#| Write $content to $path as 0600 via a random O_EXCL temp file in our same
+#| directory + rename. Refuses to follow a symlink at $path (dangling included).
+sub write-private-atomic($path, Str $content) {
+    my $target = $path.IO;
+    die "refusing to write through symlink: $target" if $target.l;
+    my $dir = $target.absolute.IO.parent;
+    my ($tmp, $fh);
+    for ^8 {
+        $tmp = $dir.add(".{$target.basename}.{$*PID}.{(^1_000_000_000).pick}.tmp");
+        $fh = try $tmp.open(:x);
+        last if $fh;
+    }
+    die "could not create temp file for $target" unless $fh;
+    {
+        $tmp.chmod(0o600);
+        $fh.print($content);
+        $fh.close;
+        $tmp.rename($target);
+        CATCH {
+            default {
+                try $fh.close;
+                try $tmp.unlink;
+                .rethrow;
+            }
+        }
+    }
 }
 
 #| POST /keys/self/rotate-secret, body {}; headers go through a 0600 file, never argv.
@@ -2496,9 +2520,7 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
             } else {
                 $dir.mkdir(0o700);
                 $dir.chmod(0o700);
-                $challenge-file.spurt('');
-                $challenge-file.chmod(0o600);
-                $challenge-file.spurt($challenge);
+                write-private-atomic($challenge-file, $challenge);
                 say "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE";
                 exit 0;
             }
@@ -2986,7 +3008,7 @@ sub paas-write-cursor() {
     my $p = paas-cursor-path() or return;
     my $dir = $p.parent;
     unless $dir.d { try { $dir.mkdir(0o700) } }
-    try { $p.spurt("{now.Int}\n") };
+    try { write-private-atomic($p, "{now.Int}\n") };
 }
 
 sub paas-print-tagged($src, $line) {

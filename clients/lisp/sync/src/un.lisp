@@ -119,10 +119,10 @@
       data)))
 
 (defun base64-encode-file (filename)
-  "Base64 encode a file using shell command"
-  (let* ((cmd (format nil "base64 -w0 ~a" (uiop:escape-sh-token filename)))
-         (result (string-trim '(#\Space #\Tab #\Newline #\Return)
-                             (uiop:run-program cmd :output :string))))
+  "Base64 encode a file via base64(1) with an argv list (no shell; -- ends options)"
+  (let* ((result (string-trim '(#\Space #\Tab #\Newline #\Return)
+                             (uiop:run-program (list "base64" "-w0" "--" (namestring filename))
+                                               :output :string))))
     result))
 
 (defun build-input-files-json (files)
@@ -134,7 +134,7 @@
                         (let* ((basename (file-namestring f))
                                (content (base64-encode-file f)))
                           (format nil "{\"filename\":\"~a\",\"content\":\"~a\"}"
-                                  basename content)))
+                                  (escape-json basename) content)))
                       files))))
 
 (defparameter *curl-max-time* "120"
@@ -706,9 +706,7 @@
            (if stdout-val
                (if service-type
                    (progn
-                     (with-open-file (stream service-type :direction :output :if-exists :supersede)
-                       (write-string stdout-val stream))
-                     (uiop:run-program (list "chmod" "755" service-type))
+                     (write-private-file service-type stdout-val #o755)
                      (format t "Bootstrap saved to ~a~%" service-type))
                    (format t "~a" stdout-val))
                (progn
@@ -735,9 +733,9 @@
               (bootstrap-content-json (if bootstrap-file
                                           (format nil ",\"bootstrap_content\":\"~a\"" (escape-json (read-file bootstrap-file)))
                                           ""))
-              (type-json (if service-type (format nil ",\"service_type\":\"~a\"" service-type) ""))
+              (type-json (if service-type (format nil ",\"service_type\":\"~a\"" (escape-json service-type)) ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a}" name ports-json bootstrap-json bootstrap-content-json type-json (os-json) input-files-json))
+              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (os-json) input-files-json))
               (response (curl-post api-key "/services" json))
               (service-id (parse-json-field response "id")))
          (format t "~aService created~a~%" *green* *reset*)
@@ -904,14 +902,45 @@
         (t (let ((acc-env (uiop:getenv "UNSANDBOX_ACCOUNT")))
              (find-csv (if acc-env (handler-case (parse-integer acc-env) (error () 0)) 0))))))))
 
-(defun write-private-file (path content)
-  "Write CONTENT to PATH with mode 0600 (umask 077 while creating)."
-  (let ((old-umask (sb-posix:umask #o077)))
-    (unwind-protect
-         (with-open-file (stream path :direction :output :if-exists :supersede)
-           (write-string content stream))
-      (sb-posix:umask old-umask)))
-  (sb-posix:chmod path #o600))
+(defvar *private-file-random-state* (make-random-state t))
+
+(defun write-private-file (path content &optional (mode #o600))
+  "Atomically write CONTENT to PATH (default mode 0600). Refuses a symlink at
+   PATH (dangling ones too), creates a random O_CREAT|O_EXCL temp in the same
+   directory, writes, then rename(2)s it over PATH. On error the temp is removed
+   and the error re-signalled."
+  (let ((path (namestring path)))
+    (handler-case
+        (let ((st (sb-posix:lstat path)))
+          (when (sb-posix:s-islnk (sb-posix:stat-mode st))
+            (error "Refusing to write ~a: it is a symlink" path)))
+      (sb-posix:syscall-error (c)
+        (unless (eql (sb-posix:syscall-errno c) sb-posix:enoent)
+          (error c))))
+    (let ((fd nil) (tmp nil) (done nil))
+      (loop for attempt from 1 to 8 do
+        (setf tmp (format nil "~a.~a.~36r.tmp" path (sb-posix:getpid)
+                          (random (expt 2 62) *private-file-random-state*)))
+        (handler-case
+            (progn
+              (setf fd (sb-posix:open tmp (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o600))
+              (return))
+          (sb-posix:syscall-error (c)
+            (unless (and (eql (sb-posix:syscall-errno c) sb-posix:eexist) (< attempt 8))
+              (error c)))))
+      (unwind-protect
+           (let ((stream (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :buffering :full)))
+             (setf fd nil) ; closing the stream closes the fd
+             (unwind-protect
+                  (progn
+                    (write-string content stream)
+                    (finish-output stream))
+               (close stream))
+             (sb-posix:chmod tmp mode)
+             (sb-posix:rename tmp path)
+             (setf done t))
+        (when fd (ignore-errors (sb-posix:close fd)))
+        (unless done (ignore-errors (sb-posix:unlink tmp)))))))
 
 (defun rewrite-accounts-csv (path public-key new-secret)
   "Replace the secret on the line whose first field is PUBLIC-KEY. Every other line,
@@ -932,10 +961,7 @@
                                  line)))))
                    lines)))
     (when changed
-      (let ((tmp (format nil "~a/.~a.~a.tmp" (directory-namestring (truename path))
-                         (file-namestring path) (sb-posix:getpid))))
-        (write-private-file tmp (format nil "~{~a~^~%~}" new-lines))
-        (sb-posix:rename tmp (namestring (truename path)))))
+      (write-private-file (namestring (truename path)) (format nil "~{~a~^~%~}" new-lines)))
     changed))
 
 (defun stdin-tty-p ()
@@ -1049,13 +1075,13 @@
 ;; Image access management functions
 (defun image-grant-access (id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"trusted_api_key\":\"~a\"}" trusted-key)))
+         (json (format nil "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format nil "/images/~a/grant-access" id) json)
     (format t "~aAccess granted to: ~a~a~%" *green* trusted-key *reset*)))
 
 (defun image-revoke-access (id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"trusted_api_key\":\"~a\"}" trusted-key)))
+         (json (format nil "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format nil "/images/~a/revoke-access" id) json)
     (format t "~aAccess revoked from: ~a~a~%" *green* trusted-key *reset*)))
 
@@ -1289,13 +1315,15 @@
   (ignore-errors
     (let ((dir (format nil "~a/.unsandbox/" (or (uiop:getenv "HOME") "."))))
       (unless (probe-file dir) (sb-posix:mkdir dir #o700))
-      (with-open-file (out (log-cursor-path) :direction :output :if-exists :supersede)
-        (format out "~a~%" (unix-now))))))
+      (write-private-file (log-cursor-path) (format nil "~a~%" (unix-now))))))
 
 (defun logs-curl-args (public-key secret-key path url stream-p)
   "argv for curl (no shell); the secret only signs, it never reaches argv."
   (append (list "curl" "-s" "-A" "un-cli/2.0")
-          (when stream-p (list "-N" "--http1.1" "-H" "Accept: text/event-stream"))
+          (if stream-p
+              (list "-N" "--http1.1" "-H" "Accept: text/event-stream"
+                    "--connect-timeout" "30" "--speed-time" "120" "--speed-limit" "1")
+              (list "--connect-timeout" "30" "--max-time" "120"))
           (list "-w" (format nil "~%__UN_HTTP__%{http_code}~%"))
           (build-auth-headers public-key secret-key "GET" path "")
           (list url)))
@@ -1440,8 +1468,9 @@
 
 ;; Utility functions
 (defun health-check ()
-  (let* ((cmd (format nil "curl -s --max-time ~a ~a/health" *curl-max-time* (uiop:escape-sh-token (format nil "~a" *api-base*))))
-         (result (uiop:run-program cmd :output :string)))
+  (let* ((result (uiop:run-program (list "curl" "-s" "--connect-timeout" "30" "--max-time" *curl-max-time*
+                                         (format nil "~a/health" *api-base*))
+                                   :output :string)))
     (format t "~a~%" result)
     (search "ok" result)))
 

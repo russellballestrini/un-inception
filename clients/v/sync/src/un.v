@@ -51,6 +51,7 @@ import net.http
 import time
 import json2 as vjson
 
+const sdk_version = '4.4.0'
 const api_base = resolve_api_base()
 const portal_base = resolve_portal_base()
 const max_env_content_size = 65536
@@ -1276,12 +1277,17 @@ fn logs_fetch_raw(source string, lines int, since string, grep string, level str
 	header.add_custom('X-Timestamp', '${ts}') or {}
 	header.add_custom('X-Signature', sig) or {}
 	header.add_custom('User-Agent', 'un-cli/2.0') or {}
-	resp := http.fetch(http.FetchConfig{
+	// http.Request (not FetchConfig) so we can bound socket reads/writes: a
+	// stalled portal must not hang `paas logs` forever.
+	req := http.Request{
 		url:            url
 		method:         .get
 		header:         header
 		allow_redirect: false // never follow: HMAC headers must not leak cross-origin
-	}) or { return 0, '${err}' }
+		read_timeout:   120 * time.second
+		write_timeout:  30 * time.second
+	}
+	resp := req.do() or { return 0, '${err}' }
 	return resp.status_code, resp.body
 }
 
@@ -1319,8 +1325,43 @@ fn write_paas_cursor() {
 	if p == '' {
 		return
 	}
-	os.mkdir_all(os.dir(p)) or {}
-	os.write_file(p, '${time.now().unix()}\n') or {}
+	os.mkdir_all(os.dir(p), mode: 0o700) or {}
+	write_private_atomic(p, '${time.now().unix()}\n') or {}
+}
+
+// Write content to path as 0600, atomically: stage it inside a fresh 0700
+// directory beside path (os.mkdir fails if the name already exists, so nobody
+// can pre-plant a symlink there), then rename over path. Refuses when path
+// itself is a symlink (os.is_link uses lstat, so dangling links count too).
+fn write_private_atomic(path string, content string) ! {
+	if os.is_link(path) {
+		return error('refusing to write through symlink: ${path}')
+	}
+	dir := os.dir(path)
+	base := os.file_name(path)
+	mut stage := ''
+	mut made := false
+	for _ in 0 .. 8 {
+		stage = os.join_path(dir, '.${base}.${os.getpid()}.${time.now().unix_nano()}.tmp')
+		os.mkdir(stage, os.MkdirParams{ mode: 0o700 }) or { continue }
+		made = true
+		break
+	}
+	if !made {
+		return error('cannot create private temp dir beside ${path}')
+	}
+	defer {
+		os.rmdir_all(stage) or {}
+	}
+	tmp := os.join_path(stage, base)
+	mut f := os.open_file(tmp, 'w', 0o600)!
+	f.write_string(content) or {
+		f.close()
+		return err
+	}
+	f.close()
+	os.chmod(tmp, 0o600)!
+	os.rename(tmp, path)!
 }
 
 fn print_paas_error(status int, body string) {
@@ -1607,7 +1648,7 @@ fn cmd_health() {
 }
 
 fn cmd_version() {
-	println('un.v version 1.0.0')
+	println('un.v version ${sdk_version}')
 	println('API: ${api_base}')
 	println('Portal: ${portal_base}')
 }
@@ -1976,19 +2017,7 @@ fn rewrite_accounts_csv(path string, public_key string, new_secret string) bool 
 	if !changed {
 		return false
 	}
-	tmp := os.join_path(os.dir(path), '.${os.file_name(path)}.${os.getpid()}.tmp')
-	mut f := os.open_file(tmp, 'w', 0o600) or { return false }
-	f.write_string(lines.join('\n')) or {
-		f.close()
-		os.rm(tmp) or {}
-		return false
-	}
-	f.close()
-	os.chmod(tmp, 0o600) or {}
-	os.rename(tmp, path) or {
-		os.rm(tmp) or {}
-		return false
-	}
+	write_private_atomic(path, lines.join('\n')) or { return false }
 	return true
 }
 
@@ -2112,16 +2141,10 @@ fn cmd_key_rotate(otp_flag string, creds_csv string) {
 					eprintln('Error: ${err}')
 					exit(1)
 				}
-				mut f := os.open_file(challenge_file, 'w', 0o600) or {
+				write_private_atomic(challenge_file, challenge) or {
 					eprintln('Error: ${err}')
 					exit(1)
 				}
-				f.write_string(challenge) or {
-					eprintln('Error: ${err}')
-					exit(1)
-				}
-				f.close()
-				os.chmod(challenge_file, 0o600) or {}
 				println('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE')
 				return
 			}

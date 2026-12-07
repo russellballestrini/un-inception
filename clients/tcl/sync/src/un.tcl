@@ -165,6 +165,37 @@ namespace eval Un {
         return ""
     }
 
+    # Atomically write content to path (mode 0600): refuse a symlink at path
+    # (lstat catches dangling ones too), write a random O_EXCL temp in our same
+    # directory, then rename over path. On error our temp is removed and the
+    # error rethrown. translation matches what each caller wrote before.
+    proc write_private_atomic {path content {translation lf}} {
+        if {![catch {file lstat $path st}] && $st(type) eq "link"} {
+            error "refusing to write $path: it is a symlink"
+        }
+        set out ""
+        set tmp ""
+        for {set attempt 1} {$attempt <= 8} {incr attempt} {
+            set tmp "$path.[pid].[expr {int(rand()*1e9)}].tmp"
+            if {![catch {open $tmp {WRONLY CREAT EXCL} 0600} out]} { break }
+            if {$attempt >= 8 || ![file exists $tmp]} {
+                error "cannot create temp file for $path: $out"
+            }
+        }
+        if {[catch {
+            fconfigure $out -translation $translation
+            puts -nonewline $out $content
+            close $out
+            set out ""
+            file attributes $tmp -permissions 0600
+            file rename -force $tmp $path
+        } err opts]} {
+            if {$out ne ""} { catch {close $out} }
+            catch {file delete -force $tmp}
+            return -options $opts $err
+        }
+    }
+
     # Replace our secret (2nd field) on the line whose 1st field equals pk.
     # Every other line, field, comment and our order stay as they are.
     # Temp file 0600 in the same directory, then rename.
@@ -187,16 +218,7 @@ namespace eval Un {
             }
         }
         if {!$changed} { return 0 }
-        set tmp [file join [file dirname $path] ".[file tail $path].[pid].tmp"]
-        if {[catch {
-            set out [open $tmp {WRONLY CREAT TRUNC} 0600]
-            fconfigure $out -translation binary
-            puts -nonewline $out [join $lines "\n"]
-            close $out
-            file attributes $tmp -permissions 0600
-            file rename -force $tmp $path
-        }]} {
-            catch {file delete $tmp}
+        if {[catch {write_private_atomic $path [join $lines "\n"] binary}]} {
             return 0
         }
         return 1
@@ -301,10 +323,7 @@ namespace eval Un {
                 } else {
                     if {![file isdirectory $dir]} { file mkdir $dir }
                     file attributes $dir -permissions 0700
-                    set fp [open $challenge_file {WRONLY CREAT TRUNC} 0600]
-                    puts -nonewline $fp $challenge
-                    close $fp
-                    file attributes $challenge_file -permissions 0600
+                    write_private_atomic $challenge_file $challenge
                     puts "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"
                     return
                 }
@@ -1109,9 +1128,7 @@ namespace eval Un {
         set dir [file join $::env(HOME) ".unsandbox"]
         catch {
             if {![file isdirectory $dir]} { file mkdir $dir; file attributes $dir -permissions 0700 }
-            set fh [open [log_cursor_path] w]
-            puts $fh [clock seconds]
-            close $fh
+            write_private_atomic [log_cursor_path] "[clock seconds]\n"
         }
     }
 
@@ -1427,7 +1444,11 @@ Requires a partner API key with log access enabled."
             set url "$PORTAL_BASE/buy-credit?key=$pk"
             puts "Opening buy credit page in browser..."
             puts "If browser doesn't open, visit: $url"
-            catch {exec xdg-open $url >/dev/null 2>/dev/null}
+            if {[regexp {^https?://[^\s\x00-\x1f\x7f]+$} $url]} {
+                catch {exec -- xdg-open $url >/dev/null 2>/dev/null}
+            } else {
+                puts stderr "${RED}Error: refusing to open unsafe URL${RESET}"
+            }
             return
         }
 

@@ -649,7 +649,7 @@ portal_logs_get(Source, Lines, Since, Grep, Level, Opts) ->
     Url = ?PORTAL_BASE ++ Path ++ logs_query([{"lines", integer_to_list(Lines)}, {"since", Since},
                                               {"grep", Grep}, {"level", Level}]),
     Port = open_port({spawn_executable, curl_exe()},
-                     [{args, portal_curl_args(Path, Url, [], Opts)}, binary, exit_status, use_stdio]),
+                     [{args, portal_curl_args(Path, Url, ["--connect-timeout", "30", "--max-time", "120"], Opts)}, binary, exit_status, use_stdio]),
     Out = binary_to_list(unicode:characters_to_binary(collect_port(Port, []))),
     case string:split(Out, "\n__UN_HTTP__", trailing) of
         [Body, CodeStr] -> {try list_to_integer(string:trim(CodeStr)) catch _:_ -> 0 end, Body};
@@ -667,7 +667,8 @@ paas_stream_once(Source, Grep, Level, Callback, Opts, SinceArg, LastRecv) ->
     Path = portal_logs_path(Source) ++ "/stream",
     Url = ?PORTAL_BASE ++ Path ++ logs_query([{"grep", Grep}, {"level", Level}, {"since", SinceArg}]),
     Args = portal_curl_args(Path, Url, ["-N", "--http1.1", "-H", "Accept: text/event-stream",
-                                        "-Y", "1", "-y", "120"], Opts),
+                                        "--connect-timeout", "30",
+                                        "--speed-time", "120", "--speed-limit", "1"], Opts),
     Port = open_port({spawn_executable, curl_exe()}, [{args, Args}, {line, 1048576}, binary, exit_status, use_stdio]),
     paas_stream_read(Port, Callback, [], 0, LastRecv).
 
@@ -785,7 +786,44 @@ paas_write_cursor() ->
         P ->
             Dir = filename:dirname(P),
             case filelib:is_dir(Dir) of false -> file:make_dir(Dir), file:change_mode(Dir, 8#700); true -> ok end,
-            file:write_file(P, integer_to_list(erlang:system_time(second)) ++ "\n")
+            write_private_atomic(P, integer_to_list(erlang:system_time(second)) ++ "\n")
+    end.
+
+%% Write Data to Path as a private (0600) file, atomically: refuse to replace a
+%% symlink, create an unguessable temp in the same directory exclusively, chmod
+%% before any content lands, then rename over Path. Returns ok | {error, Reason};
+%% the temp file is removed on any failure.
+write_private_atomic(Path, Data) ->
+    case file:read_link_info(Path) of
+        {ok, Info} when element(3, Info) =:= symlink -> {error, symlink};
+        _ ->
+            Tmp = Path ++ "." ++ integer_to_list(erlang:unique_integer([positive])) ++
+                  "." ++ integer_to_list(rand:uniform(1 bsl 30)) ++ ".tmp",
+            case file:open(Tmp, [write, exclusive, raw, binary]) of
+                {ok, Fd} ->
+                    R = try
+                        case file:change_mode(Tmp, 8#600) of
+                            ok ->
+                                case file:write(Fd, unicode:characters_to_binary(Data)) of
+                                    ok -> ok;
+                                    E1 -> E1
+                                end;
+                            E2 -> E2
+                        end
+                    catch _:Why -> {error, Why}
+                    end,
+                    C = file:close(Fd),
+                    Result = case {R, C} of
+                        {ok, ok} -> file:rename(Tmp, Path);
+                        {ok, _} -> C;
+                        _ -> R
+                    end,
+                    case Result of
+                        ok -> ok;
+                        _ -> file:delete(Tmp), Result
+                    end;
+                Err -> Err
+            end
     end.
 
 %% ============================================================================
@@ -1986,12 +2024,7 @@ rewrite_accounts_csv(Path, PublicKey, NewSecret) ->
     case Changed of
         false -> false;
         true ->
-            Tmp = filename:join(filename:dirname(Path),
-                                "." ++ filename:basename(Path) ++ "." ++ os:getpid() ++ ".tmp"),
-            ok = file:write_file(Tmp, <<>>),
-            ok = file:change_mode(Tmp, 8#600),
-            ok = file:write_file(Tmp, string:join(NewLines, "\n")),
-            ok = file:rename(Tmp, Path),
+            ok = write_private_atomic(Path, string:join(NewLines, "\n")),
             true
     end.
 
@@ -2099,9 +2132,7 @@ key_rotate(Args) ->
                         false ->
                             ok = filelib:ensure_dir(ChallengeFile),
                             ok = file:change_mode(UnsandboxDir, 8#700),
-                            ok = file:write_file(ChallengeFile, <<>>),
-                            ok = file:change_mode(ChallengeFile, 8#600),
-                            ok = file:write_file(ChallengeFile, Challenge),
+                            ok = write_private_atomic(ChallengeFile, Challenge),
                             io:format("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE~n"),
                             halt(0)
                     end;
