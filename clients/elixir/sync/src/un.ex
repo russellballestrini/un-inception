@@ -1009,6 +1009,17 @@ defmodule Un do
   defp header_value(v), do: v |> to_string() |> String.replace(~r/[\x00-\x1f\x7f]/, "")
 
   # File.read that refuses symlinks (dangling ones too).
+  # $HOME, or nil when unset or empty (never fall back to "." or "/").
+  defp get_home_dir do
+    case System.get_env("HOME") do
+      nil -> nil
+      "" -> nil
+      h -> h
+    end
+  end
+
+  defp read_no_symlink(nil), do: {:error, :enoent}
+
   defp read_no_symlink(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :symlink}} -> {:error, :symlink}
@@ -1151,7 +1162,7 @@ defmodule Un do
 
   # ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch
   defp paas_cursor_path do
-    case System.get_env("HOME") do
+    case get_home_dir() do
       nil -> nil
       h -> Path.join([h, ".unsandbox", "paas_log_cursor"])
     end
@@ -1181,7 +1192,9 @@ defmodule Un do
   # temp in our target's directory with O_CREAT|O_EXCL (:exclusive) and chmod
   # it 0600 BEFORE any content is written, then rename over our target. Our
   # temp is removed on any error. Returns :ok or {:error, reason}.
-  defp write_private_atomic(path, content) do
+  # Optional mode (e.g. 0o700 for an executable bootstrap) is applied to our
+  # temp after writing and before our rename; default 0o600.
+  defp write_private_atomic(path, content, mode \\ 0o600) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :symlink}} ->
         {:error, :symlink}
@@ -1196,6 +1209,7 @@ defmodule Un do
               with :ok <- File.chmod(tmp, 0o600),
                    :ok <- IO.binwrite(io, content),
                    :ok <- File.close(io),
+                   :ok <- File.chmod(tmp, mode),
                    :ok <- File.rename(tmp, path) do
                 :ok
               end
@@ -1780,9 +1794,14 @@ defmodule Un do
         IO.puts(:stderr, "#{@red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)#{@reset}")
         System.halt(1)
       script ->
-        File.write!(file, script)
-        System.cmd("chmod", ["755", file])
-        IO.puts("Bootstrap saved to #{file}")
+        case write_private_atomic(file, script, 0o700) do
+          :ok ->
+            IO.puts("Bootstrap saved to #{file}")
+
+          {:error, reason} ->
+            IO.puts(:stderr, "#{@red}Error: cannot write #{file}: #{inspect(reason)}#{@reset}")
+            System.halt(1)
+        end
     end
   end
 
@@ -2072,8 +2091,10 @@ defmodule Un do
 
   # Languages cache functions
   defp get_languages_cache_path do
-    home = System.get_env("HOME") || "."
-    Path.join([home, ".unsandbox", "languages.json"])
+    case get_home_dir() do
+      nil -> nil
+      home -> Path.join([home, ".unsandbox", "languages.json"])
+    end
   end
 
   # Jason is optional: resolve it at runtime so builds without it compile
@@ -2134,7 +2155,13 @@ defmodule Un do
   end
 
   defp save_languages_cache(languages) do
-    cache_path = get_languages_cache_path()
+    case get_languages_cache_path() do
+      nil -> :ok
+      cache_path -> save_languages_cache(cache_path, languages)
+    end
+  end
+
+  defp save_languages_cache(cache_path, languages) do
     cache_dir = Path.dirname(cache_path)
 
     # Ensure directory exists
@@ -2393,6 +2420,8 @@ defmodule Un do
 
   # Helpers
 
+  defp load_credentials_from_csv(nil, _account_index), do: :error
+
   defp load_credentials_from_csv(csv_path, account_index) do
     case File.read(csv_path) do
       {:ok, content} ->
@@ -2423,8 +2452,11 @@ defmodule Un do
   end
 
   defp get_api_keys do
-    home = System.get_env("HOME") || "."
-    home_csv = Path.join([home, ".unsandbox", "accounts.csv"])
+    home_csv =
+      case get_home_dir() do
+        nil -> nil
+        home -> Path.join([home, ".unsandbox", "accounts.csv"])
+      end
 
     # Priority 1: --account N (stored in process dict by main/1)
     case Process.get(:account_index) do
@@ -2500,8 +2532,11 @@ defmodule Un do
   # The accounts.csv the credentials came from, or nil (environment variables).
   # Mirrors get_api_keys/0 tiers.
   defp credentials_csv_path do
-    home = System.get_env("HOME") || "."
-    home_csv = Path.join([home, ".unsandbox", "accounts.csv"])
+    home_csv =
+      case get_home_dir() do
+        nil -> nil
+        home -> Path.join([home, ".unsandbox", "accounts.csv"])
+      end
 
     index =
       case Process.get(:account_index) do
@@ -2624,7 +2659,16 @@ defmodule Un do
       System.halt(3)
     end
 
-    unsandbox_dir = Path.join([System.get_env("HOME") || ".", ".unsandbox"])
+    unsandbox_dir =
+      case get_home_dir() do
+        nil ->
+          IO.puts(:stderr, "Error: HOME is not set; cannot store rotation challenge")
+          System.halt(1)
+
+        home ->
+          Path.join([home, ".unsandbox"])
+      end
+
     hash = :crypto.hash(:sha256, public_key) |> Base.encode16(case: :lower) |> binary_part(0, 16)
     challenge_file = Path.join(unsandbox_dir, "rotate-#{hash}.challenge")
 

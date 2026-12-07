@@ -211,17 +211,6 @@ let base64_encode_file filename =
   let _ = Unix.close_process_in ic in
   String.trim result
 
-(** Build input_files JSON from list of filenames *)
-let build_input_files_json files =
-  if files = [] then ""
-  else
-    let entries = List.map (fun f ->
-      let basename = Filename.basename f in
-      let content = base64_encode_file f in
-      Printf.sprintf "{\"filename\":\"%s\",\"content\":\"%s\"}" basename content
-    ) files in
-    ",\"input_files\":[" ^ (String.concat "," entries) ^ "]"
-
 (** Get file extension *)
 let get_extension filename =
   try
@@ -246,6 +235,17 @@ let escape_json s =
     | _ -> Buffer.add_char buf c
   ) s;
   Buffer.contents buf
+
+(** Build input_files JSON from list of filenames *)
+let build_input_files_json files =
+  if files = [] then ""
+  else
+    let entries = List.map (fun f ->
+      let basename = Filename.basename f in
+      let content = base64_encode_file f in
+      Printf.sprintf "{\"filename\":\"%s\",\"content\":\"%s\"}" (escape_json basename) content
+    ) files in
+    ",\"input_files\":[" ^ (String.concat "," entries) ^ "]"
 
 (** Percent-encode a string for use in a URL path segment or query value
     (RFC 3986 unreserved characters pass through unchanged) *)
@@ -318,18 +318,54 @@ let load_languages_cache () =
   else
     None
 
+(** Write content to path with mode 0600, atomically: refuse a symlinked
+    target, write a random O_EXCL temp (0600) in our same directory, fsync,
+    then rename over path. Our temp is removed on any failure. Optional
+    ~mode (e.g. 0o700 for an executable bootstrap) is set on our temp fd
+    before our rename. *)
+let write_private_file ?(mode = 0o600) path content =
+  (match (try Some (Unix.lstat path) with Unix.Unix_error (Unix.ENOENT, _, _) -> None) with
+   | Some { Unix.st_kind = Unix.S_LNK; _ } ->
+     raise (Sys_error (path ^ ": refusing to write through a symlink"))
+   | _ -> ());
+  let dir = Filename.dirname path in
+  let base = Filename.basename path in
+  let rng = Random.State.make_self_init () in
+  let rec open_temp tries =
+    let tmp = Filename.concat dir
+        (Printf.sprintf ".%s.%d.%08x.tmp" base (Unix.getpid ()) (Random.State.bits rng)) in
+    match Unix.openfile tmp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC] 0o600 with
+    | fd -> (tmp, fd)
+    | exception Unix.Unix_error (Unix.EEXIST, _, _) when tries > 0 -> open_temp (tries - 1)
+  in
+  let (tmp, fd) = open_temp 16 in
+  try
+    let len = String.length content in
+    let rec write_all off =
+      if off < len then write_all (off + Unix.single_write_substring fd content off (len - off))
+    in
+    write_all 0;
+    Unix.fchmod fd mode;
+    (try Unix.fsync fd with Unix.Unix_error _ -> ());
+    Unix.close fd;
+    Sys.rename tmp path
+  with e ->
+    (try Unix.close fd with Unix.Unix_error _ -> ());
+    (try Sys.remove tmp with Sys_error _ -> ());
+    raise e
+
 (** Save languages to cache *)
 let save_languages_cache languages_json =
   match get_languages_cache_path () with
   | None -> ()
   | Some cache_path ->
   let cache_dir = Filename.dirname cache_path in
-  (try Unix.mkdir cache_dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  (try Unix.mkdir cache_dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
   let timestamp = int_of_float (Unix.time ()) in
   let cache_content = Printf.sprintf "{\"languages\":%s,\"timestamp\":%d}" languages_json timestamp in
-  let oc = open_out cache_path in
-  output_string oc cache_content;
-  close_out oc
+  (* Refuses symlinks; random O_EXCL 0600 temp + rename *)
+  (try write_private_file cache_path cache_content
+   with Sys_error _ | Unix.Unix_error _ -> ())
 
 (* ============================================================================
    Credentials Management
@@ -354,7 +390,7 @@ let os_json = function
   | None -> ""
   | Some value ->
     (match normalize_os value with
-     | Ok v -> Printf.sprintf ",\"os\":\"%s\"" v
+     | Ok v -> Printf.sprintf ",\"os\":\"%s\"" (escape_json v)
      | Error msg -> failwith msg)
 
 (** Parse accounts from CSV content, return list of (pk, sk) pairs *)
@@ -898,12 +934,12 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = Printf.sprintf ",\"network\":\"%s\"" opts.network_mode in
+  let network_json = Printf.sprintf ",\"network\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
 
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
-    language (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
+    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
 
   let response = api_post ?public_key ?secret_key "/execute" json in
 
@@ -939,12 +975,12 @@ let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os langu
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = Printf.sprintf ",\"network\":\"%s\"" opts.network_mode in
+  let network_json = Printf.sprintf ",\"network\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
 
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
-    language (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
+    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
 
   let response = api_post ?public_key ?secret_key "/execute/async" json in
 
@@ -1224,9 +1260,9 @@ let session_get ?public_key ?secret_key session_id =
 (** Create a new session *)
 let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os () =
   let os_json = os_json os in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
-  let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s}" shell network_json vcpu_json os_json in
+  let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s}" (escape_json shell) network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/sessions" json in
   extract_json_value response "id"
 
@@ -1285,7 +1321,7 @@ let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu
   let os_json = os_json os in
   let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" p | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s}" (escape_json name) ports_json bootstrap_json network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/services" json in
@@ -1439,10 +1475,10 @@ let snapshot_unlock ?public_key ?secret_key snapshot_id =
 
 (** Clone a snapshot to create a new session or service *)
 let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports ?shell () =
-  let type_json = Printf.sprintf "\"type\":\"%s\"" clone_type in
+  let type_json = Printf.sprintf "\"type\":\"%s\"" (escape_json clone_type) in
   let name_json = match name with Some n -> Printf.sprintf ",\"name\":\"%s\"" (escape_json n) | None -> "" in
   let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" p | None -> "" in
-  let shell_json = match shell with Some s -> Printf.sprintf ",\"shell\":\"%s\"" s | None -> "" in
+  let shell_json = match shell with Some s -> Printf.sprintf ",\"shell\":\"%s\"" (escape_json s) | None -> "" in
   let json = "{" ^ type_json ^ name_json ^ ports_json ^ shell_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/clone" snapshot_id) json in
   extract_json_value response "id"
@@ -1464,7 +1500,7 @@ let image_get ?public_key ?secret_key image_id =
 let image_publish ?public_key ?secret_key source_type source_id ?name ?description () =
   let name_json = match name with Some n -> Printf.sprintf ",\"name\":\"%s\"" (escape_json n) | None -> "" in
   let desc_json = match description with Some d -> Printf.sprintf ",\"description\":\"%s\"" (escape_json d) | None -> "" in
-  let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s%s}" source_type source_id name_json desc_json in
+  let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s%s}" (escape_json source_type) (escape_json source_id) name_json desc_json in
   let response = api_post ?public_key ?secret_key "/images/publish" json in
   extract_json_value response "id"
 
@@ -1487,7 +1523,7 @@ let image_unlock ?public_key ?secret_key image_id =
 
 (** Set image visibility *)
 let image_set_visibility ?public_key ?secret_key image_id visibility =
-  let json = Printf.sprintf "{\"visibility\":\"%s\"}" visibility in
+  let json = Printf.sprintf "{\"visibility\":\"%s\"}" (escape_json visibility) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/visibility" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
@@ -1509,7 +1545,7 @@ let image_list_trusted ?public_key ?secret_key image_id =
 
 (** Transfer image ownership *)
 let image_transfer ?public_key ?secret_key image_id to_api_key =
-  let json = Printf.sprintf "{\"to_api_key\":\"%s\"}" to_api_key in
+  let json = Printf.sprintf "{\"to_api_key\":\"%s\"}" (escape_json to_api_key) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/transfer" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
@@ -1518,7 +1554,7 @@ let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?networ
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "" in
   let ports_json = match ports with Some p -> Printf.sprintf "%s\"ports\":[%s]" (if name_json <> "" then "," else "") p | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" image_id) json in
   extract_json_value response "id"
@@ -1965,10 +2001,10 @@ let execute_command file env_vars artifacts out_dir network vcpu =
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
   let artifacts_json = if artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s}"
-    language (escape_json code) env_json artifacts_json network_json vcpu_json (os_json !cli_os) in
+    (escape_json language) (escape_json code) env_json artifacts_json network_json vcpu_json (os_json !cli_os) in
 
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
@@ -2139,39 +2175,6 @@ let credentials_csv_path () =
       | None -> [] in
     List.find_opt (fun p -> load_csv_at p index <> None) (home_csvs @ ["accounts.csv"])
   end
-
-(** Write content to path with mode 0600, atomically: refuse a symlinked
-    target, write a random O_EXCL temp (0600) in our same directory, fsync,
-    then rename over path. Our temp is removed on any failure. *)
-let write_private_file path content =
-  (match (try Some (Unix.lstat path) with Unix.Unix_error (Unix.ENOENT, _, _) -> None) with
-   | Some { Unix.st_kind = Unix.S_LNK; _ } ->
-     raise (Sys_error (path ^ ": refusing to write through a symlink"))
-   | _ -> ());
-  let dir = Filename.dirname path in
-  let base = Filename.basename path in
-  let rng = Random.State.make_self_init () in
-  let rec open_temp tries =
-    let tmp = Filename.concat dir
-        (Printf.sprintf ".%s.%d.%08x.tmp" base (Unix.getpid ()) (Random.State.bits rng)) in
-    match Unix.openfile tmp [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL; Unix.O_CLOEXEC] 0o600 with
-    | fd -> (tmp, fd)
-    | exception Unix.Unix_error (Unix.EEXIST, _, _) when tries > 0 -> open_temp (tries - 1)
-  in
-  let (tmp, fd) = open_temp 16 in
-  try
-    let len = String.length content in
-    let rec write_all off =
-      if off < len then write_all (off + Unix.single_write_substring fd content off (len - off))
-    in
-    write_all 0;
-    (try Unix.fsync fd with Unix.Unix_error _ -> ());
-    Unix.close fd;
-    Sys.rename tmp path
-  with e ->
-    (try Unix.close fd with Unix.Unix_error _ -> ());
-    (try Sys.remove tmp with Sys_error _ -> ());
-    raise e
 
 (** Replace the secret on the line whose first field equals public_key. Every
     other line, field, comment and our order stay as they are. Temp file (0600)
@@ -2348,10 +2351,10 @@ let session_command action shell network vcpu input_files =
        exit 1)
   | "create" ->
     let sh = match shell with Some s -> s | None -> "bash" in
-    let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
+    let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
     let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
     let input_files_json = build_input_files_json input_files in
-    let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s}" sh network_json vcpu_json input_files_json (os_json !cli_os) in
+    let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s}" (escape_json sh) network_json vcpu_json input_files_json (os_json !cli_os) in
     let response = curl_post api_key "/sessions" json in
     Printf.printf "%sSession created (WebSocket required)%s\n" yellow reset;
     Printf.printf "%s\n" response
@@ -2487,10 +2490,13 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
           let script = unescape_json s in
           (match service_type with
            | Some file ->
-             let oc = open_out file in
-             output_string oc script;
-             close_out oc;
-             Unix.chmod file 0o755;
+             (try write_private_file ~mode:0o700 file script
+              with Sys_error msg | Failure msg ->
+                Printf.fprintf stderr "%sError: cannot write %s: %s%s\n" red file msg reset;
+                exit 1
+                 | Unix.Unix_error (e, _, _) ->
+                Printf.fprintf stderr "%sError: cannot write %s: %s%s\n" red file (Unix.error_message e) reset;
+                exit 1);
              Printf.printf "Bootstrap saved to %s\n" file
            | None ->
              Printf.printf "%s" script)
@@ -2511,12 +2517,12 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
            Printf.sprintf ",\"bootstrap_content\":\"%s\"" (escape_json content)
          | None -> ""
        in
-       let service_type_json = match service_type with Some t -> Printf.sprintf ",\"service_type\":\"%s\"" t | None -> "" in
-       let network_json = match network with Some net -> Printf.sprintf ",\"network\":\"%s\"" net | None -> "" in
+       let service_type_json = match service_type with Some t -> Printf.sprintf ",\"service_type\":\"%s\"" (escape_json t) | None -> "" in
+       let network_json = match network with Some net -> Printf.sprintf ",\"network\":\"%s\"" (escape_json net) | None -> "" in
        let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
        let unfreeze_on_demand_json = if unfreeze_on_demand then ",\"unfreeze_on_demand\":true" else "" in
        let input_files_json = build_input_files_json input_files in
-       let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s%s%s%s%s}" n ports_json bootstrap_json bootstrap_content_json service_type_json network_json vcpu_json unfreeze_on_demand_json input_files_json (os_json !cli_os) in
+       let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s%s%s%s%s}" (escape_json n) ports_json bootstrap_json bootstrap_content_json service_type_json network_json vcpu_json unfreeze_on_demand_json input_files_json (os_json !cli_os) in
        let response = curl_post api_key "/services" json in
        Printf.printf "%sService created%s\n" green reset;
        Printf.printf "%s\n" response;
@@ -2624,19 +2630,19 @@ let image_command args =
           Printf.fprintf stderr "%sError: --publish requires --source-type (service or snapshot)%s\n" red reset;
           exit 1
         end;
-        let name_json = if name <> "" then Printf.sprintf ",\"name\":\"%s\"" name else "" in
-        let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s}" source_type publish_id name_json in
+        let name_json = if name <> "" then Printf.sprintf ",\"name\":\"%s\"" (escape_json name) else "" in
+        let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s}" (escape_json source_type) (escape_json publish_id) name_json in
         let response = curl_post api_key "/images/publish" json in
         Printf.printf "%sImage published%s\n" green reset;
         Printf.printf "%s\n" response
       end
       else if visibility_id <> "" && visibility_mode <> "" then begin
-        let json = Printf.sprintf "{\"visibility\":\"%s\"}" visibility_mode in
+        let json = Printf.sprintf "{\"visibility\":\"%s\"}" (escape_json visibility_mode) in
         let _ = curl_post api_key (Printf.sprintf "/images/%s/visibility" visibility_id) json in
         Printf.printf "%sImage visibility set to %s: %s%s\n" green visibility_mode visibility_id reset
       end
       else if spawn_id <> "" then begin
-        let name_json = if name <> "" then Printf.sprintf "\"name\":\"%s\"" name else "" in
+        let name_json = if name <> "" then Printf.sprintf "\"name\":\"%s\"" (escape_json name) else "" in
         let ports_json = if ports <> "" then Printf.sprintf "%s\"ports\":[%s]" (if name <> "" then "," else "") ports else "" in
         let json = Printf.sprintf "{%s%s}" name_json ports_json in
         let response = curl_post api_key (Printf.sprintf "/images/%s/spawn" spawn_id) json in
@@ -2644,7 +2650,7 @@ let image_command args =
         Printf.printf "%s\n" response
       end
       else if clone_id <> "" then begin
-        let name_json = if name <> "" then Printf.sprintf "{\"name\":\"%s\"}" name else "{}" in
+        let name_json = if name <> "" then Printf.sprintf "{\"name\":\"%s\"}" (escape_json name) else "{}" in
         let response = curl_post api_key (Printf.sprintf "/images/%s/clone" clone_id) name_json in
         Printf.printf "%sImage cloned%s\n" green reset;
         Printf.printf "%s\n" response
@@ -2712,6 +2718,11 @@ let read_log_cursor path_opt =
   match path_opt with
   | None -> None
   | Some path ->
+  (* Never read through a symlink *)
+  let is_link =
+    (try (Unix.lstat path).Unix.st_kind = Unix.S_LNK
+     with Unix.Unix_error _ -> false) in
+  if is_link then None else
   match (try Some (String.trim (read_file path)) with _ -> None) with
   | Some s ->
     (match int_of_string_opt s with
@@ -2727,11 +2738,14 @@ let write_log_cursor path_opt =
   | Some path ->
   try
     let dir = Filename.dirname path in
-    (try Unix.mkdir dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    (* Only our default ~/.unsandbox is created/chmodded; a custom
+       --cursor-file never creates or changes its parent directory. *)
     if (match default_log_cursor_path () with
-        | Some d -> Filename.dirname d = dir
-        | None -> false) then
-      (try Unix.chmod dir 0o700 with Unix.Unix_error _ -> ());
+        | Some d -> d = path
+        | None -> false) then begin
+      (try Unix.mkdir dir 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+      (try Unix.chmod dir 0o700 with Unix.Unix_error _ -> ())
+    end;
     write_private_file path (Printf.sprintf "%d\n" (int_of_float (Unix.time ())))
   with _ -> ()
 
@@ -2904,7 +2918,12 @@ let paas_logs_command args =
     | ("--level" | "-l") :: v :: rest -> level := Some v; parse rest
     | "--json" :: rest -> as_json := true; parse rest
     | ("-f" | "--follow") :: rest -> follow := true; parse rest
-    | "--cursor-file" :: v :: rest -> cursor := Some v; parse rest
+    | "--cursor-file" :: v :: rest ->
+      cursor := (if v = "" then default_log_cursor_path () else Some v); parse rest
+    | arg :: rest when String.length arg > 14 && String.sub arg 0 14 = "--cursor-file=" ->
+      let v = String.sub arg 14 (String.length arg - 14) in
+      cursor := (if v = "" then default_log_cursor_path () else Some v); parse rest
+    | "--cursor-file=" :: rest -> cursor := default_log_cursor_path (); parse rest
     | arg :: rest when String.length arg > 0 && arg.[0] <> '-' -> source := arg; parse rest
     | _ :: rest -> parse rest
   in

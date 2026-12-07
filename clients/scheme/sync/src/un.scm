@@ -808,7 +808,7 @@
                          ;; Extract and cache the languages array
                          (let ((langs (json-extract-array resp "languages")))
                            (when (not (null? langs))
-                             (let ((languages-json (string-append "[" (string-join (map (lambda (l) (format #f "\"~a\"" l)) langs) ",") "]")))
+                             (let ((languages-json (string-append "[" (string-join (map (lambda (l) (format #f "\"~a\"" (escape-json l))) langs) ",") "]")))
                                (save-languages-cache languages-json))))
                          resp)))
          (langs (json-extract-array response "languages")))
@@ -947,7 +947,7 @@
 ;; Shared by file and inline (un.scm -s LANG 'CODE', CLI_SPEC.md -s/--shell)
 (define (execute-code api-key language code)
   (let* ((json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a}"
-                       language (escape-json code) (os-json)))
+                       (escape-json language) (escape-json code) (os-json)))
          (response (curl-post api-key "/execute" json)))
     (display response)
     (newline)))
@@ -964,7 +964,7 @@
       (else
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
-               (json (format #f "{\"shell\":\"~a\"~a~a}" sh input-files-json (os-json)))
+               (json (format #f "{\"shell\":\"~a\"~a~a}" (escape-json sh) input-files-json (os-json)))
                (response (curl-post api-key "/sessions" json)))
           (format #t "~aSession created (WebSocket required)~a\n" yellow reset)
           (display response)
@@ -1045,9 +1045,11 @@
            (if stdout-val
                (if type
                    (begin
-                     (call-with-output-file type
-                       (lambda (port) (display stdout-val port)))
-                     (chmod type #o755)
+                     (catch #t
+                       (lambda () (write-private-file type stdout-val #o700))
+                       (lambda (key . args)
+                         (format (current-error-port) "~aError: cannot write ~a: ~a~a\n" red type key reset)
+                         (exit 1)))
                      (format #t "Bootstrap saved to ~a\n" type))
                    (display stdout-val))
                (begin
@@ -1059,10 +1061,10 @@
               (bootstrap-content-json (if bootstrap-file
                                           (format #f ",\"bootstrap_content\":\"~a\"" (escape-json (read-file bootstrap-file)))
                                           ""))
-              (type-json (if type (format #f ",\"service_type\":\"~a\"" type) ""))
+              (type-json (if type (format #f ",\"service_type\":\"~a\"" (escape-json type)) ""))
               (unfreeze-on-demand-json (if unfreeze-on-demand ",\"unfreeze_on_demand\":true" ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a}" name ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json)))
+              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json)))
               (response (curl-post api-key "/services" json))
               (service-id (json-extract-string response "id")))
          (format #t "~aService created~a\n" green reset)
@@ -1080,14 +1082,14 @@
 ;; Image access management functions
 (define (image-grant-access id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"trusted_api_key\":\"~a\"}" trusted-key)))
-    (curl-post api-key (format #f "/images/~a/grant-access" id) json)
+         (json (format #f "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
+    (curl-post api-key (format #f "/images/~a/grant" id) json)
     (format #t "~aAccess granted to: ~a~a\n" green trusted-key reset)))
 
 (define (image-revoke-access id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"trusted_api_key\":\"~a\"}" trusted-key)))
-    (curl-post api-key (format #f "/images/~a/revoke-access" id) json)
+         (json (format #f "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
+    (curl-post api-key (format #f "/images/~a/revoke" id) json)
     (format #t "~aAccess revoked from: ~a~a\n" green trusted-key reset)))
 
 (define (image-list-trusted id)
@@ -1097,7 +1099,7 @@
 
 (define (image-transfer id to-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"to_api_key\":\"~a\"}" to-key)))
+         (json (format #f "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
     (curl-post api-key (format #f "/images/~a/transfer" id) json)
     (format #t "~aImage transferred to: ~a~a\n" green to-key reset)))
 
@@ -1116,7 +1118,7 @@
   (let* ((api-key (get-api-key))
          (name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
          (hot-json (if hot ",\"hot\":true" ""))
-         (json (format #f "{\"session_id\":\"~a\"~a~a}" session-id name-json hot-json)))
+         (json (format #f "{\"session_id\":\"~a\"~a~a}" (escape-json session-id) name-json hot-json)))
     (format #t "~aSnapshot created~a\n" green reset)
     (display (curl-post api-key "/snapshots" json))
     (newline)))
@@ -1125,7 +1127,7 @@
   (let* ((api-key (get-api-key))
          (name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
          (hot-json (if hot ",\"hot\":true" ""))
-         (json (format #f "{\"service_id\":\"~a\"~a~a}" service-id name-json hot-json)))
+         (json (format #f "{\"service_id\":\"~a\"~a~a}" (escape-json service-id) name-json hot-json)))
     (format #t "~aSnapshot created~a\n" green reset)
     (display (curl-post api-key "/snapshots" json))
     (newline)))
@@ -1160,10 +1162,10 @@
 
 (define (snapshot-clone id clone-type name ports shell)
   (let* ((api-key (get-api-key))
-         (type-json (format #f "\"clone_type\":\"~a\"" clone-type))
+         (type-json (format #f "\"clone_type\":\"~a\"" (escape-json clone-type)))
          (name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
          (ports-json (if ports (format #f ",\"ports\":[~a]" ports) ""))
-         (shell-json (if shell (format #f ",\"shell\":\"~a\"" shell) ""))
+         (shell-json (if shell (format #f ",\"shell\":\"~a\"" (escape-json shell)) ""))
          (json (format #f "{~a~a~a~a}" type-json name-json ports-json shell-json)))
     (format #t "~aSnapshot cloned~a\n" green reset)
     (display (curl-post api-key (format #f "/snapshots/~a/clone" id) json))
@@ -1576,7 +1578,7 @@
              (format (current-error-port) "~aError: --source-type required for --publish (service or snapshot)~a\n" red reset)
              (exit 1))
            (let* ((name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
-                  (json (format #f "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" source-type id name-json))
+                  (json (format #f "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" (escape-json source-type) (escape-json id) name-json))
                   (response (curl-post api-key "/images/publish" json))
                   (image-id (json-extract-string response "id")))
              (format #t "~aImage published successfully~a\n" green reset)
@@ -1586,7 +1588,7 @@
            (begin
              (format (current-error-port) "~aError: visibility mode required (private, unlisted, or public)~a\n" red reset)
              (exit 1))
-           (let ((json (format #f "{\"visibility\":\"~a\"}" visibility-mode)))
+           (let ((json (format #f "{\"visibility\":\"~a\"}" (escape-json visibility-mode))))
              (curl-post api-key (format #f "/images/~a/visibility" id) json)
              (format #t "~aImage visibility set to ~a~a\n" green visibility-mode reset))))
       ((equal? action "spawn")
@@ -1658,10 +1660,12 @@
               (n (and acc-env (string->number acc-env))))
          (first-csv (if (number? n) (inexact->exact n) 0)))))))
 
-(define (write-private-file path content)
+(define* (write-private-file path content #:optional (mode #o600))
   "Atomic private write: refuse symlinks (dangling ones too), create a random
    O_CREAT|O_EXCL 0600 temp in PATH's directory (mkstemp!) BEFORE writing
-   CONTENT, flush/close, then rename over PATH. Our temp is removed on error."
+   CONTENT, flush/close, then rename over PATH. Our temp is removed on error.
+   Optional MODE (e.g. #o700 for an executable bootstrap) is set on our temp
+   before our rename."
   (when (false-if-exception (eq? (stat:type (lstat path)) 'symlink))
     (error "Refusing to follow symlink:" path))
   (let* ((port (mkstemp! (string-copy (string-append (dirname path) "/." (basename path) ".XXXXXX"))))
@@ -1672,6 +1676,7 @@
         (display content port)
         (force-output port)
         (close-port port)
+        (chmod tmp mode)
         (rename-file tmp path))
       (lambda (key . args)
         (false-if-exception (close-port port))
@@ -2116,7 +2121,7 @@
 (define *target-os* #f)
 
 (define (os-json)
-  (if *target-os* (format #f ",\"os\":\"~a\"" *target-os*) ""))
+  (if *target-os* (format #f ",\"os\":\"~a\"" (escape-json *target-os*)) ""))
 
 (define (normalize-os value)
   (let ((lower (string-downcase value)))

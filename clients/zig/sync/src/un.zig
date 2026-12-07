@@ -635,6 +635,14 @@ fn writeJsonEscaped(writer: anytype, v: []const u8) !void {
     }
 }
 
+/// Caller-owned copy of `v` escaped as a JSON string body (no quotes).
+fn jsonEscapeAlloc(allocator: std.mem.Allocator, v: []const u8) ![]u8 {
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    try writeJsonEscaped(list.writer(), v);
+    return list.toOwnedSlice();
+}
+
 /// Append `"key":"<escaped value>"` (with a leading comma when `comma`).
 fn appendJsonField(list: *std.ArrayList(u8), comma: bool, key: []const u8, value: []const u8) !void {
     const writer = list.writer();
@@ -1175,6 +1183,12 @@ fn readFileNoFollow(allocator: std.mem.Allocator, path: []const u8, max_bytes: u
 /// written, syncs, then renames it over path. The temp file is removed on any
 /// failure. Returns true on success.
 fn writePrivateAtomic(allocator: std.mem.Allocator, path: []const u8, contents: []const u8) bool {
+    return writePrivateAtomicMode(allocator, path, contents, 0o600);
+}
+
+/// writePrivateAtomic with a final `mode` (e.g. 0o700 for an executable
+/// bootstrap) applied to our temp fd after writing and before our rename.
+fn writePrivateAtomicMode(allocator: std.mem.Allocator, path: []const u8, contents: []const u8, mode: u32) bool {
     var link_buf: [4096]u8 = undefined;
     if (fs.cwd().readLink(path, &link_buf)) |_| {
         return false;
@@ -1193,6 +1207,9 @@ fn writePrivateAtomic(allocator: std.mem.Allocator, path: []const u8, contents: 
         };
         var ok = true;
         f.writeAll(contents) catch {
+            ok = false;
+        };
+        if (ok and @import("builtin").os.tag != .windows and mode != 0o600) f.chmod(@intCast(mode)) catch {
             ok = false;
         };
         if (ok) f.sync() catch {
@@ -1595,7 +1612,9 @@ fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList([]cons
         const content = try base64EncodeFile(allocator, file);
         defer allocator.free(content);
 
-        const entry = try std.fmt.allocPrint(allocator, "{{\"filename\":\"{s}\",\"content\":\"{s}\"}}", .{ basename, content });
+        const basename_esc = try jsonEscapeAlloc(allocator, basename);
+        defer allocator.free(basename_esc);
+        const entry = try std.fmt.allocPrint(allocator, "{{\"filename\":\"{s}\",\"content\":\"{s}\"}}", .{ basename_esc, content });
         defer allocator.free(entry);
 
         try list.appendSlice(entry);
@@ -2173,7 +2192,9 @@ pub fn main() !u8 {
             const sh = shell orelse "bash";
             const input_files_json = try buildInputFilesJson(allocator, input_files);
             defer allocator.free(input_files_json);
-            const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}}}", .{ sh, input_files_json, osJsonField(g_target_os) catch "" });
+            const sh_esc = try jsonEscapeAlloc(allocator, sh);
+            defer allocator.free(sh_esc);
+            const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}}}", .{ sh_esc, input_files_json, osJsonField(g_target_os) catch "" });
             defer allocator.free(json);
             std.debug.print("\x1b[33mCreating session...\x1b[0m\n", .{});
             if (!try cliCall(allocator, "POST", "/sessions", json, public_key, secret_key)) return 1;
@@ -2313,28 +2334,23 @@ pub fn main() !u8 {
             const json_content = (try cliFetch(allocator, "POST", path, json, public_key, secret_key)) orelse return 1;
             defer allocator.free(json_content);
 
-            // Extract stdout from JSON (simple string search)
-            const stdout_prefix = "\"stdout\":\"";
-            if (mem.indexOf(u8, json_content, stdout_prefix)) |start_idx| {
-                const value_start = start_idx + stdout_prefix.len;
-                if (mem.indexOfPos(u8, json_content, value_start, "\"")) |end_idx| {
-                    const bootstrap_content = json_content[value_start..end_idx];
-
-                    if (dump_file) |file_path| {
-                        const file = try std.fs.cwd().createFile(file_path, .{});
-                        defer file.close();
-                        try file.writeAll(bootstrap_content);
-                        // Set permissions (Unix only) on our open fd: no shell, no path re-resolution
-                        if (@import("builtin").os.tag != .windows) {
-                            file.chmod(0o755) catch {};
-                        }
-                        std.debug.print("Bootstrap saved to {s}\n", .{file_path});
-                    } else {
-                        std.debug.print("{s}", .{bootstrap_content});
+            // Parse our response with std.json so escapes (\" \\ \n \uXXXX ...)
+            // are decoded and an embedded quote never truncates our script.
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_content, .{}) catch {
+                std.debug.print("\x1b[31mError: Failed to parse bootstrap response\x1b[0m\n", .{});
+                return 1;
+            };
+            defer parsed.deinit();
+            if (jsonStr(parsed.value, "stdout")) |bootstrap_content| {
+                if (dump_file) |file_path| {
+                    // Symlink-refusing, O_EXCL temp + atomic rename, owner-only 0700
+                    if (!writePrivateAtomicMode(allocator, file_path, bootstrap_content, 0o700)) {
+                        std.debug.print("\x1b[31mError: cannot write {s} (symlink or I/O error)\x1b[0m\n", .{file_path});
+                        return 1;
                     }
+                    std.debug.print("Bootstrap saved to {s}\n", .{file_path});
                 } else {
-                    std.debug.print("\x1b[31mError: Failed to parse bootstrap response\x1b[0m\n", .{});
-                    return 1;
+                    std.io.getStdOut().writer().writeAll(bootstrap_content) catch {};
                 }
             } else {
                 std.debug.print("\x1b[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\x1b[0m\n", .{});
@@ -2682,8 +2698,13 @@ pub fn main() !u8 {
                 std.debug.print("{s}Error: --publish requires --source-type (service or snapshot){s}\n", .{ RED, RESET });
                 return 1;
             }
-            const nm = name orelse "";
-            const json = try std.fmt.allocPrint(allocator, "{{\"source_type\":\"{s}\",\"source_id\":\"{s}\",\"name\":\"{s}\"}}", .{ source_type.?, pub_id, nm });
+            const nm = try jsonEscapeAlloc(allocator, name orelse "");
+            defer allocator.free(nm);
+            const st_esc = try jsonEscapeAlloc(allocator, source_type.?);
+            defer allocator.free(st_esc);
+            const id_esc = try jsonEscapeAlloc(allocator, pub_id);
+            defer allocator.free(id_esc);
+            const json = try std.fmt.allocPrint(allocator, "{{\"source_type\":\"{s}\",\"source_id\":\"{s}\",\"name\":\"{s}\"}}", .{ st_esc, id_esc, nm });
             defer allocator.free(json);
             if (!try cliCall(allocator, "POST", "/images/publish", json, public_key, secret_key)) return 1;
         } else if (visibility_id) |vis_id| {
@@ -2691,14 +2712,17 @@ pub fn main() !u8 {
                 std.debug.print("{s}Error: --visibility requires a mode (private, unlisted, or public){s}\n", .{ RED, RESET });
                 return 1;
             }
-            const json = try std.fmt.allocPrint(allocator, "{{\"visibility\":\"{s}\"}}", .{visibility_mode.?});
+            const vis_esc = try jsonEscapeAlloc(allocator, visibility_mode.?);
+            defer allocator.free(vis_esc);
+            const json = try std.fmt.allocPrint(allocator, "{{\"visibility\":\"{s}\"}}", .{vis_esc});
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/visibility", .{vis_id});
             defer allocator.free(path);
             if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
             std.debug.print("{s}Image visibility set to {s}: {s}{s}\n", .{ GREEN, visibility_mode.?, vis_id, RESET });
         } else if (spawn) |spawn_id| {
-            const nm = name orelse "";
+            const nm = try jsonEscapeAlloc(allocator, name orelse "");
+            defer allocator.free(nm);
             const pt = ports orelse "";
             const json = try std.fmt.allocPrint(allocator, "{{\"name\":\"{s}\",\"ports\":[{s}]}}", .{ nm, pt });
             defer allocator.free(json);
@@ -2706,7 +2730,8 @@ pub fn main() !u8 {
             defer allocator.free(path);
             if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
         } else if (clone) |clone_id| {
-            const nm = name orelse "";
+            const nm = try jsonEscapeAlloc(allocator, name orelse "");
+            defer allocator.free(nm);
             const json = try std.fmt.allocPrint(allocator, "{{\"name\":\"{s}\"}}", .{nm});
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/clone", .{clone_id});
