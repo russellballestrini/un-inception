@@ -876,7 +876,7 @@ class UnsandboxAsync {
         $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         return $this->makeRequest('GET', "/images/{$iid}/trusted", $publicKey, $secretKey)->then(function (array $response) {
-            return $response['trusted'] ?? [];
+            return $response['trusted_keys'] ?? $response['trusted'] ?? [];
         });
     }
 

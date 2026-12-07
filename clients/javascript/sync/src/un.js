@@ -2071,7 +2071,7 @@ async function revokeImageAccess(imageId, trustedApiKey, publicKey, secretKey) {
 async function listImageTrusted(imageId, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const response = await makeRequest('GET', `/images/${validatePathSegment(imageId, 'imageId')}/trusted`, publicKey, secretKey);
-  return response.trusted || [];
+  return response.trusted_keys || response.trusted || [];
 }
 
 /**

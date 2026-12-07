@@ -1738,13 +1738,13 @@ type ImagePublishOptions struct {
 	Description string // Optional description for the image
 }
 
-// ImagePublish publishes an LXD container image from a session or service.
+// ImagePublish publishes an LXD container image from a service or snapshot.
 //
 // Args:
 //
 //	creds: API credentials
-//	sourceType: Source type ("session" or "service")
-//	sourceID: ID of the session or service to publish
+//	sourceType: Source type ("service" or "snapshot")
+//	sourceID: ID of the service or snapshot to publish
 //	opts: Optional image configuration (can be nil)
 //
 // Returns:
@@ -1852,7 +1852,7 @@ func UnlockImage(creds *Credentials, imageID string) (map[string]interface{}, er
 //
 //	creds: API credentials
 //	imageID: Image ID
-//	visibility: Visibility level ("private", "shared", or "public")
+//	visibility: Visibility level ("private", "unlisted", or "public")
 func SetImageVisibility(creds *Credentials, imageID, visibility string) (map[string]interface{}, error) {
 	id, err := validatePathSegment(imageID, "imageID")
 	if err != nil {
@@ -1877,7 +1877,7 @@ func GrantImageAccess(creds *Credentials, imageID, trustedKey string) (map[strin
 		return nil, err
 	}
 	data := map[string]interface{}{
-		"trusted_key": trustedKey,
+		"trusted_api_key": trustedKey,
 	}
 	return makeRequest("POST", fmt.Sprintf("/images/%s/grant", id), creds, data)
 }
@@ -1895,7 +1895,7 @@ func RevokeImageAccess(creds *Credentials, imageID, trustedKey string) (map[stri
 		return nil, err
 	}
 	data := map[string]interface{}{
-		"trusted_key": trustedKey,
+		"trusted_api_key": trustedKey,
 	}
 	return makeRequest("POST", fmt.Sprintf("/images/%s/revoke", id), creds, data)
 }
@@ -1911,11 +1911,18 @@ func ListImageTrusted(creds *Credentials, imageID string) ([]map[string]interfac
 		return nil, err
 	}
 
-	if trusted, ok := response["trusted"].([]interface{}); ok {
-		result := make([]map[string]interface{}, len(trusted))
-		for i, t := range trusted {
-			if m, ok := t.(map[string]interface{}); ok {
-				result[i] = m
+	trusted, ok := response["trusted_keys"].([]interface{})
+	if !ok {
+		trusted, ok = response["trusted"].([]interface{})
+	}
+	if ok {
+		result := make([]map[string]interface{}, 0, len(trusted))
+		for _, t := range trusted {
+			switch v := t.(type) {
+			case map[string]interface{}:
+				result = append(result, v)
+			case string:
+				result = append(result, map[string]interface{}{"api_key": v})
 			}
 		}
 		return result, nil

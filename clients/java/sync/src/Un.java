@@ -2806,11 +2806,11 @@ public class Un {
     // ========================================================================
 
     /**
-     * Publish a session or service as a reusable LXD container image.
+     * Publish a service or snapshot as a reusable LXD container image.
      *
-     * @param sourceType Source type: "session" or "service"
-     * @param sourceId ID of the session or service to publish
-     * @param name Name for the image
+     * @param sourceType Source type: "service" or "snapshot"
+     * @param sourceId ID of the service or snapshot to publish
+     * @param name Optional name for the image
      * @param description Optional description for the image
      * @param publicKey Optional API key
      * @param secretKey Optional API secret
@@ -2831,7 +2831,9 @@ public class Un {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("source_type", sourceType);
         data.put("source_id", sourceId);
-        data.put("name", name);
+        if (name != null && !name.isEmpty()) {
+            data.put("name", name);
+        }
         if (description != null && !description.isEmpty()) {
             data.put("description", description);
         }
@@ -2841,7 +2843,7 @@ public class Un {
     /**
      * List container images with optional filtering.
      *
-     * @param filterType Optional filter: "own", "shared", "public", or null for all
+     * @param filterType Optional filter: "owned", "shared", "public", or null for all
      * @param publicKey Optional API key
      * @param secretKey Optional API secret
      * @return List of image maps containing id, name, description, visibility, etc.
@@ -2962,7 +2964,7 @@ public class Un {
      * Set the visibility of an image.
      *
      * @param imageId Image ID to modify
-     * @param visibility Visibility level: "private", "shared", or "public"
+     * @param visibility Visibility level: "private", "unlisted", or "public"
      * @param publicKey Optional API key
      * @param secretKey Optional API secret
      * @return Response map with visibility change confirmation
@@ -3003,14 +3005,7 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
-        String[] creds = resolveCredentials(publicKey, secretKey);
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("source_type", sourceType);
-        data.put("source_id", sourceId);
-        if (name != null && !name.isEmpty()) {
-            data.put("name", name);
-        }
-        return makeRequest("POST", "/images/publish", creds[0], creds[1], data);
+        return imagePublish(sourceType, sourceId, name, null, publicKey, secretKey);
     }
 
     /**
@@ -3083,12 +3078,17 @@ public class Un {
         String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> response = makeRequest("GET", "/images/" + iid + "/trusted", creds[0], creds[1], null);
-        Object trusted = response.get("trusted");
+        Object trusted = response.get("trusted_keys");
+        if (!(trusted instanceof List)) {
+            trusted = response.get("trusted");
+        }
         if (trusted instanceof List) {
             List<Map<String, Object>> result = new ArrayList<>();
             for (Object item : (List<?>) trusted) {
                 if (item instanceof Map) {
                     result.add((Map<String, Object>) item);
+                } else if (item instanceof String) {
+                    result.add(Collections.singletonMap("api_key", (Object) item));
                 }
             }
             return result;

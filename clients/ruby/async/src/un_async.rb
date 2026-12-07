@@ -824,7 +824,7 @@ module UnAsync
         iid = validate_path_segment(image_id, 'image_id')
         pk, sk = resolve_credentials(public_key, secret_key)
         response = make_request_sync('GET', "/images/#{iid}/trusted", pk, sk)
-        response['trusted'] || []
+        response['trusted_keys'] || response['trusted'] || []
       end
     end
 

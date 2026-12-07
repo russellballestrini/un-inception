@@ -629,10 +629,10 @@ module Un
     # Image Functions (LXD Container Images)
     # ============================================================================
 
-    # Publish an LXD container image from a session or service
+    # Publish an LXD container image from a service or snapshot
     #
-    # @param source_type [String] Source type ("session" or "service")
-    # @param source_id [String] ID of the session or service to publish
+    # @param source_type [String] Source type ("service" or "snapshot")
+    # @param source_id [String] ID of the service or snapshot to publish
     # @param name [String, nil] Optional name for the image
     # @param description [String, nil] Optional description for the image
     # @param public_key [String, nil] Optional API key
@@ -751,10 +751,10 @@ module Un
       make_request_with_sudo('POST', "/images/#{iid}/unlock", pk, sk, {})
     end
 
-    # Set image visibility (private, public, or shared)
+    # Set image visibility (private, unlisted, or public)
     #
     # @param image_id [String] Image ID to update
-    # @param visibility [String] Visibility level: "private", "public", or "shared"
+    # @param visibility [String] Visibility level: "private", "unlisted", or "public"
     # @param public_key [String, nil] Optional API key
     # @param secret_key [String, nil] Optional API secret
     # @return [Hash] Response hash with visibility confirmation
@@ -824,7 +824,7 @@ module Un
       iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
       response = make_request('GET', "/images/#{iid}/trusted", pk, sk)
-      response['trusted'] || []
+      response['trusted_keys'] || response['trusted'] || []
     end
 
     # Transfer image ownership to another API key

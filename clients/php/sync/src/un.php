@@ -900,7 +900,7 @@ class Unsandbox {
         $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         $response = $this->makeRequest('GET', "/images/{$iid}/trusted", $publicKey, $secretKey);
-        return $response['trusted'] ?? [];
+        return $response['trusted_keys'] ?? $response['trusted'] ?? [];
     }
 
     /**

@@ -610,13 +610,13 @@ pub struct LxdImage {
     /// Image description
     #[serde(default)]
     pub description: String,
-    /// Source type: "session" or "service"
+    /// Source type: "service" or "snapshot"
     #[serde(default)]
     pub source_type: String,
     /// Source ID (session_id or service_id)
     #[serde(default)]
     pub source_id: String,
-    /// Image visibility: "private", "shared", or "public"
+    /// Image visibility: "private", "unlisted", or "public"
     #[serde(default)]
     pub visibility: String,
     /// Whether the image is locked (cannot be modified/deleted)
@@ -1775,14 +1775,14 @@ pub fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) -> Res
 // Images API Functions (LXD Container Images)
 // =============================================================================
 
-/// Publish an LXD container image from a session or service.
+/// Publish an LXD container image from a service or snapshot.
 ///
-/// Creates a reusable container image from an existing session or service.
+/// Creates a reusable container image from an existing service or snapshot.
 /// The image can later be used to spawn new services.
 ///
 /// # Arguments
-/// * `source_type` - Source type: "session" or "service"
-/// * `source_id` - ID of the session or service to publish from
+/// * `source_type` - Source type: "service" or "snapshot"
+/// * `source_id` - ID of the service or snapshot to publish from
 /// * `name` - Name for the new image
 /// * `description` - Optional description for the image
 /// * `creds` - API credentials
@@ -1912,7 +1912,7 @@ pub fn unlock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
 ///
 /// # Arguments
 /// * `image_id` - Image ID to update
-/// * `visibility` - New visibility: "private", "shared", or "public"
+/// * `visibility` - New visibility: "private", "unlisted", or "public"
 /// * `creds` - API credentials
 ///
 /// # Returns
@@ -1942,7 +1942,7 @@ pub fn set_image_visibility(
 
 /// Grant access to an LXD container image for another API key.
 ///
-/// The image visibility must be "shared" for this to take effect.
+/// The image visibility must be "unlisted" for this to take effect.
 ///
 /// # Arguments
 /// * `image_id` - Image ID to grant access to
@@ -3685,6 +3685,12 @@ struct CliOptions {
     image_clone: Option<String>,
     image_name: Option<String>,
     image_ports: Option<String>,
+    image_filter: Option<String>,          // --owned / --shared / --public
+    image_description: Option<String>,     // --description D
+    image_grant: Option<(String, Option<String>)>,      // --grant ID KEY
+    image_revoke: Option<(String, Option<String>)>,     // --revoke ID KEY
+    image_trusted: Option<String>,         // --trusted ID
+    image_transfer: Option<(String, Option<String>)>,   // --transfer ID KEY
 
     // Languages options
     languages_json: bool,
@@ -3773,14 +3779,23 @@ SNAPSHOT COMMANDS:
 
 IMAGE COMMANDS:
     un image --list                        List all images
+    un image --owned                       List images you own
+    un image --shared                      List images shared with you
+    un image --public                      List public images
     un image --info ID                     Get image details
     un image --delete ID                   Delete an image
     un image --lock ID                     Lock image to prevent deletion
     un image --unlock ID                   Unlock image
-    un image --publish ID --source-type T  Publish from service/snapshot
+    un image --publish ID --source-type T [--name N] [--description D]
+                                           Publish from service/snapshot
     un image --visibility ID MODE          Set visibility (private/unlisted/public)
+    un image --grant ID KEY                Grant access to API key
+    un image --revoke ID KEY               Revoke access from API key
+    un image --trusted ID                  List trusted API keys
+    un image --transfer ID KEY             Transfer ownership
     un image --spawn ID --name NAME        Spawn service from image
-    un image --clone ID --name NAME        Clone an image
+    un image --clone ID --name NAME [--description D]
+                                           Clone an image
 
 LANGUAGES COMMAND:
     un languages                   List supported languages (one per line)
@@ -4228,6 +4243,47 @@ fn parse_args(args: &[String]) -> CliOptions {
                 if i + 1 < args.len() {
                     opts.image_spawn = Some(args[i + 1].clone());
                     i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--owned" | "--shared" | "--public" => {
+                opts.image_filter = Some(arg[2..].to_string());
+                i += 1;
+            }
+            "--description" => {
+                if i + 1 < args.len() {
+                    opts.image_description = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--trusted" => {
+                if i + 1 < args.len() {
+                    opts.image_trusted = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--grant" | "--revoke" | "--transfer" => {
+                // Two-value flags: ID then KEY.
+                if i + 1 < args.len() {
+                    let id = args[i + 1].clone();
+                    let second = if i + 2 < args.len() && !args[i + 2].starts_with('-') {
+                        Some(args[i + 2].clone())
+                    } else {
+                        None
+                    };
+                    let step = if second.is_some() { 3 } else { 2 };
+                    let pair = Some((id, second));
+                    match arg.as_str() {
+                        "--grant" => opts.image_grant = pair,
+                        "--revoke" => opts.image_revoke = pair,
+                        _ => opts.image_transfer = pair,
+                    }
+                    i += step;
                 } else {
                     i += 1;
                 }
@@ -5069,9 +5125,9 @@ fn cmd_image(opts: &CliOptions) -> i32 {
         }
     };
 
-    // Handle --list
-    if opts.image_list || opts.service_list {
-        match list_images(None, &creds) {
+    // Handle --list / --owned / --shared / --public
+    if opts.image_list || opts.service_list || opts.image_filter.is_some() {
+        match list_images(opts.image_filter.as_deref(), &creds) {
             Ok(images) => {
                 format_image_list(&images);
                 return EXIT_SUCCESS;
@@ -5157,7 +5213,13 @@ fn cmd_image(opts: &CliOptions) -> i32 {
             }
         };
         let name = opts.image_name.clone().unwrap_or_else(|| "".to_string());
-        match image_publish(source_type, source_id, &name, None, &creds) {
+        match image_publish(
+            source_type,
+            source_id,
+            &name,
+            opts.image_description.as_deref(),
+            &creds,
+        ) {
             Ok(img) => {
                 println!("Image published: {}", img.image_id);
                 return EXIT_SUCCESS;
@@ -5181,6 +5243,89 @@ fn cmd_image(opts: &CliOptions) -> i32 {
         match set_image_visibility(id, mode, &creds) {
             Ok(_) => {
                 println!("Image {} visibility set to {}.", id, mode);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    // Handle --grant
+    if let Some((ref id, ref key)) = opts.image_grant {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --grant requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        match grant_image_access(id, key, &creds) {
+            Ok(_) => {
+                println!("Access to image {} granted to {}.", id, key);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    // Handle --revoke
+    if let Some((ref id, ref key)) = opts.image_revoke {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --revoke requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        match revoke_image_access(id, key, &creds) {
+            Ok(_) => {
+                println!("Access to image {} revoked from {}.", id, key);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    // Handle --trusted
+    if let Some(ref id) = opts.image_trusted {
+        match list_image_trusted(id, &creds) {
+            Ok(keys) => {
+                if keys.is_empty() {
+                    println!("No trusted keys.");
+                } else {
+                    for k in keys {
+                        println!("{}", k);
+                    }
+                }
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    // Handle --transfer
+    if let Some((ref id, ref key)) = opts.image_transfer {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --transfer requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        match transfer_image(id, key, &creds) {
+            Ok(_) => {
+                println!("Image {} transferred to {}.", id, key);
                 return EXIT_SUCCESS;
             }
             Err(e) => {
@@ -5216,7 +5361,7 @@ fn cmd_image(opts: &CliOptions) -> i32 {
     // Handle --clone
     if let Some(ref id) = opts.image_clone {
         let name = opts.image_name.clone().unwrap_or_else(|| format!("{}-clone", id));
-        match clone_image(id, &name, None, &creds) {
+        match clone_image(id, &name, opts.image_description.as_deref(), &creds) {
             Ok(img) => {
                 println!("Image cloned: {}", img.image_id);
                 println!("Name: {}", img.name);
