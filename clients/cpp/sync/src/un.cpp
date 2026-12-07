@@ -69,6 +69,7 @@
 #include <ctime>
 #include <cstdint>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cctype>
@@ -162,11 +163,38 @@ string read_file(const string& filename) {
     return buf.str();
 }
 
+// Read a whole regular file without following a symlink at path
+// (O_NOFOLLOW). Returns false when it is missing, a symlink or not a file.
+static bool read_file_nofollow(const string& path, string& out) {
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    out.clear();
+    char buf[8192];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fd);
+    return true;
+}
+
 // Load a row from an accounts.csv file (format: public_key,secret_key per line).
 // Lines starting with '#' and blank lines are skipped. Returns the Nth data row.
 pair<string,string> loadAccountsCSV(const string& path, int index) {
-    ifstream f(path);
-    if (!f) return {"", ""};
+    string csv_content;
+    if (!read_file_nofollow(path, csv_content)) return {"", ""};
+    istringstream f(csv_content);
     string line;
     int row = 0;
     while (getline(f, line)) {
@@ -356,11 +384,48 @@ static map<unsigned long, string>& pending_bodies() {
 static const string BODY_TOKEN_PREFIX = "\x1fUNBODY";
 static const char BODY_TOKEN_END = '\x1f';
 
-static string body_arg(const string& body) {
+static unsigned long next_pending_id() {
     static unsigned long next_id = 0;
-    unsigned long id = ++next_id;
+    return ++next_id;
+}
+
+static string body_arg(const string& body) {
+    unsigned long id = next_pending_id();
     pending_bodies()[id] = body;
     return BODY_TOKEN_PREFIX + to_string(id) + BODY_TOKEN_END;
+}
+
+// Secret headers (sudo OTP / challenge) must not reach curl's argv either.
+// config_arg(cfg) is an opaque token replaced with -K <0600 file> (a curl
+// config file) the same way body_arg() tokens are materialized.
+static const string CONF_TOKEN_PREFIX = "\x1fUNCONF";
+
+static string config_arg(const string& config) {
+    unsigned long id = next_pending_id();
+    pending_bodies()[id] = config;
+    return CONF_TOKEN_PREFIX + to_string(id) + BODY_TOKEN_END;
+}
+
+// Quote a value for a curl -K config file: "..." with \\ and \" escaped;
+// CR / LF are dropped so a value can never start a new config line.
+static string curl_config_quote(const string& v) {
+    string out = "\"";
+    for (char c : v) {
+        if (c == '\r' || c == '\n') continue;
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+// " -K <token>" carrying X-Sudo-OTP (and X-Sudo-Challenge when known).
+static string sudo_headers_arg(const string& otp, const string& challenge) {
+    string cfg = "header = " + curl_config_quote("X-Sudo-OTP: " + otp) + "\n";
+    if (!challenge.empty()) {
+        cfg += "header = " + curl_config_quote("X-Sudo-Challenge: " + challenge) + "\n";
+    }
+    return " " + config_arg(cfg);
 }
 
 // RAII guard: unlinks every registered file and removes the private dir.
@@ -404,8 +469,13 @@ static bool write_private_file(const string& path, const string& data) {
 // with guard for cleanup. Returns false on any failure.
 static bool materialize_bodies(string& cmd, TempFileGuard& guard) {
     size_t pos;
-    while ((pos = cmd.find(BODY_TOKEN_PREFIX)) != string::npos) {
-        size_t id_start = pos + BODY_TOKEN_PREFIX.size();
+    for (;;) {
+        size_t body_pos = cmd.find(BODY_TOKEN_PREFIX);
+        size_t conf_pos = cmd.find(CONF_TOKEN_PREFIX);
+        bool is_conf = conf_pos != string::npos && (body_pos == string::npos || conf_pos < body_pos);
+        pos = is_conf ? conf_pos : body_pos;
+        if (pos == string::npos) break;
+        size_t id_start = pos + (is_conf ? CONF_TOKEN_PREFIX.size() : BODY_TOKEN_PREFIX.size());
         size_t end = cmd.find(BODY_TOKEN_END, id_start);
         if (end == string::npos) return false;
         unsigned long id = strtoul(cmd.substr(id_start, end - id_start).c_str(), nullptr, 10);
@@ -415,14 +485,14 @@ static bool materialize_bodies(string& cmd, TempFileGuard& guard) {
             guard.dir = make_private_dir();
             if (guard.dir.empty()) return false;
         }
-        string path = guard.dir + "/body" + to_string(id);
+        string path = guard.dir + (is_conf ? "/conf" : "/body") + to_string(id);
         if (!write_private_file(path, it->second)) {
             unlink(path.c_str());
             return false;
         }
         guard.files.push_back(path);
         pending_bodies().erase(it);
-        cmd.replace(pos, end + 1 - pos, shell_quote("@" + path));
+        cmd.replace(pos, end + 1 - pos, is_conf ? "-K " + shell_quote(path) : shell_quote("@" + path));
     }
     return true;
 }
@@ -464,7 +534,7 @@ static CurlCapture curl_capture(const string& cmd, bool report_and_exit = true) 
         cerr << RED << "Error: cannot write request body to a private temp file" << RESET << endl;
         exit(1);
     }
-    string run_cmd = body_cmd + " --max-time 120 -D " + shell_quote(hdr_file) +
+    string run_cmd = body_cmd + " --connect-timeout 30 --max-time 120 -D " + shell_quote(hdr_file) +
                      " -w '\\n__UN_STATUS__%{http_code}'";
     FILE* pipe = popen(run_cmd.c_str(), "r");
     if (pipe) {
@@ -502,6 +572,11 @@ string exec_curl(const string& cmd) {
     } else {
         TempFileGuard guard;
         string run_cmd = cmd;
+        // Non-streaming API calls must never hang forever.
+        if (run_cmd.rfind("curl ", 0) == 0 && run_cmd.find("--max-time") == string::npos &&
+            run_cmd.find(" -N ") == string::npos) {
+            run_cmd.insert(5, "--connect-timeout 30 --max-time 120 ");
+        }
         if (!materialize_bodies(run_cmd, guard)) {
             guard.cleanup();
             cerr << RED << "Error: cannot write request body to a private temp file" << RESET << endl;
@@ -580,10 +655,8 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
 
     // Retry the request with sudo headers
     string auth_headers = build_auth_headers(method, path, body, public_key, secret_key);
-    auth_headers += " -H " + shell_quote("X-Sudo-OTP: " + otp);
-    if (!challenge_id.empty()) {
-        auth_headers += " -H " + shell_quote("X-Sudo-Challenge: " + challenge_id);
-    }
+    // Sudo headers go through a 0600 curl -K config file, never argv.
+    auth_headers += sudo_headers_arg(otp, challenge_id);
 
     string cmd;
     if (method == "DELETE") {
@@ -799,19 +872,24 @@ string build_env_content(const vector<string>& envs, const string& env_file) {
     return parts.str();
 }
 
+// "" when HOME is empty or unset: then there is no cache at all (never a
+// shared or cwd-relative fallback another user could plant or clobber).
 string get_languages_cache_path() {
     const char* home = getenv("HOME");
-    if (!home || home[0] == '\0') home = ".";
+    if (!home || home[0] == '\0') return "";
     return string(home) + "/.unsandbox/languages.json";
 }
+
+static bool write_private_atomic(const string& path, const string& content);
 
 vector<string> load_languages_cache() {
     vector<string> empty;
     string cache_path = get_languages_cache_path();
+    if (cache_path.empty()) return empty;
 
     struct stat st;
-    if (stat(cache_path.c_str(), &st) != 0) {
-        return empty;  // File doesn't exist
+    if (lstat(cache_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return empty;  // Missing, or a symlink / non-regular file
     }
 
     // Check if cache is fresh (< 1 hour old)
@@ -820,8 +898,8 @@ vector<string> load_languages_cache() {
         return empty;  // Cache expired
     }
 
-    string content = read_file(cache_path);
-    if (content.empty()) {
+    string content;
+    if (!read_file_nofollow(cache_path, content) || content.empty()) {
         return empty;
     }
 
@@ -836,16 +914,14 @@ vector<string> load_languages_cache() {
 
     while (pos < content.length()) {
         // Skip whitespace
-        while (pos < content.length() && (content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\t')) pos++;
-        if (content[pos] == ']') break;
-        if (content[pos] == '"') {
-            pos++;
-            size_t end = content.find('"', pos);
-            if (end != string::npos) {
-                languages.push_back(content.substr(pos, end - pos));
-                pos = end + 1;
-            }
-        }
+        while (pos < content.length() && (content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\t' || content[pos] == '\r')) pos++;
+        if (pos >= content.length() || content[pos] == ']') break;
+        if (content[pos] != '"') return empty;  // Malformed cache: never spin
+        pos++;
+        size_t end = content.find('"', pos);
+        if (end == string::npos) return empty;  // Unclosed string: stop, don't loop
+        languages.push_back(content.substr(pos, end - pos));
+        pos = end + 1;
         // Skip comma
         while (pos < content.length() && (content[pos] == ',' || content[pos] == ' ' || content[pos] == '\n' || content[pos] == '\t')) pos++;
     }
@@ -855,21 +931,30 @@ vector<string> load_languages_cache() {
 
 void save_languages_cache(const vector<string>& languages) {
     string cache_path = get_languages_cache_path();
+    if (cache_path.empty()) return;
 
-    // Create directory if needed
+    // Create our private directory if needed
     string dir = cache_path.substr(0, cache_path.rfind('/'));
-    mkdir(dir.c_str(), 0755);
+    mkdir(dir.c_str(), 0700);
 
-    ofstream f(cache_path);
-    if (!f) return;
-
+    ostringstream f;
     f << "{\"languages\":[";
-    for (size_t i = 0; i < languages.size(); i++) {
-        if (i > 0) f << ",";
-        f << "\"" << languages[i] << "\"";
+    bool first = true;
+    for (const auto& lang : languages) {
+        // Language names never contain quotes, backslashes or control bytes;
+        // skip anything that would corrupt our cache JSON.
+        bool ok = !lang.empty();
+        for (char c : lang) {
+            if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20) { ok = false; break; }
+        }
+        if (!ok) continue;
+        if (!first) f << ",";
+        first = false;
+        f << "\"" << lang << "\"";
     }
     f << "],\"timestamp\":" << time(nullptr) << "}";
-    f.close();
+    // Atomic 0600 temp + rename; refuses a symlink at cache_path.
+    write_private_atomic(cache_path, f.str());
 }
 
 string service_env_status(const string& service_id, const string& public_key, const string& secret_key) {
@@ -1289,9 +1374,12 @@ string snapshot_clone(const string& snapshot_id, const string& clone_type, const
     return exec_curl(cmd);
 }
 
+static string pct_encode(const string& s, bool keep_slash);
+
 // Image functions
 string image_list(const string& filter, const string& public_key, const string& secret_key) {
-    string path = "/images" + (filter.empty() ? "" : "?filter=" + filter);
+    // GET /images or GET /images/{filter} (e.g. "public", "owned", "shared")
+    string path = filter.empty() ? string("/images") : "/images/" + pct_encode(filter, false);
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
@@ -1452,7 +1540,7 @@ static string portal_curl_cmd(const string& path, const string& query, const str
     for (char c : pk) if (!isalnum((unsigned char)c) && c != '-' && c != '_') { pk = "invalid-public-key"; break; }
     string base = PORTAL_BASE;
     for (char c : base) if (c == '\'') { base = "https://unsandbox.com"; break; }
-    return string("curl -s ") + (stream ? "-N --http1.1 -H 'Accept: text/event-stream' " : "--max-time 120 ") +
+    return string("curl -s ") + (stream ? "-N --http1.1 --connect-timeout 30 -H 'Accept: text/event-stream' " : "--connect-timeout 30 --max-time 120 ") +
            "-H " + shell_quote("Authorization: Bearer " + pk) + " -H " + shell_quote("X-Timestamp: " + ts) +
            " -H " + shell_quote("X-Signature: " + sig) + " "
            "-H 'User-Agent: un-cpp/2.0' -w '\\n__UN_HTTP__%{http_code}\\n' " + shell_quote(base + path + query) + " 2>/dev/null";
@@ -1783,7 +1871,7 @@ string hmac_sign(const string& secret_key, const string& message) {
 }
 
 bool health_check() {
-    string cmd = "curl -s --max-time 120 -o /dev/null -w '%{http_code}' " + shell_quote(API_BASE + "/health") + " 2>/dev/null";
+    string cmd = "curl -s --connect-timeout 30 --max-time 120 -o /dev/null -w '%{http_code}' " + shell_quote(API_BASE + "/health") + " 2>/dev/null";
     string result = exec_curl(cmd);
     return result.find("200") != string::npos;
 }
@@ -2504,15 +2592,63 @@ static bool json_number_field(const string& json, const string& key, long long& 
     return false;
 }
 
+// Strict browser-launch URL check: http(s) scheme, a non-empty host without
+// userinfo, and no whitespace or control bytes anywhere.
+static bool is_safe_browser_url(const string& url) {
+    for (char c : url) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20 || uc == 0x7f) return false;
+    }
+    size_t start;
+    if (url.rfind("https://", 0) == 0) start = 8;
+    else if (url.rfind("http://", 0) == 0) start = 7;
+    else return false;
+    size_t host_end = url.find_first_of("/?#", start);
+    string authority = url.substr(start, host_end == string::npos ? string::npos : host_end - start);
+    if (authority.find('@') != string::npos) return false;
+    size_t colon = authority.rfind(':');
+    string host = colon == string::npos ? authority : authority.substr(0, colon);
+    return !host.empty();
+}
+
+// Run argv directly (fork + execvp, no shell); true when it exits 0.
+static bool run_argv_quiet(const vector<string>& args) {
+    vector<char*> argv;
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 // un key — response handling per CLI_SPEC.md "`un key` output".
 void cmd_validate_key(bool buy_credit, const string& public_key, const string& secret_key) {
     if (buy_credit) {
-        string url = PORTAL_BASE + "/buy-credit?key=" + public_key;
+        string url = PORTAL_BASE + "/buy-credit?key=" + pct_encode(public_key, false);
+        if (!is_safe_browser_url(url)) {
+            cerr << RED << "Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)" << RESET << endl;
+            exit(1);
+        }
         cout << "Opening buy credit page in browser..." << endl;
         cout << "If browser doesn't open, visit: " << url << endl;
-        string quoted_url = shell_quote(url);
-        string browser_cmd = "xdg-open " + quoted_url + " 2>/dev/null || open " + quoted_url + " 2>/dev/null";
-        if (system(browser_cmd.c_str()) != 0) {}
+        // argv-only launch: url is a lone argument, never parsed by a shell.
+        if (!run_argv_quiet({"xdg-open", url})) {
+            run_argv_quiet({"open", url});
+        }
         return;
     }
 
@@ -2657,8 +2793,8 @@ static CurlCapture rotate_secret_post(const string& public_key, const string& se
     const string body = "{}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     if (!otp.empty()) {
-        auth_headers += " -H " + shell_quote("X-Sudo-OTP: " + otp);
-        auth_headers += " -H " + shell_quote("X-Sudo-Challenge: " + challenge);
+        // Sudo headers go through a 0600 curl -K config file, never argv.
+        auth_headers += sudo_headers_arg(otp, challenge);
     }
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "

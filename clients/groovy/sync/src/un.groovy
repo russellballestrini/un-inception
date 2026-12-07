@@ -665,6 +665,9 @@ def apiRequestDestructive(String endpoint, String method, data, String publicKey
 def apiRequestWithSudo(String endpoint, String method, data, String publicKey, String secretKey, String otp, String challengeId) {
     def tempFile = File.createTempFile('un_request_', '.json')
     def statusFile = File.createTempFile('un_status_', '.txt')
+    // Sudo headers travel in a private (0600 on POSIX) curl -K config file,
+    // never on curl's argv where any local user could read them via ps.
+    def sudoCfg = java.nio.file.Files.createTempFile('un_sudo_', '.cfg').toFile()
     try {
         def body = ""
         if (data) {
@@ -675,18 +678,23 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
         def timestamp = (System.currentTimeMillis() / 1000) as long
         def signature = signRequest(secretKey, timestamp, method, endpoint, body)
 
-        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
+        def cfgQuote = { String v ->
+            '"' + v.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '') + '"'
+        }
+        def cfgText = 'header = ' + cfgQuote("X-Sudo-OTP: ${otp}".toString()) + '\n'
+        if (challengeId) {
+            cfgText += 'header = ' + cfgQuote("X-Sudo-Challenge: ${challengeId}".toString()) + '\n'
+        }
+        sudoCfg.setText(cfgText, 'UTF-8')
+
+        def curlCmd = ['curl', '-s', '--connect-timeout', '30', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: application/json",
                        '-H', "Authorization: Bearer ${publicKey}",
                        '-H', "X-Timestamp: ${timestamp}",
                        '-H', "X-Signature: ${signature}",
-                       '-H', "X-Sudo-OTP: ${otp}",
+                       '-K', sudoCfg.absolutePath,
                        '-w', '\\n%{http_code}',
                        '-o', statusFile.absolutePath]
-
-        if (challengeId) {
-            curlCmd += ['-H', "X-Sudo-Challenge: ${challengeId}"]
-        }
 
         if (data) {
             curlCmd += ['--data-binary', "@${tempFile.absolutePath}"]
@@ -716,6 +724,7 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
     } finally {
         tempFile.delete()
         statusFile.delete()
+        sudoCfg.delete()
     }
 }
 
@@ -1072,44 +1081,6 @@ def listJobs(Map options = [:]) {
     def result = apiRequest('/jobs', 'GET', null, publicKey, secretKey)
     if (result instanceof List) return result
     return (result instanceof Map ? result.jobs : null) ?: []
-}
-
-// ============================================================================
-// Image Generation
-// ============================================================================
-
-/**
- * Generate images from text prompt.
- *
- * @param prompt Text description of the image to generate
- * @param options Optional parameters:
- *   <ul>
- *     <li>model: Model to use (optional, uses default)</li>
- *     <li>size: Image size (e.g., "1024x1024", "512x512")</li>
- *     <li>quality: "standard" or "hd"</li>
- *     <li>n: Number of images to generate</li>
- *     <li>publicKey: API public key</li>
- *     <li>secretKey: API secret key</li>
- *   </ul>
- * @return Map with keys: images (list of base64 or URLs), created_at
- *
- * <pre>{@code
- * def result = un.image("A sunset over mountains")
- * println result.images[0]
- * }</pre>
- */
-def image(String prompt, Map options = [:]) {
-    def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-
-    def payload = [
-        prompt: prompt,
-        size: options.size ?: '1024x1024',
-        quality: options.quality ?: 'standard',
-        n: options.n ?: 1
-    ]
-    if (options.model) payload.model = options.model
-
-    return apiRequest('/image', 'POST', payload, publicKey, secretKey)
 }
 
 // ============================================================================
@@ -2205,16 +2176,6 @@ class Client {
      */
     def listJobs() {
         return binding.listJobs([publicKey: this.publicKey, secretKey: this.secretKey])
-    }
-
-    /**
-     * Generate image.
-     * @see #image(String, Map)
-     */
-    def image(String prompt, Map options = [:]) {
-        options.publicKey = this.publicKey
-        options.secretKey = this.secretKey
-        return binding.image(prompt, options)
     }
 
     /**

@@ -771,8 +771,9 @@ sub snapshot_clone {
 
 sub image_list {
     my (%opts) = @_;
+    # GET /images, or GET /images/{filter} (e.g. owned, shared, public)
     my $endpoint = '/images';
-    $endpoint .= "?filter=$opts{filter}" if $opts{filter};
+    $endpoint .= '/' . _uri_escape($opts{filter}) if defined $opts{filter} && $opts{filter} ne '';
     return api_request('GET', $endpoint, undef, %opts);
 }
 
@@ -1813,13 +1814,30 @@ sub cmd_key_rotate {
     }
 }
 
+# Strict browser-launch check: http(s) scheme, non-empty host, no userinfo,
+# and no whitespace or control characters anywhere in the URL.
+sub _is_safe_browser_url {
+    my ($url) = @_;
+    return 0 unless defined $url;
+    return 0 if $url =~ /[\x00-\x20\x7f]/;
+    return 0 unless $url =~ m{^https?://([^/?#]*)}i;
+    my $authority = $1;
+    return 0 if $authority =~ /\@/;
+    (my $host = $authority) =~ s/:[0-9]*\z//;
+    return length($host) > 0 ? 1 : 0;
+}
+
 sub cmd_key {
     my ($options) = @_;
     return cmd_key_rotate($options) if $options->{rotate};
 
     if ($options->{buy_credit}) {
         my ($pk) = Un::get_credentials();
-        my $url = "$Un::PORTAL_BASE/buy-credit?key=$pk";
+        my $url = "$Un::PORTAL_BASE/buy-credit?key=" . Un::_uri_escape($pk // '');
+        unless (_is_safe_browser_url($url)) {
+            print STDERR "Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)\n";
+            exit 1;
+        }
         print "Opening buy credit page in browser...\n";
         print "If browser doesn't open, visit: $url\n";
         # List-form system(): no shell ever sees $url, so quotes, ;, $(...)

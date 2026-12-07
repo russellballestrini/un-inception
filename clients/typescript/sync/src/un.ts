@@ -1248,9 +1248,30 @@ async function cmdService(args: Args): Promise<void> {
   process.exit(1);
 }
 
+/**
+ * Strict browser-launch check: http(s) scheme, non-empty host, no userinfo,
+ * and no whitespace or control characters anywhere in the URL.
+ */
+function isSafeBrowserUrl(url: string): boolean {
+  if (/[\x00-\x20\x7f]/.test(url)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch (_err) {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (!parsed.hostname || parsed.username || parsed.password) return false;
+  return /^https?:\/\/[^/?#@]+/i.test(url);
+}
+
 function openBrowser(url: string): void {
   // argv arrays only, never a shell: our URL carries the public key and must
   // not be interpreted by sh / cmd.exe.
+  if (!isSafeBrowserUrl(url)) {
+    console.error(`${RED}Error: refusing to open unsafe URL (must be http(s)://host with no whitespace/control characters)${RESET}`);
+    process.exit(1);
+  }
   const platform = process.platform;
   let cmd: string;
   let argv: string[];

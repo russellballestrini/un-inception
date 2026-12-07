@@ -299,9 +299,9 @@ function Invoke-Api {
 
     try {
         if ($Body) {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -TimeoutSec 120 -Body $Body
         } else {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -TimeoutSec 120
         }
         return $response
     } catch {
@@ -362,9 +362,9 @@ function Invoke-ApiInternal {
 
     try {
         if ($Body) {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -TimeoutSec 120 -Body $Body
         } else {
-            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0
+            $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -TimeoutSec 120
         }
         return @{ Success = $true; Response = $response; StatusCode = 200 }
     } catch {
@@ -458,7 +458,7 @@ function Invoke-ApiText {
     $uri = "$base$Endpoint"
 
     try {
-        $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -Body $Body
+        $response = Invoke-RestMethod -Uri $uri -Method $Method -Headers $headers -MaximumRedirection 0 -TimeoutSec 120 -Body $Body
         return @{ Success = $true; Data = $response }
     } catch {
         $httpErr = Get-HttpErrorInfo $_
@@ -1012,6 +1012,22 @@ function Invoke-KeyRotate {
     exit 0
 }
 
+# Strict browser-launch URL check: http(s) scheme, non-empty host, no userinfo,
+# and no whitespace or control characters anywhere.
+function Test-SafeBrowserUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrEmpty($Url)) { return $false }
+    if ($Url -match '[\x00-\x20\x7f-\x9f]') { return $false }
+    if ($Url -notmatch '^(?i)https?://([^/?#]*)') { return $false }
+    $authority = $Matches[1]
+    if ($authority.Contains('@')) { return $false }
+    $hostPart = $authority -replace ':[0-9]*$', ''
+    if ([string]::IsNullOrEmpty($hostPart)) { return $false }
+    $parsed = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$parsed)) { return $false }
+    return ($parsed.Scheme -eq 'http' -or $parsed.Scheme -eq 'https') -and -not [string]::IsNullOrEmpty($parsed.Host)
+}
+
 function Invoke-Key {
     param($CmdArgs)
 
@@ -1021,6 +1037,10 @@ function Invoke-Key {
 
     if ($buyCredit) {
         $url = "$PORTAL_BASE/buy-credit?key=$([Uri]::EscapeDataString("$publicKey"))"
+        if (-not (Test-SafeBrowserUrl $url)) {
+            Write-Host "Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)" -ForegroundColor Red
+            exit 1
+        }
         Write-Host "Opening buy credit page in browser..."
         Write-Host "If browser doesn't open, visit: $url"
         try {

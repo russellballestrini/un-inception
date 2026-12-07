@@ -139,6 +139,25 @@ fn portalBase() []const u8 {
     const trimmed = mem.trimRight(u8, v, "/");
     return if (trimmed.len == 0) DEFAULT_PORTAL_BASE else trimmed;
 }
+/// Strict browser-launch URL check: http(s) scheme, non-empty host, and no
+/// whitespace or control bytes anywhere (nothing an opener could reinterpret).
+fn isSafeBrowserUrl(url: []const u8) bool {
+    for (url) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    const rest = if (mem.startsWith(u8, url, "https://"))
+        url["https://".len..]
+    else if (mem.startsWith(u8, url, "http://"))
+        url["http://".len..]
+    else
+        return false;
+    const host_end = mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority = rest[0..host_end];
+    // Reject userinfo tricks ("http://evil@host") and empty hosts.
+    if (mem.indexOfScalar(u8, authority, '@') != null) return false;
+    const host = if (mem.lastIndexOfScalar(u8, authority, ':')) |c| authority[0..c] else authority;
+    return host.len > 0;
+}
 const MAX_ENV_CONTENT_SIZE: usize = 65536;
 const LANGUAGES_CACHE_TTL: i64 = 3600; // 1 hour in seconds
 const GREEN = "\x1b[32m";
@@ -597,6 +616,36 @@ fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []cons
     return result.body;
 }
 
+/// Write `v` as a JSON string body (no surrounding quotes), escaping quotes,
+/// backslashes and every control character (< 0x20, 0x7f) per RFC 8259.
+/// Version-independent replacement for std.json's string encoder.
+fn writeJsonEscaped(writer: anytype, v: []const u8) !void {
+    for (v) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0c => try writer.writeAll("\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f, 0x7f => try writer.print("\\u{x:0>4}", .{c}),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+/// Append `"key":"<escaped value>"` (with a leading comma when `comma`).
+fn appendJsonField(list: *std.ArrayList(u8), comma: bool, key: []const u8, value: []const u8) !void {
+    const writer = list.writer();
+    if (comma) try writer.writeByte(',');
+    try writer.writeByte('"');
+    try writeJsonEscaped(writer, key);
+    try writer.writeAll("\":\"");
+    try writeJsonEscaped(writer, value);
+    try writer.writeByte('"');
+}
+
 // Execute code synchronously
 pub fn execute(allocator: std.mem.Allocator, language: []const u8, code: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     return executeWithOs(allocator, language, code, null, public_key, secret_key);
@@ -605,9 +654,14 @@ pub fn execute(allocator: std.mem.Allocator, language: []const u8, code: []const
 // Execute code synchronously on a target OS: null (API default), "linux" or "freebsd"
 pub fn executeWithOs(allocator: std.mem.Allocator, language: []const u8, code: []const u8, os: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const os_field = try osJsonField(os);
-    const body = try std.fmt.allocPrint(allocator, "{{\"language\":\"{s}\",\"code\":\"{s}\"{s}}}", .{ language, code, os_field });
-    defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", "/execute", body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    try appendJsonField(&body, false, "language", language);
+    try appendJsonField(&body, true, "code", code);
+    try body.appendSlice(os_field);
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", "/execute", body.items, public_key, secret_key);
 }
 
 // Execute code asynchronously (returns job_id)
@@ -618,9 +672,15 @@ pub fn executeAsync(allocator: std.mem.Allocator, language: []const u8, code: []
 // Execute code asynchronously on a target OS: null (API default), "linux" or "freebsd"
 pub fn executeAsyncWithOs(allocator: std.mem.Allocator, language: []const u8, code: []const u8, os: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const os_field = try osJsonField(os);
-    const body = try std.fmt.allocPrint(allocator, "{{\"language\":\"{s}\",\"code\":\"{s}\",\"async\":true{s}}}", .{ language, code, os_field });
-    defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", "/execute", body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    try appendJsonField(&body, false, "language", language);
+    try appendJsonField(&body, true, "code", code);
+    try body.appendSlice(",\"async\":true");
+    try body.appendSlice(os_field);
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", "/execute", body.items, public_key, secret_key);
 }
 
 // Get job status
@@ -769,15 +829,14 @@ pub fn sessionCreate(allocator: std.mem.Allocator, shell: ?[]const u8, network: 
 // Create a session on a target OS: null (API default), "linux" or "freebsd"
 pub fn sessionCreateWithOs(allocator: std.mem.Allocator, shell: ?[]const u8, network: ?[]const u8, os: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const os_field = try osJsonField(os);
-    var body_buf: [512]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&body_buf);
-    const writer = stream.writer();
-    try writer.print("{{\"shell\":\"{s}\"", .{shell orelse "bash"});
-    if (network) |n| try writer.print(",\"network\":\"{s}\"", .{n});
-    try writer.writeAll(os_field);
-    try writer.writeAll("}");
-    const body = stream.getWritten();
-    return try makeApiRequest(allocator, "POST", "/sessions", body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    try appendJsonField(&body, false, "shell", shell orelse "bash");
+    if (network) |n| try appendJsonField(&body, true, "network", n);
+    try body.appendSlice(os_field);
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", "/sessions", body.items, public_key, secret_key);
 }
 
 pub fn sessionDestroy(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -801,10 +860,11 @@ pub fn sessionUnfreeze(allocator: std.mem.Allocator, session_id: []const u8, pub
 pub fn sessionBoost(allocator: std.mem.Allocator, session_id: []const u8, vcpu: ?u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/boost", .{session_id});
     defer allocator.free(path);
-    var body: []const u8 = "{}";
-    if (vcpu) |v| {
-        body = try std.fmt.allocPrint(allocator, "{{\"vcpu\":{d}}}", .{v});
-    }
+    const body = if (vcpu) |v|
+        try std.fmt.allocPrint(allocator, "{{\"vcpu\":{d}}}", .{v})
+    else
+        try allocator.dupe(u8, "{}");
+    defer allocator.free(body);
     return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
 }
 
@@ -817,9 +877,12 @@ pub fn sessionUnboost(allocator: std.mem.Allocator, session_id: []const u8, publ
 pub fn sessionExecute(allocator: std.mem.Allocator, session_id: []const u8, command: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/shell", .{session_id});
     defer allocator.free(path);
-    const body = try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\"}}", .{command});
-    defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    try appendJsonField(&body, false, "command", command);
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
 }
 
 // Service functions
@@ -866,9 +929,12 @@ pub fn serviceUnlock(allocator: std.mem.Allocator, service_id: []const u8, publi
 pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, bootstrap: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/redeploy", .{service_id});
     defer allocator.free(path);
-    const body = if (bootstrap) |b| try std.fmt.allocPrint(allocator, "{{\"bootstrap\":\"{s}\"}}", .{b}) else try allocator.dupe(u8, "{}");
-    defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    if (bootstrap) |b| try appendJsonField(&body, false, "bootstrap", b);
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
 }
 
 pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -883,12 +949,13 @@ pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bo
 pub fn serviceExecute(allocator: std.mem.Allocator, service_id: []const u8, command: []const u8, timeout_ms: ?u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{service_id});
     defer allocator.free(path);
-    const body = if (timeout_ms) |t|
-        try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\",\"timeout\":{d}}}", .{ command, t })
-    else
-        try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\"}}", .{command});
-    defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    try appendJsonField(&body, false, "command", command);
+    if (timeout_ms) |t| try body.writer().print(",\"timeout\":{d}", .{t});
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
 }
 
 pub fn serviceResize(allocator: std.mem.Allocator, service_id: []const u8, vcpu: u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -1077,6 +1144,29 @@ fn readPaasCursor(allocator: std.mem.Allocator) !?[]u8 {
     var ago = std.time.timestamp() - ts;
     if (ago < 5) ago = 5;
     return try std.fmt.allocPrint(allocator, "{d}s", .{ago});
+}
+
+/// Open path read-only with O_NOFOLLOW (a symlink at the final component is
+/// refused by the kernel with ELOOP) and require a regular file.
+fn openNoFollow(path: []const u8) ?fs.File {
+    const fd = std.posix.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch return null;
+    const f = fs.File{ .handle = fd };
+    const st = f.stat() catch {
+        f.close();
+        return null;
+    };
+    if (st.kind != .file) {
+        f.close();
+        return null;
+    }
+    return f;
+}
+
+/// Read a whole regular file without following a symlink. Caller frees.
+fn readFileNoFollow(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
+    const f = openNoFollow(path) orelse return null;
+    defer f.close();
+    return f.readToEndAlloc(allocator, max_bytes) catch null;
 }
 
 /// Atomic, symlink-safe, private write. Refuses a symlink at path (readLink
@@ -1520,7 +1610,7 @@ fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList([]cons
 /// skipping blank lines and lines starting with '#'.
 /// Returns allocated pk and sk slices, or null if not found.
 fn loadCsvRow(allocator: std.mem.Allocator, csv_path: []const u8, row_index: usize) !?struct { pk: []const u8, sk: []const u8 } {
-    const file = fs.cwd().openFile(csv_path, .{}) catch return null;
+    const file = openNoFollow(csv_path) orelse return null;
     defer file.close();
 
     var buf_reader = std.io.bufferedReader(file.reader());
@@ -2206,11 +2296,14 @@ pub fn main() !u8 {
             if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (execute_id) |exec_id| {
             const cmd_text = command orelse "";
-            const json = try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\"}}", .{cmd_text});
-            defer allocator.free(json);
+            var json = std.ArrayList(u8).init(allocator);
+            defer json.deinit();
+            try json.append('{');
+            try appendJsonField(&json, false, "command", cmd_text);
+            try json.append('}');
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{exec_id});
             defer allocator.free(path);
-            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
+            if (!try cliCall(allocator, "POST", path, json.items, public_key, secret_key)) return 1;
         } else if (dump_bootstrap) |bootstrap_id| {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});
             // Plain literal, not a format string: single braces.
@@ -2294,26 +2387,20 @@ pub fn main() !u8 {
             var json_buf: [65536]u8 = undefined;
             var json_stream = std.io.fixedBufferStream(&json_buf);
             const writer = json_stream.writer();
-            try writer.print("{{\"name\":\"{s}\"", .{n});
+            try writer.writeAll("{\"name\":\"");
+            try writeJsonEscaped(writer, n);
+            try writer.writeAll("\"");
             if (ports) |p| {
                 try writer.print(",\"ports\":[{s}]", .{p});
             }
             if (service_type) |t| {
-                try writer.print(",\"service_type\":\"{s}\"", .{t});
+                try writer.writeAll(",\"service_type\":\"");
+                try writeJsonEscaped(writer, t);
+                try writer.writeAll("\"");
             }
             if (bootstrap) |b| {
                 try writer.writeAll(",\"bootstrap\":\"");
-                // Escape JSON
-                for (b) |c| {
-                    switch (c) {
-                        '"' => try writer.writeAll("\\\""),
-                        '\\' => try writer.writeAll("\\\\"),
-                        '\n' => try writer.writeAll("\\n"),
-                        '\r' => try writer.writeAll("\\r"),
-                        '\t' => try writer.writeAll("\\t"),
-                        else => try writer.writeByte(c),
-                    }
-                }
+                try writeJsonEscaped(writer, b);
                 try writer.writeAll("\"");
             }
             if (bootstrap_file) |bf| {
@@ -2394,25 +2481,24 @@ pub fn main() !u8 {
             }
         }
 
-        // Get cache path (~/.unsandbox/languages.json)
+        // Cache path (~/.unsandbox/languages.json). Empty or unset HOME means
+        // no cache at all: never fall back to a shared directory like /tmp,
+        // where another local user could plant or clobber the file.
         const home_raw = std.process.getEnvVarOwned(allocator, "HOME") catch try allocator.dupe(u8, "");
         defer allocator.free(home_raw);
-        // Empty HOME is treated as unset (never "/.unsandbox")
-        const home_env: []const u8 = if (home_raw.len > 0) home_raw else "/tmp";
-        const cache_dir = try std.fmt.allocPrint(allocator, "{s}/.unsandbox", .{home_env});
-        defer allocator.free(cache_dir);
-        const cache_file = try std.fmt.allocPrint(allocator, "{s}/languages.json", .{cache_dir});
-        defer allocator.free(cache_file);
+        const cache_dir: ?[]u8 = if (home_raw.len > 0) try std.fmt.allocPrint(allocator, "{s}/.unsandbox", .{home_raw}) else null;
+        defer if (cache_dir) |d| allocator.free(d);
+        const cache_file: ?[]u8 = if (cache_dir) |d| try std.fmt.allocPrint(allocator, "{s}/languages.json", .{d}) else null;
+        defer if (cache_file) |f| allocator.free(f);
 
-        // Ensure cache directory exists
-        fs.cwd().makeDir(cache_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => {},
-        };
+        // Ensure the private (0700) cache directory exists
+        if (cache_dir) |d| {
+            std.posix.mkdir(d, 0o700) catch {};
+        }
 
-        // Check cache first
+        // Check cache first (refusing symlinks)
         var use_cache = false;
-        const cache_content = fs.cwd().readFileAlloc(allocator, cache_file, 1024 * 1024) catch null;
+        const cache_content: ?[]u8 = if (cache_file) |f| readFileNoFollow(allocator, f, 1024 * 1024) else null;
         defer if (cache_content) |cc| allocator.free(cc);
 
         if (cache_content) |cc| {
@@ -2456,17 +2542,14 @@ pub fn main() !u8 {
                     const cache_data = try std.fmt.allocPrint(allocator, "{{\"languages\":{s},\"timestamp\":{d}}}", .{ languages_array, current_ts });
                     defer allocator.free(cache_data);
 
-                    // Write cache file
-                    const cache_file_handle = fs.cwd().createFile(cache_file, .{}) catch null;
-                    if (cache_file_handle) |fh| {
-                        fh.writeAll(cache_data) catch {};
-                        fh.close();
-                    }
+                    // Write cache file atomically (0600 temp + rename, refuses symlinks)
+                    if (cache_file) |f| _ = writePrivateAtomic(allocator, f, cache_data);
                 }
             }
         }
 
         defer if (json_content_owned) allocator.free(json_content);
+        const lang_out = std.io.getStdOut().writer();
 
         if (json_output) {
             // Find and print just the languages array
@@ -2474,12 +2557,12 @@ pub fn main() !u8 {
             if (mem.indexOf(u8, json_content, arr_prefix)) |start_idx| {
                 const arr_start = start_idx + arr_prefix.len - 1; // Include the '['
                 if (mem.indexOfPos(u8, json_content, arr_start, "]")) |end_idx| {
-                    std.debug.print("{s}\n", .{json_content[arr_start .. end_idx + 1]});
+                    try lang_out.print("{s}\n", .{json_content[arr_start .. end_idx + 1]});
                 } else {
-                    std.debug.print("{s}\n", .{json_content});
+                    try lang_out.print("{s}\n", .{json_content});
                 }
             } else {
-                std.debug.print("{s}\n", .{json_content});
+                try lang_out.print("{s}\n", .{json_content});
             }
         } else {
             // Parse and print one language per line
@@ -2496,14 +2579,14 @@ pub fn main() !u8 {
                         if (trimmed.len > 2 and trimmed[0] == '"') {
                             // Remove quotes
                             const lang = trimmed[1 .. trimmed.len - 1];
-                            std.debug.print("{s}\n", .{lang});
+                            try lang_out.print("{s}\n", .{lang});
                         }
                     }
                 } else {
-                    std.debug.print("{s}\n", .{json_content});
+                    try lang_out.print("{s}\n", .{json_content});
                 }
             } else {
-                std.debug.print("{s}\n", .{json_content});
+                try lang_out.print("{s}\n", .{json_content});
             }
         }
         return 0;
@@ -2662,8 +2745,16 @@ pub fn main() !u8 {
         }
 
         if (buy_credit) {
-            const url = try std.fmt.allocPrint(allocator, "{s}/buy-credit?key={s}", .{ portalBase(), public_key });
-            defer allocator.free(url);
+            var url_list = std.ArrayList(u8).init(allocator);
+            defer url_list.deinit();
+            try url_list.appendSlice(portalBase());
+            try url_list.appendSlice("/buy-credit?key=");
+            try pctAppend(&url_list, public_key);
+            const url = url_list.items;
+            if (!isSafeBrowserUrl(url)) {
+                std.debug.print("{s}Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters){s}\n", .{ RED, RESET });
+                return 1;
+            }
             const out = std.io.getStdOut().writer();
             try out.print("Opening buy credit page in browser...\nIf browser doesn't open, visit: {s}\n", .{url});
             // Spawn our opener directly with url as a lone argv element (no shell).
@@ -2720,25 +2811,14 @@ pub fn main() !u8 {
     };
     defer allocator.free(code);
 
-    // Build JSON in memory (simplified - doesn't handle all escape sequences).
+    // Build JSON in memory with full RFC 8259 string escaping.
     // execCurlWithStatus hands it to curl via a private 0600 temp file.
     var json_buf = std.ArrayList(u8).init(allocator);
     defer json_buf.deinit();
     const writer = json_buf.writer();
-    try writer.print("{{\"language\":\"{s}\",\"code\":\"", .{lang});
-
-    // Escape JSON
-    for (code) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => try writer.writeByte(c),
-        }
-    }
-    try writer.writeAll("\"");
+    try writer.writeByte('{');
+    try appendJsonField(&json_buf, false, "language", lang);
+    try appendJsonField(&json_buf, true, "code", code);
     try writer.writeAll(osJsonField(g_target_os) catch "");
     try writer.writeAll("}");
 

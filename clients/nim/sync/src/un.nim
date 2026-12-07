@@ -102,6 +102,10 @@ proc escapeJson(s: string): string =
     of '\n': result.add("\\n")
     of '\r': result.add("\\r")
     of '\t': result.add("\\t")
+    of '\b': result.add("\\b")
+    of '\f': result.add("\\f")
+    of '\x00'..'\x07', '\x0b', '\x0e'..'\x1f', '\x7f':
+      result.add("\\u00" & toHex(ord(c), 2).toLowerAscii())
     else: result.add(c)
 
 proc base64EncodeFile(filename: string): string =
@@ -354,7 +358,7 @@ proc printPaymentRateError(status: int, body: string, retryAfterHeader = "") =
   if buyUrl != "": stderr.writeLine("  Buy credit: " & buyUrl)
 
 const CURL_STATUS_MARK = "__UNSB_CURL_STATUS__"
-const CURL_MAX_TIME = " --max-time 120"
+const CURL_MAX_TIME = " --connect-timeout 30 --max-time 120"
 
 proc c_mkdtemp(tmpl: cstring): cstring {.importc: "mkdtemp", header: "<stdlib.h>".}
 
@@ -377,11 +381,25 @@ proc parseRetryAfter(headers: string): string =
     if line.toLowerAscii().startsWith("retry-after:"):
       result = line.split(':', 1)[1].strip()
 
-proc curlCapture(cmd: string, body = "", bodyFile = false): CurlResult =
+proc curlCfgQuote(s: string): string =
+  ## Double-quote a value for a curl -K config file; CR/LF are dropped so a
+  ## value can never start a new directive.
+  result = "\""
+  for c in s:
+    case c
+    of '\\': result.add("\\\\")
+    of '"': result.add("\\\"")
+    of '\r', '\n': discard
+    else: result.add(c)
+  result.add('"')
+
+proc curlCapture(cmd: string, body = "", bodyFile = false, cfg = ""): CurlResult =
   ## Run one plain curl invocation inside a fresh 0700 temp dir (removed on
-  ## return). We append --max-time, a header dump (-D, for Retry-After) and a
-  ## status trailer (-w). With bodyFile, our request body goes to a 0600 file
-  ## there and replaces the @BODYFILE placeholder in cmd.
+  ## return). We append --connect-timeout/--max-time, a header dump (-D, for
+  ## Retry-After) and a status trailer (-w). With bodyFile, our request body
+  ## goes to a 0600 file there and replaces the @BODYFILE placeholder in cmd.
+  ## A non-empty cfg (e.g. sudo OTP headers) is written to a 0600 file there
+  ## and passed with -K, so secrets never appear on curl's argv.
   let dir = makePrivateDir()
   defer:
     try: removeDir(dir)
@@ -393,6 +411,12 @@ proc curlCapture(cmd: string, body = "", bodyFile = false): CurlResult =
     writeFile(bf, body)
     setFilePermissions(bf, {fpUserRead, fpUserWrite})
     full = full.replace("@BODYFILE", "@" & quoteShell(bf))
+  if cfg != "":
+    let cf = dir / "config"
+    writeFile(cf, "")
+    setFilePermissions(cf, {fpUserRead, fpUserWrite})
+    writeFile(cf, cfg)
+    full = full & " -K " & quoteShell(cf)
   let raw = execProcess(full & CURL_MAX_TIME & " -D " & quoteShell(hdrFile) &
                         " -w '\\n" & CURL_STATUS_MARK & "%{http_code}'")
   result.body = raw
@@ -537,23 +561,22 @@ proc handleSudoChallenge(responseData, meth, endpoint, body, publicKey, secretKe
     stderr.writeLine(RED & "Error: Operation cancelled" & RESET)
     return false
 
-  # Build retry command with sudo headers
-  var otpHeader = "-H " & quoteShell("X-Sudo-OTP: " & otp)
-  var challengeHeader = ""
+  # Sudo headers go into a private curl -K config (never on argv)
+  var sudoCfg = "header = " & curlCfgQuote("X-Sudo-OTP: " & otp) & "\n"
   if challengeId != "":
-    challengeHeader = " -H " & quoteShell("X-Sudo-Challenge: " & challengeId)
+    sudoCfg.add("header = " & curlCfgQuote("X-Sudo-Challenge: " & challengeId) & "\n")
 
   let authHeaders = buildAuthHeaders(meth, endpoint, body, publicKey, secretKey)
   var cmd: string
   if meth == "DELETE":
-    cmd = fmt"""curl -s -X DELETE {apiUrl(endpoint)} {authHeaders} {otpHeader}{challengeHeader}"""
+    cmd = fmt"""curl -s -X DELETE {apiUrl(endpoint)} {authHeaders}"""
   elif meth == "POST":
     let contentType = if body != "": "-H 'Content-Type: application/json'" else: ""
-    cmd = fmt"""curl -s -X POST {apiUrl(endpoint)} {contentType} {authHeaders} {otpHeader}{challengeHeader} --data-binary {quoteShell($body)}"""
+    cmd = fmt"""curl -s -X POST {apiUrl(endpoint)} {contentType} {authHeaders} --data-binary {quoteShell($body)}"""
   else:
     return false
 
-  let r = curlCapture(cmd)
+  let r = curlCapture(cmd, cfg = sudoCfg)
   quitOnPaymentRate(r)
   if r.isOk:
     echo GREEN & "Operation completed successfully" & RESET
@@ -1026,10 +1049,38 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
   stderr.writeLine(RED & "Error: Specify --name to create a service" & RESET)
   quit(1)
 
+proc pctEncode(v: string): string =
+  for c in v:
+    if c in {'A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.', '~'}: result.add(c)
+    else: result.add('%' & toHex(ord(c), 2))
+
+proc isSafeBrowserUrl(url: string): bool =
+  ## Strict browser-launch URL check: http(s) scheme, non-empty host, no
+  ## userinfo, and no whitespace or control characters anywhere.
+  for c in url:
+    if ord(c) <= 0x20 or ord(c) == 0x7f: return false
+  var rest: string
+  if url.startsWith("https://"): rest = url[8 .. ^1]
+  elif url.startsWith("http://"): rest = url[7 .. ^1]
+  else: return false
+  var hostEnd = rest.len
+  for i, c in rest:
+    if c in {'/', '?', '#'}:
+      hostEnd = i
+      break
+  var authority = rest[0 ..< hostEnd]
+  if '@' in authority: return false
+  let colon = authority.rfind(':')
+  if colon >= 0: authority = authority[0 ..< colon]
+  return authority.len > 0
+
 proc cmdKey(buyCredit: bool, publicKey: string, secretKey: string) =
   if buyCredit:
     # --buy-credit: open our portal's buy credit page
-    let buyCreditUrl = PORTAL_BASE & "/buy-credit?key=" & publicKey
+    let buyCreditUrl = PORTAL_BASE & "/buy-credit?key=" & pctEncode(publicKey)
+    if not isSafeBrowserUrl(buyCreditUrl):
+      stderr.writeLine(RED & "Error: refusing to open unsafe portal URL (must be http(s)://host with no whitespace/control characters)" & RESET)
+      quit(1)
     echo "Opening buy credit page in browser..."
     echo "If browser doesn't open, visit: " & buyCreditUrl
     # Direct argv (no shell): our URL is a single argument to xdg-open.
@@ -1280,11 +1331,6 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
 # (no shell); the secret never leaves this process, only its signature does.
 # ---------------------------------------------------------------------------
 
-proc pctEncode(v: string): string =
-  for c in v:
-    if c in {'A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.', '~'}: result.add(c)
-    else: result.add('%' & toHex(ord(c), 2))
-
 proc addQuery(url: var string, key, val: string) =
   if val == "": return
   url.add(if '?' in url: '&' else: '?')
@@ -1311,7 +1357,7 @@ proc logsFetchRaw(source: string, lines: int, since, grep, level, publicKey, sec
   url.addQuery("since", since)
   url.addQuery("grep", grep)
   url.addQuery("level", level)
-  let args = @["-s", "--max-time", "120", "-X", "GET", url] & portalAuthArgs(path, publicKey, secretKey) &
+  let args = @["-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url] & portalAuthArgs(path, publicKey, secretKey) &
              @["-A", "un-cli/2.0", "-w", "\n" & STATUS_MARK & "%{http_code}"]
   var output = ""
   try:
@@ -1566,7 +1612,7 @@ proc cmdLogs(source: string, lines: int, since, grep: string, follow: bool, publ
   if rc != 0: quit(rc)
 
 proc cmdHealth() =
-  let cmd = fmt"""curl -s --max-time 120 -X GET {apiUrl("/health")}"""
+  let cmd = fmt"""curl -s --connect-timeout 30 --max-time 120 -X GET {apiUrl("/health")}"""
   let response = execProcess(cmd)
   if response.contains("\"status\":\"healthy\"") or response.contains("\"ok\":true"):
     echo GREEN & "API is healthy" & RESET
@@ -1826,14 +1872,15 @@ proc postRotateSecret(publicKey, secretKey, otp, challenge: string): (int, strin
   ## POST /keys/self/rotate-secret, body {}, fresh in-process signature per call.
   let path = "/keys/self/rotate-secret"
   let authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey)
-  var sudoHeaders = ""
+  var sudoCfg = ""
   if otp != "":
     if not isSafeToken(otp) or not isSafeToken(challenge):
       stderr.writeLine("Error: invalid one-time code or challenge")
       quit(2)
-    sudoHeaders = "-H " & quoteShell("X-Sudo-OTP: " & otp) & " -H " & quoteShell("X-Sudo-Challenge: " & challenge)
-  let cmd = fmt"""curl -s -X POST {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} {sudoHeaders} -d '{{}}'"""
-  let r = curlCapture(cmd)
+    sudoCfg = "header = " & curlCfgQuote("X-Sudo-OTP: " & otp) & "\n" &
+              "header = " & curlCfgQuote("X-Sudo-Challenge: " & challenge) & "\n"
+  let cmd = fmt"""curl -s -X POST {apiUrl(path)} -H 'Content-Type: application/json' {authHeaders} -d '{{}}'"""
+  let r = curlCapture(cmd, cfg = sudoCfg)
   return (r.status, r.body, r.retryAfter)
 
 proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
