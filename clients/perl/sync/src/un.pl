@@ -34,6 +34,7 @@ use Digest::SHA qw(hmac_sha256_hex);
 use MIME::Base64;
 use File::Basename;
 use File::Path qw(make_path);
+use Fcntl ();
 use Time::HiRes qw(time sleep);
 
 package Un;
@@ -43,6 +44,7 @@ use JSON::PP;
 use Digest::SHA qw(hmac_sha256_hex);
 use File::Basename;
 use File::Path qw(make_path);
+use Fcntl ();
 use Time::HiRes qw(time sleep);
 
 our $VERSION = "4.4.0";
@@ -990,8 +992,55 @@ sub read_log_cursor {
 sub write_log_cursor {
     my $dir = "$ENV{HOME}/.unsandbox";
     mkdir $dir, 0700 unless -d $dir;
-    open(my $fh, '>', log_cursor_path()) or return;
-    print $fh int(time), "\n"; close $fh;
+    write_private_atomic(log_cursor_path(), int(time) . "\n");
+}
+
+# Unpredictable hex suffix for private temp files (/dev/urandom, rand fallback)
+sub _random_hex {
+    my $bytes = '';
+    if (open(my $r, '<:raw', '/dev/urandom')) {
+        read($r, $bytes, 16);
+        close $r;
+    }
+    $bytes = join('', map { chr(int(rand(256))) } 1 .. 16) unless length($bytes) == 16;
+    return unpack('H*', $bytes);
+}
+
+# Atomic private write: refuse symlinks (dangling ones too), create a random
+# temp in our target's directory with O_WRONLY|O_CREAT|O_EXCL and mode 0600
+# BEFORE any content is written, flush/close, then rename over our target.
+# Our temp is removed on any error. Returns 1 on success, 0 on failure.
+sub write_private_atomic {
+    my ($path, $content) = @_;
+    if (-l $path) {
+        set_error("Refusing to follow symlink: $path");
+        return 0;
+    }
+    my $dir = dirname($path);
+    my $base = basename($path);
+    my ($fh, $tmp);
+    for (1 .. 10) {
+        $tmp = "$dir/.$base." . _random_hex() . ".tmp";
+        my $old_umask = umask(077);
+        my $ok = sysopen($fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600);
+        my $err = $!;
+        umask($old_umask);
+        last if $ok;
+        undef $fh;
+        $! = $err;
+        return 0 unless $!{EEXIST};
+    }
+    return 0 unless $fh;
+    binmode $fh;
+    chmod 0600, $tmp;
+    my $ok = (print {$fh} $content);
+    $ok = close($fh) && $ok;
+    $ok = rename($tmp, $path) if $ok;
+    unless ($ok) {
+        unlink $tmp;
+        return 0;
+    }
+    return 1;
 }
 
 # ============================================================================
@@ -1039,7 +1088,8 @@ sub credentials_csv_path {
 }
 
 # Replace the secret (2nd field) on the line whose 1st field equals $pk. Every
-# other line, field, comment and the order stay as they are. Temp file 0600 + rename.
+# other line, field, comment and the order stay as they are. Refuses symlinks;
+# random O_EXCL 0600 temp + rename (write_private_atomic).
 sub rewrite_accounts_csv {
     my ($path, $pk, $new_secret) = @_;
     open my $in, '<', $path or return 0;
@@ -1059,16 +1109,8 @@ sub rewrite_accounts_csv {
         $line .= $eol;
     }
     return 0 unless $changed;
-    my $tmp = dirname($path) . "/." . basename($path) . ".$$.tmp";
-    my $old_umask = umask(077);
-    my $ok = open(my $out, '>', $tmp);
-    umask($old_umask);
-    return 0 unless $ok;
-    print $out @lines;
-    close $out or do { unlink $tmp; return 0 };
-    chmod 0600, $tmp;
-    rename($tmp, $path) or do { unlink $tmp; return 0 };
-    return 1;
+    return 0 if -l $path;
+    return write_private_atomic($path, join('', @lines));
 }
 
 # POST /keys/self/rotate-secret, body {}, signed; optional sudo OTP headers.
@@ -1706,19 +1748,10 @@ sub cmd_key_rotate {
             } else {
                 unless (-d $dir) { my $old = umask(077); make_path($dir); umask($old); }
                 chmod 0700, $dir;
-                # umask 077 for the whole write, temp file in our same
-                # directory, chmod 0600, then rename into place: the challenge
-                # is never world-readable, even briefly.
-                my $tmp = "$dir/." . basename($challenge_file) . ".$$.tmp";
-                my $old = umask(077);
-                my $ok = open(my $fh, '>', $tmp);
-                if ($ok) {
-                    $ok = (print $fh $challenge) && close($fh);
-                    $ok = chmod(0600, $tmp) && rename($tmp, $challenge_file) if $ok;
-                }
-                umask($old);
-                unless ($ok) {
-                    unlink $tmp;
+                # Refuses symlinks; random O_EXCL 0600 temp in our same
+                # directory, then rename into place: the challenge is never
+                # world-readable, even briefly.
+                unless (Un::write_private_atomic($challenge_file, $challenge)) {
                     print STDERR "${RED}Error: cannot write $challenge_file${RESET}\n";
                     exit 1;
                 }

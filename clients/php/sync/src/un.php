@@ -2204,7 +2204,8 @@ HELP;
     private static function writeLogCursor(): void {
         $dir = dirname(self::logCursorPath());
         if (!is_dir($dir)) @mkdir($dir, 0700, true);
-        @file_put_contents(self::logCursorPath(), time() . "\n");
+        // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
+        self::writeFileAtomic0600(self::logCursorPath(), time() . "\n");
     }
 
     private static function httpErrorText(int $code, string $body): string {
@@ -4231,14 +4232,25 @@ HELP;
         $url = self::buyCreditUrl($pk, self::portalBase());
         echo "Opening buy credit page in browser...\n";
         echo "If browser doesn't open, visit: {$url}\n";
-        if (PHP_OS_FAMILY === 'Darwin') {
-            $cmd = 'open ' . escapeshellarg($url);
-        } elseif (PHP_OS_FAMILY === 'Windows') {
-            $cmd = 'start "" ' . escapeshellarg($url);
-        } else {
-            $cmd = 'xdg-open ' . escapeshellarg($url) . ' >/dev/null 2>&1 &';
+        // Only hand a plain http(s) URL with no whitespace / control chars
+        // to our opener, and never through a shell: proc_open with an argv
+        // array execs directly on both Unix and Windows.
+        if (preg_match('#^https?://#i', $url) !== 1 || preg_match('/[\s\x00-\x1f\x7f]/', $url) === 1) {
+            fwrite(STDERR, "Error: refusing to open unexpected URL\n");
+            exit(1);
         }
-        @exec($cmd);
+        if (PHP_OS_FAMILY === 'Darwin') {
+            $openArgv = ['open', $url];
+        } elseif (PHP_OS_FAMILY === 'Windows') {
+            $openArgv = ['rundll32', 'url.dll,FileProtocolHandler', $url];
+        } else {
+            $openArgv = ['xdg-open', $url];
+        }
+        $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+        $proc = @proc_open($openArgv, [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']], $pipes);
+        if (is_resource($proc)) {
+            proc_close($proc);
+        }
         exit(0);
     }
 

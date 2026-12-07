@@ -1255,8 +1255,7 @@
     (lambda ()
       (let ((dir (string-append (or (getenv "HOME") ".") "/.unsandbox")))
         (unless (file-exists? dir) (mkdir dir #o700))
-        (call-with-output-file (log-cursor-path)
-          (lambda (port) (format port "~a\n" (current-time))))))
+        (write-private-file (log-cursor-path) (format #f "~a\n" (current-time)))))
     (lambda args #f)))
 
 (define (logs-curl-args public-key secret-key path url stream?)
@@ -1570,15 +1569,29 @@
          (first-csv (if (number? n) (inexact->exact n) 0)))))))
 
 (define (write-private-file path content)
-  "Create/truncate PATH with mode 0600 and write CONTENT."
-  (let ((port (open path (logior O_WRONLY O_CREAT O_TRUNC) #o600)))
-    (display content port)
-    (close-port port)
-    (chmod path #o600)))
+  "Atomic private write: refuse symlinks (dangling ones too), create a random
+   O_CREAT|O_EXCL 0600 temp in PATH's directory (mkstemp!) BEFORE writing
+   CONTENT, flush/close, then rename over PATH. Our temp is removed on error."
+  (when (false-if-exception (eq? (stat:type (lstat path)) 'symlink))
+    (error "Refusing to follow symlink:" path))
+  (let* ((port (mkstemp! (string-copy (string-append (dirname path) "/." (basename path) ".XXXXXX"))))
+         (tmp (port-filename port)))
+    (catch #t
+      (lambda ()
+        (chmod tmp #o600)
+        (display content port)
+        (force-output port)
+        (close-port port)
+        (rename-file tmp path))
+      (lambda (key . args)
+        (false-if-exception (close-port port))
+        (false-if-exception (delete-file tmp))
+        (apply throw key args)))))
 
 (define (rewrite-accounts-csv path public-key new-secret)
   "Replace the secret on the line whose first field is PUBLIC-KEY; keep every other
-   line, field, comment and the order. Temp file (0600) in the same dir + rename."
+   line, field, comment and the order. Refuses symlinks; random O_EXCL 0600 temp
+   in the same dir + rename (write-private-file)."
   (let* ((lines (string-split (read-file-raw path) #\newline))
          (changed #f)
          (new-lines
@@ -1597,10 +1610,8 @@
                              line)))))
                lines)))
     (and changed
-         (let ((tmp (string-append (dirname path) "/." (basename path) "."
-                                   (number->string (getpid)) ".tmp")))
-           (write-private-file tmp (string-join new-lines "\n"))
-           (rename-file tmp path)
+         (begin
+           (write-private-file path (string-join new-lines "\n"))
            #t))))
 
 (define (read-file-raw path)

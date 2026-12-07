@@ -1675,11 +1675,39 @@ paas_read_cursor <- function() {
     paste0(max(5, as.integer(Sys.time()) - ts), "s")
 }
 
+# Atomic private write: refuse symlinks (dangling ones too); exclusively
+# create a random 0700 staging dir in our target's directory (mkdir is
+# O_EXCL-atomic, retried on collision), create our 0600 temp inside it BEFORE
+# any content is written, then rename over our target. Staging is removed on
+# any error. Base R has no O_EXCL open, so our private dir provides exclusivity.
+# Returns TRUE / FALSE.
+write_private_atomic <- function(path, content) {
+    if (nzchar(Sys.readlink(path))) return(FALSE)
+    old_umask <- Sys.umask("077")
+    on.exit(Sys.umask(old_umask), add = TRUE)
+    stage <- NULL
+    for (i in 1:10) {
+        cand <- tempfile(pattern = paste0(".", basename(path), "."), tmpdir = dirname(path), fileext = ".tmp")
+        if (dir.create(cand, showWarnings = FALSE, mode = "0700")) { stage <- cand; break }
+    }
+    if (is.null(stage)) return(FALSE)
+    on.exit(unlink(stage, recursive = TRUE, force = TRUE), add = TRUE)
+    tmp <- file.path(stage, "data")
+    ok <- tryCatch({
+        if (!file.create(tmp, showWarnings = FALSE)) stop("create failed")
+        if (!Sys.chmod(tmp, "0600", use_umask = FALSE)) stop("chmod failed")
+        con <- file(tmp, open = "wb")
+        tryCatch(writeChar(content, con, eos = NULL, useBytes = TRUE), finally = close(con))
+        file.rename(tmp, path)
+    }, error = function(e) FALSE)
+    isTRUE(ok)
+}
+
 paas_write_cursor <- function() {
     p <- paas_cursor_path()
     d <- dirname(p)
     if (!dir.exists(d)) { dir.create(d, recursive = TRUE, showWarnings = FALSE); Sys.chmod(d, "0700") }
-    tryCatch(writeLines(as.character(as.integer(Sys.time())), p), error = function(e) NULL)
+    tryCatch(write_private_atomic(p, paste0(as.integer(Sys.time()), "\n")), error = function(e) NULL)
 }
 
 paas_print_tagged <- function(src, line) {
@@ -2405,7 +2433,7 @@ credentials_csv_path <- function(account_index = -1) {
 
 # Replace our secret (2nd field) on the line whose 1st field equals public_key.
 # Every other line, field, comment and our order stay as they are.
-# Temp file 0600 in the same directory, then rename.
+# Refuses symlinks; private 0600 temp in our same directory, then rename.
 rewrite_accounts_csv <- function(path, public_key, new_secret) {
     size <- file.info(path)$size
     if (is.na(size)) return(FALSE)
@@ -2429,19 +2457,7 @@ rewrite_accounts_csv <- function(path, public_key, new_secret) {
     if (!changed) return(FALSE)
     out <- paste(lines, collapse = "\n")
     if (endsWith(txt, "\n")) out <- paste0(out, "\n")
-    tmp <- file.path(dirname(path), paste0(".", basename(path), ".", Sys.getpid(), ".tmp"))
-    old_umask <- Sys.umask("077")
-    ok <- tryCatch({
-        con <- file(tmp, open = "wb")
-        writeChar(out, con, eos = NULL, useBytes = TRUE)
-        close(con)
-        TRUE
-    }, error = function(e) FALSE)
-    Sys.umask(old_umask)
-    if (!ok) { unlink(tmp); return(FALSE) }
-    Sys.chmod(tmp, "600", use_umask = FALSE)
-    if (!file.rename(tmp, path)) { unlink(tmp); return(FALSE) }
-    return(TRUE)
+    return(write_private_atomic(path, out))
 }
 
 # POST /keys/self/rotate-secret, body {}, signed. Returns list(status, data).
@@ -2512,23 +2528,14 @@ cmd_key_rotate <- function(args) {
                 }
                 resp <- rotate_secret_request(public_key, secret_key, otp, challenge)
             } else {
-                # umask 077 for the whole write (restored on exit), temp file in
-                # our same directory, chmod 0600, then rename into place: the
-                # challenge is never world-readable, even briefly.
+                # Refuses symlinks; private 0600 temp in our same directory,
+                # then rename into place: the challenge is never
+                # world-readable, even briefly.
                 old_umask <- Sys.umask("077")
-                on.exit(Sys.umask(old_umask), add = TRUE)
                 dir.create(unsandbox_dir, showWarnings = FALSE, recursive = TRUE, mode = "0700")
+                Sys.umask(old_umask)
                 Sys.chmod(unsandbox_dir, "700", use_umask = FALSE)
-                tmp <- file.path(unsandbox_dir, paste0(".", basename(challenge_file), ".", Sys.getpid(), ".tmp"))
-                ok <- tryCatch({
-                    con <- file(tmp, open = "wb")
-                    writeChar(challenge, con, eos = NULL, useBytes = TRUE)
-                    close(con)
-                    Sys.chmod(tmp, mode = "0600", use_umask = FALSE)
-                    file.rename(tmp, challenge_file)
-                }, error = function(e) FALSE)
-                if (!isTRUE(ok)) {
-                    unlink(tmp)
+                if (!write_private_atomic(challenge_file, challenge)) {
                     cat(sprintf("%sError: could not save rotation challenge to %s%s\n", RED, challenge_file, RESET), file = stderr())
                     quit(status = 1)
                 }

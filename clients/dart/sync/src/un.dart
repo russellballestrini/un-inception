@@ -42,6 +42,7 @@
 
 import 'dart:io';
 import 'dart:convert';
+import 'dart:math' show Random;
 
 // SHA-256 and HMAC-SHA256 in plain Dart: no package:crypto, so un.dart runs
 // with no pubspec, and the secret never leaves this process.
@@ -1558,6 +1559,40 @@ String? _readLogCursor() {
   }
 }
 
+/// Atomic private write: refuse symlinks (dangling ones too), create a random
+/// temp in our target's directory exclusively (O_CREAT|O_EXCL) and chmod it
+/// 0600 BEFORE any content is written, flush/close, then rename over our
+/// target. Our temp is removed on any error. Throws on failure.
+void writePrivateAtomic(String path, String content) {
+  if (FileSystemEntity.isLinkSync(path)) {
+    throw FileSystemException('Refusing to follow symlink', path);
+  }
+  final rnd = Random.secure();
+  final suffix = List.generate(16, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  final target = File(path);
+  final tmp = File('${target.absolute.parent.path}/.${target.uri.pathSegments.last}.$suffix.tmp');
+  tmp.createSync(exclusive: true);
+  try {
+    if (!Platform.isWindows) {
+      final r = Process.runSync('chmod', ['600', tmp.path]);
+      if (r.exitCode != 0) throw FileSystemException('chmod 600 failed', tmp.path);
+    }
+    final raf = tmp.openSync(mode: FileMode.writeOnly);
+    try {
+      raf.writeStringSync(content);
+      raf.flushSync();
+    } finally {
+      raf.closeSync();
+    }
+    tmp.renameSync(path);
+  } catch (_) {
+    try {
+      tmp.deleteSync();
+    } catch (_) {}
+    rethrow;
+  }
+}
+
 void _writeLogCursor() {
   try {
     final dir = Directory('${Platform.environment['HOME'] ?? '.'}/.unsandbox');
@@ -1565,7 +1600,7 @@ void _writeLogCursor() {
       dir.createSync(recursive: true);
       Process.runSync('chmod', ['700', dir.path]);
     }
-    File(_logCursorPath()).writeAsStringSync('${_unixNow()}\n');
+    writePrivateAtomic(_logCursorPath(), '${_unixNow()}\n');
   } catch (_) {}
 }
 
@@ -1840,7 +1875,8 @@ String? credentialsCsvPath(Args args) {
 }
 
 /// Replace the secret on the line whose first field equals [publicKey]. Every other
-/// line, field, comment and the order stay as they are. Temp file (0600) + rename.
+/// line, field, comment and the order stay as they are. Refuses symlinks;
+/// random O_EXCL 0600 temp + rename (writePrivateAtomic).
 Future<bool> rewriteAccountsCsv(String path, String publicKey, String newSecret) async {
   final file = File(path);
   final lines = (await file.readAsString()).split('\n');
@@ -1853,11 +1889,11 @@ Future<bool> rewriteAccountsCsv(String path, String publicKey, String newSecret)
   final fields = lines[idx].split(',');
   fields[1] = newSecret;
   lines[idx] = fields.join(',');
-  final tmp = File('${file.absolute.parent.path}/.${file.uri.pathSegments.last}.$pid.tmp');
-  await tmp.writeAsString('');
-  await Process.run('chmod', ['600', tmp.path]);
-  await tmp.writeAsString(lines.join('\n'));
-  await tmp.rename(path);
+  try {
+    writePrivateAtomic(path, lines.join('\n'));
+  } catch (_) {
+    return false;
+  }
   return true;
 }
 
@@ -1953,9 +1989,12 @@ Future<void> cmdKeyRotate(Args args) async {
       } else {
         await dir.create(recursive: true);
         await Process.run('chmod', ['700', dir.path]);
-        await challengeFile.writeAsString('');
-        await Process.run('chmod', ['600', challengeFile.path]);
-        await challengeFile.writeAsString(challenge);
+        try {
+          writePrivateAtomic(challengeFile.path, challenge);
+        } catch (e) {
+          stderr.writeln('${red}Error: cannot write ${challengeFile.path}: $e$reset');
+          exit(1);
+        }
         print('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE');
         await stdout.flush();
         exit(0);
@@ -2009,13 +2048,20 @@ Future<void> cmdKey(Args args) async {
     final url = '$portalBase/buy-credit?key=$publicKey';
     print('Opening buy credit page in browser...');
     print("If browser doesn't open, visit: $url");
+    // Only plain http(s) URLs with no whitespace / control characters reach an
+    // opener, and never through a shell (Windows: rundll32, not cmd /c start).
+    if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(url) ||
+        RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(url)) {
+      stderr.writeln('${red}Error: refusing to open unexpected URL$reset');
+      exit(1);
+    }
     try {
       if (Platform.isMacOS) {
         await Process.run('open', [url]);
       } else if (Platform.isLinux) {
         await Process.run('xdg-open', [url]);
       } else if (Platform.isWindows) {
-        await Process.run('cmd', ['/c', 'start', url]);
+        await Process.run('rundll32', ['url.dll,FileProtocolHandler', url]);
       }
     } catch (_) {}
     return;
