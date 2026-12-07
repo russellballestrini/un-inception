@@ -1294,7 +1294,7 @@ function Invoke-Image {
         }
         if ($name) { $payload["name"] = $name }
         $body = $payload | ConvertTo-Json
-        $result = Invoke-Api -Endpoint "/images/publish" -Method "POST" -Body $body
+        $result = Invoke-Api -Endpoint "/images" -Method "POST" -Body $body
         Write-Host "`e[32mImage published`e[0m"
         $result | ConvertTo-Json -Depth 5
         return

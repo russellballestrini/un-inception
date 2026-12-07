@@ -842,7 +842,7 @@ imagePublish sourceType sourceId name description = do
   let nameJson = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") name
   let descJson = maybe "" (\d -> ",\"description\":\"" ++ escapeJSON d ++ "\"") description
   let json = "{\"source_type\":\"" ++ sourceType ++ "\",\"source_id\":\"" ++ sourceId ++ "\"" ++ nameJson ++ descJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/publish") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
   return $ extractJsonString stdout "id"
 
 -- | Delete an image
@@ -2094,7 +2094,7 @@ imageCommand opts = do
         Just sourceType -> do
           let nameJSON = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
           let json = "{\"source_type\":\"" ++ sourceType ++ "\",\"source_id\":\"" ++ sourceId ++ "\"" ++ nameJSON ++ "}"
-          (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/publish") json
+          (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
           putStrLn $ green ++ "Image published" ++ reset
           putStrLn stdout
     ImageVisibility iid -> do

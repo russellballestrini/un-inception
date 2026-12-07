@@ -1792,7 +1792,7 @@ function cmd_image(args)
         if args["name"] !== nothing
             payload["name"] = args["name"]
         end
-        result = api_request("/images/publish", public_key, secret_key, method="POST", data=payload)
+        result = api_request("/images", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Image published$(RESET)")
         println(JSON.json(result, 2))
         return
@@ -2859,7 +2859,7 @@ function image_publish(source_type::String, source_id::String;
         payload["description"] = description
     end
 
-    result = api_request("/images/publish", pk, sk, method="POST", data=payload)
+    result = api_request("/images", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 

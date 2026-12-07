@@ -833,7 +833,7 @@ sub image_publish {
     };
     $body->{name} = $opts{name} if $opts{name};
     $body->{description} = $opts{description} if $opts{description};
-    return api_request('POST', '/images/publish', $body, %opts);
+    return api_request('POST', '/images', $body, %opts);
 }
 
 sub image_delete {

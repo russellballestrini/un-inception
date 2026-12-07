@@ -815,8 +815,8 @@ defmodule Un do
     description = Keyword.get(opts, :description)
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
     desc_json = if description, do: ",\"description\":\"#{escape_json(description)}\"", else: ""
-    json = "{\"source_type\":\"#{source_type}\",\"source_id\":\"#{source_id}\"#{name_json}#{desc_json}}"
-    response = api_post("/images/publish", json, opts)
+    json = "{\"source_type\":\"#{escape_json(source_type)}\",\"source_id\":\"#{escape_json(source_id)}\"#{name_json}#{desc_json}}"
+    response = api_post("/images", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -2058,8 +2058,8 @@ defmodule Un do
     api_key = get_api_key()
     name = get_opt(rest, "--name", nil, nil)
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
-    json = "{\"source_type\":\"#{source_type}\",\"source_id\":\"#{source_id}\"#{name_json}}"
-    response = curl_post(api_key, "/images/publish", json)
+    json = "{\"source_type\":\"#{escape_json(source_type)}\",\"source_id\":\"#{escape_json(source_id)}\"#{name_json}}"
+    response = curl_post(api_key, "/images", json)
     IO.puts("#{@green}Image published#{@reset}")
     IO.puts(response)
   end

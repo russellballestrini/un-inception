@@ -512,8 +512,8 @@ image_publish(SourceType, SourceId, Opts) ->
     Description = maps:get(description, Opts, undefined),
     NameJson = case Name of undefined -> ""; N -> ",\"name\":\"" ++ escape_json(N) ++ "\"" end,
     DescJson = case Description of undefined -> ""; D -> ",\"description\":\"" ++ escape_json(D) ++ "\"" end,
-    Json = "{\"source_type\":\"" ++ SourceType ++ "\",\"source_id\":\"" ++ SourceId ++ "\"" ++ NameJson ++ DescJson ++ "}",
-    Response = api_post("/images/publish", Json, Opts),
+    Json = "{\"source_type\":\"" ++ escape_json(SourceType) ++ "\",\"source_id\":\"" ++ escape_json(SourceId) ++ "\"" ++ NameJson ++ DescJson ++ "}",
+    Response = api_post("/images", Json, Opts),
     extract_json_field(Response, "id").
 
 %% @doc Delete an image.
@@ -1555,7 +1555,7 @@ image_command(["--publish", SourceId | Rest]) ->
             {PublicKey, SecretKey} = get_api_keys(),
             Name = get_image_name(Rest),
             Payload = build_publish_json(SourceType, SourceId, Name),
-            Result = api_request("/images/publish", "POST", Payload, PublicKey, SecretKey),
+            Result = api_request("/images", "POST", Payload, PublicKey, SecretKey),
             io:format("\033[32mImage published\033[0m~n"),
             io:format("~s~n", [Result]),
             halt(0)
@@ -1607,7 +1607,7 @@ get_image_ports(["--ports", Ports | _]) -> Ports;
 get_image_ports([_ | Rest]) -> get_image_ports(Rest).
 
 build_publish_json(SourceType, SourceId, Name) ->
-    Base = "{\"source_type\":\"" ++ SourceType ++ "\",\"source_id\":\"" ++ SourceId ++ "\"",
+    Base = "{\"source_type\":\"" ++ escape_json(SourceType) ++ "\",\"source_id\":\"" ++ escape_json(SourceId) ++ "\"",
     NameJson = case Name of
         undefined -> "";
         N -> ",\"name\":\"" ++ escape_json(N) ++ "\""
@@ -1986,9 +1986,27 @@ load_credentials_from_csv(CsvPath, AccountIndex) ->
 %%   2. UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY env vars
 %%   3. ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env)
 %%   4. ./accounts.csv row 0
+%% HOME, or undefined when unset/empty. Never fall back to "." (a
+%% cwd-relative ./.unsandbox is attacker-plantable and wrong).
+home_dir() ->
+    case os:getenv("HOME") of
+        false -> undefined;
+        "" -> undefined;
+        H -> H
+    end.
+
+%% ~/.unsandbox/accounts.csv, or undefined without HOME (tier 3 skipped).
+home_accounts_csv() ->
+    case home_dir() of
+        undefined -> undefined;
+        H -> filename:join([H, ".unsandbox", "accounts.csv"])
+    end.
+
+load_home_credentials(undefined, _Index) -> error;
+load_home_credentials(Path, Index) -> load_credentials_from_csv(Path, Index).
+
 get_api_keys() ->
-    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
-    HomeCsv = filename:join([Home, ".unsandbox", "accounts.csv"]),
+    HomeCsv = home_accounts_csv(),
     %% Priority 1: explicit --account N (stored in process dict by main/1)
     case erlang:get(account_index) of
         undefined ->
@@ -2007,7 +2025,7 @@ get_api_keys() ->
                         false -> 0;
                         IdxStr -> try list_to_integer(string:trim(IdxStr)) catch _:_ -> 0 end
                     end,
-                    case load_credentials_from_csv(HomeCsv, DefaultIndex) of
+                    case load_home_credentials(HomeCsv, DefaultIndex) of
                         {ok, {PK, SK}} ->
                             {PK, SK};
                         error ->
@@ -2022,7 +2040,7 @@ get_api_keys() ->
                     end
             end;
         AccountIndex ->
-            case load_credentials_from_csv(HomeCsv, AccountIndex) of
+            case load_home_credentials(HomeCsv, AccountIndex) of
                 {ok, {PK, SK}} ->
                     {PK, SK};
                 error ->
@@ -2059,8 +2077,7 @@ api_base() ->
 %% The accounts.csv the credentials came from, or undefined (environment
 %% variables). Mirrors get_api_keys/0 tiers.
 credentials_csv_path() ->
-    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
-    HomeCsv = filename:join([Home, ".unsandbox", "accounts.csv"]),
+    HomeCsv = home_accounts_csv(),
     Index = case erlang:get(account_index) of
         undefined ->
             EnvPair = os:getenv("UNSANDBOX_PUBLIC_KEY") =/= false andalso
@@ -2078,7 +2095,7 @@ credentials_csv_path() ->
     case Index of
         undefined -> undefined;
         _ ->
-            Found = [P || P <- [HomeCsv, "accounts.csv"],
+            Found = [P || P <- [HomeCsv, "accounts.csv"], P =/= undefined,
                           load_credentials_from_csv(P, Index) =/= error],
             case Found of [First | _] -> First; [] -> undefined end
     end.
@@ -2124,7 +2141,8 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
     Signature = make_signature(SecretKey, Timestamp, "POST", Path, Body),
     SudoLines = case Otp of
         undefined -> [];
-        _ -> ["X-Sudo-OTP: " ++ Otp, "X-Sudo-Challenge: " ++ Challenge]
+        _ -> ["X-Sudo-OTP: " ++ strip_header_ctl(Otp),
+              "X-Sudo-Challenge: " ++ strip_header_ctl(Challenge)]
     end,
     HeaderLines = ["Authorization: Bearer " ++ PublicKey,
                    "X-Timestamp: " ++ Timestamp,
@@ -2146,6 +2164,9 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
             {Code, Resp, RespHeaders};
         _ -> {0, Output, []}
     end.
+
+%% Drop CR/LF and other control chars so a value cannot inject header lines.
+strip_header_ctl(S) -> [C || C <- S, C >= 32, C =/= 127].
 
 %% String field from a JSON object, tolerant of whitespace around the colon.
 json_string_field(Json, Field) ->
@@ -2186,7 +2207,12 @@ key_rotate(Args) ->
             halt(3);
         _ -> ok
     end,
-    Home = case os:getenv("HOME") of false -> "."; "" -> "."; H -> H end,
+    Home = case home_dir() of
+        undefined ->
+            io:format(standard_error, "Error: HOME is not set; cannot store rotation challenge~n", []),
+            halt(1);
+        H -> H
+    end,
     UnsandboxDir = filename:join([Home, ".unsandbox"]),
     Hash = lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(crypto:hash(sha256, PublicKey))]),
     ChallengeFile = filename:join([UnsandboxDir, "rotate-" ++ lists:sublist(Hash, 16) ++ ".challenge"]),

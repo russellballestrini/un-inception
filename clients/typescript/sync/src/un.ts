@@ -1542,7 +1542,7 @@ async function cmdImage(args: Args): Promise<void> {
     }
     const payload: any = { source_type: args.sourceType, source_id: args.imagePublish };
     if (args.name) payload.name = args.name;
-    const result = await apiRequest("/images/publish", "POST", payload, keys);
+    const result = await apiRequest("/images", "POST", payload, keys);
     console.log(`${GREEN}Image published successfully${RESET}`);
     console.log(`Image ID: ${result.id || 'N/A'}`);
     return;

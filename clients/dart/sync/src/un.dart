@@ -1312,7 +1312,7 @@ Future<void> cmdImage(Args args) async {
     if (args.imageName != null) {
       payload['name'] = args.imageName;
     }
-    final result = await apiRequestCurl('/images/publish', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/images', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Image published$reset');
     print(jsonEncode(result));
     return;

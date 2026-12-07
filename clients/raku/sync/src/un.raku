@@ -1497,7 +1497,7 @@ sub image-publish(
     my %payload = source_type => $source-type, source_id => $source-id;
     %payload<name> = $name if $name;
     %payload<description> = $description if $description;
-    my %result = api-request('/images/publish', 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request('/images', 'POST', %payload, :$public-key, :$secret-key);
     return %result<id> // '';
 }
 
@@ -2903,7 +2903,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         }
         my %payload = source_type => $source-type, source_id => $publish-id;
         %payload<name> = $name if $name;
-        my %result = api-request('/images/publish', 'POST', %payload, :$public-key, :$secret-key);
+        my %result = api-request('/images', 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Image published successfully{$RESET}";
         say "Image ID: {%result<id> // 'N/A'}";
         return;

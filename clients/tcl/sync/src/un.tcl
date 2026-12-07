@@ -1018,7 +1018,7 @@ namespace eval Un {
         set parts [list "\"source_type\":[::json::write string $source_type]" "\"source_id\":[::json::write string $source_id]"]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         set body "\{[join $parts ","]\}"
-        return [api_request_json "/images/publish" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images" "POST" $body $public_key $secret_key]
     }
 
     proc image_delete {image_id {public_key ""} {secret_key ""}} {
