@@ -44,9 +44,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 try:
     from un import execute_code, CredentialsError
 except ImportError as e:
-    print(f"Missing dependency: {e}")
-    print("Install with: pip install requests")
-    sys.exit(0)  # Exit gracefully for CI
+    print(f"Error: missing dependency: {e}", file=sys.stderr)
+    print("Install with: pip install requests", file=sys.stderr)
+    sys.exit(1)
 
 
 def main():
@@ -98,9 +98,9 @@ except Exception as e:
         secret_key = os.environ.get("UNSANDBOX_SECRET_KEY")
 
         if not public_key or not secret_key:
-            print("Skipping: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY environment variables required")
-            print("To run: export UNSANDBOX_PUBLIC_KEY=your-key UNSANDBOX_SECRET_KEY=your-key")
-            sys.exit(0)  # Exit gracefully for CI
+            print("Error: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY environment variables required", file=sys.stderr)
+            print("To run: export UNSANDBOX_PUBLIC_KEY=your-key UNSANDBOX_SECRET_KEY=your-key", file=sys.stderr)
+            sys.exit(1)
 
         # Execute the code
         print("Executing file operations in sandbox...")

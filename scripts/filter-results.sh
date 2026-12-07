@@ -49,8 +49,8 @@ done
 
 # Include example validation stats if available
 if [ -f "science-results/examples-validation-results.json" ]; then
-    EXAMPLE_VALIDATION_PASSED=$(jq -r '.examples.passed // 0' science-results/examples-validation-results.json 2>/dev/null || echo 0)
-    EXAMPLE_VALIDATION_FAILED=$(jq -r '.examples.failed // 0' science-results/examples-validation-results.json 2>/dev/null || echo 0)
+    EXAMPLE_VALIDATION_PASSED=$(jq -r '.summary.total_validated // .examples.passed // 0' science-results/examples-validation-results.json 2>/dev/null || echo 0)
+    EXAMPLE_VALIDATION_FAILED=$(jq -r '.summary.total_failed // .examples.failed // 0' science-results/examples-validation-results.json 2>/dev/null || echo 0)
     echo "Example Validation Stats - Passed: $EXAMPLE_VALIDATION_PASSED, Failed: $EXAMPLE_VALIDATION_FAILED"
 fi
 

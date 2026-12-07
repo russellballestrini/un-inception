@@ -38,7 +38,8 @@ else
 fi
 
 # Fetch ALL supported languages from the unsandbox API (the source of truth)
-ALL_SDKS=$(curl -s "https://api.unsandbox.com/languages" | jq -r '.languages[]' | tr '\n' ' ')
+# Bounded timeouts + "|| true" so set -e / pipefail never abort before our fallback
+ALL_SDKS=$(curl -s --connect-timeout 10 --max-time 30 "https://api.unsandbox.com/languages" | jq -r '.languages[]' 2>/dev/null | tr '\n' ' ' || true)
 if [ -z "$ALL_SDKS" ]; then
     # Fallback if API is unavailable
     # All supported languages (44), matching GET /languages
