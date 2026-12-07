@@ -1,6 +1,6 @@
 # UN Forth Client - Build and Test
 
-.PHONY: all test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: all test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -27,9 +27,9 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Forth CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/src/un.forth" ]; then \
-		which gforth > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: gforth available" || echo "  $(YELLOW)⊘$(NC) CLI: gforth not found (apt install gforth)"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.forth" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.forth not found"; exit 1; fi
+	@command -v gforth > /dev/null || { echo "  $(RED)✗$(NC) CLI: gforth not installed (apt install gforth)"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: gforth available, $(SYNC_DIR)/src/un.forth present"
 
 test-library:
 	@echo ""
@@ -57,6 +57,10 @@ test-functional:
 # Offline: un key output + --buy-credit against a local mock API (ticket #155)
 test-key:
 	@bash $(ROOT_DIR)/tests/key_output_cli.sh gforth $(SYNC_DIR)/src/un.forth
+
+# Offline: global --os flag request bodies against a local mock API (no credentials)
+test-os:
+	@bash $(ROOT_DIR)/tests/os_flag_cli.sh gforth $(SYNC_DIR)/src/un.forth
 
 clean:
 	@echo "$(GREEN)✓$(NC) Nothing to clean for Forth"

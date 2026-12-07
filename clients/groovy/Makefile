@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -13,12 +14,15 @@ test: test-cli test-library test-integration test-functional
 
 test-cli:
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.groovy" ]; then groovy --help 2>/dev/null && groovyc "$(ROOT_DIR)/un.groovy" -d /tmp 2>/dev/null && echo "  $(GREEN)✓$(NC) Compiles" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
-	@if [ -f "$(SYNC_DIR)/build.gradle" ]; then cd $(SYNC_DIR) && gradle compileGroovy -q 2>/dev/null && echo "  $(GREEN)✓$(NC) SDK compiles" || echo "  $(YELLOW)⊘$(NC) Check gradle"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.groovy" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.groovy not found"; exit 1; fi
+	@command -v groovyc > /dev/null || { echo "  $(RED)✗$(NC) CLI: groovyc not installed"; exit 1; }
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	groovyc -d "$$tmp" "$(SYNC_DIR)/src/un.groovy" || { echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.groovy failed to compile"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Compiles ($(SYNC_DIR)/src/un.groovy)"
 
 test-library:
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/build.gradle" ]; then cd $(SYNC_DIR) && gradle test -q 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Tests incomplete"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no gradle project; sync/tests/UnTest.groovy not wired"
 
 test-os:
 	@echo "━━━ --os FLAG (offline, local mock API) ━━━"

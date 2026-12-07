@@ -14,7 +14,10 @@ test: test-cli test-library test-integration test-functional
 
 test-cli:
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.tcl" ]; then tclsh "$(ROOT_DIR)/un.tcl" --help 2>/dev/null && echo "  $(GREEN)✓$(NC) --help works" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.tcl" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.tcl not found"; exit 1; fi
+	@command -v tclsh > /dev/null || { echo "  $(RED)✗$(NC) CLI: tclsh not installed"; exit 1; }
+	@echo 'set f [open [lindex $$argv 0]]; set s [read $$f]; close $$f; exit [expr {![info complete $$s]}]' | tclsh /dev/stdin "$(SYNC_DIR)/src/un.tcl" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.tcl"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.tcl)"
 
 # Our client needs Tcl 8.6 plus tcllib (json, json::write, base64, sha256) and tcltls.
 # Debian/Ubuntu: apt-get install tcllib tcl-tls   macOS: brew install tcl-tk (bundles both)

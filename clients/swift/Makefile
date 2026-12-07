@@ -33,21 +33,17 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Swift CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.swift" ]; then \
-		swift "$(ROOT_DIR)/un.swift" --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: swift not installed or error"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/Package.swift" ]; then \
-		cd $(SYNC_DIR) && swift build 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Compile failed"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.swift" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.swift not found"; exit 1; fi
+	@command -v swiftc > /dev/null || { echo "  $(RED)✗$(NC) CLI: swiftc not installed"; exit 1; }
+	@swiftc -parse-as-library -typecheck "$(SYNC_DIR)/src/un.swift" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.swift"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.swift)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Swift modules"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/Package.swift" ]; then \
-		cd $(SYNC_DIR) && swift test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Tests incomplete"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No Package.swift"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no Package.swift / XCTest suite yet"
 
 test-integration:
 	@echo ""

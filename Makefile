@@ -2,7 +2,10 @@
 
 # Client directories with their own Makefiles
 CLIENTS_WITH_MAKEFILE := $(wildcard clients/*/Makefile)
-CLIENT_DIRS := $(dir $(CLIENTS_WITH_MAKEFILE))
+# Unimplemented clients (Makefile stub, no source yet) stay out of test-clients
+# so a missing SDK is never counted as a pass. scala: empty sync/src + async/src.
+UNIMPLEMENTED_CLIENTS := scala
+CLIENT_DIRS := $(dir $(filter-out $(foreach c,$(UNIMPLEMENTED_CLIENTS),clients/$(c)/Makefile),$(CLIENTS_WITH_MAKEFILE)))
 
 help:
 	@echo "UN Inception - Multi-Mode Testing Framework"
@@ -39,6 +42,8 @@ help:
 	@echo ""
 	@echo "Available client Makefiles:"
 	@for dir in $(CLIENT_DIRS); do echo "  $$dir"; done
+	@echo ""
+	@echo "Unimplemented (excluded from test-clients): $(UNIMPLEMENTED_CLIENTS)"
 	@echo ""
 
 # ============================================================================
@@ -146,15 +151,16 @@ test-python-root-cli:
 		python3 un.py --help > /dev/null && \
 		echo "  ✓ CLI: --help works"; \
 	else \
-		echo "  ⚠ un.py not found in root"; \
+		echo "  ✗ un.py not found in root"; exit 1; \
 	fi
 
 test-python-root-library:
 	@echo "Testing Python Library Mode (root)..."
 	@if [ -f un.py ]; then \
-		python3 -c "from un import UnsandboxClient; print('  ✓ Library: Import works')" 2>/dev/null || echo "  ⚠ Library: UnsandboxClient not exportable"; \
+		python3 -c "import un; assert callable(un.execute_code)" || { echo "  ✗ Library: import un / un.execute_code failed"; exit 1; }; \
+		echo "  ✓ Library: Import works"; \
 	else \
-		echo "  ⚠ un.py not found"; \
+		echo "  ✗ un.py not found in root"; exit 1; \
 	fi
 
 test-python-root-integration:
@@ -167,10 +173,13 @@ test-python-root-integration:
 
 test-python-root-functional:
 	@echo "Testing Python Functional Mode (root)..."
-	@if [ -n "$$UNSANDBOX_PUBLIC_KEY" ] && [ -n "$$UNSANDBOX_SECRET_KEY" ] && [ -f un.py ]; then \
-		python3 un.py test/fib.py > /dev/null 2>&1 && echo "  ✓ Functional: Fibonacci works" || echo "  ⚠ Functional: Fibonacci failed"; \
+	@if [ ! -f un.py ]; then echo "  ✗ un.py not found in root"; exit 1; fi
+	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ] || [ -z "$$UNSANDBOX_SECRET_KEY" ]; then \
+		echo "  ⊘ Skipping (no API credentials)"; \
 	else \
-		echo "  ⚠ Skipping (no API keys or un.py not found)"; \
+		out=$$(python3 un.py test/fib.py) || { echo "  ✗ Functional: un.py test/fib.py exited non-zero"; echo "$$out"; exit 1; }; \
+		echo "$$out" | grep -q "fib(10) = 55" || { echo "  ✗ Functional: expected 'fib(10) = 55' not in output"; echo "$$out"; exit 1; }; \
+		echo "  ✓ Functional: Fibonacci works"; \
 	fi
 
 # ============================================================================
@@ -186,11 +195,10 @@ test-go:
 
 test-go-root:
 	@echo "Testing Go (root)..."
-	@if [ -f un.go ]; then \
-		go run un.go --help > /dev/null 2>&1 && echo "  ✓ CLI: --help works" || echo "  ⚠ CLI: --help failed"; \
-	else \
-		echo "  ⚠ un.go not found"; \
-	fi
+	@# un.go is `package un` (library + CliMain), so `go run un.go` can never
+	@# work; build it through clients/go, which wraps CliMain in a temp main.
+	@if [ ! -f un.go ]; then echo "  ✗ un.go not found in root"; exit 1; fi
+	@$(MAKE) -C clients/go test-cli
 
 # ============================================================================
 # JavaScript Client (delegates to clients/javascript/Makefile if exists)
@@ -205,11 +213,9 @@ test-javascript:
 
 test-javascript-root:
 	@echo "Testing JavaScript (root)..."
-	@if [ -f un.js ]; then \
-		node un.js --help > /dev/null 2>&1 && echo "  ✓ CLI: --help works" || echo "  ⚠ CLI: --help failed"; \
-	else \
-		echo "  ⚠ un.js not found"; \
-	fi
+	@if [ ! -f un.js ]; then echo "  ✗ un.js not found in root"; exit 1; fi
+	@node --check un.js || { echo "  ✗ CLI: Syntax error in un.js"; exit 1; }
+	@echo "  ✓ CLI: Syntax valid (un.js)"
 
 # ============================================================================
 # Other Languages (delegate or test root)

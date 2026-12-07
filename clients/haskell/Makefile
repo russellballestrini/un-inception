@@ -33,21 +33,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Haskell CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.hs" ]; then \
-		ghc -e "main" "$(ROOT_DIR)/un.hs" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Compiles" || echo "  $(YELLOW)⊘$(NC) CLI: ghc not installed or error"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/package.yaml" ]; then \
-		cd $(SYNC_DIR) && stack build 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Compile failed"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.hs" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.hs not found"; exit 1; fi
+	@command -v ghc > /dev/null || { echo "  $(RED)✗$(NC) CLI: ghc not installed"; exit 1; }
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	ghc -fno-code -outputdir "$$tmp" "$(SYNC_DIR)/src/un.hs" || { echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.hs failed to type-check"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Type-checks ($(SYNC_DIR)/src/un.hs)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Haskell modules"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/package.yaml" ]; then \
-		cd $(SYNC_DIR) && stack test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Run stack setup first"; \
-	else echo "  $(YELLOW)⊘$(NC) Library: No package.yaml"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no stack/cabal project; sync/tests/test_library.hs not wired"
 
 test-integration:
 	@echo ""

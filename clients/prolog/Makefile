@@ -5,6 +5,7 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -13,11 +14,18 @@ test: test-cli test-library test-integration test-functional
 
 test-cli:
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.pro" ]; then swipl -g "halt" -s "$(ROOT_DIR)/un.pro" 2>/dev/null && echo "  $(GREEN)✓$(NC) Syntax valid" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.pro" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.pro not found"; exit 1; fi
+	@command -v swipl > /dev/null || { echo "  $(RED)✗$(NC) CLI: swipl not installed"; exit 1; }
+	@out=$$(swipl -q -g halt -s "$(SYNC_DIR)/src/un.pro" 2>&1); rc=$$?; \
+	if [ $$rc -ne 0 ] || printf '%s\n' "$$out" | grep -qE '^(ERROR|Warning):'; then \
+		printf '%s\n' "$$out"; echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.pro failed to load cleanly"; exit 1; \
+	fi
+	@echo "  $(GREEN)✓$(NC) CLI: Loads cleanly ($(SYNC_DIR)/src/un.pro)"
 
 test-library:
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/pack.pl" ]; then swipl -g "use_module(library(plunit)),run_tests,halt" -s "$(SYNC_DIR)/test.pl" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Tests incomplete"; fi
+	@bash tests/test_un.sh || { echo "  $(RED)✗$(NC) Library: tests/test_un.sh failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_un.sh passed"
 
 test-integration:
 	@echo "━━━ INTEGRATION MODE ━━━"

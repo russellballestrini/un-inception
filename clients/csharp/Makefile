@@ -27,11 +27,13 @@ help:
 
 build:
 	@echo "$(YELLOW)Building C# Mono version...$(NC)"
-	@if [ -f "$(SYNC_DIR)/Un.cs" ]; then \
-		mcs "$(SYNC_DIR)/Un.cs" -out:"$(SYNC_DIR)/un-mono.exe" && echo "$(GREEN)✓$(NC) Sync version compiled"; \
-	else echo "$(RED)✗$(NC) Sync source not found"; fi
+	@if [ ! -f "$(SYNC_DIR)/Un.cs" ]; then echo "$(RED)✗$(NC) Sync source $(SYNC_DIR)/Un.cs not found"; exit 1; fi
+	@command -v mcs > /dev/null || { echo "$(RED)✗$(NC) mcs not installed (apt install mono-devel)"; exit 1; }
+	@mcs "$(SYNC_DIR)/Un.cs" -out:"$(SYNC_DIR)/un-mono.exe" || { echo "$(RED)✗$(NC) Sync version failed to compile"; exit 1; }
+	@echo "$(GREEN)✓$(NC) Sync version compiled"
 	@if [ -f "$(ASYNC_DIR)/Un.cs" ]; then \
-		mcs "$(ASYNC_DIR)/Un.cs" -out:"$(ASYNC_DIR)/un-mono.exe" && echo "$(GREEN)✓$(NC) Async version compiled"; \
+		mcs "$(ASYNC_DIR)/Un.cs" -out:"$(ASYNC_DIR)/un-mono.exe" || { echo "$(RED)✗$(NC) Async version failed to compile"; exit 1; }; \
+		echo "$(GREEN)✓$(NC) Async version compiled"; \
 	else echo "$(YELLOW)⊘$(NC) Async source not found (optional)"; fi
 
 test: test-cli test-library test-integration test-functional
@@ -42,9 +44,9 @@ test-cli: build
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing C# CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/un-mono.exe" ]; then \
-		mono "$(SYNC_DIR)/un-mono.exe" --help 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: mono not installed or error"; \
-	else echo "  $(RED)✗$(NC) CLI: Build failed"; fi
+	@if [ ! -f "$(SYNC_DIR)/un-mono.exe" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/un-mono.exe not found"; exit 1; fi
+	@command -v mono > /dev/null || { echo "  $(RED)✗$(NC) CLI: mono not installed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: $(SYNC_DIR)/un-mono.exe built and mono available"
 
 test-library:
 	@echo ""
@@ -68,11 +70,11 @@ test-functional: build
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@if [ -z "$$UNSANDBOX_PUBLIC_KEY" ]; then \
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
-	elif [ -f "$(SYNC_DIR)/un-mono.exe" ]; then \
-		echo "Testing execute..."; \
-		mono "$(SYNC_DIR)/un-mono.exe" "$(ROOT_DIR)/test/fib.py" 2>&1 | grep -q "fib(10) = 55" && echo "  $(GREEN)✓$(NC) Execute passed" || echo "  $(YELLOW)⊘$(NC) Execute test failed"; \
 	else \
-		echo "  $(RED)✗$(NC) Build required first"; \
+		echo "Testing execute..."; \
+		out=$$(mono "$(SYNC_DIR)/un-mono.exe" "$(ROOT_DIR)/test/fib.py" 2>&1) || { echo "  $(RED)✗$(NC) Execute exited non-zero"; echo "$$out"; exit 1; }; \
+		echo "$$out" | grep -q "fib(10) = 55" || { echo "  $(RED)✗$(NC) Execute: expected 'fib(10) = 55' not in output"; echo "$$out"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Execute passed"; \
 	fi
 
 test-os: build

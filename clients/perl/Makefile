@@ -34,25 +34,18 @@ test-cli:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "CLI MODE: Testing Perl CLI"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(ROOT_DIR)/un.pl" ]; then \
-		perl -c "$(ROOT_DIR)/un.pl" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.pl)" || echo "  $(RED)✗$(NC) CLI: Syntax error"; \
-		perl "$(ROOT_DIR)/un.pl" --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: --help works" || echo "  $(YELLOW)⊘$(NC) CLI: --help (check implementation)"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/Unsandbox.pm" ]; then \
-		perl -c "$(SYNC_DIR)/src/Unsandbox.pm" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync module syntax valid" || echo "  $(RED)✗$(NC) CLI: Module syntax error"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.pl" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.pl not found"; exit 1; fi
+	@command -v perl > /dev/null || { echo "  $(RED)✗$(NC) CLI: perl not installed"; exit 1; }
+	@perl -c "$(SYNC_DIR)/src/un.pl" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.pl"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.pl)"
 
 test-library:
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing Perl module"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@if [ -f "$(SYNC_DIR)/src/Unsandbox.pm" ]; then \
-		perl -I$(SYNC_DIR)/src -e "use Unsandbox; print '  ✓ Library: Module importable\n'" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Module import failed"; \
-	fi
-	@if [ -d "$(SYNC_DIR)/t" ]; then \
-		cd $(SYNC_DIR) && prove t/ 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Run 'prove t/' for tests"; \
-	fi
+	@perl tests/test_library.pl || { echo "  $(RED)✗$(NC) Library: tests/test_library.pl failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: tests/test_library.pl passed"
 
 test-integration:
 	@echo ""

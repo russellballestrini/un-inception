@@ -1,10 +1,11 @@
 # UN Nim Client
 
-.PHONY: test test-cli test-library test-integration test-functional test-key clean help
+.PHONY: test test-cli test-library test-integration test-functional test-key clean help test-os
 
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 GREEN := \033[32m
+RED := \033[31m
 YELLOW := \033[33m
 NC := \033[0m
 
@@ -20,13 +21,15 @@ test: test-cli test-library test-integration test-functional
 test-cli:
 	@echo ""
 	@echo "━━━ CLI MODE ━━━"
-	@if [ -f "$(ROOT_DIR)/un.nim" ]; then nim check "$(ROOT_DIR)/un.nim" 2>/dev/null && echo "  $(GREEN)✓$(NC) Syntax valid" || echo "  $(YELLOW)⊘$(NC) Check syntax"; fi
-	@if [ -f "$(SYNC_DIR)/src/unsandbox.nim" ]; then nim check "$(SYNC_DIR)/src/unsandbox.nim" 2>/dev/null && echo "  $(GREEN)✓$(NC) SDK syntax valid" || echo "  $(YELLOW)⊘$(NC) Check SDK"; fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.nim" ]; then echo "  $(RED)✗$(NC) CLI: $(SYNC_DIR)/src/un.nim not found"; exit 1; fi
+	@command -v nim > /dev/null || { echo "  $(RED)✗$(NC) CLI: nim not installed"; exit 1; }
+	@nim check --hints:off "$(SYNC_DIR)/src/un.nim" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $(SYNC_DIR)/src/un.nim"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($(SYNC_DIR)/src/un.nim)"
 
 test-library:
 	@echo ""
 	@echo "━━━ LIBRARY MODE ━━━"
-	@if [ -f "$(SYNC_DIR)/unsandbox.nimble" ]; then cd $(SYNC_DIR) && nimble test 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Run nimble install"; fi
+	@echo "  $(YELLOW)⊘$(NC) Library: no nimble test suite for un.nim yet"
 
 test-integration:
 	@echo ""
@@ -42,6 +45,11 @@ test-functional:
 test-key:
 	@mkdir -p build && nim c --hints:off -o:build/un-nim $(SYNC_DIR)/src/un.nim
 	@bash $(ROOT_DIR)/tests/key_output_cli.sh ./build/un-nim
+
+# Offline: global --os flag request bodies against a local mock API (no credentials)
+test-os:
+	@mkdir -p build && nim c --hints:off -o:build/un-nim $(SYNC_DIR)/src/un.nim
+	@bash $(ROOT_DIR)/tests/os_flag_cli.sh ./build/un-nim
 
 clean:
 	@rm -rf $(SYNC_DIR)/nimcache 2>/dev/null; echo "$(GREEN)✓$(NC) Cleaned"
