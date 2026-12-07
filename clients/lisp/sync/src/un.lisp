@@ -778,7 +778,7 @@
            (if stdout-val
                (if service-type
                    (progn
-                     (write-private-file service-type stdout-val #o755)
+                     (write-private-file service-type stdout-val #o700)
                      (format t "Bootstrap saved to ~a~%" service-type))
                    (format t "~a" stdout-val))
                (progn
@@ -1410,27 +1410,38 @@
 (defun json-get (obj key)
   (and (consp obj) (eq (car obj) :obj) (cdr (assoc key (cdr obj) :test #'string=))))
 
-(defun log-cursor-path ()
-  "~/.unsandbox/paas_log_cursor, or nil when HOME is unset/empty (no cursor)."
-  (let ((home (home-dir)))
-    (and home (format nil "~a/.unsandbox/paas_log_cursor" home))))
+(defun custom-cursor-file-p (cursor-file)
+  (and (stringp cursor-file) (plusp (length cursor-file))))
 
-(defun read-log-cursor ()
+(defun log-cursor-path (&optional cursor-file)
+  "A non-empty --cursor-file PATH as-is (HOME never consulted), else
+   ~/.unsandbox/paas_log_cursor, or nil when HOME is unset/empty (no cursor)."
+  (if (custom-cursor-file-p cursor-file)
+      cursor-file
+      (let ((home (home-dir)))
+        (and home (format nil "~a/.unsandbox/paas_log_cursor" home)))))
+
+(defun read-log-cursor (&optional cursor-file)
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
   (ignore-errors
-    (when (or (null (log-cursor-path)) (symlink-path-p (log-cursor-path)))
-      (return-from read-log-cursor nil))
-    (with-open-file (in (log-cursor-path) :if-does-not-exist nil)
-      (when in
-        (let ((ts (ignore-errors (parse-integer (string-trim '(#\Space #\Newline #\Return) (or (read-line in nil) ""))))))
-          (when (and ts (plusp ts)) (format nil "~as" (max 5 (- (unix-now) ts)))))))))
+    (let ((path (log-cursor-path cursor-file)))
+      (when (or (null path) (symlink-path-p path))
+        (return-from read-log-cursor nil))
+      (with-open-file (in path :if-does-not-exist nil)
+        (when in
+          (let ((ts (ignore-errors (parse-integer (string-trim '(#\Space #\Newline #\Return) (or (read-line in nil) ""))))))
+            (when (and ts (plusp ts)) (format nil "~as" (max 5 (- (unix-now) ts))))))))))
 
-(defun write-log-cursor ()
+(defun write-log-cursor (&optional cursor-file)
+  "Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+   created (0700); a custom --cursor-file's parent directory is untouched."
   (ignore-errors
-    (let ((dir (and (home-dir) (format nil "~a/.unsandbox/" (home-dir)))))
-      (unless dir (return-from write-log-cursor nil))
-      (unless (probe-file dir) (sb-posix:mkdir dir #o700))
-      (write-private-file (log-cursor-path) (format nil "~a~%" (unix-now))))))
+    (if (custom-cursor-file-p cursor-file)
+        (write-private-file cursor-file (format nil "~a~%" (unix-now)))
+        (let ((dir (and (home-dir) (format nil "~a/.unsandbox/" (home-dir)))))
+          (unless dir (return-from write-log-cursor nil))
+          (unless (probe-file dir) (sb-posix:mkdir dir #o700))
+          (write-private-file (log-cursor-path) (format nil "~a~%" (unix-now)))))))
 
 (defun logs-curl-args (public-key secret-key path url stream-p)
   "argv for curl (no shell); the secret only signs, it never reaches argv."
@@ -1453,7 +1464,8 @@
   (let ((e (json-get (json-parse body) "error")))
     (if (stringp e) (format nil " ~a ~a" (code-char 8212) e) "")))
 
-(defun paas-logs-fetch (public-key secret-key source lines since grep-pattern level json-output)
+(defun paas-logs-fetch (public-key secret-key source lines since grep-pattern level json-output
+                        &optional cursor-file)
   "Batch fetch; prints lines (or raw JSON). Returns 0 or 1."
   (let* ((path (format nil "/logs/~a" source))
          (url (logs-query (format nil "~a~a" *portal-base* path)
@@ -1467,7 +1479,7 @@
       ((= code 0) (format *error-output* "Error: Network error fetching logs~%") 1)
       ((/= code 200) (format *error-output* "Error: HTTP ~a~a~%" code (logs-error-text body)) 1)
       (t
-       (write-log-cursor)
+       (write-log-cursor cursor-file)
        (if json-output
            (progn (format t "~a~%" body) 0)
            (let* ((j (json-parse body)) (ls (json-get j "lines")) (all (json-get j "sources")))
@@ -1537,6 +1549,7 @@
             "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit"
             "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)"
             "  --json             Output raw JSON response"
+            "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)"
             "  -p KEY             Public key"
             "  -k KEY             Secret key"
             "  -h                 Show this help" ""
@@ -1551,7 +1564,7 @@
      (format *error-output* "Error: Unknown paas command '~a'~%" (first args))
      (uiop:quit 1))
     (t
-     (let ((source "all") (lines 100) since grep-pattern level follow json-output pk sk
+     (let ((source "all") (lines 100) since grep-pattern level follow json-output pk sk cursor-file
            (a (rest args)))
        (loop while a
              do (let ((opt (first a)) (val (second a)))
@@ -1562,12 +1575,16 @@
                     ((string= opt "--portal") (setf source "portal"))
                     ((member opt '("--follow" "-f") :test #'string=) (setf follow t))
                     ((string= opt "--json") (setf json-output t))
+                    ((uiop:string-prefix-p "--cursor-file=" opt)
+                     (let ((v (subseq opt (length "--cursor-file="))))
+                       (setf cursor-file (and (plusp (length v)) v))))
                     ((null val))
                     ((string= opt "--pool") (setf source (format nil "pool/~a" val)) (pop a))
                     ((string= opt "--source") (setf source val) (pop a))
                     ((member opt '("--lines" "-n") :test #'string=)
                      (setf lines (max 1 (min 10000 (or (ignore-errors (parse-integer val)) 1)))) (pop a))
                     ((string= opt "--since") (setf since val) (pop a))
+                    ((string= opt "--cursor-file") (setf cursor-file (and (plusp (length val)) val)) (pop a))
                     ((string= opt "--grep") (setf grep-pattern val) (pop a))
                     ((member opt '("--level" "-l") :test #'string=) (setf level val) (pop a))
                     ((string= opt "-p") (setf pk val) (pop a))
@@ -1577,8 +1594,8 @@
          (uiop:quit (if follow
                         (paas-logs-stream public-key secret-key source grep-pattern level)
                         (paas-logs-fetch public-key secret-key source lines
-                                         (or since (read-log-cursor) "5m")
-                                         grep-pattern level json-output))))))))
+                                         (or since (read-log-cursor cursor-file) "5m")
+                                         grep-pattern level json-output cursor-file))))))))
 
 ;; Library form kept for callers: prints the raw JSON response.
 (defun logs-fetch (source lines since grep-pattern &optional level)

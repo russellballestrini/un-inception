@@ -1577,16 +1577,18 @@ String _logsQuery(String base, List<List<String?>> params) {
   return parts.isEmpty ? base : '$base?${parts.join('&')}';
 }
 
-/// Our log cursor path, or null when HOME is unset/empty.
-String? _logCursorPath() {
+/// Our log cursor path: a non-empty --cursor-file as-is (HOME never
+/// consulted), else ~/.unsandbox/paas_log_cursor, or null when HOME is unset/empty.
+String? _logCursorPath([String? cursorFile]) {
+  if (cursorFile != null && cursorFile.isNotEmpty) return cursorFile;
   final home = Platform.environment['HOME'];
   if (home == null || home.isEmpty) return null;
   return '$home/.unsandbox/paas_log_cursor';
 }
 
-String? _readLogCursor() {
+String? _readLogCursor([String? cursorFile]) {
   try {
-    final path = _logCursorPath();
+    final path = _logCursorPath(cursorFile);
     if (path == null || FileSystemEntity.isLinkSync(path)) return null;
     final ts = int.parse(File(path).readAsStringSync().trim());
     if (ts <= 0) return null;
@@ -1657,14 +1659,17 @@ void writePrivateAtomicBytes(String path, List<int> bytes, {String mode = '600'}
   }
 }
 
-void _writeLogCursor() {
+/// Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+/// created & tightened to 0700; a custom --cursor-file's parent is untouched.
+void _writeLogCursor([String? cursorFile]) {
   try {
-    final path = _logCursorPath();
+    final custom = cursorFile != null && cursorFile.isNotEmpty;
+    final path = _logCursorPath(cursorFile);
     if (path == null) return;
     final dir = File(path).parent;
-    if (!dir.existsSync()) {
+    if (!custom && !dir.existsSync()) {
       dir.createSync(recursive: true);
-      Process.runSync('chmod', ['700', dir.path]);
+      Process.runSync('chmod', ['--', '700', dir.path]);
     }
     writePrivateAtomic(path, '${_unixNow()}\n');
   } catch (_) {}
@@ -1704,7 +1709,7 @@ String _logsErrorText(String body) {
 }
 
 /// Batch fetch from the portal; prints lines (or raw JSON). Returns an exit code.
-Future<int> paasLogsFetch(String publicKey, String? secretKey, String source, int lines, String? since, String? grepPattern, String? level, bool jsonOutput) async {
+Future<int> paasLogsFetch(String publicKey, String? secretKey, String source, int lines, String? since, String? grepPattern, String? level, bool jsonOutput, [String? cursorFile]) async {
   final path = '/logs/$source';
   final url = _logsQuery('$portalBase$path', [['lines', '$lines'], ['since', since], ['grep', grepPattern], ['level', level]]);
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
@@ -1727,7 +1732,7 @@ Future<int> paasLogsFetch(String publicKey, String? secretKey, String source, in
       }
       return 1;
     }
-    _writeLogCursor();
+    _writeLogCursor(cursorFile);
     if (jsonOutput) {
       stdout.writeln(body);
       return 0;
@@ -1831,6 +1836,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   --account N        Account index in ~/.unsandbox/accounts.csv
@@ -1849,7 +1855,7 @@ Future<int> cmdPaas(List<String> argv) async {
   }
   var source = 'all';
   var lines = 100;
-  String? since, grepPattern, level, pk, sk;
+  String? since, grepPattern, level, pk, sk, cursorFile;
   int? account;
   var follow = false, jsonOutput = false;
   for (var i = 1; i < argv.length; i++) {
@@ -1868,6 +1874,9 @@ Future<int> cmdPaas(List<String> argv) async {
       follow = true;
     } else if (opt == '--json') {
       jsonOutput = true;
+    } else if (opt.startsWith('--cursor-file=')) {
+      final v = opt.substring('--cursor-file='.length);
+      cursorFile = v.isEmpty ? null : v;
     } else if (val == null) {
       continue;
     } else if (opt == '--pool') {
@@ -1880,6 +1889,8 @@ Future<int> cmdPaas(List<String> argv) async {
       i++;
     } else if (opt == '--since') {
       since = val; i++;
+    } else if (opt == '--cursor-file') {
+      cursorFile = val.isEmpty ? null : val; i++;
     } else if (opt == '--grep') {
       grepPattern = val; i++;
     } else if (opt == '--level' || opt == '-l') {
@@ -1896,7 +1907,7 @@ Future<int> cmdPaas(List<String> argv) async {
   final publicKey = keys[0]!;
   final secretKey = keys[1];
   if (follow) return paasLogsStream(publicKey, secretKey, source, grepPattern, level);
-  return paasLogsFetch(publicKey, secretKey, source, lines, since ?? _readLogCursor() ?? '5m', grepPattern, level, jsonOutput);
+  return paasLogsFetch(publicKey, secretKey, source, lines, since ?? _readLogCursor(cursorFile) ?? '5m', grepPattern, level, jsonOutput, cursorFile);
 }
 
 // Library form kept for callers: prints the raw JSON response.

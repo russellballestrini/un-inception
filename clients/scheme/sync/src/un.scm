@@ -1320,25 +1320,42 @@
   (and (pair? obj) (eq? (car obj) 'obj)
        (let ((p (assoc key (cdr obj)))) (and p (cdr p)))))
 
-(define (log-cursor-path)
-  (string-append (home-dir) "/.unsandbox/paas_log_cursor"))
+(define (custom-cursor-file rest)
+  ;; Our optional --cursor-file argument when it is a non-empty string, else #f
+  (let ((cf (and (pair? rest) (car rest))))
+    (and (string? cf) (> (string-length cf) 0) cf)))
 
-(define (read-log-cursor)
+(define (log-cursor-path . rest)
+  ;; A non-empty --cursor-file PATH as-is (HOME never consulted), else
+  ;; ~/.unsandbox/paas_log_cursor, or #f when HOME is unset/empty
+  ;; (never "/.unsandbox/paas_log_cursor" nor "./.unsandbox/...").
+  (or (custom-cursor-file rest)
+      (let ((h (getenv "HOME")))
+        (and h (> (string-length h) 0)
+             (string-append h "/.unsandbox/paas_log_cursor")))))
+
+(define (read-log-cursor . rest)
   ;; seconds since our last successful fetch as "Ns" (min 5), or #f
   (catch #t
     (lambda ()
-      (let* ((line (and (regular-file-no-symlink? (log-cursor-path))
-                        (call-with-input-file (log-cursor-path) read-line)))
+      (let* ((path (apply log-cursor-path rest))
+             (line (and path (regular-file-no-symlink? path)
+                        (call-with-input-file path read-line)))
              (ts (and (string? line) (string->number (string-trim-both line)))))
         (and ts (> ts 0) (format #f "~as" (max 5 (- (current-time) ts))))))
     (lambda args #f)))
 
-(define (write-log-cursor)
+(define (write-log-cursor . rest)
+  ;; Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+  ;; created & tightened to 0700; a custom --cursor-file's parent is untouched.
   (catch #t
     (lambda ()
-      (let ((dir (string-append (home-dir) "/.unsandbox")))
-        (ensure-private-dir dir)
-        (write-private-file (log-cursor-path) (format #f "~a\n" (current-time)))))
+      (let ((custom (custom-cursor-file rest))
+            (path (apply log-cursor-path rest)))
+        (when path
+          (unless custom
+            (ensure-private-dir (dirname path)))
+          (write-private-file path (format #f "~a\n" (current-time))))))
     (lambda args #f)))
 
 (define (logs-curl-args cfg url stream?)
@@ -1359,7 +1376,7 @@
   (let* ((j (json-parse body)) (e (json-get j "error")))
     (if (string? e) (string-append " — " e) "")))
 
-(define (paas-logs-fetch public-key secret-key source lines since grep-pattern level json-output)
+(define (paas-logs-fetch public-key secret-key source lines since grep-pattern level json-output . rest)
   "Batch fetch; prints lines (or raw JSON). Returns 0 or 1."
   (let* ((path (string-append "/logs/" source))
          (url (logs-query (string-append portal-base path)
@@ -1387,7 +1404,7 @@
       ((not (= code 200))
        (format (current-error-port) "Error: HTTP ~a~a\n" code (logs-error-text body)) 1)
       (else
-       (write-log-cursor)
+       (apply write-log-cursor rest)
        (if json-output
            (begin (display body) (newline) 0)
            (let* ((j (json-parse body)) (ls (json-get j "lines")))
@@ -1469,6 +1486,7 @@
               "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit"
               "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)"
               "  --json             Output raw JSON response"
+              "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)"
               "  -p KEY             Public key"
               "  -k KEY             Secret key"
               "  -h                 Show this help" ""
@@ -1486,7 +1504,7 @@
      (exit 1))
     (else
      (let ((source "all") (lines 100) (since #f) (grep-pattern #f) (level #f)
-           (follow #f) (json-output #f) (pk #f) (sk #f))
+           (follow #f) (json-output #f) (pk #f) (sk #f) (cursor-file #f))
        (let loop ((a (cdr args)))
          (unless (null? a)
            (let ((opt (car a)) (val (and (pair? (cdr a)) (cadr a))))
@@ -1497,6 +1515,10 @@
                ((equal? opt "--portal") (set! source "portal") (loop (cdr a)))
                ((member opt '("--follow" "-f")) (set! follow #t) (loop (cdr a)))
                ((equal? opt "--json") (set! json-output #t) (loop (cdr a)))
+               ((string-prefix? "--cursor-file=" opt)
+                (let ((v (substring opt (string-length "--cursor-file="))))
+                  (set! cursor-file (and (> (string-length v) 0) v)))
+                (loop (cdr a)))
                ((not val) (loop (cdr a)))
                ((equal? opt "--pool") (set! source (string-append "pool/" val)) (loop (cddr a)))
                ((equal? opt "--source") (set! source val) (loop (cddr a)))
@@ -1504,6 +1526,9 @@
                 (set! lines (max 1 (min 10000 (let ((n (string->number val))) (if (integer? n) n 1)))))
                 (loop (cddr a)))
                ((equal? opt "--since") (set! since val) (loop (cddr a)))
+               ((equal? opt "--cursor-file")
+                (set! cursor-file (and (> (string-length val) 0) val))
+                (loop (cddr a)))
                ((equal? opt "--grep") (set! grep-pattern val) (loop (cddr a)))
                ((member opt '("--level" "-l")) (set! level val) (loop (cddr a)))
                ((equal? opt "-p") (set! pk val) (loop (cddr a)))
@@ -1514,8 +1539,8 @@
          (exit (if follow
                    (paas-logs-stream public-key secret-key source grep-pattern level)
                    (paas-logs-fetch public-key secret-key source lines
-                                    (or since (read-log-cursor) "5m")
-                                    grep-pattern level json-output))))))))
+                                    (or since (read-log-cursor cursor-file) "5m")
+                                    grep-pattern level json-output cursor-file))))))))
 
 ;; Library form kept for callers: prints the raw JSON response.
 (define* (logs-fetch source lines since grep-pattern #:optional level)

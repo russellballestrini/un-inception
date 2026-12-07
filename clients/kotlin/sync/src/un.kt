@@ -2569,18 +2569,45 @@ fun logsStream(source: String = "all", grep: String? = null, publicKey: String? 
     return logsStreamOnce(source, grep, null, null, pk, sk, callback) == 200
 }
 
-fun logCursorFile(): File = File(unsandboxHomeDir(), ".unsandbox/paas_log_cursor")
+/**
+ * Our log cursor: a non-empty --cursor-file PATH as-is (HOME never consulted),
+ * else ~/.unsandbox/paas_log_cursor, or null when no usable home exists (never ".").
+ */
+fun logCursorFile(cursorFile: String? = null): File? {
+    if (!cursorFile.isNullOrEmpty()) return File(cursorFile)
+    val home = unsandboxHomeDir()
+    if (home == ".") return null
+    return File(home, ".unsandbox/paas_log_cursor")
+}
 
-fun readLogCursor(): String? {
-    val ts = try { logCursorFile().readText().trim().toLong() } catch (e: Exception) { return null }
+fun readLogCursor(cursorFile: String? = null): String? {
+    val f = logCursorFile(cursorFile) ?: return null
+    // Refuse symlinks (dangling ones too)
+    if (java.nio.file.Files.isSymbolicLink(f.absoluteFile.toPath())) return null
+    val ts = try { f.readText().trim().toLong() } catch (e: Exception) { return null }
     if (ts <= 0) return null
     return "${maxOf(System.currentTimeMillis() / 1000 - ts, 5)}s"
 }
 
-fun writeLogCursor() {
+/**
+ * Atomic 0600 symlink-refusing write. Only our default ~/.unsandbox is
+ * created & tightened to 0700; a custom --cursor-file's parent is untouched.
+ */
+fun writeLogCursor(cursorFile: String? = null) {
     try {
-        val f = logCursorFile()
-        f.parentFile?.mkdirs()
+        val f = logCursorFile(cursorFile) ?: return
+        if (cursorFile.isNullOrEmpty()) {
+            val d = f.absoluteFile.parentFile
+            if (d != null && !d.exists()) {
+                d.mkdirs()
+                try {
+                    java.nio.file.Files.setPosixFilePermissions(d.toPath(),
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+                } catch (e: UnsupportedOperationException) {
+                    // Non-POSIX filesystem: no permission bits to set
+                }
+            }
+        }
         writePrivateAtomic(f, "${System.currentTimeMillis() / 1000}\n")
     } catch (e: Exception) {
         // best effort
@@ -2605,6 +2632,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -2629,6 +2657,7 @@ fun cmdPaas(argv: Array<String>): Int {
     var level: String? = null
     var pkArg: String? = null
     var skArg: String? = null
+    var cursorFile: String? = null
     var lines = 100
     var account = -1
     var follow = false
@@ -2648,6 +2677,8 @@ fun cmdPaas(argv: Array<String>): Int {
             a == "--pool" && more -> source = "pool/" + argv[++i]
             (a == "--lines" || a == "-n") && more -> lines = (argv[++i].toIntOrNull() ?: 0).coerceIn(1, 10000)
             a == "--since" && more -> since = argv[++i]
+            a == "--cursor-file" && more -> cursorFile = argv[++i].ifEmpty { null }
+            a.startsWith("--cursor-file=") -> cursorFile = a.substring("--cursor-file=".length).ifEmpty { null }
             a == "--grep" && more -> grep = argv[++i]
             (a == "--level" || a == "-l") && more -> level = argv[++i]
             a == "--follow" || a == "-f" -> follow = true
@@ -2675,7 +2706,7 @@ fun cmdPaas(argv: Array<String>): Int {
         else if (code != 0) System.err.println("Error: HTTP $code")
         return 1
     }
-    if (since.isNullOrEmpty()) since = readLogCursor() ?: "5m"
+    if (since.isNullOrEmpty()) since = readLogCursor(cursorFile) ?: "5m"
     val (code, body) = try {
         logsFetchRaw(source, lines, since, grep, level, pk, sk)
     } catch (e: java.io.IOException) {
@@ -2687,7 +2718,7 @@ fun cmdPaas(argv: Array<String>): Int {
         System.err.println("Error: HTTP $code" + (if (msg != null) " — $msg" else ""))
         return 1
     }
-    writeLogCursor()
+    writeLogCursor(cursorFile)
     if (json) {
         println(body)
         return 0

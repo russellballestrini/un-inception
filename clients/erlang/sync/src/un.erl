@@ -779,19 +779,27 @@ jstr([$\\, C | R], A) ->
     jstr(R, [case C of $n -> $\n; $t -> $\t; $r -> $\r; $b -> $\b; $f -> $\f; _ -> C end | A]);
 jstr([C | R], A) -> jstr(R, [C | A]).
 
+%% --cursor-file PATH (non-empty; HOME never consulted), else
 %% ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch.
-paas_cursor_path() ->
+paas_cursor_path(CF) when is_list(CF), CF =/= "" -> CF;
+paas_cursor_path(_) ->
     case os:getenv("HOME") of
         false -> undefined;
         "" -> undefined;
         H -> filename:join([H, ".unsandbox", "paas_log_cursor"])
     end.
 
-paas_read_cursor() ->
-    case paas_cursor_path() of
+paas_read_cursor(CF) ->
+    case paas_cursor_path(CF) of
         undefined -> undefined;
         P ->
-            case file:read_file(P) of
+            %% Refuse symlinks (dangling ones too): only a regular file is read
+            Read = case file:read_link_info(P) of
+                {ok, Info} when element(3, Info) =:= regular -> file:read_file(P);
+                {ok, _} -> {error, not_regular};
+                LErr -> LErr
+            end,
+            case Read of
                 {ok, B} ->
                     case catch list_to_integer(string:trim(binary_to_list(B))) of
                         Ts when is_integer(Ts), Ts > 0 ->
@@ -802,12 +810,18 @@ paas_read_cursor() ->
             end
     end.
 
-paas_write_cursor() ->
-    case paas_cursor_path() of
+%% Only our default ~/.unsandbox is created & tightened to 0700; a custom
+%% --cursor-file's parent directory is never created or chmodded.
+paas_write_cursor(CF) ->
+    Custom = is_list(CF) andalso CF =/= "",
+    case paas_cursor_path(CF) of
         undefined -> ok;
         P ->
             Dir = filename:dirname(P),
-            case filelib:is_dir(Dir) of false -> file:make_dir(Dir), file:change_mode(Dir, 8#700); true -> ok end,
+            case (not Custom) andalso (not filelib:is_dir(Dir)) of
+                true -> file:make_dir(Dir), file:change_mode(Dir, 8#700);
+                false -> ok
+            end,
             write_private_atomic(P, integer_to_list(erlang:system_time(second)) ++ "\n")
     end.
 
@@ -2438,6 +2452,8 @@ paas_logs_parse([F, V | R], O) when F == "--lines"; F == "-n" ->
     N = case string:to_integer(V) of {I, _} when is_integer(I) -> I; _ -> 0 end,
     paas_logs_parse(R, O#{lines => max(1, min(10000, N))});
 paas_logs_parse(["--since", V | R], O) -> paas_logs_parse(R, O#{since => V});
+paas_logs_parse(["--cursor-file=" ++ V | R], O) -> paas_logs_parse(R, O#{cursor_file => V});
+paas_logs_parse(["--cursor-file", V | R], O) -> paas_logs_parse(R, O#{cursor_file => V});
 paas_logs_parse(["--grep", V | R], O) -> paas_logs_parse(R, O#{grep => V});
 paas_logs_parse([F, V | R], O) when F == "--level"; F == "-l" -> paas_logs_parse(R, O#{level => V});
 paas_logs_parse([F | R], O) when F == "--follow"; F == "-f" -> paas_logs_parse(R, O#{follow => true});
@@ -2462,6 +2478,7 @@ paas_logs_help() ->
       "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit~n"
       "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)~n"
       "  --json             Output raw JSON response~n"
+      "  --cursor-file PATH Cursor file (default: ~~/.unsandbox/paas_log_cursor)~n"
       "  -p KEY             Public key~n"
       "  -k KEY             Secret key~n"
       "  -h                 Show this help~n"
@@ -2493,7 +2510,7 @@ paas_logs_command(Args) ->
             end;
         false ->
             Since = case maps:get(since, O, undefined) of
-                undefined -> case paas_read_cursor() of undefined -> "5m"; Cur -> Cur end;
+                undefined -> case paas_read_cursor(maps:get(cursor_file, O, "")) of undefined -> "5m"; Cur -> Cur end;
                 Sv -> Sv
             end,
             {Code, Body} = portal_logs_get(Source, maps:get(lines, O, 100), Since, Grep, Level, O),
@@ -2512,7 +2529,7 @@ paas_logs_command(Args) ->
                     halt(1);
                 true -> ok
             end,
-            paas_write_cursor(),
+            paas_write_cursor(maps:get(cursor_file, O, "")),
             case maps:get(json, O, false) of
                 true -> io:format("~ts~n", [list_to_binary(Body)]), halt(0);
                 false -> ok
