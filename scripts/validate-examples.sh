@@ -841,15 +841,26 @@ find_examples() {
         return 1
     fi
 
-    # Find all files in examples directories
-    # Look for common example patterns and extensions
-    # Includes Python (.py), C (.c), C# (.cs), JavaScript, Go, Rust, Java, etc.
+    # Find all files in examples directories. The extension list mirrors
+    # detect_language() so examples in every API language are discovered
+    # uniformly. -type f sits OUTSIDE the -o group so it applies to every
+    # extension (inside the group it only bound to the first -name).
+    local exts=(
+        py js mjs cjs ts rb php pl pm raku rakumod p6 pl6 sh bash r R lua go
+        rs c cpp cc cxx java kt kts m cs fs fsx hs ml clj scm ss erl ex exs
+        jl d nim zig v cr dart groovy f f90 f95 f03 f08 lisp cl lsp cob cbl
+        tcl awk pro p 4th forth fth ps1 swift example
+    )
+    local name_expr=()
+    local ext
+    for ext in "${exts[@]}"; do
+        [[ ${#name_expr[@]} -gt 0 ]] && name_expr+=(-o)
+        name_expr+=(-name "*.${ext}")
+    done
+
     find "$EXAMPLES_DIR" \
         -path "*/examples/*" \
-        \( -type f -name "*.py" -o -name "*.js" -o -name "*.go" -o \
-           -name "*.rs" -o -name "*.java" -o -name "*.rb" -o -name "*.php" \
-           -o -name "*.ts" -o -name "*.cpp" -o -name "*.c" -o -name "*.sh" \
-           -o -name "*.pl" -o -name "*.cs" -o -name "*.example" \) 2>/dev/null | \
+        -type f \( "${name_expr[@]}" \) 2>/dev/null | \
         sort
 }
 
@@ -1242,7 +1253,11 @@ main() {
     echo "========================================"
 
     # Exit with appropriate code
-    if [[ $TOTAL_FAILED -eq 0 ]] && [[ $TOTAL_EXAMPLES -gt 0 ]]; then
+    if [[ $TOTAL_VALIDATED -eq 0 ]] && [[ $TOTAL_FAILED -eq 0 ]] && [[ $TOTAL_SKIPPED -gt 0 ]]; then
+        # Every example was skipped: nothing was verified, so this is not a pass.
+        log_fail "No examples were verified: all $TOTAL_SKIPPED example(s) skipped (toolchains not installed)"
+        exit 1
+    elif [[ $TOTAL_FAILED -eq 0 ]] && [[ $TOTAL_EXAMPLES -gt 0 ]]; then
         log_pass "All examples validated successfully"
         exit 0
     elif [[ $TOTAL_EXAMPLES -eq 0 ]]; then

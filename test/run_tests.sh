@@ -57,14 +57,19 @@ if [ -z "$UNSANDBOX_PUBLIC_KEY" ] || [ -z "$UNSANDBOX_SECRET_KEY" ]; then
     fi
 fi
 
-# Check if un binary exists
-if [ ! -f "../un" ]; then
-    echo -e "${RED}Error: 'un' binary not found${NC}"
-    echo "Please build it first with: make un"
+# Locate the un binary: prefer ../build/un (what the root Makefile and
+# scripts/test-sdk.sh build and use), then legacy ../un, then un in PATH.
+if [ -x "../build/un" ]; then
+    UN="../build/un"
+elif [ -x "../un" ]; then
+    UN="../un"
+elif command -v un >/dev/null 2>&1; then
+    UN="$(command -v un)"
+else
+    echo -e "${RED}Error: 'un' binary not found (looked for ../build/un, ../un, and un in PATH)${NC}"
+    echo "Please build it first with: scripts/build-clients.sh"
     exit 1
 fi
-
-UN="../un"
 
 echo "Starting test suite for 'un' CLI client..."
 echo ""
@@ -89,6 +94,18 @@ for file in fib.*; do
     TOTAL=$((TOTAL + 1))
     ext="${file##*.}"
 
+    # fib.deno.ts / fib.dotnet.cs auto-detect as typescript / csharp; force the
+    # real runtime under test by passing contents inline with -s (mirrors
+    # scripts/test-sdk.sh QR dispatch).
+    FORCE_LANG=""
+    case "$file" in
+        fib.deno.ts)   FORCE_LANG="deno" ;;
+        fib.dotnet.cs) FORCE_LANG="dotnet" ;;
+    esac
+    if [ -n "$FORCE_LANG" ]; then
+        ext="$FORCE_LANG"
+    fi
+
     echo -n "Testing $file ($ext)... "
 
     # Add delay after every request (except the first)
@@ -109,7 +126,11 @@ for file in fib.*; do
     while [ $ATTEMPT -lt $MAX_RETRIES ]; do
         START_TIME=$(date +%s%N)
         CMD_EXIT=0
-        OUTPUT=$($UN "$file" 2>&1) || CMD_EXIT=$?
+        if [ -n "$FORCE_LANG" ]; then
+            OUTPUT=$("$UN" -s "$FORCE_LANG" "$(cat "$file")" 2>&1) || CMD_EXIT=$?
+        else
+            OUTPUT=$("$UN" "$file" 2>&1) || CMD_EXIT=$?
+        fi
         END_TIME=$(date +%s%N)
         EXEC_TIME=$(( (END_TIME - START_TIME) / 1000000 ))
 
@@ -199,7 +220,8 @@ echo ""
 echo "Generating timing chart..."
 
 DOT_FILE="timing_chart.dot"
-cat > "$DOT_FILE" << 'EOF'
+# Unquoted heredoc so $TOTAL expands; this block contains no other $ or backticks.
+cat > "$DOT_FILE" << EOF
 digraph TimingChart {
     rankdir=LR;
     node [shape=plaintext];
@@ -209,7 +231,7 @@ digraph TimingChart {
 
     title [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0">
         <TR><TD COLSPAN="2"><B>Unsandbox Language Execution Times</B></TD></TR>
-        <TR><TD COLSPAN="2">Fibonacci(10) benchmark across 39 languages</TD></TR>
+        <TR><TD COLSPAN="2">Fibonacci(10) benchmark across $TOTAL languages</TD></TR>
     </TABLE>>];
 
     chart [label=<
