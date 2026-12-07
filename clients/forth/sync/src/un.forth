@@ -220,7 +220,9 @@ warnings @ warnings off
 ;
 warnings !
 : script-begin ( -- fid )  0 scr-len !  script-fid ;
+SCR-MAX 2048 + constant CMD-MAX
 : cmd+ ( addr len -- )
+    dup scr-cmd-len @ + CMD-MAX > abort" command script too long"
     >r scr-cmd scr-cmd-len @ + r@ move r> scr-cmd-len +!
 ;
 \ bash curl wrapper prepended to every request script: on HTTP 402 / 429 it
@@ -360,11 +362,12 @@ warnings !
     s\" '" r@ write-line throw
     s\" BODY=$(jq -Rs '{language: \"'$LANG'\", code: .}' < \"$FILE\")" r@ write-line throw
     s\" BODY" r@ write-os
+    s\" RESP_FILE=$(mktemp) || exit 1; trap 'rm -f \"$RESP_FILE\"' EXIT" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/execute:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST $UN_API/execute -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -d \"$BODY\" -o /tmp/unsandbox_resp.json" r@ write-line throw
-    s\" RESP=$(cat /tmp/unsandbox_resp.json)" r@ write-line throw
+    s\" curl -s -X POST $UN_API/execute -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -d \"$BODY\" -o \"$RESP_FILE\"" r@ write-line throw
+    s\" RESP=$(cat \"$RESP_FILE\")" r@ write-line throw
     s\" if echo \"$RESP\" | grep -q \"timestamp\" && (echo \"$RESP\" | grep -Eq \"(401|expired|invalid)\"); then" r@ write-line throw
     s\"   echo -e '\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m' >&2" r@ write-line throw
     s\"   echo -e '\\x1b[33mYour computer'\\''s clock may have drifted.\\x1b[0m' >&2" r@ write-line throw
@@ -372,12 +375,12 @@ warnings !
     s\"   echo '  Linux:   sudo ntpdate -s time.nist.gov' >&2" r@ write-line throw
     s\"   echo '  macOS:   sudo sntp -sS time.apple.com' >&2" r@ write-line throw
     s\"   echo -e '  Windows: w32tm /resync\\x1b[0m' >&2" r@ write-line throw
-    s\"   rm -f /tmp/unsandbox_resp.json" r@ write-line throw
+    s\"   rm -f \"$RESP_FILE\"" r@ write-line throw
     s\"   exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" jq -r '.stdout // empty' /tmp/unsandbox_resp.json | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
-    s\" jq -r '.stderr // empty' /tmp/unsandbox_resp.json | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
-    s\" rm -f /tmp/unsandbox_resp.json" r@ write-line throw
+    s\" jq -r '.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
+    s\" jq -r '.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
+    s\" rm -f \"$RESP_FILE\"" r@ write-line throw
     r> close-file throw
 
     script-run
@@ -860,6 +863,7 @@ warnings !
 create rot-buf ROT-MAX allot
 variable rot-len
 : rot+ ( addr len -- )
+    dup rot-len @ + ROT-MAX > abort" rotate script too long"
     >r rot-buf rot-len @ + r@ move r> rot-len +!
 ;
 
