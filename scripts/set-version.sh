@@ -144,7 +144,7 @@ bump clients/csharp/sync/src/Un.cs           'private const string VERSION = "' 
 bump clients/nim/sync/src/un.nim             '  echo "un.nim version ' '"'
 bump clients/crystal/sync/src/un.cr          '  puts "un.cr version '   '"'
 bump clients/objective-c/sync/src/un.m       '    printf("un.m version ' '\n");'
-bump clients/v/sync/src/un.v                 "	println('un.v version " "')"
+bump clients/v/sync/src/un.v                 "const sdk_version = '" "'"
 
 # --- Tests that pin the SDK version ------------------------------------------
 bump clients/haskell/sync/tests/test_library.hs 'sdkVersion = "'     '"'

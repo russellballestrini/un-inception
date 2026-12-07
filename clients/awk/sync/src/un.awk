@@ -96,28 +96,25 @@ BEGIN {
     # signed auth headers cannot leak to another origin. --max-time caps
     # each call at UN_CURL_TIMEOUT seconds (default 120) so a stalled API
     # cannot hang our CLI forever.
-    # Without HOME, never fall back to a predictable shared path like
-    # /tmp/.un_awk_http_error.<pid> (another local user could pre-create or
-    # symlink it). Use a private 0700 mktemp dir instead, removed when awk
+    # HTTP_ERR_FILE always lives in a fresh private 0700 mktemp dir, never a
+    # predictable path like ~/.unsandbox/.un_awk_http_error.<pid> or
+    # /tmp/.un_awk_http_error.<pid> (a pre-created symlink there would let
+    # "> HTTP_ERR_FILE" clobber an arbitrary file). The dir is removed when awk
     # exits on any path: the cleanup command waits on a pipe that awk holds
     # open until exit, then rm -rf's the dir.
     BEGIN_FAILED = 0
-    if (ENVIRON["HOME"] != "") {
-        HTTP_ERR_DIR = ENVIRON["HOME"] "/.unsandbox"
-    } else {
-        _c = "umask 077 && mktemp -d \"${TMPDIR:-/tmp}/un_awk_err.XXXXXXXX\""
-        HTTP_ERR_DIR = ""
-        _c | getline HTTP_ERR_DIR
-        close(_c)
-        if (HTTP_ERR_DIR == "") {
-            print "Error: cannot create private temp dir (HOME is unset)" > "/dev/stderr"
-            BEGIN_FAILED = 1
-            exit 1
-        }
-        HTTP_ERR_CLEANUP = "cat > /dev/null; rm -rf " shq(HTTP_ERR_DIR)
-        printf "" | HTTP_ERR_CLEANUP
+    _c = "umask 077 && mktemp -d \"${TMPDIR:-/tmp}/un_awk_err.XXXXXXXX\""
+    HTTP_ERR_DIR = ""
+    _c | getline HTTP_ERR_DIR
+    close(_c)
+    if (HTTP_ERR_DIR == "") {
+        print "Error: cannot create private temp dir" > "/dev/stderr"
+        BEGIN_FAILED = 1
+        exit 1
     }
-    HTTP_ERR_FILE = HTTP_ERR_DIR "/.un_awk_http_error." PROCINFO["pid"]
+    HTTP_ERR_CLEANUP = "cat > /dev/null; rm -rf " shq(HTTP_ERR_DIR)
+    printf "" | HTTP_ERR_CLEANUP
+    HTTP_ERR_FILE = HTTP_ERR_DIR "/err"
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
            "curl --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
@@ -125,7 +122,6 @@ BEGIN {
            "403) grep -Eq '\"error\"[[:space:]]*:[[:space:]]*\"(credit_required|out_of_credit|payment_required|insufficient_credit)\"|\"(buy_credit_url|card_url|topup_url)\"' \"$_t/b\" && _e=1 ;; esac; " \
            "if [ -n \"$_e\" ]; then " \
            "_ra=$(grep -i '^retry-after:' \"$_t/h\" | tail -n 1 | cut -d : -f 2- | tr -d ' \\r'); " \
-           "mkdir -p " shq(HTTP_ERR_DIR) "; " \
            "{ echo \"$_c\"; echo \"$_ra\"; cat \"$_t/b\"; } > " shq(HTTP_ERR_FILE) "; " \
            "else cat \"$_t/b\"; fi; rm -rf \"$_t\"; return $_r; }; un_curl"
 
