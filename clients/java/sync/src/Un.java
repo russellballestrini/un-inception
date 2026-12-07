@@ -3029,7 +3029,7 @@ public class Un {
         String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("trusted_api_key", trustedApiKey);
+        data.put("api_key", trustedApiKey);
         return makeRequest("POST", "/images/" + iid + "/grant", creds[0], creds[1], data);
     }
 
@@ -3054,7 +3054,7 @@ public class Un {
         String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("trusted_api_key", trustedApiKey);
+        data.put("api_key", trustedApiKey);
         return makeRequest("POST", "/images/" + iid + "/revoke", creds[0], creds[1], data);
     }
 

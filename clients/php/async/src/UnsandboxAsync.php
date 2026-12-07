@@ -838,7 +838,7 @@ class UnsandboxAsync {
         $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         return $this->makeRequest('POST', "/images/{$iid}/grant", $publicKey, $secretKey, [
-            'trusted_api_key' => $trustedApiKey,
+            'api_key' => $trustedApiKey,
         ]);
     }
 
@@ -860,7 +860,7 @@ class UnsandboxAsync {
         $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
         return $this->makeRequest('POST', "/images/{$iid}/revoke", $publicKey, $secretKey, [
-            'trusted_api_key' => $trustedApiKey,
+            'api_key' => $trustedApiKey,
         ]);
     }
 

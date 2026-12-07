@@ -1967,7 +1967,7 @@ pub async fn grant_image_access(
     creds: &Credentials,
 ) -> Result<LxdImage> {
     let path = format!("/images/{}/grant", validate_path_segment(image_id, "image_id")?);
-    let body = serde_json::json!({ "trusted_api_key": trusted_api_key });
+    let body = serde_json::json!({ "api_key": trusted_api_key });
     make_request("POST", &path, creds, Some(&body)).await
 }
 
@@ -1978,7 +1978,7 @@ pub async fn revoke_image_access(
     creds: &Credentials,
 ) -> Result<LxdImage> {
     let path = format!("/images/{}/revoke", validate_path_segment(image_id, "image_id")?);
-    let body = serde_json::json!({ "trusted_api_key": trusted_api_key });
+    let body = serde_json::json!({ "api_key": trusted_api_key });
     make_request("POST", &path, creds, Some(&body)).await
 }
 
