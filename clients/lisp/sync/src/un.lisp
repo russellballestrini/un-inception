@@ -153,6 +153,49 @@
   "Remove a temp file made by write-temp-file / make-private-temp-path, if present."
   (when (and path (probe-file path)) (ignore-errors (delete-file path))))
 
+(defparameter *curl-secret-headers*
+  '("authorization:" "x-timestamp:" "x-signature:" "x-sudo-otp:" "x-sudo-challenge:")
+  "Headers that must never reach curl's argv (visible via ps / /proc/*/cmdline).")
+
+(defun secret-header-p (h)
+  (and (stringp h)
+       (some (lambda (p) (and (>= (length h) (length p)) (string-equal p h :end2 (length p))))
+             *curl-secret-headers*)))
+
+(defun curl-config-quote (value)
+  "VALUE as a double-quoted curl config string: CR/LF/NUL dropped, backslash and quote escaped."
+  (with-output-to-string (out)
+    (write-char #\" out)
+    (loop for c across value
+          do (cond ((member (char-code c) '(0 10 13)))
+                   ((or (char= c #\\) (char= c #\")) (write-char #\\ out) (write-char c out))
+                   (t (write-char c out))))
+    (write-char #\" out)))
+
+(defun split-secret-headers (args)
+  "Split curl ARGS into (values argv config-text): each -H whose header is in
+   *curl-secret-headers* moves into curl config syntax for -K."
+  (let ((argv '()) (lines '()))
+    (loop while args
+          do (let ((a (pop args)))
+               (if (and (equal a "-H") args (secret-header-p (first args)))
+                   (push (format nil "header = ~a~%" (curl-config-quote (pop args))) lines)
+                   (push a argv))))
+    (values (nreverse argv) (format nil "~{~a~}" (nreverse lines)))))
+
+(defun call-with-curl-config (args fn)
+  "Call FN with curl ARGS rewritten so secret headers ride in a 0600 mkstemp
+   -K config file (never argv); the file is deleted afterwards whatever happens."
+  (multiple-value-bind (argv config) (split-secret-headers args)
+    (if (zerop (length config))
+        (funcall fn argv)
+        (let ((cfg nil))
+          (unwind-protect
+               (progn
+                 (setf cfg (write-temp-file config))
+                 (funcall fn (append (list (first argv) "-K" cfg) (rest argv))))
+            (delete-temp-file cfg))))))
+
 (defun home-dir ()
   "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
   (let ((h (uiop:getenv "HOME")))
@@ -253,17 +296,21 @@
   (let* ((hdr-file (make-private-temp-path "hdr"))
          (output
            (unwind-protect
-                (let ((output (with-output-to-string (out)
-                                (let ((process (uiop:launch-program (append (list (first args) "--max-time" *curl-max-time*)
-                                                                            (rest args)
-                                                                            (list "-D" hdr-file))
-                                                                    :output :stream :error-output nil)))
-                                  (loop for line = (read-line (uiop:process-info-output process) nil)
-                                        while line do (format out "~a~%" line))
-                                  (uiop:wait-process process)))))
-                  (let ((hdr (parse-curl-headers (or (ignore-errors (read-file hdr-file)) ""))))
-                    (check-api-http-error (car hdr) (cdr hdr) output))
-                  output)
+                (call-with-curl-config
+                 args
+                 (lambda (argv)
+                   (let ((output (with-output-to-string (out)
+                                   (let ((process (uiop:launch-program (append (list (first argv) "--connect-timeout" "30"
+                                                                                     "--max-time" *curl-max-time*)
+                                                                               (rest argv)
+                                                                               (list "-D" hdr-file))
+                                                                       :output :stream :error-output nil)))
+                                     (loop for line = (read-line (uiop:process-info-output process) nil)
+                                           while line do (format out "~a~%" line))
+                                     (uiop:wait-process process)))))
+                     (let ((hdr (parse-curl-headers (or (ignore-errors (read-file hdr-file)) ""))))
+                       (check-api-http-error (car hdr) (cdr hdr) output))
+                     output)))
              (when (probe-file hdr-file) (delete-file hdr-file)))))
     output))
 
@@ -314,13 +361,18 @@
 
 (defun run-curl-with-status (args)
   "Run curl and return (response-body . http-code)"
-  (with-output-to-string (out)
-    (let ((process (uiop:launch-program
-                    (append args (list "-w" "\\n%{http_code}"))
-                    :output :stream :error-output nil)))
-      (loop for line = (read-line (uiop:process-info-output process) nil)
-            while line do (format out "~a~%" line))
-      (uiop:wait-process process))))
+  (call-with-curl-config
+   args
+   (lambda (argv)
+     (with-output-to-string (out)
+       (let ((process (uiop:launch-program
+                       (append (list (first argv) "--connect-timeout" "30" "--max-time" *curl-max-time*)
+                               (rest argv)
+                               (list "-w" "\\n%{http_code}"))
+                       :output :stream :error-output nil)))
+         (loop for line = (read-line (uiop:process-info-output process) nil)
+               while line do (format out "~a~%" line))
+         (uiop:wait-process process))))))
 
 (defun parse-response-with-status (response)
   "Parse response to extract body and HTTP status code"
@@ -795,9 +847,22 @@
              (string-trim '(#\Space #\Tab #\Newline #\Return)
                          (subseq json value-start end)))))))))
 
+(defun safe-browser-url-p (url)
+  "True only for http(s)://HOST... with a non-empty host not starting with '-'
+   and no whitespace or control characters anywhere."
+  (and (stringp url)
+       (notany (lambda (c) (or (<= (char-code c) 32) (= (char-code c) 127))) url)
+       (let ((rest (cond ((and (> (length url) 8) (string-equal "https://" url :end2 8)) (subseq url 8))
+                         ((and (> (length url) 7) (string-equal "http://" url :end2 7)) (subseq url 7)))))
+         (and rest
+              (plusp (length rest))
+              (not (find (char rest 0) "-/?#@:"))))))
+
 (defun open-browser (url)
-  "Open URL in default browser"
-  (uiop:run-program (list "xdg-open" url) :ignore-error-status t))
+  "Open URL in default browser (argv list, no shell; http(s) URLs only)"
+  (if (safe-browser-url-p url)
+      (uiop:run-program (list "xdg-open" url) :ignore-error-status t)
+      (progn (format *error-output* "Error: Refusing to open unsafe URL~%") nil)))
 
 (defun json-int-field (json field)
   "Integer value of FIELD in JSON, or nil."
@@ -809,7 +874,7 @@
   (destructuring-bind (public-key secret-key) (get-api-keys)
     (when buy-credit-flag
       ;; --buy-credit: open our portal's buy credit page
-      (let ((url (format nil "~a/buy-credit?key=~a" *portal-base* public-key)))
+      (let ((url (format nil "~a/buy-credit?key=~a" *portal-base* (url-encode public-key))))
         (format t "Opening buy credit page in browser...~%")
         (format t "If browser doesn't open, visit: ~a~%" url)
         (finish-output)
@@ -882,7 +947,7 @@
         ((string= state "expired")
          (format t "~aExpired~a~%" *red* *reset*)
          (format t "Public Key: ~a~%" public-key)
-         (format t "~aTo buy credit: Visit ~a/buy-credit?key=~a~a~%" *yellow* *portal-base* public-key *reset*)
+         (format t "~aTo buy credit: Visit ~a/buy-credit?key=~a~a~%" *yellow* *portal-base* (url-encode public-key) *reset*)
          (finish-output)
          (uiop:quit 3))
         ((string= state "suspended")
@@ -1413,21 +1478,26 @@
              (url (logs-query (format nil "~a~a" *portal-base* path)
                               (list (cons "grep" grep-pattern) (cons "level" level) (cons "since" since))))
              (started (unix-now))
-             (proc (uiop:launch-program (logs-curl-args public-key secret-key path url t)
-                                        :output :stream :error-output nil :external-format :utf-8))
-             (in (uiop:process-info-output proc))
-             (code 0))
-        (loop for line = (read-line in nil) while line
-              do (cond
-                   ((and (>= (length line) 11) (string= "__UN_HTTP__" line :end2 11))
-                    (setf code (or (ignore-errors (parse-integer (string-trim '(#\Space #\Return) (subseq line 11)))) 0)))
-                   ((and (>= (length line) 6) (string= "data: " line :end2 6))
-                    (let* ((payload (subseq line 6)) (j (json-parse payload)) (l (json-get j "line")))
-                      (cond ((string= payload ":keepalive"))
-                            ((stringp l) (logs-print-line (json-get j "source") l) (setf last-recv (unix-now)))
-                            ((json-get j "event"))
-                            (t (logs-print-line nil payload) (setf last-recv (unix-now))))))))
-        (uiop:wait-process proc)
+             (code
+               ;; auth headers ride in a 0600 -K config file, never argv
+               (call-with-curl-config
+                (logs-curl-args public-key secret-key path url t)
+                (lambda (argv)
+                  (let* ((proc (uiop:launch-program argv :output :stream :error-output nil :external-format :utf-8))
+                         (in (uiop:process-info-output proc))
+                         (code 0))
+                    (loop for line = (read-line in nil) while line
+                          do (cond
+                               ((and (>= (length line) 11) (string= "__UN_HTTP__" line :end2 11))
+                                (setf code (or (ignore-errors (parse-integer (string-trim '(#\Space #\Return) (subseq line 11)))) 0)))
+                               ((and (>= (length line) 6) (string= "data: " line :end2 6))
+                                (let* ((payload (subseq line 6)) (j (json-parse payload)) (l (json-get j "line")))
+                                  (cond ((string= payload ":keepalive"))
+                                        ((stringp l) (logs-print-line (json-get j "source") l) (setf last-recv (unix-now)))
+                                        ((json-get j "event"))
+                                        (t (logs-print-line nil payload) (setf last-recv (unix-now))))))))
+                    (uiop:wait-process proc)
+                    code)))))
         (cond
           ((member code '(401 403))
            (format *error-output* "Error: HTTP ~a (auth failed)~%" code) (return 1))

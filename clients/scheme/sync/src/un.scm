@@ -161,6 +161,27 @@
           (catch #t (lambda () (delete-file tmp)) (lambda args #f))
           (set! tmp #f))))))
 
+(define (curl-config-quote value)
+  "VALUE as a double-quoted curl config string: CR/LF/NUL dropped, backslash and quote escaped."
+  (string-append
+   "\""
+   (apply string-append
+          (map (lambda (c)
+                 (cond ((memv c (list #\return #\newline (integer->char 0))) "")
+                       ((memv c (list #\\ #\")) (string #\\ c))
+                       (else (string c))))
+               (string->list value)))
+   "\""))
+
+(define (call-with-curl-config headers proc)
+  "Write HEADERS (\"Name: value\" strings) as curl config `header = \"...\"` lines
+   to a 0600 mkstemp file, call (PROC path), and always delete the file afterwards
+   (dynamic-wind). Auth / sudo headers reach curl via -K path, never argv."
+  (call-with-body-file
+   (apply string-append
+          (map (lambda (h) (string-append "header = " (curl-config-quote h) "\n")) headers))
+   proc))
+
 (define (home-dir)
   "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
   (let ((h (getenv "HOME")))
@@ -263,6 +284,12 @@
       (check-api-http-error (car hdr) (cdr hdr) output)
       output)))
 
+(define (run-curl-secure cmd headers . cleanup)
+  "run-curl-cmd with secret HEADERS handed to curl through a 0600 -K config file."
+  (call-with-curl-config headers
+    (lambda (cfg)
+      (apply run-curl-cmd (string-append cmd " -K " (sh-quote cfg)) cleanup))))
+
 (define (take-resp-retry-after hdr-file)
   "Read a curl -D dump, delete it, and return its final Retry-After value (or #f)."
   (let ((hdr (parse-curl-headers (catch #t (lambda () (read-file hdr-file)) (lambda args "")))))
@@ -276,11 +303,10 @@
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
          (output (call-with-body-file json-data
                    (lambda (tmp-file)
-                     (run-curl-cmd (string-append "curl -s -X POST " (sh-quote (string-append api-base endpoint))
+                     (run-curl-secure (string-append "curl -s -X POST " (sh-quote (string-append api-base endpoint))
                                                   " -H 'Content-Type: application/json' "
-                                                  (string-join auth-headers " ")
                                                   " --data-binary @" (sh-quote tmp-file))
-                                   tmp-file)))))
+                                   auth-headers tmp-file)))))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -300,9 +326,8 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "GET" endpoint ""))
-         (cmd (string-append "curl -s " (sh-quote (string-append api-base endpoint))
-                            " " (string-join auth-headers " ")))
-         (output (run-curl-cmd cmd)))
+         (cmd (string-append "curl -s " (sh-quote (string-append api-base endpoint))))
+         (output (run-curl-secure cmd auth-headers)))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -322,9 +347,8 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
-         (cmd (string-append "curl -s -X DELETE " (sh-quote (string-append api-base endpoint))
-                            " " (string-join auth-headers " ")))
-         (output (run-curl-cmd cmd)))
+         (cmd (string-append "curl -s -X DELETE " (sh-quote (string-append api-base endpoint))))
+         (output (run-curl-secure cmd auth-headers)))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -360,22 +384,22 @@
         (exit 1))
       ;; Retry the request with sudo headers
       (let* ((auth-headers (build-auth-headers public-key secret-key method endpoint (or body "")))
-             (sudo-otp-header (string-append "-H " (sh-quote (format #f "X-Sudo-OTP: ~a" otp))))
-             (sudo-challenge-header (string-append "-H " (sh-quote (format #f "X-Sudo-Challenge: ~a" (or challenge-id "")))))
+             ;; auth + sudo headers go through a 0600 curl -K config file, never argv
+             (secret-headers (append auth-headers
+                                     (list (format #f "X-Sudo-OTP: ~a" otp)
+                                           (format #f "X-Sudo-Challenge: ~a" (or challenge-id "")))))
              (method-flag (cond
                            ((equal? method "DELETE") "-X DELETE")
                            ((equal? method "POST") "-X POST")
                            (else (format #f "-X ~a" method))))
              (content-header (if body "-H 'Content-Type: application/json'" ""))
              (run (lambda (body-part . cleanup)
-                    (apply run-curl-cmd
+                    (apply run-curl-secure
                            (string-append "curl -s -w '\\n%{http_code}' " method-flag
                                           " " (sh-quote (string-append api-base endpoint))
-                                          " " (string-join auth-headers " ")
-                                          " " sudo-otp-header
-                                          " " sudo-challenge-header
                                           " " content-header
                                           " " body-part)
+                           secret-headers
                            cleanup)))
              (output (if body
                          (call-with-body-file body
@@ -398,9 +422,8 @@
          (public-key (car keys))
          (secret-key (cadr keys))
          (auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint ""))
-         (cmd (string-append "curl -s -w '\\n%{http_code}' -X DELETE " (sh-quote (string-append api-base endpoint))
-                            " " (string-join auth-headers " ")))
-         (output (run-curl-cmd cmd)))
+         (cmd (string-append "curl -s -w '\\n%{http_code}' -X DELETE " (sh-quote (string-append api-base endpoint))))
+         (output (run-curl-secure cmd auth-headers)))
     (let* ((parsed (parse-http-response-with-code output))
            (body (car parsed))
            (http-code (cdr parsed)))
@@ -423,11 +446,10 @@
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data))
          (output (call-with-body-file json-data
                    (lambda (tmp-file)
-                     (run-curl-cmd (string-append "curl -s -w '\\n%{http_code}' -X POST " (sh-quote (string-append api-base endpoint))
+                     (run-curl-secure (string-append "curl -s -w '\\n%{http_code}' -X POST " (sh-quote (string-append api-base endpoint))
                                                   " -H 'Content-Type: application/json' "
-                                                  (string-join auth-headers " ")
                                                   " --data-binary @" (sh-quote tmp-file))
-                                   tmp-file)))))
+                                   auth-headers tmp-file)))))
     (let* ((parsed (parse-http-response-with-code output))
            (body (car parsed))
            (http-code (cdr parsed)))
@@ -449,11 +471,10 @@
          (auth-headers (build-auth-headers public-key secret-key "PATCH" endpoint json-data))
          (output (call-with-body-file json-data
                    (lambda (tmp-file)
-                     (run-curl-cmd (string-append "curl -s -X PATCH " (sh-quote (string-append api-base endpoint))
+                     (run-curl-secure (string-append "curl -s -X PATCH " (sh-quote (string-append api-base endpoint))
                                                   " -H 'Content-Type: application/json' "
-                                                  (string-join auth-headers " ")
                                                   " --data-binary @" (sh-quote tmp-file))
-                                   tmp-file)))))
+                                   auth-headers tmp-file)))))
     ;; Check for clock drift errors
     (when (and (string-contains output "timestamp")
                (or (string-contains output "401")
@@ -476,11 +497,10 @@
          (auth-headers (build-auth-headers public-key secret-key "PUT" endpoint content))
          (output (call-with-body-file content
                    (lambda (tmp-file)
-                     (run-curl-cmd (string-append "curl -s -X PUT " (sh-quote (string-append api-base endpoint))
+                     (run-curl-secure (string-append "curl -s -X PUT " (sh-quote (string-append api-base endpoint))
                                                   " -H 'Content-Type: text/plain' "
-                                                  (string-join auth-headers " ")
                                                   " --data-binary @" (sh-quote tmp-file))
-                                   tmp-file)))))
+                                   auth-headers tmp-file)))))
     output))
 
 (define (build-env-content env-vars env-file)
@@ -670,11 +690,11 @@
   (if secret-key
       (let* ((timestamp (number->string (quotient (current-time) 1)))
              (signature (make-signature secret-key timestamp method path body)))
-        ;; sh-quoted: callers join these into a shell command line
-        (list "-H" (sh-quote (format #f "Authorization: Bearer ~a" public-key))
-              "-H" (sh-quote (format #f "X-Timestamp: ~a" timestamp))
-              "-H" (sh-quote (format #f "X-Signature: ~a" signature))))
-      (list "-H" (sh-quote (format #f "Authorization: Bearer ~a" public-key)))))
+        ;; raw "Name: value" lines: callers pass them via a curl -K config file, never argv
+        (list (format #f "Authorization: Bearer ~a" public-key)
+              (format #f "X-Timestamp: ~a" timestamp)
+              (format #f "X-Signature: ~a" signature)))
+      (list (format #f "Authorization: Bearer ~a" public-key))))
 
 (define (json-extract-string json key)
   "Extract string value for key from JSON (simple parser)"
@@ -689,10 +709,25 @@
   "Check if JSON contains a field"
   (string-contains json (format #f "\"~a\"" field)))
 
+(define (safe-browser-url? url)
+  "True only for http(s)://HOST... with a non-empty host not starting with '-'
+   and no whitespace or control characters anywhere."
+  (and (string? url)
+       (not (string-any (lambda (c) (let ((n (char->integer c))) (or (<= n 32) (= n 127)))) url))
+       (let ((rest (cond ((string-prefix-ci? "https://" url) (substring url 8))
+                         ((string-prefix-ci? "http://" url) (substring url 7))
+                         (else #f))))
+         (and rest
+              (> (string-length rest) 0)
+              (not (memv (string-ref rest 0) (string->list "-/?#@:")))))))
+
 (define (open-browser url)
-  "Open URL in browser using xdg-open"
-  (let ((cmd (format #f "xdg-open ~a 2>/dev/null &" (sh-quote url))))
-    (system cmd)))
+  "Open URL in browser using xdg-open (argv via system*, no shell; http(s) only)"
+  (if (safe-browser-url? url)
+      (system* "xdg-open" url)
+      (begin
+        (display "Error: Refusing to open unsafe URL\n" (current-error-port))
+        #f)))
 
 (define (json-extract-array json key)
   "Extract array values for key from JSON (simple parser)"
@@ -806,7 +841,7 @@
          (secret-key (cadr keys)))
     (if buy-credit
         ;; --buy-credit: open our portal's buy credit page
-        (let ((url (format #f "~a/buy-credit?key=~a" portal-base public-key)))
+        (let ((url (format #f "~a/buy-credit?key=~a" portal-base (url-encode public-key))))
           (format #t "Opening buy credit page in browser...\n")
           (format #t "If browser doesn't open, visit: ~a\n" url)
           (force-output)
@@ -869,7 +904,7 @@
            ((string=? state "expired")
             (format #t "~aExpired~a\n" red reset)
             (format #t "Public Key: ~a\n" public-key)
-            (format #t "~aTo buy credit: Visit ~a/buy-credit?key=~a~a\n" yellow portal-base public-key reset)
+            (format #t "~aTo buy credit: Visit ~a/buy-credit?key=~a~a\n" yellow portal-base (url-encode public-key) reset)
             (exit 3))
            ((string=? state "suspended")
             (format #t "~aSuspended~a\n" red reset)
@@ -1284,12 +1319,12 @@
         (write-private-file (log-cursor-path) (format #f "~a\n" (current-time)))))
     (lambda args #f)))
 
-(define (logs-curl-args public-key secret-key path url stream?)
-  ;; argv for curl (no shell); the secret only signs, it never reaches argv
-  (append (list "curl" "-s" "-A" "un-cli/2.0")
+(define (logs-curl-args cfg url stream?)
+  ;; argv for curl (no shell); auth headers live in the 0600 -K config file CFG
+  (append (list "curl" "-s" "-A" "un-cli/2.0" "--connect-timeout" "30")
           (if stream? (list "-N" "--http1.1" "-H" "Accept: text/event-stream") (list "--max-time" "120"))
           (list "-w" "\n__UN_HTTP__%{http_code}\n")
-          (map (lambda (h) (string-trim-both h #\')) (build-auth-headers public-key secret-key "GET" path ""))
+          (list "-K" cfg)
           (list url)))
 
 (define (logs-print-line source line)
@@ -1309,11 +1344,16 @@
                           (list (cons "lines" (number->string lines)) (cons "since" since)
                                 (cons "grep" grep-pattern) (cons "level" level))))
          (resp-hdr-file (make-private-temp-path "hdr"))
-         (port (apply open-pipe* OPEN_READ
-                      (append (logs-curl-args public-key secret-key path url #f)
-                              (list "-D" resp-hdr-file))))
-         (out (read-file-port port))
-         (st (close-pipe port))
+         (out+st (call-with-curl-config
+                  (build-auth-headers public-key secret-key "GET" path "")
+                  (lambda (cfg)
+                    (let* ((port (apply open-pipe* OPEN_READ
+                                        (append (logs-curl-args cfg url #f)
+                                                (list "-D" resp-hdr-file))))
+                           (out (read-file-port port)))
+                      (cons out (close-pipe port))))))
+         (out (car out+st))
+         (st (cdr out+st))
          (retry (take-resp-retry-after resp-hdr-file))
          (mark (string-contains out "\n__UN_HTTP__"))
          (body (if mark (substring out 0 mark) out))
@@ -1350,31 +1390,35 @@
                               (list (cons "grep" grep-pattern) (cons "level" level) (cons "since" since))))
              (started (current-time))
              (resp-hdr-file (make-private-temp-path "hdr"))
-             (port (apply open-pipe* OPEN_READ
-                          (append (logs-curl-args public-key secret-key path url #t)
-                                  (list "-D" resp-hdr-file))))
              (code 0)
              (seen-data? #f)
              (err-lines '()))
-        (let read-loop ()
-          (let ((line (read-line port)))
-            (unless (eof-object? line)
-              (cond
-                ((string-prefix? "__UN_HTTP__" line)
-                 (set! code (or (string->number (string-trim-both (substring line 11))) 0)))
-                ;; an error response (402 / 429) is a plain JSON body, no SSE data
-                ((and (not seen-data?) (< (length err-lines) 200)
-                      (not (string-prefix? "data: " line)))
-                 (set! err-lines (cons line err-lines)))
-                ((string-prefix? "data: " line)
-                 (set! seen-data? #t)
-                 (let* ((payload (substring line 6)) (j (json-parse payload)) (l (json-get j "line")))
-                   (cond ((string=? payload ":keepalive") #f)
-                         ((string? l) (logs-print-line (json-get j "source") l) (set! last-recv (current-time)))
-                         ((json-get j "event") #f)
-                         (else (logs-print-line #f payload) (set! last-recv (current-time)))))))
-              (read-loop))))
-        (close-pipe port)
+        ;; auth headers ride in a 0600 -K config file (deleted on exit / throw), never argv
+        (call-with-curl-config
+         (build-auth-headers public-key secret-key "GET" path "")
+         (lambda (cfg)
+           (let ((port (apply open-pipe* OPEN_READ
+                              (append (logs-curl-args cfg url #t)
+                                      (list "-D" resp-hdr-file)))))
+             (let read-loop ()
+               (let ((line (read-line port)))
+                 (unless (eof-object? line)
+                   (cond
+                     ((string-prefix? "__UN_HTTP__" line)
+                      (set! code (or (string->number (string-trim-both (substring line 11))) 0)))
+                     ;; an error response (402 / 429) is a plain JSON body, no SSE data
+                     ((and (not seen-data?) (< (length err-lines) 200)
+                           (not (string-prefix? "data: " line)))
+                      (set! err-lines (cons line err-lines)))
+                     ((string-prefix? "data: " line)
+                      (set! seen-data? #t)
+                      (let* ((payload (substring line 6)) (j (json-parse payload)) (l (json-get j "line")))
+                        (cond ((string=? payload ":keepalive") #f)
+                              ((string? l) (logs-print-line (json-get j "source") l) (set! last-recv (current-time)))
+                              ((json-get j "event") #f)
+                              (else (logs-print-line #f payload) (set! last-recv (current-time)))))))
+                   (read-loop))))
+             (close-pipe port))))
         (check-api-http-error code (take-resp-retry-after resp-hdr-file)
                               (string-join (reverse err-lines) "\n"))
         (cond

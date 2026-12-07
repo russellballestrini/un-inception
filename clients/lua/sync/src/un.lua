@@ -1186,6 +1186,12 @@ function Un.snapshot_clone(snapshot_id, opts)
     return Un.api_request("POST", "/snapshots/" .. snapshot_id .. "/clone", body, opts)
 end
 
+-- Percent-encode every byte outside [A-Za-z0-9._~-] (path segments, query
+-- values and the buy-credit key).
+local function pct_encode(s)
+    return (tostring(s):gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end))
+end
+
 -- ============================================================================
 -- Image Functions (13)
 -- ============================================================================
@@ -1193,7 +1199,7 @@ end
 function Un.image_list(opts)
     opts = opts or {}
     local endpoint = "/images"
-    if opts.filter then endpoint = endpoint .. "?filter=" .. opts.filter end
+    if opts.filter ~= nil and opts.filter ~= "" then endpoint = endpoint .. "/" .. pct_encode(opts.filter) end
     return Un.api_request("GET", endpoint, nil, opts)
 end
 
@@ -1229,15 +1235,15 @@ function Un.image_set_visibility(image_id, visibility, opts)
 end
 
 function Un.image_grant_access(image_id, trusted_api_key, opts)
-    return Un.api_request("POST", "/images/" .. image_id .. "/access", { api_key = trusted_api_key }, opts)
+    return Un.api_request("POST", "/images/" .. image_id .. "/grant", { trusted_api_key = trusted_api_key }, opts)
 end
 
 function Un.image_revoke_access(image_id, trusted_api_key, opts)
-    return Un.api_request("DELETE", "/images/" .. image_id .. "/access/" .. trusted_api_key, nil, opts)
+    return Un.api_request("POST", "/images/" .. image_id .. "/revoke", { trusted_api_key = trusted_api_key }, opts)
 end
 
 function Un.image_list_trusted(image_id, opts)
-    return Un.api_request("GET", "/images/" .. image_id .. "/access", nil, opts)
+    return Un.api_request("GET", "/images/" .. image_id .. "/trusted", nil, opts)
 end
 
 function Un.image_transfer(image_id, to_api_key, opts)
@@ -1265,10 +1271,6 @@ end
 -- ============================================================================
 -- PaaS Logs Functions (2) — portal: GET {PORTAL}/logs/{source}[/stream]
 -- ============================================================================
-
-local function pct_encode(s)
-    return (tostring(s):gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end))
-end
 
 local function logs_query(pairs_list)
     local parts = {}
@@ -1901,9 +1903,18 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local pk = Un.get_credentials({})
         if buyCredit then
             -- --buy-credit: open our portal's buy credit page
-            local url = Un.PORTAL_BASE .. "/buy-credit?key=" .. pk
+            local url = Un.PORTAL_BASE .. "/buy-credit?key=" .. pct_encode(pk or "")
             print("Opening buy credit page in browser...")
             print("If browser doesn't open, visit: " .. url)
+            -- Only plain http(s) URLs with a non-empty host that does not
+            -- start with '-' and no whitespace / control characters reach an
+            -- opener; os.execute is our only launcher, so our url is also
+            -- passed as one single-quoted /bin/sh word.
+            local host = url:match("^[Hh][Tt][Tt][Pp][Ss]?://([^/?#]*)")
+            if not host or host == "" or host:sub(1, 1) == "-" or url:find("[%s%c\127]") then
+                io.stderr:write(RED .. "Error: refusing to open unexpected URL" .. RESET .. "\n")
+                os.exit(1)
+            end
             os.execute("xdg-open " .. shell_quote(url) .. " >/dev/null 2>&1 || open " .. shell_quote(url) .. " >/dev/null 2>&1")
             os.exit(0)
         end
@@ -1935,7 +1946,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         if state == "expired" then
             print(RED .. "Expired" .. RESET)
             print("Public Key: " .. pk)
-            print(YELLOW .. "To buy credit: Visit " .. Un.PORTAL_BASE .. "/buy-credit?key=" .. pk .. RESET)
+            print(YELLOW .. "To buy credit: Visit " .. Un.PORTAL_BASE .. "/buy-credit?key=" .. pct_encode(pk or "") .. RESET)
             os.exit(3)
         elseif state == "suspended" then
             print(RED .. "Suspended" .. RESET)

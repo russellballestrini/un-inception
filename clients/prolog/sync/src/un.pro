@@ -278,7 +278,10 @@ rotate_key(Args) :-
 % bash prelude defining hmac KEY MSG -> hex HMAC-SHA256 (RFC 2104), built from
 % plain SHA-256 over stdin with bash builtins: our secret never reaches an argv
 % (openssl -hmac would put it there) and never touches a file.
-% It also wraps curl: on HTTP 402 / credit-403 / 429 our API message, the top-up link
+% It also wraps curl: every -H header (Authorization, X-Timestamp, X-Signature,
+% X-Sudo-OTP, X-Sudo-Challenge, ...) is moved off curl's argv into a curl config
+% read from a pipe (-K -, CR/LF/control chars stripped, \ and " escaped), and
+% every call gets --connect-timeout 30 --max-time 120. On HTTP 402 / credit-403 / 429 our API message, the top-up link
 % (buy_credit_url / fund.card_url / topup_url) and Retry-After / retry_after_s /
 % retry_after
 % go to stderr and the script exits 1 (USR1 to the script shell, so
@@ -301,8 +304,16 @@ hmac_prelude(Prelude) :-
     '  ra=$(awk \'{sub(/\\r$/,"")} tolower($1)=="retry-after:"{v=$2} END{print v}\' "$3");',
     '  case $ra in \'\'|*[!0-9]*) ra=$(jq -r \'.retry_after_s // .retry_after | numbers | ceil\' "$2" 2>/dev/null);; esac; echo "Error: ${msg:-HTTP $1}" >&2;',
     '  [ -n "$url" ] && echo "Top up credit: $url" >&2; [ "$1" = 429 ] && [ -n "$ra" ] && echo "Retry after ${ra}s" >&2; return 0; }',
-    'curl() { local h b f a p= rc st; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -D "$h" "$@" >"$b"; rc=$?;',
-    '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); f=$b; for a in "$@"; do [ "$p" = -o ] && f=$a; p=$a; done;',
+    'un_hcfg() { local v; for v in "$@"; do v=${v//[[:cntrl:]]/}; v=${v//\\\\/\\\\\\\\}; v=${v//\\"/\\\\\\"}; printf \'header = "%s"\\n\' "$v"; done; }',
+    'curl() { local h b f a p= rc st; local -a av=() hv=()',
+    '  while [ $# -gt 0 ]; do case $1 in',
+    '    -H|--header) hv+=("${2-}"); shift; [ $# -gt 0 ] && shift ;;',
+    '    -d|--data|--data-binary|-X|-o|-w|-D) av+=("$1"); shift; [ $# -gt 0 ] && { av+=("$1"); shift; } ;;',
+    '    *) av+=("$1"); shift ;;',
+    '  esac; done',
+    '  h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }',
+    '  command curl --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -K - -D "$h" "${av[@]}" >"$b" < <(un_hcfg "${hv[@]}"); rc=$?;',
+    '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); f=$b; for a in "${av[@]}"; do [ "$p" = -o ] && f=$a; p=$a; done;',
     '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
     '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
     ], '\n', Prelude).
@@ -629,19 +640,114 @@ service_create(Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles) :
 % Key validate: POST /keys/validate (empty body, signed), display per
 % CLI_SPEC.md "un key output". Public key and secret reach bash via env only.
 % key --buy-credit: open our portal's buy credit page
-% (ticket #155); the portal base honors UNSANDBOX_PORTAL_URL.
+% (ticket #155); the portal base honors UNSANDBOX_PORTAL_URL. Our public key
+% is percent-encoded, our url must pass safe_browser_url/1, and our opener
+% runs with our url as its only argv entry (no shell).
 validate_key(true) :-
     get_public_key(PublicKey),
-    setenv('UN_PK', PublicKey),
-    atomic_list_concat([
-    'PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while [ "${PB%/}" != "$PB" ]; do PB=${PB%/}; done',
-    'U="$PB/buy-credit?key=$UN_PK"; echo "Opening buy credit page in browser..."; echo "If browser doesn''t open, visit: $U"',
-    '(xdg-open "$U" || open "$U") >/dev/null 2>&1; exit 0'
-    ], '\n', Script),
-    process_create(path(bash), ['-c', Script],
-                   [stdin(std), stdout(std), stderr(std), process(Pid)]),
-    process_wait(Pid, _),
-    halt(0).
+    portal_base(PortalBase),
+    url_pct_encode(PublicKey, EncodedKey),
+    atomic_list_concat([PortalBase, '/buy-credit?key=', EncodedKey], Url),
+    format('Opening buy credit page in browser...~n'),
+    format('If browser doesn\'t open, visit: ~w~n', [Url]),
+    (   safe_browser_url(Url)
+    ->  open_browser(Url),
+        halt(0)
+    ;   write(user_error, '\x1b[31mError: refusing to open unexpected URL\x1b[0m\n'),
+        halt(1)
+    ).
+
+% UNSANDBOX_PORTAL_URL (unset or empty -> https://unsandbox.com), trailing
+% slashes removed.
+portal_base(Base) :-
+    (   getenv('UNSANDBOX_PORTAL_URL', Env), Env \== ''
+    ->  true
+    ;   Env = 'https://unsandbox.com'
+    ),
+    atom_codes(Env, Codes0),
+    reverse(Codes0, Rev0),
+    strip_slashes(Rev0, Rev),
+    reverse(Rev, Codes),
+    atom_codes(Base, Codes).
+
+strip_slashes([47|Cs], Out) :- !, strip_slashes(Cs, Out).  % '/'
+strip_slashes(Cs, Cs).
+
+% Percent-encode every UTF-8 byte outside [A-Za-z0-9._~-] as %XX.
+url_pct_encode(Value, Encoded) :-
+    format(atom(Atom), '~w', [Value]),
+    atom_codes(Atom, Codes),
+    pct_codes(Codes, Out),
+    atom_codes(Encoded, Out).
+
+pct_codes([], []).
+pct_codes([C|Cs], Out) :-
+    utf8_bytes(C, Bytes),
+    pct_bytes(Bytes, Out, Rest),
+    pct_codes(Cs, Rest).
+
+pct_bytes([], Rest, Rest).
+pct_bytes([B|Bs], [B|Out], Rest) :-
+    url_unreserved(B), !,
+    pct_bytes(Bs, Out, Rest).
+pct_bytes([B|Bs], [37, H, L|Out], Rest) :-  % '%'
+    Hi is B >> 4, Lo is B /\ 15,
+    hex_upper(Hi, H), hex_upper(Lo, L),
+    pct_bytes(Bs, Out, Rest).
+
+url_unreserved(B) :- B >= 0'a, B =< 0'z, !.
+url_unreserved(B) :- B >= 0'A, B =< 0'Z, !.
+url_unreserved(B) :- B >= 0'0, B =< 0'9, !.
+url_unreserved(B) :- memberchk(B, [45, 46, 95, 126]).  % - . _ ~
+
+hex_upper(D, C) :- D < 10, !, C is 0'0 + D.
+hex_upper(D, C) :- C is 0'A + D - 10.
+
+utf8_bytes(C, [C]) :- C < 0x80, !.
+utf8_bytes(C, [B1, B2]) :- C < 0x800, !,
+    B1 is 0xC0 \/ (C >> 6), B2 is 0x80 \/ (C /\ 0x3F).
+utf8_bytes(C, [B1, B2, B3]) :- C < 0x10000, !,
+    B1 is 0xE0 \/ (C >> 12), B2 is 0x80 \/ ((C >> 6) /\ 0x3F),
+    B3 is 0x80 \/ (C /\ 0x3F).
+utf8_bytes(C, [B1, B2, B3, B4]) :-
+    B1 is 0xF0 \/ (C >> 18), B2 is 0x80 \/ ((C >> 12) /\ 0x3F),
+    B3 is 0x80 \/ ((C >> 6) /\ 0x3F), B4 is 0x80 \/ (C /\ 0x3F).
+
+% Only plain http(s) URLs (scheme case-insensitive) with a non-empty host that
+% does not start with '-' and no whitespace / control characters (< 0x20,
+% 0x7f) may reach a browser opener.
+safe_browser_url(Url) :-
+    atom_codes(Url, Codes),
+    \+ ( member(C, Codes), ( C =< 0x20 ; C =:= 0x7f ; code_type(C, space) ) ),
+    downcase_atom(Url, Lower),
+    atom_codes(Lower, LowerCodes),
+    (   atom_codes('https://', Prefix), append(Prefix, Rest, LowerCodes)
+    ->  true
+    ;   atom_codes('http://', Prefix), append(Prefix, Rest, LowerCodes)
+    ),
+    url_host(Rest, Host),
+    Host = [First|_],
+    First =\= 45.  % '-'
+
+url_host([], []).
+url_host([C|_], []) :- memberchk(C, [47, 63, 35]), !.  % / ? #
+url_host([C|Cs], [C|Hs]) :- url_host(Cs, Hs).
+
+% xdg-open, falling back to open (macOS); our url is one argv entry and
+% never passes through a shell. Opener failures are not fatal: our url was
+% already printed.
+open_browser(Url) :-
+    (   catch(run_opener('xdg-open', Url), _, fail)
+    ->  true
+    ;   catch(run_opener(open, Url), _, fail)
+    ->  true
+    ;   true
+    ).
+
+run_opener(Exe, Url) :-
+    process_create(path(Exe), [Url],
+                   [stdin(null), stdout(null), stderr(null), process(Pid)]),
+    process_wait(Pid, exit(0)).
 validate_key(false) :-
     get_public_key(PublicKey),
     get_secret_key(SecretKey),
@@ -1319,7 +1425,7 @@ paas_logs_script(Script) :-
     '  esac; }',
     'fmt() { jq -r \'if type == "object" then (if .source != null then ((.source | tostring) as $s | $s + ((" " * (12 - ($s | length))) // "") + " " + (.line // "" | tostring)) else (.line // "" | tostring) end) elif type == "string" then . else tostring end\'; }',
     'pg() { local p=$1 q=$2 o=$3 h=$4 ts sig; shift 4; ts=$(date +%s); sig=$(un_sign "$ts:GET:$p:")',
-    '  command curl -s --connect-timeout 30 "$@" -D "$h" -o "$o" "$PB$p${q:+?$q}" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $ts" -H "X-Signature: $sig"; }',
+    '  command curl -s --connect-timeout 30 "$@" -D "$h" -o "$o" -K - "$PB$p${q:+?$q}" < <(un_hcfg "Authorization: Bearer $UN_PK" "X-Timestamp: $ts" "X-Signature: $sig"); }',
     'TD=$(umask 077; mktemp -d) || exit 1; trap \'rm -rf "$TD"\' EXIT',
     'if [ "$UN_FOLLOW" != 1 ]; then',
     '  Q=; qa lines "$UN_LINES"; qa since "$UN_SINCE"; qa grep "$UN_GREP"; qa level "$UN_LEVEL"',

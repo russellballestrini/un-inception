@@ -266,6 +266,49 @@ _retry_after_from() {
     grep -i '^retry-after:' "$1" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r' || true
 }
 
+# One curl -K config line: header = "Name: value". CR / LF are dropped (bash
+# strings cannot hold NUL) so no extra header or config line can be injected,
+# and \ and " are backslash-escaped for curl's quoted-string syntax.
+_curl_cfg_header() {
+    local v="$2" bs='\' dq='"'
+    v="${v//$'\r'/}"
+    v="${v//$'\n'/}"
+    v="${v//"$bs"/"$bs$bs"}"
+    v="${v//"$dq"/"$bs$dq"}"
+    printf 'header = "%s: %s"\n' "$1" "$v"
+}
+
+# curl -K config carrying our auth headers: Authorization, X-Timestamp and
+# X-Signature (when signed) and X-Sudo-OTP / X-Sudo-Challenge (when an OTP is
+# given). Usage: _auth_cfg PK TIMESTAMP SIGNATURE [OTP [CHALLENGE]].
+# Feeding this to curl -K keeps keys, signatures and OTPs off argv (ps).
+_auth_cfg() {
+    _curl_cfg_header "Authorization" "Bearer $1"
+    if [ -n "${3:-}" ]; then
+        _curl_cfg_header "X-Timestamp" "$2"
+        _curl_cfg_header "X-Signature" "$3"
+    fi
+    if [ -n "${4:-}" ]; then
+        _curl_cfg_header "X-Sudo-OTP" "$4"
+        if [ -n "${5:-}" ]; then
+            _curl_cfg_header "X-Sudo-Challenge" "$5"
+        fi
+    fi
+}
+
+# Same as _auth_cfg but written to a fresh private 0600 mktemp file whose path
+# is printed; for curl calls whose stdin already carries the request body.
+# Callers rm -f the file as soon as curl returns.
+_auth_cfg_file() {
+    local f
+    f=$(umask 077 && mktemp "${TMPDIR:-/tmp}/un_sh_cfg.XXXXXXXX") || return 1
+    if ! _auth_cfg "$@" > "$f"; then
+        rm -f "$f"
+        return 1
+    fi
+    printf '%s' "$f"
+}
+
 api_request() {
     local method="$1"
     local endpoint="$2"
@@ -287,13 +330,14 @@ api_request() {
         signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
     fi
 
-    local curl_args=(-s --max-time "${UN_CURL_TIMEOUT:-120}" -X "$method" "$API_BASE$endpoint"
-        -H "Authorization: Bearer $pk"
-        -H "Content-Type: $content_type")
+    # Authorization / X-Timestamp / X-Signature go via a 0600 curl -K file
+    # (stdin carries the body), never argv.
+    local cfg_file
+    cfg_file=$(_auth_cfg_file "$pk" "$timestamp" "$signature") || return 1
 
-    if [ -n "$signature" ]; then
-        curl_args+=(-H "X-Timestamp: $timestamp" -H "X-Signature: $signature")
-    fi
+    local curl_args=(-s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -X "$method" "$API_BASE$endpoint"
+        -K "$cfg_file"
+        -H "Content-Type: $content_type")
 
     # extra_headers: newline-delimited "Name: value" lines. Each line becomes
     # one literal -H argument; nothing is ever passed through eval, so header
@@ -317,8 +361,9 @@ api_request() {
 
     # Capture status + headers so 402 / 403 / 429 can be reported clearly
     local hdr_file result rc=0
-    hdr_file=$(mktemp) || return 1
+    hdr_file=$(mktemp) || { rm -f "$cfg_file"; return 1; }
     result=$(printf '%s' "$body_str" | curl "${curl_args[@]}" -D "$hdr_file" -w '\n%{http_code}') || rc=$?
+    rm -f "$cfg_file"
     if [ "$rc" -ne 0 ]; then
         rm -f "$hdr_file"
         return "$rc"
@@ -358,13 +403,15 @@ api_request_with_sudo() {
 
     # Capture headers so 402 / 429 report Retry-After
     local result hdr_file retry_hdr rc=0
+    local cfg_file
     hdr_file=$(mktemp) || return 1
-    # Body via stdin (builtin printf), never argv
-    result=$(printf '%s' "$body_str" | curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
-        -H "Authorization: Bearer $pk" \
+    # Body via stdin (builtin printf), auth headers via a 0600 -K file; never argv
+    cfg_file=$(_auth_cfg_file "$pk" "$timestamp" "$signature") || { rm -f "$hdr_file"; return 1; }
+    result=$(printf '%s' "$body_str" | curl -s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+        -K "$cfg_file" \
         -H "Content-Type: application/json" \
-        ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
         ${body_str:+--data-binary @-}) || rc=$?
+    rm -f "$cfg_file"
     if [ "$rc" -ne 0 ]; then
         rm -f "$hdr_file"
         return "$rc"
@@ -379,10 +426,19 @@ api_request_with_sudo() {
     if [ "$http_code" = "428" ]; then
         local challenge_id
         challenge_id=$(echo "$response_body" | jq -r '.challenge_id // empty' 2>/dev/null || true)
+        # Server-issued challenge ids must be a plain token
+        if [ -n "$challenge_id" ] && ! [[ "$challenge_id" =~ ^[A-Za-z0-9_.:-]{1,256}$ ]]; then
+            rm -f "$hdr_file"
+            set_error "Server returned an invalid challenge_id"
+            return 1
+        fi
 
         echo -e "${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}" >&2
         echo -n "Enter OTP: " >&2
-        read -r otp
+        local otp=""
+        read -r otp || true
+        # Drop whitespace / control characters (CR, LF, ...)
+        otp="${otp//[[:space:][:cntrl:]]/}"
 
         if [ -z "$otp" ]; then
             rm -f "$hdr_file"
@@ -396,13 +452,13 @@ api_request_with_sudo() {
             signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
         fi
 
-        result=$(printf '%s' "$body_str" | curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
-            -H "Authorization: Bearer $pk" \
+        # OTP and challenge id travel only in the 0600 -K file, never argv
+        cfg_file=$(_auth_cfg_file "$pk" "$timestamp" "$signature" "$otp" "$challenge_id") || { rm -f "$hdr_file"; return 1; }
+        result=$(printf '%s' "$body_str" | curl -s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+            -K "$cfg_file" \
             -H "Content-Type: application/json" \
-            ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
-            -H "X-Sudo-OTP: $otp" \
-            ${challenge_id:+-H "X-Sudo-Challenge: $challenge_id"} \
             ${body_str:+--data-binary @-}) || rc=$?
+        rm -f "$cfg_file"
         if [ "$rc" -ne 0 ]; then
             rm -f "$hdr_file"
             return "$rc"
@@ -807,8 +863,11 @@ snapshot_clone() {
 
 image_list() {
     local filter="${1:-}"
+    # GET /images/{filter}, or /images when no filter is given
     local endpoint="/images"
-    [ -n "$filter" ] && endpoint="$endpoint?filter=$filter"
+    if [ -n "$filter" ]; then
+        endpoint="/images/$filter"
+    fi
     api_request "GET" "$endpoint" ""
 }
 
@@ -847,19 +906,25 @@ image_unlock() {
 image_set_visibility() {
     local image_id="$1"
     local visibility="$2"
-    api_request "POST" "/images/$image_id/visibility" "{\"visibility\":\"$visibility\"}"
+    local body
+    body=$(jq -n --arg v "$visibility" '{visibility: $v}') || return 1
+    api_request "POST" "/images/$image_id/visibility" "$body"
 }
 
 image_grant_access() {
     local image_id="$1"
     local trusted_key="$2"
-    api_request "POST" "/images/$image_id/grant" "{\"trusted_api_key\":\"$trusted_key\"}"
+    local body
+    body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
+    api_request "POST" "/images/$image_id/grant" "$body"
 }
 
 image_revoke_access() {
     local image_id="$1"
     local trusted_key="$2"
-    api_request "POST" "/images/$image_id/revoke" "{\"trusted_api_key\":\"$trusted_key\"}"
+    local body
+    body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
+    api_request "POST" "/images/$image_id/revoke" "$body"
 }
 
 image_list_trusted() {
@@ -870,7 +935,9 @@ image_list_trusted() {
 image_transfer() {
     local image_id="$1"
     local to_key="$2"
-    api_request "POST" "/images/$image_id/transfer" "{\"to_api_key\":\"$to_key\"}"
+    local body
+    body=$(jq -n --arg k "$to_key" '{to_api_key: $k}') || return 1
+    api_request "POST" "/images/$image_id/transfer" "$body"
 }
 
 image_spawn() {
@@ -878,20 +945,15 @@ image_spawn() {
     local name="${2:-}"
     local ports="${3:-}"
 
-    local body="{}"
-    if [ -n "$name" ] || [ -n "$ports" ]; then
-        body="{"
-        local first=1
-        if [ -n "$name" ]; then
-            body="$body\"name\":\"$name\""
-            first=0
-        fi
-        if [ -n "$ports" ]; then
-            [ "$first" -eq 0 ] && body="$body,"
-            body="$body\"ports\":[$ports]"
-        fi
-        body="$body}"
-    fi
+    # Ports must be a comma-separated list of integers; jq fails otherwise.
+    local body
+    body=$(jq -n --arg name "$name" --arg ports "$ports" '
+        {}
+        + (if $name != "" then {name: $name} else {} end)
+        + (if $ports != "" then
+              {ports: ($ports | split(",") | map(gsub("\\s"; "") | select(. != "")
+                       | if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end))}
+           else {} end)') || { set_error "Invalid --ports: $ports"; return 1; }
 
     api_request "POST" "/images/$image_id/spawn" "$body"
 }
@@ -900,10 +962,8 @@ image_clone() {
     local image_id="$1"
     local name="${2:-}"
 
-    local body="{}"
-    if [ -n "$name" ]; then
-        body="{\"name\":\"$name\"}"
-    fi
+    local body
+    body=$(jq -n --arg name "$name" 'if $name != "" then {name: $name} else {} end') || return 1
 
     api_request "POST" "/images/$image_id/clone" "$body"
 }
@@ -941,9 +1001,9 @@ _portal_get() {
     timestamp=$(date +%s)
     [ -n "$sk" ] && signature=$(hmac_sign "$sk" "$timestamp:GET:$path:")
     local url="$PORTAL_BASE$path${query:+?$query}"
+    # Auth headers via curl -K on stdin, never argv
     curl -s "$@" -D "$hdr" -o "$out" -X GET "$url" \
-        -H "Authorization: Bearer $pk" \
-        ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"}
+        -K - <<< "$(_auth_cfg "$pk" "$timestamp" "$signature")"
 }
 
 _http_status() {
@@ -1003,7 +1063,7 @@ logs_fetch() {
     _logs_q query lines "$lines"; _logs_q query since "$since"
     _logs_q query grep "$grep_pattern"; _logs_q query level "$level"
     tmp=$(umask 077; mktemp -d) || return 1
-    _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr" --max-time "${UN_CURL_TIMEOUT:-120}" || { rm -rf "$tmp"; return 1; }
+    _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr" --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" || { rm -rf "$tmp"; return 1; }
     code=$(_http_status "$tmp/hdr")
     if [ "$code" != 200 ]; then
         set_error "HTTP $code $(jq -r '.error // empty' "$tmp/body" 2>/dev/null)"
@@ -1201,7 +1261,7 @@ cmd_paas_logs() {
     _logs_q query lines "$lines"; _logs_q query since "$since"
     _logs_q query grep "$grep_pattern"; _logs_q query level "$level"
     tmp=$(umask 077; mktemp -d) || return 1
-    if ! _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr"; then
+    if ! _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr" --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}"; then
         echo "Error: Network error fetching logs" >&2
         rm -rf "$tmp"; return 1
     fi
@@ -1253,15 +1313,15 @@ validate_keys() {
         signature=$(hmac_sign "$sk" "$timestamp:POST:/keys/validate:")
     fi
 
-    curl -s --max-time "${UN_CURL_TIMEOUT:-120}" "$@" -X POST "$API_BASE/keys/validate" \
-        -H "Authorization: Bearer $pk" \
+    # Auth headers via curl -K on stdin, never argv
+    curl -s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" "$@" -X POST "$API_BASE/keys/validate" \
         -H "Content-Type: application/json" \
-        ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"}
+        -K - <<< "$(_auth_cfg "$pk" "$timestamp" "$signature")"
 }
 
 health_check() {
     local result
-    result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -o /dev/null -w '%{http_code}' "$API_BASE/health")
+    result=$(curl -s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -o /dev/null -w '%{http_code}' "$API_BASE/health")
     [ "$result" = "200" ]
 }
 
@@ -1391,17 +1451,19 @@ rotate_secret_request() {
     local timestamp signature
     timestamp=$(date +%s)
     signature=$(hmac_sign "$sk" "$timestamp:POST:$endpoint:$body")
-    local curl_args=(-s --max-time "${UN_CURL_TIMEOUT:-120}" -w '\n%{http_code}' -X POST "$API_BASE$endpoint"
-        -H "Authorization: Bearer $pk"
-        -H "Content-Type: application/json"
-        -H "X-Timestamp: $timestamp" -H "X-Signature: $signature")
+    if [ -n "$otp" ] && ! [[ "$challenge" =~ ^[A-Za-z0-9_.:-]{1,256}$ ]]; then
+        echo "Error: invalid rotation challenge id; run: un key --rotate" >&2
+        return 1
+    fi
+    local curl_args=(-s --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -w '\n%{http_code}' -X POST "$API_BASE$endpoint"
+        -H "Content-Type: application/json")
     if [ -n "$hdr_out" ]; then
         curl_args+=(-D "$hdr_out")
     fi
-    if [ -n "$otp" ]; then
-        curl_args+=(-H "X-Sudo-OTP: $otp" -H "X-Sudo-Challenge: $challenge")
-    fi
-    printf '%s' "$body" | curl "${curl_args[@]}" --data-binary @- || true
+    # Authorization, signature, OTP and challenge id go via curl -K on stdin,
+    # never argv; the constant {} body can sit on argv.
+    curl "${curl_args[@]}" --data-binary "$body" \
+        -K - <<< "$(_auth_cfg "$pk" "$timestamp" "$signature" "$otp" "$challenge")" || true
 }
 
 cmd_key_rotate() {
@@ -1531,7 +1593,15 @@ cmd_key() {
     pk="${creds%%:*}"
 
     if [ "$buy_credit" -eq 1 ]; then
-        local url="$PORTAL_BASE/buy-credit?key=$pk"
+        local url="$PORTAL_BASE/buy-credit?key=$(urlencode "$pk")"
+        # Strict http(s) URL: non-empty host not starting with "-", no
+        # whitespace or control characters anywhere (UNSANDBOX_PORTAL_URL is
+        # user-controlled). Launched with argv only; no eval / sh -c.
+        local url_re='^https?://[^-/[:space:][:cntrl:]][^/[:space:][:cntrl:]]*(/[^[:space:][:cntrl:]]*)?$'
+        if ! [[ "$url" =~ $url_re ]]; then
+            echo -e "${RED}Error: refusing to open invalid URL: $url${RESET}" >&2
+            exit 1
+        fi
         echo "Opening buy credit page in browser..."
         echo "If browser doesn't open, visit: $url"
         { xdg-open "$url" || open "$url"; } >/dev/null 2>&1 || true
@@ -1568,7 +1638,7 @@ cmd_key() {
         expired)
             echo -e "${RED}Expired${RESET}"
             echo "Public Key: $pk"
-            echo -e "${YELLOW}To buy credit: Visit $PORTAL_BASE/buy-credit?key=$pk${RESET}"
+            echo -e "${YELLOW}To buy credit: Visit $PORTAL_BASE/buy-credit?key=$(urlencode "$pk")${RESET}"
             exit 3 ;;
         suspended)
             echo -e "${RED}Suspended${RESET}"

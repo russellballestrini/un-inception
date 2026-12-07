@@ -391,18 +391,54 @@
 
 (def ^:private curl-max-time "120")
 
+(def ^:private curl-secret-header-re
+  #"(?i)^(authorization|x-timestamp|x-signature|x-sudo-otp|x-sudo-challenge)\s*:")
+
+(defn- curl-config-quote
+  "s as a double-quoted curl config string: CR/LF/NUL dropped, backslash and quote escaped."
+  [^String s]
+  (str "\""
+       (-> s
+           (str/replace #"[\r\n\x00]" "")
+           (str/replace "\\" "\\\\")
+           (str/replace "\"" "\\\""))
+       "\""))
+
+(defn- split-secret-headers
+  "[argv config-text]: each -H whose header is Authorization / X-Timestamp /
+  X-Signature / X-Sudo-* moves out of argv into curl config syntax for -K."
+  [args]
+  (loop [xs (seq args) argv [] cfg []]
+    (if-not xs
+      [argv (apply str cfg)]
+      (let [a (first xs) more (next xs)]
+        (if (and (= a "-H") more (re-find curl-secret-header-re (str (first more))))
+          (recur (next more) argv (conj cfg (str "header = " (curl-config-quote (str (first more))) "\n")))
+          (recur more (conj argv a) cfg))))))
+
 (defn curl-run
   "Run curl (never following redirects, so HMAC headers stay on our API host)
-  with a --max-time cap; returns {:code :body :retry-after}."
+  with --connect-timeout / --max-time caps; returns {:code :body :retry-after}.
+  Auth and sudo headers travel in a 0600 -K config file (deleted in finally),
+  never on argv where ps / /proc could read them."
   [args]
-  (let [hdr (secure-temp-file "un_clj_hdr" ".txt")]
+  (let [hdr (secure-temp-file "un_clj_hdr" ".txt")
+        cfg (atom nil)]
     (try
-      (let [{:keys [out]} (apply sh (concat [(first args) "--max-time" curl-max-time] (rest args)
+      (let [[argv cfg-text] (split-secret-headers args)
+            _ (when (seq cfg-text)
+                (reset! cfg (secure-temp-file "un_clj_cfg" ".conf"))
+                (spit @cfg cfg-text))
+            {:keys [out]} (apply sh (concat [(first argv) "--connect-timeout" "30" "--max-time" curl-max-time]
+                                            (when @cfg ["-K" (.getPath ^java.io.File @cfg)])
+                                            (rest argv)
                                             ["-D" (.getPath hdr) "-w" "\n%{http_code}"]))]
         {:code (extract-http-code out)
          :body (extract-body out)
          :retry-after (retry-after-from-headers hdr)})
-      (finally (.delete hdr)))))
+      (finally
+        (.delete hdr)
+        (when-let [f @cfg] (.delete ^java.io.File f))))))
 
 (defn- body-or-fail
   "Return body for 2xx; on any other status print our API's error and exit 1."
@@ -840,13 +876,51 @@
            (str (quot left 86400) "d " (quot (mod left 86400) 3600) "h " (quot (mod left 3600) 60) "m"))])
     ["N/A" "N/A"]))
 
+(defn- percent-encode
+  "Percent-encode every UTF-8 byte outside [A-Za-z0-9._~-] as %XX."
+  [^String s]
+  (apply str (map (fn [b]
+                    (let [b (bit-and (int b) 0xff)
+                          c (char b)]
+                      (if (or (<= 48 b 57) (<= 65 b 90) (<= 97 b 122) (#{\. \_ \~ \-} c))
+                        (str c)
+                        (format "%%%02X" b))))
+                  (.getBytes s "UTF-8"))))
+
+(defn safe-browser-url?
+  "True only for http(s)://HOST... with a non-empty host not starting with '-'
+  and no whitespace or control characters anywhere."
+  [url]
+  (boolean
+   (and (string? url)
+        (not-any? #(let [n (int %)] (or (<= n 32) (= n 127))) url)
+        (let [lower (str/lower-case url)
+              rest-part (cond (str/starts-with? lower "https://") (subs url 8)
+                              (str/starts-with? lower "http://") (subs url 7))]
+          (and rest-part
+               (seq rest-part)
+               (not (#{\- \/ \? \# \@ \:} (first rest-part))))))))
+
+(defn open-browser
+  "Launch xdg-open with an argv vector (ProcessBuilder, no shell) for safe http(s) URLs only."
+  [url]
+  (if (safe-browser-url? url)
+    (try
+      (-> (ProcessBuilder. ^"[Ljava.lang.String;" (into-array String ["xdg-open" url]))
+          (.redirectErrorStream true)
+          (.redirectOutput java.lang.ProcessBuilder$Redirect/DISCARD)
+          (.start))
+      (catch Exception _ nil))
+    (binding [*out* *err*]
+      (println (str red "Error: Refusing to open unsafe URL" reset)))))
+
 (defn validate-key [api-key buy-credit?]
   (let [[public-key secret-key] (get-api-keys)]
     (if buy-credit?
-      (let [url (str portal-base "/buy-credit?key=" public-key)]
+      (let [url (str portal-base "/buy-credit?key=" (percent-encode public-key))]
         (println "Opening buy credit page in browser...")
         (println (str "If browser doesn't open, visit: " url))
-        (try (sh "xdg-open" url) (catch Exception _ nil)))
+        (open-browser url))
       (let [[code response] (try (signed-post-http public-key secret-key "/keys/validate" "")
                                  (catch java.io.IOException e
                                    (binding [*out* *err*] (println (str red "Error: " (.getMessage e) reset)))
@@ -888,7 +962,7 @@
           "expired"
           (do (println (str red "Expired" reset))
               (println (str "Public Key: " public-key))
-              (println (str yellow "To buy credit: Visit " portal-base "/buy-credit?key=" public-key reset))
+              (println (str yellow "To buy credit: Visit " portal-base "/buy-credit?key=" (percent-encode public-key) reset))
               (System/exit 3))
           "suspended"
           (do (println (str red "Suspended" reset))
@@ -1594,7 +1668,7 @@
 ;; Utility functions
 (defn health-check []
   (try
-    (let [result (:out (sh "curl" "-s" "--max-time" curl-max-time (str api-base "/health")))]
+    (let [result (:out (sh "curl" "-s" "--connect-timeout" "30" "--max-time" curl-max-time (str api-base "/health")))]
       (println result)
       (str/includes? result "ok"))
     (catch Exception _ false)))

@@ -188,6 +188,17 @@ module unsandbox_sdk
         'sh -c "$UNSB_PAYERR" _ "$C" "$HF" < "$BF" || exit 1; ' // &
         'case "$C" in 2??) cat "$BF";; ' // &
         '*) echo "Error: HTTP $C" >&2; cat "$BF" >&2; echo >&2; exit 1;; esac'
+
+    ! Curl config for our auth (and sudo) headers (POSIX sh). Exported as UNSB_HDR.
+    ! Usage: sh -c "$UNSB_HDR" _ TS SIG [OTP CHALLENGE] | curl -K - ...
+    ! Keeps our public key, signature, OTP and challenge off curl's argv (ps shows
+    ! argv to every user). Each value loses CR/LF and gets backslash and double
+    ! quote escaped for curl's quoted config syntax; empty values are left out.
+    character(len=*), parameter :: HDR_SH = &
+        'q() { printf %s "$1" | tr -d ''\r\n'' | sed ''s/[\\"]/\\&/g''; }; ' // &
+        'h() { [ -z "$2" ] || printf ''header = "%s: %s"\n'' "$1" "$(q "$2")"; }; ' // &
+        'h Authorization "Bearer $UN_PK"; h X-Timestamp "$1"; h X-Signature "$2"; ' // &
+        'h X-Sudo-OTP "$3"; h X-Sudo-Challenge "$4"'
     character(len=*), parameter, public :: PORTAL_BASE = 'https://unsandbox.com'
     integer, parameter, public :: DEFAULT_TTL = 60
     integer, parameter, public :: DEFAULT_TIMEOUT = 300
@@ -422,8 +433,8 @@ contains
     !--------------------------------------------------------------------------
     ! Subroutine: export_signing_env
     ! Description: Hand the secret and the signing helper to child shells via
-    !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR, UNSB_CURL).
-    !              See HMAC_SH, PAYERR_SH and CURL_SH.
+    !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR, UNSB_CURL,
+    !              UNSB_HDR). See HMAC_SH, PAYERR_SH, CURL_SH and HDR_SH.
     !--------------------------------------------------------------------------
     subroutine export_signing_env(secret_key)
         character(len=*), intent(in) :: secret_key
@@ -432,6 +443,7 @@ contains
         call set_env('UNSB_HMAC', HMAC_SH)
         call set_env('UNSB_PAYERR', PAYERR_SH)
         call set_env('UNSB_CURL', CURL_SH)
+        call set_env('UNSB_HDR', HDR_SH)
     end subroutine export_signing_env
 
     !--------------------------------------------------------------------------
@@ -1851,11 +1863,9 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/services/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
-                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/services/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG"); ', &
+                    'RESP=$(sh -c "$UNSB_HDR" _ "$TS" "$SIG" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/services/$UN_ID"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'BODY=$(echo "$RESP" | sed ''$d''); ', &
                 'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
@@ -1867,12 +1877,8 @@ contains
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/services/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/services/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS2" ', &
-                '-H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" ', &
-                '-H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
+                'R=$(sh -c "$UNSB_HDR" _ "$TS2" "$SIG2" "$OTP" "$CHALLENGE_ID" | ', &
+                'sh -c "$UNSB_CURL" _ -K - -X DELETE "$UN_API/services/$UN_ID") || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Service destroyed: $UN_ID"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'printf "\033[32m%s\033[0m\n" "Service destroyed: $UN_ID"; ', &
@@ -2086,11 +2092,9 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/snapshots/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
-                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/snapshots/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG"); ', &
+                    'RESP=$(sh -c "$UNSB_HDR" _ "$TS" "$SIG" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/snapshots/$UN_ID"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -1); ', &
                 'BODY=$(echo "$RESP" | head -n -1); ', &
                 'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
@@ -2100,11 +2104,9 @@ contains
                 'if [ -n "$OTP" ]; then ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/snapshots/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/snapshots/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS2" ', &
-                '-H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP") || exit 1; printf "%s\n" "$R" | jq .; ', &
+                'R=$(sh -c "$UNSB_HDR" _ "$TS2" "$SIG2" "$OTP" | ', &
+                'sh -c "$UNSB_CURL" _ -K - -X DELETE "$UN_API/snapshots/$UN_ID") || exit 1; ', &
+                'printf "%s\n" "$R" | jq .; ', &
                 'printf "\033[32m%s\033[0m\n" "Snapshot deleted"; fi; ', &
                 'elif [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "$BODY" | jq .; ', &
                 'else echo "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
@@ -2127,11 +2129,9 @@ contains
                 'BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                    'RESP=$(sh -c "$UNSB_HDR" _ "$TS" "$SIG" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
                         '-D "$HF" -w "\n%{http_code}" -X POST "$UN_API/snapshots/$UN_ID/unlock" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" ', &
                 '-H "Content-Type: application/json" ', &
                 '-d "$BODY"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -1); ', &
@@ -2143,11 +2143,8 @@ contains
                 'if [ -n "$OTP" ]; then ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/snapshots/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(sh -c "$UNSB_CURL" _ -X POST "$UN_API/snapshots/$UN_ID/unlock" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS2" ', &
-                '-H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" ', &
+                'R=$(sh -c "$UNSB_HDR" _ "$TS2" "$SIG2" "$OTP" | ', &
+                'sh -c "$UNSB_CURL" _ -K - -X POST "$UN_API/snapshots/$UN_ID/unlock" ', &
                 '-H "Content-Type: application/json" ', &
                 '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                 'printf "\033[32m%s\033[0m\n" "Snapshot unlocked"; fi; ', &
@@ -2310,10 +2307,9 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/images/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
-                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/images/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG"); ', &
+                    'RESP=$(sh -c "$UNSB_HDR" _ "$TS" "$SIG" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE "$UN_API/images/$UN_ID"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'BODY=$(echo "$RESP" | sed ''$d''); ', &
                 'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
@@ -2325,10 +2321,8 @@ contains
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/images/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/images/$UN_ID" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
+                'R=$(sh -c "$UNSB_HDR" _ "$TS2" "$SIG2" "$OTP" "$CHALLENGE_ID" | ', &
+                'sh -c "$UNSB_CURL" _ -K - -X DELETE "$UN_API/images/$UN_ID") || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Image deleted: $UN_ID"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'printf "\033[32m%s\033[0m\n" "Image deleted: $UN_ID"; ', &
@@ -2348,11 +2342,10 @@ contains
                 'TS=$(date +%s); BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/images/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                    'RESP=$(sh -c "$UNSB_HDR" _ "$TS" "$SIG" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
                         '-D "$HF" -w "\n%{http_code}" -X POST "$UN_API/images/$UN_ID/unlock" ', &
-                '-H "Content-Type: application/json" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" -d "$BODY"); ', &
+                '-H "Content-Type: application/json" -d "$BODY"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'RESPBODY=$(echo "$RESP" | sed ''$d''); ', &
                 'printf %s "$RESPBODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
@@ -2364,11 +2357,9 @@ contains
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/images/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(sh -c "$UNSB_CURL" _ -X POST "$UN_API/images/$UN_ID/unlock" ', &
-                '-H "Content-Type: application/json" ', &
-                '-H "Authorization: Bearer $UN_PK" ', &
-                '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID" -d "$BODY") || exit 1; ', &
+                'R=$(sh -c "$UNSB_HDR" _ "$TS2" "$SIG2" "$OTP" "$CHALLENGE_ID" | ', &
+                'sh -c "$UNSB_CURL" _ -K - -X POST "$UN_API/images/$UN_ID/unlock" ', &
+                '-H "Content-Type: application/json" -d "$BODY") || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Image unlocked: $UN_ID"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'printf "\033[32m%s\033[0m\n" "Image unlocked: $UN_ID"; ', &
@@ -2557,11 +2548,9 @@ contains
             '  { printf "$op"; printf "$x"; } | $S | cut -c1-64; }' // nl // &
             'post() { local ts sig; ts=$(date +%s); sig=$(hmac "$UN_SK" "$ts:POST:$P:{}")' // nl // &
             '  { printf ''url = "%s"\nrequest = "POST"\n'' "$A$P"' // nl // &
-            '    printf ''header = "Content-Type: application/json"\nheader = "Authorization: Bearer ' // &
-            '%s"\n'' "$UN_PK"' // nl // &
-            '    printf ''header = "X-Timestamp: %s"\nheader = "X-Signature: %s"\n'' "$ts" "$sig"' // nl // &
-            '    if [ -n "$1" ]; then printf ''header = "X-Sudo-OTP: %s"\nheader = "X-Sudo-Challenge:' // &
-            ' %s"\n'' "$1" "$2"; fi' // nl // &
+            '    printf ''header = "Content-Type: application/json"\n''' // nl // &
+            ! Auth + sudo headers via UNSB_HDR: CR/LF stripped, backslash and quote escaped
+            '    sh -c "$UNSB_HDR" _ "$ts" "$sig" "$1" "$2"' // nl // &
             '    printf ''data = "{}"\n''; } | curl -s ' // &
             '--connect-timeout 30 --max-time 120 -K - -o "$RB" -D "$RH" -w ''%{http_code}''; }' // nl // &
             'if [ -n "${UN_OTP:-}" ]; then' // nl // &

@@ -623,6 +623,26 @@ sub write-body-file(IO::Path $dir, Str $body --> IO::Path) {
     return $path;
 }
 
+#| curl config text (for `-K -` on stdin) carrying our request headers, so
+#| Authorization / X-Timestamp / X-Signature / X-Sudo-OTP / X-Sudo-Challenge
+#| never reach curl's argv (ps). Control characters (CR, LF, NUL, ...) are
+#| stripped; backslash and double quote are escaped for curl's quoted syntax.
+sub curl-header-config(*@headers --> Str) {
+    @headers.map({
+        my $v = .Str.subst(/<[\x00..\x1f\x7f]>/, '', :g).subst('\\', '\\\\', :g).subst('"', '\\"', :g);
+        "header = \"$v\"\n"
+    }).join;
+}
+
+#| Run curl with our header config fed on stdin (`-K -`); returns the Proc.
+#| :$out / :$err as for run(); stdin is closed once our config is written.
+sub run-curl(@args, Str $config, :$out = True, :$err = False) {
+    my $proc = CORE::<&run>(|@args, '-K', '-', :in, :$out, :$err);
+    $proc.in.print($config);
+    $proc.in.close;
+    return $proc;
+}
+
 #| Split curl output produced with `-w "\n%{http_code}"` into (status, body).
 sub split-http-status(Str $output) {
     my $nl = $output.rindex("\n");
@@ -645,7 +665,8 @@ sub api-request(
     my ($pk, $sk) = get-credentials(:$public-key, :$secret-key);
 
     my $url = $API_BASE ~ $endpoint;
-    my @args = 'curl', '-s', '--max-time', $timeout.Str;
+    my @args = 'curl', '-s', '--connect-timeout', '30', '--max-time', $timeout.Str;
+    my @headers;
     my $body = '';
     # Private 0700 dir: request body (0600, never on argv) and response headers
     my $tmp-dir = private-tmpdir();
@@ -657,7 +678,7 @@ sub api-request(
         @args.append: '-X', 'DELETE';
     } elsif $method eq 'POST' || $method eq 'PUT' || $method eq 'PATCH' {
         @args.append: '-X', $method;
-        @args.append: '-H', "Content-Type: $content-type";
+        @headers.push: "Content-Type: $content-type";
         if $body-text.defined {
             $body = $body-text;
             @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
@@ -667,20 +688,17 @@ sub api-request(
         }
     }
 
-    @args.append: '-H', "Authorization: Bearer $pk";
-
-    # Add HMAC signature
+    # Auth headers go to curl on stdin (-K -), never argv
     my $timestamp = now.Int;
     my $signature = sign-request($sk, $timestamp, $method, $endpoint, $body);
-    @args.append: '-H', "X-Timestamp: $timestamp";
-    @args.append: '-H', "X-Signature: $signature";
+    @headers.push: "Authorization: Bearer $pk", "X-Timestamp: $timestamp", "X-Signature: $signature";
 
     # Status on the last stdout line; headers (for Retry-After) to a temp file
     my $hdr-file = $tmp-dir.add('resp.hdr');
     @args.append: '-w', "\n%\{http_code\}", '-D', $hdr-file.Str;
     @args.append: $url;
 
-    my $proc = CORE::<&run>(|@args, :out, :err);
+    my $proc = run-curl(@args, curl-header-config(@headers), :err);
     my $output = $proc.out.slurp;
     my $err = $proc.err.slurp;
     my $retry-after = '';
@@ -737,7 +755,8 @@ sub api-request-with-status(
     my ($pk, $sk) = get-credentials(:$public-key, :$secret-key);
 
     my $url = $API_BASE ~ $endpoint;
-    my @args = 'curl', '-s', '-w', '%{http_code}', '--max-time', $timeout.Str;
+    my @args = 'curl', '-s', '-w', '%{http_code}', '--connect-timeout', '30', '--max-time', $timeout.Str;
+    my @headers;
     my $body = '';
     # Private 0700 dir: request body goes to a 0600 file, never on argv
     my $tmp-dir = private-tmpdir();
@@ -749,7 +768,7 @@ sub api-request-with-status(
         @args.append: '-X', 'DELETE';
     } elsif $method eq 'POST' || $method eq 'PUT' || $method eq 'PATCH' {
         @args.append: '-X', $method;
-        @args.append: '-H', "Content-Type: $content-type";
+        @headers.push: "Content-Type: $content-type";
         if $body-text.defined {
             $body = $body-text;
             @args.append: '--data-binary', '@' ~ write-body-file($tmp-dir, $body).Str;
@@ -759,23 +778,19 @@ sub api-request-with-status(
         }
     }
 
-    @args.append: '-H', "Authorization: Bearer $pk";
-
-    # Add HMAC signature
+    # Auth and sudo headers go to curl on stdin (-K -), never argv
     my $timestamp = now.Int;
     my $signature = sign-request($sk, $timestamp, $method, $endpoint, $body);
-    @args.append: '-H', "X-Timestamp: $timestamp";
-    @args.append: '-H', "X-Signature: $signature";
+    @headers.push: "Authorization: Bearer $pk", "X-Timestamp: $timestamp", "X-Signature: $signature";
 
     # Add sudo OTP headers if provided
     if $sudo-otp.defined && $sudo-challenge.defined {
-        @args.append: '-H', "X-Sudo-OTP: $sudo-otp";
-        @args.append: '-H', "X-Sudo-Challenge: $sudo-challenge";
+        @headers.push: "X-Sudo-OTP: $sudo-otp", "X-Sudo-Challenge: $sudo-challenge";
     }
 
     @args.append: $url;
 
-    my $proc = CORE::<&run>(|@args, :out, :err);
+    my $proc = run-curl(@args, curl-header-config(@headers), :err);
     my $output = $proc.out.slurp;
     my $err = $proc.err.slurp;
 
@@ -1089,39 +1104,6 @@ sub list-jobs(Str :$public-key, Str :$secret-key) returns Array is export {
 }
 
 # ============================================================================
-# Image Generation
-# ============================================================================
-
-#| Generate images from text prompt
-#|
-#| Parameters:
-#|   $prompt - Text description of the image to generate
-#|   :$model - Model to use (optional)
-#|   :$size - Image size (e.g., "1024x1024")
-#|   :$quality - "standard" or "hd"
-#|   :$n - Number of images to generate
-#|
-#| Returns: Hash with images array, created_at
-#|
-#| Example:
-#|   my %result = image("A sunset over mountains");
-#|   say %result<images>[0];
-sub image(
-    Str $prompt,
-    Str :$model,
-    Str :$size = '1024x1024',
-    Str :$quality = 'standard',
-    Int :$n = 1,
-    Str :$public-key,
-    Str :$secret-key
-) returns Hash is export {
-    my %payload = prompt => $prompt, size => $size, quality => $quality, n => $n;
-    %payload<model> = $model if $model;
-
-    return api-request('/image', 'POST', %payload, :$public-key, :$secret-key);
-}
-
-# ============================================================================
 # Languages Cache
 # ============================================================================
 
@@ -1374,13 +1356,11 @@ sub service-env-set(Str $service-id, Str $content, Str :$public-key, Str :$secre
 
     my @args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
                '-w', "\n%\{http_code\}", '-X', 'PUT', $url;
-    @args.append: '-H', 'Content-Type: text/plain';
-    @args.append: '-H', "Authorization: Bearer $pk";
-    @args.append: '-H', "X-Timestamp: $timestamp";
-    @args.append: '-H', "X-Signature: $signature";
     @args.append: '--data-binary', '@' ~ $body-file.Str;
+    my $config = curl-header-config('Content-Type: text/plain', "Authorization: Bearer $pk",
+                                    "X-Timestamp: $timestamp", "X-Signature: $signature");
 
-    my $proc = CORE::<&run>(|@args, :out, :err);
+    my $proc = run-curl(@args, $config, :err);
     my $output = $proc.out.slurp(:close);
     my $err = $proc.err.slurp(:close);
     if $proc.exitcode != 0 {
@@ -1492,7 +1472,7 @@ sub snapshot-clone(
 #| List images (filter: owned, shared, public, or all)
 sub image-list(Str :$filter, Str :$public-key, Str :$secret-key) returns Array is export {
     my $endpoint = '/images';
-    $endpoint ~= "?filter={$filter}" if $filter;
+    $endpoint ~= '/' ~ uri-encode($filter) if $filter.defined && $filter ne '';
     my %result = api-request($endpoint, 'GET', :$public-key, :$secret-key);
     return %result<images> // [];
 }
@@ -1609,24 +1589,27 @@ sub logs-query(@pairs) {
 
 #| curl argv for a signed portal GET. HMAC covers "ts:GET:<path>:" (path only,
 #| no query) — the portal verifies conn.request_path. Only the derived signature
-#| reaches curl; the secret stays in this process.
+#| reaches curl, and only through our curl config on stdin (never argv); the
+#| secret stays in this process. Returns (@args, $config) for run-curl.
 sub portal-curl-args(Str $path, Str $url, @extra, Str :$public-key, Str :$secret-key, Int :$account-index = -1) {
     my ($pk, $sk) = ($public-key.defined && $secret-key.defined)
         ?? ($public-key, $secret-key) !! get-credentials(:$account-index);
-    my @args = 'curl', '-s', '--connect-timeout', '30', |@extra, '-H', 'User-Agent: un-cli/2.0', '-H', "Authorization: Bearer $pk";
+    my @args = 'curl', '-s', '--connect-timeout', '30', |@extra;
+    my @headers = 'User-Agent: un-cli/2.0', "Authorization: Bearer $pk";
     if $sk {
         my $timestamp = now.Int;
-        @args.append: '-H', "X-Timestamp: $timestamp", '-H', "X-Signature: {sign-request($sk, $timestamp, 'GET', $path, '')}";
+        @headers.push: "X-Timestamp: $timestamp", "X-Signature: {sign-request($sk, $timestamp, 'GET', $path, '')}";
     }
     @args.append: '-w', "\n__UN_HTTP__%\{http_code}\n", $url;
-    return @args;
+    return (@args, curl-header-config(@headers));
 }
 
 #| Batch logs request: returns (http-code, body); code 0 on network failure.
 sub portal-logs-get(Str $source, Int $lines, $since, $grep, $level, *%cred) is export {
     my $path = "/logs/$source";
     my $url = $PORTAL_BASE ~ $path ~ logs-query((lines => $lines.Str, since => $since, grep => $grep, level => $level));
-    my $proc = CORE::<&run>(|portal-curl-args($path, $url, ('--max-time', '120'), |%cred), :out);
+    my ($args, $config) = portal-curl-args($path, $url, ('--max-time', '120'), |%cred);
+    my $proc = run-curl(@$args, $config);
     my $out = $proc.out.slurp(:close);
     if $out ~~ / ^ (.*) \n '__UN_HTTP__' (\d+) \n? $ / {
         return ($1.Int, ~$0);
@@ -1655,8 +1638,8 @@ sub logs-fetch(
 sub logs-stream-once(Str $source, $grep, $level, $since, &callback, Int $last-recv is copy, *%cred) {
     my $path = "/logs/$source/stream";
     my $url = $PORTAL_BASE ~ $path ~ logs-query((grep => $grep, level => $level, since => $since));
-    my @args = portal-curl-args($path, $url, ('-N', '--http1.1', '-H', 'Accept: text/event-stream', '--speed-time', '120', '--speed-limit', '1'), |%cred);
-    my $proc = CORE::<&run>(|@args, :out);
+    my ($args, $config) = portal-curl-args($path, $url, ('-N', '--http1.1', '-H', 'Accept: text/event-stream', '--speed-time', '120', '--speed-limit', '1'), |%cred);
+    my $proc = run-curl(@$args, $config);
     my $code = 0;
     for $proc.out.lines -> $line {
         if $line.starts-with('__UN_HTTP__') {
@@ -1726,12 +1709,10 @@ sub validate-keys(Str :$public-key, Str :$secret-key) returns Hash is export {
 
     my @args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
                '-w', "\n%\{http_code\}", '-X', 'POST', $url;
-    @args.append: '-H', 'Content-Type: application/json';
-    @args.append: '-H', "Authorization: Bearer $pk";
-    @args.append: '-H', "X-Timestamp: $timestamp";
-    @args.append: '-H', "X-Signature: $signature";
+    my $config = curl-header-config('Content-Type: application/json', "Authorization: Bearer $pk",
+                                    "X-Timestamp: $timestamp", "X-Signature: $signature");
 
-    my $proc = CORE::<&run>(|@args, :out, :err);
+    my $proc = run-curl(@args, $config, :err);
     my $output = $proc.out.slurp(:close);
     my $err = $proc.err.slurp(:close);
     if $proc.exitcode != 0 {
@@ -1879,11 +1860,6 @@ class Client is export {
     #| List active jobs. See module list-jobs() for details.
     method list-jobs() returns Array {
         return list-jobs(:$.public-key, :$.secret-key);
-    }
-
-    #| Generate image. See module image() for parameters.
-    method image(Str $prompt, *%opts) returns Hash {
-        return image($prompt, :$.public-key, :$.secret-key, |%opts);
     }
 
     #| Get supported languages.
@@ -2508,7 +2484,7 @@ sub write-private-atomic($path, Str $content) {
     }
 }
 
-#| POST /keys/self/rotate-secret, body {}; headers go through a 0600 file, never argv.
+#| POST /keys/self/rotate-secret, body {}; headers go to curl on stdin (-K -), never argv.
 #| Returns ($code, $retry-after, $body, %data); 402 / credit-403 / 429 are reported
 #| by cmd-key-rotate so our OTP challenge file is handled first.
 sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
@@ -2521,19 +2497,14 @@ sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
     @headers.append: "X-Sudo-OTP: $otp", "X-Sudo-Challenge: {$challenge // ''}" if $otp.defined;
     my $tmp-dir = private-tmpdir();
     LEAVE remove-tmpdir($tmp-dir);
-    my $hdr = $tmp-dir.add('req.hdr');
-    $hdr.spurt('', :createonly);
-    $hdr.chmod(0o600);
-    $hdr.spurt(@headers.join("\n") ~ "\n");
-    # CORE::<&run>: this module exports its own run() (code execution).
     my $resp-hdr = $tmp-dir.add('resp.hdr');
     my $body-file = write-body-file($tmp-dir, $body);
-    my $proc = CORE::<&run>('curl', '-s', '--connect-timeout', '30', '--max-time', '120',
-                   '-X', 'POST', '-w', "\n%\{http_code\}", '-H', '@' ~ $hdr,
-                   '-D', $resp-hdr.Str, '--data-binary', '@' ~ $body-file.Str, $API_BASE ~ $path, :out, :err);
+    my $proc = run-curl(('curl', '-s', '--connect-timeout', '30', '--max-time', '120',
+                   '-X', 'POST', '-w', "\n%\{http_code\}",
+                   '-D', $resp-hdr.Str, '--data-binary', '@' ~ $body-file.Str, $API_BASE ~ $path),
+                   curl-header-config(@headers), :err);
     my $out = $proc.out.slurp(:close);
     $proc.err.slurp(:close);
-    $hdr.unlink;
     my $retry-after = '';
     if $resp-hdr.e {
         for $resp-hdr.lines -> $line {

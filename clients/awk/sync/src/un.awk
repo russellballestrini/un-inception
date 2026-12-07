@@ -93,7 +93,8 @@ BEGIN {
     # HTTP_ERR_FILE instead and http_check() reports them (API message,
     # buy-credit URL, retry-after) the way print_http_error() in
     # clients/c/src/un.c does. curl never follows redirects here (no -L), so
-    # signed auth headers cannot leak to another origin. --max-time caps
+    # signed auth headers cannot leak to another origin. --connect-timeout 30
+    # bounds the TCP/TLS handshake and --max-time caps
     # each call at UN_CURL_TIMEOUT seconds (default 120) so a stalled API
     # cannot hang our CLI forever.
     # HTTP_ERR_FILE always lives in a fresh private 0700 mktemp dir, never a
@@ -116,7 +117,7 @@ BEGIN {
     printf "" | HTTP_ERR_CLEANUP
     HTTP_ERR_FILE = HTTP_ERR_DIR "/err"
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
-           "curl --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
+           "curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
            "_e=; case \"$_c\" in 402|429) _e=1 ;; " \
            "403) grep -Eq '\"error\"[[:space:]]*:[[:space:]]*\"(credit_required|out_of_credit|payment_required|insufficient_credit)\"|\"(buy_credit_url|card_url|topup_url)\"' \"$_t/b\" && _e=1 ;; esac; " \
@@ -262,6 +263,36 @@ function body_rm(f    , dir) {
     dir = f
     sub(/\/[^\/]*$/, "", dir)
     system("rm -rf " shq(dir))
+}
+
+# One curl -K config line `header = "Name: value"`. CR / LF / NUL are dropped
+# (no header or config-line injection) and \ and " are backslash-escaped for
+# curl's quoted-string syntax.
+function curl_cfg_header(name, value) {
+    gsub(/[\r\n\000]/, "", value)
+    gsub(/\\/, "\\\\&", value)
+    gsub(/"/, "\\\\&", value)
+    return "header = \"" name ": " value "\"\n"
+}
+
+# Write Authorization / X-Timestamp / X-Signature (and, when otp is set,
+# X-Sudo-OTP / X-Sudo-Challenge) to a private 0600 curl config file via
+# body_file() and return its path. curl reads it with -K, so the OTP, the
+# challenge id and the signature never reach a shell command line or argv.
+# Remove it with body_rm() right after the curl command closes.
+function auth_cfg_file(ts, sig, otp, challenge    , cfg) {
+    cfg = curl_cfg_header("Authorization", "Bearer " GLOBAL_PUBLIC_KEY)
+    if (sig != "") cfg = cfg curl_cfg_header("X-Timestamp", ts) curl_cfg_header("X-Signature", sig)
+    if (otp != "") {
+        cfg = cfg curl_cfg_header("X-Sudo-OTP", otp)
+        if (challenge != "") cfg = cfg curl_cfg_header("X-Sudo-Challenge", challenge)
+    }
+    return body_file(cfg)
+}
+
+# Server-issued sudo challenge ids must be a plain token.
+function valid_challenge_id(s) {
+    return s ~ /^[A-Za-z0-9_.:-]+$/ && length(s) <= 256
 }
 
 # Decode a JSON string body (the text between the quotes).
@@ -843,11 +874,16 @@ function service_execute(id, command    , timestamp, sig_headers, signature, sig
 }
 
 # Handle 428 Sudo OTP challenge - prompt user for OTP and retry
-function handle_sudo_challenge(response, method, endpoint, body    , otp, challenge_id, timestamp, sig_headers, signature, sig_input, sig_cmd, cmd, retry_response, line, sudo_headers) {
-    # Extract challenge_id from response
+function handle_sudo_challenge(response, method, endpoint, body    , otp, challenge_id, timestamp, signature, sig_input, cmd, retry_response, line, cfg_tmp, body_tmp, arr) {
+    # Extract challenge_id from response; it only ever travels in a 0600
+    # curl config file, and must be a plain token.
     challenge_id = ""
-    if (match(response, /"challenge_id":"([^"]+)"/, arr)) {
+    if (match(response, /"challenge_id" *: *"([^"]+)"/, arr)) {
         challenge_id = arr[1]
+    }
+    if (challenge_id != "" && !valid_challenge_id(challenge_id)) {
+        print RED "Error: server returned an invalid challenge_id" RESET > "/dev/stderr"
+        return 0
     }
 
     print YELLOW "Confirmation required. Check your email for a one-time code." RESET > "/dev/stderr"
@@ -858,38 +894,31 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
         print RED "Error: Operation cancelled" RESET > "/dev/stderr"
         return 0
     }
-    # Strip newline/carriage return
-    gsub(/[\r\n]/, "", otp)
+    # Strip whitespace / control characters (CR, LF, NUL, ...)
+    gsub(/[[:space:][:cntrl:]]/, "", otp)
 
     if (otp == "") {
         print RED "Error: Operation cancelled" RESET > "/dev/stderr"
         return 0
     }
 
-    # Retry with sudo headers
+    # Retry with sudo headers. Authorization, X-Timestamp, X-Signature,
+    # X-Sudo-OTP and X-Sudo-Challenge go to curl via a private -K config file,
+    # never through the shell command line or curl's argv.
     timestamp = systime()
-    sig_headers = ""
+    signature = ""
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":" method ":" endpoint ":" (body != "" ? body : "")
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-
-    sudo_headers = "-H 'X-Sudo-OTP: " otp "' "
-    if (challenge_id != "") {
-        sudo_headers = sudo_headers "-H 'X-Sudo-Challenge: " challenge_id "' "
-    }
+    cfg_tmp = auth_cfg_file(timestamp, signature, otp, challenge_id)
 
     body_tmp = (body != "" ? body_file(body) : "")
     if (method == "DELETE") {
-        cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " " \
-              "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
-              sig_headers sudo_headers
+        cmd = CURL " -s -w '\\n%{http_code}' -X DELETE " shq(API_BASE endpoint) " -K " shq(cfg_tmp)
     } else {
         cmd = CURL " -s -w '\\n%{http_code}' -X " method " " shq(API_BASE endpoint) " " \
-              "-H 'Content-Type: application/json' " \
-              "-H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " \
-              sig_headers sudo_headers \
+              "-H 'Content-Type: application/json' -K " shq(cfg_tmp) " " \
               (body_tmp != "" ? "--data-binary @" shq(body_tmp) : "")
     }
 
@@ -897,8 +926,11 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
     while ((cmd | getline line) > 0) {
         retry_response = retry_response line "\n"
     }
-    close(cmd); http_check()
+    close(cmd)
+    # Remove the config (OTP, signature) and body before http_check() can exit.
+    body_rm(cfg_tmp)
     if (body_tmp != "") body_rm(body_tmp)
+    http_check()
 
     # Check if successful (last line is HTTP code)
     if (match(retry_response, /\n([0-9]+)\n?$/, arr)) {
@@ -1240,12 +1272,25 @@ function service_create(name, ports, domains, service_type, bootstrap, bootstrap
     print response
 }
 
+# True for an http(s) URL with a non-empty host that does not start with "-"
+# and no whitespace / control characters anywhere.
+function valid_browser_url(u) {
+    return u ~ /^https?:\/\/[^-\/[:space:][:cntrl:]][^\/[:space:][:cntrl:]]*(\/[^[:space:][:cntrl:]]*)?$/
+}
+
 function validate_key(do_buy_credit    , timestamp, sig_headers, signature, sig_input, cmd, response, line, code, nl, arr, state, reason, pk, url, vt, secs, left, expires, remaining, billing, concurrency, credit, status) {
     get_api_keys()
     pk = GLOBAL_PUBLIC_KEY
 
     if (do_buy_credit) {
-        url = PORTAL_BASE "/buy-credit?key=" pk
+        url = PORTAL_BASE "/buy-credit?key=" urlenc(pk)
+        # Strict http(s) URL: non-empty host not starting with "-", no
+        # whitespace or control characters anywhere. Refuse anything else
+        # (UNSANDBOX_PORTAL_URL is user-controlled) before it nears a shell.
+        if (!valid_browser_url(url)) {
+            print RED "Error: refusing to open invalid URL: " url RESET > "/dev/stderr"
+            exit 1
+        }
         print "Opening buy credit page in browser..."
         print "If browser doesn't open, visit: " url
         fflush()
@@ -1302,7 +1347,7 @@ function validate_key(do_buy_credit    , timestamp, sig_headers, signature, sig_
     if (state == "expired") {
         print RED "Expired" RESET
         print "Public Key: " pk
-        print YELLOW "To buy credit: Visit " PORTAL_BASE "/buy-credit?key=" pk RESET
+        print YELLOW "To buy credit: Visit " PORTAL_BASE "/buy-credit?key=" urlenc(pk) RESET
         exit 3
     }
     if (state == "suspended") {
@@ -1436,19 +1481,24 @@ function json_string_field(s, key    , a) {
 }
 
 # POST /keys/self/rotate-secret, body {}, signed. Sets ROT_STATUS / ROT_BODY.
-function rotate_secret_request(otp, challenge    , endpoint, ts, sig, cmd, line, n, out, i) {
+function rotate_secret_request(otp, challenge    , endpoint, ts, sig, cmd, line, n, out, i, cfg_tmp) {
     endpoint = "/keys/self/rotate-secret"
+    if (otp != "" && !valid_challenge_id(challenge)) {
+        print RED "Error: invalid rotation challenge id; run: un key --rotate" RESET > "/dev/stderr"
+        exit 2
+    }
     ts = systime()
     sig = hmac_sign_stdin(GLOBAL_SECRET_KEY, ts ":POST:" endpoint ":{}")
+    # Auth + sudo headers (OTP, challenge) go via a private -K config file,
+    # never on the shell command line or curl's argv.
+    cfg_tmp = auth_cfg_file(ts, sig, otp, challenge)
     cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) \
-          " -H 'Content-Type: application/json'" \
-          " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) \
-          " -H " shq("X-Timestamp: " ts) " -H " shq("X-Signature: " sig)
-    if (otp != "") cmd = cmd " -H " shq("X-Sudo-OTP: " otp) " -H " shq("X-Sudo-Challenge: " challenge)
-    cmd = cmd " -d '{}'"
+          " -H 'Content-Type: application/json' -K " shq(cfg_tmp) " -d '{}'"
     n = 0
     while ((cmd | getline line) > 0) out[++n] = line
-    close(cmd); http_check()
+    close(cmd)
+    body_rm(cfg_tmp)
+    http_check()
     ROT_STATUS = (n > 0) ? out[n] + 0 : 0
     ROT_BODY = ""
     for (i = 1; i < n; i++) ROT_BODY = ROT_BODY out[i] "\n"
@@ -1808,16 +1858,18 @@ function snapshot_clone(id, clone_type, name    , timestamp, sig_headers, signat
 }
 
 # Image functions
-function image_list(    timestamp, sig_headers, signature, sig_input, sig_cmd) {
+# GET /images, or GET /images/{filter} when a filter is given.
+function image_list(filter    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
+    endpoint = (filter != "" ? "/images/" filter : "/images")
     timestamp = systime()
     sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
-        sig_input = timestamp ":GET:/images:"
+        sig_input = timestamp ":GET:" endpoint ":"
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
         sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
     }
-    cmd = CURL " -s " shq(API_BASE "/images") " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
+    cmd = CURL " -s " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
 }
@@ -2071,8 +2123,8 @@ function image_set_visibility(id, visibility) {
 
 function image_grant_access(image_id, trusted_key    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/images/" image_id "/access"
-    json = "{\"api_key\":\"" trusted_key "\"}"
+    endpoint = "/images/" image_id "/grant"
+    json = "{\"trusted_api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
@@ -2091,24 +2143,32 @@ function image_grant_access(image_id, trusted_key    , timestamp, sig_headers, s
     print GREEN "Access granted to " trusted_key RESET
 }
 
-function image_revoke_access(image_id, trusted_key    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint) {
+function image_revoke_access(image_id, trusted_key    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint, json, line, response, body_tmp) {
     get_api_keys()
-    endpoint = "/images/" image_id "/access/" trusted_key
+    endpoint = "/images/" image_id "/revoke"
+    json = "{\"trusted_api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
-        sig_input = timestamp ":DELETE:" endpoint ":"
+        sig_input = timestamp ":POST:" endpoint ":" json
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
-        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature)
+        sig_headers = "-H " shq("X-Timestamp: " timestamp) " -H " shq("X-Signature: " signature) " "
     }
-    cmd = CURL " -s -X DELETE " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
-    api_system(cmd " > /dev/null")
+    body_tmp = body_file(json)
+    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " -H 'Content-Type: application/json' " sig_headers "--data-binary @" shq(body_tmp)
+    response = ""
+    while ((cmd | getline line) > 0) {
+        response = response line
+    }
+    close(cmd)
+    body_rm(body_tmp)
+    http_check()
     print GREEN "Access revoked from " trusted_key RESET
 }
 
 function image_list_trusted(image_id    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/images/" image_id "/access"
+    endpoint = "/images/" image_id "/trusted"
     timestamp = systime()
     sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
@@ -2124,7 +2184,7 @@ function image_list_trusted(image_id    , timestamp, sig_headers, signature, sig
 function image_transfer(image_id, to_key    , timestamp, sig_headers, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
     endpoint = "/images/" image_id "/transfer"
-    json = "{\"to_api_key\":\"" to_key "\"}"
+    json = "{\"to_api_key\":\"" escape_json(to_key) "\"}"
     timestamp = systime()
     sig_headers = ""
     if (GLOBAL_SECRET_KEY != "") {
@@ -2433,7 +2493,7 @@ function logs_fetch(source, lines, since, grep_pattern, level    , path, q, dir,
     q = logs_q("", "lines", lines); q = logs_q(q, "since", since)
     q = logs_q(q, "grep", grep_pattern); q = logs_q(q, "level", level)
     dir = private_dir()
-    cmd = portal_get_cmd(path, q, dir "/hdr", "-o " shq(dir "/body"))
+    cmd = portal_get_cmd(path, q, dir "/hdr", "--connect-timeout 30 --max-time 120 -o " shq(dir "/body"))
     api_system(cmd)
     code = http_status(dir "/hdr")
     body = read_file(dir "/body")
@@ -2450,7 +2510,7 @@ function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output 
     q = logs_q("", "lines", lines); q = logs_q(q, "since", since)
     q = logs_q(q, "grep", grep_pattern); q = logs_q(q, "level", level)
     dir = private_dir()
-    cmd = portal_get_cmd(path, q, dir "/hdr", "-o " shq(dir "/body"))
+    cmd = portal_get_cmd(path, q, dir "/hdr", "--connect-timeout 30 --max-time 120 -o " shq(dir "/body"))
     api_system(cmd)
     code = http_status(dir "/hdr")
     body = read_file(dir "/body")
@@ -2935,7 +2995,7 @@ function show_help() {
     print "       awk -f un.awk snapshot --list"
     print "       awk -f un.awk snapshot --info ID"
     print "       awk -f un.awk snapshot --delete ID"
-    print "       awk -f un.awk image --list"
+    print "       awk -f un.awk image --list [FILTER]"
     print "       awk -f un.awk image --info ID"
     print "       awk -f un.awk image --delete ID"
     print "       awk -f un.awk image --lock ID"
@@ -3167,7 +3227,7 @@ END {
 
     if (ARGV[1] == "image") {
         if (ARGC >= 3 && (ARGV[2] == "--list" || ARGV[2] == "-l")) {
-            image_list()
+            image_list((ARGC >= 4 && ARGV[3] !~ /^-/) ? ARGV[3] : "")
         } else if (ARGC >= 4 && ARGV[2] == "--info") {
             image_info(ARGV[3])
         } else if (ARGC >= 4 && ARGV[2] == "--delete") {

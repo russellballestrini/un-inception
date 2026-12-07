@@ -80,7 +80,7 @@ version() -> ?VERSION.
 
 %% @doc Check API health.
 health_check() ->
-    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -o /dev/null -w '%{http_code}' " ++
+    Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -o /dev/null -w '%{http_code}' " ++
           sh_quote(?API_BASE ++ "/health"),
     Result = os:cmd(Cmd),
     string:trim(Result) == "200".
@@ -544,21 +544,21 @@ image_set_visibility(ImageId, Visibility, Opts) ->
 %% @doc Grant access to an image.
 image_grant_access(ImageId, TrustedApiKey) -> image_grant_access(ImageId, TrustedApiKey, #{}).
 image_grant_access(ImageId, TrustedApiKey, Opts) ->
-    Json = "{\"api_key\":\"" ++ TrustedApiKey ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/access/grant", Json, Opts),
+    Json = "{\"trusted_api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
+    Response = api_post("/images/" ++ ImageId ++ "/grant", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Revoke access to an image.
 image_revoke_access(ImageId, TrustedApiKey) -> image_revoke_access(ImageId, TrustedApiKey, #{}).
 image_revoke_access(ImageId, TrustedApiKey, Opts) ->
-    Json = "{\"api_key\":\"" ++ TrustedApiKey ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/access/revoke", Json, Opts),
+    Json = "{\"trusted_api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
+    Response = api_post("/images/" ++ ImageId ++ "/revoke", Json, Opts),
     not_contains_error(Response).
 
 %% @doc List trusted API keys for an image.
 image_list_trusted(ImageId) -> image_list_trusted(ImageId, #{}).
 image_list_trusted(ImageId, Opts) ->
-    Response = api_get("/images/" ++ ImageId ++ "/access", Opts),
+    Response = api_get("/images/" ++ ImageId ++ "/trusted", Opts),
     extract_json_array(Response, "trusted_keys").
 
 %% @doc Transfer image ownership.
@@ -1730,7 +1730,7 @@ key_validate_post(PublicKey, SecretKey) ->
                    "Content-Type: application/json"] ++ SigLines,
     HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
     DumpFile = private_temp_file("resp", ""),
-    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
+    Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
           sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
           " " ++ sh_quote(?API_BASE ++ Path),
     Output = os:cmd(Cmd),
@@ -1839,14 +1839,37 @@ key_billing(Resp) ->
 
 %% key --buy-credit: open our portal's buy credit page.
 open_buy_credit_page(PublicKey) ->
-    Url = ?PORTAL_BASE ++ "/buy-credit?key=" ++ PublicKey,
+    Url = ?PORTAL_BASE ++ "/buy-credit?key=" ++ pct_encode(PublicKey),
     io:format("Opening buy credit page in browser...~n"),
     io:format("If browser doesn't open, visit: ~s~n", [Url]),
+    case valid_browser_url(Url) of
+        true -> launch_browser(Url);
+        false ->
+            io:format(standard_error, "Refusing to launch browser: URL must be http(s)://host "
+                      "with no whitespace or control characters~n", [])
+    end.
+
+%% Strict check before any launch: http:// or https://, a non-empty host that
+%% does not start with '-', and no whitespace / control characters anywhere.
+valid_browser_url(Url) when is_list(Url) ->
+    Rest = case string:lowercase(Url) of
+        "https://" ++ _ -> lists:nthtail(8, Url);
+        "http://" ++ _ -> lists:nthtail(7, Url);
+        _ -> undefined
+    end,
+    is_list(Rest) andalso Rest =/= []
+        andalso not lists:member(hd(Rest), "-/?#@:")
+        andalso lists:all(fun(C) -> is_integer(C) andalso C > 32 andalso C =/= 127 end, Url);
+valid_browser_url(_) ->
+    false.
+
+%% Spawn the platform opener directly with an argv list (no shell).
+launch_browser(Url) ->
     case os:type() of
         {unix, darwin} ->
-            os:cmd("open " ++ sh_quote(Url));
+            spawn_browser(["open"], Url);
         {unix, _} ->
-            os:cmd("xdg-open " ++ sh_quote(Url) ++ " 2>/dev/null || sensible-browser " ++ sh_quote(Url) ++ " 2>/dev/null &");
+            spawn_browser(["xdg-open", "sensible-browser"], Url);
         {win32, _} ->
             %% No cmd.exe: spawn rundll32 directly, and only for a URL made of
             %% plain URL characters (no &, |, ^, %, quotes, spaces).
@@ -1862,6 +1885,16 @@ open_buy_credit_page(PublicKey) ->
                 false ->
                     io:format(standard_error, "Refusing to launch browser: unsafe characters in URL~n", [])
             end
+    end.
+
+spawn_browser([], _Url) ->
+    io:format(standard_error, "Could not find a browser launcher~n", []);
+spawn_browser([Name | More], Url) ->
+    case os:find_executable(Name) of
+        false -> spawn_browser(More, Url);
+        Exe ->
+            catch open_port({spawn_executable, Exe}, [{args, [Url]}]),
+            ok
     end.
 
 safe_browser_url(Url) ->
@@ -2062,7 +2095,7 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
                    "Content-Type: application/json"] ++ SudoLines,
     HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
     DumpFile = private_temp_file("resp", ""),
-    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
+    Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
           sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
           " --data-raw '{}' " ++ sh_quote(?API_BASE ++ Path),
     Output = os:cmd(Cmd),
@@ -2249,7 +2282,7 @@ signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body, Opts) ->
         _ -> " --data-binary @" ++ sh_quote(BodyFile)
     end,
     DumpFile = private_temp_file("resp", ""),
-    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
+    Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
           " -H @" ++ sh_quote(HdrFile) ++ BodyArgs ++ " " ++ sh_quote(?API_BASE ++ Endpoint),
     try
         Output = os:cmd(Cmd),
