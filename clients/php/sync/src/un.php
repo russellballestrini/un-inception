@@ -113,8 +113,10 @@ class ApiException extends \Exception {
     }
 
     public static function extractRetryAfter(?array $r): ?int {
-        if ($r === null || !isset($r['retry_after_s']) || !is_numeric($r['retry_after_s'])) return null;
-        return max(0, (int)ceil((float)$r['retry_after_s']));
+        if ($r === null) return null;
+        $v = $r['retry_after_s'] ?? $r['retry_after'] ?? null;
+        if ($v === null || is_bool($v) || !is_numeric($v)) return null;
+        return max(0, (int)ceil((float)$v));
     }
 
     /** True when a body looks like a credit/payment failure. */
@@ -4392,7 +4394,7 @@ HELP;
     /**
      * POST /keys/self/rotate-secret with body {}, optionally with sudo headers.
      *
-     * @return array [httpCode, decodedBody]
+     * @return array [httpCode, decodedBody, rawBody, retryAfterSeconds|null]
      */
     private function rotatePost(string $publicKey, string $secretKey, ?string $otp = null, ?string $challenge = null): array {
         $path = '/keys/self/rotate-secret';
@@ -4415,12 +4417,12 @@ HELP;
         curl_setopt($ch, CURLOPT_TIMEOUT, 120);
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-        [$response, $httpCode, $error] = self::curlExecCapture($ch);
+        [$response, $httpCode, $error, $retryAfter] = self::curlExecCapture($ch);
         if ($response === false) {
             throw new ApiException("cURL error: {$error}");
         }
         $decoded = json_decode($response, true);
-        return [$httpCode, is_array($decoded) ? $decoded : []];
+        return [$httpCode, is_array($decoded) ? $decoded : [], (string)$response, $retryAfter];
     }
 
     /**
@@ -4439,10 +4441,10 @@ HELP;
                 fwrite(STDERR, "Error: no rotation in progress; run: un key --rotate\n");
                 exit(2);
             }
-            [$status, $data] = $this->rotatePost($pk, $sk, trim($opts['otp']), trim($challenge));
+            [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk, trim($opts['otp']), trim($challenge));
             @unlink($challengeFile);
         } else {
-            [$status, $data] = $this->rotatePost($pk, $sk);
+            [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk);
             if ($status === 428) {
                 $challenge = (string)($data['challenge_id'] ?? '');
                 if (stream_isatty(STDIN)) {
@@ -4453,7 +4455,7 @@ HELP;
                         fwrite(STDERR, "Error: cancelled\n");
                         exit(1);
                     }
-                    [$status, $data] = $this->rotatePost($pk, $sk, $otp, $challenge);
+                    [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk, $otp, $challenge);
                 } else {
                     if (!is_dir($dir)) {
                         mkdir($dir, 0700, true);
@@ -4480,6 +4482,12 @@ HELP;
             }
             $message = $data['message'] ?? $data['error'] ?? "HTTP {$status}";
             fwrite(STDERR, "Error: {$message}\n");
+            $rotateErr = ApiException::fromHttp($status, $rawBody, $retryAfter);
+            if ($rotateErr->isCreditRequired() || $rotateErr->isRateLimited()) {
+                foreach ($rotateErr->hintLines() as $line) {
+                    fwrite(STDERR, $line . "\n");
+                }
+            }
             exit(4);
         }
 

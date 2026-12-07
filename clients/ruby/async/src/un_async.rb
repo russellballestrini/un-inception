@@ -59,6 +59,7 @@
 
 require 'net/http'
 require 'uri'
+require 'time'
 require 'json'
 require 'openssl'
 require 'fileutils'
@@ -115,6 +116,25 @@ module UnAsync
       @retry_after = retry_after
     end
 
+    # Seconds to wait from a Retry-After value: delta-seconds (header string
+    # or JSON number) or an HTTP-date; nil when absent or unparseable.
+    #
+    # @param value [String, Numeric, nil]
+    # @return [Integer, nil]
+    def self.parse_retry_after(value)
+      return nil if value.nil? || value == true || value == false
+      return (value.negative? ? nil : value.ceil) if value.is_a?(Numeric)
+
+      text = value.to_s.strip
+      return nil if text.empty?
+      return text.to_i if text.match?(/\A\d+\z/)
+      return text.to_f.ceil if text.match?(/\A\d+\.\d+\z/)
+
+      [(Time.httpdate(text) - Time.now).ceil, 0].max
+    rescue ArgumentError
+      nil
+    end
+
     # Build an APIError from a non-2xx Net::HTTPResponse (or status/body/header)
     #
     # @param status [Integer] HTTP status code
@@ -137,12 +157,9 @@ module UnAsync
       url = [data['buy_credit_url'], fund['card_url'], data['topup_url']].find do |v|
         v.is_a?(String) && !v.empty?
       end
-      retry_after = nil
-      if retry_after_header.to_s.strip.match?(/\A\d+\z/)
-        retry_after = retry_after_header.to_s.strip.to_i
-      elsif data['retry_after_s'].is_a?(Numeric)
-        retry_after = data['retry_after_s'].ceil
-      end
+      retry_after = parse_retry_after(retry_after_header)
+      retry_after = parse_retry_after(data['retry_after_s']) if retry_after.nil?
+      retry_after = parse_retry_after(data['retry_after']) if retry_after.nil?
       new("#{prefix}: #{status} #{msg}", status_code: status, response_body: body,
                                           api_message: msg, upgrade_url: url, retry_after: retry_after)
     end

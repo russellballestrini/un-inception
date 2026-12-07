@@ -53,6 +53,7 @@
 
 require 'net/http'
 require 'uri'
+require 'time'
 require 'json'
 require 'openssl'
 require 'fileutils'
@@ -113,6 +114,25 @@ module Un
       @retry_after = retry_after
     end
 
+    # Seconds to wait from a Retry-After value: delta-seconds (header string
+    # or JSON number) or an HTTP-date; nil when absent or unparseable.
+    #
+    # @param value [String, Numeric, nil]
+    # @return [Integer, nil]
+    def self.parse_retry_after(value)
+      return nil if value.nil? || value == true || value == false
+      return (value.negative? ? nil : value.ceil) if value.is_a?(Numeric)
+
+      text = value.to_s.strip
+      return nil if text.empty?
+      return text.to_i if text.match?(/\A\d+\z/)
+      return text.to_f.ceil if text.match?(/\A\d+\.\d+\z/)
+
+      [(Time.httpdate(text) - Time.now).ceil, 0].max
+    rescue ArgumentError
+      nil
+    end
+
     # Build an APIError from a non-2xx Net::HTTPResponse (or status/body/header)
     #
     # @param status [Integer] HTTP status code
@@ -135,12 +155,9 @@ module Un
       url = [data['buy_credit_url'], fund['card_url'], data['topup_url']].find do |v|
         v.is_a?(String) && !v.empty?
       end
-      retry_after = nil
-      if retry_after_header.to_s.strip.match?(/\A\d+\z/)
-        retry_after = retry_after_header.to_s.strip.to_i
-      elsif data['retry_after_s'].is_a?(Numeric)
-        retry_after = data['retry_after_s'].ceil
-      end
+      retry_after = parse_retry_after(retry_after_header)
+      retry_after = parse_retry_after(data['retry_after_s']) if retry_after.nil?
+      retry_after = parse_retry_after(data['retry_after']) if retry_after.nil?
       new("#{prefix}: #{status} #{msg}", status_code: status, response_body: body,
                                           api_message: msg, upgrade_url: url, retry_after: retry_after)
     end
@@ -1932,7 +1949,11 @@ module Un
     #     end
     def health_check
       uri = URI("#{API_BASE}/health")
-      response = Net::HTTP.get_response(uri)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.open_timeout = 10
+      http.read_timeout = 10
+      response = http.request(Net::HTTP::Get.new(uri.request_uri))
       response.code == '200'
     rescue StandardError => e
       Un.last_error_value = "Health check failed: #{e.message}"
@@ -3984,7 +4005,7 @@ module Un
     end
 
     # POST /keys/self/rotate-secret with body {}, optionally with sudo headers.
-    # @return [Array] [status_code, parsed_body_hash]
+    # @return [Array] [status_code, parsed_body_hash, raw_body, retry_after_header]
     def rotate_post(public_key, secret_key, otp = nil, challenge = nil)
       path = '/keys/self/rotate-secret'
       body = '{}'
@@ -4010,7 +4031,7 @@ module Un
       rescue JSON::ParserError
         {}
       end
-      [response.code.to_i, data.is_a?(Hash) ? data : {}]
+      [response.code.to_i, data.is_a?(Hash) ? data : {}, response.body.to_s, response['Retry-After']]
     end
 
     # key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -4028,10 +4049,10 @@ module Un
           $stderr.puts 'Error: no rotation in progress; run: un key --rotate'
           exit(EXIT_INVALID_ARGS)
         end
-        status, data = rotate_post(pk, sk, options[:otp].strip, challenge)
+        status, data, raw_body, retry_after = rotate_post(pk, sk, options[:otp].strip, challenge)
         File.delete(challenge_file) if File.exist?(challenge_file)
       else
-        status, data = rotate_post(pk, sk)
+        status, data, raw_body, retry_after = rotate_post(pk, sk)
         if status == 428
           challenge = data['challenge_id'].to_s
           if $stdin.tty?
@@ -4043,7 +4064,7 @@ module Un
               $stderr.puts 'Error: cancelled'
               exit(EXIT_ERROR)
             end
-            status, data = rotate_post(pk, sk, otp, challenge)
+            status, data, raw_body, retry_after = rotate_post(pk, sk, otp, challenge)
           else
             FileUtils.mkdir_p(dir, mode: 0o700)
             File.chmod(0o700, dir)
@@ -4062,6 +4083,11 @@ module Un
         if status == 401
           $stderr.puts 'Error: authentication failed'
           exit(EXIT_AUTH_ERROR)
+        end
+        err = APIError.from_http(status, raw_body, retry_after_header: retry_after, prefix: 'Key rotation failed')
+        if err.credit_required? || err.rate_limited?
+          err.cli_lines.each { |line| $stderr.puts line }
+          exit(EXIT_API_ERROR)
         end
         $stderr.puts "Error: #{data['message'] || data['error'] || "HTTP #{status}"}"
         exit(EXIT_API_ERROR)

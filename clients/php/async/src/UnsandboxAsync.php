@@ -125,8 +125,10 @@ class AsyncApiException extends \Exception {
     }
 
     public static function extractRetryAfter(?array $r): ?int {
-        if ($r === null || !isset($r['retry_after_s']) || !is_numeric($r['retry_after_s'])) return null;
-        return max(0, (int)ceil((float)$r['retry_after_s']));
+        if ($r === null) return null;
+        $v = $r['retry_after_s'] ?? $r['retry_after'] ?? null;
+        if ($v === null || is_bool($v) || !is_numeric($v)) return null;
+        return max(0, (int)ceil((float)$v));
     }
 
     /** True when a body looks like a credit/payment failure. */
