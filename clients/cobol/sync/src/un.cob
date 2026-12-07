@@ -203,7 +203,11 @@
       *> captured headers), prints our body on 2xx, and otherwise prints
       *> "Error: HTTP <code>" plus body to stderr and exits 1. Curl
       *> failures (DNS, TLS, timeout) also exit 1.
-      *> Secret -H headers (Authorization, X-Timestamp, X-Signature,
+      *> Auth: callers set UNSB_TS / UNSB_SIG (UNSB_OTP / UNSB_CH for
+      *> sudo) in our environment and UNSB_HDR writes them into a private
+      *> 0600 -K config; bodies come on stdin (--data-binary @-), so no
+      *> header value or body rides any argv.
+      *> Any stray secret -H headers (Authorization, X-Timestamp, X-Signature,
       *> X-Sudo-*) are pulled off curl's argv into a private 0600 -K config
       *> file (control chars stripped, \ and " escaped as in UNSB_HDR) that
       *> our EXIT trap removes, so ps / /proc/PID/cmdline never show them.
@@ -212,6 +216,8 @@
            & "KF=$(umask 077; mktemp) || exit 1; "
            & "trap 'rm -f ""$HF"" ""$BF"" ""$KF""' EXIT; "
            & "chmod 600 ""$KF"" || exit 1; "
+           & "[ -z ""$UNSB_SIG"" ] || sh -c ""$UNSB_HDR"" >> ""$KF"" "
+           & "|| exit 1; "
            & "p=; for a do shift; if [ -n ""$p"" ]; then p=; "
            & "case ""$a"" in "
            & "Authorization:*|X-Timestamp:*|X-Signature:*|X-Sudo-*|"
@@ -236,7 +242,9 @@
            & "*) echo ""Error: HTTP $c"" >&2; "
            & "[ -z ""$b"" ] || printf '%s\n' ""$b"" >&2; exit 1;; esac".
       *> Curl config for our auth (and sudo) headers (POSIX sh). Usage:
-      *>   sh -c "$UNSB_HDR" _ TS SIG [OTP CHALLENGE] | curl -K - ...
+      *>   UNSB_TS=TS UNSB_SIG=SIG [UNSB_OTP=OTP UNSB_CH=CHALLENGE] \
+      *>     sh -c "$UNSB_HDR" | curl -K - ...
+      *> Values come from our environment, never from sh's argv.
       *> Keeps our public key, signature, OTP and challenge off curl's argv
       *> (ps shows argv to every user). Each value loses control chars and gets \
       *> and " escaped for curl's quoted config syntax; empty ones are
@@ -246,9 +254,9 @@
            & "sed 's/[\\""]/\\&/g'; }; "
            & "h() { [ -z ""$2"" ] || "
            & "printf 'header = ""%s: %s""\n' ""$1"" ""$(q ""$2"")""; }; "
-           & "h Authorization ""Bearer $UN_PK""; h X-Timestamp ""$1""; "
-           & "h X-Signature ""$2""; h X-Sudo-OTP ""$3""; "
-           & "h X-Sudo-Challenge ""$4""".
+           & "h Authorization ""Bearer $UN_PK""; "
+           & "h X-Timestamp ""$UNSB_TS""; h X-Signature ""$UNSB_SIG""; "
+           & "h X-Sudo-OTP ""$UNSB_OTP""; h X-Sudo-Challenge ""$UNSB_CH""".
 
        PROCEDURE DIVISION.
        MAIN-PROCEDURE.
@@ -731,14 +739,16 @@
                "{os: $os} else {} end)' < ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "HF=$(mktemp) && RF=$(mktemp) || exit 1; "
-               "trap 'rm -f ""$HF"" ""$RF""' EXIT; "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "HF=$(mktemp) && RF=$(mktemp) && "
+               "DF=$(umask 077; mktemp) || exit 1; "
+               "trap 'rm -f ""$HF"" ""$RF"" ""$DF""' EXIT; "
+               "printf %s ""$BODY"" > ""$DF"" || exit 1; "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API/execute"" "
                "-H 'Content-Type: application/json' "
-               "--data-binary ""$BODY"") || { echo 'Error: request "
+               "--data-binary @""$DF"") || { echo 'Error: request "
                "to /execute failed' >&2; exit 1; }; "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "BODY=$(echo ""$RESP"" | sed '$d'); "
@@ -773,9 +783,8 @@
        SESSION-LIST.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/sessions:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/sessions"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.sessions[] | "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/sessions"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.sessions[] | "
                '"\(.id) \(.shell) \(.status) \(.created_at)"'' '
                "2>/dev/null || echo 'No active sessions'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -786,10 +795,9 @@
        SESSION-KILL.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:DELETE:/sessions/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X DELETE "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X DELETE "
                """$UN_API/sessions/$UN_ID"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Session terminated: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -842,10 +850,10 @@
                """$FL"") || exit 1; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/sessions:$JSON"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$JSON"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/sessions"" "
                "-H 'Content-Type: application/json' "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"" --data-binary ""$JSON"" && "
+               "--data-binary @- && "
                "printf '\033[33m%s\033[0m\n' 'Session created (WebSocket required)'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -855,9 +863,8 @@
        SERVICE-LIST.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.services[] | "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.services[] | "
                '"\(.id) \(.name) \(.status)"'' '
                "2>/dev/null || echo 'No services'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -868,10 +875,9 @@
        SERVICE-INFO.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
                """$UN_API/services/$UN_ID"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -880,10 +886,9 @@
        SERVICE-LOGS.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
                """$UN_API/services/$UN_ID/logs"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.logs'"
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.logs'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -892,10 +897,9 @@
        SERVICE-SLEEP.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/freeze:"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X POST "
                """$UN_API/services/$UN_ID/freeze"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Service frozen: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -905,10 +909,9 @@
        SERVICE-WAKE.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/unfreeze:"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X POST "
                """$UN_API/services/$UN_ID/unfreeze"" "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Service unfreezing: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -918,7 +921,7 @@
        SERVICE-DESTROY.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:DELETE:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API/services/$UN_ID""); "
@@ -934,8 +937,8 @@
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:DELETE:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(sh -c ""$UNSB_HDR"" _ ""$TS2"" ""$SIG2"" ""$OTP"" "
-               """$CHALLENGE_ID"" | "
+               "RESP2=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "UNSB_CH=""$CHALLENGE_ID"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API/services/$UN_ID""); "
@@ -971,11 +974,11 @@
                "DBODY='{""command"":""cat /tmp/bootstrap.sh""}'; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/execute:$DBODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_REQ"" _ -X POST "
+               "RESP=$(printf %s ""$DBODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
                """$UN_API/services/$UN_ID/execute"" "
                "-H 'Content-Type: application/json' "
-               "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H ""Authorization: Bearer $UN_PK"" --data-binary ""$DBODY"") || exit 1; "
+               "--data-binary @-) || exit 1; "
                "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // empty'); "
                "if [ -n ""$STDOUT"" ]; then "
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1101,10 +1104,9 @@
        SERVICE-ENV-STATUS.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services/$UN_TARGET/env:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services/$UN_TARGET/env"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services/$UN_TARGET/env"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1130,12 +1132,10 @@
                "to set' >&2; exit 1; fi; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:PUT:/services/$UN_TARGET/env:$ENV_CONTENT"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API/services/$UN_TARGET/env"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
+               "R=$(printf %s ""$ENV_CONTENT"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API/services/$UN_TARGET/env"" "
                "-H 'Content-Type: text/plain' "
-               "--data-binary ""$ENV_CONTENT"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "--data-binary @-) || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1144,10 +1144,9 @@
        SERVICE-ENV-EXPORT.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services/$UN_TARGET/env/export:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_TARGET/env/export"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq -r '.content // empty'"
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_TARGET/env/export"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.content // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1156,10 +1155,9 @@
        SERVICE-ENV-DELETE.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:DELETE:/services/$UN_TARGET/env:"" | sh -c ""$UNSB_HMAC""); "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API/services/$UN_TARGET/env"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" >/dev/null && "
+               ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Vault deleted for: $UN_TARGET"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1188,12 +1186,10 @@
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services"" "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"") || exit 1; "
+               "--data-binary @-) || exit 1; "
                "SVC_ID=$(echo ""$RESP"" | jq -r '.id // empty'); "
                "if [ -n ""$SVC_ID"" ]; then "
                "printf '\033[32m%s\033[0m\n' ''""$SVC_ID""' created'; "
@@ -1217,12 +1213,10 @@
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"" | "
                "sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$ENV_CONTENT"" | UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" "
                "sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API/services/$SVC_ID/env"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS2"" "
-               "-H ""X-Signature: $SIG2"" "
                "-H 'Content-Type: text/plain' "
-               "--data-binary ""$ENV_CONTENT"" >/dev/null && "
+               "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' 'Vault configured'; fi; "
                "else echo ""$RESP"" | jq .; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1321,7 +1315,7 @@
                "    printf '\''header = ""Content-Type: application/json""\n'\''"
                X"0A"
       *> Auth + sudo headers via UNSB_HDR: CR/LF stripped, \ and " escaped
-               "    sh -c ""$UNSB_HDR"" _ ""$ts"" ""$sig"" ""$1"" ""$2"""
+               "    UNSB_TS=""$ts"" UNSB_SIG=""$sig"" UNSB_OTP=""$1"" UNSB_CH=""$2"" sh -c ""$UNSB_HDR"""
                X"0A"
                "    printf '\''data = ""{}""\n'\''; } | curl -s --connect-timeout 30 "
                "--max-time 120 -K - -D ""$HF"" -o ""$RB"" "
@@ -1469,7 +1463,7 @@
                X"0A"
                "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT"
                X"0A"
-               "raw=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "raw=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST ""$UN_API/keys/"
                "validate"") || { echo 'Error: request"
@@ -1564,12 +1558,10 @@
                "V=$(jq -n --arg v ""$UN_VCPU"" '$v | tonumber') || exit 1; "
                "BODY=""{\""vcpu\"":$V}""; "
                "SIG=$(printf %s ""$TS:PATCH:/services/$UN_ID:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API/services/$UN_ID"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" >/dev/null && "
+               "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Service resized to $V vCPU, "
                "$((V * 2)) GB RAM"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1602,12 +1594,10 @@
                "BODY=$(jq -cn --argjson u ""$UN_UOD_ENABLED"" "
                "'{unfreeze_on_demand: $u}') || exit 1; "
                "SIG=$(printf %s ""$TS:PATCH:/services/$UN_ID:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API/services/$UN_ID"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" >/dev/null && "
+               "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' "
                """Service unfreeze_on_demand set to $UN_UOD_ENABLED"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1646,10 +1636,9 @@
                    "TS=$(date +%s); "
                    "SIG=$(printf %s ""$TS:GET:/languages:"" | "
                    "sh -c ""$UNSB_HMAC""); "
-                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
-                   "-H ""Authorization: Bearer $UN_PK"" "
-                   "-H ""X-Timestamp: $TS"" "
-                   "-H ""X-Signature: $SIG"") || exit 1; "
+                   "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+                   "sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
+                   ") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
                    "if [ -n ""$CACHE_DIR"" ] && mkdir -p ""$CACHE_DIR"" 2>/dev/null "
                    "&& [ ! -L ""$CACHE_DIR"" ] && chmod 700 ""$CACHE_DIR"" && "
@@ -1677,10 +1666,9 @@
                    "TS=$(date +%s); "
                    "SIG=$(printf %s ""$TS:GET:/languages:"" | "
                    "sh -c ""$UNSB_HMAC""); "
-                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
-                   "-H ""Authorization: Bearer $UN_PK"" "
-                   "-H ""X-Timestamp: $TS"" "
-                   "-H ""X-Signature: $SIG"") || exit 1; "
+                   "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+                   "sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
+                   ") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
                    "if [ -n ""$CACHE_DIR"" ] && mkdir -p ""$CACHE_DIR"" 2>/dev/null "
                    "&& [ ! -L ""$CACHE_DIR"" ] && chmod 700 ""$CACHE_DIR"" && "
@@ -1752,10 +1740,8 @@
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/images:"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1764,10 +1750,8 @@
        IMAGE-INFO.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images/$UN_ID"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images/$UN_ID"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1776,7 +1760,7 @@
        IMAGE-DELETE.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:DELETE:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API/images/$UN_ID""); "
@@ -1792,8 +1776,8 @@
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:DELETE:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(sh -c ""$UNSB_HDR"" _ ""$TS2"" ""$SIG2"" ""$OTP"" "
-               """$CHALLENGE_ID"" | "
+               "RESP2=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "UNSB_CH=""$CHALLENGE_ID"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API/images/$UN_ID""); "
@@ -1821,12 +1805,10 @@
            STRING "TS=$(date +%s); "
                "BODY='{}'; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/lock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/lock"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" >/dev/null && "
+               "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Image locked: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1837,12 +1819,12 @@
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "BODY='{}'; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API/images/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-d ""$BODY""); "
+               "-d {}); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "RESP_BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
@@ -1855,13 +1837,13 @@
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:POST:/images/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(sh -c ""$UNSB_HDR"" _ ""$TS2"" ""$SIG2"" ""$OTP"" "
-               """$CHALLENGE_ID"" | "
+               "RESP2=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "UNSB_CH=""$CHALLENGE_ID"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API/images/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-d ""$BODY""); "
+               "-d {}); "
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
@@ -1912,12 +1894,10 @@
                "(if $n != """" then {name: $n} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/publish:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/publish"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" && "
+               "--data-binary @- && "
                "printf '\033[32m%s\033[0m\n' 'Image published'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1929,12 +1909,10 @@
                "BODY=$(jq -cn --arg v ""$UN_VIS"" '{visibility: $v}') "
                "|| exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/visibility:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/visibility"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" >/dev/null && "
+               "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Image visibility set to: $UN_VIS"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1963,12 +1941,10 @@
                "(if $p != """" then {ports: ($p | split("","") "
                "| map(tonumber))} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/spawn:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/spawn"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" && "
+               "--data-binary @- && "
                "printf '\033[32m%s\033[0m\n' 'Service spawned from image'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1992,12 +1968,10 @@
                "BODY=$(jq -cn --arg n ""$UN_NAME"" "
                "'if $n != """" then {name: $n} else {} end') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/clone"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"" && "
+               "--data-binary @- && "
                "printf '\033[32m%s\033[0m\n' 'Image cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -2054,10 +2028,8 @@
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/snapshots:"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2066,10 +2038,9 @@
        SNAPSHOT-INFO.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots/$UN_ID"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots/$UN_ID"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2078,7 +2049,7 @@
        SNAPSHOT-DELETE.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:DELETE:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API/snapshots/$UN_ID""); "
@@ -2089,8 +2060,8 @@
                "if [ -n ""$OTP"" ]; then "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:DELETE:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_HDR"" _ ""$TS2"" ""$SIG2"" ""$OTP"" | "
-               "sh -c ""$UNSB_REQ"" _ -K - -X DELETE ""$UN_API/snapshots/$UN_ID"""
+               "R=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API/snapshots/$UN_ID"""
                ") || exit 1; printf '%s\n' ""$R"" | jq .; "
                "printf '\033[32m%s\033[0m\n' 'Snapshot deleted'; fi; "
                "else printf %s ""$BODY"" | sh -c ""$UNSB_PAYERR"" _ "
@@ -2104,10 +2075,9 @@
        SNAPSHOT-LOCK.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/lock:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/lock"" "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq . && "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/lock"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot locked'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -2118,12 +2088,12 @@
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "BODY='{}'; "
                "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SIG"" | "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API/snapshots/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-d ""$BODY""); "
+               "-d {}); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -1); "
                "BODY_RESP=$(echo ""$RESP"" | head -n -1); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
@@ -2131,11 +2101,11 @@
                "if [ -n ""$OTP"" ]; then "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:POST:/snapshots/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_HDR"" _ ""$TS2"" ""$SIG2"" ""$OTP"" | "
-               "sh -c ""$UNSB_REQ"" _ -K - -X POST "
+               "R=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
                """$UN_API/snapshots/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq .; "
+               "-d {}) || exit 1; printf '%s\n' ""$R"" | jq .; "
                "printf '\033[32m%s\033[0m\n' 'Snapshot unlocked'; fi; "
                "else printf %s ""$BODY_RESP"" | sh -c ""$UNSB_PAYERR"" _ "
                """$HTTP_CODE"" ""$HF"" || exit 1; echo ""$BODY_RESP"" | jq .; "
@@ -2149,12 +2119,10 @@
            STRING "TS=$(date +%s); "
                "BODY='{}'; "
                "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/restore:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/restore"" "
+               "R=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/restore"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
+               "--data-binary @-) || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot restored'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -2198,12 +2166,10 @@
                "| map(tonumber))} else {} end) + "
                "(if $sh != """" then {shell: $sh} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/clone"" "
+               "R=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/clone"" "
                "-H 'Content-Type: application/json' "
-               "-H ""Authorization: Bearer $UN_PK"" "
-               "-H ""X-Timestamp: $TS"" "
-               "-H ""X-Signature: $SIG"" "
-               "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
+               "--data-binary @-) || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -2326,9 +2292,15 @@
                    WHEN "--follow"
                        MOVE "1" TO WS-LOG-FOLLOW
                    WHEN OTHER
-      *> Bare positional source (paas logs api); unknown flags ignored
-                       IF WS-LOG-ARG(1:1) NOT = "-"
-                           MOVE WS-LOG-ARG TO WS-LOG-SRC
+      *> --cursor-file=PATH (empty value keeps our default cursor);
+      *> bare positional source (paas logs api); unknown flags ignored
+                       IF WS-LOG-ARG(1:14) = "--cursor-file="
+                           MOVE SPACES TO WS-LOG-CURSOR
+                           MOVE WS-LOG-ARG(15:) TO WS-LOG-CURSOR
+                       ELSE
+                           IF WS-LOG-ARG(1:1) NOT = "-"
+                               MOVE WS-LOG-ARG TO WS-LOG-SRC
+                           END-IF
                        END-IF
                END-EVALUATE
            END-PERFORM.
@@ -2382,22 +2354,29 @@
                "[ -n ""$L"" ] || L=0; [ ""$L"" -lt 1 ] && L=1; [ ""$L"" -gt "
                "10000 ] && L=10000"
                X"0A"
-               "CF=${UN_LCURSOR:-$HOME/.unsandbox/paas_log_cursor}; "
-               "CD=$(dirname ""$CF"")"
+               "CF=$UN_LCURSOR; [ -z ""$CF"" ] && [ -n ""$HOME"" ] && "
+               "CF=$HOME/.unsandbox/paas_log_cursor"
                X"0A"
-               "wcur() { if [ -z ""$UN_LCURSOR"" ]; then mkdir -p ""$CD"" "
-               "&& chmod 700 ""$CD"" || return 0"
+               "CD=; [ -z ""$CF"" ] || CD=$(dirname -- ""$CF"")"
                X"0A"
-               "  else mkdir -p ""$CD"" || return 0; fi"
+      *> Only our default cursor gets its parent created; a custom
+      *> --cursor-file parent must already exist
+               "wcur() { [ -n ""$CF"" ] || return 0"
+               X"0A"
+               "  if [ -z ""$UN_LCURSOR"" ]; then mkdir -p -- ""$CD"" "
+               "&& chmod 700 -- ""$CD"" || return 0; fi"
                X"0A"
                "  [ ! -L ""$CF"" ] || return 0; T=$(mktemp "
                """$CD/.paas_log_cursor.XXXXXX"") || return 0"
                X"0A"
-               "  chmod 600 ""$T"" && date +%s > ""$T"" && mv -f ""$T"" ""$CF"" "
-               "|| rm -f ""$T""; } 2>/dev/null"
+               "  chmod 600 -- ""$T"" && date +%s > ""$T"" && "
+               "mv -f -- ""$T"" ""$CF"" || rm -f -- ""$T""; } 2>/dev/null"
+               X"0A"
+               "C0=; [ -n ""$CF"" ] && [ ! -L ""$CF"" ] && [ -f ""$CF"" ] && "
+               "C0=$(head -n 1 -- ""$CF"" 2>/dev/null)"
                X"0A"
                "if [ ""$UN_LSINCE_SET"" = 1 ]; then SN=$UN_LSINCE; else "
-               "SN=5m; C0=$(head -n 1 ""$CF"" 2>/dev/null)"
+               "SN=5m"
                X"0A"
                "  case ""$C0"" in ''|*[!0-9]*) ;; *) if [ ""$C0"" -gt 0 ] "
                "2>/dev/null; then"
@@ -2435,7 +2414,7 @@
                X"0A"
                "  TS=$(date +%s); SG=$(sig ""$TS"" ""$P"")"
                X"0A"
-               "  C=$(sh -c ""$UNSB_HDR"" _ ""$TS"" ""$SG"" | "
+               "  C=$(UNSB_TS=""$TS"" UNSB_SIG=""$SG"" sh -c ""$UNSB_HDR"" | "
                "curl -s --connect-timeout 30 --max-time 120 -K - -D "
                """$HF"" -o ""$BF"" -w '%{http_code}' \"
                X"0A"
@@ -2481,7 +2460,7 @@
                "  : > ""$HF""; : > ""$BF""; rm -f ""$W/t""; ST=$(date +%s); "
                "SG=$(sig ""$ST"" ""$P"")"
                X"0A"
-               "  sh -c ""$UNSB_HDR"" _ ""$ST"" ""$SG"" | "
+               "  UNSB_TS=""$ST"" UNSB_SIG=""$SG"" sh -c ""$UNSB_HDR"" | "
                "curl -s -N --connect-timeout 30 -y 120 -Y 1 -K - -D ""$HF"" "
                "-H ""Accept: text/event-stream"" ""$@"" \"
                X"0A"

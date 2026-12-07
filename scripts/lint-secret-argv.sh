@@ -42,11 +42,13 @@ fi
 # Authorization: Bearer / X-Signature must never ride curl's argv either:
 # the bearer identifies the account and a fresh signature is a replayable
 # credential for its timestamp window. Strict for every script, CI file,
-# Makefile and SDK, except the 8 audited wrapper SDKs whose curl wrapper
+# Makefile and SDK, except the 5 audited wrapper SDKs whose curl wrapper
 # intercepts -H/--header and rewrites it into a private -K config before
 # curl ever runs. Do not add to this list without auditing that wrapper.
+# un.awk, un.f90 and un.cob left this list: they no longer put these headers
+# on any argv (auth_cfg_file -K / UNSB_TS+UNSB_SIG env into UNSB_HDR).
 AUTH_PAT="(-H|--header)[[:space:]=,]+[\\\\]?[\"']?(Authorization:[[:space:]]*Bearer|X-Signature:)"
-AUTH_WRAPPERS='^(un\.awk|un\.cob|un\.forth|un\.f90|un\.pro|un\.clj|un\.lisp|un\.hs)$'
+AUTH_WRAPPERS='^(un\.forth|un\.pro|un\.clj|un\.lisp|un\.hs)$'
 auth_files=$(for f in $FILES; do
     basename "$f" | grep -qE -- "$AUTH_WRAPPERS" || echo "$f"
 done)
@@ -54,6 +56,18 @@ auth_hits=$(grep -nE -- "$AUTH_PAT" $auth_files 2>/dev/null)
 if [ -n "$auth_hits" ]; then
     echo "FAIL: Authorization: Bearer / X-Signature passed as a -H/--header argv value; feed headers via -K - / a private 0600 config"
     echo "$auth_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Request bodies (vault .env content, user source, JSON payloads) must not ride
+# curl's or a child shell's argv either: pipe them in (--data-binary @-) or
+# write them to a private umask 077 file (--data-binary @FILE). Strict for
+# every scanned file, wrapper SDKs included.
+BODY_PAT='(--data|--data-binary|-d)[[:space:]]+\\?["'"'"']{0,2}\$\{?(ENV_CONTENT|BODY|JSON|DBODY)([^A-Za-z0-9_]|$)'
+body_hits=$(grep -nE -- "$BODY_PAT" $FILES 2>/dev/null)
+if [ -n "$body_hits" ]; then
+    echo "FAIL: request body (\$ENV_CONTENT / \$BODY / \$JSON / \$DBODY) passed as a -d/--data/--data-binary argv value; use --data-binary @- or a private 0600 file"
+    echo "$body_hits" | sed 's/^/    /' | cut -c1-200
     fail=1
 fi
 

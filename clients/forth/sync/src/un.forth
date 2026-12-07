@@ -781,8 +781,8 @@ variable sa-fid
         r@ write-sh-quoted
         s\" \n" r@ write-file throw
         s\"   if [ -L \"$DUMP_FILE\" ]; then echo \"Error: refusing to write through symlink: $DUMP_FILE\" >&2; exit 1; fi" r@ write-line throw
-        s\"   DUMP_TMP=$(mktemp \"$(dirname -- \"$DUMP_FILE\")/.un-bootstrap.XXXXXX\") || exit 1" r@ write-line throw
-        s\"   if chmod 600 \"$DUMP_TMP\" && printf '%s\\n' \"$STDOUT\" > \"$DUMP_TMP\" && mv -f -- \"$DUMP_TMP\" \"$DUMP_FILE\"; then echo \"Bootstrap saved to $DUMP_FILE\"; else rm -f -- \"$DUMP_TMP\"; echo \"Error: could not write $DUMP_FILE\" >&2; exit 1; fi" r@ write-line throw
+        s\"   DUMP_TMP=$(umask 077; mktemp \"$(dirname -- \"$DUMP_FILE\")/.un-bootstrap.XXXXXX\") || exit 1" r@ write-line throw
+        s\"   if chmod 700 -- \"$DUMP_TMP\" && printf '%s\\n' \"$STDOUT\" > \"$DUMP_TMP\" && mv -f -- \"$DUMP_TMP\" \"$DUMP_FILE\"; then echo \"Bootstrap saved to $DUMP_FILE\"; else rm -f -- \"$DUMP_TMP\"; echo \"Error: could not write $DUMP_FILE\" >&2; exit 1; fi" r@ write-line throw
     then
     s\" else" r@ write-line throw
     s\"   echo -e '\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m' >&2" r@ write-line throw
@@ -2142,6 +2142,7 @@ variable rot-len
     s\"     --grep) [ $# -ge 2 ] && { UN_GREP=$2; shift; } ;;" r@ write-line throw
     s\"     --level|-l) [ $# -ge 2 ] && { UN_LEVEL=$2; shift; } ;;" r@ write-line throw
     s\"     --cursor-file) [ $# -ge 2 ] && { UN_CURSOR=$2; shift; } ;;" r@ write-line throw
+    s\"     --cursor-file=*) UN_CURSOR=${1#--cursor-file=} ;;" r@ write-line throw
     s\"     --follow|-f) UN_FOLLOW=1 ;;" r@ write-line throw
     s\"     --json) UN_JSON=1 ;;" r@ write-line throw
     s\"     -h|--help) UN_HELP=1 ;;" r@ write-line throw
@@ -2170,14 +2171,14 @@ variable rot-len
     s\" N=0; if [[ $UN_LINES =~ ^[[:space:]]*(-?)([0-9]{1,9}) ]]; then N=$((10#${BASH_REMATCH[2]})); [ -n \"${BASH_REMATCH[1]}\" ] && N=$((-N)); fi" r@ write-line throw
     s\" [ -z \"$UN_LINES\" ] && N=100; [ \"$N\" -lt 1 ] && N=1; [ \"$N\" -gt 10000 ] && N=10000; UN_LINES=$N" r@ write-line throw
     s\" CUR=$UN_CURSOR; [ -z \"$CUR\" ] && [ -n \"$HOME\" ] && CUR=$HOME/.unsandbox/paas_log_cursor" r@ write-line throw
-    s\" if [ -z \"$UN_SINCE\" ]; then UN_SINCE=5m; T0=; [ -n \"$CUR\" ] && [ ! -L \"$CUR\" ] && [ -f \"$CUR\" ] && T0=$(head -n1 \"$CUR\" 2>/dev/null)" r@ write-line throw
+    s\" if [ -z \"$UN_SINCE\" ]; then UN_SINCE=5m; T0=; [ -n \"$CUR\" ] && [ ! -L \"$CUR\" ] && [ -f \"$CUR\" ] && T0=$(head -n1 -- \"$CUR\" 2>/dev/null)" r@ write-line throw
     s\"   case $T0 in ''|*[!0-9]*) ;; *) if [ \"${#T0}\" -le 12 ] && [ \"$T0\" -gt 0 ]; then A=$(( $(date +%s) - T0 )); [ \"$A\" -lt 5 ] && A=5; UN_SINCE=${A}s; fi ;; esac" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" ue() { local LC_ALL=C s=$1 o= c i; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case $c in [a-zA-Z0-9.~_-]) o+=$c ;; *) printf -v c '%%%02X' \"'$c\"; o+=$c ;; esac; done; printf %s \"$o\"; }" r@ write-line throw
     s\" qa() { [ -n \"$2\" ] && Q=\"$Q${Q:+&}$1=$(ue \"$2\")\"; return 0; }" r@ write-line throw
-    s\" wcur() { local d t; [ -n \"$CUR\" ] || return 0; d=$(dirname \"$CUR\"); [ -z \"$UN_CURSOR\" ] && { mkdir -p \"$d\" && chmod 700 \"$d\"; } 2>/dev/null" r@ write-line throw
+    s\" wcur() { local d t; [ -n \"$CUR\" ] || return 0; d=$(dirname -- \"$CUR\"); [ -z \"$UN_CURSOR\" ] && { mkdir -p -- \"$d\" && chmod 700 -- \"$d\"; } 2>/dev/null" r@ write-line throw
     s\"   [ -L \"$CUR\" ] && return 0; t=$(mktemp \"$d/.paas_log_cursor.XXXXXX\" 2>/dev/null) || return 0" r@ write-line throw
-    s\"   { chmod 600 \"$t\" && date +%s > \"$t\" && mv -f \"$t\" \"$CUR\"; } 2>/dev/null || rm -f \"$t\"; return 0; }" r@ write-line throw
+    s\"   { chmod 600 -- \"$t\" && date +%s > \"$t\" && mv -f -- \"$t\" \"$CUR\"; } 2>/dev/null || rm -f -- \"$t\"; return 0; }" r@ write-line throw
     s\" st() { awk 'substr($1,1,5)==\"HTTP/\"{c=$2} END{print c+0}' \"$1\" 2>/dev/null; }" r@ write-line throw
     s\" credit() { jq -e '(.error // \"\") as $e | ([\"credit_required\",\"out_of_credit\",\"payment_required\",\"insufficient_credit\"] | index([$e])) or ((.buy_credit_url // (.fund | objects | .card_url) // .topup_url // \"\") | tostring | length > 0)' \"$1\" >/dev/null 2>&1; }" r@ write-line throw
     s\" herr() { local e m ra; e=$(jq -r '.error // empty' \"$2\" 2>/dev/null); m=$(jq -r '.message // .error // empty' \"$2\" 2>/dev/null)" r@ write-line throw
