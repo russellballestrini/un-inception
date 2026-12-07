@@ -195,6 +195,12 @@ unsandbox_home_dir <- function() {
     file.path(home, ".unsandbox")
 }
 
+# TRUE when path is a symlink (dangling included). Base R has no lstat or
+# O_NOFOLLOW; Sys.readlink returns "" for anything that is not a symlink.
+is_symlink <- function(path) {
+    isTRUE(nzchar(Sys.readlink(path)))
+}
+
 #' Get Credentials
 #'
 #' Retrieves API credentials from multiple sources in priority order:
@@ -223,6 +229,8 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
             "accounts.csv"
         )
         for (accounts_file in search_paths) {
+            # Refuse symlinked credential files
+            if (is_symlink(accounts_file)) next
             if (file.exists(accounts_file)) {
                 lines <- readLines(accounts_file, warn = FALSE)
                 valid <- list()
@@ -1662,7 +1670,7 @@ paas_cursor_path <- function() {
 
 paas_read_cursor <- function() {
     p <- paas_cursor_path()
-    if (is.null(p) || !file.exists(p)) return(NULL)
+    if (is.null(p) || is_symlink(p) || !file.exists(p)) return(NULL)
     ts <- suppressWarnings(as.numeric(trimws(readLines(p, n = 1, warn = FALSE))))
     if (length(ts) == 0 || is.na(ts) || ts <= 0) return(NULL)
     paste0(max(5, as.integer(Sys.time()) - ts), "s")
@@ -1674,8 +1682,8 @@ paas_read_cursor <- function() {
 # any content is written, then rename over our target. Staging is removed on
 # any error. Base R has no O_EXCL open, so our private dir provides exclusivity.
 # Returns TRUE / FALSE.
-write_private_atomic <- function(path, content) {
-    if (nzchar(Sys.readlink(path))) return(FALSE)
+write_private_atomic <- function(path, content, mode = "0600") {
+    if (is_symlink(path)) return(FALSE)
     old_umask <- Sys.umask("077")
     on.exit(Sys.umask(old_umask), add = TRUE)
     stage <- NULL
@@ -1688,7 +1696,7 @@ write_private_atomic <- function(path, content) {
     tmp <- file.path(stage, "data")
     ok <- tryCatch({
         if (!file.create(tmp, showWarnings = FALSE)) stop("create failed")
-        if (!Sys.chmod(tmp, "0600", use_umask = FALSE)) stop("chmod failed")
+        if (!Sys.chmod(tmp, mode, use_umask = FALSE)) stop("chmod failed")
         con <- file(tmp, open = "wb")
         tryCatch(writeChar(content, con, eos = NULL, useBytes = TRUE), finally = close(con))
         file.rename(tmp, path)
@@ -2325,7 +2333,7 @@ load_languages_cache <- function() {
         return(NULL)
     }
     # Refuse symlinks (base R has no O_NOFOLLOW) and anything but a regular file
-    if (nzchar(Sys.readlink(cache_path)) || isTRUE(file.info(cache_path)$isdir)) {
+    if (is_symlink(cache_path) || isTRUE(file.info(cache_path)$isdir)) {
         return(NULL)
     }
 
@@ -2412,7 +2420,7 @@ credentials_csv_path <- function(account_index = -1) {
     }
     home_dir <- unsandbox_home_dir()
     for (accounts_file in c(if (!is.null(home_dir)) file.path(home_dir, "accounts.csv"), "accounts.csv")) {
-        if (!file.exists(accounts_file)) next
+        if (is_symlink(accounts_file) || !file.exists(accounts_file)) next
         n <- 0
         for (line in readLines(accounts_file, warn = FALSE)) {
             trimmed <- trimws(line)
@@ -2431,6 +2439,7 @@ credentials_csv_path <- function(account_index = -1) {
 # Every other line, field, comment and our order stay as they are.
 # Refuses symlinks; private 0600 temp in our same directory, then rename.
 rewrite_accounts_csv <- function(path, public_key, new_secret) {
+    if (is_symlink(path)) return(FALSE)
     size <- file.info(path)$size
     if (is.na(size)) return(FALSE)
     txt <- if (size > 0) readChar(path, size, useBytes = TRUE) else ""
@@ -2501,6 +2510,10 @@ cmd_key_rotate <- function(args) {
         "rotate-", substr(digest(public_key, algo = "sha256", serialize = FALSE), 1, 16), ".challenge"))
 
     if (!is.null(args$otp)) {
+        if (is_symlink(challenge_file)) {
+            cat(sprintf("%sError: refusing to read symlinked challenge file %s%s\n", RED, challenge_file, RESET), file = stderr())
+            quit(status = 2)
+        }
         if (!file.exists(challenge_file)) {
             cat(sprintf("%sError: no rotation in progress; run: un key --rotate%s\n", RED, RESET), file = stderr())
             quit(status = 2)
@@ -3022,10 +3035,10 @@ cmd_service <- function(args) {
         if (!is.null(result$stdout) && result$stdout != "") {
             bootstrap <- result$stdout
             if (!is.null(args$dump_file)) {
-                # Write to file
+                # Atomic 0700 temp + rename; refuses a symlink at our target
                 tryCatch({
-                    writeLines(bootstrap, args$dump_file)
-                    Sys.chmod(args$dump_file, mode = "0755")
+                    if (is_symlink(args$dump_file)) stop("refusing to write through symlink")
+                    if (!write_private_atomic(args$dump_file, paste0(bootstrap, "\n"), mode = "0700")) stop("atomic write failed")
                     cat(sprintf("Bootstrap saved to %s\n", args$dump_file))
                 }, error = function(e) {
                     cat(sprintf("%sError: Could not write to %s: %s%s\n", RED, args$dump_file, e$message, RESET), file = stderr())

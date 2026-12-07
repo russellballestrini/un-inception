@@ -494,13 +494,29 @@ sub wait_job {
     return undef;
 }
 
+# Validate a resource ID used as one URL path segment: reject empty, ".", and
+# anything containing "..", "/", "\", "?", "#", "%", whitespace or control
+# chars, so an ID can never retarget a signed request at another endpoint.
+# Sets last_error on failure.
+sub _seg {
+    my ($v) = @_;
+    if (!defined $v || ref($v) || $v eq '' || $v eq '.' || index($v, '..') >= 0
+        || $v =~ m{[/\\?#%\s\x00-\x1f\x7f]}) {
+        set_error('Invalid resource ID: ' . (defined $v ? "'$v'" : '(undef)'));
+        return 0;
+    }
+    return 1;
+}
+
 sub get_job {
     my ($job_id, %opts) = @_;
+    _seg($job_id) or return undef;
     return api_request('GET', "/jobs/$job_id", undef, %opts);
 }
 
 sub cancel_job {
     my ($job_id, %opts) = @_;
+    _seg($job_id) or return undef;
     return api_request('DELETE', "/jobs/$job_id", undef, %opts);
 }
 
@@ -545,6 +561,7 @@ sub session_list {
 
 sub session_get {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('GET', "/sessions/$session_id", undef, %opts);
 }
 
@@ -564,31 +581,37 @@ sub session_create {
 
 sub session_destroy {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('DELETE', "/sessions/$session_id", undef, %opts);
 }
 
 sub session_freeze {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('POST', "/sessions/$session_id/freeze", {}, %opts);
 }
 
 sub session_unfreeze {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('POST', "/sessions/$session_id/unfreeze", {}, %opts);
 }
 
 sub session_boost {
     my ($session_id, $vcpu, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('POST', "/sessions/$session_id/boost", { vcpu => $vcpu }, %opts);
 }
 
 sub session_unboost {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('POST', "/sessions/$session_id/unboost", {}, %opts);
 }
 
 sub session_execute {
     my ($session_id, $command, %opts) = @_;
+    _seg($session_id) or return undef;
     return api_request('POST', "/sessions/$session_id/execute", { command => $command }, %opts);
 }
 
@@ -603,6 +626,7 @@ sub service_list {
 
 sub service_get {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('GET', "/services/$service_id", undef, %opts);
 }
 
@@ -625,37 +649,44 @@ sub service_create {
 
 sub service_destroy {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request_with_sudo('DELETE', "/services/$service_id", undef, %opts);
 }
 
 sub service_freeze {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('POST', "/services/$service_id/freeze", {}, %opts);
 }
 
 sub service_unfreeze {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('POST', "/services/$service_id/unfreeze", {}, %opts);
 }
 
 sub service_lock {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('POST', "/services/$service_id/lock", {}, %opts);
 }
 
 sub service_unlock {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request_with_sudo('POST', "/services/$service_id/unlock", {}, %opts);
 }
 
 sub service_set_unfreeze_on_demand {
     my ($service_id, $enabled, %opts) = @_;
+    _seg($service_id) or return undef;
     my $body = { unfreeze_on_demand => ($enabled ? JSON::PP::true : JSON::PP::false) };
     return api_request('PATCH', "/services/$service_id", $body, %opts);
 }
 
 sub service_redeploy {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     my $body = {};
     $body->{bootstrap} = $opts{bootstrap} if $opts{bootstrap};
     $body->{input_files} = $opts{input_files} if $opts{input_files};
@@ -664,6 +695,7 @@ sub service_redeploy {
 
 sub service_logs {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     my $endpoint = "/services/$service_id/logs";
     $endpoint .= "?lines=$opts{lines}" if $opts{lines};
     return api_request('GET', $endpoint, undef, %opts);
@@ -671,6 +703,7 @@ sub service_logs {
 
 sub service_execute {
     my ($service_id, $command, %opts) = @_;
+    _seg($service_id) or return undef;
     my $body = { command => $command };
     $body->{timeout} = $opts{timeout} if $opts{timeout};
     return api_request('POST', "/services/$service_id/execute", $body, %opts);
@@ -678,27 +711,32 @@ sub service_execute {
 
 sub service_env_get {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('GET', "/services/$service_id/env", undef, %opts);
 }
 
 sub service_env_set {
     my ($service_id, $env_content, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('PUT', "/services/$service_id/env", $env_content,
                        %opts, content_type => 'text/plain');
 }
 
 sub service_env_delete {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('DELETE', "/services/$service_id/env", undef, %opts);
 }
 
 sub service_env_export {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('POST', "/services/$service_id/env/export", {}, %opts);
 }
 
 sub service_resize {
     my ($service_id, $vcpu, %opts) = @_;
+    _seg($service_id) or return undef;
     return api_request('PATCH', "/services/$service_id", { vcpu => $vcpu }, %opts);
 }
 
@@ -713,11 +751,13 @@ sub snapshot_list {
 
 sub snapshot_get {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     return api_request('GET', "/snapshots/$snapshot_id", undef, %opts);
 }
 
 sub snapshot_session {
     my ($session_id, %opts) = @_;
+    _seg($session_id) or return undef;
     my $body = {};
     $body->{name} = $opts{name} if $opts{name};
     $body->{hot} = JSON::PP::true if $opts{hot};
@@ -726,6 +766,7 @@ sub snapshot_session {
 
 sub snapshot_service {
     my ($service_id, %opts) = @_;
+    _seg($service_id) or return undef;
     my $body = {};
     $body->{name} = $opts{name} if $opts{name};
     $body->{hot} = JSON::PP::true if $opts{hot};
@@ -734,26 +775,31 @@ sub snapshot_service {
 
 sub snapshot_restore {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     return api_request('POST', "/snapshots/$snapshot_id/restore", {}, %opts);
 }
 
 sub snapshot_delete {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     return api_request_with_sudo('DELETE', "/snapshots/$snapshot_id", undef, %opts);
 }
 
 sub snapshot_lock {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     return api_request('POST', "/snapshots/$snapshot_id/lock", {}, %opts);
 }
 
 sub snapshot_unlock {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     return api_request_with_sudo('POST', "/snapshots/$snapshot_id/unlock", {}, %opts);
 }
 
 sub snapshot_clone {
     my ($snapshot_id, %opts) = @_;
+    _seg($snapshot_id) or return undef;
     my $body = { clone_type => $opts{clone_type} || 'session' };
     $body->{name} = $opts{name} if $opts{name};
     $body->{ports} = $opts{ports} if $opts{ports};
@@ -775,6 +821,7 @@ sub image_list {
 
 sub image_get {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('GET', "/images/$image_id", undef, %opts);
 }
 
@@ -791,46 +838,55 @@ sub image_publish {
 
 sub image_delete {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request_with_sudo('DELETE', "/images/$image_id", undef, %opts);
 }
 
 sub image_lock {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('POST', "/images/$image_id/lock", {}, %opts);
 }
 
 sub image_unlock {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request_with_sudo('POST', "/images/$image_id/unlock", {}, %opts);
 }
 
 sub image_set_visibility {
     my ($image_id, $visibility, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('POST', "/images/$image_id/visibility", { visibility => $visibility }, %opts);
 }
 
 sub image_grant_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('POST', "/images/$image_id/grant", { trusted_api_key => $trusted_api_key }, %opts);
 }
 
 sub image_revoke_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('POST', "/images/$image_id/revoke", { trusted_api_key => $trusted_api_key }, %opts);
 }
 
 sub image_list_trusted {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('GET', "/images/$image_id/trusted", undef, %opts);
 }
 
 sub image_transfer {
     my ($image_id, $to_api_key, %opts) = @_;
+    _seg($image_id) or return undef;
     return api_request('POST', "/images/$image_id/transfer", { to_api_key => $to_api_key }, %opts);
 }
 
 sub image_spawn {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     my $body = {};
     $body->{name} = $opts{name} if $opts{name};
     $body->{ports} = $opts{ports} if $opts{ports};
@@ -841,6 +897,7 @@ sub image_spawn {
 
 sub image_clone {
     my ($image_id, %opts) = @_;
+    _seg($image_id) or return undef;
     my $body = {};
     $body->{name} = $opts{name} if $opts{name};
     $body->{description} = $opts{description} if $opts{description};
@@ -994,8 +1051,9 @@ sub log_cursor_path {
 sub read_log_cursor {
     my $path = log_cursor_path();
     return undef unless defined $path;
-    open(my $fh, '<', $path) or return undef;
-    my $ts = <$fh>; close $fh;
+    # lstat + O_RDONLY|O_NOFOLLOW + dev/ino recheck: never follow a symlink
+    # planted at our cursor path
+    my $ts = read_private_nofollow($path);
     return undef unless defined $ts && $ts =~ /^(\d+)/ && $1 > 0;
     my $ago = int(time) - $1; $ago = 5 if $ago < 5;
     return "${ago}s";

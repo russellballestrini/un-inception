@@ -30,36 +30,14 @@ done <<< "$RULES"
 
 # X-Sudo-OTP / X-Sudo-Challenge carry a live sudo one-time password and its
 # challenge id: they must reach curl via -K - / a private 0600 config, never
-# via -H/--header on argv. Strict for every file except the grandfathered
-# baseline below, whose hits are still printed on every run (red stays
-# visible) until those clients are fixed; drop an entry once it is clean.
+# via -H/--header on argv. Strict for every file: no grandfathered baseline.
 SUDO_PAT="(-H|--header)[[:space:]=]+[\\\\]?[\"']?X-Sudo-(OTP|Challenge)"
-SUDO_KNOWN='un.pro
-clients/prolog/sync/src/un.pro
-un.forth
-clients/forth/sync/src/un.forth'
 sudo_hits=$(grep -nE -- "$SUDO_PAT" $FILES 2>/dev/null)
 if [ -n "$sudo_hits" ]; then
-    new_hits=$(echo "$sudo_hits" | while IFS= read -r h; do
-        printf '%s\n' "$SUDO_KNOWN" | grep -qxF -- "${h%%:*}" || printf '%s\n' "$h"
-    done)
-    known_hits=$(echo "$sudo_hits" | while IFS= read -r h; do
-        printf '%s\n' "$SUDO_KNOWN" | grep -qxF -- "${h%%:*}" && printf '%s\n' "$h"
-    done)
-    if [ -n "$new_hits" ]; then
-        echo "FAIL: X-Sudo-OTP / X-Sudo-Challenge passed as a -H/--header argv value; feed headers via -K - / stdin"
-        echo "$new_hits" | sed 's/^/    /' | cut -c1-200
-        fail=1
-    fi
-    if [ -n "$known_hits" ]; then
-        echo "KNOWN (unfixed, grandfathered): X-Sudo-OTP / X-Sudo-Challenge on -H argv"
-        echo "$known_hits" | sed 's/^/    /' | cut -c1-200
-    fi
+    echo "FAIL: X-Sudo-OTP / X-Sudo-Challenge passed as a -H/--header argv value; feed headers via -K - / stdin"
+    echo "$sudo_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
 fi
-while IFS= read -r k; do
-    [ -f "$k" ] && ! grep -qE -- "$SUDO_PAT" "$k" &&
-        echo "NOTE: $k no longer puts X-Sudo-* on argv; remove it from SUDO_KNOWN"
-done <<< "$SUDO_KNOWN"
 
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

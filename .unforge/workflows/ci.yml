@@ -104,6 +104,9 @@ jobs:
   # =====================================================================
   test:
     needs: [generate-matrix, build, cleanup-services]
+    # Skip (not fail) when no SDK changed: fromJson('[]') is a zero-entry
+    # matrix, which Actions rejects as an error.
+    if: needs.generate-matrix.outputs.matrix != '[]'
     runs-on: [self-hosted, build]
     strategy:
       fail-fast: false
@@ -151,6 +154,7 @@ jobs:
 
   manual-burn-pool-test:
     needs: manual-burn-pool
+    if: needs.manual-burn-pool.outputs.matrix != '[]'
     runs-on: [self-hosted, build]
     strategy:
       fail-fast: false

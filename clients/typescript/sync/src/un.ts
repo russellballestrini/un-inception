@@ -1788,11 +1788,9 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
   if (args.otp) {
     let challenge: string;
     try {
-      // Refuse to follow a symlink planted at the challenge path
-      if (fs.lstatSync(challengeFile).isSymbolicLink()) {
-        throw new Error('Refusing to follow symlink: ' + challengeFile);
-      }
-      challenge = fs.readFileSync(challengeFile, 'utf-8').trim();
+      // Refuse to follow a symlink planted at the challenge path (lstat +
+      // O_NOFOLLOW open + dev/ino recheck, no lstat/read race)
+      challenge = readFileNofollow(challengeFile).trim();
     } catch (e) {
       console.error('Error: no rotation in progress; run: un key --rotate');
       process.exit(2);

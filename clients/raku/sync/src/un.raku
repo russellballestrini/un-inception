@@ -477,7 +477,8 @@ sub get-credentials(Str :$public-key, Str :$secret-key, Int :$account-index = -1
     # Helper: load valid accounts from a CSV path
     sub load-accounts-from(IO::Path $path) {
         my @valid;
-        if $path.e {
+        # Refuse symlinked credential files (dangling included)
+        if !$path.l && $path.e {
             try {
                 my @lines = $path.slurp.trim.split("\n");
                 for @lines -> $line {
@@ -1118,7 +1119,7 @@ sub languages-cache-path() returns IO::Path {
 #| Check if languages cache is valid (less than 1 hour old)
 sub is-cache-valid() returns Bool {
     my $cache-path = languages-cache-path();
-    return False unless $cache-path.defined && $cache-path.e;
+    return False unless $cache-path.defined && !$cache-path.l && $cache-path.f;
 
     my $mtime = $cache-path.modified;
     my $age = now - $mtime;
@@ -1128,7 +1129,8 @@ sub is-cache-valid() returns Bool {
 #| Read languages from cache
 sub read-languages-cache() returns Hash {
     my $cache-path = languages-cache-path();
-    return {} unless $cache-path.defined && $cache-path.e;
+    # Refuse symlinks and anything but a regular file
+    return {} unless $cache-path.defined && !$cache-path.l && $cache-path.f;
 
     try {
         return from-json($cache-path.slurp);
@@ -1143,10 +1145,11 @@ sub write-languages-cache(%data) {
     my $cache-path = languages-cache-path();
     return without $cache-path;
     my $dir = $cache-path.parent;
-    $dir.mkdir unless $dir.e;
+    unless $dir.e { try { $dir.mkdir(0o700) } }
 
+    # Atomic 0600 temp + rename; refuses a symlink at our cache path
     try {
-        $cache-path.spurt(to-json(%data));
+        write-private-atomic($cache-path, to-json(%data));
     }
 }
 
@@ -2431,7 +2434,7 @@ sub credentials-csv-path(Int $account-index) {
         $idx = (%*ENV<UNSANDBOX_ACCOUNT> // '0').Int;
     }
     for accounts-csv-candidates() -> $path {
-        next unless $path.e;
+        next if $path.l || !$path.e;
         my @valid = $path.slurp.split("\n").map(*.trim).grep({ $_ && !.starts-with('#') && .contains(',') })
             .map({ .split(',')[0, 1] }).grep({ .[0].starts-with('unsb-pk-') && .[1].starts-with('unsb-sk-') });
         return $path if $idx < @valid.elems;
@@ -2442,6 +2445,7 @@ sub credentials-csv-path(Int $account-index) {
 #| Replace the secret on the line whose first field equals $public-key. Every other
 #| line, field, comment and the order stay as they are. Temp file (0600) + rename.
 sub rewrite-accounts-csv(IO::Path $path, Str $public-key, Str $new-secret) returns Bool {
+    return False if $path.l;
     my @lines = $path.slurp.split("\n");
     my $idx = @lines.first({
         my $t = .trim;
@@ -2539,6 +2543,10 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
 
     my ($code, $retry-after, $resp-body, %data);
     if $otp-arg.defined {
+        if $challenge-file.l {
+            note "Error: refusing to read symlinked challenge file $challenge-file";
+            exit 2;
+        }
         unless $challenge-file.e {
             note "Error: no rotation in progress; run: un key --rotate";
             exit 2;
@@ -3043,7 +3051,7 @@ sub paas-cursor-path() { my $d = unsandbox-home-dir(); $d.defined ?? $d.add('paa
 
 sub paas-read-cursor() {
     my $p = paas-cursor-path();
-    return Str unless $p.defined && $p.e;
+    return Str unless $p.defined && !$p.l && $p.e;
     my $ts = try $p.slurp.trim.Int;
     return Str unless $ts && $ts > 0;
     return "{max(5, now.Int - $ts)}s";

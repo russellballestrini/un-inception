@@ -200,9 +200,15 @@
             (delete-temp-file cfg))))))
 
 (defun home-dir ()
-  "HOME when set and non-empty, else \".\" (an empty HOME must not turn into /.unsandbox)."
+  "HOME when set and non-empty, else nil: callers skip ~/.unsandbox entirely
+   (no \".\" fallback, and an empty HOME must not turn into /.unsandbox)."
   (let ((h (uiop:getenv "HOME")))
-    (if (and h (plusp (length h))) h ".")))
+    (if (and h (plusp (length h))) h nil)))
+
+(defun home-accounts-csv ()
+  "~/.unsandbox/accounts.csv, or nil when HOME is unset/empty."
+  (let ((home (home-dir)))
+    (and home (format nil "~a/.unsandbox/accounts.csv" home))))
 
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) surface as a
 ;; structured condition so library callers can react; our CLI prints it cleanly.
@@ -569,13 +575,11 @@
   (let ((public-key (uiop:getenv "UNSANDBOX_PUBLIC_KEY"))
         (secret-key (uiop:getenv "UNSANDBOX_SECRET_KEY"))
         (api-key (uiop:getenv "UNSANDBOX_API_KEY"))
-        (home (home-dir)))
+        (home-csv (home-accounts-csv)))
     (cond
       ;; --account N: load row N from accounts.csv, bypasses env vars
       ((not (null *account-index*))
-       (let ((result (or (load-accounts-csv
-                           (format nil "~a/.unsandbox/accounts.csv" home)
-                           *account-index*)
+       (let ((result (or (and home-csv (load-accounts-csv home-csv *account-index*))
                          (load-accounts-csv "./accounts.csv" *account-index*))))
          (or result
              (progn
@@ -590,9 +594,7 @@
               (row-idx (if acc-env
                            (handler-case (parse-integer acc-env) (error () 0))
                            0))
-              (result (or (load-accounts-csv
-                            (format nil "~a/.unsandbox/accounts.csv" home)
-                            row-idx)
+              (result (or (and home-csv (load-accounts-csv home-csv row-idx))
                           (load-accounts-csv "./accounts.csv" row-idx))))
          (or result
              (progn
@@ -974,9 +976,9 @@
 
 (defun credentials-csv-path ()
   "The accounts.csv our credentials came from, or nil (env vars). Mirrors get-api-keys tiers."
-  (let ((home (home-dir)))
+  (let ((home-csv (home-accounts-csv)))
     (flet ((find-csv (idx)
-             (loop for path in (list (format nil "~a/.unsandbox/accounts.csv" home) "./accounts.csv")
+             (loop for path in (remove nil (list home-csv "./accounts.csv"))
                    when (load-accounts-csv path idx) return path)))
       (cond
         ((not (null *account-index*)) (find-csv *account-index*))
@@ -1112,7 +1114,10 @@
 
 (defun key-rotate-cmd (otp-arg)
   (destructuring-bind (public-key secret-key) (get-api-keys)
-    (let* ((home (home-dir))
+    (let* ((home (or (home-dir)
+                     (progn
+                       (format *error-output* "Error: HOME is not set; cannot locate ~~/.unsandbox for the rotation challenge~%")
+                       (uiop:quit 1))))
            (unsandbox-dir (format nil "~a/.unsandbox/" home))
            (digest (string-trim '(#\Space #\Tab #\Newline #\Return)
                                 (uiop:run-program (list "sha256sum") :output :string
@@ -1406,12 +1411,14 @@
   (and (consp obj) (eq (car obj) :obj) (cdr (assoc key (cdr obj) :test #'string=))))
 
 (defun log-cursor-path ()
-  (format nil "~a/.unsandbox/paas_log_cursor" (home-dir)))
+  "~/.unsandbox/paas_log_cursor, or nil when HOME is unset/empty (no cursor)."
+  (let ((home (home-dir)))
+    (and home (format nil "~a/.unsandbox/paas_log_cursor" home))))
 
 (defun read-log-cursor ()
   "Seconds since our last successful fetch as \"Ns\" (min 5), or nil."
   (ignore-errors
-    (when (symlink-path-p (log-cursor-path))
+    (when (or (null (log-cursor-path)) (symlink-path-p (log-cursor-path)))
       (return-from read-log-cursor nil))
     (with-open-file (in (log-cursor-path) :if-does-not-exist nil)
       (when in
@@ -1420,7 +1427,8 @@
 
 (defun write-log-cursor ()
   (ignore-errors
-    (let ((dir (format nil "~a/.unsandbox/" (home-dir))))
+    (let ((dir (and (home-dir) (format nil "~a/.unsandbox/" (home-dir)))))
+      (unless dir (return-from write-log-cursor nil))
       (unless (probe-file dir) (sb-posix:mkdir dir #o700))
       (write-private-file (log-cursor-path) (format nil "~a~%" (unix-now))))))
 
@@ -1667,16 +1675,17 @@
     (nreverse files)))
 
 (defun get-languages-cache-path ()
-  "Get the path to the languages cache file"
+  "Get the path to the languages cache file, or nil when HOME is unset/empty"
   (let ((home (home-dir)))
-    (format nil "~a/.unsandbox/languages.json" home)))
+    (and home (format nil "~a/.unsandbox/languages.json" home))))
 
 (defun load-languages-cache ()
   "Load languages from cache if valid"
   (let ((cache-path (get-languages-cache-path)))
     ;; Never read through a symlinked cache (lstat, does not follow);
     ;; an lstat error other than ENOENT fails closed (no cache read).
-    (when (and (not (handler-case (symlink-path-p cache-path) (error () t)))
+    (when (and cache-path
+               (not (handler-case (symlink-path-p cache-path) (error () t)))
                (probe-file cache-path))
       (handler-case
           (let* ((content (read-file cache-path))
@@ -1695,6 +1704,8 @@
   ;; writes atomically (O_CREAT|O_EXCL 0600 temp + rename).
   (ignore-errors
     (let ((cache-path (get-languages-cache-path)))
+      ;; No HOME: no cache (never "./.unsandbox")
+      (unless cache-path (return-from save-languages-cache nil))
       (ensure-directories-exist cache-path)
       (let* ((timestamp (get-universal-time))
              (cache-content (format nil "{\"languages\":~a,\"timestamp\":~a}" languages-json timestamp)))

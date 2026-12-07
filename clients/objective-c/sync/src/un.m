@@ -723,11 +723,60 @@ NSString* UNComputeSignature(NSString* secretKey, long timestamp, NSString* meth
 // Credentials Loading
 // ============================================================================
 
-// Home directory: $HOME when set (GNUstep's NSHomeDirectory() ignores it), else NSHomeDirectory().
+// Home directory: $HOME when set and non-empty, else nil. Callers skip
+// ~/.unsandbox files (cache, cursor, accounts.csv) on nil rather than falling
+// back to "." or "/tmp" or NSHomeDirectory() (which GNUstep may point at a
+// shared default when HOME is unset).
 static NSString* UNHomeDirectory(void) {
     NSString* home = [[[NSProcessInfo processInfo] environment] objectForKey:@"HOME"];
-    return [home length] > 0 ? home : NSHomeDirectory();
+    return [home length] > 0 ? home : nil;
 }
+
+/**
+ * Read a private file without following a symlink at path: open with
+ * O_NOFOLLOW (a symlink, dangling or not, fails with ELOOP) and O_NONBLOCK
+ * (so a planted FIFO cannot hang the open), then fstat and require a regular
+ * file. Returns nil when missing, a symlink, not a regular file, or unreadable.
+ */
+static NSData* UNReadFileNofollow(NSString* path) {
+    int fd;
+    int fl;
+    struct stat st;
+    NSMutableData* buf;
+    char chunk[4096];
+    ssize_t n;
+
+    if ([path length] == 0) return nil;
+    fd = open([path fileSystemRepresentation], O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nil;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return nil;
+    }
+    fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    buf = [NSMutableData data];
+    for (;;) {
+        n = read(fd, chunk, sizeof(chunk));
+        if (n == 0) break;
+        if (n < 0) {
+            close(fd);
+            return nil;
+        }
+        [buf appendBytes:chunk length:(NSUInteger)n];
+    }
+    close(fd);
+    return buf;
+}
+
+/** UNReadFileNofollow decoded as UTF-8, or nil. */
+static NSString* UNReadStringNofollow(NSString* path) {
+    NSData* data = UNReadFileNofollow(path);
+    if (!data) return nil;
+    return UN_AUTORELEASE([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+}
+
+static BOOL UNWritePrivateAtomic(NSString* path, NSString* content);
 
 // Global account index: -1 means not set (use env vars / default CSV row).
 // Set by main() when --account N is parsed.
@@ -765,12 +814,10 @@ static NSString* UNNormalizeOS(NSString* value, NSString** errorMessage) {
  * @param outSk    Output: secret key string (nil if not found)
  */
 void UNLoadCredentialsFromCSV(NSString* csvPath, NSInteger rowIndex, NSString** outPk, NSString** outSk) {
+    // Refuse a symlinked accounts.csv (O_NOFOLLOW + regular-file check)
+    NSString* content = UNReadStringNofollow(csvPath);
     *outPk = nil;
     *outSk = nil;
-    NSFileManager* fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:csvPath]) return;
-
-    NSString* content = [NSString stringWithContentsOfFile:csvPath encoding:NSUTF8StringEncoding error:NULL];
     if (!content) return;
 
     NSArray* lines = [content componentsSeparatedByString:@"\n"];
@@ -915,6 +962,7 @@ void UNCheckClockDrift(NSString* response) {
  */
 NSString* UNLanguagesCachePath(void) {
     NSString* home = UNHomeDirectory();
+    if ([home length] == 0) return nil;  // no home: skip caching
     return [home stringByAppendingPathComponent:@".unsandbox/languages.json"];
 }
 
@@ -922,21 +970,19 @@ NSString* UNLanguagesCachePath(void) {
  * Check if languages cache is valid (less than 1 hour old).
  */
 BOOL UNIsCacheValid(void) {
-    NSFileManager* fm = [NSFileManager defaultManager];
     NSString* cachePath = UNLanguagesCachePath();
+    struct stat st;
+    double age;
 
-    if (![fm fileExistsAtPath:cachePath]) {
+    if (!cachePath) {
+        return NO;
+    }
+    // lstat: a symlink (dangling or not) is never a valid cache
+    if (lstat([cachePath fileSystemRepresentation], &st) != 0 || !S_ISREG(st.st_mode)) {
         return NO;
     }
 
-    NSError* error = nil;
-    NSDictionary* attrs = [fm attributesOfItemAtPath:cachePath error:&error];
-    if (error) {
-        return NO;
-    }
-
-    NSDate* modDate = [attrs objectForKey:NSFileModificationDate];
-    NSTimeInterval age = -[modDate timeIntervalSinceNow];
+    age = difftime(time(NULL), st.st_mtime);
     return age < UN_LANGUAGES_CACHE_TTL;
 }
 
@@ -945,13 +991,7 @@ BOOL UNIsCacheValid(void) {
  */
 NSDictionary* UNReadLanguagesCache(void) {
     NSString* cachePath = UNLanguagesCachePath();
-    NSFileManager* fm = [NSFileManager defaultManager];
-
-    if (![fm fileExistsAtPath:cachePath]) {
-        return nil;
-    }
-
-    NSData* data = [NSData dataWithContentsOfFile:cachePath];
+    NSData* data = UNReadFileNofollow(cachePath);  // refuses symlinks
     if (!data) {
         return nil;
     }
@@ -966,18 +1006,22 @@ NSDictionary* UNReadLanguagesCache(void) {
  */
 void UNWriteLanguagesCache(NSDictionary* data) {
     NSString* cachePath = UNLanguagesCachePath();
-    NSString* cacheDir = [cachePath stringByDeletingLastPathComponent];
-    NSFileManager* fm = [NSFileManager defaultManager];
-
-    // Create directory if needed
-    if (![fm fileExistsAtPath:cacheDir]) {
-        [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:NULL];
-    }
-
+    NSString* cacheDir;
     NSError* error = nil;
-    NSData* jsonData = [NSJSONSerialization dataWithJSONObject:data options:0 error:&error];
+    NSData* jsonData;
+    NSString* json;
+
+    if (!cachePath) return;  // no home: skip caching
+    cacheDir = [cachePath stringByDeletingLastPathComponent];
+
+    // Create directory if needed (owner-only)
+    mkdir([cacheDir fileSystemRepresentation], 0700);
+
+    jsonData = [NSJSONSerialization dataWithJSONObject:data options:0 error:&error];
     if (!error && jsonData) {
-        [jsonData writeToFile:cachePath atomically:YES];
+        json = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+        // Refuses a symlinked target; mkstemp 0600 temp + rename
+        if (json) UNWritePrivateAtomic(cachePath, json);
     }
 }
 
@@ -2477,9 +2521,13 @@ NSString* UNCredentialsCsvPath(void) {
         if ([[env objectForKey:@"UNSANDBOX_API_KEY"] length] > 0) return nil;
         index = [env objectForKey:@"UNSANDBOX_ACCOUNT"] ? [[env objectForKey:@"UNSANDBOX_ACCOUNT"] integerValue] : 0;
     }
-    NSString* homeCsv = [UNHomeDirectory() stringByAppendingPathComponent:@".unsandbox/accounts.csv"];
+    NSString* home = UNHomeDirectory();
+    NSString* homeCsv = home ? [home stringByAppendingPathComponent:@".unsandbox/accounts.csv"] : nil;
     {
-        NSEnumerator* pathEnum = [[NSArray arrayWithObjects:homeCsv, @"accounts.csv", nil] objectEnumerator];
+        // homeCsv nil (no home) must not truncate the list before ./accounts.csv
+        NSArray* candidates = homeCsv ? [NSArray arrayWithObjects:homeCsv, @"accounts.csv", nil]
+                                      : [NSArray arrayWithObjects:@"accounts.csv", nil];
+        NSEnumerator* pathEnum = [candidates objectEnumerator];
         NSString* path;
         while ((path = [pathEnum nextObject]) != nil) {
             NSString* pk = nil, *sk = nil;
@@ -2495,7 +2543,7 @@ NSString* UNCredentialsCsvPath(void) {
  * line, field, comment and the order stay as they are. Written via UNWritePrivateAtomic.
  */
 BOOL UNRewriteAccountsCsv(NSString* path, NSString* publicKey, NSString* newSecret) {
-    NSString* content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    NSString* content = UNReadStringNofollow(path);  // refuses symlinks
     if (!content) return NO;
     NSMutableArray* lines = UN_AUTORELEASE([[content componentsSeparatedByString:@"\n"] mutableCopy]);
     BOOL changed = NO;
@@ -2555,7 +2603,8 @@ static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSSt
  * un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
  */
 void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
-    NSString* dir = [UNHomeDirectory() stringByAppendingPathComponent:@".unsandbox"];
+    NSString* home = UNHomeDirectory();
+    NSString* dir = home ? [home stringByAppendingPathComponent:@".unsandbox"] : nil;
     const char* pk = [publicKey UTF8String];
     unsigned char digest[UN_SHA256_DIGEST_LENGTH];
     UNSha256(pk, strlen(pk), digest);
@@ -2569,13 +2618,17 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
     NSInteger status = 0;
     NSDictionary* resp = nil;
     NSString* retryAfter = nil;
+    if (!dir) {
+        fprintf(stderr, "Error: HOME is not set; cannot store our rotation challenge\n");
+        exit(2);
+    }
     if (otpArg) {
         struct stat cst;
         if (lstat([challengeFile fileSystemRepresentation], &cst) == 0 && S_ISLNK(cst.st_mode)) {
             fprintf(stderr, "Error: refusing to read %s: it is a symlink\n", [challengeFile UTF8String]);
             exit(2);
         }
-        NSString* challenge = [NSString stringWithContentsOfFile:challengeFile encoding:NSUTF8StringEncoding error:NULL];
+        NSString* challenge = UNReadStringNofollow(challengeFile);  // O_NOFOLLOW + regular file
         if (!challenge) {
             fprintf(stderr, "Error: no rotation in progress; run: un key --rotate\n");
             exit(2);
@@ -3360,7 +3413,7 @@ static NSString* UNPaasCursorPath(void) {
 
 static NSString* UNPaasCursorRead(void) {
     NSString* p = UNPaasCursorPath();
-    NSString* txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL] : nil;
+    NSString* txt = p ? UNReadStringNofollow(p) : nil;  // refuses a symlinked cursor
     long ts = txt ? atol([txt UTF8String]) : 0;
     if (ts <= 0) return nil;
     long ago = (long)[[NSDate date] timeIntervalSince1970] - ts;

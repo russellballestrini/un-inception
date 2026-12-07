@@ -90,12 +90,29 @@ def get_languages_cache_path : String?
   File.join(home, ".unsandbox", "languages.json")
 end
 
+# Read a private file without following symlinks. lstat must show a regular
+# file (a symlink, dangling or not, is refused), and the opened descriptor must
+# be that same inode, so a swap between lstat and open is caught too.
+# Returns nil if missing, not a regular file, a symlink, or unreadable.
+def read_private_nofollow(path : String) : String?
+  linfo = File.info?(path, follow_symlinks: false)
+  return nil unless linfo && linfo.type.file?
+  File.open(path, "r") do |f|
+    finfo = f.info
+    return nil unless finfo.type.file? && finfo.same_file?(linfo)
+    f.gets_to_end
+  end
+rescue
+  nil
+end
+
 def load_languages_cache : String?
   cache_path = get_languages_cache_path
-  return nil if cache_path.nil? || !File.exists?(cache_path)
+  return nil if cache_path.nil?
 
   begin
-    content = File.read(cache_path)
+    content = read_private_nofollow(cache_path)
+    return nil if content.nil?
     # Parse timestamp from JSON
     parsed = JSON.parse(content)
     cached_time = parsed["timestamp"]?.try(&.as_i64?)
@@ -121,7 +138,8 @@ def save_languages_cache(response : JSON::Any)
   begin
     # Ensure directory exists
     cache_dir = File.dirname(cache_path)
-    Dir.mkdir_p(cache_dir) unless Dir.exists?(cache_dir)
+    return if File.symlink?(cache_dir)
+    Dir.mkdir_p(cache_dir, 0o700) unless Dir.exists?(cache_dir)
 
     # Extract languages array from response
     languages = response["languages"]?
@@ -133,16 +151,18 @@ def save_languages_cache(response : JSON::Any)
       "languages" => languages,
       "timestamp" => timestamp
     }
-    File.write(cache_path, cache_data.to_json)
+    # Refuses a symlinked target; atomic 0600 temp + rename
+    write_private_atomic(cache_path, cache_data.to_json)
   rescue
     # Cache write failed, ignore
   end
 end
 
 def load_accounts_csv(path : String, index : Int32) : {String, String}?
-  return nil unless File.exists?(path)
+  content = read_private_nofollow(path)
+  return nil if content.nil?
   begin
-    lines = File.read(path).split('\n').select do |l|
+    lines = content.split('\n').select do |l|
       t = l.strip
       !t.empty? && !t.starts_with?('#')
     end
@@ -881,7 +901,9 @@ end
 # Every other line, field, comment and the order stay as they are.
 # Temp file (0600) in the same directory, then rename.
 def rewrite_accounts_csv(path : String, public_key : String, new_secret : String) : Bool
-  lines = File.read(path).split('\n')
+  content = read_private_nofollow(path)
+  return false if content.nil?
+  lines = content.split('\n')
   changed = false
   lines.each_with_index do |line, i|
     t = line.strip
@@ -900,10 +922,11 @@ end
 
 # Write content to path atomically and privately. Refuses a symlink at path
 # (File.symlink? uses lstat, so dangling links too), creates a random temp
-# file in the same directory with O_CREAT|O_EXCL and mode 0600 before any
-# byte is written, then renames it over path. The temp file is removed on
-# any failure. Returns true on success.
-def write_private_atomic(path : String, content : String) : Bool
+# file in the same directory with O_CREAT|O_EXCL (which never follows a
+# symlink at the temp name) and mode 0600 before any byte is written, then
+# chmods it to mode (0600 default, 0700 for executables) and renames it over
+# path. The temp file is removed on any failure. Returns true on success.
+def write_private_atomic(path : String, content : String, mode : Int32 = 0o600) : Bool
   return false if File.symlink?(path)
   tmp = File.join(File.dirname(path), ".#{File.basename(path)}.#{Random::Secure.hex(16)}.tmp")
   fd = LibC.open(tmp.check_no_null_byte, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::O_CLOEXEC, 0o600)
@@ -916,7 +939,7 @@ def write_private_atomic(path : String, content : String) : Bool
     ensure
       io.close
     end
-    File.chmod(tmp, 0o600)
+    File.chmod(tmp, mode)
     File.rename(tmp, path)
   rescue
     begin
@@ -993,16 +1016,21 @@ def cmd_key_rotate(args)
   otp_arg = args[:otp]?.as?(String)
   begin
     if otp_arg
-      unless File.exists?(challenge_file)
+      if File.symlink?(challenge_file)
+        STDERR.puts "Error: refusing to read #{challenge_file}: it is a symlink"
+        exit 2
+      end
+      challenge_raw = read_private_nofollow(challenge_file)
+      if challenge_raw.nil?
         STDERR.puts "Error: no rotation in progress; run: un key --rotate"
         exit 2
       end
-      challenge = File.read(challenge_file).strip
+      challenge = challenge_raw.strip
       response = rotate_secret_post(public_key, sk, otp_arg.strip, challenge)
       # Drop the challenge only once spent (2xx) or gone (404 / 410); keep it
       # on 400/401/403/429/5xx so the user can retry.
       code = response.status_code
-      if ((code >= 200 && code < 300) || code == 404 || code == 410) && File.exists?(challenge_file)
+      if ((code >= 200 && code < 300) || code == 404 || code == 410) && File.info?(challenge_file, follow_symlinks: false)
         File.delete(challenge_file)
       end
     else
@@ -1565,8 +1593,10 @@ end
 
 def paas_log_cursor_read : String?
   path = paas_log_cursor_path
-  return nil unless path && File.exists?(path)
-  ts = File.read(path).strip.to_i64?
+  return nil unless path
+  content = read_private_nofollow(path)
+  return nil unless content
+  ts = content.strip.to_i64?
   return nil unless ts && ts > 0
   "#{Math.max(Time.utc.to_unix - ts, 5)}s"
 rescue
@@ -1827,8 +1857,11 @@ def cmd_service(args)
 
     if bootstrap = result["stdout"]?.try(&.as_s?)
       if file_path = args[:dump_file]?.as?(String)
-        File.write(file_path, bootstrap)
-        File.chmod(file_path, 0o755)
+        # Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+        unless write_private_atomic(file_path, bootstrap, 0o700)
+          STDERR.puts "#{RED}Error: Could not write to #{file_path} (symlink or unwritable)#{RESET}"
+          exit 1
+        end
         puts "Bootstrap saved to #{file_path}"
       else
         print bootstrap
