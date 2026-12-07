@@ -2365,7 +2365,7 @@ let printHelp () =
 #if !INTERACTIVE && !UNSANDBOX_LIBRARY
 [<EntryPoint>]
 #endif
-let main argv =
+let main (argv: string[]) =
     try
         if argv.Length >= 1 && argv.[0] = "paas" then
             cmdPaas (Array.skip 1 argv)
