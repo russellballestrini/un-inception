@@ -296,12 +296,13 @@ func buildLogsPath(_ source: String, stream: Bool = false) throws -> String {
 
 // MARK: - Credentials Resolution
 
-/// Get ~/.unsandbox directory path, creating if necessary
-func getUnsandboxDir() -> URL {
-    // $HOME first (POSIX), so ~ means the same thing here as in every other CLI
+/// Get ~/.unsandbox directory path, creating if necessary.
+/// nil when HOME is unset or empty: no fallback to "." or /tmp, so our home
+/// cache, cursor, challenge and accounts.csv tiers are simply skipped.
+func getUnsandboxDir() -> URL? {
     let envHome = ProcessInfo.processInfo.environment["HOME"] ?? ""
-    let home = envHome.isEmpty ? FileManager.default.homeDirectoryForCurrentUser : URL(fileURLWithPath: envHome)
-    let unsandboxDir = home.appendingPathComponent(".unsandbox")
+    if envHome.isEmpty { return nil }
+    let unsandboxDir = URL(fileURLWithPath: envHome).appendingPathComponent(".unsandbox")
 
     if !FileManager.default.fileExists(atPath: unsandboxDir.path) {
         try? FileManager.default.createDirectory(at: unsandboxDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -313,10 +314,10 @@ func getUnsandboxDir() -> URL {
 
 /// Load credentials from CSV file (public_key,secret_key per line)
 func loadCredentialsFromCSV(_ path: URL, accountIndex: Int = 0) -> (String, String)? {
-    guard FileManager.default.fileExists(atPath: path.path) else { return nil }
+    // O_NOFOLLOW + regular-file check: a symlinked accounts.csv is refused
+    guard let content = readPrivateFile(path.path) else { return nil }
 
     do {
-        let content = try String(contentsOf: path, encoding: .utf8)
         let lines = content.components(separatedBy: .newlines)
         var index = 0
 
@@ -333,8 +334,6 @@ func loadCredentialsFromCSV(_ path: URL, accountIndex: Int = 0) -> (String, Stri
             }
             index += 1
         }
-    } catch {
-        return nil
     }
 
     return nil
@@ -349,8 +348,8 @@ func resolveCredentials(publicKey: String? = nil, secretKey: String? = nil, acco
 
     // Tier 2: --account N → accounts.csv row N (bypasses env vars)
     if let idx = accountIndex {
-        let unsandboxDir = getUnsandboxDir()
-        if let creds = loadCredentialsFromCSV(unsandboxDir.appendingPathComponent("accounts.csv"), accountIndex: idx) {
+        if let unsandboxDir = getUnsandboxDir(),
+           let creds = loadCredentialsFromCSV(unsandboxDir.appendingPathComponent("accounts.csv"), accountIndex: idx) {
             return creds
         }
         let localPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("accounts.csv")
@@ -369,8 +368,8 @@ func resolveCredentials(publicKey: String? = nil, secretKey: String? = nil, acco
 
     // Tier 4: ~/.unsandbox/accounts.csv row 0 (or UNSANDBOX_ACCOUNT env var)
     let defaultIdx = Int(ProcessInfo.processInfo.environment["UNSANDBOX_ACCOUNT"] ?? "0") ?? 0
-    let unsandboxDir = getUnsandboxDir()
-    if let creds = loadCredentialsFromCSV(unsandboxDir.appendingPathComponent("accounts.csv"), accountIndex: defaultIdx) {
+    if let unsandboxDir = getUnsandboxDir(),
+       let creds = loadCredentialsFromCSV(unsandboxDir.appendingPathComponent("accounts.csv"), accountIndex: defaultIdx) {
         return creds
     }
 
@@ -730,14 +729,15 @@ func makeRequest(method: String, path: String, publicKey: String, secretKey: Str
 
 // MARK: - Languages Cache
 
-func getLanguagesCachePath() -> URL {
-    return getUnsandboxDir().appendingPathComponent("languages.json")
+/// nil when HOME is unset or empty (cache skipped)
+func getLanguagesCachePath() -> URL? {
+    return getUnsandboxDir()?.appendingPathComponent("languages.json")
 }
 
 func loadLanguagesCache() -> [String]? {
-    let cachePath = getLanguagesCachePath()
-
-    guard FileManager.default.fileExists(atPath: cachePath.path) else { return nil }
+    guard let cachePath = getLanguagesCachePath() else { return nil }
+    // Symlinks refused: lstat for our age check, O_NOFOLLOW for our read
+    guard !isSymlinkPath(cachePath.path) else { return nil }
 
     do {
         let attrs = try FileManager.default.attributesOfItem(atPath: cachePath.path)
@@ -746,7 +746,8 @@ func loadLanguagesCache() -> [String]? {
         let age = Date().timeIntervalSince(mtime)
         if age >= LANGUAGES_CACHE_TTL { return nil }
 
-        let data = try Data(contentsOf: cachePath)
+        guard let text = readPrivateFile(cachePath.path) else { return nil }
+        let data = Data(text.utf8)
         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
            let languages = json["languages"] as? [String] {
             return languages
@@ -759,17 +760,17 @@ func loadLanguagesCache() -> [String]? {
 }
 
 func saveLanguagesCache(_ languages: [String]) {
-    let cachePath = getLanguagesCachePath()
+    guard let cachePath = getLanguagesCachePath() else { return }
     let data: [String: Any] = [
         "languages": languages,
         "timestamp": Int(Date().timeIntervalSince1970)
     ]
 
-    do {
-        let jsonData = try JSONSerialization.data(withJSONObject: data)
-        try jsonData.write(to: cachePath)
-    } catch {
-        // Cache failures are non-fatal
+    // Atomic: O_EXCL|O_NOFOLLOW 0600 temp in our same dir + rename; a
+    // symlinked target is refused. Cache failures are non-fatal.
+    if let jsonData = try? JSONSerialization.data(withJSONObject: data),
+       let text = String(data: jsonData, encoding: .utf8) {
+        _ = writePrivateFile(cachePath.path, text)
     }
 }
 
@@ -2830,7 +2831,7 @@ func paasLogCursorPath() -> String? {
 
 /// Seconds since the last successful fetch ("42s", minimum 5s), or nil
 func readPaasLogCursor() -> String? {
-    guard let p = paasLogCursorPath(), let txt = try? String(contentsOfFile: p, encoding: .utf8),
+    guard let p = paasLogCursorPath(), let txt = readPrivateFile(p),
           let ts = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)), ts > 0 else { return nil }
     return "\(max(Int(Date().timeIntervalSince1970) - ts, 5))s"
 }
@@ -3058,8 +3059,8 @@ func credentialsCSVPath(_ args: CLIArgs) -> URL? {
         return nil
     }
     let idx = args.accountIndex ?? (Int(env["UNSANDBOX_ACCOUNT"] ?? "0") ?? 0)
-    let homeCSV = getUnsandboxDir().appendingPathComponent("accounts.csv")
-    if loadCredentialsFromCSV(homeCSV, accountIndex: idx) != nil { return homeCSV }
+    if let homeCSV = getUnsandboxDir()?.appendingPathComponent("accounts.csv"),
+       loadCredentialsFromCSV(homeCSV, accountIndex: idx) != nil { return homeCSV }
     let localCSV = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("accounts.csv")
     if loadCredentialsFromCSV(localCSV, accountIndex: idx) != nil { return localCSV }
     return nil
@@ -3083,6 +3084,27 @@ func isSymlinkPath(_ path: String) -> Bool {
         return false
     }
     return fileType == .typeSymbolicLink
+}
+
+/// Read a private file (accounts.csv, languages.json, .challenge, log cursor)
+/// with O_RDONLY | O_NOFOLLOW and an fstat regular-file check, so a symlink
+/// (or FIFO / device) planted at path is refused. nil on any failure.
+func readPrivateFile(_ path: String, maxBytes: Int = 1 << 20) -> String? {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW)
+    if fd < 0 { return nil }
+    defer { close(fd) }
+    var st = stat()
+    if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG { return nil }
+    var bytes = [UInt8]()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+        if n < 0 { return nil }
+        if n == 0 { break }
+        bytes.append(contentsOf: buf[0..<n])
+        if bytes.count > maxBytes { return nil }
+    }
+    return String(decoding: bytes, as: UTF8.self)
 }
 
 /// Atomically write data to path with mode 0600 using a random temp file opened with
@@ -3123,7 +3145,7 @@ func writePrivateFile(_ path: String, _ text: String) -> Bool {
 /// Every other line, field, comment and the order stay as they are.
 /// Temp file (0600) in the same directory, then rename.
 func rewriteAccountsCSV(_ path: URL, publicKey: String, newSecret: String) -> Bool {
-    guard let content = try? String(contentsOf: path, encoding: .utf8) else { return false }
+    guard let content = readPrivateFile(path.path) else { return false }
     var lines = content.components(separatedBy: "\n")
     var changed = false
     for i in lines.indices {
@@ -3183,14 +3205,16 @@ func rotateSecretPost(_ pk: String, _ sk: String, otp: String? = nil, challenge:
 
 /// un key --rotate [--otp CODE]
 func handleKeyRotate(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
-    let dir = getUnsandboxDir()
+    guard let dir = getUnsandboxDir() else {
+        fputs("Error: HOME is not set; cannot store our rotation challenge\n", stderr)
+        exit(2)
+    }
     let prefix = sha256Digest(Array(pk.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     let challengeFile = dir.appendingPathComponent("rotate-\(prefix).challenge").path
 
     var (status, json): (Int, [String: Any])
     if let otpArg = args.otp {
-        guard !isSymlinkPath(challengeFile),
-              let saved = try? String(contentsOfFile: challengeFile, encoding: .utf8) else {
+        guard let saved = readPrivateFile(challengeFile) else {
             fputs("Error: no rotation in progress; run: un key --rotate\n", stderr)
             exit(2)
         }

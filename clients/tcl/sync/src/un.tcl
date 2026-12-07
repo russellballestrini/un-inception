@@ -133,9 +133,21 @@ namespace eval Un {
     # Credential Management
     # ============================================================================
 
+    # True when path is a symlink (lstat: dangling links count too).
+    proc is_symlink {path} {
+        return [expr {![catch {file lstat $path st}] && $st(type) eq "link"}]
+    }
+
+    # Open a private file for reading, refusing symlinks and non-regular files.
+    # Returns the channel, or errors.
+    proc open_private_read {path} {
+        if {[catch {file lstat $path st}]} { error "cannot stat $path" }
+        if {$st(type) ne "file"} { error "refusing to read $path: not a regular file" }
+        return [open $path r]
+    }
+
     proc load_accounts_csv {path {row 0}} {
-        if {![file exists $path]} { return "" }
-        if {[catch {open $path r} fp]} { return "" }
+        if {[catch {open_private_read $path} fp]} { return "" }
         set n 0
         set result ""
         while {[gets $fp line] >= 0} {
@@ -180,7 +192,7 @@ namespace eval Un {
     # directory, then rename over path. On error our temp is removed and the
     # error rethrown. translation matches what each caller wrote before.
     proc write_private_atomic {path content {translation lf}} {
-        if {![catch {file lstat $path st}] && $st(type) eq "link"} {
+        if {[is_symlink $path]} {
             error "refusing to write $path: it is a symlink"
         }
         set out ""
@@ -210,7 +222,7 @@ namespace eval Un {
     # Every other line, field, comment and our order stay as they are.
     # Temp file 0600 in the same directory, then rename.
     proc rewrite_accounts_csv {path pk new_secret} {
-        if {[catch {open $path r} fp]} { return 0 }
+        if {[catch {open_private_read $path} fp]} { return 0 }
         fconfigure $fp -translation binary
         set lines [split [read $fp] "\n"]
         close $fp
@@ -307,7 +319,7 @@ namespace eval Un {
         set challenge_file [file join $dir "rotate-[string range [::sha2::sha256 -hex $pk] 0 15].challenge"]
 
         if {$otp_given} {
-            if {[catch {open $challenge_file r} fp]} {
+            if {[catch {open_private_read $challenge_file} fp]} {
                 puts stderr "${RED}Error: no rotation in progress; run: un key --rotate${RESET}"
                 exit 2
             }
@@ -749,14 +761,13 @@ namespace eval Un {
         variable LANGUAGES_CACHE_FILE; variable LANGUAGES_CACHE_TTL
 
         # Check cache
-        if {$LANGUAGES_CACHE_FILE ne "" && [file exists $LANGUAGES_CACHE_FILE]} {
-            set mtime [file mtime $LANGUAGES_CACHE_FILE]
-            set age [expr {[clock seconds] - $mtime}]
+        if {$LANGUAGES_CACHE_FILE ne "" && ![catch {file lstat $LANGUAGES_CACHE_FILE cst}] && $cst(type) eq "file"} {
+            set age [expr {[clock seconds] - $cst(mtime)}]
             if {$age < $LANGUAGES_CACHE_TTL} {
-                if {[catch {open $LANGUAGES_CACHE_FILE r} fp] == 0} {
+                if {[catch {open_private_read $LANGUAGES_CACHE_FILE} fp] == 0} {
                     set content [read $fp]
                     close $fp
-                    if {[catch {::json::json2dict $content} cache]} {
+                    if {[catch {::json::json2dict $content} cache] == 0 && [dict exists $cache languages]} {
                         return [dict get $cache languages]
                     }
                 }
@@ -767,14 +778,18 @@ namespace eval Un {
         set result [api_request_json "/languages" "GET" "" $public_key $secret_key]
 
         # Save to cache (skipped when HOME is unset or empty)
+        # Atomic 0600 O_EXCL temp + rename; a symlinked cache is refused.
         if {$LANGUAGES_CACHE_FILE ne ""} {
-            file mkdir [file dirname $LANGUAGES_CACHE_FILE]
-            set cache_json [::json::write object \
-                languages [dict get $result languages] \
-                timestamp [clock seconds]]
-            set fp [open $LANGUAGES_CACHE_FILE w]
-            puts -nonewline $fp $cache_json
-            close $fp
+            catch {
+                set cdir [file dirname $LANGUAGES_CACHE_FILE]
+                if {![file isdirectory $cdir]} { file mkdir $cdir; file attributes $cdir -permissions 0700 }
+                set langs_json [list]
+                foreach l [dict get $result languages] { lappend langs_json [::json::write string $l] }
+                set cache_json [::json::write object \
+                    languages [::json::write array {*}$langs_json] \
+                    timestamp [clock seconds]]
+                write_private_atomic $LANGUAGES_CACHE_FILE $cache_json
+            }
         }
 
         return [dict get $result languages]
@@ -1138,7 +1153,7 @@ namespace eval Un {
 
     proc read_log_cursor {} {
         if {[log_cursor_path] eq ""} { return "" }
-        if {[catch {set fh [open [log_cursor_path] r]}]} { return "" }
+        if {[catch {set fh [open_private_read [log_cursor_path]]}]} { return "" }
         set ts [string trim [gets $fh]]
         close $fh
         if {![string is digit -strict $ts] || $ts <= 0} { return "" }

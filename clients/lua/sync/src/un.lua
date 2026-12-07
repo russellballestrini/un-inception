@@ -490,12 +490,26 @@ local function home_dir()
     return home
 end
 
+-- Quote s as one /bin/sh word (defined before every os.execute caller).
+local function shell_quote(s)
+    return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+-- True when path is a symlink (dangling included). Stock Lua has no lstat, so
+-- ask /bin/sh; only the path (never a secret) goes on argv.
+local function is_symlink(path)
+    local r = os.execute("test -L " .. shell_quote(path))
+    return r == true or r == 0
+end
+
 function Un.load_accounts_csv(path)
     if not path then
         local home = home_dir()
         if not home then return {} end
         path = home .. "/.unsandbox/accounts.csv"
     end
+    -- Refuse symlinked credential files
+    if is_symlink(path) then return {} end
     local file = io.open(path, "r")
     if not file then return {} end
 
@@ -906,11 +920,6 @@ function Un.list_jobs(opts)
     return Un.api_request("GET", "/jobs", nil, opts)
 end
 
--- Quote s as one /bin/sh word (defined before every os.execute caller).
-local function shell_quote(s)
-    return "'" .. s:gsub("'", "'\\''") .. "'"
-end
-
 -- Write content to path as a private (0600) file, atomically: refuse a symlink
 -- (or directory) at path, mktemp an unguessable 0600 file in the same
 -- directory, write it, then mv -f over path. The temp is removed on failure.
@@ -962,8 +971,8 @@ function Un.get_languages(opts)
     -- No HOME: no cache (never a shared path)
     local cache_path = home and (home .. "/.unsandbox/languages.json")
 
-    -- Try cache
-    local file = cache_path and io.open(cache_path, "r")
+    -- Try cache (refuse a symlink at cache_path)
+    local file = cache_path and not is_symlink(cache_path) and io.open(cache_path, "r")
     if file then
         local content = file:read("*a")
         file:close()
@@ -982,11 +991,8 @@ function Un.get_languages(opts)
     -- Save to cache
     if not cache_path then return langs end
     os.execute("mkdir -p -m 700 " .. shell_quote(home .. "/.unsandbox"))
-    file = io.open(cache_path, "w")
-    if file then
-        file:write(json.encode({ languages = langs, timestamp = os.time() }))
-        file:close()
-    end
+    -- Atomic 0600 temp + rename; refuses a symlink at cache_path
+    write_private_file(cache_path, json.encode({ languages = langs, timestamp = os.time() }))
 
     return langs
 end
@@ -1412,7 +1418,7 @@ end
 
 local function paas_read_cursor()
     local p = paas_cursor_path()
-    local f = p and io.open(p, "r")
+    local f = p and not is_symlink(p) and io.open(p, "r")
     if not f then return nil end
     local ts = tonumber((f:read("*l") or ""):match("^%s*(%d+)"))
     f:close()
@@ -1647,6 +1653,7 @@ end
 -- Replace the secret on the line whose first field is public_key. Every other
 -- line, field, comment and the order stay as they are. Temp file (0600) + rename.
 local function rewrite_accounts_csv(path, public_key, new_secret)
+    if is_symlink(path) then return false end
     local f = io.open(path, "r")
     if not f then return false end
     local content = f:read("*a")
@@ -1736,6 +1743,10 @@ local function cli_key_rotate(otp_arg)
     local status, data, text, resp_headers
 
     if otp_arg then
+        if is_symlink(challenge_file) then
+            io.stderr:write("Error: refusing to read symlinked challenge file " .. challenge_file .. "\n")
+            os.exit(2)
+        end
         local f = io.open(challenge_file, "r")
         if not f then
             io.stderr:write("Error: no rotation in progress; run: un key --rotate\n")

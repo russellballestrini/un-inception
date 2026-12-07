@@ -279,8 +279,9 @@ rotate_key(Args) :-
 % plain SHA-256 over stdin with bash builtins: our secret never reaches an argv
 % (openssl -hmac would put it there) and never touches a file.
 % It also wraps curl: every -H header (Authorization, X-Timestamp, X-Signature,
-% X-Sudo-OTP, X-Sudo-Challenge, ...) is moved off curl's argv into a curl config
-% read from a pipe (-K -, CR/LF/control chars stripped, \ and " escaped), and
+% ...) and the --un-sudo OTP CHALLENGE pair (sent as X-Sudo-OTP /
+% X-Sudo-Challenge) is moved off curl's argv into a curl config read from a
+% pipe via un_hcfg (-K -, CR/LF/control chars stripped, \ and " escaped), and
 % every call gets --connect-timeout 30 --max-time 120. On HTTP 402 / credit-403 / 429 our API message, the top-up link
 % (buy_credit_url / fund.card_url / topup_url) and Retry-After / retry_after_s /
 % retry_after
@@ -308,6 +309,7 @@ hmac_prelude(Prelude) :-
     'curl() { local h b f a p= rc st; local -a av=() hv=()',
     '  while [ $# -gt 0 ]; do case $1 in',
     '    -H|--header) hv+=("${2-}"); shift; [ $# -gt 0 ] && shift ;;',
+    '    --un-sudo) hv+=("X-Sudo-OTP: ${2-}" "X-Sudo-Challenge: ${3-}"); shift; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && shift ;;',
     '    -d|--data|--data-binary|-X|-o|-w|-D) av+=("$1"); shift; [ $# -gt 0 ] && { av+=("$1"); shift; } ;;',
     '    *) av+=("$1"); shift ;;',
     '  esac; done',
@@ -524,7 +526,7 @@ service_destroy(ServiceId) :-
     get_secret_key(SecretKey),
     setenv('UN_ID', ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/services/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/services/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -881,7 +883,7 @@ image_delete(ImageId) :-
     get_secret_key(SecretKey),
     setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/images/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/images/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -899,7 +901,7 @@ image_unlock(ImageId) :-
     get_secret_key(SecretKey),
     setenv('UN_ID', ImageId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/unlock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:POST:/images/$UN_ID/unlock:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" -H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/unlock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE"); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:POST:/images/$UN_ID/unlock:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" -H "Authorization: Bearer $UN_PK" -H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -1526,8 +1528,7 @@ handle_snapshot_cmd(['--delete', Id|_], SecretKey) :- !,
         '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS2" ',
         '-H "X-Signature: $SIG2" ',
-        '-H "X-Sudo-OTP: $OTP" ',
-        '-H "X-Sudo-Challenge: $CHALLENGE_ID"); ',
+        '--un-sudo "$OTP" "$CHALLENGE_ID"); ',
         'HTTP2=$(echo "$RESP2" | tail -1); ',
         'if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mSnapshot deleted\\x1b[0m"; ',
         'else echo "$RESP2" | head -n -1 | jq . 2>/dev/null || echo "$RESP2" | head -n -1; exit 1; fi; ',
@@ -1574,8 +1575,7 @@ handle_snapshot_cmd(['--unlock', Id|_], SecretKey) :- !,
         '-H "Authorization: Bearer $UN_PK" ',
         '-H "X-Timestamp: $TS2" ',
         '-H "X-Signature: $SIG2" ',
-        '-H "X-Sudo-OTP: $OTP" ',
-        '-H "X-Sudo-Challenge: $CHALLENGE_ID" ',
+        '--un-sudo "$OTP" "$CHALLENGE_ID" ',
         '-d "$BODY"); ',
         'HTTP2=$(echo "$RESP2" | tail -1); ',
         'if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mSnapshot unlocked\\x1b[0m"; ',
