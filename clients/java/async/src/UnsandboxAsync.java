@@ -377,12 +377,23 @@ public class UnsandboxAsync {
      * refusing symlinks.
      */
     private static void writeFileAtomic0600(Path target, byte[] bytes) throws IOException {
+        writeFileAtomic0600(target, bytes, true);
+    }
+
+    /**
+     * Like {@link #writeFileAtomic0600(Path, byte[])}; when ensureParent is false
+     * the parent directory is neither created nor chmodded (used for
+     * user-specified paths such as {@code --cursor-file}).
+     */
+    private static void writeFileAtomic0600(Path target, byte[] bytes, boolean ensureParent) throws IOException {
         Path absTarget = target.toAbsolutePath();
         if (Files.isSymbolicLink(absTarget)) {
             throw new IOException("Refusing to follow symlink: " + absTarget);
         }
         Path dir = absTarget.getParent();
-        ensureDir0700(dir);
+        if (ensureParent) {
+            ensureDir0700(dir);
+        }
         byte[] rand = new byte[16];
         new java.security.SecureRandom().nextBytes(rand);
         StringBuilder hex = new StringBuilder(32);
@@ -2875,17 +2886,18 @@ public class UnsandboxAsync {
         }
     }
 
+    /** Default cursor path (~/.unsandbox/paas_log_cursor), or null when HOME is unset or empty. */
     private static Path logCursorPath() {
-        String home = System.getProperty("user.home");
-        String env = System.getenv("HOME");
-        if (env != null && !env.isEmpty()) home = env;
+        String home = System.getenv("HOME");
+        if (home == null || home.isEmpty()) return null;
         return Paths.get(home, ".unsandbox", "paas_log_cursor");
     }
 
+    /** Read cursor file (override, else default; symlinks refused) as a since= window, or null. */
     private static String readLogCursor(Path override) {
         try {
             Path p = override != null ? override : logCursorPath();
-            if (Files.isSymbolicLink(p)) return null;
+            if (p == null || Files.isSymbolicLink(p)) return null;
             long ts = Long.parseLong(readPrivateNoFollow(p).trim());
             if (ts <= 0) return null;
             long ago = Math.max(System.currentTimeMillis() / 1000 - ts, 5);
@@ -2895,10 +2907,17 @@ public class UnsandboxAsync {
         }
     }
 
+    /**
+     * Record now in the cursor file (atomic 0600, symlinks refused). ~/.unsandbox
+     * is created 0700 only for our default path; the parent of a user-specified
+     * --cursor-file is never created or chmodded.
+     */
     private static void writeLogCursor(Path override) {
         try {
-            writeFileAtomic0600(override != null ? override : logCursorPath(),
-                ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
+            Path p = override != null ? override : logCursorPath();
+            if (p == null) return;
+            writeFileAtomic0600(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8),
+                override == null);
         } catch (Exception e) {
             // cursor is best effort
         }
@@ -2967,7 +2986,8 @@ public class UnsandboxAsync {
             else if ((a.equals("--level") || a.equals("-l")) && more) level = args[++i];
             else if (a.equals("--follow") || a.equals("-f")) follow = true;
             else if (a.equals("--json")) json = true;
-            else if (a.equals("--cursor-file") && more) cursorFile = Paths.get(args[++i]);
+            else if (a.equals("--cursor-file") && more) { String v = args[++i]; if (!v.isEmpty()) cursorFile = Paths.get(v).toAbsolutePath(); }
+            else if (a.startsWith("--cursor-file=")) { String v = a.substring("--cursor-file=".length()); if (!v.isEmpty()) cursorFile = Paths.get(v).toAbsolutePath(); }
             else if (a.equals("-h") || a.equals("--help")) { printPaasLogsHelp(); return 0; }
         }
         String[] creds;

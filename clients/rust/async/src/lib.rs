@@ -2829,16 +2829,17 @@ fn read_paas_cursor(cursor_file: Option<&str>) -> Option<String> {
     Some(format!("{}s", ago))
 }
 
-/// Record "now" as the cursor: atomic 0600 write, refuses symlinks; creates
-/// the parent directory (0700) when missing.
+/// Record "now" as the cursor: atomic 0600 write, refuses symlinks. Creates
+/// ~/.unsandbox (0700) only for our default path; the parent directory of a
+/// user-specified --cursor-file is never created or chmodded.
 fn write_paas_cursor(cursor_file: Option<&str>) {
+    let custom = cursor_file.map_or(false, |c| !c.is_empty());
     if let Some(p) = resolve_paas_cursor_path(cursor_file) {
-        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            // Custom --cursor-file: only create a missing parent (never chmod an
-            // existing user directory); default ~/.unsandbox is always forced to 0700.
-            let custom = cursor_file.map_or(false, |c| !c.is_empty());
-            if (!custom || !dir.exists()) && ensure_private_dir(dir).is_err() {
-                return;
+        if !custom {
+            if let Some(dir) = p.parent() {
+                if ensure_private_dir(dir).is_err() {
+                    return;
+                }
             }
         }
         let _ = write_private_atomic(&p, format!("{}\n", get_timestamp()).as_bytes());
@@ -2962,9 +2963,13 @@ async fn cmd_paas_logs(args: &[String]) -> i32 {
             "--level" | "-l" => { if let Some(v) = next(&mut i) { level = Some(v); } }
             "--follow" | "-f" => follow = true,
             "--json" => json = true,
-            "--cursor-file" => { if let Some(v) = next(&mut i) { cursor_file = Some(v); } }
+            "--cursor-file" => { if let Some(v) = next(&mut i) { if !v.is_empty() { cursor_file = Some(v); } } }
             "-h" | "--help" => help = true,
-            _ => {}
+            other => {
+                if let Some(v) = other.strip_prefix("--cursor-file=") {
+                    if !v.is_empty() { cursor_file = Some(v.to_string()); }
+                }
+            }
         }
         i += 1;
     }

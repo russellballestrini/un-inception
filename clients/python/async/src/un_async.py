@@ -3374,7 +3374,8 @@ async def _paas_command(argv: List[str]) -> int:
         elif a in ("--level", "-l") and has: level = nxt()
         elif a in ("--follow", "-f"): follow = True
         elif a == "--json": as_json = True
-        elif a == "--cursor-file" and has: cursor_file = nxt()
+        elif a == "--cursor-file" and has: cursor_file = nxt() or None
+        elif a.startswith("--cursor-file="): cursor_file = a[len("--cursor-file="):] or None
         elif a in ("-h", "--help"):
             print(_PAAS_LOGS_HELP, file=sys.stderr)
             return 0

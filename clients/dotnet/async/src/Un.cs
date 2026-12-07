@@ -158,6 +158,7 @@ async Task CmdExecuteAsync(Args args)
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
     var result = await ApiRequestAsync("/execute", HttpMethod.Post, payload, publicKey, secretKey);
+    var artifactErrors = 0;
 
     if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl)
         Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
@@ -170,15 +171,26 @@ async Task CmdExecuteAsync(Args args)
         Directory.CreateDirectory(outDir);
         foreach (var artifact in artifactsEl.EnumerateArray())
         {
-            var filename = artifact.GetProperty("filename").GetString() ?? "artifact";
-            var contentB64 = artifact.GetProperty("content_base64").GetString() ?? "";
+            var rawName = artifact.TryGetProperty("filename", out var fnEl) && fnEl.ValueKind == JsonValueKind.String ? fnEl.GetString() : null;
+            var filename = SafeArtifactFilename(rawName);
+            if (filename == null)
+            {
+                // Server-supplied names never pick our destination: no separators, "..", or absolute paths
+                Console.Error.WriteLine($"{RED}Error: refusing unsafe artifact filename {JsonSerializer.Serialize(rawName)}{RESET}");
+                artifactErrors++;
+                continue;
+            }
+            var contentB64 = artifact.TryGetProperty("content_base64", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() ?? "" : "";
             var path = Path.Combine(outDir, filename);
-            await File.WriteAllBytesAsync(path, Convert.FromBase64String(contentB64));
+            // Random O_EXCL temp + atomic rename (0700: artifacts are usually binaries); symlinks refused.
+            WritePrivateBytes(path, Convert.FromBase64String(contentB64),
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             Console.Error.WriteLine($"{GREEN}Saved: {path}{RESET}");
         }
     }
 
     var exitCode = result.TryGetValue("exit_code", out var ec) && ec is JsonElement ecEl ? ecEl.GetInt32() : 0;
+    if (artifactErrors > 0 && exitCode == 0) exitCode = 1;
     Environment.Exit(exitCode);
 }
 
@@ -204,35 +216,35 @@ async Task CmdSessionAsync(Args args)
 
     if (args.SessionKill != null)
     {
-        await ApiRequestAsync($"/sessions/{args.SessionKill}", HttpMethod.Delete, null, publicKey, secretKey);
+        await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionKill)}", HttpMethod.Delete, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session terminated: {args.SessionKill}{RESET}");
         return;
     }
 
     if (args.SessionFreeze != null)
     {
-        await ApiRequestAsync($"/sessions/{args.SessionFreeze}/freeze", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionFreeze)}/freeze", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session frozen: {args.SessionFreeze}{RESET}");
         return;
     }
 
     if (args.SessionUnfreeze != null)
     {
-        await ApiRequestAsync($"/sessions/{args.SessionUnfreeze}/unfreeze", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionUnfreeze)}/unfreeze", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session unfreezing: {args.SessionUnfreeze}{RESET}");
         return;
     }
 
     if (args.SessionBoost != null)
     {
-        await ApiRequestAsync($"/sessions/{args.SessionBoost}/boost", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionBoost)}/boost", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session boosted: {args.SessionBoost}{RESET}");
         return;
     }
 
     if (args.SessionUnboost != null)
     {
-        await ApiRequestAsync($"/sessions/{args.SessionUnboost}/unboost", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionUnboost)}/unboost", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session unboosted: {args.SessionUnboost}{RESET}");
         return;
     }
@@ -243,7 +255,7 @@ async Task CmdSessionAsync(Args args)
         if (args.SnapshotName != null) payload["name"] = args.SnapshotName;
         if (args.SnapshotHot) payload["hot"] = true;
 
-        var result = await ApiRequestAsync($"/sessions/{args.SessionSnapshot}/snapshot", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/sessions/{ValidatePathSegment(args.SessionSnapshot)}/snapshot", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
         Console.WriteLine($"{GREEN}Snapshot created: {id}{RESET}");
         return;
@@ -348,11 +360,16 @@ string? CredentialsCsvPath(Args args)
 // a planted file or link there fails instead of being followed), then
 // File.Move()s it over path (rename replaces the entry, never follows it).
 // Throws IOException on any failure; our temp file is removed.
-void WritePrivateFile(string path, string content)
+void WritePrivateFile(string path, string content, UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite) =>
+    WritePrivateBytes(path, new UTF8Encoding(false).GetBytes(content), mode);
+
+// Byte-level WritePrivateFile: same symlink refusal, O_EXCL random temp and
+// atomic rename; mode is applied to our temp file before it is renamed.
+void WritePrivateBytes(string path, byte[] content, UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite)
 {
     var full = Path.GetFullPath(path);
     // LinkTarget uses lstat: non-null for any symlink, dangling ones included.
-    if (new FileInfo(full).LinkTarget != null)
+    if (IsSymlinkPath(full))
         throw new IOException($"refusing to write through symlink {full}");
     var dir = Path.GetDirectoryName(full)!;
     var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{RandomNumberGenerator.GetHexString(16, lowercase: true)}.tmp");
@@ -361,13 +378,11 @@ void WritePrivateFile(string path, string content)
     try
     {
         using (var stream = new FileStream(tmp, options))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
         {
-            writer.Write(content);
-            writer.Flush();
+            stream.Write(content, 0, content.Length);
             stream.Flush(true);
         }
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, mode);
         File.Move(tmp, full, overwrite: true);
     }
     catch
@@ -375,6 +390,50 @@ void WritePrivateFile(string path, string content)
         try { File.Delete(tmp); } catch { }
         throw;
     }
+}
+
+// True when path itself is a symlink / reparse point (dangling links included); never follows it.
+static bool IsSymlinkPath(string path)
+{
+    try
+    {
+        var fi = new FileInfo(path);
+        if (fi.LinkTarget != null) return true;
+        return fi.Exists && (fi.Attributes & FileAttributes.ReparsePoint) != 0;
+    }
+    catch (FileNotFoundException) { return false; }
+    catch (DirectoryNotFoundException) { return false; }
+}
+
+// Validate a resource ID before interpolating it into a URL path: rejects
+// empty, "." / "..", separators ("/" "\"), "?" / "#" / "%" and control/whitespace,
+// so an ID can never retarget our request at another endpoint. Returns id.
+static string ValidatePathSegment(string? id)
+{
+    if (string.IsNullOrEmpty(id) || id == "." || id == "..")
+        throw new ArgumentException($"Invalid resource ID: '{id}'");
+    foreach (var c in id)
+    {
+        if (c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || char.IsControl(c) || char.IsWhiteSpace(c))
+            throw new ArgumentException($"Invalid resource ID: '{id}'");
+    }
+    return id;
+}
+
+// A server-returned artifact filename, or null when it is unsafe to join onto
+// our output directory: null/empty, ".", "..", leading "-", any "/" or "\",
+// NUL/control characters, rooted paths (Path.Combine would drop outDir) or
+// longer than 255 characters.
+static string? SafeArtifactFilename(string? name)
+{
+    if (string.IsNullOrEmpty(name) || name.Length > 255 || name == "." || name == ".." || name[0] == '-')
+        return null;
+    foreach (var c in name)
+    {
+        if (c == '/' || c == '\\' || c == '\0' || char.IsControl(c)) return null;
+    }
+    if (Path.IsPathRooted(name) || Path.GetFileName(name) != name) return null;
+    return name;
 }
 
 // Replace the secret on the line whose first field is publicKey. Every other
@@ -641,35 +700,35 @@ async Task CmdServiceAsync(Args args)
 
     if (args.ServiceInfo != null)
     {
-        var result = await ApiRequestAsync($"/services/{args.ServiceInfo}", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceInfo)}", HttpMethod.Get, null, publicKey, secretKey);
         Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
         return;
     }
 
     if (args.ServiceLogs != null)
     {
-        var result = await ApiRequestAsync($"/services/{args.ServiceLogs}/logs", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceLogs)}/logs", HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
     if (args.ServiceTail != null)
     {
-        var result = await ApiRequestAsync($"/services/{args.ServiceTail}/logs?lines=9000", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceTail)}/logs?lines=9000", HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
     if (args.ServiceSleep != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceSleep}/freeze", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceSleep)}/freeze", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service frozen: {args.ServiceSleep}{RESET}");
         return;
     }
 
     if (args.ServiceWake != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceWake}/unfreeze", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceWake)}/unfreeze", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service unfreezing: {args.ServiceWake}{RESET}");
         return;
     }
@@ -677,7 +736,7 @@ async Task CmdServiceAsync(Args args)
     if (args.ServiceUnfreezeOnDemand != null)
     {
         var payload = new Dictionary<string, object> { ["unfreeze_on_demand"] = args.ServiceUnfreezeOnDemandEnabled };
-        await ApiRequestAsync($"/services/{args.ServiceUnfreezeOnDemand}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceUnfreezeOnDemand)}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
         string status = args.ServiceUnfreezeOnDemandEnabled ? "enabled" : "disabled";
         Console.WriteLine($"{GREEN}Unfreeze-on-demand {status} for service: {args.ServiceUnfreezeOnDemand}{RESET}");
         return;
@@ -685,21 +744,21 @@ async Task CmdServiceAsync(Args args)
 
     if (args.ServiceDestroy != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceDestroy}", HttpMethod.Delete, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/services/{ValidatePathSegment(args.ServiceDestroy)}", HttpMethod.Delete, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service destroyed: {args.ServiceDestroy}{RESET}");
         return;
     }
 
     if (args.ServiceLock != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceLock}/lock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceLock)}/lock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service locked: {args.ServiceLock}{RESET}");
         return;
     }
 
     if (args.ServiceUnlock != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceUnlock}/unlock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/services/{ValidatePathSegment(args.ServiceUnlock)}/unlock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service unlocked: {args.ServiceUnlock}{RESET}");
         return;
     }
@@ -709,14 +768,14 @@ async Task CmdServiceAsync(Args args)
         var payload = new Dictionary<string, object>();
         if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
-        await ApiRequestAsync($"/services/{args.ServiceResize}/resize", HttpMethod.Post, payload, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceResize)}/resize", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service resized: {args.ServiceResize}{RESET}");
         return;
     }
 
     if (args.ServiceRedeploy != null)
     {
-        await ApiRequestAsync($"/services/{args.ServiceRedeploy}/redeploy", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceRedeploy)}/redeploy", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service redeploying: {args.ServiceRedeploy}{RESET}");
         return;
     }
@@ -727,7 +786,7 @@ async Task CmdServiceAsync(Args args)
         if (args.SnapshotName != null) payload["name"] = args.SnapshotName;
         if (args.SnapshotHot) payload["hot"] = true;
 
-        var result = await ApiRequestAsync($"/services/{args.ServiceSnapshot}/snapshot", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceSnapshot)}/snapshot", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
         Console.WriteLine($"{GREEN}Snapshot created: {id}{RESET}");
         return;
@@ -736,7 +795,7 @@ async Task CmdServiceAsync(Args args)
     if (args.ServiceExecute != null)
     {
         var payload = new Dictionary<string, object> { ["command"] = args.ServiceCommand ?? "" };
-        var result = await ApiRequestAsync($"/services/{args.ServiceExecute}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceExecute)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
         if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl) Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
         if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl) Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
         return;
@@ -746,7 +805,7 @@ async Task CmdServiceAsync(Args args)
     {
         Console.Error.WriteLine($"Fetching bootstrap script from {args.ServiceDumpBootstrap}...");
         var payload = new Dictionary<string, object> { ["command"] = "cat /tmp/bootstrap.sh" };
-        var result = await ApiRequestAsync($"/services/{args.ServiceDumpBootstrap}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceDumpBootstrap)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
         var bootstrap = result.TryGetValue("stdout", out var bs) && bs is JsonElement bsEl ? bsEl.GetString() : null;
         if (!string.IsNullOrEmpty(bootstrap))
         {
@@ -819,7 +878,7 @@ async Task CmdServiceEnvAsync(Args args, string publicKey, string secretKey)
     if (action == "status")
     {
         if (string.IsNullOrEmpty(target)) { Console.Error.WriteLine($"{RED}Error: service env status requires service ID{RESET}"); Environment.Exit(1); }
-        var result = await ApiRequestAsync($"/services/{target}/env", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(target)}/env", HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("has_vault", out var hv) && hv is JsonElement hvEl && hvEl.GetBoolean())
         {
             Console.WriteLine($"{GREEN}Vault: configured{RESET}");
@@ -840,13 +899,13 @@ async Task CmdServiceEnvAsync(Args args, string publicKey, string secretKey)
     else if (action == "export")
     {
         if (string.IsNullOrEmpty(target)) { Console.Error.WriteLine($"{RED}Error: service env export requires service ID{RESET}"); Environment.Exit(1); }
-        var result = await ApiRequestAsync($"/services/{target}/env/export", HttpMethod.Post, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(target)}/env/export", HttpMethod.Post, null, publicKey, secretKey);
         if (result.TryGetValue("content", out var content) && content is JsonElement contentEl) Console.Write(contentEl.GetString());
     }
     else if (action == "delete")
     {
         if (string.IsNullOrEmpty(target)) { Console.Error.WriteLine($"{RED}Error: service env delete requires service ID{RESET}"); Environment.Exit(1); }
-        await ApiRequestAsync($"/services/{target}/env", HttpMethod.Delete, null, publicKey, secretKey);
+        await ApiRequestAsync($"/services/{ValidatePathSegment(target)}/env", HttpMethod.Delete, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Vault deleted for service {target}{RESET}");
     }
 }
@@ -873,28 +932,28 @@ async Task CmdSnapshotAsync(Args args)
 
     if (args.SnapshotInfo != null)
     {
-        var result = await ApiRequestAsync($"/snapshots/{args.SnapshotInfo}", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotInfo)}", HttpMethod.Get, null, publicKey, secretKey);
         Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
         return;
     }
 
     if (args.SnapshotDelete != null)
     {
-        await ApiRequestAsync($"/snapshots/{args.SnapshotDelete}", HttpMethod.Delete, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/snapshots/{ValidatePathSegment(args.SnapshotDelete)}", HttpMethod.Delete, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Snapshot deleted: {args.SnapshotDelete}{RESET}");
         return;
     }
 
     if (args.SnapshotLock != null)
     {
-        await ApiRequestAsync($"/snapshots/{args.SnapshotLock}/lock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotLock)}/lock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Snapshot locked: {args.SnapshotLock}{RESET}");
         return;
     }
 
     if (args.SnapshotUnlock != null)
     {
-        await ApiRequestAsync($"/snapshots/{args.SnapshotUnlock}/unlock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/snapshots/{ValidatePathSegment(args.SnapshotUnlock)}/unlock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Snapshot unlocked: {args.SnapshotUnlock}{RESET}");
         return;
     }
@@ -907,7 +966,7 @@ async Task CmdSnapshotAsync(Args args)
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (args.Network != null) payload["network"] = args.Network;
 
-        var result = await ApiRequestAsync($"/snapshots/{args.SnapshotClone}/clone", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
         Console.WriteLine($"{GREEN}Cloned to {args.SnapshotCloneType ?? "session"}: {id}{RESET}");
         return;
@@ -939,28 +998,28 @@ async Task CmdImageAsync(Args args)
 
     if (args.ImageInfo != null)
     {
-        var result = await ApiRequestAsync($"/images/{args.ImageInfo}", HttpMethod.Get, null, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageInfo)}", HttpMethod.Get, null, publicKey, secretKey);
         Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
         return;
     }
 
     if (args.ImageDelete != null)
     {
-        await ApiRequestAsync($"/images/{args.ImageDelete}", HttpMethod.Delete, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/images/{ValidatePathSegment(args.ImageDelete)}", HttpMethod.Delete, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image deleted: {args.ImageDelete}{RESET}");
         return;
     }
 
     if (args.ImageLock != null)
     {
-        await ApiRequestAsync($"/images/{args.ImageLock}/lock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageLock)}/lock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image locked: {args.ImageLock}{RESET}");
         return;
     }
 
     if (args.ImageUnlock != null)
     {
-        await ApiRequestAsync($"/images/{args.ImageUnlock}/unlock", HttpMethod.Post, null, publicKey, secretKey);
+        await ApiRequestWithSudoAsync($"/images/{ValidatePathSegment(args.ImageUnlock)}/unlock", HttpMethod.Post, null, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image unlocked: {args.ImageUnlock}{RESET}");
         return;
     }
@@ -980,7 +1039,7 @@ async Task CmdImageAsync(Args args)
     if (args.ImageVisibility != null)
     {
         var payload = new Dictionary<string, object> { ["visibility"] = args.ImageVisibilityMode ?? "private" };
-        await ApiRequestAsync($"/images/{args.ImageVisibility}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
+        await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageVisibility)}/visibility", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image visibility set to {args.ImageVisibilityMode}: {args.ImageVisibility}{RESET}");
         return;
     }
@@ -992,7 +1051,7 @@ async Task CmdImageAsync(Args args)
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (args.Network != null) payload["network"] = args.Network;
 
-        var result = await ApiRequestAsync($"/images/{args.ImageSpawn}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
         Console.WriteLine($"{GREEN}Service spawned: {id}{RESET}");
         if (result.TryGetValue("url", out var url) && url is JsonElement urlEl) Console.WriteLine($"URL: {urlEl.GetString()}");
@@ -1004,7 +1063,7 @@ async Task CmdImageAsync(Args args)
         var payload = new Dictionary<string, object>();
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
 
-        var result = await ApiRequestAsync($"/images/{args.ImageClone}/clone", HttpMethod.Post, payload, publicKey, secretKey);
+        var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
         Console.WriteLine($"{GREEN}Image cloned: {id}{RESET}");
         return;
@@ -1019,13 +1078,15 @@ async Task CmdLanguagesAsync(Args args)
     var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
 
     // Check cache first
-    var cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".unsandbox");
-    var cachePath = Path.Combine(cacheDir, "languages.json");
+    // No HOME/USERPROFILE: skip our cache entirely (never fall back to CWD).
+    var cacheHome = GetHomeDir();
+    var cacheDir = cacheHome == null ? null : Path.Combine(cacheHome, ".unsandbox");
+    var cachePath = cacheDir == null ? null : Path.Combine(cacheDir, "languages.json");
     var cacheMaxAge = TimeSpan.FromHours(1);
 
     List<string>? languages = null;
 
-    if (File.Exists(cachePath))
+    if (cachePath != null && !IsSymlinkPath(cachePath) && File.Exists(cachePath))
     {
         var cacheAge = DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath);
         if (cacheAge < cacheMaxAge)
@@ -1049,10 +1110,16 @@ async Task CmdLanguagesAsync(Args args)
             // Save to cache
             try
             {
-                if (OperatingSystem.IsWindows()) Directory.CreateDirectory(cacheDir);
-                else Directory.CreateDirectory(cacheDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                // Random O_EXCL 0600 temp + atomic rename; symlinks refused.
-                WritePrivateFile(cachePath, JsonSerializer.Serialize(languages));
+                if (cacheDir != null && cachePath != null)
+                {
+                    if (!Directory.Exists(cacheDir))
+                    {
+                        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(cacheDir);
+                        else Directory.CreateDirectory(cacheDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    }
+                    // Random O_EXCL 0600 temp + atomic rename; symlinks refused.
+                    WritePrivateFile(cachePath, JsonSerializer.Serialize(languages));
+                }
             }
             catch { /* Cache write failed, continue anyway */ }
         }
@@ -1077,7 +1144,7 @@ async Task CmdLanguagesAsync(Args args)
     }
 }
 
-async Task<Dictionary<string, object>> ApiRequestAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+async Task<Dictionary<string, object>> ApiRequestAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey, string? sudoOtp = null, string? sudoChallengeId = null)
 {
     var body = data != null ? JsonSerializer.Serialize(data, jsonOptions) : "";
 
@@ -1100,6 +1167,12 @@ async Task<Dictionary<string, object>> ApiRequestAsync(string endpoint, HttpMeth
     {
         request.Headers.Add("Authorization", $"Bearer {publicKey}");
     }
+
+    // Add sudo OTP headers if provided
+    if (!string.IsNullOrEmpty(sudoOtp))
+        request.Headers.Add("X-Sudo-OTP", sudoOtp);
+    if (!string.IsNullOrEmpty(sudoChallengeId))
+        request.Headers.Add("X-Sudo-Challenge", sudoChallengeId);
 
     var response = await httpClient.SendAsync(request);
     var responseBody = await response.Content.ReadAsStringAsync();
@@ -1128,13 +1201,48 @@ async Task<Dictionary<string, object>> ApiRequestAsync(string endpoint, HttpMeth
     }
 }
 
+// Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
+async Task<Dictionary<string, object>> HandleSudoChallengeAsync(string responseBody, string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+{
+    string? challengeId = null;
+    try
+    {
+        var doc = JsonDocument.Parse(responseBody);
+        if (doc.RootElement.TryGetProperty("challenge_id", out var cid))
+            challengeId = cid.GetString();
+    }
+    catch { }
+
+    Console.Error.WriteLine($"{YELLOW}Confirmation required. Check your email for a one-time code.{RESET}");
+    Console.Error.Write("Enter OTP: ");
+
+    var otp = Console.ReadLine()?.Trim();
+    if (string.IsNullOrEmpty(otp))
+        throw new Exception("Operation cancelled");
+
+    return await ApiRequestAsync(endpoint, method, data, publicKey, secretKey, otp, challengeId);
+}
+
+// Wrapper for destructive operations that may require 428 sudo OTP
+async Task<Dictionary<string, object>> ApiRequestWithSudoAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+{
+    try
+    {
+        return await ApiRequestAsync(endpoint, method, data, publicKey, secretKey);
+    }
+    catch (UnsandboxApiException ex) when (ex.StatusCode == 428)
+    {
+        return await HandleSudoChallengeAsync(ex.ResponseBody, endpoint, method, data, publicKey, secretKey);
+    }
+}
+
 async Task<bool> ServiceEnvSetAsync(string serviceId, string envContent, string publicKey, string secretKey)
 {
     if (envContent.Length > 65536) { Console.Error.WriteLine($"{RED}Error: Env content exceeds maximum size of 64KB{RESET}"); return false; }
 
     try
     {
-        using var request = new HttpRequestMessage(HttpMethod.Put, $"/services/{serviceId}/env");
+        using var request = new HttpRequestMessage(HttpMethod.Put, $"/services/{ValidatePathSegment(serviceId)}/env");
         request.Content = new StringContent(envContent, Encoding.UTF8, "text/plain");
 
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1421,7 +1529,8 @@ async Task<int> CmdPaasAsync(string[] rest)
         else if (a == "--since" && hasNext) since = rest[++i];
         else if (a == "--grep" && hasNext) grep = rest[++i];
         else if ((a == "--level" || a == "-l") && hasNext) level = rest[++i];
-        else if (a == "--cursor-file" && hasNext) cursorFile = rest[++i];
+        else if (a == "--cursor-file" && hasNext) { var v = rest[++i]; if (v.Length > 0) cursorFile = Path.GetFullPath(v); }
+        else if (a.StartsWith("--cursor-file=")) { var v = a["--cursor-file=".Length..]; if (v.Length > 0) cursorFile = Path.GetFullPath(v); }
         else if (a == "--follow" || a == "-f") follow = true;
         else if (a == "--json") json = true;
         else if (a == "-h" || a == "--help") { PrintPaasLogsHelp(); return 0; }
@@ -1542,6 +1651,8 @@ static string? GetHomeDir()
     return string.IsNullOrEmpty(home) ? null : home;
 }
 
+// Cursor file: --cursor-file PATH when given, else ~/.unsandbox/paas_log_cursor
+// (null when there is no home directory).
 string? PaasCursorPath(string? cursorFile)
 {
     if (!string.IsNullOrEmpty(cursorFile)) return cursorFile;
@@ -1549,17 +1660,21 @@ string? PaasCursorPath(string? cursorFile)
     return home == null ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
 }
 
+// Read the cursor as a since= window, or null. A symlinked cursor is refused, never followed.
 string? PaasCursorRead(string? cursorFile)
 {
     try
     {
         var p = PaasCursorPath(cursorFile);
-        if (p == null || !File.Exists(p) || !long.TryParse(File.ReadAllText(p).Trim(), out var ts) || ts <= 0) return null;
+        if (p == null || IsSymlinkPath(p) || !File.Exists(p) || !long.TryParse(File.ReadAllText(p).Trim(), out var ts) || ts <= 0) return null;
         return $"{Math.Max(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts, 5)}s";
     }
     catch { return null; }
 }
 
+// Record now in the cursor file. ~/.unsandbox is created 0700 only for our
+// default path; the parent of a user-specified --cursor-file is never created
+// or chmodded.
 void PaasCursorWrite(string? cursorFile)
 {
     try
@@ -1567,7 +1682,7 @@ void PaasCursorWrite(string? cursorFile)
         var p = PaasCursorPath(cursorFile);
         if (p == null) return;
         var dir = Path.GetDirectoryName(Path.GetFullPath(p))!;
-        if (!Directory.Exists(dir))
+        if (string.IsNullOrEmpty(cursorFile) && !Directory.Exists(dir))
         {
             if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
             else Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

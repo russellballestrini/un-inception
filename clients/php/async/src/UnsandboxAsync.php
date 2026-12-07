@@ -2147,15 +2147,20 @@ HELP;
         return max(5, time() - $ts) . 's';
     }
 
-    private static function writeLogCursor(string $path): void {
+    /**
+     * Record now in cursor file $path. ~/.unsandbox is created 0700 only for
+     * our default path; the parent of a user-specified --cursor-file is never
+     * created or chmodded.
+     */
+    private static function writeLogCursor(string $path, bool $isDefault): void {
         if ($path === '') {
             return;
         }
-        $dir = dirname($path);
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0700, true);
-        }
-        if (basename($dir) === '.unsandbox') {
+        if ($isDefault) {
+            $dir = dirname($path);
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0700, true);
+            }
             @chmod($dir, 0700);
         }
         // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
@@ -2193,7 +2198,14 @@ HELP;
         $pk = null;
         $sk = null;
         $account = null;
-        $cursorFile = self::logCursorPath();
+        $cursorFile = null;
+        $absCursor = static function (string $p): string {
+            if ($p[0] === '/') {
+                return $p;
+            }
+            $cwd = getcwd();
+            return $cwd === false ? $p : $cwd . '/' . $p;
+        };
         $a = array_slice($args, 1);
         $n = count($a);
         for ($i = 0; $i < $n; $i++) {
@@ -2228,12 +2240,22 @@ HELP;
             } elseif ($x === '--json') {
                 $asJson = true;
             } elseif ($x === '--cursor-file' && $has) {
-                $cursorFile = $a[++$i];
+                $v = (string)$a[++$i];
+                if ($v !== '') {
+                    $cursorFile = $absCursor($v);
+                }
+            } elseif (strncmp($x, '--cursor-file=', 14) === 0) {
+                $v = substr($x, 14);
+                if ($v !== '') {
+                    $cursorFile = $absCursor($v);
+                }
             } elseif ($x === '-h' || $x === '--help') {
                 fwrite(STDERR, self::PAAS_LOGS_HELP . "\n");
                 return 0;
             }
         }
+        $cursorDefault = $cursorFile === null;
+        $cursorPath = $cursorDefault ? self::logCursorPath() : $cursorFile;
         try {
             [$publicKey, $secretKey] = $this->resolveCredentials($pk, $sk, $account);
             $path = self::logsPath($source, $follow);
@@ -2246,7 +2268,7 @@ HELP;
             return 1;
         }
         if ($since === null) {
-            $since = self::readLogCursor($cursorFile) ?? '5m';
+            $since = self::readLogCursor($cursorPath) ?? '5m';
         }
         if ($follow) {
             return $this->paasLogsFollow($source, $path, $grep, $level, $publicKey, $secretKey);
@@ -2263,7 +2285,7 @@ HELP;
             fwrite(STDERR, self::httpErrorText($code, (string)$body) . "\n");
             return 1;
         }
-        self::writeLogCursor($cursorFile);
+        self::writeLogCursor($cursorPath, $cursorDefault);
         if ($asJson) {
             echo $body, "\n";
             return 0;

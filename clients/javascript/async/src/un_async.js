@@ -3424,10 +3424,15 @@ function readLogCursor(cursorPath) {
   }
 }
 
-function writeLogCursor(cursorPath) {
+/**
+ * Record now in cursor file cursorPath (atomic 0600, symlinks refused).
+ * ~/.unsandbox is created 0700 only for our default path; the parent of a
+ * user-specified --cursor-file is never created or chmodded.
+ */
+function writeLogCursor(cursorPath, isDefault) {
   if (!cursorPath) return;
   try {
-    fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
+    if (isDefault) fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
     writePrivateAtomic(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);
   } catch (e) { /* best effort */ }
 }
@@ -3451,7 +3456,7 @@ async function paasCommand(argv) {
   }
   let source = 'all', lines = 100, since = null, grep = null, level = null;
   let follow = false, asJson = false, pk = null, sk = null, account;
-  let cursorPath = defaultLogCursorPath();
+  let cursorFile = null;
   const a = argv.slice(1);
   const clamp = (v) => Math.max(1, Math.min(10000, parseInt(v, 10) || 0));
   for (let i = 0; i < a.length; i++) {
@@ -3471,9 +3476,12 @@ async function paasCommand(argv) {
     else if ((x === '--level' || x === '-l') && has) level = a[++i];
     else if (x === '--follow' || x === '-f') follow = true;
     else if (x === '--json') asJson = true;
-    else if (x === '--cursor-file' && has) cursorPath = path.resolve(a[++i]);
+    else if (x === '--cursor-file' && has) { const v = a[++i]; if (v) cursorFile = path.resolve(v); }
+    else if (x.startsWith('--cursor-file=')) { const v = x.slice('--cursor-file='.length); if (v) cursorFile = path.resolve(v); }
     else if (x === '-h' || x === '--help') { console.error(PAAS_LOGS_HELP); return 0; }
   }
+  const cursorDefault = cursorFile === null;
+  const cursorPath = cursorDefault ? defaultLogCursorPath() : cursorFile;
   try {
     logsPath(source); // validate source before touching credentials or network
   } catch (e) {
@@ -3502,7 +3510,7 @@ async function paasCommand(argv) {
     return 1;
   }
   const text = await response.text();
-  writeLogCursor(cursorPath);
+  writeLogCursor(cursorPath, cursorDefault);
   if (asJson) {
     console.log(text);
     return 0;
