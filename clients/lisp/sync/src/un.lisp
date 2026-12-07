@@ -1645,7 +1645,7 @@
              (uiop:quit 1))
            (let* ((name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
                   (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" source-type id name-json))
-                  (response (curl-post api-key "/images/publish" json)))
+                  (response (curl-post api-key "/images" json)))
              (format t "~aImage published~a~%" *green* *reset*)
              (format t "~a~%" response))))
       ((string= action "visibility")

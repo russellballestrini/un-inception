@@ -1221,7 +1221,7 @@ function Un.image_publish(opts)
     }
     if opts.name then body.name = opts.name end
     if opts.description then body.description = opts.description end
-    return Un.api_request("POST", "/images/publish", body, opts)
+    return Un.api_request("POST", "/images", body, opts)
 end
 
 function Un.image_delete(image_id, opts)

@@ -1303,7 +1303,7 @@
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                   "}")]
     (println (str green "Image published" reset))
-    (println (curl-post api-key "/images/publish" json))))
+    (println (curl-post api-key "/images" json))))
 
 (defn image-visibility [id visibility]
   (let [api-key (get-api-key)

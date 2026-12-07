@@ -1604,7 +1604,7 @@
              (exit 1))
            (let* ((name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
                   (json (format #f "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" (escape-json source-type) (escape-json id) name-json))
-                  (response (curl-post api-key "/images/publish" json))
+                  (response (curl-post api-key "/images" json))
                   (image-id (json-extract-string response "id")))
              (format #t "~aImage published successfully~a\n" green reset)
              (format #t "Image ID: ~a\n" (or image-id "N/A")))))

@@ -1389,7 +1389,7 @@ image_publish <- function(source_type, source_id, name = NULL, description = NUL
     payload <- list(source_type = source_type, source_id = source_id)
     if (!is.null(name)) payload$name <- name
     if (!is.null(description)) payload$description <- description
-    result <- api_request("/images/publish", creds$public_key, creds$secret_key,
+    result <- api_request("/images", creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -2915,7 +2915,7 @@ cmd_image <- function(args) {
         if (!is.null(args$name)) {
             payload$name <- args$name
         }
-        result <- api_request("/images/publish", public_key, secret_key, method = "POST", data = payload)
+        result <- api_request("/images", public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage published successfully%s\n", GREEN, RESET))
         cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()

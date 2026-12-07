@@ -834,7 +834,7 @@ fun cmdImage(args: Args) {
         if (args.imageName != null) {
             payload["name"] = args.imageName!!
         }
-        val result = apiRequest("/images/publish", "POST", payload, publicKey, secretKey)
+        val result = apiRequest("/images", "POST", payload, publicKey, secretKey)
         println("${GREEN}Image published${RESET}")
         println(toJson(result))
         return
@@ -2441,7 +2441,7 @@ fun imageListTrusted(imageId: String, publicKey: String? = null, secretKey: Stri
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val result = apiRequest("/images/${pathSeg(imageId)}/trusted", "GET", null, pk, sk)
     @Suppress("UNCHECKED_CAST")
-    return result["trusted"] as? List<String> ?: emptyList()
+    return (result["trusted_keys"] ?: result["trusted"]) as? List<String> ?: emptyList()
 }
 
 fun imageTransfer(imageId: String, toApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {

@@ -1638,7 +1638,7 @@ def imageRevokeAccess(String imageId, String trustedApiKey, Map options = [:]) {
 def imageListTrusted(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def result = apiRequest("/images/${imageId}/trusted", 'GET', null, publicKey, secretKey)
-    return result.trusted ?: []
+    return result.trusted_keys ?: result.trusted ?: []
 }
 
 /**
@@ -2684,7 +2684,7 @@ def cmdImage(args) {
         }
         def payload = [source_type: args.imageSourceType, source_id: args.imagePublish]
         if (args.imageName) payload.name = args.imageName
-        def output = apiRequest("/images/publish", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/images", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Image published${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return

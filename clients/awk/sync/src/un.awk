@@ -1959,7 +1959,7 @@ function image_unlock(id    , endpoint, json, tmp, timestamp, signature, sig_inp
 
 function image_publish(source_id, source_type, name    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/images/publish"
+    endpoint = "/images"
     json = "{\"source_type\":\"" escape_json(source_type) "\",\"source_id\":\"" escape_json(source_id) "\""
     if (name != "") {
         json = json ",\"name\":\"" escape_json(name) "\""

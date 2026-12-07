@@ -938,9 +938,9 @@ image_publish() {
 
     local body
     body=$(jq -n --arg type "$source_type" --arg id "$source_id" --arg name "$name" \
-        '{source_type: $type, source_id: $id, name: (if $name != "" then $name else null end)}')
+        '{source_type: $type, source_id: $id} + (if $name != "" then {name: $name} else {} end)')
 
-    api_request "POST" "/images/publish" "$body"
+    api_request "POST" "/images" "$body"
 }
 
 image_delete() {
