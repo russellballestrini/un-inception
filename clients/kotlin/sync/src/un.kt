@@ -995,15 +995,35 @@ fun rewriteAccountsCsv(path: File, publicKey: String, newSecret: String): Boolea
         }
     }
     if (!changed) return false
-    val target = path.absoluteFile.toPath()
-    val perms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
-    val tmp = java.nio.file.Files.createTempFile(target.parent, ".${path.name}.", ".tmp",
-        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
-    java.nio.file.Files.write(tmp, lines.joinToString("\n").toByteArray(Charsets.UTF_8))
-    java.nio.file.Files.setPosixFilePermissions(tmp, perms)
-    java.nio.file.Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-        java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    writePrivateAtomic(path, lines.joinToString("\n"))
     return true
+}
+
+// Write content to target atomically and privately: refuse a symlink at the
+// target (dangling ones too), create a random temp file in the same directory
+// with CREATE_NEW (O_CREAT|O_EXCL) and mode 0600 before any byte is written,
+// then ATOMIC_MOVE it over the target. The temp file is removed on error.
+fun writePrivateAtomic(target: File, content: String) {
+    val targetPath = target.absoluteFile.toPath()
+    if (java.nio.file.Files.isSymbolicLink(targetPath)) {
+        throw java.io.IOException("refusing to follow symlink at $targetPath")
+    }
+    val perms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+    val tmp = try {
+        java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", ".tmp",
+            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
+    } catch (e: UnsupportedOperationException) {
+        // Non-POSIX filesystem (Windows): temp file is still random + exclusive
+        java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", ".tmp")
+    }
+    try {
+        java.nio.file.Files.write(tmp, content.toByteArray(Charsets.UTF_8))
+        java.nio.file.Files.move(tmp, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    } catch (e: Exception) {
+        try { java.nio.file.Files.deleteIfExists(tmp) } catch (ignored: Exception) { }
+        throw e
+    }
 }
 
 // POST /keys/self/rotate-secret with body {}. 402 / credit-403 / 429 are
@@ -1097,18 +1117,16 @@ fun cmdKeyRotate(args: Args) {
                 }
                 resp = rotatePost(publicKey, secretKey, code, challenge)
             } else {
-                val filePerms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
                 val dirPath = unsandboxDir.toPath()
-                val filePath = challengeFile.toPath()
                 java.nio.file.Files.createDirectories(dirPath)
                 java.nio.file.Files.setPosixFilePermissions(dirPath,
                     java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
-                if (!java.nio.file.Files.exists(filePath)) {
-                    java.nio.file.Files.createFile(filePath,
-                        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(filePerms))
+                try {
+                    writePrivateAtomic(challengeFile, challenge)
+                } catch (e: Exception) {
+                    System.err.println("Error: cannot save challenge to $challengeFile: ${e.message}")
+                    exitProcess(1)
                 }
-                java.nio.file.Files.setPosixFilePermissions(filePath, filePerms)
-                java.nio.file.Files.write(filePath, challenge.toByteArray(Charsets.UTF_8))
                 println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 return
             }
@@ -2461,7 +2479,7 @@ fun writeLogCursor() {
     try {
         val f = logCursorFile()
         f.parentFile?.mkdirs()
-        f.writeText("${System.currentTimeMillis() / 1000}\n")
+        writePrivateAtomic(f, "${System.currentTimeMillis() / 1000}\n")
     } catch (e: Exception) {
         // best effort
     }

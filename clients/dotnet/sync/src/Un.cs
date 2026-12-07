@@ -1508,8 +1508,13 @@ void PaasCursorWrite()
         var p = PaasCursorPath();
         if (p == null) return;
         var dir = Path.GetDirectoryName(p)!;
-        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        File.WriteAllText(p, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\n");
+        if (!Directory.Exists(dir))
+        {
+            if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+            else Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        // Random O_EXCL 0600 temp + atomic rename; symlinks refused.
+        WritePrivateFile(p, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}\n");
     }
     catch { }
 }

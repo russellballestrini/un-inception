@@ -429,7 +429,11 @@ func validatePathSegment(value, label string) (string, error) {
 }
 
 // writePrivateAtomic writes content to targetPath via an exclusive 0600 random temp file.
+// A symlink at targetPath (including a dangling one) is refused, never followed.
 func writePrivateAtomic(targetPath string, content []byte) error {
+	if fi, err := os.Lstat(targetPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to follow symlink at %s", targetPath)
+	}
 	var randBuf [8]byte
 	if _, err := rand.Read(randBuf[:]); err != nil {
 		return err
@@ -2430,7 +2434,7 @@ func writeLogCursor() {
 		return
 	}
 	os.MkdirAll(filepath.Dir(p), 0700)
-	os.WriteFile(p, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0600)
+	_ = writePrivateAtomic(p, []byte(fmt.Sprintf("%d\n", time.Now().Unix())))
 }
 
 func paasLogsUsage() {
@@ -4157,18 +4161,37 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 	return ExitInvalidArgs
 }
 
+// safeBrowserURL reports whether u is an http(s) URL with no whitespace or
+// control characters, so it is safe to hand to an OS browser launcher.
+func safeBrowserURL(u string) bool {
+	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+		return false
+	}
+	for _, r := range u {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // runKeyBuyCredit handles `un key --buy-credit`: open our portal's
 // buy credit page (CLI_SPEC.md "`un key --buy-credit`").
 func runKeyBuyCredit(creds *Credentials) int {
 	link := BuyCreditURL(creds.PublicKey)
 	fmt.Println("Opening buy credit page in browser...")
 	fmt.Printf("If browser doesn't open, visit: %s\n", link)
+	if !safeBrowserURL(link) {
+		fmt.Fprintln(os.Stderr, "Error: refusing to open unsafe URL")
+		return ExitGeneralError
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
 		cmd = exec.Command("open", link)
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", link)
+		// rundll32 takes the URL as a plain argument: no cmd.exe parsing of & | ^ etc.
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", link)
 	default:
 		cmd = exec.Command("xdg-open", link)
 	}

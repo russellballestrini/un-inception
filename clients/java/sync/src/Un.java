@@ -3442,8 +3442,7 @@ public class Un {
     private static void writeLogCursor() {
         try {
             Path p = logCursorPath();
-            ensureDir0700(p.getParent());
-            Files.write(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
+            writeFileAtomic0600(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             // cursor is best effort
         }

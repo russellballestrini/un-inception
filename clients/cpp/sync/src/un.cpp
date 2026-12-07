@@ -1546,12 +1546,39 @@ static string read_log_cursor() {
     return to_string(ago < 5 ? 5 : ago) + "s";
 }
 
+// Atomic, symlink-safe, private write. Refuses a symlink at path (lstat, so
+// dangling links too), creates a random 0600 temp file in the same directory
+// with mkstemp (O_CREAT|O_EXCL) before any byte is written, fsyncs, then
+// rename()s it over path. The temp file is removed on any failure.
+static bool write_private_atomic(const string& path, const string& content) {
+    struct stat lst;
+    if (lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
+    string tmpl = path + ".XXXXXX";
+    vector<char> tmp(tmpl.begin(), tmpl.end());
+    tmp.push_back('\0');
+    mode_t old_umask = umask(077);
+    int fd = mkstemp(tmp.data());
+    umask(old_umask);
+    if (fd < 0) return false;
+    bool ok = fchmod(fd, 0600) == 0;
+    size_t off = 0;
+    while (ok && off < content.size()) {
+        ssize_t n = write(fd, content.data() + off, content.size() - off);
+        if (n <= 0) ok = false;
+        else off += static_cast<size_t>(n);
+    }
+    if (ok && fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(tmp.data(), path.c_str()) != 0) ok = false;
+    if (!ok) unlink(tmp.data());
+    return ok;
+}
+
 static void write_log_cursor() {
     string p = log_cursor_path();
     if (p.empty()) return;
     mkdir((string(getenv("HOME")) + "/.unsandbox").c_str(), 0700);
-    ofstream f(p);
-    f << (long)time(nullptr) << "\n";
+    write_private_atomic(p, to_string((long)time(nullptr)) + "\n");
 }
 
 static void print_paas_logs_help() {
@@ -2570,15 +2597,7 @@ static bool rewrite_accounts_csv(const string& path, const string& public_key, c
     }
     if (!changed) return false;
 
-    string tmp = path + "." + to_string(getpid()) + ".tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return false;
-    bool ok = write(fd, out.data(), out.size()) == static_cast<ssize_t>(out.size());
-    fchmod(fd, 0600);
-    if (close(fd) != 0) ok = false;
-    if (ok && rename(tmp.c_str(), path.c_str()) != 0) ok = false;
-    if (!ok) unlink(tmp.c_str());
-    return ok;
+    return write_private_atomic(path, out);
 }
 
 static int rotate_fail(int status, const string& response, long long retry_after = 0) {
@@ -2664,12 +2683,7 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
                 resp = rotate_secret_post(public_key, secret_key, otp, challenge);
             } else {
                 mkdir(dir.c_str(), 0700);
-                int fd = open(challenge_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-                bool ok = fd >= 0 && write(fd, challenge.data(), challenge.size()) == static_cast<ssize_t>(challenge.size());
-                if (fd >= 0) {
-                    fchmod(fd, 0600);
-                    if (close(fd) != 0) ok = false;
-                }
+                bool ok = write_private_atomic(challenge_file, challenge);
                 if (!ok) {
                     cerr << "Error: cannot save challenge to " << challenge_file << endl;
                     return 1;

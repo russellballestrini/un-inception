@@ -1339,12 +1339,47 @@ proc readPaasCursor(): string =
   except CatchableError:
     return ""
 
+proc writePrivateFile(path, content: string): bool =
+  ## Atomic, symlink-safe, private write. Refuses a symlink at path (lstat, so
+  ## dangling links too), creates a random 0600 temp file in the same directory
+  ## with mkstemp (O_CREAT|O_EXCL) before any byte is written, fsyncs, then
+  ## renames it over path. The temp file is removed on any failure.
+  var st: posix.Stat
+  if posix.lstat(path.cstring, st) == 0 and posix.S_ISLNK(st.st_mode):
+    return false
+  var tmp = path & ".XXXXXX"
+  let oldMask = posix.umask(posix.Mode(0o077))
+  let fd = posix.mkstemp(tmp.cstring)
+  discard posix.umask(oldMask)
+  if fd < 0:
+    return false
+  var ok = posix.fchmod(fd, posix.Mode(0o600)) == 0
+  var written = 0
+  while ok and written < content.len:
+    let n = posix.write(fd, unsafeAddr content[written], content.len - written)
+    if n <= 0:
+      ok = false
+    else:
+      written += n
+  if ok and posix.fsync(fd) != 0:
+    ok = false
+  if posix.close(fd) != 0:
+    ok = false
+  if ok:
+    try:
+      moveFile(tmp, path)
+    except OSError:
+      ok = false
+  if not ok:
+    discard posix.unlink(tmp.cstring)
+  return ok
+
 proc writePaasCursor() =
   let p = paasCursorPath()
   if p == "": return
   try:
     createDir(parentDir(p))
-    writeFile(p, $epochTime().int64 & "\n")
+    discard writePrivateFile(p, $epochTime().int64 & "\n")
   except CatchableError:
     discard
 
@@ -1540,7 +1575,7 @@ proc cmdHealth() =
   echo response
 
 proc cmdVersion() =
-  echo "un.nim version 1.0.0"
+  echo "un.nim version 4.4.0"
   echo "API: " & API_BASE
   echo "Portal: " & PORTAL_BASE
 
@@ -1727,21 +1762,6 @@ proc credentialsCsvPath(argPk, argSk: string, accountIndex: int): string =
       return path
   return ""
 
-proc writePrivateFile(path, content: string): bool =
-  ## Create/truncate path with mode 0600 and write content.
-  let fd = posix.open(path.cstring, posix.O_WRONLY or posix.O_CREAT or posix.O_TRUNC, posix.Mode(0o600))
-  if fd < 0:
-    return false
-  var written = 0
-  while written < content.len:
-    let n = posix.write(fd, unsafeAddr content[written], content.len - written)
-    if n <= 0:
-      discard posix.close(fd)
-      return false
-    written += n
-  discard posix.fchmod(fd, posix.Mode(0o600))
-  return posix.close(fd) == 0
-
 proc rewriteAccountsCsv(path, publicKey, newSecret: string): bool =
   ## Replace the secret on the line whose first field is publicKey. Every other
   ## line, field, comment and the order stay as they are. Temp file (0600) + rename.
@@ -1764,17 +1784,7 @@ proc rewriteAccountsCsv(path, publicKey, newSecret: string): bool =
       break
   if not changed:
     return false
-  let (dir, name, ext) = splitFile(path)
-  let tmp = (if dir.len > 0: dir else: ".") / ("." & name & ext & "." & $getCurrentProcessId() & ".tmp")
-  if not writePrivateFile(tmp, lines.join("\n")):
-    discard tryRemoveFile(tmp)
-    return false
-  try:
-    moveFile(tmp, path)
-  except OSError:
-    discard tryRemoveFile(tmp)
-    return false
-  return true
+  return writePrivateFile(path, lines.join("\n"))
 
 proc isSafeToken(v: string): bool =
   ## Only [A-Za-z0-9_-] may reach the curl command line (OTP / challenge id).

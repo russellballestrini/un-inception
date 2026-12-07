@@ -4366,10 +4366,28 @@ static void write_log_cursor(void) {
     snprintf(dir, sizeof(dir), "%s/.unsandbox", home);
     mkdir(dir, 0700);  // ignore error if exists
 
-    FILE *f = fopen(path, "w");
-    if (!f) return;
-    fprintf(f, "%ld\n", (long)time(NULL));
-    fclose(f);
+    // Atomic, symlink-safe, private write: refuse a symlink at the target
+    // (lstat also catches dangling links), create a random 0600 temp file in
+    // the same directory with mkstemp (O_CREAT|O_EXCL), then rename() over.
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) return;
+
+    char content[32];
+    int clen = snprintf(content, sizeof(content), "%ld\n", (long)time(NULL));
+    if (clen <= 0 || (size_t)clen >= sizeof(content)) return;
+
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    mode_t old_umask = umask(077);
+    int fd = mkstemp(tmp);
+    umask(old_umask);
+    if (fd < 0) return;
+    int ok = (fchmod(fd, 0600) == 0);
+    if (ok) ok = (write(fd, content, (size_t)clen) == (ssize_t)clen);
+    if (ok) ok = (fsync(fd) == 0);
+    if (close(fd) != 0) ok = 0;
+    if (ok && rename(tmp, path) != 0) ok = 0;
+    if (!ok) unlink(tmp);
 }
 
 // Volatile flag for SIGINT handling during SSE streaming (forward declaration)

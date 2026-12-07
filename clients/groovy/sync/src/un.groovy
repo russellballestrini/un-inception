@@ -1799,7 +1799,7 @@ def writeLogCursor() {
     try {
         def f = logCursorFile()
         f.parentFile.mkdirs()
-        f.text = "${(System.currentTimeMillis() / 1000) as long}\n"
+        writePrivateAtomic(f, "${(System.currentTimeMillis() / 1000) as long}\n".toString())
     } catch (Exception e) {
         // best effort
     }
@@ -2520,7 +2520,21 @@ def cmdSession(args) {
     println("${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}")
 }
 
+/** True when u is an http(s) URL with no whitespace or control characters. */
+def isSafeBrowserUrl(String u) {
+    if (u == null || !(u.startsWith('https://') || u.startsWith('http://'))) return false
+    for (char c : u.toCharArray()) {
+        if (Character.isWhitespace(c) || Character.isISOControl(c) || Character.isSpaceChar(c)) return false
+    }
+    return true
+}
+
 def openBrowser(url) {
+    url = url?.toString()
+    if (!isSafeBrowserUrl(url)) {
+        System.err.println("${RED}Error: refusing to open unsafe URL${RESET}")
+        return
+    }
     def osName = System.getProperty('os.name').toLowerCase()
     try {
         if (osName.contains('linux')) {
@@ -2528,7 +2542,8 @@ def openBrowser(url) {
         } else if (osName.contains('mac')) {
             Runtime.runtime.exec(['open', url] as String[])
         } else if (osName.contains('win')) {
-            Runtime.runtime.exec(['cmd', '/c', 'start', url] as String[])
+            // rundll32 takes the URL as a plain argument: no cmd.exe metacharacter parsing
+            Runtime.runtime.exec(['rundll32', 'url.dll,FileProtocolHandler', url] as String[])
         }
     } catch (Exception e) {
         System.err.println("${RED}Error opening browser: ${e.message}${RESET}")
@@ -2714,15 +2729,38 @@ def rewriteAccountsCsv(File path, String publicKey, String newSecret) {
         }
     }
     if (!changed) return false
-    def target = path.absoluteFile.toPath()
-    def perms = java.nio.file.attribute.PosixFilePermissions.fromString('rw-------')
-    def tmp = java.nio.file.Files.createTempFile(target.parent, ".${path.name}.", '.tmp',
-        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
-    java.nio.file.Files.write(tmp, lines.join('\n').getBytes('UTF-8'))
-    java.nio.file.Files.setPosixFilePermissions(tmp, perms)
-    java.nio.file.Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-        java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    writePrivateAtomic(path, lines.join('\n'))
     return true
+}
+
+/**
+ * Write content to target atomically and privately: refuse a symlink at the
+ * target (dangling ones too), create a random temp file in the same directory
+ * with CREATE_NEW (O_CREAT|O_EXCL) and mode 0600 before any byte is written,
+ * then ATOMIC_MOVE it over the target. The temp file is removed on error.
+ */
+def writePrivateAtomic(File target, String content) {
+    def targetPath = target.absoluteFile.toPath()
+    if (java.nio.file.Files.isSymbolicLink(targetPath)) {
+        throw new IOException("refusing to follow symlink at ${targetPath}")
+    }
+    def perms = java.nio.file.attribute.PosixFilePermissions.fromString('rw-------')
+    def tmp
+    try {
+        tmp = java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", '.tmp',
+            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
+    } catch (UnsupportedOperationException e) {
+        // Non-POSIX filesystem (Windows): temp file is still random + exclusive
+        tmp = java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", '.tmp')
+    }
+    try {
+        java.nio.file.Files.write(tmp, content.getBytes('UTF-8'))
+        java.nio.file.Files.move(tmp, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+    } catch (Exception e) {
+        try { java.nio.file.Files.deleteIfExists(tmp) } catch (Exception ignored) { }
+        throw e
+    }
 }
 
 /** POST /keys/self/rotate-secret with body {}; returns [status, json map, raw body, Retry-After]. */
@@ -2811,17 +2849,15 @@ def cmdKeyRotate(args) {
                 resp = rotatePost(publicKey, secretKey, code, challenge)
             } else {
                 def dirPath = unsandboxDir.toPath()
-                def filePath = challengeFile.toPath()
-                def filePerms = java.nio.file.attribute.PosixFilePermissions.fromString('rw-------')
                 java.nio.file.Files.createDirectories(dirPath)
                 java.nio.file.Files.setPosixFilePermissions(dirPath,
                     java.nio.file.attribute.PosixFilePermissions.fromString('rwx------'))
-                if (!java.nio.file.Files.exists(filePath)) {
-                    java.nio.file.Files.createFile(filePath,
-                        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(filePerms))
+                try {
+                    writePrivateAtomic(challengeFile, challenge)
+                } catch (Exception e) {
+                    System.err.println("Error: cannot save challenge to ${challengeFile}: ${e.message}")
+                    System.exit(1)
                 }
-                java.nio.file.Files.setPosixFilePermissions(filePath, filePerms)
-                java.nio.file.Files.write(filePath, challenge.getBytes('UTF-8'))
                 println('One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE')
                 return
             }

@@ -1079,13 +1079,52 @@ fn readPaasCursor(allocator: std.mem.Allocator) !?[]u8 {
     return try std.fmt.allocPrint(allocator, "{d}s", .{ago});
 }
 
+/// Atomic, symlink-safe, private write. Refuses a symlink at path (readLink
+/// succeeds on any symlink, dangling ones too), creates a random temp file in
+/// the same directory with O_CREAT|O_EXCL and mode 0600 before any byte is
+/// written, syncs, then renames it over path. The temp file is removed on any
+/// failure. Returns true on success.
+fn writePrivateAtomic(allocator: std.mem.Allocator, path: []const u8, contents: []const u8) bool {
+    var link_buf: [4096]u8 = undefined;
+    if (fs.cwd().readLink(path, &link_buf)) |_| {
+        return false;
+    } else |err| switch (err) {
+        error.NotLink, error.FileNotFound => {},
+        else => return false,
+    }
+    const dir = fs.path.dirname(path) orelse ".";
+    var attempt: u8 = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const tmp = std.fmt.allocPrint(allocator, "{s}/.{s}.{x}.tmp", .{ dir, fs.path.basename(path), std.crypto.random.int(u64) }) catch return false;
+        defer allocator.free(tmp);
+        const f = fs.cwd().createFile(tmp, .{ .exclusive = true, .mode = 0o600 }) catch |err| {
+            if (err == error.PathAlreadyExists) continue;
+            return false;
+        };
+        var ok = true;
+        f.writeAll(contents) catch {
+            ok = false;
+        };
+        if (ok) f.sync() catch {
+            ok = false;
+        };
+        f.close();
+        if (ok) fs.cwd().rename(tmp, path) catch {
+            ok = false;
+        };
+        if (!ok) fs.cwd().deleteFile(tmp) catch {};
+        return ok;
+    }
+    return false;
+}
+
 fn writePaasCursor(allocator: std.mem.Allocator) void {
     const p = (paasCursorPath(allocator) catch return) orelse return;
     defer allocator.free(p);
     if (fs.path.dirname(p)) |d| fs.cwd().makePath(d) catch {};
-    const f = fs.cwd().createFile(p, .{}) catch return;
-    defer f.close();
-    f.writer().print("{d}\n", .{std.time.timestamp()}) catch {};
+    var buf: [32]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{d}\n", .{std.time.timestamp()}) catch return;
+    _ = writePrivateAtomic(allocator, p, line);
 }
 
 fn jsonStr(v: std.json.Value, key: []const u8) ?[]const u8 {
@@ -1652,24 +1691,7 @@ fn rewriteAccountsCsv(allocator: std.mem.Allocator, path: []const u8, public_key
         try out.appendSlice(line);
     }
     if (!changed) return false;
-
-    const dir = fs.path.dirname(path) orelse ".";
-    const tmp = try std.fmt.allocPrint(allocator, "{s}/.{s}.{d}.tmp", .{ dir, fs.path.basename(path), getpid() });
-    defer allocator.free(tmp);
-    {
-        const f = fs.cwd().createFile(tmp, .{ .mode = 0o600, .truncate = true }) catch return false;
-        defer f.close();
-        f.writeAll(out.items) catch {
-            fs.cwd().deleteFile(tmp) catch {};
-            return false;
-        };
-        f.chmod(0o600) catch {};
-    }
-    fs.cwd().rename(tmp, path) catch {
-        fs.cwd().deleteFile(tmp) catch {};
-        return false;
-    };
-    return true;
+    return writePrivateAtomic(allocator, path, out.items);
 }
 
 /// Raw (unescaped-as-is) string value of "field" in a flat JSON object,
@@ -1883,13 +1905,10 @@ fn cmdKeyRotate(allocator: std.mem.Allocator, public_key: []const u8, secret_key
                         return 1;
                     },
                 };
-                const f = fs.cwd().createFile(challenge_file, .{ .mode = 0o600, .truncate = true }) catch {
+                if (!writePrivateAtomic(allocator, challenge_file, challenge)) {
                     std.debug.print("Error: cannot write {s}\n", .{challenge_file});
                     return 1;
-                };
-                defer f.close();
-                try f.writeAll(challenge);
-                f.chmod(0o600) catch {};
+                }
                 try stdout.print("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n", .{});
                 return 0;
             }

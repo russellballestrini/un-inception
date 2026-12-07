@@ -2865,7 +2865,8 @@ func readPaasLogCursor() -> String? {
 func writePaasLogCursor() {
     guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, let p = paasLogCursorPath() else { return }
     try? FileManager.default.createDirectory(atPath: "\(home)/.unsandbox", withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    try? "\(Int(Date().timeIntervalSince1970))\n".write(toFile: p, atomically: true, encoding: .utf8)
+    // Random O_EXCL|O_NOFOLLOW 0600 temp + atomic rename; symlinks refused.
+    _ = writePrivateFile(p, "\(Int(Date().timeIntervalSince1970))\n")
 }
 
 func paasLogsPrintTagged(_ source: String, _ line: String) {

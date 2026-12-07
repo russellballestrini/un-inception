@@ -3348,7 +3348,7 @@ static void UNPaasCursorWrite(void) {
     if (!p) return;
     mkdir([[p stringByDeletingLastPathComponent] fileSystemRepresentation], 0700);
     NSString* now = [NSString stringWithFormat:@"%ld\n", (long)[[NSDate date] timeIntervalSince1970]];
-    [now writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    UNWritePrivateAtomic(p, now);
 }
 
 static void UNPaasTagged(NSString* src, NSString* line) {
@@ -3623,7 +3623,7 @@ void cmdHealth(void) {
 // ============================================================================
 
 void cmdVersion(void) {
-    printf("un.m version 1.0.0\n");
+    printf("un.m version 4.4.0\n");
     printf("API: %s\n", [UN_API_BASE UTF8String]);
     printf("Portal: %s\n", [UN_PORTAL_BASE UTF8String]);
 }

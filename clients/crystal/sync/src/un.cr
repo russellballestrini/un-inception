@@ -43,6 +43,7 @@ require "base64"
 require "option_parser"
 require "openssl"
 require "openssl/hmac"
+require "random/secure"
 
 # Extension to language mapping
 EXT_MAP = {
@@ -894,13 +895,34 @@ def rewrite_accounts_csv(path : String, public_key : String, new_secret : String
     end
   end
   return false unless changed
-  tmp = File.join(File.dirname(path), ".#{File.basename(path)}.#{Process.pid}.tmp")
+  write_private_atomic(path, lines.join('\n'))
+end
+
+# Write content to path atomically and privately. Refuses a symlink at path
+# (File.symlink? uses lstat, so dangling links too), creates a random temp
+# file in the same directory with O_CREAT|O_EXCL and mode 0600 before any
+# byte is written, then renames it over path. The temp file is removed on
+# any failure. Returns true on success.
+def write_private_atomic(path : String, content : String) : Bool
+  return false if File.symlink?(path)
+  tmp = File.join(File.dirname(path), ".#{File.basename(path)}.#{Random::Secure.hex(16)}.tmp")
+  fd = LibC.open(tmp.check_no_null_byte, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::O_CLOEXEC, 0o600)
+  return false if fd < 0
   begin
-    File.open(tmp, "w", perm: 0o600) { |f| f.print(lines.join('\n')) }
+    io = IO::FileDescriptor.new(fd)
+    begin
+      io.print(content)
+      io.flush
+    ensure
+      io.close
+    end
     File.chmod(tmp, 0o600)
     File.rename(tmp, path)
   rescue
-    File.delete(tmp) if File.exists?(tmp)
+    begin
+      File.delete(tmp)
+    rescue
+    end
     return false
   end
   true
@@ -997,8 +1019,10 @@ def cmd_key_rotate(args)
             Dir.mkdir_p(dir)
             File.chmod(dir, 0o700)
           end
-          File.open(challenge_file, "w", perm: 0o600) { |f| f.print(challenge) }
-          File.chmod(challenge_file, 0o600)
+          unless write_private_atomic(challenge_file, challenge)
+            STDERR.puts "Error: cannot save challenge to #{challenge_file}"
+            exit 1
+          end
           puts "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"
           return
         end
@@ -1548,7 +1572,7 @@ def paas_log_cursor_write
   path = paas_log_cursor_path
   return unless path
   Dir.mkdir_p(File.dirname(path), 0o700)
-  File.write(path, "#{Time.utc.to_unix}\n")
+  write_private_atomic(path, "#{Time.utc.to_unix}\n")
 rescue
 end
 
@@ -1695,7 +1719,7 @@ def cmd_health(args)
 end
 
 def cmd_version(args)
-  puts "un.cr version 1.0.0"
+  puts "un.cr version 4.4.0"
   puts "API: #{API_BASE}"
   puts "Portal: #{PORTAL_BASE}"
 end
