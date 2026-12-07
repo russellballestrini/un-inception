@@ -482,21 +482,21 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
 
     // Retry the request with sudo headers
     string auth_headers = build_auth_headers(method, path, body, public_key, secret_key);
-    auth_headers += " -H 'X-Sudo-OTP: " + otp + "'";
+    auth_headers += " -H " + shell_quote("X-Sudo-OTP: " + otp);
     if (!challenge_id.empty()) {
-        auth_headers += " -H 'X-Sudo-Challenge: " + challenge_id + "'";
+        auth_headers += " -H " + shell_quote("X-Sudo-Challenge: " + challenge_id);
     }
 
     string cmd;
     if (method == "DELETE") {
-        cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+        cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     } else if (method == "POST") {
-        cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
               "-H 'Content-Type: application/json' "
               + auth_headers + " "
               "--data-binary " + shell_quote(body);
     } else {
-        cmd = "curl -s -X " + method + " '" + API_BASE + path + "' " + auth_headers;
+        cmd = "curl -s -X " + method + " " + shell_quote(API_BASE + path) + " " + auth_headers;
     }
 
     auto [retry_response, status] = exec_curl_with_status(cmd);
@@ -530,16 +530,16 @@ bool exec_destructive_curl(const string& method, const string& path, const strin
 
     string cmd;
     if (method == "DELETE") {
-        cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+        cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     } else if (method == "POST" && !body.empty()) {
-        cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
               "-H 'Content-Type: application/json' "
               + auth_headers + " "
               "--data-binary " + shell_quote(body);
     } else if (method == "POST") {
-        cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+        cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     } else {
-        cmd = "curl -s -X " + method + " '" + API_BASE + path + "' " + auth_headers;
+        cmd = "curl -s -X " + method + " " + shell_quote(API_BASE + path) + " " + auth_headers;
     }
 
     auto [response, status] = exec_curl_with_status(cmd);
@@ -667,7 +667,7 @@ string get_timestamp() {
 string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key) {
     if (secret_key.empty()) {
         // Legacy mode: use public_key as bearer token
-        return "-H 'Authorization: Bearer " + public_key + "'";
+        return "-H " + shell_quote("Authorization: Bearer " + public_key);
     }
 
     // HMAC mode
@@ -676,9 +676,10 @@ string build_auth_headers(const string& method, const string& path, const string
     string message = timestamp + ":" + method + ":" + path.substr(0, path.find('?')) + ":" + body;
     string signature = compute_hmac(secret_key, message);
 
-    return "-H 'Authorization: Bearer " + public_key + "' "
-           "-H 'X-Timestamp: " + timestamp + "' "
-           "-H 'X-Signature: " + signature + "'";
+    // Every header value is shell-quoted: these land in a sh command line.
+    return "-H " + shell_quote("Authorization: Bearer " + public_key) +
+           " -H " + shell_quote("X-Timestamp: " + timestamp) +
+           " -H " + shell_quote("X-Signature: " + signature);
 }
 
 string build_env_content(const vector<string>& envs, const string& env_file) {
@@ -776,7 +777,7 @@ void save_languages_cache(const vector<string>& languages) {
 string service_env_status(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/env";
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -786,12 +787,12 @@ bool service_env_set(const string& service_id, const string& env_content, const 
     string message = timestamp + ":PUT:" + path + ":" + env_content;
     string signature = compute_hmac(secret_key, message);
 
-    string cmd = "curl -s -X PUT '" + API_BASE + path + "' "
+    string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: text/plain' "
-                 "-H 'Authorization: Bearer " + public_key + "' "
-                 "-H 'X-Timestamp: " + timestamp + "' "
-                 "-H 'X-Signature: " + signature + "' "
-                 "--data-binary " + shell_quote(env_content);
+                 "-H " + shell_quote("Authorization: Bearer " + public_key) +
+                 " -H " + shell_quote("X-Timestamp: " + timestamp) +
+                 " -H " + shell_quote("X-Signature: " + signature) +
+                 " --data-binary " + shell_quote(env_content);
     exec_curl(cmd);
     return true;
 }
@@ -799,14 +800,14 @@ bool service_env_set(const string& service_id, const string& env_content, const 
 string service_env_export(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/env/export";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 bool service_env_delete(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/env";
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     exec_curl(cmd);
     return true;
 }
@@ -816,7 +817,7 @@ void set_unfreeze_on_demand(const string& service_id, bool enabled, const string
     string enabled_str = enabled ? "true" : "false";
     string body = "{\"unfreeze_on_demand\":" + enabled_str + "}";
     string auth_headers = build_auth_headers("PATCH", path, body, public_key, secret_key);
-    string cmd = "curl -s -X PATCH '" + API_BASE + path + "' "
+    string cmd = "curl -s -X PATCH " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + shell_quote(body);
@@ -837,7 +838,7 @@ string execute(const string& language, const string& code, const string& public_
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
     string body = "{\"language\":\"" + escape_json(language) + "\",\"code\":\"" + escape_json(code) + "\"" + os_field + "}";
     string auth_headers = build_auth_headers("POST", "/execute", body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/execute' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/execute") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + shell_quote(body);
@@ -850,7 +851,7 @@ string execute_async(const string& language, const string& code, const string& p
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
     string body = "{\"language\":\"" + escape_json(language) + "\",\"code\":\"" + escape_json(code) + "\",\"async\":true" + os_field + "}";
     string auth_headers = build_auth_headers("POST", "/execute", body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/execute' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/execute") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + shell_quote(body);
@@ -861,7 +862,7 @@ string execute_async(const string& language, const string& code, const string& p
 string get_job(const string& job_id, const string& public_key, const string& secret_key) {
     string path = "/jobs/" + job_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -889,35 +890,35 @@ string wait_for_job(const string& job_id, const string& public_key, const string
 string cancel_job(const string& job_id, const string& public_key, const string& secret_key) {
     string path = "/jobs/" + job_id + "/cancel";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 // List all jobs
 string list_jobs(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("GET", "/jobs", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/jobs' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/jobs") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 // Get supported languages
 string get_languages(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("GET", "/languages", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/languages' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/languages") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 // Session functions
 string session_list(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("GET", "/sessions", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/sessions' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/sessions") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string session_get(const string& session_id, const string& public_key, const string& secret_key) {
     string path = "/sessions/" + session_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -929,7 +930,7 @@ string session_create(const string& shell, const string& network, const string& 
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/sessions", body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/sessions' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/sessions") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -938,21 +939,21 @@ string session_create(const string& shell, const string& network, const string& 
 string session_destroy(const string& session_id, const string& public_key, const string& secret_key) {
     string path = "/sessions/" + session_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string session_freeze(const string& session_id, const string& public_key, const string& secret_key) {
     string path = "/sessions/" + session_id + "/freeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string session_unfreeze(const string& session_id, const string& public_key, const string& secret_key) {
     string path = "/sessions/" + session_id + "/unfreeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -960,7 +961,7 @@ string session_boost(const string& session_id, int vcpu, const string& public_ke
     string path = "/sessions/" + session_id + "/boost";
     string body = vcpu > 0 ? "{\"vcpu\":" + to_string(vcpu) + "}" : "{}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -969,7 +970,7 @@ string session_boost(const string& session_id, int vcpu, const string& public_ke
 string session_unboost(const string& session_id, const string& public_key, const string& secret_key) {
     string path = "/sessions/" + session_id + "/unboost";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -977,7 +978,7 @@ string session_execute(const string& session_id, const string& command, const st
     string path = "/sessions/" + session_id + "/shell";
     string body = "{\"command\":\"" + escape_json(command) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -986,14 +987,14 @@ string session_execute(const string& session_id, const string& command, const st
 // Service functions
 string service_list(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("GET", "/services", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/services' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string service_get(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1007,7 +1008,7 @@ string service_create(const string& name, const string& ports, const string& boo
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/services", body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/services' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1016,35 +1017,35 @@ string service_create(const string& name, const string& ports, const string& boo
 string service_destroy(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string service_freeze(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/freeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string service_unfreeze(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/unfreeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string service_lock(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string service_unlock(const string& service_id, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1075,7 +1076,7 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
     json << "}";
     string body = json.str();
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1084,7 +1085,7 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
 string service_logs(const string& service_id, bool all, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/logs" + (all ? "?all=true" : "");
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1094,7 +1095,7 @@ string service_execute(const string& service_id, const string& command, int time
     if (timeout_ms > 0) body += ",\"timeout\":" + to_string(timeout_ms);
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1104,7 +1105,7 @@ string service_resize(const string& service_id, int vcpu, const string& public_k
     string path = "/services/" + service_id + "/resize";
     string body = "{\"vcpu\":" + to_string(vcpu) + "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1113,14 +1114,14 @@ string service_resize(const string& service_id, int vcpu, const string& public_k
 // Snapshot functions
 string snapshot_list(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("GET", "/snapshots", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/snapshots' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/snapshots") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string snapshot_get(const string& snapshot_id, const string& public_key, const string& secret_key) {
     string path = "/snapshots/" + snapshot_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1130,7 +1131,7 @@ string snapshot_session(const string& session_id, const string& name, bool hot, 
     if (!name.empty()) body += "\"name\":\"" + escape_json(name) + "\",";
     body += "\"hot\":" + string(hot ? "true" : "false") + "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1142,7 +1143,7 @@ string snapshot_service(const string& service_id, const string& name, bool hot, 
     if (!name.empty()) body += "\"name\":\"" + escape_json(name) + "\",";
     body += "\"hot\":" + string(hot ? "true" : "false") + "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1151,28 +1152,28 @@ string snapshot_service(const string& service_id, const string& name, bool hot, 
 string snapshot_restore(const string& snapshot_id, const string& public_key, const string& secret_key) {
     string path = "/snapshots/" + snapshot_id + "/restore";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string snapshot_delete(const string& snapshot_id, const string& public_key, const string& secret_key) {
     string path = "/snapshots/" + snapshot_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string snapshot_lock(const string& snapshot_id, const string& public_key, const string& secret_key) {
     string path = "/snapshots/" + snapshot_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string snapshot_unlock(const string& snapshot_id, const string& public_key, const string& secret_key) {
     string path = "/snapshots/" + snapshot_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1184,7 +1185,7 @@ string snapshot_clone(const string& snapshot_id, const string& clone_type, const
     if (!shell.empty()) body += ",\"shell\":\"" + shell + "\"";
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1194,14 +1195,14 @@ string snapshot_clone(const string& snapshot_id, const string& clone_type, const
 string image_list(const string& filter, const string& public_key, const string& secret_key) {
     string path = "/images" + (filter.empty() ? "" : "?filter=" + filter);
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string image_get(const string& image_id, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1211,7 +1212,7 @@ string image_publish(const string& source_type, const string& source_id, const s
     if (!description.empty()) body += ",\"description\":\"" + escape_json(description) + "\"";
     body += "}";
     string auth_headers = build_auth_headers("POST", "/images", body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/images' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/images") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1220,21 +1221,21 @@ string image_publish(const string& source_type, const string& source_id, const s
 string image_delete(const string& image_id, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string image_lock(const string& image_id, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
 string image_unlock(const string& image_id, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1242,7 +1243,7 @@ string image_set_visibility(const string& image_id, const string& visibility, co
     string path = "/images/" + image_id + "/visibility";
     string body = "{\"visibility\":\"" + visibility + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1252,7 +1253,7 @@ string image_grant_access(const string& image_id, const string& trusted_key, con
     string path = "/images/" + image_id + "/grant";
     string body = "{\"trusted_api_key\":\"" + trusted_key + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1262,7 +1263,7 @@ string image_revoke_access(const string& image_id, const string& trusted_key, co
     string path = "/images/" + image_id + "/revoke";
     string body = "{\"trusted_api_key\":\"" + trusted_key + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1271,7 +1272,7 @@ string image_revoke_access(const string& image_id, const string& trusted_key, co
 string image_list_trusted(const string& image_id, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/trusted";
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1279,7 +1280,7 @@ string image_transfer(const string& image_id, const string& to_api_key, const st
     string path = "/images/" + image_id + "/transfer";
     string body = "{\"to_api_key\":\"" + to_api_key + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1295,7 +1296,7 @@ string image_spawn(const string& image_id, const string& name, const string& por
     if (!network.empty()) { body += string(has_field ? "," : "") + "\"network\":\"" + network + "\""; }
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1309,7 +1310,7 @@ string image_clone(const string& image_id, const string& name, const string& des
     if (!description.empty()) { body += string(has_field ? "," : "") + "\"description\":\"" + escape_json(description) + "\""; }
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl(cmd);
@@ -1354,8 +1355,9 @@ static string portal_curl_cmd(const string& path, const string& query, const str
     string base = PORTAL_BASE;
     for (char c : base) if (c == '\'') { base = "https://unsandbox.com"; break; }
     return string("curl -s ") + (stream ? "-N --http1.1 -H 'Accept: text/event-stream' " : "--max-time 120 ") +
-           "-H 'Authorization: Bearer " + pk + "' -H 'X-Timestamp: " + ts + "' -H 'X-Signature: " + sig + "' "
-           "-H 'User-Agent: un-cpp/2.0' -w '\\n__UN_HTTP__%{http_code}\\n' '" + base + path + query + "' 2>/dev/null";
+           "-H " + shell_quote("Authorization: Bearer " + pk) + " -H " + shell_quote("X-Timestamp: " + ts) +
+           " -H " + shell_quote("X-Signature: " + sig) + " "
+           "-H 'User-Agent: un-cpp/2.0' -w '\\n__UN_HTTP__%{http_code}\\n' " + shell_quote(base + path + query) + " 2>/dev/null";
 }
 
 // GET {portal}/logs/{source}; returns (body, http status; 0 = network error).
@@ -1644,7 +1646,7 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
 // Key validation
 string validate_keys(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("POST", "/keys/validate", "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/keys/validate' " + auth_headers;
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/keys/validate") + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1654,7 +1656,7 @@ string hmac_sign(const string& secret_key, const string& message) {
 }
 
 bool health_check() {
-    string cmd = "curl -s --max-time 120 -o /dev/null -w '%{http_code}' '" + API_BASE + "/health' 2>/dev/null";
+    string cmd = "curl -s --max-time 120 -o /dev/null -w '%{http_code}' " + shell_quote(API_BASE + "/health") + " 2>/dev/null";
     string result = exec_curl(cmd);
     return result.find("200") != string::npos;
 }
@@ -1781,7 +1783,7 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
     json << "}";
 
     string auth_headers = build_auth_headers("POST", "/execute", json.str(), public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/execute' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/execute") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + shell_quote(json.str());
@@ -1832,14 +1834,14 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
 void cmd_session(bool list, const string& kill, const string& shell, const string& network, int vcpu, bool tmux, bool screen, const vector<string>& files, const string& public_key, const string& secret_key) {
     if (list) {
         string auth_headers = build_auth_headers("GET", "/sessions", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/sessions' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/sessions") + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
 
     if (!kill.empty()) {
         string auth_headers = build_auth_headers("DELETE", "/sessions/" + kill, "", public_key, secret_key);
-        string cmd = "curl -s -X DELETE '" + API_BASE + "/sessions/" + kill + "' " + auth_headers;
+        string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + "/sessions/" + kill) + " " + auth_headers;
         exec_curl(cmd);
         cout << GREEN << "Session terminated: " << kill << RESET << endl;
         return;
@@ -1876,7 +1878,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
 
     cout << YELLOW << "Creating session..." << RESET << endl;
     string auth_headers = build_auth_headers("POST", "/sessions", json.str(), public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/sessions' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/sessions") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + shell_quote(json.str());
@@ -1892,35 +1894,35 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
     if (list) {
         string auth_headers = build_auth_headers("GET", "/services", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/services' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services") + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
 
     if (!info.empty()) {
         string auth_headers = build_auth_headers("GET", "/services/" + info, "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/services/" + info + "' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + info) + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
 
     if (!logs.empty()) {
         string auth_headers = build_auth_headers("GET", "/services/" + logs + "/logs", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/services/" + logs + "/logs' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + logs + "/logs") + " " + auth_headers;
         exec_curl(cmd);
         return;
     }
 
     if (!tail.empty()) {
         string auth_headers = build_auth_headers("GET", "/services/" + tail + "/logs?lines=9000", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/services/" + tail + "/logs?lines=9000' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + tail + "/logs?lines=9000") + " " + auth_headers;
         exec_curl(cmd);
         return;
     }
 
     if (!sleep.empty()) {
         string auth_headers = build_auth_headers("POST", "/services/" + sleep + "/freeze", "", public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + "/services/" + sleep + "/freeze' " + auth_headers;
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + sleep + "/freeze") + " " + auth_headers;
         exec_curl(cmd);
         cout << GREEN << "Service frozen: " << sleep << RESET << endl;
         return;
@@ -1928,7 +1930,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
     if (!wake.empty()) {
         string auth_headers = build_auth_headers("POST", "/services/" + wake + "/unfreeze", "", public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + "/services/" + wake + "/unfreeze' " + auth_headers;
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + wake + "/unfreeze") + " " + auth_headers;
         exec_curl(cmd);
         cout << GREEN << "Service unfreezing: " << wake << RESET << endl;
         return;
@@ -1948,7 +1950,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         ostringstream json;
         json << "{\"vcpu\":" << vcpu << "}";
         string auth_headers = build_auth_headers("PATCH", "/services/" + resize, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X PATCH '" + API_BASE + "/services/" + resize + "' "
+        string cmd = "curl -s -X PATCH " + shell_quote(API_BASE + "/services/" + resize) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " "
                      "--data-binary " + shell_quote(json.str());
@@ -1970,7 +1972,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         ostringstream json;
         json << "{\"command\":\"" << escape_json(command) << "\"}";
         string auth_headers = build_auth_headers("POST", "/services/" + execute + "/execute", json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + "/services/" + execute + "/execute' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + execute + "/execute") + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " "
                      "--data-binary " + shell_quote(json.str());
@@ -2056,7 +2058,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         json << "}";
         string path = "/services/" + redeploy + "/redeploy";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " "
                      "--data-binary " + shell_quote(json.str());
@@ -2069,7 +2071,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         cerr << "Fetching bootstrap script from " << dump_bootstrap << "..." << endl;
         string json_body = "{\"command\":\"cat /tmp/bootstrap.sh\"}";
         string auth_headers = build_auth_headers("POST", "/services/" + dump_bootstrap + "/execute", json_body, public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + "/services/" + dump_bootstrap + "/execute' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + dump_bootstrap + "/execute") + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " "
                      "--data-binary " + shell_quote(json_body);
@@ -2156,7 +2158,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
         cout << YELLOW << "Creating service..." << RESET << endl;
         string auth_headers = build_auth_headers("POST", "/services", json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + "/services' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services") + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " "
                      "--data-binary " + shell_quote(json.str());
@@ -2194,7 +2196,7 @@ void cmd_languages(bool json_output, const string& public_key, const string& sec
     if (names.empty()) {
         // Fetch from API
         string auth_headers = build_auth_headers("GET", "/languages", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/languages' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/languages") + " " + auth_headers;
         string result = exec_curl(cmd);
 
         // Extract language names from response
@@ -2236,7 +2238,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
                const string& public_key, const string& secret_key) {
     if (list) {
         string auth_headers = build_auth_headers("GET", "/images", "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + "/images' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/images") + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
@@ -2244,7 +2246,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     if (!info.empty()) {
         string path = "/images/" + info;
         string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
-        string cmd = "curl -s -X GET '" + API_BASE + path + "' " + auth_headers;
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
@@ -2259,7 +2261,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         string path = "/images/" + lock + "/lock";
         string body = "{}";
         string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " --data-binary " + shell_quote(body);
         exec_curl(cmd);
@@ -2286,7 +2288,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         json << "}";
         string path = "/images/publish";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " --data-binary " + shell_quote(json.str());
         cout << GREEN << "Image published" << RESET << endl;
@@ -2303,7 +2305,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         json << "{\"visibility\":\"" << visibility << "\"}";
         string path = "/images/" + visibility_id + "/visibility";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " --data-binary " + shell_quote(json.str());
         exec_curl(cmd);
@@ -2326,7 +2328,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         json << "}";
         string path = "/images/" + spawn + "/spawn";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " --data-binary " + shell_quote(json.str());
         cout << GREEN << "Service spawned from image" << RESET << endl;
@@ -2343,7 +2345,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         json << "}";
         string path = "/images/" + clone + "/clone";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
-        string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+        string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "
                      + auth_headers + " --data-binary " + shell_quote(json.str());
         cout << GREEN << "Image cloned" << RESET << endl;
@@ -2353,7 +2355,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
 
     // Default: list images
     string auth_headers = build_auth_headers("GET", "/images", "", public_key, secret_key);
-    string cmd = "curl -s -X GET '" + API_BASE + "/images' " + auth_headers;
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/images") + " " + auth_headers;
     cout << exec_curl(cmd) << endl;
 }
 
@@ -2381,13 +2383,14 @@ void cmd_validate_key(bool buy_credit, const string& public_key, const string& s
         string url = PORTAL_BASE + "/buy-credit?key=" + public_key;
         cout << "Opening buy credit page in browser..." << endl;
         cout << "If browser doesn't open, visit: " << url << endl;
-        string browser_cmd = "xdg-open '" + url + "' 2>/dev/null || open '" + url + "' 2>/dev/null";
+        string quoted_url = shell_quote(url);
+        string browser_cmd = "xdg-open " + quoted_url + " 2>/dev/null || open " + quoted_url + " 2>/dev/null";
         if (system(browser_cmd.c_str()) != 0) {}
         return;
     }
 
     string auth_headers = build_auth_headers("POST", "/keys/validate", "", public_key, secret_key);
-    string cmd = "curl -s -X POST '" + API_BASE + "/keys/validate' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/keys/validate") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers;
 
@@ -2527,10 +2530,10 @@ static CurlCapture rotate_secret_post(const string& public_key, const string& se
     const string body = "{}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     if (!otp.empty()) {
-        auth_headers += " -H 'X-Sudo-OTP: " + otp + "'";
-        auth_headers += " -H 'X-Sudo-Challenge: " + challenge + "'";
+        auth_headers += " -H " + shell_quote("X-Sudo-OTP: " + otp);
+        auth_headers += " -H " + shell_quote("X-Sudo-Challenge: " + challenge);
     }
-    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return curl_capture(cmd, false);
