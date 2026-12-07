@@ -301,32 +301,97 @@ void print_payment_rate_error(int status, const string& body, long long retry_af
     if (!buy_url.empty()) cerr << "  Buy credit: " << buy_url << endl;
 }
 
-// Marker appended (via curl -w) by exec_curl so it can see the HTTP status.
+// Marker appended (via curl -w) by curl_capture so it can see the HTTP status.
 static const string UN_STATUS_MARKER = "\n__UN_STATUS__";
 
-string exec_curl(const string& cmd) {
-    // Capture the HTTP status for API curl calls that don't already set -w.
-    bool track_status = cmd.rfind("curl ", 0) == 0 && cmd.find(" -w ") == string::npos;
-    string run_cmd = track_status ? cmd + " -w '\\n__UN_STATUS__%{http_code}'" : cmd;
-    FILE* pipe = popen(run_cmd.c_str(), "r");
-    if (!pipe) return "";
-    char buffer[4096];
-    string result;
-    while (fgets(buffer, sizeof(buffer), pipe)) {
-        result += buffer;
-    }
-    pclose(pipe);
+struct CurlCapture {
+    string body;
+    int status = 0;               // 0 = curl never got an HTTP response
+    long long retry_after = 0;    // Retry-After header in seconds (0 if absent)
+};
 
-    if (track_status) {
-        size_t m = result.rfind(UN_STATUS_MARKER);
-        if (m != string::npos) {
-            int status = atoi(result.c_str() + m + UN_STATUS_MARKER.size());
-            result.erase(m);
-            if (status == 402 || status == 429) {
-                print_payment_rate_error(status, result);
-                exit(1);
-            }
+// Fresh 0700 temp dir via mkdtemp(3) ("" on failure). Our caller removes it.
+static string make_private_dir() {
+    const char* tmp = getenv("TMPDIR");
+    string tmpl = string(tmp && *tmp ? tmp : "/tmp") + "/un-cpp.XXXXXX";
+    vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (!mkdtemp(buf.data())) return "";
+    return string(buf.data());
+}
+
+// Retry-After as delta-seconds from a curl -D header dump (0 if absent or an
+// HTTP-date). Our last occurrence wins.
+static long long parse_retry_after(const string& headers) {
+    long long retry = 0;
+    istringstream in(headers);
+    string line;
+    while (getline(in, line)) {
+        size_t colon = line.find(':');
+        if (colon == string::npos) continue;
+        string name = line.substr(0, colon);
+        for (auto& c : name) c = (char)tolower((unsigned char)c);
+        if (name != "retry-after") continue;
+        retry = atoll(line.c_str() + colon + 1);
+    }
+    return retry > 0 ? retry : 0;
+}
+
+// Run one plain curl invocation with --max-time, a status trailer (-w) and a
+// header dump (-D) into a private 0700 mkdtemp dir that is removed before we
+// return. HTTP 402 / 429 are reported (honoring Retry-After) and exit non-zero.
+static CurlCapture curl_capture(const string& cmd) {
+    CurlCapture out;
+    string dir = make_private_dir();
+    if (dir.empty()) {
+        cerr << RED << "Error: cannot create a private temp directory" << RESET << endl;
+        exit(1);
+    }
+    string hdr_file = dir + "/headers";
+    string run_cmd = cmd + " --max-time 120 -D " + shell_quote(hdr_file) +
+                     " -w '\\n__UN_STATUS__%{http_code}'";
+    FILE* pipe = popen(run_cmd.c_str(), "r");
+    if (pipe) {
+        char buffer[4096];
+        size_t n;
+        while ((n = fread(buffer, 1, sizeof(buffer), pipe)) > 0) out.body.append(buffer, n);
+        pclose(pipe);
+    }
+    size_t m = out.body.rfind(UN_STATUS_MARKER);
+    if (m != string::npos) {
+        out.status = atoi(out.body.c_str() + m + UN_STATUS_MARKER.size());
+        out.body.erase(m);
+    }
+    {
+        ifstream hf(hdr_file, ios::binary);
+        if (hf) {
+            string headers((istreambuf_iterator<char>(hf)), istreambuf_iterator<char>());
+            out.retry_after = parse_retry_after(headers);
         }
+    }
+    unlink(hdr_file.c_str());
+    rmdir(dir.c_str());
+    if (out.status == 402 || out.status == 429) {
+        print_payment_rate_error(out.status, out.body, out.retry_after);
+        exit(1);
+    }
+    return out;
+}
+
+string exec_curl(const string& cmd) {
+    // Capture status + headers for API curl calls that don't already set -w.
+    bool track_status = cmd.rfind("curl ", 0) == 0 && cmd.find(" -w ") == string::npos;
+    string result;
+    if (track_status) {
+        result = curl_capture(cmd).body;
+    } else {
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (!pipe) return "";
+        char buffer[4096];
+        while (fgets(buffer, sizeof(buffer), pipe)) {
+            result += buffer;
+        }
+        pclose(pipe);
     }
 
     // Check for timestamp authentication errors
@@ -347,42 +412,10 @@ string exec_curl(const string& cmd) {
 // Defined below; used by the sudo OTP retry helpers.
 string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key);
 
-// Execute curl and get HTTP status code
+// Execute curl and get HTTP status code (402/429 exit via curl_capture)
 pair<string, int> exec_curl_with_status(const string& cmd) {
-    // Modify cmd to include status code output
-    string full_cmd = cmd + " -w '\\n%{http_code}'";
-    string result = exec_curl(full_cmd);
-
-    // Extract status code from end of response
-    size_t last_newline = result.rfind('\n');
-    if (last_newline != string::npos && last_newline > 0) {
-        // Find the status code after the last newline
-        size_t status_start = last_newline + 1;
-        // Trim any trailing whitespace
-        while (!result.empty() && (result.back() == '\n' || result.back() == '\r' || result.back() == ' ')) {
-            result.pop_back();
-        }
-        // Now find the status code at the end
-        size_t end = result.length();
-        size_t start = result.rfind('\n');
-        if (start == string::npos) start = 0;
-        else start++;
-
-        string status_str = result.substr(start);
-        int status = 0;
-        try {
-            status = stoi(status_str);
-        } catch (...) {
-            status = 0;
-        }
-        string body = result.substr(0, start > 0 ? start - 1 : 0);
-        if (status == 402 || status == 429) {
-            print_payment_rate_error(status, body);
-            exit(1);
-        }
-        return {body, status};
-    }
-    return {result, 0};
+    CurlCapture r = curl_capture(cmd);
+    return {r.body, r.status};
 }
 
 // Extract challenge_id from JSON response
@@ -1296,7 +1329,7 @@ static string portal_curl_cmd(const string& path, const string& query, const str
     for (char c : pk) if (!isalnum((unsigned char)c) && c != '-' && c != '_') { pk = "invalid-public-key"; break; }
     string base = PORTAL_BASE;
     for (char c : base) if (c == '\'') { base = "https://unsandbox.com"; break; }
-    return string("curl -s ") + (stream ? "-N --http1.1 -H 'Accept: text/event-stream' " : "") +
+    return string("curl -s ") + (stream ? "-N --http1.1 -H 'Accept: text/event-stream' " : "--max-time 120 ") +
            "-H 'Authorization: Bearer " + pk + "' -H 'X-Timestamp: " + ts + "' -H 'X-Signature: " + sig + "' "
            "-H 'User-Agent: un-cpp/2.0' -w '\\n__UN_HTTP__%{http_code}\\n' '" + base + path + query + "' 2>/dev/null";
 }
@@ -1597,7 +1630,7 @@ string hmac_sign(const string& secret_key, const string& message) {
 }
 
 bool health_check() {
-    string cmd = "curl -s -o /dev/null -w '%{http_code}' '" + API_BASE + "/health' 2>/dev/null";
+    string cmd = "curl -s --max-time 120 -o /dev/null -w '%{http_code}' '" + API_BASE + "/health' 2>/dev/null";
     string result = exec_curl(cmd);
     return result.find("200") != string::npos;
 }
@@ -2472,7 +2505,7 @@ static pair<string, int> rotate_secret_post(const string& public_key, const stri
         auth_headers += " -H 'X-Sudo-OTP: " + otp + "'";
         auth_headers += " -H 'X-Sudo-Challenge: " + challenge + "'";
     }
-    string cmd = "curl -s --max-time 120 -X POST '" + API_BASE + path + "' "
+    string cmd = "curl -s -X POST '" + API_BASE + path + "' "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
     return exec_curl_with_status(cmd);

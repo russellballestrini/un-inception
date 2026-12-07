@@ -265,6 +265,19 @@ def print_payment_rate_error(status : Int32, body : String, retry_after_header :
   true
 end
 
+# One-shot request through a fresh HTTP::Client with bounded timeouts
+# (connect 30s, read 120s) so a stalled API cannot hang us; closed in ensure.
+def http_request(method : String, url : URI, headers : HTTP::Headers? = nil, body : String? = nil) : HTTP::Client::Response
+  client = HTTP::Client.new(url)
+  client.connect_timeout = 30.seconds
+  client.read_timeout = 120.seconds
+  begin
+    client.exec(method, url.request_target, headers: headers, body: body)
+  ensure
+    client.close
+  end
+end
+
 # Crystal's HTTP::Client never follows redirects, so HMAC headers cannot leak
 # cross-origin; a 3xx is surfaced as an error instead of being followed.
 # 402/429 are reported via print_payment_rate_error. Both exit non-zero.
@@ -321,13 +334,13 @@ def handle_sudo_challenge(response_body : String, public_key : String, secret_ke
   begin
     response = case method
     when "GET"
-      HTTP::Client.get(url, headers: headers)
+      http_request("GET", url, headers)
     when "POST"
-      HTTP::Client.post(url, headers: headers, body: request_body)
+      http_request("POST", url, headers, request_body)
     when "PATCH"
-      HTTP::Client.patch(url, headers: headers, body: request_body)
+      http_request("PATCH", url, headers, request_body)
     when "DELETE"
-      HTTP::Client.delete(url, headers: headers)
+      http_request("DELETE", url, headers)
     else
       STDERR.puts "#{RED}Error: Unsupported method: #{method}#{RESET}"
       exit 1
@@ -384,13 +397,13 @@ def api_request_with_sudo(endpoint : String, public_key : String, secret_key : S
   begin
     response = case method
     when "GET"
-      HTTP::Client.get(url, headers: headers)
+      http_request("GET", url, headers)
     when "POST"
-      HTTP::Client.post(url, headers: headers, body: body)
+      http_request("POST", url, headers, body)
     when "PATCH"
-      HTTP::Client.patch(url, headers: headers, body: body)
+      http_request("PATCH", url, headers, body)
     when "DELETE"
-      HTTP::Client.delete(url, headers: headers)
+      http_request("DELETE", url, headers)
     else
       STDERR.puts "#{RED}Error: Unsupported method: #{method}#{RESET}"
       exit 1
@@ -441,13 +454,13 @@ def api_request(endpoint : String, public_key : String, secret_key : String?, me
   begin
     response = case method
     when "GET"
-      HTTP::Client.get(url, headers: headers)
+      http_request("GET", url, headers)
     when "POST"
-      HTTP::Client.post(url, headers: headers, body: body)
+      http_request("POST", url, headers, body)
     when "PATCH"
-      HTTP::Client.patch(url, headers: headers, body: body)
+      http_request("PATCH", url, headers, body)
     when "DELETE"
-      HTTP::Client.delete(url, headers: headers)
+      http_request("DELETE", url, headers)
     else
       STDERR.puts "#{RED}Error: Unsupported method: #{method}#{RESET}"
       exit 1
@@ -491,7 +504,7 @@ def api_request_text(endpoint : String, public_key : String, secret_key : String
   end
 
   begin
-    response = HTTP::Client.put(url, headers: headers, body: body)
+    response = http_request("PUT", url, headers, body)
     check_http_response(response)
     return response.status_code >= 200 && response.status_code < 300
   rescue
@@ -895,7 +908,7 @@ def rotate_secret_post(public_key : String, secret_key : String, otp : String? =
     headers["X-Sudo-OTP"] = otp
     headers["X-Sudo-Challenge"] = challenge || ""
   end
-  HTTP::Client.post(URI.parse(API_BASE + path), headers: headers, body: body)
+  http_request("POST", URI.parse(API_BASE + path), headers, body)
 end
 
 def rotate_json_field(body : String, field : String) : String?
@@ -1036,7 +1049,7 @@ def cmd_key(args)
   # Display per CLI_SPEC.md "`un key` output": the API returns no public key,
   # so we print ours; expiry derives from valid_through (ms since epoch).
   response = begin
-    HTTP::Client.post(url, headers: headers, body: body)
+    http_request("POST", url, headers, body)
   rescue ex
     STDERR.puts "#{RED}Error: Failed to validate key: #{ex.message}#{RESET}"
     exit 1
@@ -1528,7 +1541,7 @@ def paas_logs_run(o : PaasLogsOpts, public_key : String, secret_key : String) : 
   path = "/logs/#{o.source}"
   since = o.since || paas_log_cursor_read || "5m"
   begin
-    response = HTTP::Client.get(URI.parse(PORTAL_BASE + path + paas_logs_query(o.lines, since, o.grep, o.level)), headers: paas_logs_headers(path, public_key, secret_key))
+    response = http_request("GET", URI.parse(PORTAL_BASE + path + paas_logs_query(o.lines, since, o.grep, o.level)), paas_logs_headers(path, public_key, secret_key))
   rescue ex
     STDERR.puts "Error: Network error fetching logs: #{ex.message}"
     return 1
@@ -1580,6 +1593,7 @@ def paas_logs_stream(o : PaasLogsOpts, public_key : String, secret_key : String)
     started = Time.utc
     begin
       client = HTTP::Client.new(uri)
+      client.connect_timeout = 30.seconds
       client.read_timeout = 120.seconds
       client.get(uri.request_target, headers: headers) do |response|
         status = response.status_code
@@ -1644,7 +1658,7 @@ end
 def cmd_health(args)
   begin
     url = URI.parse(API_BASE + "/health")
-    response = HTTP::Client.get(url)
+    response = http_request("GET", url)
     if response.status_code == 200
       puts "#{GREEN}API is healthy#{RESET}"
       result = JSON.parse(response.body)

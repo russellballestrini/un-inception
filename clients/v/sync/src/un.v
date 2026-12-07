@@ -199,10 +199,14 @@ fn signed_shell_prefix(method string, path string, body string, secret_key strin
 	return 'TIMESTAMP=${ts}; SIGNATURE=${sig}; '
 }
 
-// Every exec_curl / exec_curl_body call appends -w so our status code arrives
-// on the last output line; 402/429 are reported and exit non-zero. No -L is
-// ever passed: redirects are not followed, so HMAC headers cannot leak.
+// Every curl_capture call appends -w so our status code arrives on the last
+// output line, -D so our response headers land in a private dump (Retry-After),
+// and --max-time so a stalled API cannot hang us; 402/429 are reported and exit
+// non-zero. No -L is ever passed: redirects are not followed, so HMAC headers
+// cannot leak.
 const curl_status_suffix = " -w '\\n%{http_code}'"
+
+const curl_max_time = ' --max-time 120'
 
 fn split_curl_status(output string) (string, int) {
 	idx := output.last_index('\n') or { return output, 0 }
@@ -211,7 +215,9 @@ fn split_curl_status(output string) (string, int) {
 
 // Print 402 (payment) / 429 (rate limit) errors like our C print_http_error.
 // Returns true when status was 402 or 429.
-fn print_payment_rate_error(status int, body string) bool {
+// retry_after_hdr is our parsed Retry-After header (0 when absent); it wins
+// over any retry_after_s / retry_after field in our body.
+fn print_payment_rate_error(status int, body string, retry_after_hdr int) bool {
 	if status != 402 && status != 429 {
 		return false
 	}
@@ -244,7 +250,10 @@ fn print_payment_rate_error(status int, body string) bool {
 		} else {
 			eprintln('Error: Too many requests (HTTP 429). Please wait and try again.')
 		}
-		mut retry := extract_json_bare(j, 'retry_after_s').int()
+		mut retry := retry_after_hdr
+		if retry <= 0 {
+			retry = extract_json_bare(j, 'retry_after_s').int()
+		}
 		if retry <= 0 {
 			retry = extract_json_bare(j, 'retry_after').int()
 		}
@@ -258,12 +267,89 @@ fn print_payment_rate_error(status int, body string) bool {
 	return true
 }
 
-fn exec_curl(cmd string) string {
-	body, status := split_curl_status(os.execute(cmd + curl_status_suffix).output)
-	if print_payment_rate_error(status, body) {
+// Retry-After as delta-seconds from a curl -D header dump; 0 when absent or
+// given as an HTTP-date. Our last block wins (redirects are never followed, so
+// there is normally one).
+fn parse_retry_after(headers string) int {
+	mut retry := 0
+	for line in headers.split_into_lines() {
+		idx := line.index(':') or { continue }
+		if line[..idx].trim_space().to_lower() == 'retry-after' {
+			retry = line[idx + 1..].trim_space().int()
+		}
+	}
+	return if retry > 0 { retry } else { 0 }
+}
+
+struct CurlResponse {
+	body        string
+	status      int
+	retry_after int
+	exit_code   int
+}
+
+// Run a curl command inside a fresh 0700 temp dir (removed via defer). Our
+// response headers are dumped (-D) to a 0600 file there so Retry-After can be
+// read; when cmd carries the placeholder @BODYFILE (where curl's
+// --data-binary @path goes), our request body travels through a 0600 file
+// beside it: it never passes through shell quoting (quotes, backslashes,
+// newlines, $ survive intact) and never reaches an argv.
+fn curl_capture(cmd string, body string) CurlResponse {
+	dir := os.join_path(os.temp_dir(), 'un_v_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
+		eprintln('Error: cannot create temp dir: ${err}')
+		return CurlResponse{
+			exit_code: 1
+		}
+	}
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut full := cmd
+	if cmd.contains('@BODYFILE') {
+		path := os.join_path(dir, 'body')
+		mut f := os.open_file(path, 'w', 0o600) or {
+			eprintln('Error: cannot write temp file: ${err}')
+			return CurlResponse{
+				exit_code: 1
+			}
+		}
+		f.write_string(body) or {}
+		f.close()
+		full = full.replace('@BODYFILE', "@'${path}'")
+	}
+	hdr_path := os.join_path(dir, 'headers')
+	// Pre-create 0600 so curl's -D truncates a private file.
+	mut hf := os.open_file(hdr_path, 'w', 0o600) or {
+		eprintln('Error: cannot write temp file: ${err}')
+		return CurlResponse{
+			exit_code: 1
+		}
+	}
+	hf.close()
+	full += "${curl_max_time} -D '${hdr_path}'${curl_status_suffix}"
+	result := os.execute(full)
+	resp_body, status := split_curl_status(result.output)
+	headers := os.read_file(hdr_path) or { '' }
+	return CurlResponse{
+		body:        resp_body
+		status:      status
+		retry_after: parse_retry_after(headers)
+		exit_code:   result.exit_code
+	}
+}
+
+// Report 402/429 from a captured response and exit non-zero.
+fn exit_on_payment_rate_error(r CurlResponse) {
+	if print_payment_rate_error(r.status, r.body, r.retry_after) {
 		exit(1)
 	}
-	return check_curl_output(body)
+}
+
+fn exec_curl(cmd string) string {
+	r := curl_capture(cmd, '')
+	exit_on_payment_rate_error(r)
+	return check_curl_output(r.body)
 }
 
 fn check_curl_output(output string) string {
@@ -283,39 +369,10 @@ fn check_curl_output(output string) string {
 	return output
 }
 
-// Run a curl command whose request body travels through a 0600 file inside a
-// fresh 0700 temp dir: cmd carries the placeholder @BODYFILE where curl's
-// --data-binary @path goes. The body never passes through shell quoting
-// (quotes, backslashes, newlines, $ survive intact) and never reaches an argv.
-fn curl_body(cmd string, body string) os.Result {
-	dir := os.join_path(os.temp_dir(), 'un_v_${os.getpid()}_${time.now().unix_nano()}')
-	os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
-		return os.Result{
-			exit_code: 1
-			output: 'Error: cannot create temp dir: ${err}'
-		}
-	}
-	defer {
-		os.rmdir_all(dir) or {}
-	}
-	path := os.join_path(dir, 'body')
-	mut f := os.open_file(path, 'w', 0o600) or {
-		return os.Result{
-			exit_code: 1
-			output: 'Error: cannot write temp file: ${err}'
-		}
-	}
-	f.write_string(body) or {}
-	f.close()
-	return os.execute(cmd.replace('@BODYFILE', "@'${path}'"))
-}
-
 fn exec_curl_body(cmd string, body string) string {
-	resp_body, status := split_curl_status(curl_body(cmd + curl_status_suffix, body).output)
-	if print_payment_rate_error(status, resp_body) {
-		exit(1)
-	}
-	return check_curl_output(resp_body)
+	r := curl_capture(cmd, body)
+	exit_on_payment_rate_error(r)
+	return check_curl_output(r.body)
 }
 
 fn extract_json_string(json string, key string) string {
@@ -373,43 +430,35 @@ fn handle_sudo_challenge(response_data string, meth string, endpoint string, bod
 	mut cmd := ''
 	if meth == 'DELETE' {
 		sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
-		cmd = "${sig_prefix}curl -s -o /dev/null -w '%{http_code}' -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header}"
+		cmd = "${sig_prefix}curl -s -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header}"
 	} else if meth == 'POST' {
 		sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
-		cmd = "${sig_prefix}curl -s -o /dev/null -w '%{http_code}' -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header} --data-binary @BODYFILE"
+		cmd = "${sig_prefix}curl -s -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" ${otp_header}${challenge_header} --data-binary @BODYFILE"
 	} else {
 		return false
 	}
 
-	result := if meth == 'POST' { curl_body(cmd, body) } else { os.execute(cmd) }
-	status := result.output.trim_space().int()
-	if status >= 200 && status < 300 {
+	send_body := if meth == 'POST' { body } else { '' }
+	r := curl_capture(cmd, send_body)
+	exit_on_payment_rate_error(r)
+	if r.status >= 200 && r.status < 300 {
 		println('${green}Operation completed successfully${reset}')
 		return true
 	}
-	eprintln('${red}Error: HTTP ${status}${reset}')
+	eprintln('${red}Error: HTTP ${r.status}${reset}')
+	if r.body.trim_space() != '' {
+		eprintln(r.body.trim_space())
+	}
 	return false
 }
 
 fn exec_curl_delete_with_sudo(endpoint string, public_key string, secret_key string) int {
 	sig_prefix := signed_shell_prefix('DELETE', endpoint, '', secret_key)
-	cmd := "${sig_prefix}curl -s -w '\\n%{http_code}' -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
-	result := os.execute(cmd)
-	output := result.output.trim_space()
-
-	// Parse response body and status code
-	lines := output.split('\n')
-	if lines.len < 1 {
-		return 500
-	}
-
-	status_line := lines[lines.len - 1]
-	response_body := if lines.len > 1 { lines[..lines.len - 1].join('\n') } else { '' }
-
-	status := status_line.int()
-	if print_payment_rate_error(status, response_body) {
-		exit(1)
-	}
+	cmd := "${sig_prefix}curl -s -X DELETE '${api_base}${endpoint}' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+	r := curl_capture(cmd, '')
+	exit_on_payment_rate_error(r)
+	status := r.status
+	response_body := r.body
 	if status == 428 {
 		if handle_sudo_challenge(response_body, 'DELETE', endpoint, '', public_key, secret_key) {
 			return 200
@@ -421,23 +470,11 @@ fn exec_curl_delete_with_sudo(endpoint string, public_key string, secret_key str
 
 fn exec_curl_post_with_sudo(endpoint string, body string, public_key string, secret_key string) int {
 	sig_prefix := signed_shell_prefix('POST', endpoint, body, secret_key)
-	cmd := "${sig_prefix}curl -s -w '\\n%{http_code}' -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
-	result := curl_body(cmd, body)
-	output := result.output.trim_space()
-
-	// Parse response body and status code
-	lines := output.split('\n')
-	if lines.len < 1 {
-		return 500
-	}
-
-	status_line := lines[lines.len - 1]
-	response_body := if lines.len > 1 { lines[..lines.len - 1].join('\n') } else { '' }
-
-	status := status_line.int()
-	if print_payment_rate_error(status, response_body) {
-		exit(1)
-	}
+	cmd := "${sig_prefix}curl -s -X POST '${api_base}${endpoint}' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
+	r := curl_capture(cmd, body)
+	exit_on_payment_rate_error(r)
+	status := r.status
+	response_body := r.body
 	if status == 428 {
 		if handle_sudo_challenge(response_body, 'POST', endpoint, body, public_key, secret_key) {
 			return 200
@@ -481,12 +518,16 @@ fn build_env_content(envs []string, env_file string) string {
 fn exec_curl_put(endpoint string, body string, public_key string, secret_key string) bool {
 	sig_prefix := signed_shell_prefix('PUT', endpoint, body, secret_key)
 	cmd := "${sig_prefix}curl -s -X PUT '${api_base}${endpoint}' -H 'Content-Type: text/plain' -H 'Authorization: Bearer ${public_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
-	result := curl_body(cmd + curl_status_suffix, body)
-	resp_body, status := split_curl_status(result.output)
-	if print_payment_rate_error(status, resp_body) {
-		exit(1)
+	r := curl_capture(cmd, body)
+	exit_on_payment_rate_error(r)
+	if r.exit_code != 0 || r.status < 200 || r.status >= 300 {
+		eprintln('${red}Error: HTTP ${r.status}${reset}')
+		if r.body.trim_space() != '' {
+			eprintln(r.body.trim_space())
+		}
+		return false
 	}
-	return result.exit_code == 0
+	return true
 }
 
 fn service_env_set(service_id string, content string, public_key string, secret_key string) bool {
@@ -570,17 +611,16 @@ fn cmd_key(buy_credit bool, api_key string) {
 	}
 
 	sig_prefix := signed_shell_prefix('POST', '/keys/validate', '', secret_key)
-	cmd := "${sig_prefix}curl -s -w '\\n%{http_code}' -X POST '${api_base}/keys/validate' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
-	res := os.execute(cmd)
-	nl := res.output.last_index('\n') or { -1 }
-	if res.exit_code != 0 || nl < 0 {
+	cmd := "${sig_prefix}curl -s -X POST '${api_base}/keys/validate' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\""
+	res := curl_capture(cmd, '')
+	if res.exit_code != 0 || res.status == 0 {
 		eprintln('${red}Error: request to ${api_base}/keys/validate failed${reset}')
 		exit(1)
 	}
-	code := res.output[nl + 1..].trim_space()
+	code := res.status.str()
 	// Tolerate pretty-printed JSON ("key": value) in the field helpers.
-	result := res.output[..nl].replace('": ', '":')
-	if print_payment_rate_error(code.int(), result) {
+	result := res.body.replace('": ', '":')
+	if print_payment_rate_error(res.status, result, res.retry_after) {
 		exit(1)
 	}
 
@@ -1527,7 +1567,7 @@ fn cmd_logs(source string, lines int, since string, grep string, follow bool, ap
 }
 
 fn cmd_health() {
-	cmd := "curl -s -X GET '${api_base}/health'"
+	cmd := "curl -s --max-time 120 -X GET '${api_base}/health'"
 	result := os.execute(cmd)
 	if result.output.contains('"status":"healthy"') || result.output.contains('"ok":true') {
 		println('${green}API is healthy${reset}')

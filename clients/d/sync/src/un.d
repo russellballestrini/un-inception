@@ -314,7 +314,8 @@ string shellQuote(string s) {
     return "'" ~ s.replace("'", `'\''`) ~ "'";
 }
 
-string bodyFile(string body) {
+// Fresh 0700 mkdtemp dir (exits if none can be made). Our caller owns cleanup.
+string makePrivateDir() {
     import core.sys.posix.stdlib : mkdtemp;
     import core.sys.posix.sys.stat : umask, chmod;
     import std.file : tempDir;
@@ -328,6 +329,13 @@ string bodyFile(string body) {
     }
     string dir = fromStringz(tmpl.ptr).idup;
     chmod(dir.toStringz, octal!"700");
+    return dir;
+}
+
+string bodyFile(string body) {
+    import core.sys.posix.sys.stat : chmod;
+    import std.string : toStringz;
+    string dir = makePrivateDir();
     pendingBodyDirs ~= dir;
     string f = buildPath(dir, "body");
     std.file.write(f, body);
@@ -407,28 +415,64 @@ void printPaymentRateError(int status, string body_, long retryAfterHeader = 0) 
     if (!buyUrl.empty) stderr.writefln("  Buy credit: %s", buyUrl);
 }
 
-// Marker appended (via curl -w) by execCurl so it can see the HTTP status.
+// Marker appended (via curl -w) by curlCapture so it can see the HTTP status.
 immutable string UN_STATUS_MARK = "\n__UN_STATUS__";
 
-string execCurl(string cmd) {
-    // Capture the HTTP status for API curl calls that don't already set -w.
-    bool trackStatus = cmd.startsWith("curl ") && !cmd.canFind(" -w ");
-    auto result = runShell(trackStatus ? cmd ~ " -w '\\n__UN_STATUS__%{http_code}'" : cmd);
-    string output = result.output;
+// Execute curl and get HTTP status code along with response body.
+// retryAfter is our parsed Retry-After header in seconds (0 if absent).
+struct CurlResult {
+    string body;
+    int status;
+    long retryAfter;
+}
 
-    if (trackStatus) {
-        auto idx = output.lastIndexOf(UN_STATUS_MARK);
-        if (idx >= 0) {
-            size_t m = cast(size_t) idx;
-            int status = 0;
-            try { status = to!int(output[m + UN_STATUS_MARK.length .. $].strip()); } catch (Exception) {}
-            output = output[0 .. m];
-            if (status == 402 || status == 429) {
-                printPaymentRateError(status, output);
-                exit(1);
-            }
-        }
+// Retry-After as delta-seconds from a curl -D header dump (0 if absent or an
+// HTTP-date). Our last occurrence wins.
+long parseRetryAfter(string headers) {
+    long retry = 0;
+    foreach (line; headers.splitLines()) {
+        auto colon = line.indexOf(':');
+        if (colon <= 0) continue;
+        if (line[0 .. colon].strip().toLower() != "retry-after") continue;
+        try { retry = to!long(line[colon + 1 .. $].strip()); } catch (Exception) { retry = 0; }
     }
+    return retry > 0 ? retry : 0;
+}
+
+// Run one plain curl invocation with --max-time, a status trailer (-w) and a
+// header dump (-D) into a private 0700 mkdtemp dir removed on exit. HTTP 402 /
+// 429 are reported (honoring Retry-After) and exit non-zero.
+CurlResult curlCapture(string cmd) {
+    string dir = makePrivateDir();
+    scope(exit) {
+        try { std.file.rmdirRecurse(dir); } catch (Exception) {}
+    }
+    string hdrFile = buildPath(dir, "headers");
+    auto result = runShell(cmd ~ " --max-time 120 -D " ~ shellQuote(hdrFile) ~
+                           " -w '\\n__UN_STATUS__%{http_code}'");
+    string output = result.output;
+    int status = 0;
+    auto idx = output.lastIndexOf(UN_STATUS_MARK);
+    if (idx >= 0) {
+        size_t m = cast(size_t) idx;
+        try { status = to!int(output[m + UN_STATUS_MARK.length .. $].strip()); } catch (Exception) {}
+        output = output[0 .. m];
+    }
+    long retryAfter = 0;
+    try {
+        if (exists(hdrFile)) retryAfter = parseRetryAfter(readText(hdrFile));
+    } catch (Exception) {}
+    if (status == 402 || status == 429) {
+        printPaymentRateError(status, output, retryAfter);
+        exit(1);
+    }
+    return CurlResult(output, status, retryAfter);
+}
+
+string execCurl(string cmd) {
+    // Capture status + headers for API curl calls that don't already set -w.
+    bool trackStatus = cmd.startsWith("curl ") && !cmd.canFind(" -w ");
+    string output = trackStatus ? curlCapture(cmd).body : runShell(cmd).output;
 
     // Check for timestamp authentication errors
     import std.algorithm : canFind;
@@ -446,48 +490,8 @@ string execCurl(string cmd) {
     return output;
 }
 
-// Execute curl and get HTTP status code along with response body
-struct CurlResult {
-    string body;
-    int status;
-}
-
 CurlResult execCurlWithStatus(string cmd) {
-    // Modify cmd to include status code output
-    string fullCmd = cmd ~ " -w '\\n%{http_code}'";
-    auto result = runShell(fullCmd);
-    string output = result.output.strip();
-
-    // Find the last line (status code)
-    import std.algorithm : findSplitAfter;
-    auto lastNewline = output.findSplitAfter("\n");
-
-    // Walk backwards to find status code at end
-    string statusStr = "";
-    string bodyStr = output;
-    if (output.length >= 3) {
-        // Try to parse last 3 chars as status
-        size_t i = output.length;
-        while (i > 0 && output[i-1] >= '0' && output[i-1] <= '9') i--;
-        if (i < output.length) {
-            statusStr = output[i..$];
-            bodyStr = output[0..i].strip();
-        }
-    }
-
-    int status = 0;
-    try {
-        status = to!int(statusStr);
-    } catch (Exception e) {
-        status = 0;
-    }
-
-    if (status == 402 || status == 429) {
-        printPaymentRateError(status, bodyStr);
-        exit(1);
-    }
-
-    return CurlResult(bodyStr, status);
+    return curlCapture(cmd);
 }
 
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries request
@@ -592,14 +596,12 @@ bool execDestructiveCurl(string method, string path, string bodyContent, string 
 
 bool execCurlPut(string endpoint, string body, string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("PUT", endpoint, body, publicKey, secretKey);
-    string cmd = format(`curl -s -o /dev/null -w '%%{http_code}' -X PUT '%s%s' -H 'Content-Type: text/plain' %s --data-binary @%s`, API_BASE, endpoint, authHeaders, bodyFile(body));
-    auto result = runShell(cmd);
-    try {
-        int status = to!int(result.output.strip());
-        return status >= 200 && status < 300;
-    } catch (Exception e) {
-        return false;
-    }
+    string cmd = format(`curl -s -X PUT '%s%s' -H 'Content-Type: text/plain' %s --data-binary @%s`, API_BASE, endpoint, authHeaders, bodyFile(body));
+    auto result = curlCapture(cmd);
+    if (result.status >= 200 && result.status < 300) return true;
+    stderr.writefln("%sError: HTTP %d%s", RED, result.status, RESET);
+    if (!result.body.strip().empty) stderr.writeln(result.body.strip());
+    return false;
 }
 
 string readEnvFile(string path) {
@@ -1102,7 +1104,7 @@ CurlResult logsFetchRaw(string source, int lines, string since, string grep, str
     addQuery(url, "since", since);
     addQuery(url, "grep", grep);
     addQuery(url, "level", level);
-    string[] argv = ["curl", "-s", "-X", "GET", url] ~ portalAuthArgs(path, publicKey, secretKey)
+    string[] argv = ["curl", "-s", "--max-time", "120", "-X", "GET", url] ~ portalAuthArgs(path, publicKey, secretKey)
                   ~ ["-A", "un-cli/2.0", "-w", "\n" ~ STATUS_MARK ~ "%{http_code}"];
     string output;
     try {
@@ -1370,7 +1372,7 @@ string hmacSign(string secretKey, string message) {
 }
 
 bool healthCheck() {
-    string cmd = format(`curl -s -o /dev/null -w '%%{http_code}' '%s/health' 2>/dev/null`, API_BASE);
+    string cmd = format(`curl -s --max-time 120 -o /dev/null -w '%%{http_code}' '%s/health' 2>/dev/null`, API_BASE);
     auto result = runShell(cmd);
     try {
         return to!int(result.output.strip()) == 200;
@@ -1464,18 +1466,13 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
         }
         string path = format("/services/%s/env", target);
         string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -o /dev/null -w '%%{http_code}' -X DELETE '%s/services/%s/env' %s`, API_BASE, target, authHeaders);
-        auto result = runShell(cmd);
-        try {
-            int status = to!int(result.output.strip());
-            if (status >= 200 && status < 300) {
-                writefln("%sVault deleted for service %s%s", GREEN, target, RESET);
-            } else {
-                stderr.writefln("%sError: Failed to delete vault%s", RED, RESET);
-                exit(1);
-            }
-        } catch (Exception e) {
-            stderr.writefln("%sError: Failed to delete vault%s", RED, RESET);
+        string cmd = format(`curl -s -X DELETE '%s/services/%s/env' %s`, API_BASE, target, authHeaders);
+        auto result = curlCapture(cmd);
+        if (result.status >= 200 && result.status < 300) {
+            writefln("%sVault deleted for service %s%s", GREEN, target, RESET);
+        } else {
+            stderr.writefln("%sError: Failed to delete vault (HTTP %d)%s", RED, result.status, RESET);
+            if (!result.body.strip().empty) stderr.writeln(result.body.strip());
             exit(1);
         }
         return;
@@ -1965,13 +1962,10 @@ void validateKey(string publicKey, string secretKey, bool buyCredit) {
 
     // POST /keys/validate, empty body, signed; see CLI_SPEC.md "un key output".
     string authHeaders = buildAuthHeaders("POST", "/keys/validate", "", publicKey, secretKey);
-    string cmd = format(`curl -s -w '\n%%{http_code}' -X POST '%s/keys/validate' -H 'Content-Type: application/json' %s`, API_BASE, authHeaders);
-    auto res = runShell(cmd);
-    string response = res.output;
-    long nl = response.lastIndexOf('\n');
-    string body = nl >= 0 ? response[0 .. nl] : "";
-    int code = 0;
-    try { code = std.conv.to!int((nl >= 0 ? response[nl + 1 .. $] : response).strip()); } catch (Exception e) {}
+    string cmd = format(`curl -s -X POST '%s/keys/validate' -H 'Content-Type: application/json' %s`, API_BASE, authHeaders);
+    auto res = curlCapture(cmd);
+    string body = res.body;
+    int code = res.status;
     if (code == 0) {
         stderr.writefln("%sError: request to %s/keys/validate failed%s", RED, API_BASE, RESET);
         exit(1);
@@ -2129,7 +2123,7 @@ CurlResult rotateSecretPost(string publicKey, string secretKey, string otp, stri
     if (!otp.empty) {
         authHeaders ~= format(" -H 'X-Sudo-OTP: %s' -H 'X-Sudo-Challenge: %s'", otp, challenge);
     }
-    string cmd = format(`curl -s --max-time 120 -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`,
+    string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`,
                         API_BASE, path, authHeaders, bodyFile(body_));
     return execCurlWithStatus(cmd);
 }
