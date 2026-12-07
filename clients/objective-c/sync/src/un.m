@@ -3471,8 +3471,14 @@ static NSString* UNPaasCursorPath(void) {
     return [home length] ? [home stringByAppendingPathComponent:@".unsandbox/paas_log_cursor"] : nil;
 }
 
-static NSString* UNPaasCursorRead(void) {
-    NSString* p = UNPaasCursorPath();
+/* A non-empty --cursor-file wins and never consults HOME; nil/empty falls
+ * back to the default ~/.unsandbox/paas_log_cursor. */
+static NSString* UNPaasCursorResolve(NSString* cursorFile) {
+    return [cursorFile length] ? cursorFile : UNPaasCursorPath();
+}
+
+static NSString* UNPaasCursorRead(NSString* cursorFile) {
+    NSString* p = UNPaasCursorResolve(cursorFile);
     NSString* txt = p ? UNReadStringNofollow(p) : nil;  // refuses a symlinked cursor
     long ts = txt ? atol([txt UTF8String]) : 0;
     if (ts <= 0) return nil;
@@ -3480,11 +3486,18 @@ static NSString* UNPaasCursorRead(void) {
     return [NSString stringWithFormat:@"%lds", ago < 5 ? 5L : ago];
 }
 
-static void UNPaasCursorWrite(void) {
-    NSString* p = UNPaasCursorPath();
+static void UNPaasCursorWrite(NSString* cursorFile) {
+    NSString* p = UNPaasCursorResolve(cursorFile);
+    NSString* now;
     if (!p) return;
-    mkdir([[p stringByDeletingLastPathComponent] fileSystemRepresentation], 0700);
-    NSString* now = [NSString stringWithFormat:@"%ld\n", (long)[[NSDate date] timeIntervalSince1970]];
+    if (![cursorFile length]) {
+        /* Default path only: create/chmod ~/.unsandbox as 0700. A custom
+         * --cursor-file never creates or chmods its parent directory. */
+        const char* dir = [[p stringByDeletingLastPathComponent] fileSystemRepresentation];
+        mkdir(dir, 0700);
+        chmod(dir, 0700);
+    }
+    now = [NSString stringWithFormat:@"%ld\n", (long)[[NSDate date] timeIntervalSince1970]];
     UNWritePrivateAtomic(p, now);
 }
 
@@ -3630,6 +3643,7 @@ static void UNPaasHelp(void) {
         "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit\n"
         "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)\n"
         "  --json             Output raw JSON response\n"
+        "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)\n"
         "  -p KEY             Public key\n"
         "  -k KEY             Secret key\n"
         "  -h                 Show this help\n\n"
@@ -3640,7 +3654,7 @@ static void UNPaasHelp(void) {
 int cmdPaasLogs(NSArray* args) {
     NSString* source = @"all";
     NSInteger lines = 100;
-    NSString *since = nil, *grepPattern = nil, *level = nil, *cliPk = nil, *cliSk = nil;
+    NSString *since = nil, *grepPattern = nil, *level = nil, *cliPk = nil, *cliSk = nil, *cursorFile = nil;
     BOOL follow = NO, json = NO;
     NSUInteger n = [args count];
     {
@@ -3666,6 +3680,8 @@ int cmdPaasLogs(NSArray* args) {
             else if (([a isEqualToString:@"--level"] || [a isEqualToString:@"-l"]) && hasNext) level = [args objectAtIndex:++i];
             else if ([a isEqualToString:@"--follow"] || [a isEqualToString:@"-f"]) follow = YES;
             else if ([a isEqualToString:@"--json"]) json = YES;
+            else if ([a isEqualToString:@"--cursor-file"] && hasNext) cursorFile = [args objectAtIndex:++i];
+            else if ([a hasPrefix:@"--cursor-file="]) cursorFile = [a substringFromIndex:[@"--cursor-file=" length]];
             else if ([a isEqualToString:@"-h"] || [a isEqualToString:@"--help"]) { UNPaasHelp(); return 0; }
         }
     }
@@ -3676,7 +3692,7 @@ int cmdPaasLogs(NSArray* args) {
 
     if (follow) return UNPaasStream(source, grepPattern, level, publicKey, secretKey);
 
-    if (!since) since = UNPaasCursorRead() ?: @"5m";
+    if (!since) since = UNPaasCursorRead(cursorFile) ?: @"5m";
     NSString* path = [NSString stringWithFormat:@"/logs/%@", source];
     NSMutableURLRequest* request = UNPaasRequest(path, UNPaasQuery(lines, since, grepPattern, level), publicKey, secretKey);
     [request setTimeoutInterval:60];
@@ -3698,7 +3714,7 @@ int cmdPaasLogs(NSArray* args) {
         else fprintf(stderr, "Error: HTTP %ld\n", (long)status);
         return 1;
     }
-    UNPaasCursorWrite();
+    UNPaasCursorWrite(cursorFile);
     if (json) {
         printf("%s\n", [UN_AUTORELEASE([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]) UTF8String]);
         return 0;

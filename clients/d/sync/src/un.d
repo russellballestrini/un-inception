@@ -1282,9 +1282,15 @@ string paasCursorPath() {
     return dir.empty ? "" : buildPath(dir, "paas_log_cursor");
 }
 
-string readPaasCursor() {
+// A non-empty --cursor-file wins and never consults HOME; an empty value
+// falls back to the default ~/.unsandbox/paas_log_cursor.
+string resolvePaasCursorPath(string cursorFile) {
+    return cursorFile.empty ? paasCursorPath() : cursorFile;
+}
+
+string readPaasCursor(string cursorFile = "") {
     import std.datetime.systime : Clock;
-    string p = paasCursorPath();
+    string p = resolvePaasCursorPath(cursorFile);
     if (p.empty) return "";
     try {
         string content;
@@ -1299,12 +1305,14 @@ string readPaasCursor() {
     }
 }
 
-void writePaasCursor() {
+void writePaasCursor(string cursorFile = "") {
     import std.datetime.systime : Clock;
-    string p = paasCursorPath();
+    string p = resolvePaasCursorPath(cursorFile);
     if (p.empty) return;
     try {
-        if (!ensurePrivateDir(dirName(p))) return;
+        // Default path only: create/chmod ~/.unsandbox as 0700. A custom
+        // --cursor-file never creates or chmods its parent directory.
+        if (cursorFile.empty && !ensurePrivateDir(dirName(p))) return;
         writePrivateFile(p, format("%d\n", Clock.currTime.toUnixTime()));
     } catch (Exception) {}
 }
@@ -1324,7 +1332,7 @@ void printPaasError(int status, string body_) {
     else stderr.writefln("Error: HTTP %d", status);
 }
 
-int fetchPaasLogs(string source, int lines, string since, string grep, bool jsonOut, string level, string publicKey, string secretKey) {
+int fetchPaasLogs(string source, int lines, string since, string grep, bool jsonOut, string level, string publicKey, string secretKey, string cursorFile = "") {
     auto r = logsFetchRaw(source, lines, since, grep, level, publicKey, secretKey);
     if (r.status == 0) {
         stderr.writeln("Error: Network error fetching logs");
@@ -1334,7 +1342,7 @@ int fetchPaasLogs(string source, int lines, string since, string grep, bool json
         printPaasError(r.status, r.body);
         return 1;
     }
-    writePaasCursor();
+    writePaasCursor(cursorFile);
     if (jsonOut) {
         writeln(r.body);
         return 0;
@@ -1458,6 +1466,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1479,7 +1488,7 @@ Requires a partner API key with log access enabled.
 int cmdPaasLogs(string[] args, string publicKey, string secretKey) {
     string source = "all";
     int lines = 100;
-    string since, grep, level;
+    string since, grep, level, cursorFile;
     bool follow = false, jsonOut = false;
     for (size_t i = 0; i < args.length; i++) {
         string a = args[i];
@@ -1500,6 +1509,8 @@ int cmdPaasLogs(string[] args, string publicKey, string secretKey) {
         else if ((a == "--level" || a == "-l") && hasNext) { level = args[++i]; }
         else if (a == "--follow" || a == "-f") { follow = true; }
         else if (a == "--json") { jsonOut = true; }
+        else if (a == "--cursor-file" && hasNext) { cursorFile = args[++i]; }
+        else if (a.startsWith("--cursor-file=")) { cursorFile = a["--cursor-file=".length .. $]; }
         else if (a == "-h" || a == "--help") { paasLogsHelp(); return 0; }
     }
     if (publicKey.empty) {
@@ -1508,10 +1519,10 @@ int cmdPaasLogs(string[] args, string publicKey, string secretKey) {
     }
     if (follow) return streamPaasLogs(source, grep, level, publicKey, secretKey);
     if (since.empty) {
-        since = readPaasCursor();
+        since = readPaasCursor(cursorFile);
         if (since.empty) since = "5m";
     }
-    return fetchPaasLogs(source, lines, since, grep, jsonOut, level, publicKey, secretKey);
+    return fetchPaasLogs(source, lines, since, grep, jsonOut, level, publicKey, secretKey, cursorFile);
 }
 
 // Key validation

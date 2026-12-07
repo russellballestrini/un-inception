@@ -1518,6 +1518,7 @@ def cmd_logs(args)
   opts.since = args[:logs_since]?.as?(String)
   opts.grep = args[:logs_grep]?.as?(String)
   opts.follow = args[:logs_follow]?.as?(Bool) || false
+  opts.cursor_file = args[:logs_cursor_file]?.as?(String)
   public_key, secret_key = get_api_keys(args[:api_key]?.as?(String), args_public_key: args[:public_key]?.as?(String), account: args[:account]?.as?(Int32))
   exit paas_logs_run(opts, public_key, secret_key || "")
 end
@@ -1535,6 +1536,7 @@ class PaasLogsOpts
   property public_key : String? = nil
   property secret_key : String? = nil
   property account : Int32? = nil
+  property cursor_file : String? = nil
   property help = false
 end
 
@@ -1558,7 +1560,10 @@ def paas_logs_parse(argv : Array(String)) : PaasLogsOpts
     when "--level", "-l"  then (v = nxt.call) && (o.level = v)
     when "--follow", "-f" then o.follow = true
     when "--json"         then o.json = true
+    when "--cursor-file"  then (v = nxt.call) && (o.cursor_file = v)
     when "-h", "--help"   then o.help = true
+    else
+      o.cursor_file = argv[i]["--cursor-file=".size..] if argv[i].starts_with?("--cursor-file=")
     end
     i += 1
   end
@@ -1585,6 +1590,7 @@ def paas_logs_help
     --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
     --follow, -f       Follow logs in real-time (Ctrl+C to stop)
     --json             Output raw JSON response
+    --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
     -p KEY             Public key
     -k KEY             Secret key
     -h                 Show this help
@@ -1611,13 +1617,16 @@ def paas_logs_headers(path : String, public_key : String, secret_key : String) :
   }
 end
 
-def paas_log_cursor_path : String?
+# A non-empty --cursor-file wins and never consults HOME; an empty value
+# falls back to the default ~/.unsandbox/paas_log_cursor.
+def paas_log_cursor_path(cursor_file : String? = nil) : String?
+  return cursor_file if cursor_file && !cursor_file.empty?
   home = ENV["HOME"]?
   home && !home.empty? ? File.join(home, ".unsandbox", "paas_log_cursor") : nil
 end
 
-def paas_log_cursor_read : String?
-  path = paas_log_cursor_path
+def paas_log_cursor_read(cursor_file : String? = nil) : String?
+  path = paas_log_cursor_path(cursor_file)
   return nil unless path
   content = read_private_nofollow(path)
   return nil unless content
@@ -1628,10 +1637,16 @@ rescue
   nil
 end
 
-def paas_log_cursor_write
-  path = paas_log_cursor_path
+def paas_log_cursor_write(cursor_file : String? = nil)
+  path = paas_log_cursor_path(cursor_file)
   return unless path
-  Dir.mkdir_p(File.dirname(path), 0o700)
+  if cursor_file.nil? || cursor_file.empty?
+    # Default path only: create/chmod ~/.unsandbox as 0700. A custom
+    # --cursor-file never creates or chmods its parent directory.
+    dir = File.dirname(path)
+    Dir.mkdir_p(dir, 0o700)
+    File.chmod(dir, 0o700)
+  end
   write_private_atomic(path, "#{Time.utc.to_unix}\n")
 rescue
 end
@@ -1644,7 +1659,7 @@ end
 def paas_logs_run(o : PaasLogsOpts, public_key : String, secret_key : String) : Int32
   return paas_logs_stream(o, public_key, secret_key) if o.follow
   path = "/logs/#{o.source}"
-  since = o.since || paas_log_cursor_read || "5m"
+  since = o.since || paas_log_cursor_read(o.cursor_file) || "5m"
   begin
     response = http_request("GET", URI.parse(PORTAL_BASE + path + paas_logs_query(o.lines, since, o.grep, o.level)), paas_logs_headers(path, public_key, secret_key))
   rescue ex
@@ -1656,7 +1671,7 @@ def paas_logs_run(o : PaasLogsOpts, public_key : String, secret_key : String) : 
     STDERR.puts "Error: HTTP #{response.status_code}#{err ? " \u2014 #{err}" : ""}"
     return 1
   end
-  paas_log_cursor_write
+  paas_log_cursor_write(o.cursor_file)
   if o.json
     puts response.body
     return 0
@@ -2179,6 +2194,7 @@ def main
     :logs_since => nil,
     :logs_grep => nil,
     :logs_follow => false,
+    :logs_cursor_file => nil,
     :target_os => target_os
   } of Symbol => (String | Array(String) | Bool | Int32 | Nil)
 
@@ -2244,6 +2260,7 @@ def main
     opts.on("--since=TIME", "Time window (1m, 5m, 1h, 1d)") { |t| args[:logs_since] = t }
     opts.on("--grep=PATTERN", "Filter pattern") { |p| args[:logs_grep] = p }
     opts.on("--follow", "Follow log stream") { args[:logs_follow] = true }
+    opts.on("--cursor-file=PATH", "PaaS logs cursor file") { |c| args[:logs_cursor_file] = c }
     # Image access options
     opts.on("--grant=ID", "Grant image access") { |id| args[:image_grant] = id }
     opts.on("--revoke=ID", "Revoke image access") { |id| args[:image_revoke] = id }
@@ -2502,7 +2519,17 @@ def main
             when "--follow", "-f"
               args[:logs_follow] = true
               i += 1
+            when "--cursor-file"
+              if i + 1 < before.size
+                args[:logs_cursor_file] = before[i + 1]
+                i += 2
+              else
+                i += 1
+              end
             else
+              if before[i].starts_with?("--cursor-file=")
+                args[:logs_cursor_file] = before[i]["--cursor-file=".size..]
+              end
               i += 1
             end
           end

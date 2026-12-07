@@ -1468,9 +1468,16 @@ fn paas_cursor_path() string {
 	return if home == '' { '' } else { os.join_path(home, '.unsandbox', 'paas_log_cursor') }
 }
 
-fn read_paas_cursor() string {
-	p := paas_cursor_path()
-	if p == '' || !os.exists(p) {
+// A non-empty --cursor-file wins and never consults HOME; an empty value
+// falls back to the default ~/.unsandbox/paas_log_cursor.
+fn resolve_paas_cursor_path(cursor_file string) string {
+	return if cursor_file != '' { cursor_file } else { paas_cursor_path() }
+}
+
+fn read_paas_cursor(cursor_file string) string {
+	p := resolve_paas_cursor_path(cursor_file)
+	// os.is_link uses lstat: refuse a (possibly dangling) symlinked cursor.
+	if p == '' || os.is_link(p) || !os.exists(p) {
 		return ''
 	}
 	data := os.read_file(p) or { return '' }
@@ -1485,12 +1492,21 @@ fn read_paas_cursor() string {
 	return '${ago}s'
 }
 
-fn write_paas_cursor() {
-	p := paas_cursor_path()
+fn write_paas_cursor(cursor_file string) {
+	p := resolve_paas_cursor_path(cursor_file)
 	if p == '' {
 		return
 	}
-	os.mkdir_all(os.dir(p), mode: 0o700) or {}
+	if cursor_file == '' {
+		// Default path only: create/chmod ~/.unsandbox as 0700. A custom
+		// --cursor-file never creates or chmods its parent directory.
+		dir := os.dir(p)
+		if os.is_link(dir) {
+			return
+		}
+		os.mkdir_all(dir, mode: 0o700) or {}
+		os.chmod(dir, 0o700) or {}
+	}
 	write_private_atomic(p, '${time.now().unix()}\n') or {}
 }
 
@@ -1544,7 +1560,7 @@ fn print_paas_error(status int, body string) {
 	}
 }
 
-fn fetch_paas_logs(source string, lines int, since string, grep string, json_out bool, level string, pub_key string, secret_key string) int {
+fn fetch_paas_logs(source string, lines int, since string, grep string, json_out bool, level string, pub_key string, secret_key string, cursor_file string) int {
 	status, body := logs_fetch_raw(source, lines, since, grep, level, pub_key, secret_key)
 	if status == 0 {
 		eprintln('Error: Network error fetching logs: ${body}')
@@ -1554,7 +1570,7 @@ fn fetch_paas_logs(source string, lines int, since string, grep string, json_out
 		print_paas_error(status, body)
 		return 1
 	}
-	write_paas_cursor()
+	write_paas_cursor(cursor_file)
 	if json_out {
 		println(body)
 		return 0
@@ -1734,6 +1750,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1759,6 +1776,7 @@ fn cmd_paas_logs(args []string) int {
 	mut since := ''
 	mut grep := ''
 	mut level := ''
+	mut cursor_file := ''
 	mut follow := false
 	mut json_out := false
 	mut i := 0
@@ -1796,6 +1814,11 @@ fn cmd_paas_logs(args []string) int {
 			follow = true
 		} else if a == '--json' {
 			json_out = true
+		} else if a == '--cursor-file' && has_next {
+			i++
+			cursor_file = args[i]
+		} else if a.starts_with('--cursor-file=') {
+			cursor_file = a['--cursor-file='.len..]
 		} else if a in ['-h', '--help'] {
 			paas_logs_help()
 			return 0
@@ -1810,12 +1833,13 @@ fn cmd_paas_logs(args []string) int {
 		return stream_paas_logs(source, grep, level, pub_key, secret_key)
 	}
 	if since == '' {
-		since = read_paas_cursor()
+		since = read_paas_cursor(cursor_file)
 		if since == '' {
 			since = '5m'
 		}
 	}
-	return fetch_paas_logs(source, lines, since, grep, json_out, level, pub_key, secret_key)
+	return fetch_paas_logs(source, lines, since, grep, json_out, level, pub_key, secret_key,
+		cursor_file)
 }
 
 // Kept for compatibility with older callers: portal /logs/{source}.
@@ -1827,7 +1851,7 @@ fn cmd_logs(source string, lines int, since string, grep string, follow bool, ap
 		stream_paas_logs(src, grep, '', pub_key, secret_key)
 	} else {
 		n := if lines > 0 { if lines > 10000 { 10000 } else { lines } } else { 100 }
-		fetch_paas_logs(src, n, if since != '' { since } else { '5m' }, grep, false, '', pub_key, secret_key)
+		fetch_paas_logs(src, n, if since != '' { since } else { '5m' }, grep, false, '', pub_key, secret_key, '')
 	}
 	if rc != 0 {
 		exit(rc)

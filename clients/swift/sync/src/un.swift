@@ -2059,6 +2059,7 @@ class CLIArgs {
     var logsSince: String?
     var logsGrep: String?
     var logsFollow: Bool = false
+    var logsCursorFile: String?
 
     // Service-env
     var serviceEnvAction: String?
@@ -2281,6 +2282,11 @@ class CLIArgs {
                 if i < args.count { logsGrep = args[i] }
             case "--follow":
                 logsFollow = true
+            case "--cursor-file":
+                i += 1
+                if i < args.count { logsCursorFile = args[i] }
+            case _ where arg.hasPrefix("--cursor-file="):
+                logsCursorFile = String(arg.dropFirst("--cursor-file=".count))
             case "session", "service", "snapshot", "image", "key", "languages", "logs", "health", "version":
                 command = arg
             case "service-env":
@@ -2748,6 +2754,7 @@ func handleLogsCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     o.grep = args.logsGrep
     o.follow = args.logsFollow
     o.json = args.jsonOutput
+    o.cursorFile = args.logsCursorFile
     exit(runPaasLogs(o, pk, sk))
 }
 
@@ -2764,6 +2771,7 @@ struct PaasLogsOptions {
     var publicKey: String? = nil
     var secretKey: String? = nil
     var account: Int? = nil
+    var cursorFile: String? = nil
     var help = false
 }
 
@@ -2787,8 +2795,10 @@ func parsePaasLogsArgs(_ a: [String]) -> PaasLogsOptions {
         case "--level", "-l": if let v = next() { o.level = v }
         case "--follow", "-f": o.follow = true
         case "--json": o.json = true
+        case "--cursor-file": if let v = next() { o.cursorFile = v }
         case "-h", "--help": o.help = true
-        default: break
+        default:
+            if a[i].hasPrefix("--cursor-file=") { o.cursorFile = String(a[i].dropFirst("--cursor-file=".count)) }
         }
         i += 1
     }
@@ -2815,6 +2825,7 @@ func printPaasLogsHelp() {
       --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
       --follow, -f       Follow logs in real-time (Ctrl+C to stop)
       --json             Output raw JSON response
+      --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
       -p KEY             Public key
       -k KEY             Secret key
       -h                 Show this help
@@ -2824,21 +2835,31 @@ func printPaasLogsHelp() {
     """, stderr)
 }
 
-func paasLogCursorPath() -> String? {
+/// A non-empty --cursor-file wins and never consults HOME; nil/empty falls
+/// back to the default ~/.unsandbox/paas_log_cursor.
+func paasLogCursorPath(_ cursorFile: String? = nil) -> String? {
+    if let c = cursorFile, !c.isEmpty { return c }
     guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty else { return nil }
     return "\(home)/.unsandbox/paas_log_cursor"
 }
 
 /// Seconds since the last successful fetch ("42s", minimum 5s), or nil
-func readPaasLogCursor() -> String? {
-    guard let p = paasLogCursorPath(), let txt = readPrivateFile(p),
+func readPaasLogCursor(_ cursorFile: String? = nil) -> String? {
+    guard let p = paasLogCursorPath(cursorFile), let txt = readPrivateFile(p),
           let ts = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)), ts > 0 else { return nil }
     return "\(max(Int(Date().timeIntervalSince1970) - ts, 5))s"
 }
 
-func writePaasLogCursor() {
-    guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty, let p = paasLogCursorPath() else { return }
-    try? FileManager.default.createDirectory(atPath: "\(home)/.unsandbox", withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+func writePaasLogCursor(_ cursorFile: String? = nil) {
+    guard let p = paasLogCursorPath(cursorFile) else { return }
+    if cursorFile?.isEmpty ?? true {
+        // Default path only: create/chmod ~/.unsandbox as 0700. A custom
+        // --cursor-file never consults HOME or touches its parent directory.
+        guard let home = ProcessInfo.processInfo.environment["HOME"], !home.isEmpty else { return }
+        let dir = "\(home)/.unsandbox"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = chmod(dir, 0o700)
+    }
     // Random O_EXCL|O_NOFOLLOW 0600 temp + atomic rename; symlinks refused.
     _ = writePrivateFile(p, "\(Int(Date().timeIntervalSince1970))\n")
 }
@@ -2857,7 +2878,7 @@ func runPaasLogs(_ o: PaasLogsOptions, _ pk: String, _ sk: String) -> Int32 {
         fputs("Error: \(error)\n", stderr)
         return 2
     }
-    let since = o.since ?? readPaasLogCursor() ?? "5m"
+    let since = o.since ?? readPaasLogCursor(o.cursorFile) ?? "5m"
     let (status, data, netError) = portalGet(path: path, query: paasLogsQuery(lines: o.lines, since: since, grep: o.grep, level: o.level), publicKey: pk, secretKey: sk)
     if let netError = netError {
         fputs("Error: Network error fetching logs: \(netError)\n", stderr)
@@ -2870,7 +2891,7 @@ func runPaasLogs(_ o: PaasLogsOptions, _ pk: String, _ sk: String) -> Int32 {
         fputs(msg + "\n", stderr)
         return 1
     }
-    writePaasLogCursor()
+    writePaasLogCursor(o.cursorFile)
     if o.json {
         print(String(data: data ?? Data(), encoding: .utf8) ?? "")
         return 0

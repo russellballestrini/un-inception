@@ -1742,10 +1742,18 @@ static string log_cursor_path() {
     return (home && home[0] != '\0') ? string(home) + "/.unsandbox/paas_log_cursor" : "";
 }
 
-static string read_log_cursor() {
-    string p = log_cursor_path();
+// Resolve the paas logs cursor path: a non-empty --cursor-file wins and never
+// consults HOME; otherwise ~/.unsandbox/paas_log_cursor.
+static string resolve_log_cursor_path(const string& cursor_file) {
+    return cursor_file.empty() ? log_cursor_path() : cursor_file;
+}
+
+static string read_log_cursor(const string& cursor_file = "") {
+    string p = resolve_log_cursor_path(cursor_file);
     if (p.empty()) return "";
-    ifstream f(p);
+    string txt;
+    if (!read_file_nofollow(p, txt)) return "";  // refuses a symlinked cursor
+    istringstream f(txt);
     long ts = 0;
     if (!(f >> ts) || ts <= 0) return "";
     long ago = (long)time(nullptr) - ts;
@@ -1781,12 +1789,18 @@ static bool write_private_atomic(const string& path, const string& content, mode
     return ok;
 }
 
-static void write_log_cursor() {
-    string p = log_cursor_path();
+static void write_log_cursor(const string& cursor_file = "") {
+    string p = resolve_log_cursor_path(cursor_file);
     if (p.empty()) return;
-    const char* home = getenv("HOME");
-    if (!home || home[0] == '\0') return;
-    mkdir((string(home) + "/.unsandbox").c_str(), 0700);
+    if (cursor_file.empty()) {
+        // Default path only: create/chmod ~/.unsandbox as 0700. A custom
+        // --cursor-file never touches HOME or its parent directory.
+        const char* home = getenv("HOME");
+        if (!home || home[0] == '\0') return;
+        string dir = string(home) + "/.unsandbox";
+        mkdir(dir.c_str(), 0700);
+        chmod(dir.c_str(), 0700);
+    }
     write_private_atomic(p, to_string((long)time(nullptr)) + "\n");
 }
 
@@ -1806,6 +1820,7 @@ static void print_paas_logs_help() {
             "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit\n"
             "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)\n"
             "  --json             Output raw JSON response\n"
+            "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)\n"
             "  -p KEY             Public key\n"
             "  -k KEY             Secret key\n"
             "  -h                 Show this help\n\n"
@@ -1823,7 +1838,7 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
         cerr << "Error: Unknown paas command '" << argv[2] << "'\nRun 'un paas' for available commands.\n";
         return 1;
     }
-    string source = "all", since, grep, level;
+    string source = "all", since, grep, level, cursor_file;
     int lines = 100;
     bool follow = false, json = false;
     for (int i = 3; i < argc; i++) {
@@ -1843,6 +1858,8 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
         else if ((a == "--level" || a == "-l") && more) level = argv[++i];
         else if (a == "--follow" || a == "-f") follow = true;
         else if (a == "--json") json = true;
+        else if (a == "--cursor-file" && more) cursor_file = argv[++i];
+        else if (a.rfind("--cursor-file=", 0) == 0) cursor_file = a.substr(14);
         else if (a == "-h" || a == "--help") { print_paas_logs_help(); return 0; }
     }
     if (public_key.empty() || secret_key.empty()) {
@@ -1859,7 +1876,7 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
         else cerr << "Error: HTTP " << code << endl;
         return 1;
     }
-    if (since.empty()) { since = read_log_cursor(); if (since.empty()) since = "5m"; }
+    if (since.empty()) { since = read_log_cursor(cursor_file); if (since.empty()) since = "5m"; }
     auto res = logs_fetch_raw(source, lines, since, grep, level, public_key, secret_key);
     if (res.second == 0) {
         cerr << "Error: Network error fetching logs" << endl;
@@ -1870,7 +1887,7 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
         cerr << "Error: HTTP " << res.second << (msg.empty() ? "" : " — " + msg) << endl;
         return 1;
     }
-    write_log_cursor();
+    write_log_cursor(cursor_file);
     if (json) { printf("%s\n", res.first.c_str()); return 0; }
     if (!print_logs_body(res.first)) {
         cerr << "Error: Invalid response format" << endl;
