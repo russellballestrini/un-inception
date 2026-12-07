@@ -2377,7 +2377,9 @@ func LogsStreamLevel(creds *Credentials, source, grep, level string, callback Lo
 	}
 }
 
-// logCursorPath is ~/.unsandbox/paas_log_cursor (last fetch, Unix seconds).
+// logCursorPath is our default cursor file, ~/.unsandbox/paas_log_cursor
+// (last fetch, Unix seconds); --cursor-file PATH overrides it. Returns ""
+// when HOME is unset or empty (never resolve to /.unsandbox).
 func logCursorPath() string {
 	home := os.Getenv("HOME")
 	if home == "" {
@@ -2386,8 +2388,9 @@ func logCursorPath() string {
 	return filepath.Join(home, ".unsandbox", "paas_log_cursor")
 }
 
-func readLogCursor() string {
-	p := logCursorPath()
+// readLogCursor returns a since= window from cursor file p, or "".
+// A symlink at p is refused, never followed.
+func readLogCursor(p string) string {
 	if p == "" {
 		return ""
 	}
@@ -2406,13 +2409,25 @@ func readLogCursor() string {
 	return fmt.Sprintf("%ds", ago)
 }
 
-func writeLogCursor() {
-	p := logCursorPath()
+// writeLogCursor records now in cursor file p (atomic 0600, symlinks refused).
+// ~/.unsandbox is created 0700 only for our default path; the parent of a
+// user-specified --cursor-file is never created or chmodded.
+func writeLogCursor(p string, isDefault bool) {
 	if p == "" {
 		return
 	}
-	os.MkdirAll(filepath.Dir(p), 0700)
+	if isDefault {
+		_ = os.MkdirAll(filepath.Dir(p), 0700)
+	}
 	_ = writePrivateAtomic(p, []byte(fmt.Sprintf("%d\n", time.Now().Unix())))
+}
+
+// absCursorPath resolves a user-supplied --cursor-file to an absolute path.
+func absCursorPath(v string) string {
+	if abs, err := filepath.Abs(v); err == nil {
+		return abs
+	}
+	return v
 }
 
 func paasLogsUsage() {
@@ -2434,6 +2449,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -2460,6 +2476,7 @@ func runPaasLogs(args []string) int {
 	since, grep, level, pk, sk := "", "", "", "", ""
 	account := -1
 	follow, jsonOut := false, false
+	cursorPath, cursorDefault := "", true
 	clamp := func(v string) int {
 		n, _ := strconv.Atoi(v)
 		if n < 1 {
@@ -2516,10 +2533,23 @@ func runPaasLogs(args []string) int {
 			follow = true
 		case "--json":
 			jsonOut = true
+		case "--cursor-file":
+			if v, ok := next(); ok && v != "" {
+				cursorPath, cursorDefault = absCursorPath(v), false
+			}
 		case "-h", "--help":
 			paasLogsUsage()
 			return 0
+		default:
+			if strings.HasPrefix(a, "--cursor-file=") {
+				if v := strings.TrimPrefix(a, "--cursor-file="); v != "" {
+					cursorPath, cursorDefault = absCursorPath(v), false
+				}
+			}
 		}
+	}
+	if cursorDefault {
+		cursorPath = logCursorPath()
 	}
 	if _, err := logsPath(source, follow); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
@@ -2545,7 +2575,7 @@ func runPaasLogs(args []string) int {
 		return 0
 	}
 	if since == "" {
-		if since = readLogCursor(); since == "" {
+		if since = readLogCursor(cursorPath); since == "" {
 			since = "5m"
 		}
 	}
@@ -2574,7 +2604,7 @@ func runPaasLogs(args []string) int {
 		}
 		return 1
 	}
-	writeLogCursor()
+	writeLogCursor(cursorPath, cursorDefault)
 	if jsonOut {
 		fmt.Println(string(body))
 		return 0

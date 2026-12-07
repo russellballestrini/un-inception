@@ -2679,6 +2679,7 @@ module Un
         --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
         --follow, -f       Follow logs in real-time (Ctrl+C to stop)
         --json             Output raw JSON response
+        --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
         -p KEY             Public key
         -k KEY             Secret key
         -h                 Show this help
@@ -2702,9 +2703,9 @@ module Un
       File.join(home, '.unsandbox', 'paas_log_cursor')
     end
 
-    def read_log_cursor
-      path = log_cursor_path
-      return nil if path.nil?
+    # Read cursor file +path+ (symlinks refused) as a since= window, or nil.
+    def read_log_cursor(path = log_cursor_path)
+      return nil if path.nil? || path.empty?
 
       ts = read_private_nofollow(path).strip.to_i
       return nil unless ts.positive?
@@ -2714,11 +2715,13 @@ module Un
       nil
     end
 
-    def write_log_cursor
-      path = log_cursor_path
-      return nil if path.nil?
+    # Record now in cursor file +path+. ~/.unsandbox is created 0700 only for
+    # our default path; the parent of a user-specified --cursor-file is never
+    # created or chmodded.
+    def write_log_cursor(path = log_cursor_path, default_path: true)
+      return nil if path.nil? || path.empty?
 
-      FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
+      FileUtils.mkdir_p(File.dirname(path), mode: 0o700) if default_path
       # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
       write_file_atomic_0600(path, "#{Time.now.to_i}\n")
     rescue StandardError
@@ -2744,7 +2747,7 @@ module Un
       end
       source = 'all'
       lines = 100
-      since = grep = level = pk = sk = account = nil
+      since = grep = level = pk = sk = account = cursor_file = nil
       follow = as_json = false
       a = args[1..]
       i = 0
@@ -2766,12 +2769,20 @@ module Un
         when '--level', '-l' then (level = a[i += 1]) if has
         when '--follow', '-f' then follow = true
         when '--json' then as_json = true
+        when '--cursor-file'
+          if has
+            v = a[i += 1].to_s
+            cursor_file = File.absolute_path(v) unless v.empty?
+          end
+        when /\A--cursor-file=(.+)\z/m then cursor_file = File.absolute_path(Regexp.last_match(1))
         when '-h', '--help'
           $stderr.puts PAAS_LOGS_HELP
           return 0
         end
         i += 1
       end
+      cursor_default = cursor_file.nil?
+      cursor_path = cursor_default ? log_cursor_path : cursor_file
       begin
         public_key, secret_key = resolve_credentials(pk, sk, account)
       rescue CredentialsError => e
@@ -2784,8 +2795,11 @@ module Un
         $stderr.puts "Error: #{e.message}"
         return 1
       end
-      since ||= read_log_cursor || '5m'
-      return paas_logs_follow(source, grep, level, public_key, secret_key) if follow
+      since ||= read_log_cursor(cursor_path) || '5m'
+      if follow
+        return paas_logs_follow(source, grep, level, public_key, secret_key,
+                                cursor_path: cursor_path, cursor_default: cursor_default)
+      end
 
       begin
         response = portal_logs_get(url_path, logs_query(lines: lines, since: since, grep: grep, level: level),
@@ -2798,7 +2812,7 @@ module Un
         $stderr.puts http_error_text(response.code, response.body, response['Retry-After'])
         return 1
       end
-      write_log_cursor
+      write_log_cursor(cursor_path, default_path: cursor_default)
       if as_json
         puts response.body
         return 0
@@ -2822,7 +2836,8 @@ module Un
       0
     end
 
-    def paas_logs_follow(source, grep, level, public_key, secret_key)
+    def paas_logs_follow(source, grep, level, public_key, secret_key, cursor_path: log_cursor_path,
+                         cursor_default: true)
       $stderr.puts "Streaming #{source} logs... (Ctrl+C to stop)"
       path = logs_path(source, true)
       delay = 2
@@ -2887,7 +2902,7 @@ module Un
         end
       rescue Interrupt
         # Ctrl+C anywhere (streaming, 429 backoff, reconnect sleep): exit cleanly
-        write_log_cursor
+        write_log_cursor(cursor_path, default_path: cursor_default)
         0
       end
     end

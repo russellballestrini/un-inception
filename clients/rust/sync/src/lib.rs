@@ -3245,19 +3245,38 @@ fn paas_cursor_path() -> Option<PathBuf> {
     env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".unsandbox").join("paas_log_cursor"))
 }
 
+/// Cursor path: `--cursor-file PATH` when given, else ~/.unsandbox/paas_log_cursor
+/// (None when HOME is unset/empty and no --cursor-file was given).
+fn resolve_paas_cursor_path(cursor_file: Option<&str>) -> Option<PathBuf> {
+    match cursor_file {
+        Some(c) if !c.is_empty() => {
+            let p = PathBuf::from(c);
+            if p.is_absolute() { Some(p) } else { env::current_dir().ok().map(|d| d.join(p)).or_else(|| Some(PathBuf::from(c))) }
+        }
+        _ => paas_cursor_path(),
+    }
+}
+
 /// Seconds since the last successful fetch as "Ns" (minimum 5s), or None.
-fn read_paas_cursor() -> Option<String> {
-    let ts: i64 = read_private_nofollow(&paas_cursor_path()?).ok()?.trim().parse().ok()?;
+/// Refuses to read a symlinked cursor file.
+fn read_paas_cursor(cursor_file: Option<&str>) -> Option<String> {
+    let ts: i64 = read_private_nofollow(&resolve_paas_cursor_path(cursor_file)?).ok()?.trim().parse().ok()?;
     if ts <= 0 { return None; }
     let ago = (get_timestamp() as i64 - ts).max(5);
     Some(format!("{}s", ago))
 }
 
-fn write_paas_cursor() {
-    if let Some(p) = paas_cursor_path() {
-        if let Some(dir) = p.parent() {
-            if ensure_private_dir(dir).is_err() {
-                return;
+/// Record "now" as the cursor: atomic 0600 write, refuses symlinks. Creates
+/// ~/.unsandbox (0700) only for our default path; the parent directory of a
+/// user-specified --cursor-file is never created or chmodded.
+fn write_paas_cursor(cursor_file: Option<&str>) {
+    let custom = cursor_file.map_or(false, |c| !c.is_empty());
+    if let Some(p) = resolve_paas_cursor_path(cursor_file) {
+        if !custom {
+            if let Some(dir) = p.parent() {
+                if ensure_private_dir(dir).is_err() {
+                    return;
+                }
             }
         }
         let _ = write_private_atomic(&p, format!("{}\n", get_timestamp()).as_bytes());
@@ -3287,6 +3306,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -3321,6 +3341,7 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
     let mut level: Option<String> = None;
     let (mut follow, mut json, mut help) = (false, false, false);
     let (mut pk, mut sk, mut account): (Option<String>, Option<String>, Option<usize>) = (None, None, None);
+    let mut cursor_file: Option<String> = None;
     let mut i = 0;
     let next = |i: &mut usize| -> Option<String> { if *i + 1 < args.len() { *i += 1; Some(args[*i].clone()) } else { None } };
     while i < args.len() {
@@ -3339,8 +3360,13 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
             "--level" | "-l" => { if let Some(v) = next(&mut i) { level = Some(v); } }
             "--follow" | "-f" => follow = true,
             "--json" => json = true,
+            "--cursor-file" => { if let Some(v) = next(&mut i) { if !v.is_empty() { cursor_file = Some(v); } } }
             "-h" | "--help" => help = true,
-            _ => {}
+            other => {
+                if let Some(v) = other.strip_prefix("--cursor-file=") {
+                    if !v.is_empty() { cursor_file = Some(v.to_string()); }
+                }
+            }
         }
         i += 1;
     }
@@ -3361,7 +3387,7 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
         eprintln!("Error: {}", e);
         return 1;
     }
-    let since = since.or_else(read_paas_cursor).unwrap_or_else(|| "5m".to_string());
+    let since = since.or_else(|| read_paas_cursor(cursor_file.as_deref())).unwrap_or_else(|| "5m".to_string());
     let (status, body, retry_hdr) = match logs_fetch_raw(&source, lines, Some(&since), grep.as_deref(), level.as_deref(), &creds) {
         Ok(r) => r,
         Err(e) => { eprintln!("Error: Network error fetching logs: {}", e); return 1; }
@@ -3370,7 +3396,7 @@ fn cmd_paas_logs(args: &[String]) -> i32 {
         eprintln!("Error: {}", api_error(status, body, retry_hdr));
         return 1;
     }
-    write_paas_cursor();
+    write_paas_cursor(cursor_file.as_deref());
     if json { println!("{}", body); return 0; }
     let is_all = body.contains("\"sources\"");
     match parse_logs_response(&body) {

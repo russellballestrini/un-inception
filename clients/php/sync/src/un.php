@@ -2148,6 +2148,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -2165,9 +2166,11 @@ HELP;
         return $home . '/.unsandbox/paas_log_cursor';
     }
 
-    private static function readLogCursor(): ?string {
-        $path = self::logCursorPath();
-        if ($path === null) return null;
+    /**
+     * Read cursor file $path (symlinks refused) as a since= window, or null.
+     */
+    private static function readLogCursor(?string $path): ?string {
+        if ($path === null || $path === '') return null;
         $raw = self::readPrivateNoFollow($path);
         if ($raw === null) return null;
         $ts = (int)trim($raw);
@@ -2175,11 +2178,17 @@ HELP;
         return max(5, time() - $ts) . 's';
     }
 
-    private static function writeLogCursor(): void {
-        $path = self::logCursorPath();
-        if ($path === null) return;
-        $dir = dirname($path);
-        if (!is_dir($dir)) @mkdir($dir, 0700, true);
+    /**
+     * Record now in cursor file $path. ~/.unsandbox is created 0700 only for
+     * our default path; the parent of a user-specified --cursor-file is never
+     * created or chmodded.
+     */
+    private static function writeLogCursor(?string $path, bool $isDefault): void {
+        if ($path === null || $path === '') return;
+        if ($isDefault) {
+            $dir = dirname($path);
+            if (!is_dir($dir)) @mkdir($dir, 0700, true);
+        }
         // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
         self::writeFileAtomic0600($path, time() . "\n");
     }
@@ -2204,6 +2213,12 @@ HELP;
         }
         $source = 'all'; $lines = 100; $since = null; $grep = null; $level = null;
         $follow = false; $asJson = false; $pk = null; $sk = null; $account = null;
+        $cursorFile = null;
+        $absCursor = static function (string $p): string {
+            if ($p[0] === '/') return $p;
+            $cwd = getcwd();
+            return $cwd === false ? $p : $cwd . '/' . $p;
+        };
         $a = array_slice($args, 1);
         $n = count($a);
         for ($i = 0; $i < $n; $i++) {
@@ -2223,8 +2238,12 @@ HELP;
             elseif (($x === '--level' || $x === '-l') && $has) $level = $a[++$i];
             elseif ($x === '--follow' || $x === '-f') $follow = true;
             elseif ($x === '--json') $asJson = true;
+            elseif ($x === '--cursor-file' && $has) { $v = (string)$a[++$i]; if ($v !== '') $cursorFile = $absCursor($v); }
+            elseif (strncmp($x, '--cursor-file=', 14) === 0) { $v = substr($x, 14); if ($v !== '') $cursorFile = $absCursor($v); }
             elseif ($x === '-h' || $x === '--help') { fwrite(STDERR, self::PAAS_LOGS_HELP . "\n"); return 0; }
         }
+        $cursorDefault = $cursorFile === null;
+        $cursorPath = $cursorDefault ? self::logCursorPath() : $cursorFile;
         try {
             [$publicKey, $secretKey] = $this->resolveCredentials($pk, $sk, $account);
         } catch (CredentialsException $e) {
@@ -2237,7 +2256,7 @@ HELP;
             fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
             return 1;
         }
-        if ($since === null) $since = self::readLogCursor() ?? '5m';
+        if ($since === null) $since = self::readLogCursor($cursorPath) ?? '5m';
         if ($follow) return $this->paasLogsFollow($source, $grep, $level, $publicKey, $secretKey);
 
         [$code, $body, $err, $retryAfter] = $this->portalLogsGet($logsPath,
@@ -2251,7 +2270,7 @@ HELP;
             fwrite(STDERR, self::httpErrorText($code, $body, $retryAfter) . "\n");
             return 1;
         }
-        self::writeLogCursor();
+        self::writeLogCursor($cursorPath, $cursorDefault);
         if ($asJson) {
             echo $body, "\n";
             return 0;

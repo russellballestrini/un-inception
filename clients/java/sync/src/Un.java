@@ -361,12 +361,23 @@ public class Un {
      * refusing symlinks.
      */
     private static void writeFileAtomic0600(Path target, byte[] bytes) throws IOException {
+        writeFileAtomic0600(target, bytes, true);
+    }
+
+    /**
+     * Like {@link #writeFileAtomic0600(Path, byte[])}; when ensureParent is false
+     * the parent directory is neither created nor chmodded (used for
+     * user-specified paths such as {@code --cursor-file}).
+     */
+    private static void writeFileAtomic0600(Path target, byte[] bytes, boolean ensureParent) throws IOException {
         Path absTarget = target.toAbsolutePath();
         if (Files.isSymbolicLink(absTarget)) {
             throw new IOException("Refusing to follow symlink: " + absTarget);
         }
         Path dir = absTarget.getParent();
-        ensureDir0700(dir);
+        if (ensureParent) {
+            ensureDir0700(dir);
+        }
         byte[] rand = new byte[16];
         new java.security.SecureRandom().nextBytes(rand);
         StringBuilder hex = new StringBuilder(32);
@@ -3450,9 +3461,11 @@ public class Un {
         return Paths.get(home, ".unsandbox", "paas_log_cursor");
     }
 
-    private static String readLogCursor() {
+    /** Read cursor file (override, else default; symlinks refused) as a since= window, or null. */
+    private static String readLogCursor(Path override) {
         try {
-            long ts = Long.parseLong(readPrivateNoFollow(logCursorPath()).trim());
+            Path p = override != null ? override : logCursorPath();
+            long ts = Long.parseLong(readPrivateNoFollow(p).trim());
             if (ts <= 0) return null;
             long ago = Math.max(System.currentTimeMillis() / 1000 - ts, 5);
             return ago + "s";
@@ -3461,10 +3474,16 @@ public class Un {
         }
     }
 
-    private static void writeLogCursor() {
+    /**
+     * Record now in the cursor file (atomic 0600, symlinks refused). ~/.unsandbox
+     * is created 0700 only for our default path; the parent of a user-specified
+     * --cursor-file is never created or chmodded.
+     */
+    private static void writeLogCursor(Path override) {
         try {
-            Path p = logCursorPath();
-            writeFileAtomic0600(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
+            Path p = override != null ? override : logCursorPath();
+            writeFileAtomic0600(p, ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8),
+                override == null);
         } catch (Exception e) {
             // cursor is best effort
         }
@@ -3487,6 +3506,7 @@ public class Un {
             "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit\n" +
             "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)\n" +
             "  --json             Output raw JSON response\n" +
+            "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)\n" +
             "  -p KEY             Public key\n" +
             "  -k KEY             Secret key\n" +
             "  -h                 Show this help\n\n" +
@@ -3513,6 +3533,7 @@ public class Un {
         String source = "all", since = null, grep = null, level = null, pk = null, sk = null;
         int lines = 100, account = -1;
         boolean follow = false, json = false;
+        Path cursorFile = null;
         for (int i = 2; i < args.length; i++) {
             String a = args[i];
             boolean more = i + 1 < args.length;
@@ -3530,6 +3551,8 @@ public class Un {
             else if ((a.equals("--level") || a.equals("-l")) && more) level = args[++i];
             else if (a.equals("--follow") || a.equals("-f")) follow = true;
             else if (a.equals("--json")) json = true;
+            else if (a.equals("--cursor-file") && more) { String v = args[++i]; if (!v.isEmpty()) cursorFile = Paths.get(v).toAbsolutePath(); }
+            else if (a.startsWith("--cursor-file=")) { String v = a.substring("--cursor-file=".length()); if (!v.isEmpty()) cursorFile = Paths.get(v).toAbsolutePath(); }
             else if (a.equals("-h") || a.equals("--help")) { printPaasLogsHelp(); return 0; }
         }
         String[] creds;
@@ -3560,7 +3583,7 @@ public class Un {
             return code == 0 ? 0 : 1;
         }
         if (since == null || since.isEmpty()) {
-            since = readLogCursor();
+            since = readLogCursor(cursorFile);
             if (since == null) since = "5m";
         }
         String[] res;
@@ -3578,7 +3601,7 @@ public class Un {
             printLogsHttpError(code, res[1], res[2]);
             return 1;
         }
-        writeLogCursor();
+        writeLogCursor(cursorFile);
         if (json) {
             System.out.println(res[1]);
             return 0;

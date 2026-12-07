@@ -4115,21 +4115,22 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
 
 Requires a partner API key with log access enabled.`;
 
-/** Cursor file path, or null when HOME is unset/empty (never write into CWD). */
+/** Default cursor file path, or null when HOME is unset/empty (never write into CWD). */
 function logCursorPath() {
   const home = process.env.HOME;
   if (!home) return null;
   return path.join(home, '.unsandbox', 'paas_log_cursor');
 }
 
-function readLogCursor() {
-  const cursorPath = logCursorPath();
+/** Read cursor file cursorPath (symlinks refused) as a since= window, or null. */
+function readLogCursor(cursorPath) {
   if (!cursorPath) return null;
   try {
     const ts = parseInt(readPrivateNoFollow(cursorPath).trim(), 10);
@@ -4140,11 +4141,15 @@ function readLogCursor() {
   }
 }
 
-function writeLogCursor() {
-  const cursorPath = logCursorPath();
+/**
+ * Record now in cursor file cursorPath (atomic 0600, symlinks refused).
+ * ~/.unsandbox is created 0700 only for our default path; the parent of a
+ * user-specified --cursor-file is never created or chmodded.
+ */
+function writeLogCursor(cursorPath, isDefault) {
   if (!cursorPath) return;
   try {
-    fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
+    if (isDefault) fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
     writePrivateAtomic(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);
   } catch (e) { /* best effort */ }
 }
@@ -4164,6 +4169,7 @@ async function paasCommand(argv) {
   }
   let source = 'all', lines = 100, since = null, grep = null, level = null;
   let follow = false, asJson = false, pk = null, sk = null, account;
+  let cursorFile = null;
   const a = argv.slice(1);
   const clamp = (v) => Math.max(1, Math.min(10000, parseInt(v, 10) || 0));
   for (let i = 0; i < a.length; i++) {
@@ -4183,8 +4189,12 @@ async function paasCommand(argv) {
     else if ((x === '--level' || x === '-l') && has) level = a[++i];
     else if (x === '--follow' || x === '-f') follow = true;
     else if (x === '--json') asJson = true;
+    else if (x === '--cursor-file' && has) { const v = a[++i]; if (v) cursorFile = path.resolve(v); }
+    else if (x.startsWith('--cursor-file=')) { const v = x.slice('--cursor-file='.length); if (v) cursorFile = path.resolve(v); }
     else if (x === '-h' || x === '--help') { console.error(PAAS_LOGS_HELP); return 0; }
   }
+  const cursorDefault = cursorFile === null;
+  const cursorPath = cursorDefault ? logCursorPath() : cursorFile;
   let publicKey, secretKey;
   try {
     [publicKey, secretKey] = resolveCredentials(pk, sk, account);
@@ -4199,7 +4209,7 @@ async function paasCommand(argv) {
     console.error(`Error: ${e.message}`);
     return 1;
   }
-  if (since === null) since = readLogCursor() || '5m';
+  if (since === null) since = readLogCursor(cursorPath) || '5m';
   if (follow) return paasLogsFollow(source, grep, level, publicKey, secretKey);
 
   let response;
@@ -4214,7 +4224,7 @@ async function paasCommand(argv) {
     return 1;
   }
   const text = await response.text();
-  writeLogCursor();
+  writeLogCursor(cursorPath, cursorDefault);
   if (asJson) {
     console.log(text);
     return 0;
