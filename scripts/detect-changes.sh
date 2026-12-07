@@ -29,7 +29,9 @@ if [ "$TEST_ALL_SDKS" = "true" ]; then
     exit 0
 fi
 
-if [ -n "$CI_COMMIT_TAG" ]; then
+# Tag push: GitLab sets CI_COMMIT_TAG; Forgejo / GitHub Actions set
+# GITHUB_REF_TYPE=tag and GITHUB_REF=refs/tags/<tag>.
+if [ -n "${CI_COMMIT_TAG:-}" ] || [ "${GITHUB_REF_TYPE:-}" = "tag" ] || [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
     echo '{"changed_langs": ["all"], "reason": "Tag release - testing all SDKs", "test_all": true}'
     exit 0
 fi
@@ -44,6 +46,15 @@ elif [ "$CI_COMMIT_BRANCH" = "main" ]; then
     # test every changed language (not just the tip commit).
     if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "$CI_COMMIT_BEFORE_SHA^{commit}" 2>/dev/null; then
         DIFF_RANGE="$CI_COMMIT_BEFORE_SHA..HEAD"
+    else
+        DIFF_RANGE="HEAD~1..HEAD"
+    fi
+elif [ "${GITHUB_REF_NAME:-}" = "main" ] && [ "${GITHUB_REF_TYPE:-branch}" = "branch" ]; then
+    # Forgejo / GitHub Actions push to main: origin/main...HEAD is empty
+    # there (HEAD is origin/main), so diff against the pre-push SHA
+    # (github.event.before, exported as GITHUB_EVENT_BEFORE by ci.yml).
+    if [ -n "${GITHUB_EVENT_BEFORE:-}" ] && [ "$GITHUB_EVENT_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "$GITHUB_EVENT_BEFORE^{commit}" 2>/dev/null; then
+        DIFF_RANGE="$GITHUB_EVENT_BEFORE..HEAD"
     else
         DIFF_RANGE="HEAD~1..HEAD"
     fi

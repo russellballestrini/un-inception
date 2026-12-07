@@ -85,7 +85,7 @@ fi
 
 # Find pipeline for this tag (prefer passing pipelines)
 echo "Finding pipeline for tag $TAG..."
-PIPELINES=$(curl -s "$GITLAB_URL/$PROJECT_PATH/-/pipelines.json" | jq -r "[.pipelines[] | select(.ref.name == \"$TAG\" and .ref.tag == true)]")
+PIPELINES=$(curl -s --connect-timeout 10 --max-time 30 "$GITLAB_URL/$PROJECT_PATH/-/pipelines.json" | jq -r "[.pipelines[] | select(.ref.name == \"$TAG\" and .ref.tag == true)]")
 
 if [ "$(echo "$PIPELINES" | jq 'length')" -eq 0 ]; then
     echo "Error: No pipeline found for tag $TAG"
@@ -97,7 +97,7 @@ PARENT_PIPELINE_ID=""
 CHILD_PIPELINE_ID=""
 
 for pid in $(echo "$PIPELINES" | jq -r '.[].id'); do
-    CHILD_DATA=$(curl -s "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$pid.json" | jq '.triggered[0]')
+    CHILD_DATA=$(curl -s --connect-timeout 10 --max-time 30 "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$pid.json" | jq '.triggered[0]')
     CHILD_ID=$(echo "$CHILD_DATA" | jq -r '.id // empty')
     CHILD_STATUS=$(echo "$CHILD_DATA" | jq -r '.details.status.group // empty')
 
@@ -129,10 +129,10 @@ echo "Found child pipeline: $CHILD_PIPELINE_ID"
 
 # Get all test jobs
 echo "Fetching job data..."
-JOBS_JSON=$(curl -s "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$CHILD_PIPELINE_ID/stage.json?stage=test" | jq '.latest_statuses')
+JOBS_JSON=$(curl -s --connect-timeout 10 --max-time 30 "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$CHILD_PIPELINE_ID/stage.json?stage=test" | jq '.latest_statuses')
 
 # Get test report summary
-TEST_REPORT=$(curl -s "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$CHILD_PIPELINE_ID/test_report.json")
+TEST_REPORT=$(curl -s --connect-timeout 10 --max-time 30 "$GITLAB_URL/$PROJECT_PATH/-/pipelines/$CHILD_PIPELINE_ID/test_report.json")
 TOTAL_TESTS=$(echo "$TEST_REPORT" | jq -r '.total_count // 0')
 PASSED_TESTS=$(echo "$TEST_REPORT" | jq -r '.success_count // 0')
 FAILED_TESTS=$(echo "$TEST_REPORT" | jq -r '.failed_count // 0')
@@ -197,7 +197,7 @@ for job_id in $(echo "$JOBS_JSON" | jq -r '.[] | select(.name | startswith("test
 
     # Try to download the api-health.json artifact
     ARTIFACT_URL="$GITLAB_URL/$PROJECT_PATH/-/jobs/$job_id/artifacts/raw/test-results-$LANG/api-health.json"
-    HEALTH_JSON=$(curl -s "$ARTIFACT_URL" 2>/dev/null || echo "{}")
+    HEALTH_JSON=$(curl -s --connect-timeout 10 --max-time 30 "$ARTIFACT_URL" 2>/dev/null || echo "{}")
 
     if echo "$HEALTH_JSON" | jq -e '.retries' > /dev/null 2>&1; then
         # Extract and accumulate retry counts

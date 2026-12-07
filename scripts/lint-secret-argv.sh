@@ -16,7 +16,7 @@ hexkey:	openssl -macopt hexkey: takes the key as an argument
 /tmp/un_(clj|lisp|scm|nim|request)_	predictable /tmp temp path (symlink/race, secret leak); use mktemp
 Authorization: Bearer[^"]*\$\{?UNSANDBOX_(API|SECRET)_KEY	secret key in a curl -H argv header; sign with the public key or pass headers via -K - / stdin'
 
-FILES=$(ls un.* Un.* clients/c/src/* clients/*/sync/src/* clients/*/async/src/* scripts/*.sh scripts/science/*.sh .gitlab-ci.yml .unforge/workflows/*.yml 2>/dev/null | grep -v '^scripts/lint-secret-argv.sh$')
+FILES=$(ls un.* Un.* clients/c/src/* clients/*/sync/src/* clients/*/async/src/* scripts/*.sh scripts/science/*.sh test/*.sh Makefile .gitlab-ci.yml .unforge/workflows/*.yml 2>/dev/null | grep -v '^scripts/lint-secret-argv.sh$')
 
 fail=0
 while IFS=$'\t' read -r pat why; do
@@ -36,6 +36,24 @@ sudo_hits=$(grep -nE -- "$SUDO_PAT" $FILES 2>/dev/null)
 if [ -n "$sudo_hits" ]; then
     echo "FAIL: X-Sudo-OTP / X-Sudo-Challenge passed as a -H/--header argv value; feed headers via -K - / stdin"
     echo "$sudo_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Authorization: Bearer / X-Signature must never ride curl's argv either:
+# the bearer identifies the account and a fresh signature is a replayable
+# credential for its timestamp window. Strict for every script, CI file,
+# Makefile and SDK, except the 8 audited wrapper SDKs whose curl wrapper
+# intercepts -H/--header and rewrites it into a private -K config before
+# curl ever runs. Do not add to this list without auditing that wrapper.
+AUTH_PAT="(-H|--header)[[:space:]=,]+[\\\\]?[\"']?(Authorization:[[:space:]]*Bearer|X-Signature:)"
+AUTH_WRAPPERS='^(un\.awk|un\.cob|un\.forth|un\.f90|un\.pro|un\.clj|un\.lisp|un\.hs)$'
+auth_files=$(for f in $FILES; do
+    basename "$f" | grep -qE -- "$AUTH_WRAPPERS" || echo "$f"
+done)
+auth_hits=$(grep -nE -- "$AUTH_PAT" $auth_files 2>/dev/null)
+if [ -n "$auth_hits" ]; then
+    echo "FAIL: Authorization: Bearer / X-Signature passed as a -H/--header argv value; feed headers via -K - / a private 0600 config"
+    echo "$auth_hits" | sed 's/^/    /' | cut -c1-200
     fail=1
 fi
 

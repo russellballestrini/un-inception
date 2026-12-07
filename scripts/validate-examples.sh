@@ -605,9 +605,17 @@ validate_example() {
         local resp_file
         local err_file
         local hdr_file
+        local cfg_file
         resp_file=$(mktemp "${TEMP_DIR}/resp-XXXXXX.json")
         err_file=$(mktemp "${TEMP_DIR}/err-XXXXXX.txt")
         hdr_file=$(mktemp "${TEMP_DIR}/hdr-XXXXXX.txt")
+        # Auth headers go to curl through a private 0600 config (-K FILE),
+        # never argv (ps, /proc/*/cmdline, audit logs). stdin is taken by
+        # --data-binary @-, so a file rather than -K -. Removed below and
+        # by the EXIT trap (rm -rf "$TEMP_DIR").
+        cfg_file=$(umask 077; mktemp "${TEMP_DIR}/curlcfg-XXXXXX")
+        local auth_pk
+        auth_pk=$(printf '%s' "${UNSANDBOX_PUBLIC_KEY}" | tr -d '\r\n"\\')
 
         while [[ $attempt -lt $max_retries ]]; do
             local timestamp
@@ -617,11 +625,14 @@ validate_example() {
 
             debug "Executing $example_file ($api_lang) via API (attempt $((attempt + 1))/$max_retries)"
             : > "$hdr_file"
+            printf 'header = "Authorization: Bearer %s"\nheader = "X-Timestamp: %s"\nheader = "X-Signature: %s"\n' \
+                "$auth_pk" \
+                "$(printf '%s' "$timestamp" | tr -dc '0-9')" \
+                "$(printf '%s' "$signature" | tr -dc '0-9a-fA-F')" > "$cfg_file"
             http_code=$(printf '%s' "$body" | curl -sS -o "$resp_file" -D "$hdr_file" -w '%{http_code}' -X POST "${UNSANDBOX_API_URL}/execute" \
-                -H "Authorization: Bearer ${UNSANDBOX_PUBLIC_KEY}" \
-                -H "X-Timestamp: ${timestamp}" \
-                -H "X-Signature: ${signature}" \
+                -K "$cfg_file" \
                 -H "Content-Type: application/json" \
+                --connect-timeout 15 \
                 --max-time "$TIMEOUT_SECONDS" \
                 --data-binary @- \
                 2>"$err_file")
@@ -667,7 +678,7 @@ validate_example() {
         api_response=$(cat "$resp_file" 2>/dev/null || echo "")
         local curl_err
         curl_err=$(cat "$err_file" 2>/dev/null || echo "")
-        rm -f "$resp_file" "$err_file" "$hdr_file"
+        rm -f "$resp_file" "$err_file" "$hdr_file" "$cfg_file"
 
         # Require curl exit 0, HTTP 200, and explicit numeric exit_code in response
         if [[ $curl_exit -ne 0 ]]; then

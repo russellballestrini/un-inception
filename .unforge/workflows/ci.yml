@@ -25,15 +25,30 @@ on:
 jobs:
 
   # =====================================================================
-  # STAGE 1: Detect Changes
+  # STAGE 1: Lint + Detect Changes
   # =====================================================================
+  # Fails the workflow if any client or CI script puts an API secret on a
+  # process command line (scripts/lint-secret-argv.sh). Mirrors
+  # .gitlab-ci.yml's lint-secret-argv job.
+  lint-secret-argv:
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash scripts/lint-secret-argv.sh
+
   detect-changes:
     runs-on: [self-hosted, build]
     outputs:
       changes_json: ${{ steps.detect.outputs.changes_json }}
     steps:
+      # Full history: detect-changes.sh diffs against the pre-push SHA
+      # (github.event.before) or HEAD~1, which a depth-1 clone lacks.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - id: detect
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           bash scripts/detect-changes.sh > changes.json
           cat changes.json
@@ -97,6 +112,9 @@ jobs:
           name: build
           path: .
       - run: bash scripts/cleanup-test-resources.sh
+        env:
+          UNSANDBOX_PUBLIC_KEY: ${{ secrets.UNSANDBOX_PUBLIC_KEY }}
+          UNSANDBOX_SECRET_KEY: ${{ secrets.UNSANDBOX_SECRET_KEY }}
 
   # =====================================================================
   # STAGE 5: Test fan-out (was gitlab's child-pipeline `test:` matrix)
@@ -112,7 +130,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
-    continue-on-error: true        # gitlab's `allow_failure: true`
+    # No continue-on-error: a failing SDK test must turn the workflow red.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -160,7 +178,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.manual-burn-pool.outputs.matrix) }}
-    continue-on-error: true
+    # No continue-on-error: red stays red.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: bash scripts/build-clients.sh
@@ -185,22 +203,43 @@ jobs:
           pip install --quiet --require-hashes -r requirements-ci.lock
           bash scripts/validate-examples.sh
         env:
+          PARALLEL_JOBS: "1"
           UNSANDBOX_PUBLIC_KEY: ${{ secrets.UNSANDBOX_PUBLIC_KEY }}
           UNSANDBOX_SECRET_KEY: ${{ secrets.UNSANDBOX_SECRET_KEY }}
 
+  # The gitlab job samples alongside the child pipeline; here it runs after
+  # the test fan-out (pass or fail) and records a snapshot plus a short
+  # sampled window through the script's start/stop/report lifecycle.
   collect-pool-metrics:
     needs: test
     runs-on: [self-hosted, build]
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     continue-on-error: true
+    env:
+      UNSANDBOX_PUBLIC_KEY: ${{ secrets.UNSANDBOX_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: bash scripts/collect-pool-metrics.sh
+      - run: |
+          mkdir -p pool-metrics
+          bash scripts/collect-pool-metrics.sh snapshot pool-metrics | tee pool-metrics/snapshot.json
+          bash scripts/collect-pool-metrics.sh start pool-metrics
+          trap 'bash scripts/collect-pool-metrics.sh stop pool-metrics' EXIT
+          sleep 60
+          bash scripts/collect-pool-metrics.sh status pool-metrics
+          bash scripts/collect-pool-metrics.sh stop pool-metrics
+          trap - EXIT
+          bash scripts/collect-pool-metrics.sh report pool-metrics
+          cat pool-metrics/pool-metrics.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pool-metrics
+          path: pool-metrics/
 
   perf-report:
     needs: collect-pool-metrics
     runs-on: [self-hosted, build]
-    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
