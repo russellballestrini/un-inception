@@ -1042,11 +1042,12 @@ def cmd_key(args)
     buy_credit_url = "#{PORTAL_BASE}/buy-credit?key=#{public_key}"
     puts "Opening buy credit page in browser..."
     puts "If browser doesn't open, visit: #{buy_credit_url}"
+    # Spawn our opener directly (argv, no shell): our URL is one argument.
     ["xdg-open", "open"].each do |browser|
-      if system("which #{browser} > /dev/null 2>&1")
-        system("#{browser} '#{buy_credit_url}' > /dev/null 2>&1 &")
-        break
-      end
+      next unless Process.find_executable(browser)
+      Process.new(browser, [buy_credit_url],
+        output: Process::Redirect::Close, error: Process::Redirect::Close)
+      break
     end
     return
   end
