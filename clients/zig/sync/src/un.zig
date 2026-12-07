@@ -1218,7 +1218,13 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
         const h = try portalAuth(allocator, path, public_key, secret_key);
         defer h.deinit(allocator);
         const connected_at = std.time.timestamp();
-        var child = std.process.Child.init(&[_][]const u8{ "curl", "-s", "-N", "--http1.1", "-H", "Accept: text/event-stream", "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-w", "\n" ++ STATUS_MARK ++ "%{http_code}\n", url.items }, allocator);
+        // -D dumps response headers to a private temp file for Retry-After.
+        const header_file = try createPrivateTemp(allocator, "hdr", "");
+        defer header_file.deinit(allocator);
+        // Bounded capture of non-SSE body bytes (402/429 JSON error body).
+        var err_body = std.ArrayList(u8).init(allocator);
+        defer err_body.deinit();
+        var child = std.process.Child.init(&[_][]const u8{ "curl", "-s", "-N", "--http1.1", "-H", "Accept: text/event-stream", "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n" ++ STATUS_MARK ++ "%{http_code}\n", url.items }, allocator);
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Ignore;
         try child.spawn();
@@ -1235,7 +1241,15 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
                 status = std.fmt.parseInt(i32, mem.trim(u8, line[STATUS_MARK.len..], &std.ascii.whitespace), 10) catch 0;
                 continue;
             }
-            if (!mem.startsWith(u8, line, "data:")) continue;
+            if (!mem.startsWith(u8, line, "data:")) {
+                const room = 4096 - err_body.items.len;
+                if (room > 0) {
+                    const take = @min(room, line.len);
+                    try err_body.appendSlice(line[0..take]);
+                    if (err_body.items.len < 4096) try err_body.append('\n');
+                }
+                continue;
+            }
             const data = mem.trimLeft(u8, line[5..], " ");
             if (data.len == 0 or mem.eql(u8, data, ":keepalive")) continue;
             if (std.json.parseFromSlice(std.json.Value, allocator, data, .{})) |parsed| {
@@ -1252,6 +1266,11 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
         _ = child.wait() catch {};
         if (status == 401 or status == 403) {
             std.debug.print("Error: HTTP {d} (auth failed)\n", .{status});
+            return 1;
+        }
+        if (status == 402 or status == 429) {
+            printPaymentRateError(status, err_body.items, retryAfterFromHeaders(allocator, header_file.path));
+            setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
             return 1;
         }
         if (status != 0 and status != 200 and status < 500) {
