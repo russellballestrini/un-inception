@@ -252,6 +252,22 @@ function Write-HttpErrorDetail {
     return $true
 }
 
+# True for HTTP 402, 429, or a 403 whose body says credit is required (error /
+# code in credit_required, out_of_credit, payment_required, insufficient_credit,
+# or a buy_credit_url / fund.card_url / topup_url).
+function Test-PaymentRateResponse {
+    param([int]$StatusCode, [string]$Body)
+    if ($StatusCode -eq 402 -or $StatusCode -eq 429) { return $true }
+    if ($StatusCode -ne 403) { return $false }
+    $data = $null
+    try { if ($Body) { $data = $Body | ConvertFrom-Json } } catch {}
+    if (-not $data) { return $false }
+    $creditErrors = @("credit_required", "out_of_credit", "payment_required", "insufficient_credit")
+    if ($creditErrors -contains "$($data.error)" -or $creditErrors -contains "$($data.code)") { return $true }
+    if ($data.buy_credit_url -or $data.topup_url) { return $true }
+    return [bool]($data.fund -and $data.fund.card_url)
+}
+
 function Invoke-Api {
     param($Endpoint, $Method = "GET", $Body = $null, $BaseUrl = $null)
 
@@ -858,7 +874,12 @@ function Invoke-KeyRotate {
         }
         $data = $null
         try { $data = $text | ConvertFrom-Json } catch {}
-        return @{ Status = [int]$resp.StatusCode; Data = $data }
+        $retryAfter = $null
+        try {
+            $ra = $resp.Headers.RetryAfter
+            if ($ra -and $ra.Delta) { $retryAfter = [int]$ra.Delta.TotalSeconds }
+        } catch {}
+        return @{ Status = [int]$resp.StatusCode; Data = $data; Body = $text; RetryAfter = $retryAfter }
     }
 
     if ($Otp) {
@@ -868,7 +889,12 @@ function Invoke-KeyRotate {
         }
         $challenge = ([System.IO.File]::ReadAllText($challengeFile)).Trim()
         $result = & $post $Otp.Trim() $challenge
-        Remove-Item -Force -ErrorAction SilentlyContinue $challengeFile
+        # Spent on success, gone on 404/410; kept on 400/401/403/429/5xx so a
+        # mistyped code or a rate limit can be retried.
+        $st = $result.Status
+        if (($st -ge 200 -and $st -lt 300) -or $st -eq 404 -or $st -eq 410) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $challengeFile
+        }
     } else {
         $result = & $post $null $null
         if ($result.Status -eq 428) {
@@ -905,6 +931,10 @@ function Invoke-KeyRotate {
         if ($result.Status -eq 401) {
             [Console]::Error.WriteLine("Error: authentication failed")
             exit 3
+        }
+        if (Test-PaymentRateResponse -StatusCode $result.Status -Body $result.Body) {
+            Write-HttpErrorDetail -StatusCode $result.Status -Body $result.Body -RetryAfter $result.RetryAfter | Out-Null
+            exit 4
         }
         $msg = if ($result.Data.message) { $result.Data.message } elseif ($err) { $err } else { "HTTP $($result.Status)" }
         [Console]::Error.WriteLine("Error: $msg")

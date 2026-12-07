@@ -34,8 +34,9 @@
 defmodule Un do
   defmodule APIError do
     @moduledoc """
-    Raised when our API answers HTTP 402 (payment / credit required) or
-    429 (rate limited). `url` is a top-up link when our API supplies one;
+    Raised when our API answers HTTP 402 (payment / credit required), a 403
+    whose body says credit is required, or 429 (rate limited). `url` is a
+    top-up link when our API supplies one;
     `retry_after` is seconds to wait (429 only) when known.
     """
     defexception [:status, :message, :url, :retry_after, :body]
@@ -1406,10 +1407,15 @@ defmodule Un do
     dispatch(args)
   rescue
     e in APIError ->
-      IO.puts(:stderr, "Error: #{e.message}")
-      if e.url, do: IO.puts(:stderr, "Top up credit: #{e.url}")
-      if e.status == 429 and e.retry_after, do: IO.puts(:stderr, "Retry after #{e.retry_after}s")
+      print_api_error(e)
       System.halt(1)
+  end
+
+  # Our stderr report for HTTP 402 / credit-403 / 429 (Un.APIError).
+  defp print_api_error(e) do
+    IO.puts(:stderr, "Error: #{e.message}")
+    if e.url, do: IO.puts(:stderr, "Top up credit: #{e.url}")
+    if e.status == 429 and e.retry_after, do: IO.puts(:stderr, "Retry after #{e.retry_after}s")
   end
 
   defp dispatch([]), do: print_usage()
@@ -2480,6 +2486,8 @@ defmodule Un do
   end
 
   # POST /keys/self/rotate-secret, body {}; headers go through a 0600 file, never argv.
+  # Returns {code, body, headers}; 402 / credit-403 / 429 are reported by
+  # key_rotate after our OTP challenge file is handled.
   defp rotate_post(public_key, secret_key, otp, challenge) do
     path = "/keys/self/rotate-secret"
     body = "{}"
@@ -2508,8 +2516,7 @@ defmodule Un do
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
     resp = Enum.join(body_lines, "\n")
-    raise_if_limited(code, resp, resp_headers)
-    {code, resp}
+    {code, resp, resp_headers}
   end
 
   defp rotate_fail(code, resp) do
@@ -2548,12 +2555,14 @@ defmodule Un do
         _ -> nil
       end
 
-    {code, resp} =
+    {code, resp, resp_headers} =
       if otp_arg do
         case File.read(challenge_file) do
           {:ok, challenge} ->
-            result = rotate_post(public_key, secret_key, otp_arg, String.trim(challenge))
-            File.rm(challenge_file)
+            {c, _, _} = result = rotate_post(public_key, secret_key, otp_arg, String.trim(challenge))
+            # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+            # so a mistyped code or a rate limit can be retried.
+            if (c >= 200 and c < 300) or c == 404 or c == 410, do: File.rm(challenge_file)
             result
 
           _ ->
@@ -2561,7 +2570,7 @@ defmodule Un do
             System.halt(2)
         end
       else
-        {code, resp} = rotate_post(public_key, secret_key, nil, nil)
+        {code, resp, resp_headers} = rotate_post(public_key, secret_key, nil, nil)
 
         if code == 428 do
           challenge = extract_json_value(resp, "challenge_id") || ""
@@ -2587,9 +2596,17 @@ defmodule Un do
             System.halt(0)
           end
         else
-          {code, resp}
+          {code, resp, resp_headers}
         end
       end
+
+    try do
+      raise_if_limited(code, resp, resp_headers)
+    rescue
+      e in APIError ->
+        print_api_error(e)
+        System.halt(4)
+    end
 
     if code != 200, do: rotate_fail(code, resp)
 
@@ -2728,14 +2745,38 @@ defmodule Un do
 
   defp last_response_head(_), do: {0, []}
 
-  # HTTP 402 / 429 never pass as success: raise Un.APIError carrying our API
-  # message, top-up URL, and Retry-After seconds (429).
-  defp raise_if_limited(status, body, headers) when status in [402, 429] do
-    data =
-      case (try do mini_json(body) rescue _ -> nil end) do
-        %{} = m -> m
-        _ -> %{}
-      end
+  @credit_required_errors ["credit_required", "out_of_credit", "payment_required", "insufficient_credit"]
+
+  defp parse_json_map(body) do
+    case (try do mini_json(body) rescue _ -> nil end) do
+      %{} = m -> m
+      _ -> %{}
+    end
+  end
+
+  # HTTP 402, 429, or a 403 whose body says credit is required (an `error` /
+  # `code` in @credit_required_errors, or a buy_credit_url / fund.card_url / topup_url).
+  defp payment_rate?(status, _body) when status in [402, 429], do: true
+
+  defp payment_rate?(403, body) do
+    data = parse_json_map(body)
+    present? = fn v -> is_binary(v) and String.trim(v) != "" end
+    fund = if is_map(data["fund"]), do: data["fund"], else: %{}
+
+    data["error"] in @credit_required_errors or data["code"] in @credit_required_errors or
+      Enum.any?([data["buy_credit_url"], fund["card_url"], data["topup_url"]], present?)
+  end
+
+  defp payment_rate?(_status, _body), do: false
+
+  # HTTP 402 / credit-403 / 429 never pass as success: raise Un.APIError carrying
+  # our API message, top-up URL, and Retry-After seconds (429).
+  defp raise_if_limited(status, body, headers) do
+    if payment_rate?(status, body), do: raise_limited(status, body, headers), else: :ok
+  end
+
+  defp raise_limited(status, body, headers) do
+    data = parse_json_map(body)
 
     present? = fn v -> is_binary(v) and String.trim(v) != "" end
     msg = Enum.find([data["message"], data["error"]], present?) || "HTTP #{status}"
@@ -2752,14 +2793,17 @@ defmodule Un do
 
         case header && Integer.parse(header) do
           {n, ""} when n >= 0 -> n
-          _ -> if is_number(data["retry_after_s"]), do: ceil(data["retry_after_s"]), else: nil
+          _ ->
+            cond do
+              is_number(data["retry_after_s"]) -> ceil(data["retry_after_s"])
+              is_number(data["retry_after"]) -> ceil(data["retry_after"])
+              true -> nil
+            end
         end
       end
 
     raise APIError, status: status, message: msg, url: url, retry_after: retry, body: body
   end
-
-  defp raise_if_limited(_status, _body, _headers), do: :ok
 
   # A fresh file only this user can read: unguessable name, created exclusively
   # (never follows a planted symlink), mode 0600 before any content lands.

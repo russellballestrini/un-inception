@@ -206,9 +206,24 @@
        (when whole (if frac (1+ whole) whole))))
     (t nil)))
 
+(defparameter *credit-required-errors*
+  '("credit_required" "out_of_credit" "payment_required" "insufficient_credit"))
+
+(defun payment-rate-p (status body)
+  "True for HTTP 402, 429, or a 403 whose body says credit is required (an
+   error in *credit-required-errors*, or a buy_credit_url / fund.card_url / topup_url)."
+  (or (member status '(402 429))
+      (and (eql status 403)
+           (let* ((json (json-parse (or body "")))
+                  (nonempty (lambda (v) (and (stringp v) (plusp (length v)) v))))
+             (or (member (json-get json "error") *credit-required-errors* :test #'equal)
+                 (funcall nonempty (json-get json "buy_credit_url"))
+                 (funcall nonempty (json-get (json-get json "fund") "card_url"))
+                 (funcall nonempty (json-get json "topup_url")))))))
+
 (defun check-api-http-error (status retry-header body)
-  "Signal unsandbox-api-error on HTTP 402 / 429 instead of treating the body as success."
-  (when (member status '(402 429))
+  "Signal unsandbox-api-error on HTTP 402 / credit-403 / 429 instead of treating the body as success."
+  (when (payment-rate-p status body)
     (let* ((json (json-parse (or body "")))
            (nonempty (lambda (v) (and (stringp v) (plusp (length v)) v)))
            (msg (or (funcall nonempty (json-get json "message"))
@@ -220,11 +235,12 @@
            (retry (when (= status 429)
                     (or (and retry-header (every #'digit-char-p retry-header) (plusp (length retry-header))
                              (parse-integer retry-header))
-                        (ceiling-seconds (json-get json "retry_after_s"))))))
+                        (ceiling-seconds (json-get json "retry_after_s"))
+                        (ceiling-seconds (json-get json "retry_after"))))))
       (error 'unsandbox-api-error :status status :message msg :url url :retry-after retry))))
 
 (defun run-curl (args)
-  "Run curl (never following redirects); signals unsandbox-api-error on 402/429."
+  "Run curl (never following redirects); signals unsandbox-api-error on 402/credit-403/429."
   (let* ((hdr-file (make-private-temp-path "hdr"))
          (output
            (unwind-protect
@@ -927,7 +943,10 @@
     (and r (not (eql r 0)))))
 
 (defun rotate-post (public-key secret-key otp challenge)
-  "POST /keys/self/rotate-secret, body {}. Returns (body . http-code).
+  "POST /keys/self/rotate-secret, body {}. Returns (body . http-code) and, as a
+   second value, the unsandbox-api-error (402 / credit-403 / 429, with its
+   Retry-After and buy-credit URL) so key-rotate-cmd handles our OTP challenge
+   file before reporting it.
    OTP + challenge headers travel in a 0600 header file, never on a command line."
   (let* ((endpoint "/keys/self/rotate-secret")
          (body "{}")
@@ -938,13 +957,16 @@
            (when otp (setf hdr-file (make-private-temp-path "sudo")))
            (when hdr-file
              (write-private-file hdr-file (format nil "X-Sudo-OTP: ~a~%X-Sudo-Challenge: ~a~%" otp (or challenge ""))))
-           (parse-response-with-status
-            (run-curl (append (list "curl" "-s" "-w" "\\n%{http_code}" "-X" "POST"
-                                    (format nil "~a~a" *api-base* endpoint)
-                                    "-H" "Content-Type: application/json")
-                              auth-headers
-                              (when hdr-file (list "-H" (format nil "@~a" hdr-file)))
-                              (list "-d" body)))))
+           (handler-case
+               (parse-response-with-status
+                (run-curl (append (list "curl" "-s" "-w" "\\n%{http_code}" "-X" "POST"
+                                        (format nil "~a~a" *api-base* endpoint)
+                                        "-H" "Content-Type: application/json")
+                                  auth-headers
+                                  (when hdr-file (list "-H" (format nil "@~a" hdr-file)))
+                                  (list "-d" body))))
+             (unsandbox-api-error (e)
+               (values (cons "" (api-error-status e)) e))))
       (when (and hdr-file (probe-file hdr-file)) (delete-file hdr-file)))))
 
 (defun rotate-fail (resp-body http-code)
@@ -969,18 +991,25 @@
                                 (uiop:run-program (list "sha256sum") :output :string
                                                   :input (make-string-input-stream public-key))))
            (challenge-file (format nil "~arotate-~a.challenge" unsandbox-dir (subseq digest 0 16)))
-           (result nil))
+           (result nil)
+           (api-err nil))
       (if otp-arg
           (let ((challenge (and (probe-file challenge-file)
                                 (string-trim '(#\Space #\Tab #\Newline #\Return) (read-file challenge-file)))))
             (unless challenge
               (format *error-output* "Error: no rotation in progress; run: un key --rotate~%")
               (uiop:quit 2))
-            (setf result (rotate-post public-key secret-key
-                                      (string-trim '(#\Space #\Tab #\Newline #\Return) otp-arg) challenge))
-            (when (probe-file challenge-file) (delete-file challenge-file)))
+            (multiple-value-setq (result api-err)
+              (rotate-post public-key secret-key
+                           (string-trim '(#\Space #\Tab #\Newline #\Return) otp-arg) challenge))
+            ;; Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so
+            ;; a mistyped code or a rate limit can be retried.
+            (let ((code (cdr result)))
+              (when (and (or (<= 200 code 299) (= code 404) (= code 410))
+                         (probe-file challenge-file))
+                (delete-file challenge-file))))
           (progn
-            (setf result (rotate-post public-key secret-key nil nil))
+            (multiple-value-setq (result api-err) (rotate-post public-key secret-key nil nil))
             (when (= (cdr result) 428)
               (let ((challenge (or (parse-json-field (car result) "challenge_id") "")))
                 (if (stdin-tty-p)
@@ -992,7 +1021,8 @@
                         (when (zerop (length otp))
                           (format *error-output* "Error: cancelled~%")
                           (uiop:quit 1))
-                        (setf result (rotate-post public-key secret-key otp challenge))))
+                        (multiple-value-setq (result api-err)
+                          (rotate-post public-key secret-key otp challenge))))
                     (progn
                       (ensure-directories-exist unsandbox-dir)
                       (sb-posix:chmod unsandbox-dir #o700)
@@ -1000,6 +1030,9 @@
                       (format t "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE~%")
                       (finish-output)
                       (uiop:quit 0)))))))
+      (when api-err
+        (print-api-error api-err)
+        (uiop:quit 4))
       (unless (= (cdr result) 200)
         (rotate-fail (car result) (cdr result)))
       (let ((new-secret (parse-json-field (car result) "secret"))

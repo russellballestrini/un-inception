@@ -969,9 +969,12 @@
           (finally
             (java.nio.file.Files/deleteIfExists tmp)))))))
 
-(defn- rotate-post [public-key secret-key otp challenge]
-  "POST /keys/self/rotate-secret; returns [http-code body]. Sudo headers travel
-  through a 0600 header file, never the command line."
+(defn- rotate-post
+  "POST /keys/self/rotate-secret; returns [http-code body retry-after]. Sudo
+  headers travel through a 0600 header file, never the command line. 402 /
+  credit-403 / 429 are reported by key-rotate-command after our OTP challenge
+  file is handled."
+  [public-key secret-key otp challenge]
   (let [endpoint "/keys/self/rotate-secret"
         body "{}"
         auth-headers (build-auth-headers public-key secret-key "POST" endpoint body)
@@ -982,14 +985,14 @@
                      (spit (.toFile f) (str "X-Sudo-OTP: " otp "\nX-Sudo-Challenge: " (or challenge "") "\n"))
                      f))]
     (try
-      (let [args (concat ["curl" "-s" "--max-time" curl-max-time "-w" "\n%{http_code}" "-X" "POST"
+      (let [args (concat ["curl" "-s" "-X" "POST"
                           (str api-base endpoint)
                           "-H" "Content-Type: application/json"]
                          auth-headers
                          (if hdr-file ["-H" (str "@" hdr-file)] [])
                          ["--data-binary" body])
-            {:keys [out]} (apply sh args)]
-        [(extract-http-code out) (extract-body out)])
+            {:keys [code body retry-after]} (curl-run args)]
+        [code body retry-after])
       (finally
         (when hdr-file (java.nio.file.Files/deleteIfExists hdr-file))))))
 
@@ -1013,15 +1016,18 @@
         unsandbox-dir (java.nio.file.Paths/get (str (System/getenv "HOME") "/.unsandbox") (make-array String 0))
         challenge-file (.resolve unsandbox-dir
                                  (str "rotate-" (subs (sha256-hex public-key) 0 16) ".challenge"))
-        [http-code body]
+        [http-code body retry-after]
         (if otp
           (let [challenge (try (str/trim (slurp (.toFile challenge-file)))
                                (catch Exception _
                                  (binding [*out* *err*]
                                    (println "Error: no rotation in progress; run: un key --rotate"))
                                  (System/exit 2)))
-                result (rotate-post public-key secret-key (str/trim otp) challenge)]
-            (java.nio.file.Files/deleteIfExists challenge-file)
+                [code :as result] (rotate-post public-key secret-key (str/trim otp) challenge)]
+            ;; Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+            ;; so a mistyped code or a rate limit can be retried.
+            (when (or (< 199 code 300) (= code 404) (= code 410))
+              (java.nio.file.Files/deleteIfExists challenge-file))
             result)
           (let [[code resp :as result] (rotate-post public-key secret-key nil nil)]
             (if (not= code 428)
@@ -1047,6 +1053,10 @@
                     (write-owner-only challenge-file challenge)
                     (println "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                     (System/exit 0)))))))]
+    (when (credit-or-rate-limited? http-code body)
+      (binding [*out* *err*]
+        (println (str red (format-api-error (api-error-info http-code body retry-after)) reset)))
+      (System/exit 4))
     (when (not= http-code 200)
       (rotate-fail http-code body))
     (let [new-secret (extract-field "secret" body)]

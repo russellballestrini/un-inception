@@ -914,17 +914,21 @@ main(RawArgs) ->
     try
         dispatch(Args2)
     catch
-        error:{unsandbox_api_error, #{status := St, message := Msg, url := Url, retry_after := Retry}} ->
-            io:format(standard_error, "Error: ~ts~n", [Msg]),
-            case Url of
-                undefined -> ok;
-                _ -> io:format(standard_error, "Top up credit: ~ts~n", [Url])
-            end,
-            case {St, Retry} of
-                {429, R} when is_integer(R) -> io:format(standard_error, "Retry after ~bs~n", [R]);
-                _ -> ok
-            end,
+        error:{unsandbox_api_error, ApiErr} ->
+            print_api_error(ApiErr),
             halt(1)
+    end.
+
+%% Our stderr report for HTTP 402 / credit-403 / 429 (unsandbox_api_error).
+print_api_error(#{status := St, message := Msg, url := Url, retry_after := Retry}) ->
+    io:format(standard_error, "Error: ~ts~n", [Msg]),
+    case Url of
+        undefined -> ok;
+        _ -> io:format(standard_error, "Top up credit: ~ts~n", [Url])
+    end,
+    case {St, Retry} of
+        {429, R} when is_integer(R) -> io:format(standard_error, "Retry after ~bs~n", [R]);
+        _ -> ok
     end.
 
 dispatch([]) ->
@@ -1964,6 +1968,8 @@ stdin_is_tty() ->
     end.
 
 %% POST /keys/self/rotate-secret, body {}; headers go through a 0600 file, never argv.
+%% Returns {Code, Body, Headers}; 402 / credit-403 / 429 are reported by
+%% key_rotate after our OTP challenge file is handled.
 rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
     Path = "/keys/self/rotate-secret",
     Body = "{}",
@@ -1990,9 +1996,8 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
         [StatusStr | BodyRev] ->
             Code = try list_to_integer(string:trim(StatusStr)) catch _:_ -> 0 end,
             Resp = string:join(lists:reverse(BodyRev), "\n"),
-            raise_if_limited(Code, Resp, RespHeaders),
-            {Code, Resp};
-        _ -> {0, Output}
+            {Code, Resp, RespHeaders};
+        _ -> {0, Output, []}
     end.
 
 %% String field from a JSON object, tolerant of whitespace around the colon.
@@ -2038,10 +2043,10 @@ key_rotate(Args) ->
     UnsandboxDir = filename:join([Home, ".unsandbox"]),
     Hash = lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(crypto:hash(sha256, PublicKey))]),
     ChallengeFile = filename:join([UnsandboxDir, "rotate-" ++ lists:sublist(Hash, 16) ++ ".challenge"]),
-    {Code, Resp} = case get_otp_arg(Args) of
+    {Code, Resp, RespHeaders} = case get_otp_arg(Args) of
         undefined ->
             case rotate_post(PublicKey, SecretKey, undefined, undefined) of
-                {428, Body428} ->
+                {428, Body428, _} ->
                     Challenge = json_string_field(Body428, "challenge_id"),
                     case stdin_is_tty() of
                         true ->
@@ -2072,12 +2077,24 @@ key_rotate(Args) ->
             case file:read_file(ChallengeFile) of
                 {ok, ChBin} ->
                     Result = rotate_post(PublicKey, SecretKey, OtpArg, string:trim(binary_to_list(ChBin))),
-                    file:delete(ChallengeFile),
+                    %% Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+                    %% so a mistyped code or a rate limit can be retried.
+                    case element(1, Result) of
+                        C when (C >= 200 andalso C < 300) orelse C == 404 orelse C == 410 ->
+                            file:delete(ChallengeFile);
+                        _ -> ok
+                    end,
                     Result;
                 _ ->
                     io:format(standard_error, "Error: no rotation in progress; run: un key --rotate~n", []),
                     halt(2)
             end
+    end,
+    try raise_if_limited(Code, Resp, RespHeaders)
+    catch
+        error:{unsandbox_api_error, ApiErr} ->
+            print_api_error(ApiErr),
+            halt(4)
     end,
     case Code of
         200 -> ok;
@@ -2188,18 +2205,50 @@ last_response_head({ok, Bin}) ->
 last_response_head(_) ->
     {0, []}.
 
-%% HTTP 402 / 429 never pass as success: raise
-%% {unsandbox_api_error, #{status, message, url, retry_after, body}} carrying
-%% our API message, top-up URL, and Retry-After seconds (429 only).
-raise_if_limited(Status, Body, Headers) when Status == 402; Status == 429 ->
-    Data = case catch jdec(Body) of
+-define(CREDIT_REQUIRED_ERRORS, ["credit_required", "out_of_credit",
+                                 "payment_required", "insufficient_credit"]).
+
+json_map(Body) ->
+    case catch jdec(Body) of
         {M, _} when is_map(M) -> M;
         _ -> #{}
+    end.
+
+present_str(V) ->
+    is_list(V) andalso V =/= [] andalso io_lib:printable_unicode_list(V)
+        andalso string:trim(V) =/= "".
+
+%% HTTP 402, 429, or a 403 whose body says credit is required (an error/code in
+%% CREDIT_REQUIRED_ERRORS, or a buy_credit_url / fund.card_url / topup_url).
+is_payment_rate(Status, _Body) when Status == 402; Status == 429 ->
+    true;
+is_payment_rate(403, Body) ->
+    Data = json_map(Body),
+    Fund = case maps:get("fund", Data, undefined) of
+        F when is_map(F) -> F;
+        _ -> #{}
     end,
-    Present = fun(V) ->
-        is_list(V) andalso V =/= [] andalso io_lib:printable_unicode_list(V)
-            andalso string:trim(V) =/= ""
-    end,
+    lists:member(maps:get("error", Data, undefined), ?CREDIT_REQUIRED_ERRORS)
+        orelse lists:member(maps:get("code", Data, undefined), ?CREDIT_REQUIRED_ERRORS)
+        orelse lists:any(fun present_str/1,
+                         [maps:get("buy_credit_url", Data, undefined),
+                          maps:get("card_url", Fund, undefined),
+                          maps:get("topup_url", Data, undefined)]);
+is_payment_rate(_Status, _Body) ->
+    false.
+
+%% HTTP 402 / credit-403 / 429 never pass as success: raise
+%% {unsandbox_api_error, #{status, message, url, retry_after, body}} carrying
+%% our API message, top-up URL, and Retry-After seconds (429 only).
+raise_if_limited(Status, Body, Headers) ->
+    case is_payment_rate(Status, Body) of
+        true -> raise_limited(Status, Body, Headers);
+        false -> ok
+    end.
+
+raise_limited(Status, Body, Headers) ->
+    Data = json_map(Body),
+    Present = fun present_str/1,
     First = fun(Vs) ->
         case [X || X <- Vs, Present(X)] of
             [H | _] -> H;
@@ -2222,17 +2271,17 @@ raise_if_limited(Status, Body, Headers) when Status == 402; Status == 429 ->
             case string:to_integer(proplists:get_value("retry-after", Headers, "")) of
                 {N, []} when is_integer(N), N >= 0 -> N;
                 _ ->
-                    case maps:get("retry_after_s", Data, undefined) of
-                        S when is_number(S) -> ceil(S);
+                    case {maps:get("retry_after_s", Data, undefined),
+                          maps:get("retry_after", Data, undefined)} of
+                        {S, _} when is_number(S) -> ceil(S);
+                        {_, S} when is_number(S) -> ceil(S);
                         _ -> undefined
                     end
             end;
         _ -> undefined
     end,
     erlang:error({unsandbox_api_error, #{status => Status, message => Msg, url => Url,
-                                         retry_after => Retry, body => Body}});
-raise_if_limited(_Status, _Body, _Headers) ->
-    ok.
+                                         retry_after => Retry, body => Body}}).
 
 %% ============================================================================
 %% paas logs CLI (mirrors the C client)

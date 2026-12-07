@@ -202,7 +202,8 @@ namespace eval Un {
         return 1
     }
 
-    # POST /keys/self/rotate-secret, body {}, signed. Returns {ncode response}.
+    # POST /keys/self/rotate-secret, body {}, signed.
+    # Returns {ncode response retry_after}.
     proc rotate_secret_request {pk sk {otp ""} {challenge ""}} {
         variable API_BASE
         set endpoint "/keys/self/rotate-secret"
@@ -218,12 +219,33 @@ namespace eval Un {
             set token [::http::geturl "${API_BASE}${endpoint}" -method POST -headers $headers \
                 -type application/json -query $body -timeout 120000]
         } err]} {
-            return [list 0 "{\"error\": \"[string map {\\ \\\\ \" \\\"} $err]\"}"]
+            return [list 0 "{\"error\": \"[string map {\\ \\\\ \" \\\"} $err]\"}" ""]
         }
         set ncode [::http::ncode $token]
         set response [::http::data $token]
+        set retry_after ""
+        foreach {k v} [::http::meta $token] {
+            if {[string tolower $k] eq "retry-after"} { set retry_after [string trim $v] }
+        }
         ::http::cleanup $token
-        return [list $ncode $response]
+        return [list $ncode $response $retry_after]
+    }
+
+    # True for HTTP 402, 429, or a 403 whose body says credit is required
+    # (error / code in credit_required, out_of_credit, payment_required,
+    # insufficient_credit, or a buy_credit_url / fund.card_url / topup_url).
+    proc is_payment_rate {ncode response} {
+        if {$ncode == 402 || $ncode == 429} { return 1 }
+        if {$ncode != 403} { return 0 }
+        if {[catch {::json::json2dict $response} data] || [catch {dict size $data}]} { return 0 }
+        set credit_errors {credit_required out_of_credit payment_required insufficient_credit}
+        foreach k {error code} {
+            if {[dict exists $data $k] && [lsearch -exact $credit_errors [dict get $data $k]] >= 0} { return 1 }
+        }
+        foreach path {buy_credit_url {fund card_url} topup_url} {
+            if {![catch {dict get $data {*}$path} v] && $v ne "" && $v ne "null"} { return 1 }
+        }
+        return 0
     }
 
     proc json_field {response key} {
@@ -255,10 +277,14 @@ namespace eval Un {
             }
             set challenge [string trim [read $fp]]
             close $fp
-            lassign [rotate_secret_request $pk $sk [string trim $otp] $challenge] ncode response
-            catch {file delete $challenge_file}
+            lassign [rotate_secret_request $pk $sk [string trim $otp] $challenge] ncode response retry_after
+            # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+            # so a mistyped code or a rate limit can be retried.
+            if {($ncode >= 200 && $ncode < 300) || $ncode == 404 || $ncode == 410} {
+                catch {file delete $challenge_file}
+            }
         } else {
-            lassign [rotate_secret_request $pk $sk] ncode response
+            lassign [rotate_secret_request $pk $sk] ncode response retry_after
             if {$ncode == 428} {
                 set challenge [json_field $response challenge_id]
                 if {[catch {exec test -t 0 <@ stdin}] == 0} {
@@ -271,7 +297,7 @@ namespace eval Un {
                         puts stderr "${RED}Error: cancelled${RESET}"
                         exit 1
                     }
-                    lassign [rotate_secret_request $pk $sk $code $challenge] ncode response
+                    lassign [rotate_secret_request $pk $sk $code $challenge] ncode response retry_after
                 } else {
                     if {![file isdirectory $dir]} { file mkdir $dir }
                     file attributes $dir -permissions 0700
@@ -293,6 +319,10 @@ namespace eval Un {
             if {$ncode == 401} {
                 puts stderr "${RED}Error: authentication failed${RESET}"
                 exit 3
+            }
+            if {[is_payment_rate $ncode $response]} {
+                puts stderr "${RED}Error: [describe_http_error $ncode $response $retry_after]${RESET}"
+                exit 4
             }
             set msg [json_field $response message]
             if {$msg eq ""} { set msg [json_field $response error] }

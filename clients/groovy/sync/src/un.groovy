@@ -2725,12 +2725,12 @@ def rewriteAccountsCsv(File path, String publicKey, String newSecret) {
     return true
 }
 
-/** POST /keys/self/rotate-secret with body {}; returns [status, json map]. */
+/** POST /keys/self/rotate-secret with body {}; returns [status, json map, raw body, Retry-After]. */
 def rotatePost(String publicKey, String secretKey, String otp, String challenge) {
     return signedPost(publicKey, secretKey, '/keys/self/rotate-secret', '{}', otp, challenge)
 }
 
-/** Signed POST; returns [status, json map] for any status (non-2xx bodies included). */
+/** Signed POST; returns [status, json map, raw body, Retry-After header] for any status (non-2xx bodies included). */
 def signedPost(String publicKey, String secretKey, String path, String body, String otp, String challenge) {
     def timestamp = (System.currentTimeMillis() / 1000) as long
     def connection = new URL("${API_BASE}${path}").openConnection() as java.net.HttpURLConnection
@@ -2759,7 +2759,7 @@ def signedPost(String publicKey, String secretKey, String path, String body, Str
     } catch (Exception e) {
         // Non-JSON body
     }
-    return [code, data]
+    return [code, data, text, connection.getHeaderField('Retry-After')]
 }
 
 def stdinIsTerminal() {
@@ -2788,7 +2788,12 @@ def cmdKeyRotate(args) {
         }
         def challenge = challengeFile.getText('UTF-8').trim()
         resp = rotatePost(publicKey, secretKey, args.keyOtp.trim(), challenge)
-        challengeFile.delete()
+        // Spent on success, gone on 404/410; kept on 400/401/403/429/5xx so a
+        // mistyped code or a rate limit can be retried.
+        int otpStatus = resp[0]
+        if ((otpStatus >= 200 && otpStatus < 300) || otpStatus == 404 || otpStatus == 410) {
+            challengeFile.delete()
+        }
     } else {
         resp = rotatePost(publicKey, secretKey, null, null)
         if (resp[0] == 428) {
@@ -2833,6 +2838,11 @@ def cmdKeyRotate(args) {
         if (status == 401) {
             System.err.println('Error: authentication failed')
             System.exit(3)
+        }
+        def apiErr = APIError.fromResponse(status, resp[2] as String, resp[3] as String)
+        if (apiErr.isCreditRequired() || apiErr.isRateLimited()) {
+            System.err.println("${RED}${apiErr.formatHint()}${RESET}")
+            System.exit(4)
         }
         System.err.println("Error: ${data.message ?: data.error ?: 'HTTP ' + status}")
         System.exit(4)

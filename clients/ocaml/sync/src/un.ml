@@ -618,9 +618,28 @@ let extract_json_number json_str key =
     float_of_string_opt (Str.matched_group 1 json_str)
   with Not_found -> None
 
-(** Raise [Api_error] on HTTP 402 / 429; any other status passes through *)
+(** [error] codes that mark an HTTP 403 as a credit (payment) error *)
+let credit_required_errors =
+  ["credit_required"; "out_of_credit"; "payment_required"; "insufficient_credit"]
+
+(** HTTP 402, 429, or a 403 whose body says credit is required (an [error]
+    in [credit_required_errors], or a buy_credit_url / fund.card_url /
+    topup_url link). *)
+let is_payment_rate status body =
+  if status = 402 || status = 429 then true
+  else if status <> 403 then false
+  else
+    (match extract_json_value body "error" with
+     | Some e when List.mem e credit_required_errors -> true
+     | _ -> false)
+    || List.exists (fun k ->
+         match extract_json_value body k with
+         | Some v -> String.trim v <> ""
+         | None -> false) ["buy_credit_url"; "card_url"; "topup_url"]
+
+(** Raise [Api_error] on HTTP 402 / credit-403 / 429; any other status passes through *)
 let check_http_limits status body headers =
-  if status = 402 || status = 429 then begin
+  if is_payment_rate status body then begin
     let first keys =
       List.fold_left (fun acc k ->
         match acc with
@@ -641,7 +660,10 @@ let check_http_limits status body headers =
         | None ->
           (match extract_json_number body "retry_after_s" with
            | Some f -> Some (int_of_float (ceil f))
-           | None -> None) in
+           | None ->
+             (match extract_json_number body "retry_after" with
+              | Some f -> Some (int_of_float (ceil f))
+              | None -> None)) in
     raise (Api_error { status; message; url; retry_after })
   end
 
@@ -657,7 +679,7 @@ let curl_request ?data args =
   let data_arg = match data_file with
     | Some p -> " --data-binary @" ^ Filename.quote p
     | None -> "" in
-  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}'%s%s"
+  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}'%s%s"
     (Filename.quote hdr_file) args data_arg in
   let ic = Unix.open_process_in cmd in
   let output = read_channel ic in
@@ -1134,7 +1156,9 @@ let version () = sdk_version
 
 (** Check API health *)
 let health_check () =
-  let cmd = Printf.sprintf "curl -s -o /dev/null -w '%%{http_code}' %s/health" api_base in
+  let cmd = Printf.sprintf
+      "curl -s --connect-timeout 10 --max-time 10 -o /dev/null -w '%%{http_code}' %s"
+      (Filename.quote (api_base ^ "/health")) in
   let ic = Unix.open_process_in cmd in
   let status = try input_line ic with End_of_file -> "0" in
   let _ = Unix.close_process_in ic in
@@ -1695,7 +1719,7 @@ let key_validate_post public_key secret_key =
   output_string oc headers;
   close_out oc;
   let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
-  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s"
+  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s"
       (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
@@ -1862,7 +1886,7 @@ let rewrite_accounts_csv path public_key new_secret =
     true
   end
 
-(** POST /keys/self/rotate-secret; returns (http_code, body). Headers travel in
+(** POST /keys/self/rotate-secret; returns (http_code, body, response headers). Headers travel in
     a 0600 temp file so our OTP never lands on a command line. *)
 let rotate_post public_key secret_key sudo =
   let endpoint = "/keys/self/rotate-secret" in
@@ -1880,7 +1904,7 @@ let rotate_post public_key secret_key sudo =
   write_private_file hdr_file headers;
   write_private_file body_file body;
   let resp_hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
-  let cmd = Printf.sprintf "curl -s -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s --data-binary @%s"
+  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}' -X POST '%s%s' -H @%s --data-binary @%s"
       (Filename.quote resp_hdr_file) api_base endpoint (Filename.quote hdr_file) (Filename.quote body_file) in
   let ic = Unix.open_process_in cmd in
   let rec read_all acc =
@@ -1897,8 +1921,9 @@ let rotate_post public_key secret_key sudo =
     | code :: rest ->
       ((try int_of_string (String.trim code) with Failure _ -> 0), String.concat "\n" (List.rev rest))
     | [] -> (0, "") in
-  check_http_limits code resp_body resp_headers;
-  (code, resp_body)
+  (* 402 / credit-403 / 429 are reported by key_rotate_command, after our
+     challenge file has been handled *)
+  (code, resp_body, resp_headers)
 
 let key_rotate_command otp =
   let (public_key, secret_key) = get_api_keys () in
@@ -1911,7 +1936,12 @@ let key_rotate_command otp =
     let _ = Unix.close_process_in ic in
     String.sub (line ^ String.make 16 '0') 0 16 in
   let challenge_file = Filename.concat unsandbox_dir ("rotate-" ^ pk_hash ^ ".challenge") in
-  let fail (code, body) =
+  let fail (code, body, headers) =
+    (try check_http_limits code body headers
+     with Api_error { status; message; url; retry_after } ->
+       List.iter (fun l -> Printf.fprintf stderr "%s\n" l)
+         (api_error_lines status message url retry_after);
+       exit 4);
     let error = extract_json_value body "error" in
     if code = 403 && error = Some "email_required" then begin
       Printf.fprintf stderr "Error: this key has no email; add one or use POST /keys/recover\n";
@@ -1936,11 +1966,14 @@ let key_rotate_command otp =
         with Sys_error _ ->
           Printf.fprintf stderr "Error: no rotation in progress; run: un key --rotate\n";
           exit 2 in
-      let r = rotate_post public_key secret_key (Some (String.trim code, challenge)) in
-      (try Sys.remove challenge_file with Sys_error _ -> ());
+      let ((status, _, _) as r) = rotate_post public_key secret_key (Some (String.trim code, challenge)) in
+      (* Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so a
+         mistyped code or a rate limit can be retried *)
+      if (status >= 200 && status < 300) || status = 404 || status = 410 then
+        (try Sys.remove challenge_file with Sys_error _ -> ());
       Some r
     | None ->
-      let (code, body) as r = rotate_post public_key secret_key None in
+      let (code, body, _) as r = rotate_post public_key secret_key None in
       if code <> 428 then Some r
       else begin
         let challenge = match extract_json_value body "challenge_id" with Some c -> c | None -> "" in
@@ -1963,7 +1996,7 @@ let key_rotate_command otp =
   in
   match result with
   | None -> ()
-  | Some ((code, body) as r) ->
+  | Some ((code, body, _) as r) ->
     if code <> 200 then fail r;
     (match extract_json_value body "secret" with
      | None | Some "" ->

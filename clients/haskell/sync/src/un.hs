@@ -424,7 +424,8 @@ version = sdkVersion
 healthCheck :: IO Bool
 healthCheck = do
   (exitCode, stdout, _) <- readProcessWithExitCode "curl"
-    ["-s", "-o", "/dev/null", "-w", "%{http_code}", apiBase ++ "/health"] ""
+    ["-s", "--connect-timeout", "10", "--max-time", "10",
+     "-o", "/dev/null", "-w", "%{http_code}", apiBase ++ "/health"] ""
   return $ filter isDigit stdout == "200"
 
 -- | Generate HMAC-SHA256 signature for a message
@@ -1388,11 +1389,27 @@ apiErrorLines e =
         Just n | apiErrorStatus e == 429 -> ["Retry after " ++ show n ++ "s"]
         _ -> [])
 
--- | Throw ApiError on HTTP 402 / 429; any other status passes through.
+-- | Error codes that mark an HTTP 403 as a credit (payment) error.
+creditRequiredErrors :: [String]
+creditRequiredErrors = ["credit_required", "out_of_credit", "payment_required", "insufficient_credit"]
+
+-- | HTTP 402, 429, or a 403 whose body says credit is required (an "error"
+-- in creditRequiredErrors, or a buy_credit_url / fund.card_url / topup_url).
+isPaymentRate :: Int -> String -> Bool
+isPaymentRate status body
+  | status == 402 || status == 429 = True
+  | status /= 403 = False
+  | otherwise =
+      maybe False (`elem` creditRequiredErrors) (extractJsonString body "error")
+      || or [ any (`notElem` " \t\r\n") v
+            | k <- ["buy_credit_url", "card_url", "topup_url"]
+            , Just v <- [extractJsonString body k] ]
+
+-- | Throw ApiError on HTTP 402 / credit-403 / 429; any other status passes through.
 -- Takes the status, response body and raw response headers (curl -D dump).
 checkHttpLimits :: Int -> String -> String -> IO ()
 checkHttpLimits status body headers =
-  when (status == 402 || status == 429) $ throwIO ApiError
+  when (isPaymentRate status body) $ throwIO ApiError
     { apiErrorStatus = status
     , apiErrorMessage = maybe ("HTTP " ++ show status) id (firstField ["message", "error"])
       -- card_url lives under "fund"; our flat extractor finds it there
@@ -1401,13 +1418,16 @@ checkHttpLimits status body headers =
         if status /= 429 then Nothing
         else case retryHeader of
           Just n -> Just n
-          Nothing -> fmap ceiling (extractJsonString body "retry_after_s" >>= readDouble)
+          Nothing -> fmap ceiling ((extractJsonString body "retry_after_s" >>= readDouble)
+                                   `orElse` (extractJsonString body "retry_after" >>= readDouble))
     }
   where
     firstField keys =
       case [ v | k <- keys, Just v <- [extractJsonString body k], any (`notElem` " \t\r\n") v ] of
         (v:_) -> Just v
         [] -> Nothing
+    orElse (Just a) _ = Just a
+    orElse Nothing b = b
     readDouble str = case reads str :: [(Double, String)] of
       [(d, _)] -> Just d
       _ -> Nothing
@@ -1420,17 +1440,26 @@ checkHttpLimits status body headers =
 
 -- | Run curl with args, capturing the HTTP status (-w) and response headers
 -- (-D into a private temp file, removed afterwards). Throws ApiError on
--- 402 / 429. Never follows redirects (no -L).
+-- 402 / credit-403 / 429. Never follows redirects (no -L).
 -- Returns (curl exit code, HTTP status, body, curl stderr).
 curlRun :: [String] -> IO (ExitCode, Int, String, String)
-curlRun args = do
+curlRun = curlRunWithInput ""
+
+-- | Like curlRun, but feeds [input] to curl's stdin. Request bodies travel
+-- this way ("--data-binary @-") so large input_files payloads never hit the
+-- argv size limit (E2BIG).
+curlRunWithInput :: String -> [String] -> IO (ExitCode, Int, String, String)
+curlRunWithInput input args = do
   tmpDir <- getTemporaryDirectory
   (hdrPath, h) <- openTempFile tmpDir "un_hs_resp.hdr"
   hClose h
-  (exitCode, out, err) <- readProcessWithExitCode "curl"
-    (["-s", "-D", hdrPath, "-w", "\n%{http_code}"] ++ args) ""
-  hdrs <- BSC.readFile hdrPath
-  removeFile hdrPath
+  (exitCode, out, err, hdrs) <- (do
+      (ec', out', err') <- readProcessWithExitCode "curl"
+        (["-s", "--connect-timeout", "30", "--max-time", "120",
+          "-D", hdrPath, "-w", "\n%{http_code}"] ++ args) input
+      hdrs' <- BSC.readFile hdrPath
+      return (ec', out', err', hdrs'))
+    `finally` (removeFile hdrPath `catch` (\(_ :: IOError) -> return ()))
   let (revCode, revRest) = break (== '\n') (reverse out)
       body = reverse (drop 1 revRest)
       status = case filter isDigit (reverse revCode) of
@@ -1446,11 +1475,11 @@ curlPost apiKey url body = do
   -- Extract path from URL
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "POST" path body
-  (exitCode, _, out, err) <- curlRun
+  (exitCode, _, out, err) <- curlRunWithInput body
     ([ "-X", "POST"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body])
+     ] ++ authHeaders ++ ["--data-binary", "@-"])
   -- Check for clock drift error
   checkClockDriftError out
   return (exitCode, out, err)
@@ -1480,11 +1509,11 @@ curlPatch apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PATCH" path body
-  (exitCode, _, out, err) <- curlRun
+  (exitCode, _, out, err) <- curlRunWithInput body
     ([ "-X", "PATCH"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body])
+     ] ++ authHeaders ++ ["--data-binary", "@-"])
   checkClockDriftError out
   return (exitCode, out, err)
 
@@ -1493,11 +1522,11 @@ curlPut apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PUT" path body
-  (exitCode, _, out, err) <- curlRun
+  (exitCode, _, out, err) <- curlRunWithInput body
     ([ "-X", "PUT"
      , url
      , "-H", "Content-Type: text/plain"
-     ] ++ authHeaders ++ ["-d", body])
+     ] ++ authHeaders ++ ["--data-binary", "@-"])
   checkClockDriftError out
   return (exitCode, out, err)
 
@@ -1533,10 +1562,11 @@ handleSudoChallenge response method endpoint body = do
 
       let baseArgs = case method of
             "DELETE" -> ["-X", "DELETE", apiBase ++ endpoint]
-            "POST" -> ["-X", "POST", apiBase ++ endpoint, "-H", "Content-Type: application/json", "-d", body]
+            "POST" -> ["-X", "POST", apiBase ++ endpoint, "-H", "Content-Type: application/json", "--data-binary", "@-"]
             _ -> [apiBase ++ endpoint]
 
-      (exitCode, _, retryStdout, _) <- curlRun (baseArgs ++ authHeaders ++ sudoHeaders)
+      let stdinBody = if method == "POST" then body else ""
+      (exitCode, _, retryStdout, _) <- curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ sudoHeaders)
 
       if exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
         then return $ SudoSuccess retryStdout
@@ -1564,11 +1594,11 @@ curlPostWithSudo apiKey url body = do
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "POST" path body
 
-  (_, httpCode, bodyStr, _) <- curlRun
+  (_, httpCode, bodyStr, _) <- curlRunWithInput body
     ([ "-X", "POST"
      , url
      , "-H", "Content-Type: application/json"
-     ] ++ authHeaders ++ ["-d", body])
+     ] ++ authHeaders ++ ["--data-binary", "@-"])
 
   checkClockDriftError bodyStr
 
@@ -1982,16 +2012,25 @@ keyCommand opts = do
     else validateKey apiKey
 
 -- | POST a curl config (on stdin, -K -) with extra args; response headers go
--- to a private temp file (-D, always removed). Throws ApiError on 402 / 429.
--- Returns (curl exit code, HTTP status, body).
+-- to a private temp file (-D, always removed). Throws ApiError on 402 /
+-- credit-403 / 429. Returns (curl exit code, HTTP status, body).
 curlConfigPost :: [String] -> String -> IO (ExitCode, Int, String)
 curlConfigPost args config = do
+  (ec, code, body, hdrs) <- curlConfigPostRaw args config
+  checkHttpLimits code body hdrs
+  return (ec, code, body)
+
+-- | curlConfigPost without the ApiError check; also returns the raw response
+-- headers. Returns (curl exit code, HTTP status, body, headers).
+curlConfigPostRaw :: [String] -> String -> IO (ExitCode, Int, String, String)
+curlConfigPostRaw args config = do
   tmpDir <- getTemporaryDirectory
   (hdrPath, h) <- openTempFile tmpDir "un_hs_resp.hdr"
   hClose h
   (ec, out, hdrs) <- (do
       (ec', out', _) <- readProcessWithExitCode "curl"
-        (["-s", "-D", hdrPath, "-X", "POST", "-w", "\n%{http_code}", "-K", "-"] ++ args) config
+        (["-s", "--connect-timeout", "30", "--max-time", "120",
+          "-D", hdrPath, "-X", "POST", "-w", "\n%{http_code}", "-K", "-"] ++ args) config
       hdrs' <- BSC.readFile hdrPath
       return (ec', out', BSC.unpack hdrs'))
     `finally` (removeFile hdrPath `catch` (\(_ :: IOError) -> return ()))
@@ -2001,8 +2040,7 @@ curlConfigPost args config = do
         [st] | not (null (filter isDigit st)) -> read (filter isDigit st)
         _ -> 0
       body = intercalate "\n" bodyLines
-  checkHttpLimits code body hdrs
-  return (ec, code, body)
+  return (ec, code, body, hdrs)
 
 -- POST /keys/validate, empty body, signed; headers reach curl on stdin (-K -)
 keyValidatePost :: String -> Maybe String -> IO (Int, String)
@@ -2186,8 +2224,10 @@ curlConfigQuote v = "\"" ++ concatMap esc v ++ "\""
     esc c = [c]
 
 -- | POST /keys/self/rotate-secret with a fresh signature. Headers reach curl
--- via a config on stdin, never on its command line. Returns (status, body).
-rotatePost :: String -> String -> Maybe (String, String) -> IO (Int, String)
+-- via a config on stdin, never on its command line. Returns (status, body,
+-- response headers); 402 / credit-403 / 429 are reported by rotateKeyCommand
+-- so our OTP challenge file is handled first.
+rotatePost :: String -> String -> Maybe (String, String) -> IO (Int, String, String)
 rotatePost publicKey secretKey sudo = do
   let path = "/keys/self/rotate-secret"
       body = "{}"
@@ -2200,8 +2240,8 @@ rotatePost publicKey secretKey sudo = do
         Nothing -> []
       headers = ["Content-Type: application/json"] ++ pairs authHeaders ++ sudoHeaders
       config = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
-  (_, code, respBody) <- curlConfigPost ["--data-binary", body, apiBase ++ path] config
-  return (code, respBody)
+  (_, code, respBody, respHdrs) <- curlConfigPostRaw ["--data-binary", body, apiBase ++ path] config
+  return (code, respBody, respHdrs)
 
 rotateKeyCommand :: Maybe String -> IO ()
 rotateKeyCommand mOtp = do
@@ -2219,7 +2259,14 @@ rotateKeyCommand mOtp = do
       removeChallenge = do
         _ <- try (System.Posix.Files.removeLink challengeFile) :: IO (Either IOError ())
         return ()
-      failWith (code, body)
+      failWith (code, body, hdrs) = do
+        limits <- try (checkHttpLimits code body hdrs) :: IO (Either ApiError ())
+        case limits of
+          Left e -> do
+            mapM_ (hPutStrLn stderr) (apiErrorLines e)
+            exitWith (ExitFailure 4)
+          Right () -> failOther (code, body)
+      failOther (code, body)
         | code == 403 && extractJsonString body "error" == Just "email_required" = do
             hPutStrLn stderr "Error: this key has no email; add one or use POST /keys/recover"
             exitWith (ExitFailure 3)
@@ -2242,11 +2289,14 @@ rotateKeyCommand mOtp = do
           hPutStrLn stderr "Error: no rotation in progress; run: un key --rotate"
           exitWith (ExitFailure 2)
         Right challenge -> do
-          r <- rotatePost publicKey secretKey (Just (strip otp, strip challenge))
-          removeChallenge
+          r@(status, _, _) <- rotatePost publicKey secretKey (Just (strip otp, strip challenge))
+          -- Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+          -- so a mistyped code or a rate limit can be retried.
+          when ((status >= 200 && status < 300) || status == 404 || status == 410)
+            removeChallenge
           return (Just r)
     Nothing -> do
-      r@(code, body) <- rotatePost publicKey secretKey Nothing
+      r@(code, body, _) <- rotatePost publicKey secretKey Nothing
       if code /= 428
         then return (Just r)
         else do
@@ -2273,8 +2323,8 @@ rotateKeyCommand mOtp = do
 
   case result of
     Nothing -> return ()
-    Just (code, body) -> do
-      when (code /= 200) $ failWith (code, body)
+    Just r@(code, body, _) -> do
+      when (code /= 200) $ failWith r
       newSecret <- case extractJsonString body "secret" of
         Just sk | not (null sk) -> return sk
         _ -> do

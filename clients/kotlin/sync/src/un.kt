@@ -1006,12 +1006,21 @@ fun rewriteAccountsCsv(path: File, publicKey: String, newSecret: String): Boolea
     return true
 }
 
-// POST /keys/self/rotate-secret with body {}; returns (status, json).
-fun rotatePost(publicKey: String, secretKey: String, otp: String?, challenge: String?): Pair<Int, Map<String, Any>> =
-    signedPost(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge)
+// POST /keys/self/rotate-secret with body {}. 402 / credit-403 / 429 are
+// reported by cmdKeyRotate after our OTP challenge file is handled.
+fun rotatePost(publicKey: String, secretKey: String, otp: String?, challenge: String?): SignedResponse =
+    signedPostRaw(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge)
+
+/** Status, parsed json, raw body and Retry-After header of a signed POST. */
+data class SignedResponse(val status: Int, val data: Map<String, Any>, val body: String, val retryAfter: String?)
 
 // Signed POST; returns (status, json map) for any status (non-2xx bodies included).
 fun signedPost(publicKey: String, secretKey: String, path: String, body: String, otp: String?, challenge: String?): Pair<Int, Map<String, Any>> {
+    val r = signedPostRaw(publicKey, secretKey, path, body, otp, challenge)
+    return Pair(r.status, r.data)
+}
+
+fun signedPostRaw(publicKey: String, secretKey: String, path: String, body: String, otp: String?, challenge: String?): SignedResponse {
     val timestamp = System.currentTimeMillis() / 1000
     val connection = URL(API_BASE + path).openConnection() as HttpURLConnection
     // Never follow redirects: HMAC headers must not leak to another host
@@ -1033,7 +1042,7 @@ fun signedPost(publicKey: String, secretKey: String, path: String, body: String,
     val stream = if (code in 200..299) connection.inputStream else connection.errorStream
     val text = stream?.bufferedReader()?.readText() ?: ""
     val data = try { parseJson(text) } catch (e: Exception) { emptyMap<String, Any>() }
-    return Pair(code, data)
+    return SignedResponse(code, data, text, connection.getHeaderField("Retry-After"))
 }
 
 fun stdinIsTerminal(): Boolean {
@@ -1060,7 +1069,7 @@ fun cmdKeyRotate(args: Args) {
         .digest(publicKey.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     val challengeFile = File(unsandboxDir, "rotate-${hash.substring(0, 16)}.challenge")
 
-    var resp: Pair<Int, Map<String, Any>>
+    var resp: SignedResponse
     val otpArg = args.keyOtp
     if (otpArg != null) {
         if (!challengeFile.exists()) {
@@ -1069,11 +1078,14 @@ fun cmdKeyRotate(args: Args) {
         }
         val challenge = challengeFile.readText().trim()
         resp = rotatePost(publicKey, secretKey, otpArg.trim(), challenge)
-        challengeFile.delete()
+        // Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+        // so a mistyped code or a rate limit can be retried.
+        val st = resp.status
+        if (st in 200..299 || st == 404 || st == 410) challengeFile.delete()
     } else {
         resp = rotatePost(publicKey, secretKey, null, null)
-        if (resp.first == 428) {
-            val challenge = resp.second["challenge_id"]?.toString() ?: ""
+        if (resp.status == 428) {
+            val challenge = resp.data["challenge_id"]?.toString() ?: ""
             if (stdinIsTerminal()) {
                 System.err.println("One-time code emailed to the key owner.")
                 System.err.print("Code: ")
@@ -1103,8 +1115,14 @@ fun cmdKeyRotate(args: Args) {
         }
     }
 
-    val (status, data) = resp
+    val status = resp.status
+    val data = resp.data
     if (status != 200) {
+        val apiErr = ApiException.fromResponse(status, resp.body, resp.retryAfter)
+        if (apiErr.isCreditRequired || apiErr.isRateLimited) {
+            System.err.println("${RED}${apiErr.formatHint()}${RESET}")
+            exitProcess(4)
+        }
         if (status == 403 && data["error"] == "email_required") {
             System.err.println("Error: this key has no email; add one or use POST /keys/recover")
             exitProcess(3)

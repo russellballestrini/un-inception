@@ -561,6 +561,21 @@ sub describe-http-error(Int $code, Str $body, Str $retry-after = '') returns Str
     return @lines.join("\n");
 }
 
+#| True for HTTP 402, 429, or a 403 whose body says credit is required (error
+#| credit_required / out_of_credit / payment_required / insufficient_credit, or
+#| a buy_credit_url / fund.card_url / topup_url).
+sub is-payment-rate(Int $code, Str $body) returns Bool is export {
+    return True if $code == 402 | 429;
+    return False unless $code == 403;
+    my %d;
+    try { my $j = from-json($body); %d = $j if $j ~~ Associative; }
+    my sub str-of($v) { ($v.defined && $v !~~ Positional && $v !~~ Associative) ?? ~$v !! '' }
+    return True if str-of(%d<error>) eq any(<credit_required out_of_credit payment_required insufficient_credit>);
+    return so (str-of(%d<buy_credit_url>)
+               || (%d<fund> ~~ Associative ?? str-of(%d<fund><card_url>) !! '')
+               || str-of(%d<topup_url>));
+}
+
 #| Make authenticated API request with HMAC signature
 sub api-request(
     Str $endpoint,
@@ -2382,6 +2397,8 @@ sub rewrite-accounts-csv(IO::Path $path, Str $public-key, Str $new-secret) retur
 }
 
 #| POST /keys/self/rotate-secret, body {}; headers go through a 0600 file, never argv.
+#| Returns ($code, $retry-after, $body, %data); 402 / credit-403 / 429 are reported
+#| by cmd-key-rotate so our OTP challenge file is handled first.
 sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
     my $path = '/keys/self/rotate-secret';
     my $body = '{}';
@@ -2395,15 +2412,25 @@ sub rotate-post(Str $public-key, Str $secret-key, $otp?, $challenge?) {
     $hdr.chmod(0o600);
     $hdr.spurt(@headers.join("\n") ~ "\n");
     # CORE::<&run>: this module exports its own run() (code execution).
+    my $resp-hdr = $*TMPDIR.add("un_raku_rot_{$*PID}_{(^1_000_000_000).pick}.resp");
     my $proc = CORE::<&run>('curl', '-s', '-X', 'POST', '-w', "\n%\{http_code\}", '-H', '@' ~ $hdr,
-                   '--data-raw', $body, $API_BASE ~ $path, :out, :err);
+                   '-D', $resp-hdr.Str, '--data-raw', $body, $API_BASE ~ $path, :out, :err);
     my $out = $proc.out.slurp(:close);
     $proc.err.slurp(:close);
     $hdr.unlink;
+    my $retry-after = '';
+    if $resp-hdr.e {
+        for $resp-hdr.lines -> $line {
+            $retry-after = ~$0 if $line ~~ /:i ^ 'retry-after:' \s* (\S+)/;
+        }
+        try $resp-hdr.unlink;
+    }
     my @parts = $out.split("\n");
-    my $code = (@parts.pop // '0').trim.Int;
-    my %data = try { my $d = from-json(@parts.join("\n")); $d ~~ Associative ?? $d.Hash !! {} } // {};
-    return ($code, %data);
+    my $code-str = (@parts.pop // '0').trim;
+    my $code = $code-str ~~ /^\d+$/ ?? $code-str.Int !! 0;
+    my $resp-body = @parts.join("\n");
+    my %data = try { my $d = from-json($resp-body); $d ~~ Associative ?? $d.Hash !! {} } // {};
+    return ($code, $retry-after, $resp-body, %data);
 }
 
 #| un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -2419,16 +2446,18 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
         $otp-arg = @args[$i + 1].trim if @args[$i] eq '--otp' && $i + 1 < @args.elems;
     }
 
-    my ($code, %data);
+    my ($code, $retry-after, $resp-body, %data);
     if $otp-arg.defined {
         unless $challenge-file.e {
             note "Error: no rotation in progress; run: un key --rotate";
             exit 2;
         }
-        ($code, %data) = rotate-post($public-key, $secret-key, $otp-arg, $challenge-file.slurp.trim);
-        $challenge-file.unlink;
+        ($code, $retry-after, $resp-body, %data) = rotate-post($public-key, $secret-key, $otp-arg, $challenge-file.slurp.trim);
+        # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so a
+        # mistyped code or a rate limit can be retried.
+        $challenge-file.unlink if (200 <= $code < 300) || $code == 404 || $code == 410;
     } else {
-        ($code, %data) = rotate-post($public-key, $secret-key);
+        ($code, $retry-after, $resp-body, %data) = rotate-post($public-key, $secret-key);
         if $code == 428 {
             my $challenge = ~(%data<challenge_id> // '');
             if $*IN.t {
@@ -2440,7 +2469,7 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
                     note "Error: cancelled";
                     exit 1;
                 }
-                ($code, %data) = rotate-post($public-key, $secret-key, $otp, $challenge);
+                ($code, $retry-after, $resp-body, %data) = rotate-post($public-key, $secret-key, $otp, $challenge);
             } else {
                 $dir.mkdir(0o700);
                 $dir.chmod(0o700);
@@ -2461,6 +2490,10 @@ sub cmd-key-rotate(@args, Int :$account-index = -1) {
         if $code == 401 {
             note "Error: authentication failed";
             exit 3;
+        }
+        if is-payment-rate($code, $resp-body) {
+            note "{$RED}Error: {describe-http-error($code, $resp-body, $retry-after)}{$RESET}";
+            exit 4;
         }
         note "Error: {%data<message> // %data<error> // "HTTP $code"}";
         exit 4;

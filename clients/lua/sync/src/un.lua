@@ -1621,7 +1621,7 @@ local function rewrite_accounts_csv(path, public_key, new_secret)
 end
 
 -- POST /keys/self/rotate-secret with body {}, optionally with sudo headers.
--- Returns status code, decoded body table.
+-- Returns status code, decoded body table, raw body text, response headers.
 local function rotate_post(pk, sk, otp, challenge)
     local endpoint = "/keys/self/rotate-secret"
     local body = "{}"
@@ -1638,17 +1638,34 @@ local function rotate_post(pk, sk, otp, challenge)
         headers["X-Sudo-Challenge"] = challenge or ""
     end
     local resp_body = {}
-    local _, status = transport_request({
+    local _, status, resp_headers = transport_request({
         url = Un.API_BASE .. endpoint,
         method = "POST",
         headers = headers,
         source = ltn12.source.string(body),
         sink = ltn12.sink.table(resp_body)
     })
+    local text = table.concat(resp_body)
     local data = {}
-    local ok, decoded = pcall(json.decode, table.concat(resp_body))
+    local ok, decoded = pcall(json.decode, text)
     if ok and type(decoded) == "table" then data = decoded end
-    return tonumber(status) or 0, data
+    return tonumber(status) or 0, data, text, resp_headers
+end
+
+-- HTTP 402, 429, or a 403 whose body says credit is required (error/code in
+-- credit_required, out_of_credit, payment_required, insufficient_credit, or a
+-- buy_credit_url / fund.card_url / topup_url).
+local CREDIT_REQUIRED_ERRORS = {
+    credit_required = true, out_of_credit = true,
+    payment_required = true, insufficient_credit = true,
+}
+local function is_payment_rate(status, data)
+    if status == 402 or status == 429 then return true end
+    if status ~= 403 or type(data) ~= "table" then return false end
+    local function nonempty(v) return type(v) == "string" and v ~= "" end
+    if CREDIT_REQUIRED_ERRORS[data.error] or CREDIT_REQUIRED_ERRORS[data.code] then return true end
+    if nonempty(data.buy_credit_url) or nonempty(data.topup_url) then return true end
+    return type(data.fund) == "table" and nonempty(data.fund.card_url)
 end
 
 -- key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -1660,7 +1677,7 @@ local function cli_key_rotate(otp_arg)
     end
     local dir = os.getenv("HOME") .. "/.unsandbox"
     local challenge_file = dir .. "/rotate-" .. Un.sha256_hex(pk):sub(1, 16) .. ".challenge"
-    local status, data
+    local status, data, text, resp_headers
 
     if otp_arg then
         local f = io.open(challenge_file, "r")
@@ -1670,10 +1687,14 @@ local function cli_key_rotate(otp_arg)
         end
         local challenge = (f:read("*a") or ""):match("^%s*(.-)%s*$")
         f:close()
-        status, data = rotate_post(pk, sk, otp_arg:match("^%s*(.-)%s*$"), challenge)
-        os.remove(challenge_file)
+        status, data, text, resp_headers = rotate_post(pk, sk, otp_arg:match("^%s*(.-)%s*$"), challenge)
+        -- Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so a
+        -- mistyped code or a rate limit can be retried.
+        if (status >= 200 and status < 300) or status == 404 or status == 410 then
+            os.remove(challenge_file)
+        end
     else
-        status, data = rotate_post(pk, sk)
+        status, data, text, resp_headers = rotate_post(pk, sk)
         if status == 428 then
             local challenge = tostring(data.challenge_id or "")
             if stdin_is_tty() then
@@ -1685,7 +1706,7 @@ local function cli_key_rotate(otp_arg)
                     io.stderr:write("Error: cancelled\n")
                     os.exit(1)
                 end
-                status, data = rotate_post(pk, sk, otp, challenge)
+                status, data, text, resp_headers = rotate_post(pk, sk, otp, challenge)
             else
                 os.execute("mkdir -p -m 700 " .. shell_quote(dir))
                 write_private_file(challenge_file, challenge)
@@ -1703,6 +1724,10 @@ local function cli_key_rotate(otp_arg)
         if status == 401 then
             io.stderr:write("Error: authentication failed\n")
             os.exit(3)
+        end
+        if is_payment_rate(status, data) then
+            io.stderr:write(RED .. "Error: " .. Un.describe_http_error(status, text, resp_headers) .. RESET .. "\n")
+            os.exit(4)
         end
         io.stderr:write("Error: " .. tostring(data.message or data.error or ("HTTP " .. tostring(status))) .. "\n")
         os.exit(4)

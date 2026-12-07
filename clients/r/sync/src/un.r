@@ -137,6 +137,20 @@ format_http_error <- function(status, response_text, response = NULL) {
     lines
 }
 
+# TRUE for HTTP 402, 429, or a 403 whose body says credit is required (error
+# credit_required / out_of_credit / payment_required / insufficient_credit, or
+# a buy_credit_url / fund.card_url / topup_url).
+is_payment_rate <- function(status, response_text) {
+    if (status %in% c(402L, 429L)) return(TRUE)
+    if (status != 403L) return(FALSE)
+    data <- tryCatch(fromJSON(response_text, simplifyVector = FALSE), error = function(e) list())
+    if (!is.list(data)) return(FALSE)
+    nz <- function(v) !is.null(v) && !is.list(v) && length(v) == 1 && !is.na(v) && nzchar(as.character(v))
+    if (nz(data$error) && as.character(data$error) %in%
+        c("credit_required", "out_of_credit", "payment_required", "insufficient_credit")) return(TRUE)
+    nz(data$buy_credit_url) || (is.list(data$fund) && nz(data$fund$card_url)) || nz(data$topup_url)
+}
+
 # Print a 402 / 403 / 429 error and exit; no-op for any other status.
 stop_on_http_error <- function(status, response_text, response = NULL, exit_status = 1) {
     lines <- format_http_error(status, response_text, response)
@@ -1816,7 +1830,7 @@ validate_keys <- function(public_key = NULL, secret_key = NULL) {
 #' @export
 health_check <- function() {
     tryCatch({
-        response <- GET(paste0(API_BASE, "/health"), NO_REDIRECT)
+        response <- GET(paste0(API_BASE, "/health"), NO_REDIRECT, timeout(10))
         return(status_code(response) == 200)
     }, error = function(e) {
         return(FALSE)
@@ -2450,9 +2464,9 @@ rotate_secret_request <- function(public_key, secret_key, otp = NULL, challenge 
         text <- content(response, "text", encoding = "UTF-8")
         data <- tryCatch(fromJSON(text), error = function(e) list())
         if (!is.list(data)) data <- list()
-        list(status = status_code(response), data = data)
+        list(status = status_code(response), data = data, text = text, response = response)
     }, error = function(e) {
-        list(status = 0, data = list(error = conditionMessage(e)))
+        list(status = 0, data = list(error = conditionMessage(e)), text = "", response = NULL)
     })
 }
 
@@ -2477,7 +2491,11 @@ cmd_key_rotate <- function(args) {
         }
         challenge <- trimws(paste(readLines(challenge_file, warn = FALSE), collapse = ""))
         resp <- rotate_secret_request(public_key, secret_key, trimws(args$otp), challenge)
-        unlink(challenge_file)
+        # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so a
+        # mistyped code or a rate limit can be retried.
+        if ((resp$status >= 200 && resp$status < 300) || resp$status %in% c(404L, 410L)) {
+            unlink(challenge_file)
+        }
     } else {
         resp <- rotate_secret_request(public_key, secret_key)
         if (resp$status == 428) {
@@ -2494,14 +2512,26 @@ cmd_key_rotate <- function(args) {
                 }
                 resp <- rotate_secret_request(public_key, secret_key, otp, challenge)
             } else {
+                # umask 077 for the whole write (restored on exit), temp file in
+                # our same directory, chmod 0600, then rename into place: the
+                # challenge is never world-readable, even briefly.
                 old_umask <- Sys.umask("077")
+                on.exit(Sys.umask(old_umask), add = TRUE)
                 dir.create(unsandbox_dir, showWarnings = FALSE, recursive = TRUE, mode = "0700")
                 Sys.chmod(unsandbox_dir, "700", use_umask = FALSE)
-                con <- file(challenge_file, open = "wb")
-                writeChar(challenge, con, eos = NULL, useBytes = TRUE)
-                close(con)
-                Sys.umask(old_umask)
-                Sys.chmod(challenge_file, "600", use_umask = FALSE)
+                tmp <- file.path(unsandbox_dir, paste0(".", basename(challenge_file), ".", Sys.getpid(), ".tmp"))
+                ok <- tryCatch({
+                    con <- file(tmp, open = "wb")
+                    writeChar(challenge, con, eos = NULL, useBytes = TRUE)
+                    close(con)
+                    Sys.chmod(tmp, mode = "0600", use_umask = FALSE)
+                    file.rename(tmp, challenge_file)
+                }, error = function(e) FALSE)
+                if (!isTRUE(ok)) {
+                    unlink(tmp)
+                    cat(sprintf("%sError: could not save rotation challenge to %s%s\n", RED, challenge_file, RESET), file = stderr())
+                    quit(status = 1)
+                }
                 cat("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n")
                 return(invisible())
             }
@@ -2517,6 +2547,9 @@ cmd_key_rotate <- function(args) {
         if (resp$status == 401) {
             cat(sprintf("%sError: authentication failed%s\n", RED, RESET), file = stderr())
             quit(status = 3)
+        }
+        if (is_payment_rate(resp$status, resp$text)) {
+            stop_on_http_error(resp$status, resp$text, resp$response, exit_status = 4)
         }
         msg <- if (!is.null(resp$data$message)) resp$data$message else if (!is.null(err)) err else paste("HTTP", resp$status)
         cat(sprintf("%sError: %s%s\n", RED, msg, RESET), file = stderr())

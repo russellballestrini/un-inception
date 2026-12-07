@@ -234,6 +234,22 @@ sub _retry_after {
     return '';
 }
 
+# True for HTTP 402, 429, or a 403 whose body says credit is required (error
+# credit_required / out_of_credit / payment_required / insufficient_credit, or
+# a buy_credit_url / fund.card_url / topup_url).
+sub is_payment_rate {
+    my ($code, $data) = @_;
+    return 1 if $code == 402 || $code == 429;
+    return 0 unless $code == 403 && ref($data) eq 'HASH';
+    my $err = $data->{error};
+    return 1 if defined $err && !ref($err)
+        && $err =~ /^(?:credit_required|out_of_credit|payment_required|insufficient_credit)$/;
+    for my $url ($data->{buy_credit_url}, (ref($data->{fund}) eq 'HASH' ? $data->{fund}{card_url} : undef), $data->{topup_url}) {
+        return 1 if defined $url && !ref($url) && $url ne '';
+    }
+    return 0;
+}
+
 # CLI only: a 402 / 403 / 429 is final, so print the details and stop.
 sub _cli_http_exit {
     my ($res) = @_;
@@ -1056,7 +1072,7 @@ sub rewrite_accounts_csv {
 }
 
 # POST /keys/self/rotate-secret, body {}, signed; optional sudo OTP headers.
-# Returns (status_code, decoded_json_hashref).
+# Returns (status_code, decoded_json_hashref, HTTP::Response).
 sub rotate_secret_request {
     my ($otp, $challenge, %opts) = @_;
     my ($pk, $sk) = get_credentials(%opts);
@@ -1076,7 +1092,7 @@ sub rotate_secret_request {
     $req->content($body);
     my $res = $ua->request($req);
     my $data = eval { decode_json($res->content) };
-    return ($res->code, ref($data) eq 'HASH' ? $data : {});
+    return ($res->code, ref($data) eq 'HASH' ? $data : {}, $res);
 }
 
 sub health_check {
@@ -1657,7 +1673,7 @@ sub cmd_key_rotate {
     }
     my $dir = "$ENV{HOME}/.unsandbox";
     my $challenge_file = "$dir/rotate-" . substr(Digest::SHA::sha256_hex($pk), 0, 16) . ".challenge";
-    my ($code, $data);
+    my ($code, $data, $res);
 
     if (defined $options->{otp}) {
         open my $fh, '<', $challenge_file or do {
@@ -1668,10 +1684,12 @@ sub cmd_key_rotate {
         close $fh;
         $challenge =~ s/^\s+|\s+$//g;
         (my $otp = $options->{otp}) =~ s/^\s+|\s+$//g;
-        ($code, $data) = Un::rotate_secret_request($otp, $challenge);
-        unlink $challenge_file;
+        ($code, $data, $res) = Un::rotate_secret_request($otp, $challenge);
+        # Spent on success, gone on 404/410; kept on 400/401/403/429/5xx (and
+        # LWP's internal 500 on transport failure) so a retry is possible.
+        unlink $challenge_file if ($code >= 200 && $code < 300) || $code == 404 || $code == 410;
     } else {
-        ($code, $data) = Un::rotate_secret_request();
+        ($code, $data, $res) = Un::rotate_secret_request();
         if ($code == 428) {
             my $challenge = $data->{challenge_id} // '';
             if (-t STDIN) {
@@ -1684,20 +1702,26 @@ sub cmd_key_rotate {
                     print STDERR "${RED}Error: cancelled${RESET}\n";
                     exit 1;
                 }
-                ($code, $data) = Un::rotate_secret_request($otp, $challenge);
+                ($code, $data, $res) = Un::rotate_secret_request($otp, $challenge);
             } else {
                 unless (-d $dir) { my $old = umask(077); make_path($dir); umask($old); }
                 chmod 0700, $dir;
+                # umask 077 for the whole write, temp file in our same
+                # directory, chmod 0600, then rename into place: the challenge
+                # is never world-readable, even briefly.
+                my $tmp = "$dir/." . basename($challenge_file) . ".$$.tmp";
                 my $old = umask(077);
-                open my $fh, '>', $challenge_file or do {
-                    umask($old);
+                my $ok = open(my $fh, '>', $tmp);
+                if ($ok) {
+                    $ok = (print $fh $challenge) && close($fh);
+                    $ok = chmod(0600, $tmp) && rename($tmp, $challenge_file) if $ok;
+                }
+                umask($old);
+                unless ($ok) {
+                    unlink $tmp;
                     print STDERR "${RED}Error: cannot write $challenge_file${RESET}\n";
                     exit 1;
-                };
-                umask($old);
-                print $fh $challenge;
-                close $fh;
-                chmod 0600, $challenge_file;
+                }
                 print "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n";
                 return;
             }
@@ -1712,6 +1736,10 @@ sub cmd_key_rotate {
         if ($code == 401) {
             print STDERR "${RED}Error: authentication failed${RESET}\n";
             exit 3;
+        }
+        if ($res && Un::is_payment_rate($code, $data)) {
+            print STDERR "${RED}Error: " . Un::describe_http_error($res) . "${RESET}\n";
+            exit 4;
         }
         print STDERR "${RED}Error: " . ($data->{message} || $data->{error} || "HTTP $code") . "${RESET}\n";
         exit 4;

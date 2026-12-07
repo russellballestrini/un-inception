@@ -277,8 +277,9 @@ rotate_key(Args) :-
 % bash prelude defining hmac KEY MSG -> hex HMAC-SHA256 (RFC 2104), built from
 % plain SHA-256 over stdin with bash builtins: our secret never reaches an argv
 % (openssl -hmac would put it there) and never touches a file.
-% It also wraps curl: on HTTP 402 / 429 our API message, the top-up link
-% (buy_credit_url / fund.card_url / topup_url) and Retry-After / retry_after_s
+% It also wraps curl: on HTTP 402 / credit-403 / 429 our API message, the top-up link
+% (buy_credit_url / fund.card_url / topup_url) and Retry-After / retry_after_s /
+% retry_after
 % go to stderr and the script exits 1 (USR1 to the script shell, so
 % $(curl ...) and pipelines fail too). Never -L: no redirect replays.
 hmac_prelude(Prelude) :-
@@ -293,13 +294,16 @@ hmac_prelude(Prelude) :-
     '  for ((i=0;i<64;i+=2)); do x="$x\\\\x${ih:i:2}"; done',
     '  { printf "$op"; printf "$x"; } | $S | cut -c1-64; }',
     'trap \'exit 1\' USR1',
-    'curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl --max-time "${UN_CURL_TIMEOUT:-120}" -D "$h" "$@" >"$b"; rc=$?;',
-    '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); if [ "$st" != 402 ] && [ "$st" != 429 ]; then cat "$b"; rm -f "$h" "$b"; return $rc; fi; f=$b;',
-    '  for a in "$@"; do [ "$p" = -o ] && f=$a; p=$a; done; msg=$(jq -r \'.message // .error // empty\' "$f" 2>/dev/null);',
-    '  url=$(jq -r \'.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty\' "$f" 2>/dev/null);',
-    '  ra=$(awk \'{sub(/\\r$/,"")} tolower($1)=="retry-after:"{v=$2} END{print v}\' "$h");',
-    '  case $ra in \'\'|*[!0-9]*) ra=$(jq -r \'.retry_after_s | numbers | ceil\' "$f" 2>/dev/null);; esac; echo "Error: ${msg:-HTTP $st}" >&2;',
-    '  [ -n "$url" ] && echo "Top up credit: $url" >&2; [ "$st" = 429 ] && [ -n "$ra" ] && echo "Retry after ${ra}s" >&2; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
+    'un_is_limit() { [ "$1" = 402 ] || [ "$1" = 429 ] || { [ "$1" = 403 ] && jq -e \'(.error as $e | ["credit_required","out_of_credit","payment_required","insufficient_credit"] | index([$e])) or ((.buy_credit_url // (.fund | objects | .card_url) // .topup_url // "") | tostring | length > 0)\' "$2" >/dev/null 2>&1; }; }',
+    'un_limit_msg() { local msg url ra; msg=$(jq -r \'.message // .error // empty\' "$2" 2>/dev/null);',
+    '  url=$(jq -r \'.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty\' "$2" 2>/dev/null);',
+    '  ra=$(awk \'{sub(/\\r$/,"")} tolower($1)=="retry-after:"{v=$2} END{print v}\' "$3");',
+    '  case $ra in \'\'|*[!0-9]*) ra=$(jq -r \'.retry_after_s // .retry_after | numbers | ceil\' "$2" 2>/dev/null);; esac; echo "Error: ${msg:-HTTP $1}" >&2;',
+    '  [ -n "$url" ] && echo "Top up credit: $url" >&2; [ "$1" = 429 ] && [ -n "$ra" ] && echo "Retry after ${ra}s" >&2; return 0; }',
+    'curl() { local h b f a p= rc st; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -D "$h" "$@" >"$b"; rc=$?;',
+    '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); f=$b; for a in "$@"; do [ "$p" = -o ] && f=$a; p=$a; done;',
+    '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
+    '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
     ], '\n', Prelude).
 
 % Run a request command under bash with our hmac helper. Our secret reaches
@@ -321,16 +325,16 @@ rotate_script(Script) :-
     'A=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ "${A%/}" != "$A" ]; do A=${A%/}; done',
     'P=/keys/self/rotate-secret; D="$HOME/.unsandbox"',
     'CF="$D/rotate-$(printf %s "$UN_PK" | $S | cut -c1-16).challenge"',
-    'RB=$(mktemp) || exit 1; trap \'rm -f "$RB"\' EXIT',
+    'RB=$(mktemp) || exit 1; RH=$(mktemp) || { rm -f "$RB"; exit 1; }; trap \'rm -f "$RB" "$RH"\' EXIT',
     'post() { local ts sig; ts=$(date +%s); sig=$(hmac "$UN_SK" "$ts:POST:$P:{}")',
     '  { printf \'url = "%s"\\nrequest = "POST"\\n\' "$A$P"',
     '    printf \'header = "Content-Type: application/json"\\nheader = "Authorization: Bearer %s"\\n\' "$UN_PK"',
     '    printf \'header = "X-Timestamp: %s"\\nheader = "X-Signature: %s"\\n\' "$ts" "$sig"',
     '    if [ -n "$1" ]; then printf \'header = "X-Sudo-OTP: %s"\\nheader = "X-Sudo-Challenge: %s"\\n\' "$1" "$2"; fi',
-    '    printf \'data = "{}"\\n\'; } | curl -s -K - -o "$RB" -w \'%{http_code}\'; }',
+    '    printf \'data = "{}"\\n\'; } | command curl -s --connect-timeout 30 --max-time 120 -D "$RH" -K - -o "$RB" -w \'%{http_code}\'; }',
     'if [ -n "${UN_OTP:-}" ]; then',
     '  CH=$(cat "$CF" 2>/dev/null) || { echo "Error: no rotation in progress; run: un key --rotate" >&2; exit 2; }',
-    '  CODE=$(post "$UN_OTP" "$CH"); rm -f "$CF"',
+    '  CODE=$(post "$UN_OTP" "$CH"); case $CODE in 2??|404|410) rm -f "$CF";; esac',
     'else',
     '  CODE=$(post)',
     '  if [ "$CODE" = 428 ]; then CH=$(jq -r \'.challenge_id // empty\' "$RB")',
@@ -340,6 +344,7 @@ rotate_script(Script) :-
     '      echo "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"; exit 0; fi; fi',
     'fi',
     'if [ "$CODE" != 200 ]; then',
+    '  if un_is_limit "$CODE" "$RB"; then un_limit_msg "$CODE" "$RB" "$RH"; exit 4; fi',
     '  if [ "$CODE" = 403 ] && [ "$(jq -r \'.error // empty\' "$RB" 2>/dev/null)" = email_required ]; then',
     '    echo "Error: this key has no email; add one or use POST /keys/recover" >&2; exit 3; fi',
     '  [ "$CODE" = 401 ] && { echo "Error: authentication failed" >&2; exit 3; }',

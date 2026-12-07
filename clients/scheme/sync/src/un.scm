@@ -178,9 +178,28 @@
              (loop (cdr lines) status (string-trim-both (substring line 12))))
             (else (loop (cdr lines) status retry)))))))
 
+(define credit-required-errors
+  '("credit_required" "out_of_credit" "payment_required" "insufficient_credit"))
+
+(define (payment-rate? status body)
+  "HTTP 402, 429, or a 403 whose body says credit is required (an error in
+   credit-required-errors, or a buy_credit_url / fund.card_url / topup_url)."
+  (cond
+    ((memv status '(402 429)) #t)
+    ((not (eqv? status 403)) #f)
+    (else
+     (let* ((json (catch #t (lambda () (json-parse (or body ""))) (lambda args #f)))
+            (nonempty? (lambda (v) (and (string? v) (> (string-length v) 0)))))
+       (and json
+            (or (and (member (json-get json "error") credit-required-errors) #t)
+                (nonempty? (json-get json "buy_credit_url"))
+                (nonempty? (json-get (json-get json "fund") "card_url"))
+                (nonempty? (json-get json "topup_url"))))))))
+
 (define (check-api-http-error status retry-header body)
-  "Throw 'unsandbox-api-error on HTTP 402 / 429 instead of treating the body as success."
-  (when (memv status '(402 429))
+  "Throw 'unsandbox-api-error on HTTP 402 / credit-403 / 429 instead of treating
+   the body as success."
+  (when (payment-rate? status body)
     (let* ((json (json-parse (or body "")))
            (nonempty (lambda (v) (and (string? v) (> (string-length v) 0) v)))
            (msg (or (nonempty (json-get json "message"))
@@ -189,7 +208,8 @@
            (url (or (nonempty (json-get json "buy_credit_url"))
                     (nonempty (json-get (json-get json "fund") "card_url"))
                     (nonempty (json-get json "topup_url"))))
-           (ra-s (json-get json "retry_after_s"))
+           (ra-s (let ((a (json-get json "retry_after_s")))
+                   (if (real? a) a (json-get json "retry_after"))))
            (retry (and (= status 429)
                        (or (and retry-header
                                 (> (string-length retry-header) 0)
@@ -209,7 +229,7 @@
    Response headers land in a private temp file so 402/429 can be detected;
    CLEANUP files are removed before an unsandbox-api-error is thrown."
   (let* ((hdr-file (make-private-temp-path "hdr"))
-         (port (open-input-pipe (string-append cmd " --max-time 120 -D " (sh-quote hdr-file))))
+         (port (open-input-pipe (string-append cmd " --connect-timeout 30 --max-time 120 -D " (sh-quote hdr-file))))
          (output (let loop ((lines '()))
                    (let ((line (read-line port)))
                      (if (eof-object? line)
@@ -218,7 +238,7 @@
     (close-pipe port)
     (let ((hdr (parse-curl-headers (catch #t (lambda () (read-file hdr-file)) (lambda args "")))))
       (catch #t (lambda () (delete-file hdr-file)) (lambda args #f))
-      (when (memv (car hdr) '(402 429))
+      (when (payment-rate? (car hdr) output)
         (for-each (lambda (f) (catch #t (lambda () (delete-file f)) (lambda args #f))) cleanup))
       (check-api-http-error (car hdr) (cdr hdr) output)
       output)))
@@ -743,7 +763,7 @@
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))
-           (port (open-pipe* OPEN_READ "curl" "-s" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
+           (port (open-pipe* OPEN_READ "curl" "-s" "--connect-timeout" "30" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
                              (string-append api-base path)
                              "-H" (string-append "@" hdr-file)))
            (output (read-file-port port)))
@@ -1594,7 +1614,9 @@
               (loop (cons c chars))))))))
 
 (define (rotate-post public-key secret-key otp challenge)
-  "POST /keys/self/rotate-secret with body {}. Returns (body . http-code)."
+  "POST /keys/self/rotate-secret with body {}. Returns (body http-code retry-after);
+   402 / credit-403 / 429 are reported by key-rotate-cmd so our OTP challenge
+   file is handled first."
   (let* ((path "/keys/self/rotate-secret")
          (body "{}")
          (timestamp (number->string (current-time)))
@@ -1611,7 +1633,7 @@
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))
-           (port (open-pipe* OPEN_READ "curl" "-s" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
+           (port (open-pipe* OPEN_READ "curl" "-s" "--connect-timeout" "30" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
                              (string-append api-base path)
                              "-H" (string-append "@" hdr-file)
                              "--data-binary" body))
@@ -1620,8 +1642,7 @@
       (delete-file hdr-file)
       (let ((retry (take-resp-retry-after resp-hdr-file))
             (result (parse-http-response-with-code output)))
-        (check-api-http-error (cdr result) retry (car result))
-        result))))
+        (list (car result) (cdr result) retry)))))
 
 (define (read-file-port port)
   (let loop ((chars '()))
@@ -1637,7 +1658,12 @@
          (unsandbox-dir (string-append (or (getenv "HOME") ".") "/.unsandbox"))
          (challenge-file (string-append unsandbox-dir "/rotate-"
                                         (sha256-hex-prefix public-key 16) ".challenge")))
-    (define (fail body code)
+    (define (fail body code retry)
+      (catch 'unsandbox-api-error
+        (lambda () (check-api-http-error code retry body))
+        (lambda (key status msg url retry-after)
+          (print-api-error status msg url retry-after)
+          (exit 4)))
       (let ((err (json-string-field body "error"))
             (msg (json-string-field body "message")))
         (cond
@@ -1660,11 +1686,16 @@
                  (unless challenge
                    (display "Error: no rotation in progress; run: un key --rotate\n" (current-error-port))
                    (exit 2))
-                 (let ((r (rotate-post public-key secret-key (string-trim-both otp-arg) challenge)))
-                   (when (file-exists? challenge-file) (delete-file challenge-file))
+                 (let* ((r (rotate-post public-key secret-key (string-trim-both otp-arg) challenge))
+                        (status (cadr r)))
+                   ;; Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
+                   ;; so a mistyped code or a rate limit can be retried.
+                   (when (and (or (and (>= status 200) (< status 300)) (= status 404) (= status 410))
+                              (file-exists? challenge-file))
+                     (delete-file challenge-file))
                    r))
                (let ((r (rotate-post public-key secret-key #f #f)))
-                 (if (= (cdr r) 428)
+                 (if (= (cadr r) 428)
                      (let ((challenge (or (json-string-field (car r) "challenge_id") "")))
                        (if (isatty? (current-input-port))
                            (begin
@@ -1685,8 +1716,8 @@
                              (display "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n")
                              (exit 0))))
                      r)))))
-      (unless (= (cdr resp) 200)
-        (fail (car resp) (cdr resp)))
+      (unless (= (cadr resp) 200)
+        (fail (car resp) (cadr resp) (caddr resp)))
       (let ((new-secret (json-string-field (car resp) "secret"))
             (csv-path (credentials-csv-path)))
         (unless new-secret
