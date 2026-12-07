@@ -39,12 +39,16 @@ API_BASE="https://api.unsandbox.com"
 
 mkdir -p "$RESULTS_DIR"
 
-get_auth_header() {
-    if [ -n "$UNSANDBOX_PUBLIC_KEY" ]; then
-        echo "Authorization: Bearer $UNSANDBOX_PUBLIC_KEY"
-    else
-        echo "Authorization: Bearer none"
-    fi
+# GET $API_BASE$1 with the bearer header fed through `curl -K -` (stdin) so
+# the key never appears on curl's argv (ps, /proc/*/cmdline, audit logs).
+# CR/LF (header injection) and '"' / '\' (curl config quoting) are stripped.
+# Bounded timeouts so a stalled /cluster or /pools can never wedge the loop.
+api_get() {
+    local key
+    key=$(printf '%s' "${UNSANDBOX_PUBLIC_KEY:-none}" | tr -d '\r\n"\\')
+    [ -n "$key" ] || key="none"
+    printf 'header = "Authorization: Bearer %s"\n' "$key" |
+        curl -s --connect-timeout 10 --max-time 30 -K - "$API_BASE$1" 2>/dev/null
 }
 
 # Background collector loop
@@ -60,7 +64,7 @@ collector_loop() {
 
         # Get cluster metrics
         start_ns=$(date +%s%N)
-        cluster=$(curl -s "$API_BASE/cluster" -H "$(get_auth_header)" 2>/dev/null || echo "{}")
+        cluster=$(api_get /cluster || echo "{}")
         end_ns=$(date +%s%N)
         latency_ms=$(( (end_ns - start_ns) / 1000000 ))
 
@@ -85,7 +89,7 @@ collector_loop() {
         echo "$ts,$load1,$load5,$load15,$mem_used,$mem_avail,$mem_pct,$available,$allocated,$spawning,$latency_ms,$http_code" >> "$RAW_FILE"
 
         # Get per-pool metrics
-        pools=$(curl -s "$API_BASE/pools" -H "$(get_auth_header)" 2>/dev/null || echo "{}")
+        pools=$(api_get /pools || echo "{}")
         if [ -n "$pools" ] && [ "$pools" != "{}" ]; then
             echo "$pools" | jq -r --arg ts "$ts" '.pools[] | "\($ts),\(.id),\(.load_avg.load1),\(.load_avg.load5),\(.load_avg.load15),\(.available),\(.total),\(.status)"' >> "$POOLS_FILE" 2>/dev/null || true
         fi
@@ -101,7 +105,7 @@ generate_report() {
     fi
 
     # Get pools data for the report
-    pools=$(curl -s "$API_BASE/pools" -H "$(get_auth_header)" 2>/dev/null || echo "{}")
+    pools=$(api_get /pools || echo "{}")
     POOLS_FILE="$RESULTS_DIR/raw-pools.csv"
 
     # Parse raw samples and generate stats
@@ -290,7 +294,7 @@ case "$ACTION" in
 
     snapshot)
         # One-shot snapshot of current state
-        curl -s "$API_BASE/cluster" -H "$(get_auth_header)" | jq '{
+        api_get /cluster | jq '{
             load_avg,
             memory: {used_gb: .memory.used_gb, available_gb: .memory.available_gb, used_percent: .memory.used_percent},
             containers: {available, allocated, spawning},

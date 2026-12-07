@@ -68,6 +68,12 @@ skip-tests:
 EOF
     echo "No SDK changes - created skip pipeline"
     cat test-matrix.yml
+    # Forgejo / GitHub Actions: always emit a valid JSON matrix so
+    # fromJson(needs.generate-matrix.outputs.matrix) never sees empty output.
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        echo "matrix=[]" >> "$GITHUB_OUTPUT"
+        echo "Emitted empty matrix output for Actions runner: []"
+    fi
     exit 0
 else
     LANGS="$CHANGED_LANGS"

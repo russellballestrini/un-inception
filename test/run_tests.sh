@@ -89,22 +89,75 @@ declare -a TIMINGS
 declare -a LANGUAGES
 declare -a STATUSES
 
+# Map a fib.* file to its canonical API language name (matches
+# scripts/detect-changes.sh LANG_MAP) so all 44 languages display uniformly
+# in output and timing_chart.dot. fib.deno.ts / fib.dotnet.cs are matched by
+# full name first: they would otherwise collapse into typescript / csharp.
+canonical_lang() {
+    case "$1" in
+        fib.deno.ts)   echo "deno"; return ;;
+        fib.dotnet.cs) echo "dotnet"; return ;;
+    esac
+    case "${1##*.}" in
+        py)     echo "python" ;;
+        js)     echo "javascript" ;;
+        ts)     echo "typescript" ;;
+        go)     echo "go" ;;
+        rb)     echo "ruby" ;;
+        php)    echo "php" ;;
+        pl)     echo "perl" ;;
+        lua)    echo "lua" ;;
+        sh)     echo "bash" ;;
+        rs)     echo "rust" ;;
+        java)   echo "java" ;;
+        cs)     echo "csharp" ;;
+        cpp)    echo "cpp" ;;
+        c)      echo "c" ;;
+        hs)     echo "haskell" ;;
+        kt)     echo "kotlin" ;;
+        ex)     echo "elixir" ;;
+        erl)    echo "erlang" ;;
+        cr)     echo "crystal" ;;
+        dart)   echo "dart" ;;
+        nim)    echo "nim" ;;
+        jl)     echo "julia" ;;
+        r)      echo "r" ;;
+        groovy) echo "groovy" ;;
+        clj)    echo "clojure" ;;
+        fs)     echo "fsharp" ;;
+        ml)     echo "ocaml" ;;
+        m)      echo "objc" ;;
+        d)      echo "d" ;;
+        v)      echo "v" ;;
+        zig)    echo "zig" ;;
+        f90)    echo "fortran" ;;
+        cob)    echo "cobol" ;;
+        scm)    echo "scheme" ;;
+        lisp)   echo "commonlisp" ;;
+        lsp)    echo "lumbda" ;;
+        tcl)    echo "tcl" ;;
+        awk)    echo "awk" ;;
+        pro)    echo "prolog" ;;
+        forth|fth) echo "forth" ;;
+        ps1)    echo "powershell" ;;
+        raku)   echo "raku" ;;
+        swift)  echo "swift" ;;
+        *)      echo "${1##*.}" ;;
+    esac
+}
+
 # Test all fib.* files
 for file in fib.*; do
     TOTAL=$((TOTAL + 1))
-    ext="${file##*.}"
+    ext=$(canonical_lang "$file")
 
     # fib.deno.ts / fib.dotnet.cs auto-detect as typescript / csharp; force the
     # real runtime under test by passing contents inline with -s (mirrors
     # scripts/test-sdk.sh QR dispatch).
     FORCE_LANG=""
     case "$file" in
-        fib.deno.ts)   FORCE_LANG="deno" ;;
-        fib.dotnet.cs) FORCE_LANG="dotnet" ;;
+        fib.deno.ts|fib.dotnet.cs) FORCE_LANG="$ext" ;;
     esac
-    if [ -n "$FORCE_LANG" ]; then
-        ext="$FORCE_LANG"
-    fi
 
     echo -n "Testing $file ($ext)... "
 

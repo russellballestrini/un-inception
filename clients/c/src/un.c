@@ -4518,8 +4518,11 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
 // PaaS Logs (fetch and stream production logs from portal)
 // ============================================================================
 
-// Log cursor: ~/.unsandbox/log_cursor stores last fetch time as Unix timestamp.
-// Used to fetch only new logs since last call (ops semaphore).
+// Log cursor: ~/.unsandbox/paas_log_cursor stores last fetch time as a Unix
+// timestamp. Used to fetch only new logs since last call (ops semaphore).
+// `paas logs --cursor-file PATH` overrides the location (both batch and
+// --follow mode); g_paas_cursor_file holds that override for the CLI.
+static const char *g_paas_cursor_file = NULL;
 
 static const char *get_log_cursor_path(void) {
     static char path[512];
@@ -4530,10 +4533,12 @@ static const char *get_log_cursor_path(void) {
     return path;
 }
 
-// Read cursor: returns seconds-ago string like "42s", or NULL if no cursor
-__attribute__((unused))
-static char *read_log_cursor(void) {
-    const char *path = get_log_cursor_path();
+// Read the cursor at custom_path (or the default ~/.unsandbox path when
+// custom_path is NULL/empty). Returns a seconds-ago string like "42s" in a
+// static buffer, or NULL if there is no usable cursor. A symlink at the
+// cursor path is refused (O_NOFOLLOW).
+char *un_read_log_cursor(const char *custom_path) {
+    const char *path = (custom_path && *custom_path) ? custom_path : get_log_cursor_path();
     if (!path) return NULL;
 
     FILE *f = fopen_read_nofollow(path);  // refuse a symlinked cursor file
@@ -4554,41 +4559,44 @@ static char *read_log_cursor(void) {
     return since_str;
 }
 
-// Write cursor: store current Unix timestamp
-static void write_log_cursor(void) {
-    const char *path = get_log_cursor_path();
-    if (!path) return;
-
-    // Ensure ~/.unsandbox/ exists
-    char dir[512];
-    const char *home = un_home_dir();
-    if (!home) return;
-    int dn = snprintf(dir, sizeof(dir), "%s/.unsandbox", home);
-    if (dn < 0 || (size_t)dn >= sizeof(dir)) return;
-    mkdir(dir, 0700);  // ignore error if exists
-
-    // Atomic, symlink-safe, private write: refuse a symlink at the target
-    // (lstat also catches dangling links), create a random 0600 temp file in
-    // the same directory with mkstemp (O_CREAT|O_EXCL), then rename() over.
-    struct stat lst;
-    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) return;
+// Store the current Unix timestamp at custom_path (or the default path when
+// custom_path is NULL/empty). Atomic, symlink-safe, private 0600 write via
+// write_file_atomic_safe(). ~/.unsandbox is created (0700) only for the
+// default path; a custom cursor file's parent directory is left untouched.
+// Returns 0 on success, -1 with errno set on failure (ELOOP for a symlink).
+int un_write_log_cursor(const char *custom_path) {
+    const char *path;
+    if (custom_path && *custom_path) {
+        path = custom_path;
+    } else {
+        path = get_log_cursor_path();
+        if (!path) { errno = ENOENT; return -1; }
+        char dir[512];
+        int dn = snprintf(dir, sizeof(dir), "%s", path);
+        if (dn < 0 || (size_t)dn >= sizeof(dir)) { errno = ENAMETOOLONG; return -1; }
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            mkdir(dir, 0700);  // ignore error if exists
+        }
+    }
 
     char content[32];
     int clen = snprintf(content, sizeof(content), "%ld\n", (long)time(NULL));
-    if (clen <= 0 || (size_t)clen >= sizeof(content)) return;
+    if (clen <= 0 || (size_t)clen >= sizeof(content)) { errno = EINVAL; return -1; }
+    return write_file_atomic_safe(path, content, (size_t)clen, 0600);
+}
 
-    char tmp[600];
-    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    mode_t old_umask = umask(077);
-    int fd = mkstemp(tmp);
-    umask(old_umask);
-    if (fd < 0) return;
-    int ok = (fchmod(fd, 0600) == 0);
-    if (ok) ok = (write(fd, content, (size_t)clen) == (ssize_t)clen);
-    if (ok) ok = (fsync(fd) == 0);
-    if (close(fd) != 0) ok = 0;
-    if (ok && rename(tmp, path) != 0) ok = 0;
-    if (!ok) unlink(tmp);
+__attribute__((unused))
+static char *read_log_cursor(void) {
+    return un_read_log_cursor(g_paas_cursor_file);
+}
+
+static void write_log_cursor(void) {
+    if (un_write_log_cursor(g_paas_cursor_file) != 0 && g_paas_cursor_file) {
+        fprintf(stderr, "Warning: could not write cursor file %s: %s\n",
+                g_paas_cursor_file, strerror(errno));
+    }
 }
 
 // Volatile flag for SIGINT handling during SSE streaming (forward declaration)
@@ -10373,6 +10381,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  %s paas logs -l warning                  # warnings and above\n", prog);
     fprintf(stderr, "  %s paas logs --follow                    # follow all logs in real-time\n", prog);
     fprintf(stderr, "  %s paas logs --follow -l warning         # follow warnings+ in real-time\n", prog);
+    fprintf(stderr, "  %s paas logs --cursor-file ./ops.cursor  # custom since-cursor file\n", prog);
     fprintf(stderr, "  %s key                             # check API key validity\n", prog);
     fprintf(stderr, "  %s key --free                      # get a free key, ready to run at once\n", prog);
     fprintf(stderr, "  %s key --free --email me@example.com  # free key tied to an email\n", prog);
@@ -15230,6 +15239,13 @@ jobs_cleanup:
                     do_stream = 1;
                 } else if (strcmp(argv[i], "--json") == 0) {
                     json_output = 1;
+                } else if (strcmp(argv[i], "--cursor-file") == 0 && i + 1 < argc) {
+                    i++;
+                    if (!argv[i][0]) {
+                        fprintf(stderr, "Error: --cursor-file requires a non-empty path\n");
+                        return 1;
+                    }
+                    g_paas_cursor_file = argv[i];
                 } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                     show_help = 1;
                 }
@@ -15251,6 +15267,8 @@ jobs_cleanup:
                 fprintf(stderr, "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit\n");
                 fprintf(stderr, "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)\n");
                 fprintf(stderr, "  --json             Output raw JSON response\n");
+                fprintf(stderr, "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor);\n");
+                fprintf(stderr, "                     read for --since when omitted, written (0600) on success\n");
                 fprintf(stderr, "  -p KEY             Public key\n");
                 fprintf(stderr, "  -k KEY             Secret key\n");
                 fprintf(stderr, "  -h                 Show this help\n");
@@ -15262,6 +15280,7 @@ jobs_cleanup:
                 fprintf(stderr, "  %s paas logs -l warning                  # warnings and above from all sources\n", argv[0]);
                 fprintf(stderr, "  %s paas logs --follow                    # follow all logs in real-time\n", argv[0]);
                 fprintf(stderr, "  %s paas logs --follow -l warning         # follow warnings+ in real-time\n", argv[0]);
+                fprintf(stderr, "  %s paas logs --cursor-file ./ops.cursor  # per-job cursor instead of ~/.unsandbox\n", argv[0]);
                 fprintf(stderr, "\nRequires a partner API key with log access enabled.\n");
                 return 0;
             }
