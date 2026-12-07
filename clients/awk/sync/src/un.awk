@@ -116,8 +116,19 @@ BEGIN {
     HTTP_ERR_CLEANUP = "cat > /dev/null; rm -rf " shq(HTTP_ERR_DIR)
     printf "" | HTTP_ERR_CLEANUP
     HTTP_ERR_FILE = HTTP_ERR_DIR "/err"
+    # Secret -H headers (Authorization, X-Timestamp, X-Signature, X-Sudo-*)
+    # never reach curl's argv (ps / /proc/PID/cmdline): un_curl moves them into
+    # "$_t/k", a 0600 curl -K config inside its private 0700 dir (control chars
+    # stripped, \ and " escaped), and rm -rf's the dir when curl returns.
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
-           "curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
+           ": > \"$_t/k\" || { rm -rf \"$_t\"; return 1; }; _p=; " \
+           "for _a do shift; if [ -n \"$_p\" ]; then _p=; case \"$_a\" in " \
+           "Authorization:*|X-Timestamp:*|X-Signature:*|X-Sudo-*|authorization:*|x-timestamp:*|x-signature:*|x-sudo-*) " \
+           "printf 'header = \"%s\"\\n' \"$(printf %s \"$_a\" | tr -d '\\000-\\037\\177' | sed 's/[\\\\\"]/\\\\&/g')\" >> \"$_t/k\";; " \
+           "*) set -- \"$@\" -H \"$_a\";; esac; continue; fi; " \
+           "case \"$_a\" in -H|--header) _p=1;; *) set -- \"$@\" \"$_a\";; esac; done; " \
+           "[ -z \"$_p\" ] || set -- \"$@\" -H; " \
+           "curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -K \"$_t/k\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
            "_e=; case \"$_c\" in 402|429) _e=1 ;; " \
            "403) grep -Eq '\"error\"[[:space:]]*:[[:space:]]*\"(credit_required|out_of_credit|payment_required|insufficient_credit)\"|\"(buy_credit_url|card_url|topup_url)\"' \"$_t/b\" && _e=1 ;; esac; " \
@@ -265,11 +276,11 @@ function body_rm(f    , dir) {
     system("rm -rf " shq(dir))
 }
 
-# One curl -K config line `header = "Name: value"`. CR / LF / NUL are dropped
+# One curl -K config line `header = "Name: value"`. Control chars are dropped
 # (no header or config-line injection) and \ and " are backslash-escaped for
 # curl's quoted-string syntax.
 function curl_cfg_header(name, value) {
-    gsub(/[\r\n\000]/, "", value)
+    gsub(/[\000-\037\177]/, "", value)
     gsub(/\\/, "\\\\&", value)
     gsub(/"/, "\\\\&", value)
     return "header = \"" name ": " value "\"\n"
@@ -456,13 +467,24 @@ function get_extension(filename) {
     return ""
 }
 
-function escape_json(s) {
+# JSON string escape: \ " \n \r \t \b \f, every other C0 control as \u00XX.
+function escape_json(s    , out, i, c, n) {
     gsub(/\\/, "\\\\", s)
     gsub(/"/, "\\\"", s)
     gsub(/\n/, "\\n", s)
     gsub(/\r/, "\\r", s)
     gsub(/\t/, "\\t", s)
-    return s
+    gsub(/\010/, "\\b", s)
+    gsub(/\f/, "\\f", s)
+    if (s !~ /[\001-\037]/) return s
+    if (!("a" in ORD)) for (i = 1; i < 128; i++) ORD[sprintf("%c", i)] = i
+    out = ""; n = length(s)
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c ~ /[\001-\037]/) out = out sprintf("\\u%04x", ORD[c])
+        else out = out c
+    }
+    return out
 }
 
 # Target OS: lowercase linux or freebsd, "" for anything else
@@ -1083,10 +1105,11 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
         gsub(/\\\\/, "\\", stdout)
 
         if (dump_file != "") {
-            # Write to file
-            print stdout > dump_file
-            close(dump_file)
-            system("chmod 755 -- " shq(dump_file))
+            # Atomic private write (refuses symlinks, 0600 temp + rename)
+            if (!write_private_atomic(dump_file, stdout "\n")) {
+                print RED "Error: could not write " dump_file RESET > "/dev/stderr"
+                exit 1
+            }
             print "Bootstrap saved to " dump_file
         } else {
             # Print to stdout
@@ -1099,7 +1122,10 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
 }
 
 function read_and_base64(filepath    , cmd, b64) {
-    cmd = "base64 -w0 -- " shq(filepath) " 2>/dev/null || base64 -- " shq(filepath)
+    # Plain base64 wraps (GNU at 76 cols, others too): strip every CR/LF so a
+    # single getline sees our whole encoding, never just its first line.
+    cmd = "base64 -- " shq(filepath) " | tr -d '\\r\\n'"
+    b64 = ""
     cmd | getline b64
     close(cmd); http_check()
     return b64
@@ -1596,7 +1622,7 @@ function cmd_key_rotate(otp_given, otp    , dir, cf, chal, code, msg, new_secret
 function read_languages_cache(    cmd, line, cache_content, cache_timestamp, current_time) {
     # Check if cache file exists and is valid
     if (LANGUAGES_CACHE_FILE == "") return ""
-    cmd = "cat -- " shq(LANGUAGES_CACHE_FILE) " 2>/dev/null"
+    cmd = "[ ! -L " shq(LANGUAGES_CACHE_FILE) " ] && cat -- " shq(LANGUAGES_CACHE_FILE) " 2>/dev/null"
     cache_content = ""
     while ((cmd | getline line) > 0) {
         cache_content = cache_content line
@@ -1624,12 +1650,10 @@ function write_languages_cache(languages_array    , cmd, cache_json, current_tim
     # Ensure ~/.unsandbox directory exists
     if (LANGUAGES_CACHE_FILE == "") return
     if (unsandbox_home_dir() == "") return
-    system("umask 077 && mkdir -p -- " shq(unsandbox_home_dir()))
+    if (system("umask 077 && mkdir -p -- " shq(unsandbox_home_dir()) " && [ ! -L " shq(unsandbox_home_dir()) " ] && chmod 700 -- " shq(unsandbox_home_dir())) != 0) return
 
-    # Write cache file
-    cmd = "cat > " shq(LANGUAGES_CACHE_FILE)
-    print cache_json | cmd
-    close(cmd); http_check()
+    # Atomic private write (refuses symlinks, 0600 temp + rename)
+    write_private_atomic(LANGUAGES_CACHE_FILE, cache_json "\n")
 }
 
 function languages_list(json_output    , timestamp, sig_headers, signature, sig_input, sig_cmd, line, response, i, lang, cache_content, languages_array, content, first, m) {
@@ -2422,16 +2446,23 @@ function logs_row(src, ln) {
 }
 
 # Signed portal GET command line (public key + signature only; HMAC over the
-# path, "ts:GET:/logs/api:"). Writes the response head to hdr.
-function portal_get_cmd(path, query, hdr, extra    , ts, sig, sig_headers, url) {
+# path, "ts:GET:/logs/api:"). Writes the response head to hdr. Auth headers go
+# through a 0600 -K config (hdr ".k", inside the caller's private dir), never
+# curl's argv.
+function portal_get_cmd(path, query, hdr, extra    , ts, sig, cfg, kf, url) {
     get_api_keys()
-    ts = systime(); sig_headers = ""
+    ts = systime()
+    cfg = curl_cfg_header("Authorization", "Bearer " GLOBAL_PUBLIC_KEY)
     if (GLOBAL_SECRET_KEY != "") {
         sig = hmac_sign_stdin(GLOBAL_SECRET_KEY, ts ":GET:" path ":")
-        sig_headers = "-H " shq("X-Timestamp: " ts) " -H " shq("X-Signature: " sig) " "
+        cfg = cfg curl_cfg_header("X-Timestamp", ts) curl_cfg_header("X-Signature", sig)
     }
+    kf = hdr ".k"
+    system("umask 077 && rm -f " shq(kf) " && : > " shq(kf))
+    printf "%s", cfg > kf
+    close(kf)
     url = PORTAL_BASE path (query != "" ? "?" query : "")
-    return "curl -s " extra " -D " shq(hdr) " -X GET " shq(url) " -H " shq("Authorization: Bearer " GLOBAL_PUBLIC_KEY) " " sig_headers
+    return "curl -s " extra " -D " shq(hdr) " -X GET " shq(url) " -K " shq(kf)
 }
 
 function http_status(hdr    , line, code, a) {

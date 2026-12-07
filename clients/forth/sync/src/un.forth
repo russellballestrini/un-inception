@@ -819,7 +819,7 @@ variable sa-fid
     s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
     s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
-    s\"         OBJ=$(base64 -w0 -- \"$FILE\" | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
+    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
     s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
     s\"       else" r@ write-line throw
     s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
@@ -955,11 +955,12 @@ variable rot-len
     s\"   ih=$( { printf \"$ip\"; printf %s \"$2\"; } | $S | cut -c1-64)\n" rot+
     s\"   for ((i=0;i<64;i+=2)); do x=\"$x\\\\x${ih:i:2}\"; done\n" rot+
     s\"   { printf \"$op\"; printf \"$x\"; } | $S | cut -c1-64; }\n" rot+
+    s\" ce() { local v=$1; v=${v//[[:cntrl:]]/}; v=${v//\\\\/\\\\\\\\}; v=${v//\\\"/\\\\\\\"}; printf %s \"$v\"; }\n" rot+
+    s\" hc() { local v; for v in \"$@\"; do printf '\\''header = \"%s\"\\n'\\'' \"$(ce \"$v\")\"; done; }\n" rot+
     s\" post() { local ts sig; ts=$(date +%s); sig=$(hmac \"$UN_SK\" \"$ts:POST:$P:{}\")\n" rot+
-    s\"   { printf '\\''url = \"%s\"\\nrequest = \"POST\"\\n'\\'' \"$A$P\"\n" rot+
-    s\"     printf '\\''header = \"Content-Type: application/json\"\\nheader = \"Authorization: Bearer %s\"\\n'\\'' \"$UN_PK\"\n" rot+
-    s\"     printf '\\''header = \"X-Timestamp: %s\"\\nheader = \"X-Signature: %s\"\\n'\\'' \"$ts\" \"$sig\"\n" rot+
-    s\"     if [ -n \"$1\" ]; then printf '\\''header = \"X-Sudo-OTP: %s\"\\nheader = \"X-Sudo-Challenge: %s\"\\n'\\'' \"$1\" \"$2\"; fi\n" rot+
+    s\"   { printf '\\''url = \"%s\"\\nrequest = \"POST\"\\n'\\'' \"$(ce \"$A$P\")\"\n" rot+
+    s\"     hc \"Content-Type: application/json\" \"Authorization: Bearer $UN_PK\" \"X-Timestamp: $ts\" \"X-Signature: $sig\"\n" rot+
+    s\"     if [ -n \"$1\" ]; then hc \"X-Sudo-OTP: $1\" \"X-Sudo-Challenge: $2\"; fi\n" rot+
     s\"     printf '\\''data = \"{}\"\\n'\\''; } | curl -s -K - -o \"$RB\" -w '\\''%{http_code}'\\''; }\n" rot+
     s\" if [ -n \"${UN_OTP:-}\" ]; then\n" rot+
     s\"   { [ -n \"$CF\" ] && [ ! -L \"$CF\" ] && [ -f \"$CF\" ] && CH=$(cat \"$CF\" 2>/dev/null); } || { echo \"Error: no rotation in progress; run: un key --rotate\" >&2; exit 2; }\n" rot+
@@ -1048,7 +1049,7 @@ variable rot-len
     s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
     s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
-    s\"         OBJ=$(base64 -w0 -- \"$FILE\" | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
+    s\"         OBJ=$(base64 -- \"$FILE\" | tr -d '\\r\\n' | jq -cRs --arg f \"$BASENAME\" '{filename: $f, content: .}') || exit 1" r@ write-line throw
     s\"         INPUT_FILES=${INPUT_FILES:+$INPUT_FILES,}$OBJ" r@ write-line throw
     s\"       else" r@ write-line throw
     s\"         echo \"Error: File not found: $FILE\" >&2" r@ write-line throw
