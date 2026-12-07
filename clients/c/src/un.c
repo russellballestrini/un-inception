@@ -5751,6 +5751,17 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
     return 0;
 }
 
+// Sudo header values (X-Sudo-OTP / X-Sudo-Challenge) are spliced into an HTTP
+// header line: reject CR, LF and every other control byte (< 0x20, 0x7F) so a
+// typed OTP or a server-supplied challenge_id can never inject extra headers.
+static int sudo_header_value_ok(const char *v) {
+    if (!v) return 0;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+        if (*p < 0x20 || *p == 0x7F) return 0;
+    }
+    return 1;
+}
+
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 static int handle_sudo_challenge(const char *response_data,
                                   const UnsandboxCredentials *creds,
@@ -5760,6 +5771,20 @@ static int handle_sudo_challenge(const char *response_data,
     char *challenge_id = extract_json_string(response_data, "challenge_id");
 
     fprintf(stderr, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m\n");
+
+    if (challenge_id && !sudo_header_value_ok(challenge_id)) {
+        fprintf(stderr, "Error: Server returned an invalid challenge_id (control characters)\n");
+        free(challenge_id);
+        return 1;
+    }
+
+    // Never block on (or read an OTP from) a pipe / file / closed stdin.
+    if (!isatty(STDIN_FILENO)) {
+        fprintf(stderr, "Error: OTP required but stdin is not a terminal; re-run interactively\n");
+        if (challenge_id) free(challenge_id);
+        return 1;
+    }
+
     fprintf(stderr, "Enter OTP: ");
 
     char otp[32];
@@ -5776,6 +5801,11 @@ static int handle_sudo_challenge(const char *response_data,
 
     if (strlen(otp) == 0) {
         fprintf(stderr, "Error: Operation cancelled\n");
+        if (challenge_id) free(challenge_id);
+        return 1;
+    }
+    if (!sudo_header_value_ok(otp)) {
+        fprintf(stderr, "Error: OTP contains invalid control characters\n");
         if (challenge_id) free(challenge_id);
         return 1;
     }
@@ -9818,6 +9848,11 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     const char *path = "/keys/self/rotate-secret";
     *body = NULL;
     if (retry_after) *retry_after = -1;
+    // OTP / challenge land in X-Sudo-* header lines: refuse CR/LF/control bytes.
+    if (otp && (!sudo_header_value_ok(otp) || (challenge && !sudo_header_value_ok(challenge)))) {
+        fprintf(stderr, "Error: OTP or challenge id contains invalid control characters\n");
+        return 0;
+    }
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) return 0;
 
@@ -10455,6 +10490,9 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --ports PORTS      Ports for cloned service (for --clone)\n");
     fprintf(stderr, "\nImage options:\n");
     fprintf(stderr, "  -l, --list         List all images\n");
+    fprintf(stderr, "  --owned            List only images you own\n");
+    fprintf(stderr, "  --shared           List images shared with you\n");
+    fprintf(stderr, "  --public           List public images\n");
     fprintf(stderr, "  --info ID          Get image details\n");
     fprintf(stderr, "  --delete ID        Delete an image\n");
     fprintf(stderr, "  --lock ID          Lock an image to prevent deletion\n");
@@ -10465,7 +10503,12 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --spawn ID         Spawn new service from image\n");
     fprintf(stderr, "  --clone ID         Clone an image\n");
     fprintf(stderr, "  --name NAME        Name for spawned service or cloned image\n");
+    fprintf(stderr, "  --description TEXT Description for published or cloned image\n");
     fprintf(stderr, "  --ports PORTS      Ports for spawned service\n");
+    fprintf(stderr, "  --grant ID KEY     Grant API key KEY access to image ID\n");
+    fprintf(stderr, "  --revoke ID KEY    Revoke API key KEY access to image ID\n");
+    fprintf(stderr, "  --trusted ID       List API keys trusted with image ID\n");
+    fprintf(stderr, "  --transfer ID KEY  Transfer ownership of image ID to API key KEY\n");
     fprintf(stderr, "\nKey options:\n");
     fprintf(stderr, "  (none)             Validate key: Billing, Concurrency, Credit balance or Free allowance, expiry\n");
     fprintf(stderr, "  --free             Get a free key; saved as row 0 of ~/.unsandbox/accounts.csv (no key needed)\n");
@@ -14044,7 +14087,14 @@ int main(int argc, char *argv[]) {
         const char *spawn_name = NULL;
         const char *spawn_ports = NULL;
         const char *source_type = NULL;
+        const char *list_filter = NULL;
+        const char *target_key = NULL;
+        const char *description = NULL;
         int do_list = 0;
+        int do_grant = 0;
+        int do_revoke = 0;
+        int do_trusted = 0;
+        int do_transfer = 0;
         int do_info = 0;
         int do_delete = 0;
         int do_lock = 0;
@@ -14072,6 +14122,32 @@ int main(int argc, char *argv[]) {
                 i++;
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
                 do_list = 1;
+            } else if (strcmp(argv[i], "--owned") == 0) {
+                do_list = 1;
+                list_filter = "owned";
+            } else if (strcmp(argv[i], "--shared") == 0) {
+                do_list = 1;
+                list_filter = "shared";
+            } else if (strcmp(argv[i], "--public") == 0) {
+                do_list = 1;
+                list_filter = "public";
+            } else if (strcmp(argv[i], "--grant") == 0 && i + 2 < argc) {
+                do_grant = 1;
+                image_id = argv[++i];
+                target_key = argv[++i];
+            } else if (strcmp(argv[i], "--revoke") == 0 && i + 2 < argc) {
+                do_revoke = 1;
+                image_id = argv[++i];
+                target_key = argv[++i];
+            } else if (strcmp(argv[i], "--transfer") == 0 && i + 2 < argc) {
+                do_transfer = 1;
+                image_id = argv[++i];
+                target_key = argv[++i];
+            } else if (strcmp(argv[i], "--trusted") == 0 && i + 1 < argc) {
+                do_trusted = 1;
+                image_id = argv[++i];
+            } else if (strcmp(argv[i], "--description") == 0 && i + 1 < argc) {
+                description = argv[++i];
             } else if (strcmp(argv[i], "--info") == 0 && i + 1 < argc) {
                 do_info = 1;
                 i++;
@@ -14143,8 +14219,26 @@ int main(int argc, char *argv[]) {
         curl_global_init(CURL_GLOBAL_DEFAULT);
         int ret = 0;
 
-        if (do_list) {
-            char *response = list_images(creds, NULL);
+        if (do_grant) {
+            ret = grant_image_access(creds, image_id, target_key);
+            if (ret == 0) printf("Access granted to %s on image %s\n", target_key, image_id);
+        } else if (do_revoke) {
+            ret = revoke_image_access(creds, image_id, target_key);
+            if (ret == 0) printf("Access revoked from %s on image %s\n", target_key, image_id);
+        } else if (do_transfer) {
+            ret = transfer_image(creds, image_id, target_key);
+            if (ret == 0) printf("Image %s transferred to %s\n", image_id, target_key);
+        } else if (do_trusted) {
+            char *response = list_image_trusted(creds, image_id);
+            if (response) {
+                printf("%s\n", response);
+                free(response);
+            } else {
+                fprintf(stderr, "Error: Failed to list trusted keys for image\n");
+                ret = 1;
+            }
+        } else if (do_list) {
+            char *response = list_images(creds, list_filter);
             if (response) {
                 // Parse and display image list from JSON response. Each image is
                 // bounded to its own {...} (string-aware), so an absent/null field
@@ -14275,7 +14369,7 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "Error: --source-type required for --publish (service or snapshot)\n");
                 ret = 1;
             } else {
-                char *result = image_publish(creds, source_type, image_id, spawn_name, NULL);
+                char *result = image_publish(creds, source_type, image_id, spawn_name, description);
                 if (result) {
                     printf("Image published: %s\n", result);
                     free(result);
@@ -14285,7 +14379,7 @@ int main(int argc, char *argv[]) {
                 }
             }
         } else if (do_clone) {
-            char *result = clone_image(creds, image_id, spawn_name, NULL);
+            char *result = clone_image(creds, image_id, spawn_name, description);
             if (result) {
                 printf("Image cloned: %s\n", result);
                 free(result);
@@ -14294,7 +14388,7 @@ int main(int argc, char *argv[]) {
                 ret = 1;
             }
         } else {
-            fprintf(stderr, "Error: No image action specified. Use --list, --info, --delete, --lock, --unlock, --visibility, --spawn, --publish, or --clone\n");
+            fprintf(stderr, "Error: No image action specified. Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --visibility, --spawn, --publish, --clone, --grant, --revoke, --trusted, or --transfer\n");
             print_usage(argv[0]);
             ret = 1;
         }

@@ -234,14 +234,15 @@ SCR-MAX 4096 + constant CMD-MAX
 \ Retry-After / retry_after_s / retry_after to stderr, then exits non-zero
 \ (USR1 to the script shell, so $(curl ...) and pipelines fail too).
 \ Never passes -L: signed requests are not replayed to redirect targets.
-\ Every -H header (Authorization, X-Timestamp, X-Signature) and the
+\ --un-auth (Authorization / X-Timestamp / X-Signature from UNSB_PK|PUBLIC_KEY|PK,
+\ UNSB_TS|TIMESTAMP|TS, UNSB_SIG|SIGNATURE|SIG), every -H header and the
 \ --un-sudo OTP CHALLENGE pair (sent as X-Sudo-OTP / X-Sudo-Challenge)
 \ moves off curl's argv into a private 0600 -K config file, removed once
 \ curl returns, so credentials and OTPs never show in ps / /proc/PID/cmdline.
 : curl-fn ( -- )
     s\" set -o pipefail; trap 'exit 1' USR1\n" cmd+
     s\" curl() { local h b f a p= rc st ra msg url k v n=() hv=(); h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; k=$(umask 077; mktemp) || { rm -f \"$h\" \"$b\"; return 1; }; " cmd+
-    s\" while [ $# -gt 0 ]; do if [ \"$1\" = -H ] && [ $# -gt 1 ]; then hv+=(\"$2\"); shift 2; elif [ \"$1\" = --un-sudo ] && [ $# -gt 2 ]; then hv+=(\"X-Sudo-OTP: $2\" \"X-Sudo-Challenge: $3\"); shift 3; else n+=(\"$1\"); shift; fi; done; set -- \"${n[@]}\"; " cmd+
+    s\" while [ $# -gt 0 ]; do if [ \"$1\" = -H ] && [ $# -gt 1 ]; then hv+=(\"$2\"); shift 2; elif [ \"$1\" = --un-auth ]; then hv+=(\"Authorization: Bearer ${UNSB_PK:-${PUBLIC_KEY:-${PK-}}}\" \"X-Timestamp: ${UNSB_TS:-${TIMESTAMP:-${TS-}}}\" \"X-Signature: ${UNSB_SIG:-${SIGNATURE:-${SIG-}}}\"); shift; elif [ \"$1\" = --un-sudo ] && [ $# -gt 2 ]; then hv+=(\"X-Sudo-OTP: $2\" \"X-Sudo-Challenge: $3\"); shift 3; else n+=(\"$1\"); shift; fi; done; set -- \"${n[@]}\"; " cmd+
     s\" for v in \"${hv[@]}\"; do v=${v//$'\\r'/}; v=${v//$'\\n'/}; v=${v//\\\\/\\\\\\\\}; v=${v//\\\"/\\\\\\\"}; printf 'header = \"%s\"\\n' \"$v\" >>\"$k\"; done; " cmd+
     s\" command curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -K \"$k\" -D \"$h\" \"$@\" >\"$b\"; rc=$?; rm -f \"$k\"; " cmd+
     s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; p=$a; done; " cmd+
@@ -416,7 +417,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/execute:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/execute\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- -o \"$RESP_FILE\"" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/execute\" -H 'Content-Type: application/json' --un-auth --data-binary @- -o \"$RESP_FILE\"" r@ write-line throw
     s\" RESP=$(cat \"$RESP_FILE\")" r@ write-line throw
     s\" if echo \"$RESP\" | grep -q \"timestamp\" && (echo \"$RESP\" | grep -Eq \"(401|expired|invalid)\"); then" r@ write-line throw
     s\"   echo -e '\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m' >&2" r@ write-line throw
@@ -451,7 +452,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/sessions:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -X GET \"$UN_API/sessions\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\") || exit $?" r@ write-line throw
+    s\" RESP=$(curl -s -X GET \"$UN_API/sessions\" --un-auth) || exit $?" r@ write-line throw
     s\" [ -n \"$RESP\" ] || { echo 'Error: empty response from API' >&2; exit 1; }; OUT=$(printf '%s' \"$RESP\" | jq -er '(.sessions // [])[] | \"\\(.id) \\(.shell) \\(.status) \\(.created_at)\"') || [ $? = 4 ] || { echo 'Error: invalid response from API' >&2; exit 1; }" r@ write-line throw
     s\" if [ -n \"$OUT\" ]; then printf '%s\\n' \"$OUT\"; else echo 'No active sessions'; fi" r@ write-line throw
     r> close-file throw
@@ -473,7 +474,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:DELETE:/sessions/$SESSION_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X DELETE \"$UN_API/sessions/$SESSION_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mSession terminated: %s\\033[0m\\n' \"$SESSION_ID\"" r@ write-line throw
+    s\" curl -s -X DELETE \"$UN_API/sessions/$SESSION_ID\" --un-auth >/dev/null && printf '\\033[32mSession terminated: %s\\033[0m\\n' \"$SESSION_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -491,7 +492,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/services:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -X GET \"$UN_API/services\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\") || exit $?" r@ write-line throw
+    s\" RESP=$(curl -s -X GET \"$UN_API/services\" --un-auth) || exit $?" r@ write-line throw
     s\" [ -n \"$RESP\" ] || { echo 'Error: empty response from API' >&2; exit 1; }; OUT=$(printf '%s' \"$RESP\" | jq -er '(.services // [])[] | \"\\(.id) \\(.name) \\(.status)\"') || [ $? = 4 ] || { echo 'Error: invalid response from API' >&2; exit 1; }" r@ write-line throw
     s\" if [ -n \"$OUT\" ]; then printf '%s\\n' \"$OUT\"; else echo 'No services'; fi" r@ write-line throw
     r> close-file throw
@@ -513,7 +514,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -533,7 +534,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID/logs:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/logs\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq -r '.logs'" r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/logs\" --un-auth | jq -r '.logs'" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -553,7 +554,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/freeze:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/freeze\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mService frozen: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/freeze\" --un-auth >/dev/null && printf '\\033[32mService frozen: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -574,7 +575,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/unfreeze:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/unfreeze\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mService unfreezing: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/unfreeze\" --un-auth >/dev/null && printf '\\033[32mService unfreezing: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -595,7 +596,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:DELETE:/services/$SERVICE_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\")" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID\" --un-auth)" r@ write-line throw
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
@@ -607,7 +608,7 @@ variable sa-fid
     s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"   MESSAGE=\"$TIMESTAMP:DELETE:/services/$SERVICE_ID:\"" r@ write-line throw
     s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/services/$SERVICE_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
@@ -647,7 +648,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:PATCH:/services/$SERVICE_ID:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X PATCH \"$UN_API/services/$SERVICE_ID\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- >/dev/null && echo -e \"\\x1b[32mService resized to $VCPU vCPU, $RAM GB RAM\\x1b[0m\"" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X PATCH \"$UN_API/services/$SERVICE_ID\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && echo -e \"\\x1b[32mService resized to $VCPU vCPU, $RAM GB RAM\\x1b[0m\"" r@ write-line throw
     r> close-file throw
     2drop 2drop \ clean up the stack
     script-run
@@ -668,7 +669,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID/env:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/env\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -705,7 +706,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/env:$ENV_CONTENT\"" r@ write-line throw
     s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
+    s\" printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" --un-auth -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -725,7 +726,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/env/export:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/env/export\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq -r '.content // empty'" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/env/export\" --un-auth | jq -r '.content // empty'" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -745,7 +746,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:DELETE:/services/$SERVICE_ID/env:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X DELETE \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mVault deleted for: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\" curl -s -X DELETE \"$UN_API/services/$SERVICE_ID/env\" --un-auth >/dev/null && printf '\\033[32mVault deleted for: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -768,7 +769,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/execute:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/execute\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @-)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/execute\" -H 'Content-Type: application/json' --un-auth --data-binary @-)" r@ write-line throw
     s\" STDOUT=$(echo \"$RESP\" | jq -r '.stdout // empty')" r@ write-line throw
     s\" if [ -n \"$STDOUT\" ]; then" r@ write-line throw
     2dup 0 0 d= if
@@ -854,7 +855,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services:$PAYLOAD\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(printf '%s' \"$PAYLOAD\" | curl -s -X POST \"$UN_API/services\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @-) || exit $?" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$PAYLOAD\" | curl -s -X POST \"$UN_API/services\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $?" r@ write-line throw
     s\" printf '%s\\n' \"$RESP\" | jq . || exit $?" r@ write-line throw
     s\" # Auto-set vault if env vars were provided" r@ write-line throw
     s\" if [ -n \"$ENV_CONTENT\" ]; then" r@ write-line throw
@@ -864,7 +865,7 @@ variable sa-fid
     s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"     MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/env:$ENV_CONTENT\"" r@ write-line throw
     s\"     SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"     printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
+    s\"     printf '%s' \"$ENV_CONTENT\" | curl -s -X PUT \"$UN_API/services/$SERVICE_ID/env\" --un-auth -H 'Content-Type: text/plain' --data-binary @- | jq ." r@ write-line throw
     s\"   fi" r@ write-line throw
     s\" fi" r@ write-line throw
     r> close-file throw
@@ -893,7 +894,7 @@ variable sa-fid
         s\" echo 'Opening buy credit page in browser...'; echo \"If browser doesn't open, visit: $U\"; (xdg-open \"$U\" || open \"$U\") >/dev/null 2>&1; exit 0" r@ write-line throw
     then
     s\" TS=$(date +%s); SIG=$(printf %s \"$TS:POST:/keys/validate:\" | unsb_hmac); PK=$PUBLIC_KEY" r@ write-line throw
-    s\" raw=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/keys/validate\" -H \"Authorization: Bearer $PK\" -H \"X-Timestamp: $TS\" -H \"X-Signature: $SIG\") || { echo 'Error: request to /keys/validate failed' >&2; exit 1; }" r@ write-line throw
+    s\" raw=$(UNSB_PK=\"$PK\" UNSB_TS=\"$TS\" UNSB_SIG=\"$SIG\" curl -s -w '\\n%{http_code}' -X POST \"$UN_API/keys/validate\" --un-auth) || { echo 'Error: request to /keys/validate failed' >&2; exit 1; }" r@ write-line throw
     s\" code=$(printf '%s\\n' \"$raw\" | tail -n 1); resp=$(printf '%s\\n' \"$raw\" | sed '$d')" r@ write-line throw
     s\" case \"$code\" in 200) st=$(printf '%s' \"$resp\" | jq -r '.status // (if .valid then \"active\" else \"invalid\" end)'); reason=\"status $st\";; 401) reason=$(printf '%s' \"$resp\" | jq -r '.error // \"unauthorized\"'); case \"$reason\" in :expired|expired) st=expired;; :suspended|suspended) st=suspended;; *) st=invalid;; esac;; *) echo \"Error: HTTP $code\" >&2; exit 4;; esac" r@ write-line throw
     s\" case \"$st\" in active) ;; expired) printf '\\033[31mExpired\\033[0m\\nPublic Key: %s\\n\\033[33mTo buy credit: Visit %s/buy-credit?key=%s\\033[0m\\n' \"$PK\" \"$PB\" \"$PK\"; exit 3;; suspended) printf '\\033[31mSuspended\\033[0m\\nPublic Key: %s\\n' \"$PK\"; exit 3;; *) printf '\\033[31mInvalid\\033[0m\\nPublic Key: %s\\nReason: %s\\n' \"$PK\" \"$reason\"; exit 3;; esac" r@ write-line throw
@@ -1069,7 +1070,7 @@ variable rot-len
     s\" MESSAGE=\"$TIMESTAMP:POST:/sessions:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
     s\" echo -e '\\x1b[33mCreating session...\\x1b[0m'" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/sessions\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @-" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/sessions\" -H 'Content-Type: application/json' --un-auth --data-binary @-" r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1350,7 +1351,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/languages:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -X GET \"$UN_API/languages\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\") || exit $?" r@ write-line throw
+    s\" RESP=$(curl -s -X GET \"$UN_API/languages\" --un-auth) || exit $?" r@ write-line throw
     s\" LANGS=$(printf '%s' \"$RESP\" | jq -ce '.languages | arrays') || { echo 'Error: invalid languages response from API' >&2; exit 1; }" r@ write-line throw
     \ Save to cache
     s\" if [ -n \"$CACHE_FILE\" ] && [ -n \"$LANGS\" ] && mkdir -p -- \"$CACHE_DIR\" && [ ! -L \"$CACHE_FILE\" ]; then" r@ write-line throw
@@ -1398,7 +1399,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/images:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/images\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/images\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1418,7 +1419,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/images/$IMAGE_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1438,7 +1439,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:DELETE:/images/$IMAGE_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/images/$IMAGE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\")" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/images/$IMAGE_ID\" --un-auth)" r@ write-line throw
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
@@ -1450,7 +1451,7 @@ variable rot-len
     s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"   MESSAGE=\"$TIMESTAMP:DELETE:/images/$IMAGE_ID:\"" r@ write-line throw
     s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/images/$IMAGE_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/images/$IMAGE_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
@@ -1480,7 +1481,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/lock:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/images/$IMAGE_ID/lock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mImage locked: %s\\033[0m\\n' \"$IMAGE_ID\"" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/images/$IMAGE_ID/lock\" --un-auth >/dev/null && printf '\\033[32mImage locked: %s\\033[0m\\n' \"$IMAGE_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -1501,7 +1502,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/unlock:{}\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/images/$IMAGE_ID/unlock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: application/json' -d '{}')" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/images/$IMAGE_ID/unlock\" --un-auth -H 'Content-Type: application/json' -d '{}')" r@ write-line throw
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
@@ -1513,7 +1514,7 @@ variable rot-len
     s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"   MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/unlock:{}\"" r@ write-line throw
     s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/images/$IMAGE_ID/unlock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/images/$IMAGE_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
@@ -1547,7 +1548,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/visibility:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/visibility\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- >/dev/null && echo -e \"\\x1b[32mImage visibility set to $MODE\\x1b[0m\"" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/visibility\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && echo -e \"\\x1b[32mImage visibility set to $MODE\\x1b[0m\"" r@ write-line throw
     r> close-file throw
     2drop 2drop \ clean up the stack
     script-run
@@ -1580,7 +1581,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/spawn:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/spawn\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- | jq . && " r@ write-file throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/spawn\" -H 'Content-Type: application/json' --un-auth --data-binary @- | jq . && " r@ write-file throw
     s\" echo -e '\\x1b[32mService spawned from image\\x1b[0m'" r@ write-line throw
     r> close-file throw
     script-run
@@ -1611,7 +1612,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/clone:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/clone\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- | jq . && " r@ write-file throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/clone\" -H 'Content-Type: application/json' --un-auth --data-binary @- | jq . && " r@ write-file throw
     s\" echo -e '\\x1b[32mImage cloned\\x1b[0m'" r@ write-line throw
     r> close-file throw
     script-run
@@ -1640,9 +1641,9 @@ variable rot-len
     s\" BODY=$(jq -cn --arg t \"$SOURCE_TYPE\" --arg i \"$SOURCE_ID\" '{source_type: $t, source_id: $i}')" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
-    s\" MESSAGE=\"$TIMESTAMP:POST:/images/publish:$BODY\"" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/images:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/publish\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- | jq . && " r@ write-file throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images\" -H 'Content-Type: application/json' --un-auth --data-binary @- | jq . && " r@ write-file throw
     s\" echo -e '\\x1b[32mImage published\\x1b[0m'" r@ write-line throw
     r> close-file throw
     script-run
@@ -1667,7 +1668,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/grant:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/grant\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- >/dev/null && echo -e \"\\x1b[32mAccess granted to $TRUSTED_KEY\\x1b[0m\"" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/grant\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && echo -e \"\\x1b[32mAccess granted to $TRUSTED_KEY\\x1b[0m\"" r@ write-line throw
     r> close-file throw
     2drop 2drop \ clean up the stack
     script-run
@@ -1692,7 +1693,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/revoke:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/revoke\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- >/dev/null && echo -e \"\\x1b[32mAccess revoked from $TRUSTED_KEY\\x1b[0m\"" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/revoke\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && echo -e \"\\x1b[32mAccess revoked from $TRUSTED_KEY\\x1b[0m\"" r@ write-line throw
     r> close-file throw
     2drop 2drop \ clean up the stack
     script-run
@@ -1713,7 +1714,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/images/$IMAGE_ID/trusted:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID/trusted\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID/trusted\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1730,7 +1731,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/snapshots:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/snapshots\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/snapshots\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1750,7 +1751,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/snapshots/$SNAPSHOT_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/snapshots/$SNAPSHOT_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/snapshots/$SNAPSHOT_ID\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
 ;
@@ -1770,7 +1771,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/restore:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/restore\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mSnapshot restored: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/restore\" --un-auth >/dev/null && printf '\\033[32mSnapshot restored: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -1791,7 +1792,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:DELETE:/snapshots/$SNAPSHOT_ID:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/snapshots/$SNAPSHOT_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\")" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/snapshots/$SNAPSHOT_ID\" --un-auth)" r@ write-line throw
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
@@ -1803,7 +1804,7 @@ variable rot-len
     s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"   MESSAGE=\"$TIMESTAMP:DELETE:/snapshots/$SNAPSHOT_ID:\"" r@ write-line throw
     s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/snapshots/$SNAPSHOT_ID\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X DELETE \"$UN_API/snapshots/$SNAPSHOT_ID\" --un-auth --un-sudo \"$OTP\" \"$CHALLENGE_ID\")" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
@@ -1833,7 +1834,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/lock:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/lock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" >/dev/null && printf '\\033[32mSnapshot locked: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/lock\" --un-auth >/dev/null && printf '\\033[32mSnapshot locked: %s\\033[0m\\n' \"$SNAPSHOT_ID\"" r@ write-line throw
     2drop
     r> close-file throw
     script-run
@@ -1854,7 +1855,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/unlock:{}\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/unlock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: application/json' -d '{}')" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/unlock\" --un-auth -H 'Content-Type: application/json' -d '{}')" r@ write-line throw
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
@@ -1866,7 +1867,7 @@ variable rot-len
     s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"   MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/unlock:{}\"" r@ write-line throw
     s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/unlock\" -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
     s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
@@ -1911,7 +1912,7 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/clone:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/clone\" -H 'Content-Type: application/json' -H \"Authorization: Bearer $PUBLIC_KEY\" -H \"X-Timestamp: $TIMESTAMP\" -H \"X-Signature: $SIGNATURE\" --data-binary @- | jq . && " r@ write-file throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/snapshots/$SNAPSHOT_ID/clone\" -H 'Content-Type: application/json' --un-auth --data-binary @- | jq . && " r@ write-file throw
     s\" echo -e '\\x1b[32mSnapshot cloned\\x1b[0m'" r@ write-line throw
     r> close-file throw
     script-run

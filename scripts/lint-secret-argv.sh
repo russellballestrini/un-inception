@@ -42,17 +42,11 @@ fi
 # Authorization: Bearer / X-Signature must never ride curl's argv either:
 # the bearer identifies the account and a fresh signature is a replayable
 # credential for its timestamp window. Strict for every script, CI file,
-# Makefile and SDK, except the 5 audited wrapper SDKs whose curl wrapper
-# intercepts -H/--header and rewrites it into a private -K config before
-# curl ever runs. Do not add to this list without auditing that wrapper.
-# un.awk, un.f90 and un.cob left this list: they no longer put these headers
-# on any argv (auth_cfg_file -K / UNSB_TS+UNSB_SIG env into UNSB_HDR).
+# Makefile and SDK: zero allowlisted files. Wrapper SDKs (un.forth, un.pro,
+# ...) pass --un-auth to their curl wrapper, which writes these headers into
+# a private -K config / stdin before curl ever runs.
 AUTH_PAT="(-H|--header)[[:space:]=,]+[\\\\]?[\"']?(Authorization:[[:space:]]*Bearer|X-Signature:)"
-AUTH_WRAPPERS='^(un\.forth|un\.pro|un\.clj|un\.lisp|un\.hs)$'
-auth_files=$(for f in $FILES; do
-    basename "$f" | grep -qE -- "$AUTH_WRAPPERS" || echo "$f"
-done)
-auth_hits=$(grep -nE -- "$AUTH_PAT" $auth_files 2>/dev/null)
+auth_hits=$(grep -nE -- "$AUTH_PAT" $FILES 2>/dev/null)
 if [ -n "$auth_hits" ]; then
     echo "FAIL: Authorization: Bearer / X-Signature passed as a -H/--header argv value; feed headers via -K - / a private 0600 config"
     echo "$auth_hits" | sed 's/^/    /' | cut -c1-200
