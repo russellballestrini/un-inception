@@ -188,6 +188,12 @@ type Args = {
     mutable ImageClone: string option
     mutable ImageName: string option
     mutable ImagePorts: string option
+    mutable ImageFilter: string option
+    mutable ImageGrant: string option
+    mutable ImageRevoke: string option
+    mutable ImageAccessKey: string option
+    mutable ImageTrusted: string option
+    mutable ImageTransfer: string option
 }
 
 let loadCredentialsFromCsv (csvPath: string) (accountIndex: int) =
@@ -1866,6 +1872,26 @@ let cmdImage (args: Args) =
     if args.ImageList then
         let result = apiRequest "/images" "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
+    elif args.ImageFilter.IsSome then
+        let raw = apiRequestRaw (sprintf "/images/%s" args.ImageFilter.Value) "GET" None publicKey secretKey
+        printfn "%s" raw
+    elif args.ImageGrant.IsSome || args.ImageRevoke.IsSome then
+        let action = if args.ImageGrant.IsSome then "grant" else "revoke"
+        let imageId = if args.ImageGrant.IsSome then args.ImageGrant.Value else args.ImageRevoke.Value
+        let payload = [("api_key", box args.ImageAccessKey.Value)]
+        apiRequest (sprintf "/images/%s/%s" imageId action) "POST" (Some payload) publicKey secretKey |> ignore
+        printfn "%sAccess %s for image %s%s" green (if action = "grant" then "granted" else "revoked") imageId reset
+    elif args.ImageTrusted.IsSome then
+        let raw = apiRequestRaw (sprintf "/images/%s/trusted" args.ImageTrusted.Value) "GET" None publicKey secretKey
+        let keys =
+            match jsonTopRaw raw "trusted_keys" with
+            | Some k -> k
+            | None -> defaultArg (jsonTopRaw raw "trusted") "[]"
+        printfn "%s" keys
+    elif args.ImageTransfer.IsSome then
+        let payload = [("to_api_key", box args.ImageAccessKey.Value)]
+        apiRequest (sprintf "/images/%s/transfer" args.ImageTransfer.Value) "POST" (Some payload) publicKey secretKey |> ignore
+        printfn "%sImage %s transferred%s" green args.ImageTransfer.Value reset
     elif args.ImageInfo.IsSome then
         let result = apiRequest (sprintf "/images/%s" args.ImageInfo.Value) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
@@ -1913,7 +1939,7 @@ let cmdImage (args: Args) =
         printfn "%sImage cloned%s" green reset
         printfn "%s" (toJson (box result))
     else
-        eprintfn "%sError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID%s" red reset
+        eprintfn "%sError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --owned, --shared, --public, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY%s" red reset
         exit 1
 
 let cmdSnapshot (args: Args) =
@@ -2190,6 +2216,12 @@ let parseArgs (argv: string[]) =
         ImageClone = None
         ImageName = None
         ImagePorts = None
+        ImageFilter = None
+        ImageGrant = None
+        ImageRevoke = None
+        ImageAccessKey = None
+        ImageTrusted = None
+        ImageTransfer = None
     }
 
     let mutable i = 0
@@ -2359,6 +2391,22 @@ let parseArgs (argv: string[]) =
             i <- i + 1
             if args.Command = Some "image" then
                 args.ImageSpawn <- Some argv.[i]
+        | ("--owned" | "--shared" | "--public") as flag when args.Command = Some "image" ->
+            args.ImageFilter <- Some (flag.Substring(2))
+        | ("--grant" | "--revoke" | "--transfer") as flag when args.Command = Some "image" ->
+            if i + 2 >= argv.Length then
+                eprintfn "%sError: %s requires ID and KEY%s" red flag reset
+                exit 1
+            let imageId = argv.[i + 1]
+            args.ImageAccessKey <- Some argv.[i + 2]
+            i <- i + 2
+            match flag with
+            | "--grant" -> args.ImageGrant <- Some imageId
+            | "--revoke" -> args.ImageRevoke <- Some imageId
+            | _ -> args.ImageTransfer <- Some imageId
+        | "--trusted" when args.Command = Some "image" ->
+            i <- i + 1
+            args.ImageTrusted <- Some argv.[i]
         | "--clone" ->
             i <- i + 1
             match args.Command with
@@ -2443,6 +2491,13 @@ let printHelp () =
     printfn "  --visibility ID MODE  Set visibility: private, unlisted, or public"
     printfn "  --spawn ID            Spawn new service from image"
     printfn "  --clone ID            Clone an image"
+    printfn "  --owned               List images you own"
+    printfn "  --shared              List images shared with you"
+    printfn "  --public              List public images"
+    printfn "  --grant ID KEY        Grant API key access to image"
+    printfn "  --revoke ID KEY       Revoke API key access to image"
+    printfn "  --trusted ID          List API keys trusted on image"
+    printfn "  --transfer ID KEY     Transfer image ownership to API key"
     printfn "  --name NAME           Name for spawned service or cloned image"
     printfn "  --ports PORTS         Ports for spawned service"
     printfn ""

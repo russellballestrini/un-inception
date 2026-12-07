@@ -324,6 +324,12 @@ interface Args {
   visibilityMode: string | null;
   imageSpawn: string | null;
   imageClone: string | null;
+  imageFilter: string | null;
+  imageGrant: string | null;
+  imageRevoke: string | null;
+  imageAccessKey: string | null;
+  imageTrusted: string | null;
+  imageTransfer: string | null;
   unfreezeOnDemand: boolean | null;
   setUnfreezeOnDemand: string | null;
   showFreezePage: boolean | null;
@@ -1492,8 +1498,9 @@ async function cmdLanguages(args: Args): Promise<void> {
 async function cmdImage(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
-  if (args.list) {
-    const result = await apiRequest("/images", "GET", null, keys);
+  if (args.list || args.imageFilter) {
+    const listPath = args.imageFilter ? `/images/${args.imageFilter}` : "/images";
+    const result = await apiRequest(listPath, "GET", null, keys);
     const images = result.images || [];
     if (images.length === 0) {
       console.log("No images found");
@@ -1559,6 +1566,41 @@ async function cmdImage(args: Args): Promise<void> {
     return;
   }
 
+  if (args.imageGrant || args.imageRevoke) {
+    const action = args.imageGrant ? 'grant' : 'revoke';
+    const imageId = (args.imageGrant || args.imageRevoke) as string;
+    if (!args.imageAccessKey) {
+      console.error(`${RED}Error: --${action} requires ID and KEY${RESET}`);
+      process.exit(1);
+    }
+    const payload = { api_key: args.imageAccessKey };
+    await apiRequest(`/images/${validatePathSegment(imageId)}/${action}`, "POST", payload, keys);
+    console.log(`${GREEN}Access ${action === 'grant' ? 'granted' : 'revoked'} for image ${imageId}${RESET}`);
+    return;
+  }
+
+  if (args.imageTrusted) {
+    const result = await apiRequest(`/images/${validatePathSegment(args.imageTrusted)}/trusted`, "GET", null, keys);
+    const trusted: any[] = result.trusted_keys || result.trusted || [];
+    if (trusted.length === 0) {
+      console.log("No trusted keys");
+    } else {
+      trusted.forEach((k: any) => console.log(typeof k === 'string' ? k : (k.api_key || JSON.stringify(k))));
+    }
+    return;
+  }
+
+  if (args.imageTransfer) {
+    if (!args.imageAccessKey) {
+      console.error(`${RED}Error: --transfer requires ID and KEY${RESET}`);
+      process.exit(1);
+    }
+    const payload = { to_api_key: args.imageAccessKey };
+    await apiRequest(`/images/${validatePathSegment(args.imageTransfer)}/transfer`, "POST", payload, keys);
+    console.log(`${GREEN}Image ${args.imageTransfer} transferred${RESET}`);
+    return;
+  }
+
   if (args.imageSpawn) {
     const payload: any = {};
     if (args.name) payload.name = args.name;
@@ -1578,7 +1620,7 @@ async function cmdImage(args: Args): Promise<void> {
     return;
   }
 
-  console.error(`${RED}Error: Specify --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID${RESET}`);
+  console.error(`${RED}Error: Specify --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --owned, --shared, --public, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY${RESET}`);
   process.exit(1);
 }
 
@@ -2371,6 +2413,12 @@ function parseArgs(argv: string[]): Args {
     visibilityMode: null,
     imageSpawn: null,
     imageClone: null,
+    imageFilter: null,
+    imageGrant: null,
+    imageRevoke: null,
+    imageAccessKey: null,
+    imageTrusted: null,
+    imageTransfer: null,
     unfreezeOnDemand: null,
     setUnfreezeOnDemand: null,
     showFreezePage: null,
@@ -2549,6 +2597,18 @@ function parseArgs(argv: string[]): Args {
       }
     } else if (arg === '--spawn' && i + 1 < argv.length) {
       args.imageSpawn = argv[++i];
+      i++;
+    } else if (args.command === 'image' && (arg === '--owned' || arg === '--shared' || arg === '--public')) {
+      args.imageFilter = arg.slice(2);
+      i++;
+    } else if (args.command === 'image' && (arg === '--grant' || arg === '--revoke' || arg === '--transfer') && i + 2 < argv.length) {
+      if (arg === '--grant') args.imageGrant = argv[i + 1];
+      else if (arg === '--revoke') args.imageRevoke = argv[i + 1];
+      else args.imageTransfer = argv[i + 1];
+      args.imageAccessKey = argv[i + 2];
+      i += 3;
+    } else if (args.command === 'image' && arg === '--trusted' && i + 1 < argv.length) {
+      args.imageTrusted = argv[++i];
       i++;
     } else if (arg === '--logs' && i + 1 < argv.length) {
       args.logs = argv[++i];
@@ -2754,6 +2814,13 @@ Image options:
   --visibility ID MODE  Set visibility: private, unlisted, public
   --spawn ID       Spawn new service from image
   --clone ID       Clone an image
+  --owned          List images you own
+  --shared         List images shared with you
+  --public         List public images
+  --grant ID KEY   Grant API key access to image
+  --revoke ID KEY  Revoke API key access to image
+  --trusted ID     List API keys trusted on image
+  --transfer ID KEY  Transfer image ownership to API key
   --name NAME      Name for spawned service or cloned image
   --ports PORTS    Ports for spawned service
 

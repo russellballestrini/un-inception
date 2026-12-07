@@ -980,9 +980,10 @@ async Task CmdImageAsync(Args args)
 {
     var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
 
-    if (args.ImageList)
+    if (args.ImageList || args.ImageFilter != null)
     {
-        var result = await ApiRequestAsync("/images", HttpMethod.Get, null, publicKey, secretKey);
+        var listPath = args.ImageFilter != null ? $"/images/{args.ImageFilter}" : "/images";
+        var result = await ApiRequestAsync(listPath, HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("images", out var images) && images is JsonElement imagesEl)
         {
             var imageList = imagesEl.EnumerateArray().ToList();
@@ -1044,6 +1045,44 @@ async Task CmdImageAsync(Args args)
         return;
     }
 
+    if (args.ImageGrant != null || args.ImageRevoke != null)
+    {
+        var action = args.ImageGrant != null ? "grant" : "revoke";
+        var imageId = args.ImageGrant ?? args.ImageRevoke!;
+        var payload = new Dictionary<string, object> { ["api_key"] = args.ImageAccessKey! };
+        await ApiRequestAsync($"/images/{ValidatePathSegment(imageId)}/{action}", HttpMethod.Post, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Access {(action == "grant" ? "granted" : "revoked")} for image {imageId}{RESET}");
+        return;
+    }
+
+    if (args.ImageTrusted != null)
+    {
+        var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageTrusted)}/trusted", HttpMethod.Get, null, publicKey, secretKey);
+        object? keysObj = null;
+        if (!result.TryGetValue("trusted_keys", out keysObj)) result.TryGetValue("trusted", out keysObj);
+        var count = 0;
+        if (keysObj is JsonElement keysEl && keysEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var k in keysEl.EnumerateArray())
+            {
+                Console.WriteLine(k.ValueKind == JsonValueKind.String ? k.GetString()
+                    : k.ValueKind == JsonValueKind.Object && k.TryGetProperty("api_key", out var ak) ? ak.ToString()
+                    : k.GetRawText());
+                count++;
+            }
+        }
+        if (count == 0) Console.WriteLine("No trusted keys");
+        return;
+    }
+
+    if (args.ImageTransfer != null)
+    {
+        var payload = new Dictionary<string, object> { ["to_api_key"] = args.ImageAccessKey! };
+        await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageTransfer)}/transfer", HttpMethod.Post, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Image {args.ImageTransfer} transferred{RESET}");
+        return;
+    }
+
     if (args.ImageSpawn != null)
     {
         var payload = new Dictionary<string, object>();
@@ -1069,7 +1108,7 @@ async Task CmdImageAsync(Args args)
         return;
     }
 
-    Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone{RESET}");
+    Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --owned, --shared, --public, --grant, --revoke, --trusted, or --transfer{RESET}");
     Environment.Exit(1);
 }
 
@@ -1486,6 +1525,22 @@ Args ParseArgs(string[] args)
             if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageVisibilityMode = args[++i];
         }
         else if (arg == "--spawn") result.ImageSpawn = args[++i];
+        else if (result.Command == "image" && (arg == "--owned" || arg == "--shared" || arg == "--public"))
+            result.ImageFilter = arg.Substring(2);
+        else if (result.Command == "image" && (arg == "--grant" || arg == "--revoke" || arg == "--transfer"))
+        {
+            if (i + 2 >= args.Length)
+            {
+                Console.Error.WriteLine($"{RED}Error: {arg} requires ID and KEY{RESET}");
+                Environment.Exit(1);
+            }
+            var imgId = args[++i];
+            result.ImageAccessKey = args[++i];
+            if (arg == "--grant") result.ImageGrant = imgId;
+            else if (arg == "--revoke") result.ImageRevoke = imgId;
+            else result.ImageTransfer = imgId;
+        }
+        else if (result.Command == "image" && arg == "--trusted") result.ImageTrusted = args[++i];
         // Languages options
         else if (arg == "--json") result.LanguagesJson = true;
         else if (!arg.StartsWith("-")) result.SourceFile = arg;
@@ -1890,6 +1945,13 @@ Image options:
   --visibility ID MODE   Set visibility (private/unlisted/public)
   --spawn ID        Spawn new service from image
   --clone ID        Clone image
+  --owned           List images you own
+  --shared          List images shared with you
+  --public          List public images
+  --grant ID KEY    Grant API key access to image
+  --revoke ID KEY   Revoke API key access to image
+  --trusted ID      List API keys trusted on image
+  --transfer ID KEY Transfer image ownership to API key
 
 Languages options:
   --json            Output as JSON array
@@ -1937,6 +1999,7 @@ class Args
     public string? ImageInfo, ImageDelete, ImageLock, ImageUnlock;
     public string? ImagePublish, ImageSourceType, ImageVisibility, ImageVisibilityMode;
     public string? ImageSpawn, ImageClone;
+    public string? ImageFilter, ImageGrant, ImageRevoke, ImageAccessKey, ImageTrusted, ImageTransfer;
     // Languages command
     public bool LanguagesJson;
 }

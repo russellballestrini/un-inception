@@ -880,8 +880,8 @@ string sessionGet(string sessionId, string publicKey, string secretKey) {
 }
 
 string sessionCreate(string shell, string network, string publicKey, string secretKey, string os = "") {
-    string body_ = format(`{"shell":"%s"`, shell.empty ? "bash" : shell);
-    if (!network.empty) body_ ~= format(`,"network":"%s"`, network);
+    string body_ = format(`{"shell":"%s"`, escapeJson(shell.empty ? "bash" : shell));
+    if (!network.empty) body_ ~= format(`,"network":"%s"`, escapeJson(network));
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/sessions", body_, publicKey, secretKey);
@@ -949,9 +949,9 @@ string serviceGet(string serviceId, string publicKey, string secretKey) {
 
 string serviceCreate(string name, string ports, string bootstrap, string network, string publicKey, string secretKey, string os = "") {
     string body_ = format(`{"name":"%s"`, escapeJson(name));
-    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, ports);
+    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, escapeJson(ports));
     if (!bootstrap.empty) body_ ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
-    if (!network.empty) body_ ~= format(`,"network":"%s"`, network);
+    if (!network.empty) body_ ~= format(`,"network":"%s"`, escapeJson(network));
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/services", body_, publicKey, secretKey);
@@ -1091,10 +1091,10 @@ string snapshotUnlock(string snapshotId, string publicKey, string secretKey) {
 
 string snapshotClone(string snapshotId, string cloneType, string name, string ports, string shell, string publicKey, string secretKey) {
     string path = format("/snapshots/%s/clone", pathId(snapshotId));
-    string body_ = format(`{"type":"%s"`, cloneType);
+    string body_ = format(`{"type":"%s"`, escapeJson(cloneType));
     if (!name.empty) body_ ~= format(`,"name":"%s"`, escapeJson(name));
-    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, ports);
-    if (!shell.empty) body_ ~= format(`,"shell":"%s"`, shell);
+    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, escapeJson(ports));
+    if (!shell.empty) body_ ~= format(`,"shell":"%s"`, escapeJson(shell));
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
@@ -1117,7 +1117,7 @@ string imageGetFn(string imageId, string publicKey, string secretKey) {
 }
 
 string imagePublish(string sourceType, string sourceId, string name, string description, string publicKey, string secretKey) {
-    string body_ = format(`{"source_type":"%s","source_id":"%s"`, sourceType, sourceId);
+    string body_ = format(`{"source_type":"%s","source_id":"%s"`, escapeJson(sourceType), escapeJson(sourceId));
     if (!name.empty) body_ ~= format(`,"name":"%s"`, escapeJson(name));
     if (!description.empty) body_ ~= format(`,"description":"%s"`, escapeJson(description));
     body_ ~= "}";
@@ -1149,7 +1149,7 @@ string imageUnlock(string imageId, string publicKey, string secretKey) {
 
 string imageSetVisibility(string imageId, string visibility, string publicKey, string secretKey) {
     string path = format("/images/%s/visibility", pathId(imageId));
-    string body_ = format(`{"visibility":"%s"}`, visibility);
+    string body_ = format(`{"visibility":"%s"}`, escapeJson(visibility));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
@@ -1157,7 +1157,7 @@ string imageSetVisibility(string imageId, string visibility, string publicKey, s
 
 string imageGrantAccess(string imageId, string trustedKey, string publicKey, string secretKey) {
     string path = format("/images/%s/grant", pathId(imageId));
-    string body_ = format(`{"trusted_api_key":"%s"}`, trustedKey);
+    string body_ = format(`{"api_key":"%s"}`, escapeJson(trustedKey));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
@@ -1165,7 +1165,7 @@ string imageGrantAccess(string imageId, string trustedKey, string publicKey, str
 
 string imageRevokeAccess(string imageId, string trustedKey, string publicKey, string secretKey) {
     string path = format("/images/%s/revoke", pathId(imageId));
-    string body_ = format(`{"trusted_api_key":"%s"}`, trustedKey);
+    string body_ = format(`{"api_key":"%s"}`, escapeJson(trustedKey));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
@@ -1180,7 +1180,7 @@ string imageListTrusted(string imageId, string publicKey, string secretKey) {
 
 string imageTransfer(string imageId, string toApiKey, string publicKey, string secretKey) {
     string path = format("/images/%s/transfer", pathId(imageId));
-    string body_ = format(`{"to_api_key":"%s"}`, toApiKey);
+    string body_ = format(`{"to_api_key":"%s"}`, escapeJson(toApiKey));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
@@ -1191,9 +1191,9 @@ string imageSpawn(string imageId, string name, string ports, string bootstrap, s
     string body_ = "{";
     string[] fields;
     if (!name.empty) fields ~= format(`"name":"%s"`, escapeJson(name));
-    if (!ports.empty) fields ~= format(`"ports":"%s"`, ports);
+    if (!ports.empty) fields ~= format(`"ports":"%s"`, escapeJson(ports));
     if (!bootstrap.empty) fields ~= format(`"bootstrap":"%s"`, escapeJson(bootstrap));
-    if (!network.empty) fields ~= format(`"network":"%s"`, network);
+    if (!network.empty) fields ~= format(`"network":"%s"`, escapeJson(network));
     import std.array : join;
     body_ ~= fields.join(",") ~ "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
@@ -1657,7 +1657,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
     }
 
     string code = readText(sourceFile);
-    string json = format(`{"language":"%s","code":"%s"`, lang, escapeJson(code));
+    string json = format(`{"language":"%s","code":"%s"`, escapeJson(lang), escapeJson(code));
 
     if (envs.length > 0) {
         json ~= `,"env":{`;
@@ -1665,14 +1665,14 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
             auto parts = e.split("=");
             if (parts.length == 2) {
                 if (i > 0) json ~= ",";
-                json ~= format(`"%s":"%s"`, parts[0], escapeJson(parts[1]));
+                json ~= format(`"%s":"%s"`, escapeJson(parts[0]), escapeJson(parts[1]));
             }
         }
         json ~= "}";
     }
 
     if (artifacts) json ~= `,"return_artifacts":true`;
-    if (!network.empty) json ~= format(`,"network":"%s"`, network);
+    if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
     json ~= "}";
@@ -1701,8 +1701,8 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
         return;
     }
 
-    string json = format(`{"shell":"%s"`, shell.empty ? "bash" : shell);
-    if (!network.empty) json ~= format(`,"network":"%s"`, network);
+    string json = format(`{"shell":"%s"`, escapeJson(shell.empty ? "bash" : shell));
+    if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
     if (tmux) json ~= `,"persistence":"tmux"`;
@@ -1877,9 +1877,9 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     }
 
     if (!name.empty) {
-        string json = format(`{"name":"%s"`, name);
+        string json = format(`{"name":"%s"`, escapeJson(name));
         if (!ports.empty) json ~= format(`,"ports":[%s]`, ports);
-        if (!type.empty) json ~= format(`,"service_type":"%s"`, type);
+        if (!type.empty) json ~= format(`,"service_type":"%s"`, escapeJson(type));
         if (!bootstrap.empty) {
             json ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
         }
@@ -1892,7 +1892,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
                 exit(1);
             }
         }
-        if (!network.empty) json ~= format(`,"network":"%s"`, network);
+        if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
         if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
         json ~= osJsonField(g_targetOs);
         if (createUnfreezeOnDemand) json ~= `,"unfreeze_on_demand":true`;
@@ -1970,7 +1970,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
             stderr.writefln("%sError: --publish requires --source-type (service or snapshot)%s", RED, RESET);
             exit(1);
         }
-        string json = format(`{"source_type":"%s","source_id":"%s"`, sourceType, publish);
+        string json = format(`{"source_type":"%s","source_id":"%s"`, escapeJson(sourceType), escapeJson(publish));
         if (!name.empty) {
             json ~= format(`,"name":"%s"`, escapeJson(name));
         }
@@ -1988,7 +1988,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
             stderr.writefln("%sError: --visibility requires visibility mode (private, unlisted, public)%s", RED, RESET);
             exit(1);
         }
-        string json = format(`{"visibility":"%s"}`, visibility);
+        string json = format(`{"visibility":"%s"}`, escapeJson(visibility));
         string path = format("/images/%s/visibility", pathId(visibilityId));
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
         string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/" ~ visibilityId ~ "/visibility"), authHeaders, bodyFile(json));

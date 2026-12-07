@@ -3179,7 +3179,7 @@ void cmdImage(NSArray* args) {
             exit(1);
         }
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/grant", grantId];
-        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"trusted_api_key", nil];
+        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"api_key", nil];
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         printf("%sAccess granted to %s%s\n", [GREEN UTF8String], [trustedKey UTF8String], [RESET UTF8String]);
         return;
@@ -3191,7 +3191,7 @@ void cmdImage(NSArray* args) {
             exit(1);
         }
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/revoke", revokeId];
-        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"trusted_api_key", nil];
+        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"api_key", nil];
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         printf("%sAccess revoked from %s%s\n", [GREEN UTF8String], [trustedKey UTF8String], [RESET UTF8String]);
         return;

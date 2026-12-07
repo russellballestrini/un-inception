@@ -1453,7 +1453,7 @@ string image_set_visibility(const string& image_id, const string& visibility, co
 
 string image_grant_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/grant";
-    string body = "{\"trusted_api_key\":\"" + escape_json(trusted_key) + "\"}";
+    string body = "{\"api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -1463,7 +1463,7 @@ string image_grant_access(const string& image_id, const string& trusted_key, con
 
 string image_revoke_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
     string path = "/images/" + image_id + "/revoke";
-    string body = "{\"trusted_api_key\":\"" + escape_json(trusted_key) + "\"}";
+    string body = "{\"api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "

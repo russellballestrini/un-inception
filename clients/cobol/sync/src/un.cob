@@ -99,6 +99,9 @@
        01  WS-JSON-OUTPUT      PIC X(8).
        01  WS-IMAGE-SOURCE-TYPE PIC X(32).
        01  WS-IMAGE-VISIBILITY PIC X(32).
+       01  WS-IMAGE-FILTER     PIC X(16).
+       01  WS-IMAGE-ACTION     PIC X(16).
+       01  WS-IMAGE-KEY        PIC X(256).
        01  WS-ARG4             PIC X(256).
        01  WS-ARG5             PIC X(256).
        01  WS-UNFREEZE-ON-DEMAND PIC X(8).
@@ -1698,6 +1701,9 @@
            MOVE SPACES TO WS-PORTS.
            MOVE SPACES TO WS-IMAGE-SOURCE-TYPE.
            MOVE SPACES TO WS-IMAGE-VISIBILITY.
+           MOVE SPACES TO WS-IMAGE-FILTER.
+           MOVE SPACES TO WS-IMAGE-ACTION.
+           MOVE SPACES TO WS-IMAGE-KEY.
 
       *> Parse image arguments
            ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
@@ -1732,10 +1738,37 @@
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM PARSE-IMAGE-CLONE-ARGS
                PERFORM IMAGE-CLONE
+           ELSE IF WS-ARG2 = "--owned"
+               MOVE "owned" TO WS-IMAGE-FILTER
+               PERFORM IMAGE-FILTER-LIST
+           ELSE IF WS-ARG2 = "--shared"
+               MOVE "shared" TO WS-IMAGE-FILTER
+               PERFORM IMAGE-FILTER-LIST
+           ELSE IF WS-ARG2 = "--public"
+               MOVE "public" TO WS-IMAGE-FILTER
+               PERFORM IMAGE-FILTER-LIST
+           ELSE IF WS-ARG2 = "--grant" OR WS-ARG2 = "--revoke"
+               IF WS-ARG2 = "--grant"
+                   MOVE "grant" TO WS-IMAGE-ACTION
+               ELSE
+                   MOVE "revoke" TO WS-IMAGE-ACTION
+               END-IF
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               ACCEPT WS-IMAGE-KEY FROM ARGUMENT-VALUE
+               PERFORM IMAGE-ACCESS
+           ELSE IF WS-ARG2 = "--trusted"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM IMAGE-TRUSTED
+           ELSE IF WS-ARG2 = "--transfer"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               ACCEPT WS-IMAGE-KEY FROM ARGUMENT-VALUE
+               PERFORM IMAGE-TRANSFER
            ELSE
                DISPLAY "Error: Use --list, --info, --delete, "
                    "--lock, --unlock, --publish, --visibility, "
-                   "--spawn, or --clone" UPON SYSERR
+                   "--spawn, --clone, --owned, --shared, --public, "
+                   "--grant ID KEY, --revoke ID KEY, --trusted ID, "
+                   "or --transfer ID KEY" UPON SYSERR
                MOVE 1 TO RETURN-CODE
            END-IF.
 
@@ -1976,6 +2009,79 @@
                "-H 'Content-Type: application/json' "
                "--data-binary @- && "
                "printf '\033[32m%s\033[0m\n' 'Image cloned'"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       IMAGE-FILTER-LIST.
+      *> GET /images/owned, /images/shared or /images/public
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/images/$UN_IMG_FILTER:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ "
+               "-X GET ""$UN_API/images/$UN_IMG_FILTER"" "
+               ") || exit 1; printf '%s\n' ""$R"" | jq ."
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       IMAGE-ACCESS.
+      *> POST /images/ID/grant or /images/ID/revoke, body api_key = KEY
+           IF WS-ID = SPACES OR WS-IMAGE-KEY = SPACES
+               DISPLAY "Error: --grant/--revoke requires ID and KEY"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           STRING "TS=$(date +%s); "
+               "BODY=$(jq -cn '{api_key: env.UN_IMG_KEY}') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/$UN_IMG_ACT:$BODY"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/images/$UN_ID/$UN_IMG_ACT"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Image $UN_IMG_ACT ok: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       IMAGE-TRUSTED.
+      *> GET /images/ID/trusted (trusted_keys, falling back to trusted)
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/images/$UN_ID/trusted:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ "
+               "-X GET ""$UN_API/images/$UN_ID/trusted"" "
+               ") || exit 1; printf '%s\n' ""$R"" | "
+               "jq '.trusted_keys // .trusted // []'"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       IMAGE-TRANSFER.
+      *> POST /images/ID/transfer, body to_api_key = KEY
+           IF WS-ID = SPACES OR WS-IMAGE-KEY = SPACES
+               DISPLAY "Error: --transfer requires ID and KEY"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           STRING "TS=$(date +%s); "
+               "BODY=$(jq -cn '{to_api_key: env.UN_IMG_KEY}') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/transfer:$BODY"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/images/$UN_ID/transfer"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Image transferred: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2595,6 +2701,12 @@
            DISPLAY WS-IMAGE-SOURCE-TYPE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_VIS" UPON ENVIRONMENT-NAME.
            DISPLAY WS-IMAGE-VISIBILITY UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_IMG_FILTER" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-FILTER UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_IMG_ACT" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-ACTION UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_IMG_KEY" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-KEY UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_TYPE" UPON ENVIRONMENT-NAME.
            DISPLAY WS-TYPE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_SHELL" UPON ENVIRONMENT-NAME.
