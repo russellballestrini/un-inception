@@ -481,10 +481,17 @@ function validatePathSegment(value, label = 'resource ID') {
 }
 
 function writePrivateAtomic(targetPath, content) {
+  // Refuse to replace a symlink (dangling ones included) at our target path
+  let st = null;
+  try { st = fs.lstatSync(targetPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  if (st && st.isSymbolicLink()) throw new Error('Refusing to follow symlink: ' + targetPath);
   const rand = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${rand}.tmp`);
   try {
-    fs.writeFileSync(tmp, content, { flag: 'wx', mode: 0o600 });
+    // 'wx' semantics (O_CREAT|O_EXCL) plus O_NOFOLLOW where the platform has it
+    const c = fs.constants;
+    const fd = fs.openSync(tmp, c.O_WRONLY | c.O_CREAT | c.O_EXCL | (c.O_NOFOLLOW || 0), 0o600);
+    try { fs.writeSync(fd, content); } finally { fs.closeSync(fd); }
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, targetPath);
   } catch (err) {
@@ -1873,6 +1880,158 @@ async function image(prompt, options = {}) {
 }
 
 // ES Module exports
+// ============================================================================
+// PaaS Logs Functions
+// ============================================================================
+
+// Platform logs live on the portal (RequireLogAccess, partner keys), not the API host:
+// GET {PORTAL_BASE}/logs/{api|portal|pool/NODE|all}[/stream]. HMAC signs the path only.
+
+const LOGS_BATCH_TIMEOUT_MS = 120000;
+const LOGS_CONNECT_TIMEOUT_MS = 30000;
+const LOGS_READ_TIMEOUT_MS = 120000;
+
+function logsPath(source, stream = false) {
+  const raw = (source === null || source === undefined || source === '') ? 'all' : source;
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid log source: ${JSON.stringify(source)}`);
+  }
+  let normalized;
+  if (raw === 'all' || raw === 'api' || raw === 'portal') {
+    normalized = raw;
+  } else if (raw.startsWith('pool/')) {
+    const node = validatePathSegment(raw.slice(5), 'pool node');
+    normalized = `pool/${node}`;
+  } else {
+    throw new Error(`Invalid log source: ${JSON.stringify(source)}`);
+  }
+  return `/logs/${normalized}${stream ? '/stream' : ''}`;
+}
+
+function logsQuery(params) {
+  const parts = Object.entries(params)
+    .filter(([, v]) => v !== null && v !== undefined && v !== '')
+    .map(([k, v]) => `${k}=${percentEncode(v)}`);
+  return parts.length ? `?${parts.join('&')}` : '';
+}
+
+/**
+ * Signed GET to the portal; resolves to the fetch Response (caller checks status).
+ * Redirects are never followed (signed headers stay with our portal host).
+ * Batch requests get a total timeout; streams get a connect timeout here and
+ * the caller enforces an idle-read timeout through `controller`.
+ */
+async function portalLogsGet(urlPath, query, publicKey, secretKey, stream = false, controller = null) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const headers = {
+    'Authorization': `Bearer ${publicKey}`,
+    'X-Timestamp': timestamp.toString(),
+    'X-Signature': await signRequest(secretKey, timestamp, 'GET', urlPath, null),
+    'User-Agent': 'un-js/2.0',
+  };
+  if (stream) headers['Accept'] = 'text/event-stream';
+  const options = { method: 'GET', headers, redirect: 'manual' };
+  if (!stream) {
+    options.signal = AbortSignal.timeout(LOGS_BATCH_TIMEOUT_MS);
+    return fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
+  }
+  const ctl = controller || new AbortController();
+  options.signal = ctl.signal;
+  const connectTimer = setTimeout(() => ctl.abort(new Error('connect timeout')), LOGS_CONNECT_TIMEOUT_MS);
+  try {
+    return await fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
+  } finally {
+    clearTimeout(connectTimer);
+  }
+}
+
+/**
+ * Yield {source, line} per SSE data event from a fetch Response body; comments yield nothing.
+ * When `controller` is given, aborts the stream after LOGS_READ_TIMEOUT_MS with no bytes.
+ */
+async function* sseEntries(response, controller = null) {
+  const decoder = new TextDecoder();
+  let buf = '';
+  let idleTimer = null;
+  const arm = () => {
+    if (!controller) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => controller.abort(new Error('read timeout')), LOGS_READ_TIMEOUT_MS);
+  };
+  arm();
+  try {
+    for await (const chunk of response.body) {
+      arm();
+      buf += decoder.decode(chunk, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith('data: ')) continue;
+        const data = line.substring(6);
+        if (data === ':keepalive') continue;
+        let entry;
+        try { entry = JSON.parse(data); } catch (e) { yield { source: null, line: data }; continue; }
+        if (entry && typeof entry === 'object') {
+          if ('line' in entry) yield { source: entry.source ?? null, line: entry.line };
+        } else {
+          yield { source: null, line: data };
+        }
+      }
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+  }
+}
+
+/**
+ * Fetch batch logs from the portal (partner log access).
+ *
+ * Args:
+ *   source: Log source - "all", "api", "portal", "pool/cammy", "pool/ai"
+ *   lines: Number of lines to fetch (1-10000)
+ *   since: Time window - "1m", "5m", "1h", "1d"
+ *   grep: Optional filter pattern
+ *   publicKey: API public key
+ *   secretKey: API secret key
+ *   level: Optional minimum level (debug, info, notice, warning, err, crit)
+ *
+ * Returns: Promise<Object> ({source, lines:[...]} or, for "all", {sources, lines:[{source,line}]})
+ * Throws: UnsandboxAPIError (PaymentRequiredError / RateLimitedError) on non-200
+ */
+async function logsFetch(source = 'all', lines = 100, since = '5m', grep = null, publicKey, secretKey, level = null) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  const n = Math.max(1, Math.min(10000, parseInt(lines, 10) || 1));
+  const response = await portalLogsGet(logsPath(source), logsQuery({ lines: n, since, grep, level }), publicKey, secretKey);
+  if (response.status !== 200) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+/**
+ * Stream logs from the portal via Server-Sent Events (one connection).
+ *
+ * Args:
+ *   source: Log source - "all", "api", "portal", "pool/cammy", "pool/ai"
+ *   grep: Optional filter pattern
+ *   callback: Function called for each log line (signature: callback(source, line))
+ *   publicKey: API public key
+ *   secretKey: API secret key
+ *   level: Optional minimum level
+ *
+ * Returns: Promise<void> (resolves when the server closes; rejects on read timeout)
+ */
+async function logsStream(source = 'all', grep = null, callback = null, publicKey, secretKey, level = null) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  const controller = new AbortController();
+  const response = await portalLogsGet(logsPath(source, true), logsQuery({ grep, level }), publicKey, secretKey, true, controller);
+  if (response.status !== 200) throw await apiErrorFromResponse(response);
+  for await (const e of sseEntries(response, controller)) {
+    const src = e.source || source;
+    if (callback) callback(src, e.line);
+    else console.log(`${src.padEnd(12)} ${e.line}`);
+  }
+}
+
 export {
   UnsandboxAPIError,
   PaymentRequiredError,
@@ -1940,6 +2099,9 @@ export {
   keysSelf,
   buyCreditUrl,
   createInvoice,
+  // PaaS logs (partner keys)
+  logsFetch,
+  logsStream,
   INVOICE_COIN_MINIMUMS,
   // Image generation
   image,
@@ -2016,6 +2178,9 @@ export default {
   keysSelf,
   buyCreditUrl,
   createInvoice,
+  // PaaS logs (partner keys)
+  logsFetch,
+  logsStream,
   INVOICE_COIN_MINIMUMS,
   // Image generation
   image,
@@ -2040,6 +2205,10 @@ USAGE:
   node un_async.js service [options]           Service management
   node un_async.js snapshot [options]          Snapshot management
   node un_async.js key                         Check API key validity
+  node un_async.js key --buy-credit            Open portal to buy credit
+  node un_async.js key --rotate                Rotate this key's secret (sudo OTP); updates accounts.csv
+  node un_async.js key --rotate --otp CODE     Finish a rotation started without a terminal
+  node un_async.js paas logs [options]         Platform logs (partner keys; -h for options)
 
 GLOBAL OPTIONS:
   -s, --shell <lang>      Language for inline code execution
@@ -2361,6 +2530,9 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--rotate') {
       result.rotate = true;
+      i++;
+    } else if (arg === '--buy-credit') {
+      result.buyCredit = true;
       i++;
     } else if (arg === '--otp') {
       result.otp = args[++i];
@@ -2799,6 +2971,33 @@ async function handleSnapshot(opts) {
 }
 
 /**
+ * Handle key --buy-credit: open our portal's buy credit page.
+ * Launches the opener with an argv array (execFile, no shell) so nothing in
+ * the URL is ever interpreted by a shell.
+ */
+async function handleKeyBuyCredit(opts) {
+  const [pk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
+  const url = buyCreditUrl(pk, PORTAL_BASE);
+  let parsed = null;
+  try { parsed = new URL(url); } catch (e) { parsed = null; }
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    console.error(`Error: Refusing to open non-http(s) URL: ${url}`);
+    process.exit(1);
+  }
+  console.log('Opening buy credit page in browser...');
+  console.log(`If browser doesn't open, visit: ${url}`);
+  try {
+    const { execFile } = await import('child_process');
+    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+    const child = execFile(opener, [url], { windowsHide: true }, () => { /* no browser: the URL above is enough */ });
+    child.on('error', () => {});
+    child.unref();
+  } catch (e) {
+    // no browser: the URL above is enough
+  }
+}
+
+/**
  * Handle key command.
  */
 async function handleKey(opts) {
@@ -3156,11 +3355,205 @@ async function handleExecute(opts) {
   }
 }
 
+// ============================================================================
+// `un paas logs` - mirrors the C client's flags, output and exit codes
+// ============================================================================
+
+const PAAS_LOGS_HELP = `Usage: un_async.js paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: since last run, else 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  --account N        Account index in accounts.csv
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.`;
+
+function defaultLogCursorPath() {
+  return path.join(process.env.HOME || process.env.USERPROFILE || '', '.unsandbox', 'paas_log_cursor');
+}
+
+function readLogCursor(cursorPath) {
+  try {
+    // Never read through a symlink
+    if (fs.lstatSync(cursorPath).isSymbolicLink()) return null;
+    const ts = parseInt(fs.readFileSync(cursorPath, 'utf8').trim(), 10);
+    if (!(ts > 0)) return null;
+    return `${Math.max(5, Math.floor(Date.now() / 1000) - ts)}s`;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeLogCursor(cursorPath) {
+  try {
+    fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
+    writePrivateAtomic(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);
+  } catch (e) { /* best effort */ }
+}
+
+async function httpErrorText(response) {
+  return formatHttpError(await apiErrorFromResponse(response));
+}
+
+async function paasCommand(argv) {
+  if (argv.length === 0) {
+    console.error('Usage: un_async.js paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs');
+    return 1;
+  }
+  if (argv[0] === '-h' || argv[0] === '--help') {
+    console.error('Usage: un_async.js paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs');
+    return 0;
+  }
+  if (argv[0] !== 'logs') {
+    console.error(`Error: Unknown paas command '${argv[0]}'`);
+    return 1;
+  }
+  let source = 'all', lines = 100, since = null, grep = null, level = null;
+  let follow = false, asJson = false, pk = null, sk = null, account;
+  let cursorPath = defaultLogCursorPath();
+  const a = argv.slice(1);
+  const clamp = (v) => Math.max(1, Math.min(10000, parseInt(v, 10) || 0));
+  for (let i = 0; i < a.length; i++) {
+    const has = i + 1 < a.length;
+    const x = a[i];
+    if (x === '-p' && has) pk = a[++i];
+    else if (x === '-k' && has) sk = a[++i];
+    else if ((x === '--account' || x === '-A') && has) account = parseInt(a[++i], 10) || 0;
+    else if (x === '--source' && has) source = a[++i];
+    else if (x === '--all') source = 'all';
+    else if (x === '--api') source = 'api';
+    else if (x === '--portal') source = 'portal';
+    else if (x === '--pool' && has) source = `pool/${a[++i]}`;
+    else if ((x === '--lines' || x === '-n') && has) lines = clamp(a[++i]);
+    else if (x === '--since' && has) since = a[++i];
+    else if (x === '--grep' && has) grep = a[++i];
+    else if ((x === '--level' || x === '-l') && has) level = a[++i];
+    else if (x === '--follow' || x === '-f') follow = true;
+    else if (x === '--json') asJson = true;
+    else if (x === '--cursor-file' && has) cursorPath = path.resolve(a[++i]);
+    else if (x === '-h' || x === '--help') { console.error(PAAS_LOGS_HELP); return 0; }
+  }
+  try {
+    logsPath(source); // validate source before touching credentials or network
+  } catch (e) {
+    console.error(`Error: ${e.message}`);
+    return 1;
+  }
+  let publicKey, secretKey;
+  try {
+    [publicKey, secretKey] = resolveCredentials(pk, sk, account);
+  } catch (e) {
+    console.error(`Error: ${e.message}`);
+    return 1;
+  }
+  if (since === null) since = readLogCursor(cursorPath) || '5m';
+  if (follow) return paasLogsFollow(source, grep, level, publicKey, secretKey);
+
+  let response;
+  try {
+    response = await portalLogsGet(logsPath(source), logsQuery({ lines, since, grep, level }), publicKey, secretKey);
+  } catch (e) {
+    console.error(`Error: Network error fetching logs: ${e.cause ? e.cause.message : e.message}`);
+    return 1;
+  }
+  if (response.status !== 200) {
+    console.error(await httpErrorText(response));
+    return 1;
+  }
+  const text = await response.text();
+  writeLogCursor(cursorPath);
+  if (asJson) {
+    console.log(text);
+    return 0;
+  }
+  let entries;
+  try {
+    entries = JSON.parse(text).lines;
+    if (!Array.isArray(entries)) throw new Error('no lines');
+  } catch (e) {
+    console.error('Error: Invalid response format');
+    return 1;
+  }
+  for (const e of entries) {
+    if (e && typeof e === 'object') {
+      if (e.source != null) console.log(`${String(e.source).padEnd(12)} ${e.line ?? ''}`);
+      else console.log(e.line ?? '');
+    } else {
+      console.log(e);
+    }
+  }
+  return 0;
+}
+
+async function paasLogsFollow(source, grep, level, publicKey, secretKey) {
+  console.error(`Streaming ${source} logs... (Ctrl+C to stop)`);
+  process.on('SIGINT', () => process.exit(0));
+  const urlPath = logsPath(source, true);
+  let delay = 2, lastRecv = 0, reconnect = false;
+  for (;;) {
+    let since = null;
+    if (reconnect && lastRecv > 0) since = `${Math.max(10, Math.floor(Date.now() / 1000 - lastRecv) + 5)}s`;
+    const connected = Date.now();
+    const controller = new AbortController();
+    try {
+      // fresh signature each connection (timestamps expire)
+      const response = await portalLogsGet(urlPath, logsQuery({ grep, level, since }), publicKey, secretKey, true, controller);
+      const status = response.status;
+      if (status === 401 || status === 403) {
+        const err = await apiErrorFromResponse(response);
+        console.error(err instanceof PaymentRequiredError ? formatHttpError(err) : `Error: HTTP ${status} (auth failed)`);
+        return 1;
+      }
+      if (status === 200) {
+        for await (const e of sseEntries(response, controller)) {
+          console.log(e.source != null ? `${String(e.source).padEnd(12)} ${e.line}` : e.line);
+          lastRecv = Date.now() / 1000;
+        }
+      } else if (status === 429) {
+        // rate limited: honour Retry-After, then reconnect
+        const err = await apiErrorFromResponse(response);
+        console.error(formatHttpError(err));
+        if (err.retryAfter && err.retryAfter > 0) delay = Math.min(60, Math.max(delay, err.retryAfter));
+      } else if (status < 500) {
+        console.error(await httpErrorText(response));
+        return 1;
+      }
+    } catch (e) { /* dropped connection or timeout: reconnect silently */ }
+    controller.abort();
+    if (Date.now() - connected > 30000) delay = 2;
+    await sleep(delay * 1000);
+    delay = Math.min(30, delay * 2);
+    reconnect = true;
+  }
+}
+
 /**
  * Main CLI entry point.
  */
 async function cliMain() {
   const args = process.argv.slice(2);
+
+  if (args[0] === 'paas') {
+    process.exitCode = await paasCommand(args.slice(1));
+    return;
+  }
 
   if (args.length === 0) {
     console.log(HELP_TEXT);
@@ -3188,6 +3581,8 @@ async function cliMain() {
       case 'key':
         if (opts.rotate) {
           await handleKeyRotate(opts);
+        } else if (opts.buyCredit) {
+          await handleKeyBuyCredit(opts);
         } else {
           await handleKey(opts);
         }

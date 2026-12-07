@@ -353,6 +353,69 @@ public class UnsandboxAsync {
         }
     }
 
+    /**
+     * Atomically write sensitive file contents with 0600 permissions using an
+     * unpredictable random temp filename opened with CREATE_NEW (O_CREAT|O_EXCL),
+     * refusing symlinks.
+     */
+    private static void writeFileAtomic0600(Path target, byte[] bytes) throws IOException {
+        Path absTarget = target.toAbsolutePath();
+        if (Files.isSymbolicLink(absTarget)) {
+            throw new IOException("Refusing to follow symlink: " + absTarget);
+        }
+        Path dir = absTarget.getParent();
+        ensureDir0700(dir);
+        byte[] rand = new byte[16];
+        new java.security.SecureRandom().nextBytes(rand);
+        StringBuilder hex = new StringBuilder(32);
+        for (byte b : rand) {
+            hex.append(String.format("%02x", b));
+        }
+        Path tmp = dir.resolve("." + absTarget.getFileName() + "." + hex + ".tmp");
+        java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
+            java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
+        boolean created = false;
+        try {
+            java.util.Set<? extends java.nio.file.OpenOption> opts = java.util.EnumSet.of(
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.CREATE_NEW
+            );
+            try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(
+                    tmp, opts, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))) {
+                created = true;
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+            } catch (UnsupportedOperationException e) {
+                try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(tmp, opts)) {
+                    created = true;
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes);
+                    while (buf.hasRemaining()) {
+                        ch.write(buf);
+                    }
+                }
+            }
+            try {
+                Files.setPosixFilePermissions(tmp, perms);
+            } catch (UnsupportedOperationException ignored) {
+            }
+            try {
+                Files.move(tmp, absTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, absTarget, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            if (created) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
+            }
+            throw e;
+        }
+    }
     private static Path getUnsandboxDir() {
         String home = System.getenv("HOME");
         if (home == null || home.isEmpty()) {
@@ -395,9 +458,28 @@ public class UnsandboxAsync {
     }
 
     private static String[] resolveCredentials(String publicKey, String secretKey) {
+        return resolveCredentials(publicKey, secretKey, -1);
+    }
+
+    /** Like {@link #resolveCredentials(String, String)}; accountIndex >= 0 (--account N) picks an accounts.csv row before env vars. */
+    private static String[] resolveCredentials(String publicKey, String secretKey, int explicitAccount) {
         // Tier 1: Method arguments
         if (publicKey != null && !publicKey.isEmpty() && secretKey != null && !secretKey.isEmpty()) {
             return new String[]{publicKey, secretKey};
+        }
+
+        // Explicit account index (e.g. --account N from CLI)
+        if (explicitAccount >= 0) {
+            String[] picked = loadCredentialsFromCsv(getUnsandboxDir().resolve("accounts.csv"), explicitAccount);
+            if (picked == null) {
+                picked = loadCredentialsFromCsv(Paths.get("accounts.csv"), explicitAccount);
+            }
+            if (picked != null) {
+                return picked;
+            }
+            throw new CredentialsException(
+                "No credentials found at account index " + explicitAccount + " in accounts.csv"
+            );
         }
 
         // Tier 2: Environment variables
@@ -2564,6 +2646,425 @@ public class UnsandboxAsync {
     }
 
     // ========================================================================
+    // PaaS Logs API (portal: GET /logs/{source}[/stream])
+    // ========================================================================
+
+    /**
+     * Fetch batch logs from the portal: GET {portal}/logs/{source}.
+     *
+     * @param source Log source: "all", "api", "portal", "pool/cammy", "pool/ai"
+     * @param lines Number of lines (1-10000)
+     * @param since Time window: "1m", "5m", "1h", "1d" (null for server default)
+     * @param grep Optional filter pattern (null for no filter)
+     * @param level Optional minimum level (debug, info, notice, warning, err, crit)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture with the parsed response (contains "lines")
+     */
+    public static CompletableFuture<Map<String, Object>> logsFetch(
+        String source,
+        int lines,
+        String since,
+        String grep,
+        String level,
+        String publicKey,
+        String secretKey
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                String[] creds = resolveCredentials(publicKey, secretKey);
+                String[] res = logsFetchRaw(creds, source, lines, since, grep, level);
+                int code = Integer.parseInt(res[0]);
+                if (code != 200) {
+                    throw ApiException.fromResponse(code, res[1], res[2]);
+                }
+                return parseJson(res[1]);
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+        }, executor);
+    }
+
+    /** Batch logs without a level filter. */
+    public static CompletableFuture<Map<String, Object>> logsFetch(
+        String source,
+        int lines,
+        String since,
+        String grep,
+        String publicKey,
+        String secretKey
+    ) {
+        return logsFetch(source, lines, since, grep, null, publicKey, secretKey);
+    }
+
+    /** Portal logs path: /logs/{source}[/stream]. */
+    private static String logsPath(String source, boolean stream) {
+        if (source == null || source.isEmpty()) {
+            return "/logs/all" + (stream ? "/stream" : "");
+        }
+        String[] parts = source.split("/", -1);
+        if (parts.length == 1) {
+            return "/logs/" + validatePathSegment(parts[0], "source") + (stream ? "/stream" : "");
+        }
+        if (parts.length == 2 && "pool".equals(parts[0])) {
+            return "/logs/pool/" + validatePathSegment(parts[1], "pool node") + (stream ? "/stream" : "");
+        }
+        throw new IllegalArgumentException("Invalid log source: " + source);
+    }
+
+    /** Query string from key/value pairs, percent-encoded, empty values skipped. */
+    private static String logsQuery(String... kv) throws UnsupportedEncodingException {
+        StringBuilder q = new StringBuilder();
+        for (int i = 0; i + 1 < kv.length; i += 2) {
+            if (kv[i + 1] == null || kv[i + 1].isEmpty()) continue;
+            q.append(q.length() == 0 ? '?' : '&').append(kv[i]).append('=')
+             .append(java.net.URLEncoder.encode(kv[i + 1], "UTF-8").replace("+", "%20"));
+        }
+        return q.toString();
+    }
+
+    /** Signed GET to the portal; HMAC covers the path only (server checks conn.request_path). */
+    private static HttpURLConnection portalGet(String[] creds, String path, String query, int readTimeout) throws IOException {
+        long timestamp = System.currentTimeMillis() / 1000;
+        HttpURLConnection conn = (HttpURLConnection) new URL(PORTAL_BASE + path + query).openConnection();
+        // Never follow redirects: HMAC headers must not leak to another host
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(30000);
+        conn.setReadTimeout(readTimeout);
+        conn.setRequestProperty("Authorization", "Bearer " + creds[0]);
+        conn.setRequestProperty("X-Timestamp", String.valueOf(timestamp));
+        conn.setRequestProperty("X-Signature", signRequest(creds[1], timestamp, "GET", path, null));
+        conn.setRequestProperty("User-Agent", "un-java-async/2.0");
+        return conn;
+    }
+
+    /** Returns {status, body, Retry-After header}. */
+    private static String[] logsFetchRaw(String[] creds, String source, int lines, String since, String grep, String level) throws IOException {
+        String q = logsQuery("lines", String.valueOf(lines > 0 ? lines : 100), "since", since, "grep", grep, "level", level);
+        HttpURLConnection conn = portalGet(creds, logsPath(source, false), q, DEFAULT_TIMEOUT_MS);
+        try {
+            int code = conn.getResponseCode();
+            String body = readBody(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
+            return new String[] { String.valueOf(code), body, conn.getHeaderField("Retry-After") };
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /**
+     * Interface for receiving streamed log lines.
+     */
+    public interface LogCallback {
+        /**
+         * Called for each log line received.
+         *
+         * @param source The log source (e.g., "api", "portal"; "" when unknown)
+         * @param line The log line content
+         */
+        void onLogLine(String source, String line);
+    }
+
+    /**
+     * Stream logs via SSE (one connection, no reconnect). Completes when the
+     * server closes the stream: true on a clean 200 stream, false otherwise.
+     */
+    public static CompletableFuture<Boolean> logsStream(
+        String source,
+        String grep,
+        LogCallback callback,
+        String publicKey,
+        String secretKey
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            String[] creds = resolveCredentials(publicKey, secretKey);
+            return logsStreamOnce(creds, source, grep, null, null, callback, null) == 200;
+        }, executor);
+    }
+
+    /**
+     * Stream logs until cancelled, reconnecting on drops (2 s backoff doubling
+     * to 30 s, since= overlap). Completes with the HTTP status that ended the
+     * stream (a 4xx), or 0 when interrupted.
+     */
+    public static CompletableFuture<Integer> logsFollowAsync(
+        String source,
+        String grep,
+        String level,
+        LogCallback callback,
+        String publicKey,
+        String secretKey
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            String[] creds = resolveCredentials(publicKey, secretKey);
+            return logsFollow(creds, source, grep, level, callback, null);
+        }, executor);
+    }
+
+    /**
+     * One SSE connection; returns HTTP status (0 on a network error). On a non-200
+     * status, errOut (when non-null, length >= 2) receives {body, Retry-After header}.
+     */
+    private static int logsStreamOnce(String[] creds, String source, String grep, String level, String since,
+                                      LogCallback callback, String[] errOut) {
+        HttpURLConnection conn = null;
+        try {
+            conn = portalGet(creds, logsPath(source, true), logsQuery("grep", grep, "level", level, "since", since), 0);
+            conn.setRequestProperty("Accept", "text/event-stream");
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                String errBody = readBody(conn.getErrorStream());
+                if (errOut != null && errOut.length >= 2) {
+                    errOut[0] = errBody;
+                    errOut[1] = conn.getHeaderField("Retry-After");
+                }
+                return code;
+            }
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (!line.startsWith("data:")) continue;
+                    String data = line.substring(5).trim();
+                    if (data.isEmpty() || data.equals(":keepalive") || callback == null) continue;
+                    String src = "";
+                    String text = data;
+                    if (data.startsWith("{")) {
+                        Map<String, Object> ev;
+                        try {
+                            ev = parseJson(data);
+                        } catch (RuntimeException e) {
+                            continue;
+                        }
+                        if (ev == null || !(ev.get("line") instanceof String)) continue;
+                        text = (String) ev.get("line");
+                        src = ev.get("source") instanceof String ? (String) ev.get("source") : "";
+                    }
+                    callback.onLogLine(src, text);
+                }
+            } catch (IOException e) {
+                // dropped connection: caller reconnects
+            }
+            return 200;
+        } catch (IOException e) {
+            return 0;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * Print a logs HTTP error: our API message, plus top-up URL on credit-required
+     * 402/403 and retry hint on 429. A bare 401 with no message reads "authentication failed".
+     */
+    private static void printLogsHttpError(int code, String body, String retryAfter) {
+        ApiException ex = new ApiException("HTTP " + code, code, body != null ? body : "", retryAfter);
+        if (ex.getApiMessage() != null || ex.isCreditRequired() || code == 429) {
+            System.err.println(ex.formatHint().replaceFirst("^Error: ", "Error: HTTP " + code + " — "));
+        } else if (code == 401) {
+            System.err.println("Error: HTTP 401 (authentication failed)");
+        } else {
+            System.err.println("Error: HTTP " + code);
+        }
+    }
+
+    /**
+     * Blocking follow loop (runs on the caller's thread). On a 4xx exit, errOut
+     * (when non-null, length >= 2) receives {body, Retry-After header}.
+     */
+    private static int logsFollow(String[] creds, String source, String grep, String level, LogCallback callback,
+                                  String[] errOut) {
+        int delay = 2;
+        final long[] lastRecv = {0};
+        String since = null;
+        LogCallback cb = (src, l) -> {
+            lastRecv[0] = System.currentTimeMillis() / 1000;
+            if (callback != null) callback.onLogLine(src, l);
+        };
+        while (true) {
+            long start = System.currentTimeMillis() / 1000;
+            int code = logsStreamOnce(creds, source, grep, level, since, cb, errOut);
+            if (System.currentTimeMillis() / 1000 - start > 30) delay = 2;
+            if (code >= 400 && code < 500) return code;
+            try {
+                Thread.sleep(delay * 1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return 0;
+            }
+            delay = Math.min(delay * 2, 30);
+            if (lastRecv[0] > 0) {
+                long gap = System.currentTimeMillis() / 1000 - lastRecv[0] + 5;
+                since = Math.max(gap, 10) + "s";
+            }
+        }
+    }
+
+    private static Path logCursorPath() {
+        String home = System.getProperty("user.home");
+        String env = System.getenv("HOME");
+        if (env != null && !env.isEmpty()) home = env;
+        return Paths.get(home, ".unsandbox", "paas_log_cursor");
+    }
+
+    private static String readLogCursor(Path override) {
+        try {
+            Path p = override != null ? override : logCursorPath();
+            if (Files.isSymbolicLink(p)) return null;
+            long ts = Long.parseLong(new String(Files.readAllBytes(p), StandardCharsets.UTF_8).trim());
+            if (ts <= 0) return null;
+            long ago = Math.max(System.currentTimeMillis() / 1000 - ts, 5);
+            return ago + "s";
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void writeLogCursor(Path override) {
+        try {
+            writeFileAtomic0600(override != null ? override : logCursorPath(),
+                ((System.currentTimeMillis() / 1000) + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            // cursor is best effort
+        }
+    }
+
+    private static void printPaasLogsHelp() {
+        System.err.print(
+            "Usage: un paas logs [options]\n\n" +
+            "Fetch or stream PaaS production logs.\n\n" +
+            "Sources:\n" +
+            "  --all              All sources (default)\n" +
+            "  --api              API server logs\n" +
+            "  --portal           Portal server logs\n" +
+            "  --pool NODE        Pool node logs (e.g., cammy, ai)\n" +
+            "  --source SOURCE    Source string (api, portal, pool/cammy, all)\n\n" +
+            "Options:\n" +
+            "  --lines N, -n N    Number of lines (default: 100, max: 10000)\n" +
+            "  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)\n" +
+            "  --grep PATTERN     Filter log lines by pattern\n" +
+            "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit\n" +
+            "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)\n" +
+            "  --json             Output raw JSON response\n" +
+            "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)\n" +
+            "  --account N        Use row N of accounts.csv\n" +
+            "  -p KEY             Public key\n" +
+            "  -k KEY             Secret key\n" +
+            "  -h                 Show this help\n\n" +
+            "Requires a partner API key with log access enabled.\n");
+    }
+
+    private static int clampLines(String v) {
+        int n;
+        try { n = Integer.parseInt(v); } catch (NumberFormatException e) { n = 0; }
+        return Math.max(1, Math.min(10000, n));
+    }
+
+    /** `un paas <command>`: currently `logs`. Returns the exit code. */
+    static int cmdPaas(String[] args) {
+        if (args.length < 2) {
+            System.err.print("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.\n");
+            return 1;
+        }
+        if (!args[1].equals("logs")) {
+            System.err.println("Error: Unknown paas command '" + args[1] + "'");
+            System.err.println("Run 'un paas' for available commands.");
+            return 1;
+        }
+        String source = "all", since = null, grep = null, level = null, pk = null, sk = null;
+        int lines = 100, account = -1;
+        boolean follow = false, json = false;
+        Path cursorFile = null;
+        for (int i = 2; i < args.length; i++) {
+            String a = args[i];
+            boolean more = i + 1 < args.length;
+            if (a.equals("-p") && more) pk = args[++i];
+            else if (a.equals("-k") && more) sk = args[++i];
+            else if (a.equals("--account") && more) { try { account = Integer.parseInt(args[++i]); } catch (NumberFormatException e) { account = -1; } }
+            else if (a.equals("--source") && more) source = args[++i];
+            else if (a.equals("--all")) source = "all";
+            else if (a.equals("--api")) source = "api";
+            else if (a.equals("--portal")) source = "portal";
+            else if (a.equals("--pool") && more) source = "pool/" + args[++i];
+            else if ((a.equals("--lines") || a.equals("-n")) && more) lines = clampLines(args[++i]);
+            else if (a.equals("--since") && more) since = args[++i];
+            else if (a.equals("--grep") && more) grep = args[++i];
+            else if ((a.equals("--level") || a.equals("-l")) && more) level = args[++i];
+            else if (a.equals("--follow") || a.equals("-f")) follow = true;
+            else if (a.equals("--json")) json = true;
+            else if (a.equals("--cursor-file") && more) cursorFile = Paths.get(args[++i]);
+            else if (a.equals("-h") || a.equals("--help")) { printPaasLogsHelp(); return 0; }
+        }
+        String[] creds;
+        try {
+            creds = resolveCredentials(pk, sk, account);
+        } catch (CredentialsException e) {
+            creds = null;
+        }
+        if (creds == null || creds[0] == null || creds[0].isEmpty()) {
+            System.err.print("Error: API credentials required.\n  Set UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY env vars, or\n  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n");
+            return 1;
+        }
+        try {
+            logsPath(source, false);
+        } catch (IllegalArgumentException e) {
+            System.err.println("Error: " + e.getMessage());
+            return 1;
+        }
+        if (follow) {
+            System.err.println("Streaming " + source + " logs... (Ctrl+C to stop)");
+            String[] errOut = new String[2];
+            int code = logsFollow(creds, source, grep, level, (src, l) -> {
+                if (src.isEmpty()) System.out.println(l);
+                else System.out.println(String.format("\033[36m%-12s\033[0m %s", src, l));
+                System.out.flush();
+            }, errOut);
+            if (code != 0) printLogsHttpError(code, errOut[0], errOut[1]);
+            return 1;
+        }
+        if (since == null || since.isEmpty()) {
+            since = readLogCursor(cursorFile);
+            if (since == null) since = "5m";
+        }
+        String[] res;
+        try {
+            res = logsFetchRaw(creds, source, lines, since, grep, level);
+        } catch (IOException e) {
+            System.err.println("Error: Network error fetching logs: " + e.getMessage());
+            return 1;
+        }
+        int code = Integer.parseInt(res[0]);
+        if (code != 200) {
+            printLogsHttpError(code, res[1], res[2]);
+            return 1;
+        }
+        writeLogCursor(cursorFile);
+        if (json) {
+            System.out.println(res[1]);
+            return 0;
+        }
+        Map<String, Object> body;
+        try {
+            body = parseJson(res[1]);
+        } catch (Exception e) {
+            body = null;
+        }
+        if (body == null || !(body.get("lines") instanceof List)) {
+            System.err.println("Error: Invalid response format");
+            return 1;
+        }
+        for (Object e : (List<?>) body.get("lines")) {
+            if (e instanceof String) {
+                System.out.println((String) e);
+            } else if (e instanceof Map) {
+                Map<?, ?> m = (Map<?, ?>) e;
+                System.out.println(String.format("\033[36m%-12s\033[0m %s", String.valueOf(m.get("source")), String.valueOf(m.get("line"))));
+            }
+        }
+        return 0;
+    }
+
+    // ========================================================================
     // CLI Implementation
     // ========================================================================
 
@@ -2598,6 +3099,13 @@ public class UnsandboxAsync {
             System.exit(0);
         }
 
+        // paas has its own flags (-n, -l, -f mean lines/level/follow there)
+        if (args[0].equals("paas")) {
+            int rc = cmdPaas(args);
+            shutdown();
+            System.exit(rc);
+        }
+
         // Parse global options
         String publicKey = null;
         String secretKey = null;
@@ -2609,6 +3117,8 @@ public class UnsandboxAsync {
         List<String> files = new ArrayList<>();
         List<String> positionalArgs = new ArrayList<>();
         boolean showHelp = false;
+        boolean rotateKey = false;
+        String otpCode = null;
 
         int i = 0;
         while (i < args.length) {
@@ -2690,6 +3200,16 @@ public class UnsandboxAsync {
                 }
                 files.add(args[++i]);
                 i++;
+            } else if (arg.equals("--otp") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
+                if (i + 1 >= args.length) {
+                    System.err.println("Error: --otp requires an argument");
+                    System.exit(2);
+                }
+                otpCode = args[++i];
+                i++;
+            } else if (arg.equals("--rotate") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
+                rotateKey = true;
+                i++;
             } else if (arg.startsWith("-")) {
                 System.err.println("Error: Unknown option: " + arg);
                 System.exit(2);
@@ -2719,7 +3239,12 @@ public class UnsandboxAsync {
                     handleSnapshot(positionalArgs, publicKey, secretKey);
                     break;
                 case "key":
-                    handleKey(publicKey, secretKey);
+                    if (rotateKey) {
+                        String[] creds = resolveCredentials(publicKey, secretKey);
+                        handleKeyRotate(creds[0], creds[1], otpCode, credentialsCsvPath(publicKey, secretKey, -1));
+                    } else {
+                        handleKey(publicKey, secretKey);
+                    }
                     break;
                 default:
                     // Default: execute code
@@ -2741,6 +3266,8 @@ public class UnsandboxAsync {
         System.out.println("  java UnsandboxAsync service [options]              Manage services");
         System.out.println("  java UnsandboxAsync snapshot [options]             Manage snapshots");
         System.out.println("  java UnsandboxAsync key                            Check API key");
+        System.out.println("  java UnsandboxAsync key --rotate [--otp CODE]      Rotate API key secret (emailed OTP)");
+        System.out.println("  java UnsandboxAsync paas logs [options]            Fetch or stream PaaS logs (paas logs -h)");
         System.out.println();
         System.out.println("Global Options:");
         System.out.println("  -s, --shell LANG      Language for inline code");
@@ -2795,6 +3322,20 @@ public class UnsandboxAsync {
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
         System.out.println("  --clone ID            Clone snapshot");
+        System.out.println();
+        System.out.println("Key Options:");
+        System.out.println("  --rotate              Rotate this key's secret (one-time code emailed to owner)");
+        System.out.println("  --otp CODE            Finish a pending rotation with the emailed code");
+        System.out.println();
+        System.out.println("PaaS Logs Options (java UnsandboxAsync paas logs ...):");
+        System.out.println("  --all | --api | --portal | --pool NODE | --source SRC");
+        System.out.println("  --lines N, -n N       Number of lines (default 100, max 10000)");
+        System.out.println("  --since TIME          Time window (default: since last fetch, else 5m)");
+        System.out.println("  --grep PATTERN        Filter lines");
+        System.out.println("  --level LVL, -l LVL   Min level: debug, info, notice, warning, err, crit");
+        System.out.println("  --follow, -f          Stream via SSE with reconnect");
+        System.out.println("  --json                Raw JSON output");
+        System.out.println("  --cursor-file PATH    Cursor file (default: ~/.unsandbox/paas_log_cursor)");
     }
 
     private static void handleExecute(
@@ -3399,6 +3940,222 @@ public class UnsandboxAsync {
             return;
         }
         printMap(result);
+    }
+
+    /**
+     * The accounts.csv the CLI's credentials came from, or null (flags / env vars).
+     * Mirrors resolveCredentials' tiers.
+     */
+    private static Path credentialsCsvPath(String publicKey, String secretKey, int accountIndex) {
+        if (publicKey != null && !publicKey.isEmpty() && secretKey != null && !secretKey.isEmpty()) {
+            return null;
+        }
+        int index = accountIndex;
+        if (index < 0) {
+            String envPk = System.getenv("UNSANDBOX_PUBLIC_KEY");
+            String envSk = System.getenv("UNSANDBOX_SECRET_KEY");
+            if (envPk != null && !envPk.isEmpty() && envSk != null && !envSk.isEmpty()) {
+                return null;
+            }
+            index = 0;
+            String accountEnv = System.getenv("UNSANDBOX_ACCOUNT");
+            if (accountEnv != null && !accountEnv.isEmpty()) {
+                try {
+                    index = Integer.parseInt(accountEnv);
+                } catch (NumberFormatException e) {
+                    // Use default
+                }
+            }
+        }
+        Path[] candidates = {getUnsandboxDir().resolve("accounts.csv"), Paths.get("accounts.csv")};
+        for (Path candidate : candidates) {
+            if (loadCredentialsFromCsv(candidate, index) != null) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Replace the secret on the line whose first field is publicKey. Every other
+     * line, field, comment and the order stay as they are. Temp file (0600) + rename.
+     */
+    private static boolean rewriteAccountsCsv(Path path, String publicKey, String newSecret) throws IOException {
+        String content = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+        String[] lines = content.split("\n", -1);
+        boolean changed = false;
+        for (int j = 0; j < lines.length; j++) {
+            String stripped = lines[j].trim();
+            if (stripped.isEmpty() || stripped.startsWith("#")) {
+                continue;
+            }
+            String[] fields = lines[j].split(",", -1);
+            if (fields.length >= 2 && fields[0].trim().equals(publicKey)) {
+                fields[1] = newSecret;
+                lines[j] = String.join(",", fields);
+                changed = true;
+                break;
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        writeFileAtomic0600(path, String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
+        return true;
+    }
+
+    /** POST /keys/self/rotate-secret with body {}; returns {status, body, Retry-After header}. */
+    private static Object[] rotatePost(String publicKey, String secretKey, String otp, String challenge) throws IOException {
+        return signedPost(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge);
+    }
+
+    /** Signed POST; returns {statusCode, parsed JSON map, Retry-After header or null} for any status (non-2xx bodies included). */
+    private static Object[] signedPost(String publicKey, String secretKey, String path, String body, String otp, String challenge) throws IOException {
+        long timestamp = System.currentTimeMillis() / 1000;
+        HttpURLConnection conn = (HttpURLConnection) new URL(API_BASE + path).openConnection();
+        int code;
+        String text;
+        String retryAfter;
+        try {
+            // Never follow redirects: HMAC headers must not leak to another host
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setRequestProperty("Authorization", "Bearer " + publicKey);
+            conn.setRequestProperty("X-Timestamp", String.valueOf(timestamp));
+            conn.setRequestProperty("X-Signature", signRequest(secretKey, timestamp, "POST", path, body));
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (otp != null) {
+                conn.setRequestProperty("X-Sudo-OTP", otp);
+                conn.setRequestProperty("X-Sudo-Challenge", challenge != null ? challenge : "");
+            }
+            conn.setDoOutput(true);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            code = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            text = readBody((code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
+        }
+        Map<String, Object> json;
+        try {
+            json = parseJson(text);
+        } catch (Exception e) {
+            json = new HashMap<>();
+        }
+        if (json == null) {
+            json = new HashMap<>();
+        }
+        return new Object[]{code, json, retryAfter};
+    }
+
+    private static boolean stdinIsTerminal() {
+        Console console = System.console();
+        if (console == null) {
+            return false;
+        }
+        try {
+            // Java 22+: a Console may exist even when stdin is redirected.
+            return (Boolean) Console.class.getMethod("isTerminal").invoke(console);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /** un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md). */
+    @SuppressWarnings("unchecked")
+    private static void handleKeyRotate(String publicKey, String secretKey, String otp, Path csvPath) throws Exception {
+        Path unsandboxDir = getUnsandboxDir();
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        StringBuilder hex = new StringBuilder();
+        for (byte b : md.digest(publicKey.getBytes(StandardCharsets.UTF_8))) {
+            hex.append(String.format("%02x", b));
+        }
+        Path challengeFile = unsandboxDir.resolve("rotate-" + hex.substring(0, 16) + ".challenge");
+
+        Object[] resp;
+        if (otp != null) {
+            String challenge;
+            try {
+                if (Files.isSymbolicLink(challengeFile)) {
+                    throw new IOException("Refusing to follow symlink: " + challengeFile);
+                }
+                challenge = new String(Files.readAllBytes(challengeFile), StandardCharsets.UTF_8).trim();
+            } catch (IOException e) {
+                System.err.println("Error: no rotation in progress; run: un key --rotate");
+                System.exit(2);
+                return;
+            }
+            resp = rotatePost(publicKey, secretKey, otp.trim(), challenge);
+            // Keep the challenge on 400/401/403/429/5xx so the user can retry; only
+            // drop it on success or when the server says it is gone (404/410).
+            int otpStatus = (Integer) resp[0];
+            if ((otpStatus >= 200 && otpStatus < 300) || otpStatus == 404 || otpStatus == 410) {
+                Files.deleteIfExists(challengeFile);
+            }
+        } else {
+            resp = rotatePost(publicKey, secretKey, null, null);
+            if ((Integer) resp[0] == 428) {
+                Object cid = ((Map<String, Object>) resp[1]).get("challenge_id");
+                String challenge = cid != null ? cid.toString() : "";
+                if (stdinIsTerminal()) {
+                    System.err.println("One-time code emailed to the key owner.");
+                    System.err.print("Code: ");
+                    System.err.flush();
+                    String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+                    String code = line != null ? line.trim() : "";
+                    if (code.isEmpty()) {
+                        System.err.println("Error: cancelled");
+                        System.exit(1);
+                    }
+                    resp = rotatePost(publicKey, secretKey, code, challenge);
+                } else {
+                    writeFileAtomic0600(challengeFile, challenge.getBytes(StandardCharsets.UTF_8));
+                    System.out.println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE");
+                    return;
+                }
+            }
+        }
+
+        int status = (Integer) resp[0];
+        Map<String, Object> data = (Map<String, Object>) resp[1];
+        if (status != 200) {
+            if (status == 403 && "email_required".equals(data.get("error"))) {
+                System.err.println("Error: this key has no email; add one or use POST /keys/recover");
+                System.exit(3);
+            }
+            if (status == 401) {
+                System.err.println("Error: authentication failed");
+                System.exit(3);
+            }
+            if (status == 429 || creditRequiredFor(status, data)) {
+                // 402/403 credit and 429 limits surface our API message, top-up URL, retry hint
+                System.err.println(formatErrorHint(status, extractApiMessage(data), extractUpgradeUrl(data),
+                    extractRetryAfter((String) resp[2], data)));
+                System.exit(4);
+            }
+            Object msg = data.get("message");
+            if (msg == null) {
+                msg = data.get("error");
+            }
+            System.err.println("Error: " + (msg != null ? msg.toString() : "HTTP " + status));
+            System.exit(4);
+        }
+        Object secret = data.get("secret");
+        if (secret == null || secret.toString().isEmpty()) {
+            System.err.println("Error: API returned no secret");
+            System.exit(4);
+        }
+        String newSecret = secret.toString();
+        if (csvPath != null && rewriteAccountsCsv(csvPath, publicKey, newSecret)) {
+            System.out.println("Secret rotated. Updated " + csvPath + " (public key " + publicKey + ").");
+        } else {
+            System.out.println("New secret (shown once, store it now): " + newSecret);
+            System.out.println("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.");
+        }
     }
 
     private static void printSessionList(List<Map<String, Object>> sessions) {

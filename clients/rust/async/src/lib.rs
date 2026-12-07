@@ -837,6 +837,83 @@ async fn ensure_unsandbox_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Generate a 16-hex-character random suffix for exclusive temporary filenames.
+fn random_hex_suffix() -> String {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+            return hex::encode(buf);
+        }
+    }
+    use sha2::Digest;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hex::encode(&hasher.finalize()[..8])
+}
+
+/// Exclusively create a new file with mode 0600 (O_EXCL on unix).
+fn open_private_exclusive(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+/// chmod 0600 (unix; no-op elsewhere)
+fn set_private(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Atomically write content to target via an exclusive 0600 random temp file
+/// in the same directory (write + fsync + rename). Refuses to replace a symlink.
+/// The temp file is removed on any failure.
+fn write_private_atomic(target: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("refusing to write through symlink: {}", target.display()),
+            ));
+        }
+    }
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp = target.with_file_name(format!(".{}.{}.tmp", name, random_hex_suffix()));
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = open_private_exclusive(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        set_private(&tmp)?;
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Load credentials from a CSV file (public_key,secret_key per line) - async version
 async fn load_credentials_from_csv_async(path: &PathBuf, account_index: usize) -> Option<Credentials> {
     let file = fs::File::open(path).await.ok()?;
@@ -1127,7 +1204,8 @@ async fn save_languages_cache(languages: &[String]) {
             timestamp: get_timestamp(),
         };
         if let Ok(content) = serde_json::to_string_pretty(&cache) {
-            let _ = fs::write(cache_path, content).await;
+            // Atomic 0600 write; refuses to follow a symlinked cache path.
+            let _ = write_private_atomic(&cache_path, content.as_bytes());
         }
     }
 }
@@ -2487,6 +2565,542 @@ pub const EXIT_API_ERROR: i32 = 4;
 pub const EXIT_TIMEOUT: i32 = 5;
 
 // =============================================================================
+// PaaS Logs (portal /logs API)
+// =============================================================================
+
+/// Options for logs fetch.
+#[derive(Debug, Clone, Default)]
+pub struct LogsFetchOptions {
+    /// Number of lines to fetch (1-10000)
+    pub lines: Option<u32>,
+    /// Time window ("1m", "5m", "1h", "1d")
+    pub since: Option<String>,
+    /// Optional filter pattern
+    pub grep: Option<String>,
+    /// Optional minimum level (debug, info, notice, warning, err, crit, alert, emerg)
+    pub level: Option<String>,
+}
+
+/// Response from logs fetch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LogsEntry {
+    /// Log source
+    #[serde(default)]
+    pub source: String,
+    /// Log line content
+    #[serde(default)]
+    pub line: String,
+    /// Timestamp
+    #[serde(default)]
+    pub timestamp: String,
+}
+
+/// Seconds without any bytes (data or keepalive) before an SSE stream is
+/// treated as dead and reconnected.
+const SSE_READ_TIMEOUT_SECS: u64 = 90;
+
+/// Portal path for a log source: "/logs/{source}" (+ "/stream").
+fn logs_path(source: &str, stream: bool) -> Result<String> {
+    let raw = if source.is_empty() { "all" } else { source };
+    let normalized = match raw {
+        "all" | "api" | "portal" => raw.to_string(),
+        _ if raw.starts_with("pool/") => {
+            let node = validate_path_segment(&raw[5..], "pool node")?;
+            format!("pool/{}", node)
+        }
+        _ => {
+            return Err(UnsandboxError::InvalidInput {
+                label: "log source",
+                value: source.to_string(),
+            });
+        }
+    };
+    if stream {
+        Ok(format!("/logs/{}/stream", normalized))
+    } else {
+        Ok(format!("/logs/{}", normalized))
+    }
+}
+
+/// Append "key=value" (percent-encoded) for every non-empty value.
+fn logs_query(url: &mut String, params: &[(&str, Option<&str>)]) {
+    for (k, v) in params {
+        if let Some(v) = v {
+            if v.is_empty() {
+                continue;
+            }
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(k);
+            url.push('=');
+            url.push_str(&pct_encode(v));
+        }
+    }
+}
+
+/// Signed GET to the portal. HMAC covers the path only (server verifies
+/// conn.request_path, no query string). No redirects; 30s connect timeout;
+/// optional total timeout (None for streams, which use a per-read idle timeout).
+async fn portal_get(path: &str, url: &str, creds: &Credentials, timeout: Option<Duration>) -> Result<reqwest::Response> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30));
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    let client = builder.build()?;
+    let timestamp = get_timestamp();
+    let signature = sign_request(&creds.secret_key, timestamp, "GET", path, "");
+    Ok(client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", creds.public_key))
+        .header("X-Timestamp", timestamp.to_string())
+        .header("X-Signature", signature)
+        .header("User-Agent", "un-rust-async/2.0")
+        .send()
+        .await?)
+}
+
+/// Fetch raw JSON from {PORTAL}/logs/{source}. Returns (status, body text).
+async fn logs_fetch_raw(
+    source: &str,
+    lines: u32,
+    since: Option<&str>,
+    grep: Option<&str>,
+    level: Option<&str>,
+    creds: &Credentials,
+) -> Result<(u16, String)> {
+    let path = logs_path(source, false)?;
+    let mut url = format!("{}{}?lines={}", portal_base(), path, lines);
+    logs_query(&mut url, &[("since", since), ("grep", grep), ("level", level)]);
+    let resp = portal_get(&path, &url, creds, Some(Duration::from_secs(120))).await?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await?;
+    Ok((status, text))
+}
+
+/// Turn a portal logs response into entries: single source {"source","lines":["..."]}
+/// or all {"sources":[...],"lines":[{"source","line"}]}.
+fn parse_logs_response(body: &str) -> Result<Vec<LogsEntry>> {
+    let v: serde_json::Value = serde_json::from_str(body)?;
+    let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let mut out = vec![];
+    if let Some(arr) = v.get("lines").and_then(|l| l.as_array()) {
+        for item in arr {
+            if let Some(line) = item.as_str() {
+                out.push(LogsEntry { source: src.clone(), line: line.to_string(), timestamp: String::new() });
+            } else if item.is_object() {
+                out.push(LogsEntry {
+                    source: item.get("source").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                    line: item.get("line").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                    timestamp: String::new(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch batch logs from the portal: GET {UNSANDBOX_PORTAL_URL}/logs/{source}.
+///
+/// Requires a partner API key with log access enabled.
+///
+/// # Examples
+/// ```ignore
+/// let creds = resolve_credentials(None, None)?;
+/// let opts = LogsFetchOptions { lines: Some(100), since: Some("1h".to_string()), ..Default::default() };
+/// for entry in logs_fetch("all", Some(opts), &creds).await? {
+///     println!("[{}] {}", entry.source, entry.line);
+/// }
+/// ```
+pub async fn logs_fetch(source: &str, opts: Option<LogsFetchOptions>, creds: &Credentials) -> Result<Vec<LogsEntry>> {
+    let opts = opts.unwrap_or_default();
+    let lines = opts.lines.unwrap_or(100).clamp(1, 10000);
+    let (status, body) = logs_fetch_raw(
+        source,
+        lines,
+        opts.since.as_deref(),
+        opts.grep.as_deref(),
+        opts.level.as_deref(),
+        creds,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(api_error(status, body, None));
+    }
+    parse_logs_response(&body)
+}
+
+/// Stream logs via Server-Sent Events from {UNSANDBOX_PORTAL_URL}/logs/{source}/stream.
+///
+/// Returns when the stream closes or goes idle (one connection; the CLI
+/// reconnects). Each `data: {"source","line"}` event calls `callback(source, line)`.
+pub async fn logs_stream<F: FnMut(&str, &str)>(
+    source: &str,
+    grep: &str,
+    mut callback: F,
+    creds: &Credentials,
+) -> Result<()> {
+    let path = logs_path(source, true)?;
+    let mut url = format!("{}{}", portal_base(), path);
+    logs_query(&mut url, &[("grep", Some(grep))]);
+    let resp = portal_get(&path, &url, creds, None).await?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let retry_hdr = retry_after_header(resp.headers());
+        let text = resp.text().await?;
+        return Err(api_error(status, text, retry_hdr));
+    }
+    read_sse(resp, source, &mut callback).await;
+    Ok(())
+}
+
+/// Dispatch a single SSE line ("data: ..." only; keepalives ignored).
+fn handle_sse_line<F: FnMut(&str, &str)>(line: &str, default_source: &str, on_line: &mut F) {
+    let Some(data) = line.strip_prefix("data:") else { return };
+    let data = data.trim_start();
+    if data.is_empty() || data == ":keepalive" {
+        return;
+    }
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(v) if v.is_object() => {
+            if let Some(l) = v.get("line").and_then(|x| x.as_str()) {
+                let src = v.get("source").and_then(|x| x.as_str()).unwrap_or(default_source);
+                on_line(src, l);
+            }
+        }
+        _ => on_line(default_source, data),
+    }
+}
+
+/// Read SSE events chunk by chunk until EOF, a read error, or an idle timeout
+/// (SSE_READ_TIMEOUT_SECS). Returns true on clean EOF.
+async fn read_sse<F: FnMut(&str, &str)>(mut resp: reqwest::Response, default_source: &str, on_line: &mut F) -> bool {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout(Duration::from_secs(SSE_READ_TIMEOUT_SECS), resp.chunk()).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => {
+                if !buf.is_empty() {
+                    let rest = String::from_utf8_lossy(&buf).into_owned();
+                    handle_sse_line(rest.trim_end_matches(|c: char| c == '\r' || c == '\n'), default_source, on_line);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw).into_owned();
+            handle_sse_line(line.trim_end_matches(|c: char| c == '\r' || c == '\n'), default_source, on_line);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// `un paas logs` (CLI_SPEC.md "PaaS Logs Command")
+// -----------------------------------------------------------------------------
+
+fn paas_cursor_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".unsandbox").join("paas_log_cursor"))
+}
+
+/// Cursor path: `--cursor-file PATH` when given, else ~/.unsandbox/paas_log_cursor.
+fn resolve_paas_cursor_path(cursor_file: Option<&str>) -> Option<PathBuf> {
+    match cursor_file {
+        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+        _ => paas_cursor_path(),
+    }
+}
+
+/// Seconds since the last successful fetch as "Ns" (minimum 5s), or None.
+/// Refuses to read a symlinked cursor file.
+fn read_paas_cursor(cursor_file: Option<&str>) -> Option<String> {
+    let path = resolve_paas_cursor_path(cursor_file)?;
+    if std::fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let ts: i64 = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+    if ts <= 0 {
+        return None;
+    }
+    let ago = (get_timestamp() as i64 - ts).max(5);
+    Some(format!("{}s", ago))
+}
+
+/// Record "now" as the cursor: atomic 0600 write, refuses symlinks; creates
+/// the parent directory (0700) when missing.
+fn write_paas_cursor(cursor_file: Option<&str>) {
+    if let Some(p) = resolve_paas_cursor_path(cursor_file) {
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // Custom --cursor-file: only create a missing parent (never chmod an
+            // existing user directory); default ~/.unsandbox is always forced to 0700.
+            let custom = cursor_file.map_or(false, |c| !c.is_empty());
+            if (!custom || !dir.exists()) && ensure_private_dir(dir).is_err() {
+                return;
+            }
+        }
+        let _ = write_private_atomic(&p, format!("{}\n", get_timestamp()).as_bytes());
+    }
+}
+
+/// Credential resolution with an optional explicit `--account N` (fails
+/// closed to the CSV tiers when an index is given, like the sync SDK).
+fn resolve_credentials_account(
+    public_key: Option<&str>,
+    secret_key: Option<&str>,
+    account_index: Option<usize>,
+) -> Result<Credentials> {
+    if let (Some(pk), Some(sk)) = (public_key, secret_key) {
+        if !pk.is_empty() && !sk.is_empty() {
+            return Ok(Credentials::new(pk, sk));
+        }
+    }
+    if let Some(idx) = account_index {
+        if let Some(dir) = get_unsandbox_dir() {
+            if let Some(creds) = load_credentials_from_csv_sync(&dir.join("accounts.csv"), idx) {
+                return Ok(creds);
+            }
+        }
+        if let Some(creds) = load_credentials_from_csv_sync(&PathBuf::from("accounts.csv"), idx) {
+            return Ok(creds);
+        }
+        return Err(UnsandboxError::NoCredentials);
+    }
+    resolve_credentials(public_key, secret_key)
+}
+
+fn paas_usage() {
+    eprintln!("Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.");
+}
+
+fn paas_logs_help() {
+    eprintln!("Usage: un paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Examples:
+  un paas logs                             # last 100 lines from all sources
+  un paas logs --api --lines 500           # last 500 API log lines
+  un paas logs --portal --grep error       # portal logs matching 'error'
+  un paas logs --pool cammy --since 1h     # cammy pool logs from last hour
+  un paas logs -l warning                  # warnings and above from all sources
+  un paas logs --follow                    # follow all logs in real-time
+  un paas logs --follow -l warning         # follow warnings+ in real-time
+
+Requires a partner API key with log access enabled.");
+}
+
+/// `un paas ...` entry point; `args` starts after "paas".
+async fn cmd_paas(args: &[String]) -> i32 {
+    let Some(sub) = args.first() else {
+        paas_usage();
+        return 1;
+    };
+    if sub != "logs" {
+        eprintln!("Error: Unknown paas command '{}'\nRun 'un paas' for available commands.", sub);
+        return 1;
+    }
+    cmd_paas_logs(&args[1..]).await
+}
+
+async fn cmd_paas_logs(args: &[String]) -> i32 {
+    let mut source = String::from("all");
+    let mut lines: u32 = 100;
+    let mut since: Option<String> = None;
+    let mut grep: Option<String> = None;
+    let mut level: Option<String> = None;
+    let mut cursor_file: Option<String> = None;
+    let (mut follow, mut json, mut help) = (false, false, false);
+    let (mut pk, mut sk, mut account): (Option<String>, Option<String>, Option<usize>) = (None, None, None);
+    let mut i = 0;
+    let next = |i: &mut usize| -> Option<String> {
+        if *i + 1 < args.len() {
+            *i += 1;
+            Some(args[*i].clone())
+        } else {
+            None
+        }
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" => { if let Some(v) = next(&mut i) { pk = Some(v); } }
+            "-k" => { if let Some(v) = next(&mut i) { sk = Some(v); } }
+            "--account" => { if let Some(v) = next(&mut i) { account = v.parse().ok(); } }
+            "--source" => { if let Some(v) = next(&mut i) { source = v; } }
+            "--all" => source = "all".into(),
+            "--api" => source = "api".into(),
+            "--portal" => source = "portal".into(),
+            "--pool" => { if let Some(v) = next(&mut i) { source = format!("pool/{}", v); } }
+            "--lines" | "-n" => {
+                if let Some(v) = next(&mut i) {
+                    lines = v.parse::<i64>().unwrap_or(0).clamp(1, 10000) as u32;
+                }
+            }
+            "--since" => { if let Some(v) = next(&mut i) { since = Some(v); } }
+            "--grep" => { if let Some(v) = next(&mut i) { grep = Some(v); } }
+            "--level" | "-l" => { if let Some(v) = next(&mut i) { level = Some(v); } }
+            "--follow" | "-f" => follow = true,
+            "--json" => json = true,
+            "--cursor-file" => { if let Some(v) = next(&mut i) { cursor_file = Some(v); } }
+            "-h" | "--help" => help = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if help {
+        paas_logs_help();
+        return 0;
+    }
+
+    let creds = match resolve_credentials_account(pk.as_deref(), sk.as_deref(), account) {
+        Ok(c) if !c.public_key.is_empty() => c,
+        _ => {
+            eprintln!("Error: API credentials required.\n  Set UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY env vars, or\n  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n  Create ~/.unsandbox/accounts.csv with: public_key,secret_key");
+            return 1;
+        }
+    };
+
+    if follow {
+        return stream_paas_logs(&creds, &source, grep.as_deref(), level.as_deref()).await;
+    }
+    let since = since.or_else(|| read_paas_cursor(cursor_file.as_deref())).unwrap_or_else(|| "5m".to_string());
+    let (status, body) =
+        match logs_fetch_raw(&source, lines, Some(&since), grep.as_deref(), level.as_deref(), &creds).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Error: Network error fetching logs: {}", e);
+                return 1;
+            }
+        };
+    if status != 200 {
+        // api_error renders 402 / credit-403 top-up links and 429 Retry-After.
+        eprintln!("Error: {}", api_error(status, body, None));
+        return 1;
+    }
+    write_paas_cursor(cursor_file.as_deref());
+    if json {
+        println!("{}", body);
+        return 0;
+    }
+    let is_all = body.contains("\"sources\"");
+    match parse_logs_response(&body) {
+        Ok(entries) => {
+            for e in entries {
+                if is_all && !e.source.is_empty() {
+                    println!("\x1b[36m{:<12}\x1b[0m {}", e.source, e.line);
+                } else {
+                    println!("{}", e.line);
+                }
+            }
+            0
+        }
+        Err(_) => {
+            eprintln!("Error: Invalid response format");
+            1
+        }
+    }
+}
+
+/// Follow {PORTAL}/logs/{source}/stream; reconnects (2s doubling to 30s) with
+/// since= covering the gap, fresh signature per connection. 429 honours
+/// Retry-After (up to MAX_RATE_LIMIT_RETRIES); other 4xx (401/402/403) are fatal.
+async fn stream_paas_logs(creds: &Credentials, source: &str, grep: Option<&str>, level: Option<&str>) -> i32 {
+    use std::io::Write;
+    let path = match logs_path(source, true) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return 1;
+        }
+    };
+    let mut base_url = format!("{}{}", portal_base(), path);
+    logs_query(&mut base_url, &[("grep", grep), ("level", level)]);
+    eprintln!("Streaming {} logs... (Ctrl+C to stop)", source);
+    let mut delay: u64 = 2;
+    let mut last_recv: u64 = 0;
+    let mut reconnect = false;
+    let mut rate_limited: u32 = 0;
+    loop {
+        let mut url = base_url.clone();
+        if reconnect && last_recv > 0 {
+            let gap = (get_timestamp().saturating_sub(last_recv) + 5).max(10);
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("since={}s", gap));
+        }
+        let connected_at = get_timestamp();
+        let resp = match portal_get(&path, &url, creds, None).await {
+            Ok(r) => r,
+            Err(e) => {
+                if reconnect {
+                    sleep(Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(30);
+                    continue;
+                }
+                eprintln!("Error: Stream error: {}", e);
+                return 1;
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 429 {
+            let hdr = retry_after_header(resp.headers());
+            let err = api_error(status, resp.text().await.unwrap_or_default(), hdr);
+            rate_limited += 1;
+            if rate_limited > MAX_RATE_LIMIT_RETRIES {
+                eprintln!("Error: {}", err);
+                return 1;
+            }
+            sleep(Duration::from_secs(rate_limit_delay(&err, rate_limited - 1))).await;
+            reconnect = true;
+            continue;
+        }
+        rate_limited = 0;
+        if status == 200 {
+            read_sse(resp, source, &mut |s: &str, l: &str| {
+                println!("\x1b[36m{:<12}\x1b[0m {}", s, l);
+                let _ = std::io::stdout().flush();
+                last_recv = get_timestamp();
+            })
+            .await;
+        } else if status < 500 {
+            // 401/402/403 and other client errors are fatal; surface our API's
+            // message (and top-up link when credit is required).
+            let hdr = retry_after_header(resp.headers());
+            eprintln!("Error: {}", api_error(status, resp.text().await.unwrap_or_default(), hdr));
+            return 1;
+        }
+        if get_timestamp().saturating_sub(connected_at) > 30 {
+            delay = 2;
+        }
+        sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(30);
+        reconnect = true;
+    }
+}
+
+// =============================================================================
 // CLI Implementation
 // =============================================================================
 
@@ -2507,6 +3121,8 @@ struct CliOptions {
     os_error: Option<String>,      // --os error to report
     vcpu: Option<u32>,             // -v, --vcpu
     yes: bool,                     // -y, --yes
+    key_rotate: bool,              // key --rotate
+    key_otp: Option<String>,       // key --rotate --otp CODE
     help: bool,                    // -h, --help
 
     // Command and positional args
@@ -2575,6 +3191,8 @@ USAGE:
     un service [OPTIONS]                 Manage services
     un snapshot [OPTIONS]                Manage snapshots
     un key                               Check API key
+    un key --rotate [--otp CODE]         Rotate API secret (sudo OTP)
+    un paas logs [OPTIONS]               Fetch or stream PaaS logs (un paas logs -h)
 
 GLOBAL OPTIONS:
     -s, --shell LANG       Language for inline code execution
@@ -2623,6 +3241,18 @@ SERVICE COMMANDS:
     un service env set ID                      Set env vars
     un service env export ID                   Export env vars
     un service env delete ID                   Delete vault
+
+KEY COMMANDS:
+    un key                         Validate API keys
+    un key --rotate                Rotate secret; emails a one-time code
+    un key --rotate --otp CODE     Finish rotation with the emailed code
+
+PAAS COMMANDS:
+    un paas logs                   Last 100 lines from all sources
+    un paas logs --api -n 500      Last 500 API log lines
+    un paas logs --follow          Follow logs in real-time (SSE)
+    un paas logs --cursor-file P   Use cursor file P instead of ~/.unsandbox/paas_log_cursor
+    (see: un paas logs -h)
 
 SNAPSHOT COMMANDS:
     un snapshot --list             List all snapshots
@@ -2730,6 +3360,18 @@ fn parse_args(args: &[String]) -> CliOptions {
             "-n" | "--network" => {
                 if i + 1 < args.len() {
                     opts.network = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--rotate" => {
+                opts.key_rotate = true;
+                i += 1;
+            }
+            "--otp" => {
+                if i + 1 < args.len() {
+                    opts.key_otp = Some(args[i + 1].clone());
                     i += 2;
                 } else {
                     i += 1;
@@ -3795,6 +4437,10 @@ async fn cmd_key(opts: &CliOptions) -> i32 {
         }
     };
 
+    if opts.key_rotate {
+        return cmd_key_rotate(opts, &creds).await;
+    }
+
     match validate_keys(&creds).await {
         Ok(result) => {
             if result.valid {
@@ -3822,8 +4468,228 @@ async fn cmd_key(opts: &CliOptions) -> i32 {
     }
 }
 
+/// The accounts.csv the CLI's credentials came from, or None (flags / env vars).
+/// Mirrors resolve_credentials' tiers.
+fn credentials_csv_path(opts: &CliOptions) -> Option<PathBuf> {
+    if opts.public_key.as_deref().map_or(false, |v| !v.is_empty())
+        && opts.secret_key.as_deref().map_or(false, |v| !v.is_empty())
+    {
+        return None;
+    }
+    let env_pk = env::var("UNSANDBOX_PUBLIC_KEY").unwrap_or_default();
+    let env_sk = env::var("UNSANDBOX_SECRET_KEY").unwrap_or_default();
+    if !env_pk.is_empty() && !env_sk.is_empty() {
+        return None;
+    }
+    let index: usize = env::var("UNSANDBOX_ACCOUNT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut candidates = Vec::new();
+    if let Some(dir) = get_unsandbox_dir() {
+        candidates.push(dir.join("accounts.csv"));
+    }
+    candidates.push(PathBuf::from("accounts.csv"));
+    candidates
+        .into_iter()
+        .find(|p| load_credentials_from_csv_sync(p, index).is_some())
+}
+
+/// Replace the secret on the line whose first field is public_key. Every other
+/// line, field, comment and the order stay as they are. Atomic 0600 temp file +
+/// rename; refuses to write through a symlink.
+fn rewrite_accounts_csv(path: &PathBuf, public_key: &str, new_secret: &str) -> bool {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let mut lines: Vec<String> = content.split('\n').map(|l| l.to_string()).collect();
+    let mut changed = false;
+    for line in lines.iter_mut() {
+        let stripped = line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        let mut fields: Vec<String> = line.split(',').map(|f| f.to_string()).collect();
+        if fields.len() >= 2 && fields[0].trim() == public_key {
+            fields[1] = new_secret.to_string();
+            *line = fields.join(",");
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return false;
+    }
+    write_private_atomic(path, lines.join("\n").as_bytes()).is_ok()
+}
+
+/// POST /keys/self/rotate-secret with body {} (fresh signature each call).
+/// Returns (status, parsed JSON body, Retry-After header seconds, raw body).
+async fn post_rotate_secret(
+    creds: &Credentials,
+    otp: Option<&str>,
+    challenge: &str,
+) -> Result<(u16, serde_json::Value, Option<u64>, String)> {
+    let path = "/keys/self/rotate-secret";
+    let body = "{}";
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let timestamp = get_timestamp();
+    let signature = sign_request(&creds.secret_key, timestamp, "POST", path, body);
+    let mut req = client
+        .post(format!("{}{}", api_base(), path))
+        .header("Authorization", format!("Bearer {}", creds.public_key))
+        .header("X-Timestamp", timestamp.to_string())
+        .header("X-Signature", signature)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "un-rust-async/2.0")
+        .body(body);
+    if let Some(code) = otp {
+        req = req
+            .header("X-Sudo-OTP", code)
+            .header("X-Sudo-Challenge", challenge);
+    }
+    let resp = req.send().await?;
+    let status = resp.status().as_u16();
+    let retry_hdr = retry_after_header(resp.headers());
+    let text = resp.text().await.unwrap_or_default();
+    let data = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    Ok((status, data, retry_hdr, text))
+}
+
+/// un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
+async fn cmd_key_rotate(opts: &CliOptions, creds: &Credentials) -> i32 {
+    use sha2::Digest;
+    use std::io::{IsTerminal, Write};
+
+    let unsandbox_dir = match get_unsandbox_dir() {
+        Some(d) => d,
+        None => {
+            eprintln!("Error: cannot determine home directory");
+            return EXIT_ERROR;
+        }
+    };
+    let pk_hash = hex::encode(Sha256::digest(creds.public_key.as_bytes()));
+    let challenge_file = unsandbox_dir.join(format!("rotate-{}.challenge", &pk_hash[..16]));
+    let field = |data: &serde_json::Value, key: &str| -> String {
+        data.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+
+    let result = if let Some(otp) = opts.key_otp.as_deref() {
+        // Refuse a symlinked challenge file rather than following it.
+        let is_link = std::fs::symlink_metadata(&challenge_file)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let challenge = match std::fs::read_to_string(&challenge_file) {
+            Ok(c) if !is_link => c.trim().to_string(),
+            _ => {
+                eprintln!("Error: no rotation in progress; run: un key --rotate");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        let r = post_rotate_secret(creds, Some(otp.trim()), &challenge).await;
+        // Keep the challenge on 400/401/403/429/5xx/transport failure so the
+        // user can retry; only drop it on success or when it is gone (404/410).
+        if matches!(r, Ok((200..=299 | 404 | 410, ..))) {
+            let _ = std::fs::remove_file(&challenge_file);
+        }
+        r
+    } else {
+        match post_rotate_secret(creds, None, "").await {
+            Ok((428, data, _, _)) => {
+                let challenge = field(&data, "challenge_id");
+                if std::io::stdin().is_terminal() {
+                    eprintln!("One-time code emailed to the key owner.");
+                    eprint!("Code: ");
+                    let _ = std::io::stderr().flush();
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    let otp = line.trim().to_string();
+                    if otp.is_empty() {
+                        eprintln!("Error: cancelled");
+                        return EXIT_ERROR;
+                    }
+                    post_rotate_secret(creds, Some(otp.as_str()), &challenge).await
+                } else {
+                    let saved = (|| -> std::io::Result<()> {
+                        ensure_private_dir(&unsandbox_dir)?;
+                        write_private_atomic(&challenge_file, challenge.as_bytes())
+                    })();
+                    if let Err(e) = saved {
+                        eprintln!("Error: {}", e);
+                        return EXIT_ERROR;
+                    }
+                    println!("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE");
+                    return EXIT_SUCCESS;
+                }
+            }
+            other => other,
+        }
+    };
+
+    let (status, data, retry_hdr, raw_body) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return EXIT_API_ERROR;
+        }
+    };
+    if status != 200 {
+        // 402 / 429 / credit-403: show top-up URL and Retry-After hint.
+        let err = api_error(status, raw_body, retry_hdr);
+        if status == 429 || err.is_payment_required() {
+            eprintln!("Error: {}", err);
+            return EXIT_API_ERROR;
+        }
+        if status == 403 && field(&data, "error") == "email_required" {
+            eprintln!("Error: this key has no email; add one or use POST /keys/recover");
+            return EXIT_AUTH_ERROR;
+        }
+        if status == 401 {
+            eprintln!("Error: authentication failed");
+            return EXIT_AUTH_ERROR;
+        }
+        let mut msg = field(&data, "message");
+        if msg.is_empty() {
+            msg = field(&data, "error");
+        }
+        if msg.is_empty() {
+            msg = format!("HTTP {}", status);
+        }
+        eprintln!("Error: {}", msg);
+        return EXIT_API_ERROR;
+    }
+    let new_secret = field(&data, "secret");
+    if new_secret.is_empty() {
+        eprintln!("Error: API returned no secret");
+        return EXIT_API_ERROR;
+    }
+
+    match credentials_csv_path(opts) {
+        Some(csv) if rewrite_accounts_csv(&csv, &creds.public_key, &new_secret) => {
+            println!(
+                "Secret rotated. Updated {} (public key {}).",
+                csv.display(),
+                creds.public_key
+            );
+        }
+        _ => {
+            println!("New secret (shown once, store it now): {}", new_secret);
+            println!("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.");
+        }
+    }
+    EXIT_SUCCESS
+}
+
 async fn cli_main_async() -> i32 {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|a| a.as_str()) == Some("paas") {
+        return cmd_paas(&args[2..]).await;
+    }
     let opts = parse_args(&args);
 
     if opts.help {
