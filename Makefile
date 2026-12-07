@@ -412,17 +412,19 @@ endif
 	fi
 	@echo ""
 	@# Step 2: Add public key as deploy key to repo (token via curl -K -, never argv)
+	@# Token is stripped of CR/LF/quote/backslash so it cannot break out of the
+	@# -K config header line; every curl has connect/total timeouts.
 	@echo "Step 2: Adding deploy key to GitLab repo..."
 	@PUBKEY=$$(cat "$(DEPLOY_KEY_PATH).pub"); \
 	PAYLOAD=$$(jq -n --arg title "$(DEPLOY_KEY_NAME)" --arg key "$$PUBKEY" '{title: $$title, key: $$key, can_push: true}'); \
-	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
+	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request POST \
 		--header "Content-Type: application/json" \
 		--data "$$PAYLOAD" \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys" | jq -r 'if .id then "✓ Deploy key added (id: \(.id))" else "⚠ \(.message // "Already exists or error")" end'
 	@echo ""
 	@# Step 3: Protect release tags (so protected variables are available)
 	@echo "Step 3: Protecting release tags (*.*.*) ..."
-	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request POST \
 		--header "Content-Type: application/json" \
 		--data '{"name": "*.*.*", "create_access_level": "40"}' \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/protected_tags" | jq -r 'if .name then "✓ Protected tag added: \(.name)" else "⚠ \(.message // "Already exists or error")" end'
@@ -434,7 +436,7 @@ endif
 	trap 'rm -f "$$TMP_B64"' EXIT; \
 	chmod 600 "$$TMP_B64"; \
 	base64 -w0 < "$(DEPLOY_KEY_PATH)" > "$$TMP_B64"; \
-	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request POST \
+	printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request POST \
 		--form "key=DEPLOY_KEY" \
 		--form "value=<$$TMP_B64" \
 		--form "protected=true" \
@@ -468,22 +470,22 @@ ifndef GITLAB_TOKEN
 endif
 	@echo "Removing deploy key and CI variable..."
 	@# Get deploy key ID and delete (token via curl -K -, never argv)
-	@KEYID=$$(printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - \
+	@KEYID=$$(printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys" | \
 		jq -r '.[] | select(.title == "$(DEPLOY_KEY_NAME)") | .id'); \
 	if [ -n "$$KEYID" ]; then \
-		printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
+		printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request DELETE \
 			"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/deploy_keys/$$KEYID"; \
 		echo "✓ Deploy key removed"; \
 	else \
 		echo "⚠ Deploy key not found"; \
 	fi
 	@# Delete CI variable
-	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request DELETE \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/variables/DEPLOY_KEY" && \
 		echo "✓ CI variable removed" || echo "⚠ CI variable not found"
 	@# Delete protected tag
-	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$GITLAB_TOKEN" | curl -s -K - --request DELETE \
+	@printf 'header = "PRIVATE-TOKEN: %s"\n' "$$(printf '%s' "$$GITLAB_TOKEN" | tr -d '\r\n"\\')" | curl -s --connect-timeout 10 --max-time 30 -K - --request DELETE \
 		"$(GITLAB_URL)/api/v4/projects/$(PROJECT_ID)/protected_tags/*.*.*" && \
 		echo "✓ Protected tag removed" || echo "⚠ Protected tag not found"
 	@# Optionally remove local key

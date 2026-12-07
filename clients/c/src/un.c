@@ -1359,13 +1359,14 @@ static void jb_append_ports_array(JsonBuilder *jb, int *first, const char *key, 
     *first = 0;
     jb_append_escaped_str(jb, key);
     jb_append_raw(jb, ":[");
-    char *tok = strtok(ports_copy, ",");
+    char *saveptr = NULL;
+    char *tok = strtok_r(ports_copy, ",", &saveptr);
     int pfirst = 1;
     while (tok) {
         if (!pfirst) jb_append_char(jb, ',');
         jb_append_fmt(jb, "%d", atoi(tok));
         pfirst = 0;
-        tok = strtok(NULL, ",");
+        tok = strtok_r(NULL, ",", &saveptr);
     }
     free(ports_copy);
     jb_append_char(jb, ']');
@@ -2333,7 +2334,7 @@ static long api_signed_json(const UnsandboxCredentials *creds, const char *metho
 
 static __thread char unsandbox_error_buffer[512] = {0};
 
-__attribute__((unused))
+__attribute__((unused, format(printf, 1, 2)))
 static void set_last_error(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -3668,6 +3669,23 @@ static char* load_languages_cache(void) {
     return data;
 }
 
+// Write all len bytes of buf to fd, retrying EINTR and short writes.
+// Returns 1 on success, 0 on error (errno set).
+static int write_all_fd(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (w == 0) { errno = EIO; return 0; }
+        done += (size_t)w;
+    }
+    return 1;
+}
+
 // Write data to path atomically with permissions `mode`, never following a
 // symlink at path (lstat catches dangling symlinks too): a private temp file
 // is created next to path with mkstemp, fchmod'ed, fully written, fsynced and
@@ -3695,16 +3713,7 @@ static int write_file_atomic_safe(const char *path, const char *data, size_t len
     if (fd < 0) { int e = errno; free(tmp); errno = e; return -1; }
 
     int ok = (fchmod(fd, mode) == 0);
-    size_t done = 0;
-    while (ok && done < len) {
-        ssize_t w = write(fd, data + done, len - done);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            ok = 0;
-        } else {
-            done += (size_t)w;
-        }
-    }
+    if (ok) ok = write_all_fd(fd, data, len);
     if (ok && fsync(fd) != 0) ok = 0;
     int saved_errno = ok ? 0 : errno;
     if (close(fd) != 0 && ok) { ok = 0; saved_errno = errno; }
@@ -4750,6 +4759,59 @@ static const char* json_find_array(const char *json, const char *key) {
     return v + 1;
 }
 
+// Unescaped string elements of the JSON array at top-level "key" (whitespace
+// tolerated, escaped quotes handled; non-string elements skipped). Returns a
+// heap array of *count heap strings, or NULL with *count = 0 when the key is
+// absent, the array has no strings, or on OOM / malformed input.
+char** un_json_string_array(const char *json, const char *key, size_t *count) {
+    if (count) *count = 0;
+    if (!json || !key || !count) return NULL;
+    const char *arr = json_find_array(json, key);
+    if (!arr) return NULL;
+
+    size_t n = 0;
+    const char *p = json_skip_ws(arr);
+    while (*p && *p != ']') {
+        if (*p == '"') {
+            const char *end = scan_json_string_end(p + 1);
+            if (*end != '"') return NULL;
+            n++;
+            p = end + 1;
+        } else {
+            const char *next = json_skip_value(p);
+            if (next <= p) return NULL;
+            p = next;
+        }
+        p = json_skip_ws(p);
+        if (*p == ',') p = json_skip_ws(p + 1);
+    }
+    if (*p != ']' || n == 0) return NULL;
+
+    char **out = calloc(n, sizeof(char *));
+    if (!out) return NULL;
+    size_t i = 0;
+    p = json_skip_ws(arr);
+    while (*p && *p != ']' && i < n) {
+        if (*p == '"') {
+            const char *end = scan_json_string_end(p + 1);
+            out[i] = json_unescape_range(p + 1, end);
+            if (!out[i]) {
+                for (size_t j = 0; j < i; j++) free(out[j]);
+                free(out);
+                return NULL;
+            }
+            i++;
+            p = end + 1;
+        } else {
+            p = json_skip_value(p);
+        }
+        p = json_skip_ws(p);
+        if (*p == ',') p = json_skip_ws(p + 1);
+    }
+    *count = i;
+    return out;
+}
+
 // A log source is one of "all", "api", "portal" or "pool/<seg>" where <seg>
 // is non-empty, not "." or "..", and only [A-Za-z0-9._-]. Anything else could
 // steer the /logs/<source> request path elsewhere. Returns 1 when valid.
@@ -5172,7 +5234,8 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
             if (!first) jb_append_char(&jb, ',');
             first = 0;
             jb_append_raw(&jb, "\"custom_domains\":[");
-            char *domain_token = strtok(domains_copy, ",");
+            char *dsave = NULL;
+            char *domain_token = strtok_r(domains_copy, ",", &dsave);
             int dfirst = 1;
             while (domain_token) {
                 if (!dfirst) jb_append_char(&jb, ',');
@@ -5181,7 +5244,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
                 while (dlen > 0 && domain_token[dlen - 1] == ' ') domain_token[--dlen] = '\0';
                 jb_append_escaped_str(&jb, domain_token);
                 dfirst = 0;
-                domain_token = strtok(NULL, ",");
+                domain_token = strtok_r(NULL, ",", &dsave);
             }
             free(domains_copy);
             jb_append_char(&jb, ']');
@@ -6023,7 +6086,8 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     if (!domains_copy) {
         jb.error = 1;
     } else {
-        char *token = strtok(domains_copy, ",");
+        char *tsave = NULL;
+        char *token = strtok_r(domains_copy, ",", &tsave);
         int first = 1;
         while (token) {
             while (*token == ' ') token++;
@@ -6032,7 +6096,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
             if (!first) jb_append_char(&jb, ',');
             jb_append_escaped_str(&jb, token);
             first = 0;
-            token = strtok(NULL, ",");
+            token = strtok_r(NULL, ",", &tsave);
         }
         free(domains_copy);
     }
@@ -9164,7 +9228,7 @@ static int rewrite_accounts_csv(const char *path, const char *public_key, const 
     umask(old_umask);
     if (fd >= 0) {
         ok = (fchmod(fd, 0600) == 0);
-        if (ok) ok = (write(fd, out, out_len) == (ssize_t)out_len);
+        if (ok) ok = write_all_fd(fd, out, out_len);
         if (ok) ok = (fsync(fd) == 0);
         if (close(fd) != 0) ok = 0;
         if (ok && rename(tmp, path) != 0) ok = 0;
@@ -9270,7 +9334,7 @@ static int accounts_csv_prepend(const char *path, const char *public_key, const 
         goto done;
     }
     ok = (fchmod(fd, 0600) == 0);
-    if (ok) ok = (write(fd, out, out_len) == (ssize_t)out_len);
+    if (ok) ok = write_all_fd(fd, out, out_len);
     if (ok) ok = (fsync(fd) == 0);
     if (close(fd) != 0) ok = 0;
     if (ok && rename(tmp, path) != 0) {
@@ -9512,20 +9576,81 @@ static void print_invoice_line(const char *json, const char *label, const char *
     free(v);
 }
 
-// Absolute status URL: portal-relative paths get PORTAL_BASE; only http(s).
-static char* invoice_status_url(const char *status_url) {
-    if (!status_url || !*status_url) return NULL;
+// Parse the origin (scheme, lowercased host, effective port) of an absolute
+// http(s) URL. Rejects userinfo ('@'), empty hosts, bad ports and overlong
+// hosts. Returns 1 on success, 0 otherwise.
+static int un_url_origin(const char *url, int *is_https, char *host, size_t host_cap, long *port) {
+    if (!url || !host || host_cap < 2) return 0;
+    const char *a;
+    int https;
+    if (strncasecmp(url, "https://", 8) == 0) { https = 1; a = url + 8; }
+    else if (strncasecmp(url, "http://", 7) == 0) { https = 0; a = url + 7; }
+    else return 0;
+    size_t alen = strcspn(a, "/?#\\");
+    if (alen == 0) return 0;
+    if (memchr(a, '@', alen)) return 0;
+    const char *aend = a + alen;
+    const char *hend;
+    const char *pstart = NULL;
+    if (*a == '[') {
+        const char *rb = memchr(a, ']', alen);
+        if (!rb) return 0;
+        hend = rb + 1;
+        if (hend < aend) {
+            if (*hend != ':') return 0;
+            pstart = hend + 1;
+        }
+    } else {
+        const char *colon = memchr(a, ':', alen);
+        hend = colon ? colon : aend;
+        if (colon) pstart = colon + 1;
+    }
+    size_t hlen = (size_t)(hend - a);
+    if (hlen == 0 || hlen >= host_cap) return 0;
+    for (size_t i = 0; i < hlen; i++) host[i] = (char)tolower((unsigned char)a[i]);
+    host[hlen] = '\0';
+    long pv = https ? 443 : 80;
+    if (pstart && pstart < aend) {
+        pv = 0;
+        for (const char *q = pstart; q < aend; q++) {
+            if (*q < '0' || *q > '9') return 0;
+            pv = pv * 10 + (*q - '0');
+            if (pv > 65535) return 0;
+        }
+        if (pv == 0) return 0;
+    }
+    if (is_https) *is_https = https;
+    if (port) *port = pv;
+    return 1;
+}
+
+// Absolute status URL relative to portal: portal-relative paths ("/x") get
+// portal prepended; protocol-relative ("//host") and backslash tricks are
+// rejected; absolute http(s) URLs must share portal's exact scheme+host+port
+// origin so a server-supplied status_url cannot steer signed polling to
+// another host. Caller frees; NULL when rejected.
+char* un_invoice_status_url_for(const char *portal, const char *status_url) {
+    if (!portal || !status_url || !*status_url) return NULL;
     for (const unsigned char *p = (const unsigned char *)status_url; *p; p++)
-        if (*p <= 0x20 || *p == 0x7F) return NULL;
+        if (*p <= 0x20 || *p == 0x7F || *p == '\\') return NULL;
     if (status_url[0] == '/') {
-        size_t n = strlen(PORTAL_BASE) + strlen(status_url) + 1;
+        if (status_url[1] == '/') return NULL;
+        size_t n = strlen(portal) + strlen(status_url) + 1;
         char *u = malloc(n);
-        if (u) snprintf(u, n, "%s%s", PORTAL_BASE, status_url);
+        if (u) snprintf(u, n, "%s%s", portal, status_url);
         return u;
     }
-    if (strncmp(status_url, "https://", 8) == 0 || strncmp(status_url, "http://", 7) == 0)
-        return strdup(status_url);
-    return NULL;
+    char shost[256], phost[256];
+    int shttps = 0, phttps = 0;
+    long sport = 0, pport = 0;
+    if (!un_url_origin(status_url, &shttps, shost, sizeof(shost), &sport)) return NULL;
+    if (!un_url_origin(portal, &phttps, phost, sizeof(phost), &pport)) return NULL;
+    if (shttps != phttps || sport != pport || strcmp(shost, phost) != 0) return NULL;
+    return strdup(status_url);
+}
+
+static char* invoice_status_url(const char *status_url) {
+    return un_invoice_status_url_for(PORTAL_BASE, status_url);
 }
 
 // Poll GET status_url every interval seconds (up to 30 min), printing each
@@ -10974,7 +11099,7 @@ char *unsandbox_logs_fetch(
         char errbuf[256];
         snprintf(errbuf, sizeof(errbuf), "HTTP %ld: %s", http_code,
                  res != CURLE_OK ? curl_easy_strerror(res) : "request failed");
-        set_last_error(errbuf);
+        set_last_error("%s", errbuf);
         free(response.data);
         return NULL;
     }
@@ -11102,13 +11227,13 @@ int unsandbox_logs_stream(
         }
         free(detail);
         free(ctx);
-        set_last_error(errbuf);
+        set_last_error("%s", errbuf);
         return 1;
     }
     free(ctx);
 
     if (res != CURLE_OK && res != CURLE_WRITE_ERROR && res != CURLE_ABORTED_BY_CALLBACK) {
-        set_last_error(curl_easy_strerror(res));
+        set_last_error("%s", curl_easy_strerror(res));
         return 1;
     }
 
@@ -13384,64 +13509,9 @@ char **unsandbox_image_list_trusted(
         return NULL;
     }
 
-    // Count keys in response
-    const char *keys_start = strstr(result, "\"trusted_keys\":[");
-    if (!keys_start) {
-        free(result);
-        return NULL;
-    }
-
     size_t key_count = 0;
-    const char *p = strchr(keys_start, '[');
-    if (p) {
-        p++;
-        while (*p && *p != ']') {
-            if (*p == '"') {
-                key_count++;
-                p++;
-                while (*p && *p != '"') p++;
-            }
-            if (*p) p++;
-        }
-    }
-
-    if (key_count == 0) {
-        free(result);
-        return NULL;
-    }
-
-    char **keys = calloc(key_count, sizeof(char *));
-    if (!keys) {
-        set_last_error("Out of memory");
-        free(result);
-        return NULL;
-    }
-
-    // Parse keys
-    p = strchr(keys_start, '[');
-    if (p) {
-        p++;
-        size_t i = 0;
-        while (*p && *p != ']' && i < key_count) {
-            if (*p == '"') {
-                p++;
-                const char *end = strchr(p, '"');
-                if (end) {
-                    size_t len = end - p;
-                    keys[i] = malloc(len + 1);
-                    if (keys[i]) {
-                        memcpy(keys[i], p, len);
-                        keys[i][len] = '\0';
-                        i++;
-                    }
-                    p = end;
-                }
-            }
-            if (*p) p++;
-        }
-        *count = i;
-    }
-
+    char **keys = un_json_string_array(result, "trusted_keys", &key_count);
+    *count = key_count;
     free(result);
     return keys;
 }
