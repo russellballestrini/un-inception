@@ -2537,7 +2537,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
             json << ",\"name\":\"" << escape_json(name) << "\"";
         }
         json << "}";
-        string path = "/images/publish";
+        string path = "/images";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
         string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                      "-H 'Content-Type: application/json' "

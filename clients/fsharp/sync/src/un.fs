@@ -574,7 +574,7 @@ let ensureSuccess (response: HttpWebResponse) =
 // Custom exception for HTTP errors with status code
 exception HttpException of int * string
 
-let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) (sudoOtp: string option) (sudoChallengeId: string option) =
+let apiRequestRawWithHeaders (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) (sudoOtp: string option) (sudoChallengeId: string option) =
     ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
 
     let request = WebRequest.Create(apiBase + endpoint) :?> HttpWebRequest
@@ -625,8 +625,7 @@ let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * o
         use response = request.GetResponse() :?> HttpWebResponse
         ensureSuccess response
         use reader = new StreamReader(response.GetResponseStream())
-        let responseText = reader.ReadToEnd()
-        parseJson responseText
+        reader.ReadToEnd()
     with
     | :? WebException as ex ->
         let (statusCode, errorMsg, retryAfter) = webErrorDetails ex
@@ -643,6 +642,13 @@ let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * o
             exit 1
 
         raise (HttpException(statusCode, errorMsg))
+
+let apiRequestWithHeaders (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) (sudoOtp: string option) (sudoChallengeId: string option) =
+    parseJson (apiRequestRawWithHeaders endpoint method data publicKey secretKey sudoOtp sudoChallengeId)
+
+// Raw JSON response body (for nested values parseJson does not keep, e.g. artifacts).
+let apiRequestRaw (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) =
+    apiRequestRawWithHeaders endpoint method data publicKey secretKey None None
 
 let apiRequest (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) =
     apiRequestWithHeaders endpoint method data publicKey secretKey None None
@@ -887,6 +893,92 @@ let cmdServiceEnv (args: Args) (publicKey: string) (secretKey: string) =
         eprintfn "%sError: env action required%s" red reset
         exit 1
 
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern int chmod(string path, uint32 mode)
+
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern uint32 umask(uint32 mask)
+
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern int rename(string oldpath, string newpath)
+
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern nativeint readlink(string path, byte[] buf, nativeint bufsiz)
+
+let isUnixLike () =
+    Environment.OSVersion.Platform = PlatformID.Unix || Environment.OSVersion.Platform = PlatformID.MacOSX
+
+// True when path itself is a symlink (dangling ones included); never follows it.
+let isSymlink (path: string) =
+    let unixHit =
+        if isUnixLike () then
+            try
+                let buf = Array.zeroCreate<byte> 1
+                int64 (readlink(path, buf, nativeint 1)) >= 0L
+            with _ -> false
+        else
+            false
+    if unixHit then true
+    else
+        try
+            (File.GetAttributes(path) &&& FileAttributes.ReparsePoint) <> enum<FileAttributes> 0
+        with
+        | :? FileNotFoundException -> false
+        | :? DirectoryNotFoundException -> false
+
+// Write a private (0600) file atomically: refuse a symlinked target, create a
+// random temp name in our target's directory with CreateNew (O_EXCL) under
+// umask 077, write + flush to disk, then rename over our target.
+// Our temp is removed on any failure, so a crash never leaves a partial file.
+// mode (octal string, e.g. "600" / "700") is set on our temp BEFORE our rename,
+// so our target never exists with a looser mode.
+let writePrivateBytesMode (path: string) (bytes: byte[]) (mode: string) =
+    let full = Path.GetFullPath(path)
+    if isSymlink full then raise (IOException(sprintf "refusing to write through symlink: %s" full))
+    let tmp =
+        Path.Combine(Path.GetDirectoryName(full),
+                     sprintf ".%s.%s.tmp" (Path.GetFileName(full)) (Path.GetRandomFileName()))
+    let unix = isUnixLike ()
+    try
+        let oldMask = if unix then umask(Convert.ToUInt32("077", 8)) else 0u
+        try
+            use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+            fs.Write(bytes, 0, bytes.Length)
+            fs.Flush(true)
+        finally
+            if unix then umask(oldMask) |> ignore
+        if unix then
+            if chmod(tmp, Convert.ToUInt32(mode, 8)) <> 0 then
+                raise (IOException(sprintf "chmod failed for %s" tmp))
+            if rename(tmp, full) <> 0 then
+                raise (IOException(sprintf "rename failed for %s" full))
+        elif File.Exists(full) then
+            File.Replace(tmp, full, null)
+        else
+            File.Move(tmp, full)
+    with _ ->
+        (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
+        reraise ()
+
+// Text variant: UTF-8 (no BOM) bytes of content.
+let writePrivateFileMode (path: string) (content: string) (mode: string) =
+    writePrivateBytesMode path (UTF8Encoding(false).GetBytes(content)) mode
+
+let writePrivateFile (path: string) (content: string) =
+    writePrivateFileMode path content "600"
+
+// Strict basename check for server-supplied artifact filenames (matches C's
+// is_safe_artifact_filename): rejects null/empty, ".", "..", a leading '-',
+// path separators ('/', '\\'), control characters (< 0x20, 0x7F) and names
+// longer than 255 bytes. Path.Combine would otherwise drop our output dir
+// for a rooted name.
+let isSafeArtifactFilename (name: string) =
+    if String.IsNullOrEmpty(name) then false
+    elif name = "." || name = ".." then false
+    elif name.[0] = '-' then false
+    elif UTF8Encoding(false).GetByteCount(name) > 255 then false
+    else name |> Seq.forall (fun c -> c <> '/' && c <> '\\' && c >= ' ' && c <> '\u007F')
+
 let cmdExecute (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
     let code = File.ReadAllText(args.SourceFile.Value)
@@ -922,7 +1014,8 @@ let cmdExecute (args: Args) =
     if args.Vcpu > 0 then
         payload <- payload @ [("vcpu", box args.Vcpu)]
 
-    let result = apiRequest "/execute" "POST" (Some payload) publicKey secretKey
+    let rawResponse = apiRequestRaw "/execute" "POST" (Some payload) publicKey secretKey
+    let result = parseJson rawResponse
 
     match result.TryFind "stdout" with
     | Some stdout when not (String.IsNullOrEmpty(stdout.ToString())) ->
@@ -934,10 +1027,30 @@ let cmdExecute (args: Args) =
         eprintf "%s%s%s" red (stderr.ToString()) reset
     | _ -> ()
 
-    if args.Artifacts && result.ContainsKey("artifacts") then
+    match (if args.Artifacts then jsonTopRaw rawResponse "artifacts" else None) with
+    | Some artifactsRaw ->
         let outDir = match args.OutputDir with | Some d -> d | None -> "."
         Directory.CreateDirectory(outDir) |> ignore
-        eprintfn "%sSaved artifacts to %s%s" green outDir reset
+        for artifact in jsonArrayItems artifactsRaw do
+            let filename = defaultArg (jsonTopText artifact "filename") ""
+            if not (isSafeArtifactFilename filename) then
+                eprintfn "%sError: refusing unsafe artifact filename '%s'%s" red (if filename = "" then "(null)" else filename) reset
+                exit 1
+            // filename is a validated basename, so our path stays inside outDir
+            let path = Path.Combine(outDir, filename)
+            try
+                let b64 =
+                    match jsonTopRaw artifact "content_base64" with
+                    | Some raw -> jsonUnquote raw
+                    | None -> raise (InvalidDataException("missing content_base64"))
+                let content = Convert.FromBase64String(b64)
+                // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+                writePrivateBytesMode path content "700"
+            with e ->
+                eprintfn "%sError: could not write artifact %s: %s%s" red path e.Message reset
+                exit 1
+            eprintfn "%sSaved: %s%s" green path reset
+    | None -> ()
 
     let exitCode = match result.TryFind "exit_code" with | Some ec -> int (ec.ToString()) | None -> 0
     exit exitCode
@@ -1164,18 +1277,6 @@ let cmdKey (args: Args) =
         printfn "Expires: %s" expires
         printfn "Time Remaining: %s" remaining
 
-[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
-extern int chmod(string path, uint32 mode)
-
-[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
-extern uint32 umask(uint32 mask)
-
-[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
-extern int rename(string oldpath, string newpath)
-
-[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
-extern nativeint readlink(string path, byte[] buf, nativeint bufsiz)
-
 // The accounts.csv the CLI's credentials came from, or None (env vars / legacy key).
 // Mirrors getApiKeys' tiers.
 let credentialsCsvPath (args: Args) =
@@ -1198,65 +1299,6 @@ let credentialsCsvPath (args: Args) =
                 if String.IsNullOrEmpty(envIdx) then 0
                 else match System.Int32.TryParse(envIdx) with | (true, n) -> n | _ -> 0
             findIn idx
-
-let isUnixLike () =
-    Environment.OSVersion.Platform = PlatformID.Unix || Environment.OSVersion.Platform = PlatformID.MacOSX
-
-// True when path itself is a symlink (dangling ones included); never follows it.
-let isSymlink (path: string) =
-    let unixHit =
-        if isUnixLike () then
-            try
-                let buf = Array.zeroCreate<byte> 1
-                int64 (readlink(path, buf, nativeint 1)) >= 0L
-            with _ -> false
-        else
-            false
-    if unixHit then true
-    else
-        try
-            (File.GetAttributes(path) &&& FileAttributes.ReparsePoint) <> enum<FileAttributes> 0
-        with
-        | :? FileNotFoundException -> false
-        | :? DirectoryNotFoundException -> false
-
-// Write a private (0600) file atomically: refuse a symlinked target, create a
-// random temp name in our target's directory with CreateNew (O_EXCL) under
-// umask 077, write + flush to disk, then rename over our target.
-// Our temp is removed on any failure, so a crash never leaves a partial file.
-// mode (octal string, e.g. "600" / "700") is set on our temp BEFORE our rename,
-// so our target never exists with a looser mode.
-let writePrivateFileMode (path: string) (content: string) (mode: string) =
-    let full = Path.GetFullPath(path)
-    if isSymlink full then raise (IOException(sprintf "refusing to write through symlink: %s" full))
-    let tmp =
-        Path.Combine(Path.GetDirectoryName(full),
-                     sprintf ".%s.%s.tmp" (Path.GetFileName(full)) (Path.GetRandomFileName()))
-    let unix = isUnixLike ()
-    try
-        let oldMask = if unix then umask(Convert.ToUInt32("077", 8)) else 0u
-        try
-            use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-            let bytes = UTF8Encoding(false).GetBytes(content)
-            fs.Write(bytes, 0, bytes.Length)
-            fs.Flush(true)
-        finally
-            if unix then umask(oldMask) |> ignore
-        if unix then
-            if chmod(tmp, Convert.ToUInt32(mode, 8)) <> 0 then
-                raise (IOException(sprintf "chmod failed for %s" tmp))
-            if rename(tmp, full) <> 0 then
-                raise (IOException(sprintf "rename failed for %s" full))
-        elif File.Exists(full) then
-            File.Replace(tmp, full, null)
-        else
-            File.Move(tmp, full)
-    with _ ->
-        (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
-        reraise ()
-
-let writePrivateFile (path: string) (content: string) =
-    writePrivateFileMode path content "600"
 
 // Home directory: $HOME, then the platform profile folder; None when neither is set.
 let getHomeDir () =
@@ -1843,7 +1885,7 @@ let cmdImage (args: Args) =
         let mutable payload = [("source_type", box args.ImageSourceType.Value); ("source_id", box args.ImagePublish.Value)]
         if args.ImageName.IsSome then
             payload <- payload @ [("name", box args.ImageName.Value)]
-        let result = apiRequest "/images/publish" "POST" (Some payload) publicKey secretKey
+        let result = apiRequest "/images" "POST" (Some payload) publicKey secretKey
         printfn "%sImage published%s" green reset
         printfn "%s" (toJson (box result))
     elif args.ImageVisibility.IsSome then

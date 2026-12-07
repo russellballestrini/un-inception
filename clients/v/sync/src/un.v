@@ -1935,8 +1935,8 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			json += ',"name":"${escape_json(name)}"'
 		}
 		json += '}'
-		sig_prefix := signed_shell_prefix('POST', '/images/publish', json, secret_key)
-		cmd := sig_prefix + curl_base('POST', '/images/publish', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		sig_prefix := signed_shell_prefix('POST', '/images', json, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/images', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
 		println(result)
 		return

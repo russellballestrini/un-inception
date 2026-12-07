@@ -1501,7 +1501,7 @@ let image_publish ?public_key ?secret_key source_type source_id ?name ?descripti
   let name_json = match name with Some n -> Printf.sprintf ",\"name\":\"%s\"" (escape_json n) | None -> "" in
   let desc_json = match description with Some d -> Printf.sprintf ",\"description\":\"%s\"" (escape_json d) | None -> "" in
   let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s%s}" (escape_json source_type) (escape_json source_id) name_json desc_json in
-  let response = api_post ?public_key ?secret_key "/images/publish" json in
+  let response = api_post ?public_key ?secret_key "/images" json in
   extract_json_value response "id"
 
 (** Delete an image *)
@@ -2632,7 +2632,7 @@ let image_command args =
         end;
         let name_json = if name <> "" then Printf.sprintf ",\"name\":\"%s\"" (escape_json name) else "" in
         let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s}" (escape_json source_type) (escape_json publish_id) name_json in
-        let response = curl_post api_key "/images/publish" json in
+        let response = curl_post api_key "/images" json in
         Printf.printf "%sImage published%s\n" green reset;
         Printf.printf "%s\n" response
       end

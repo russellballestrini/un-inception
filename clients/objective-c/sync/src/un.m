@@ -3119,7 +3119,7 @@ void cmdImage(NSArray* args) {
             nil]];
         if (name) [payload setObject:name forKey:@"name"];
 
-        NSDictionary* result = apiRequestCLI(@"/images/publish", @"POST", payload, publicKey, secretKey);
+        NSDictionary* result = apiRequestCLI(@"/images", @"POST", payload, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sImage published%s\n", [GREEN UTF8String], [RESET UTF8String]);

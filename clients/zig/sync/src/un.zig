@@ -2736,7 +2736,7 @@ pub fn main() !u8 {
             defer allocator.free(id_esc);
             const json = try std.fmt.allocPrint(allocator, "{{\"source_type\":\"{s}\",\"source_id\":\"{s}\",\"name\":\"{s}\"}}", .{ st_esc, id_esc, nm });
             defer allocator.free(json);
-            if (!try cliCall(allocator, "POST", "/images/publish", json, public_key, secret_key)) return 1;
+            if (!try cliCall(allocator, "POST", "/images", json, public_key, secret_key)) return 1;
         } else if (visibility_id) |vis_id| {
             if (visibility_mode == null) {
                 std.debug.print("{s}Error: --visibility requires a mode (private, unlisted, or public){s}\n", .{ RED, RESET });
