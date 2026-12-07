@@ -271,13 +271,50 @@ const CurlResult = struct {
     status: i32,
 };
 
-/// Errors surfaced by library calls for HTTP 402 / 429 (details go to stderr).
+/// Errors surfaced by library calls for HTTP 402 / 429 / credit-required 403
+/// (details go to stderr).
 pub const ApiError = error{ PaymentRequired, RateLimited };
 
-/// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
-/// retry_after_header is the Retry-After response header in seconds, if captured.
+/// API error codes that mark an HTTP 403 as "credit required" (not auth).
+const credit_required_errors = [_][]const u8{ "credit_required", "out_of_credit", "payment_required", "insufficient_credit" };
+
+/// True for an HTTP 403 whose body says credit is required: a credit error
+/// code, or a buy_credit_url / fund.card_url / topup_url link.
+pub fn isCredit403(status: i32, body: []const u8) bool {
+    if (status != 403) return false;
+    if (jsonStringField(body, "error")) |e| {
+        for (credit_required_errors) |c| {
+            if (mem.eql(u8, e, c)) return true;
+        }
+    }
+    const link_keys = [_][]const u8{ "buy_credit_url", "card_url", "topup_url" };
+    for (link_keys) |k| {
+        if (jsonStringField(body, k)) |v| {
+            if (v.len > 0) return true;
+        }
+    }
+    return false;
+}
+
+/// 402, 429, or a credit-required 403: reported by printPaymentRateError.
+pub fn isPaymentRateError(status: i32, body: []const u8) bool {
+    return status == 402 or status == 429 or isCredit403(status, body);
+}
+
+/// setLastError text for a payment / rate-limit status.
+fn paymentRateLastError(status: i32) []const u8 {
+    return switch (status) {
+        402 => "HTTP 402: payment required",
+        403 => "HTTP 403: credit required",
+        else => "HTTP 429: rate limit exceeded",
+    };
+}
+
+/// Print a structured 402 / 429 / credit-403 error to stderr (mirrors C
+/// print_http_error). retry_after_header is the Retry-After response header
+/// in seconds, if captured.
 pub fn printPaymentRateError(status: i32, body: []const u8, retry_after_header: ?i64) void {
-    if (status != 402 and status != 429) return;
+    if (!isPaymentRateError(status, body)) return;
     const err_field = jsonStringField(body, "error") orelse "";
     const message = jsonStringField(body, "message") orelse "";
     // buy_credit_url, else fund.card_url, else topup_url
@@ -285,11 +322,13 @@ pub fn printPaymentRateError(status: i32, body: []const u8, retry_after_header: 
         jsonStringField(body, "card_url") orelse
         jsonStringField(body, "topup_url") orelse "";
 
-    if (status == 402) {
+    if (status == 402 or status == 403) {
         if (mem.eql(u8, err_field, "out_of_credit")) {
-            std.debug.print("Error: Out of credit (HTTP 402)\n", .{});
-        } else if (mem.eql(u8, err_field, "deep_freeze")) {
+            std.debug.print("Error: Out of credit (HTTP {d})\n", .{status});
+        } else if (status == 402 and mem.eql(u8, err_field, "deep_freeze")) {
             std.debug.print("Error: Account in deep freeze (HTTP 402)\n", .{});
+        } else if (status == 403) {
+            std.debug.print("Error: Credit required (HTTP 403)\n", .{});
         } else {
             std.debug.print("Error: Payment required (HTTP 402)\n", .{});
         }
@@ -382,9 +421,9 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
     defer if (body_file) |bf| bf.deinit(allocator);
 
     const cmd = if (body_file) |bf|
-        try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' -H 'Content-Type: {s}' {s} {s} --data-binary @'{s}' -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, content_type, auth_headers, extra_headers, bf.path, header_file.path })
+        try std.fmt.allocPrint(allocator, "curl -s --connect-timeout 30 --max-time 120 -X {s} '{s}' -H 'Content-Type: {s}' {s} {s} --data-binary @'{s}' -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, content_type, auth_headers, extra_headers, bf.path, header_file.path })
     else
-        try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' {s} {s} -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers, header_file.path });
+        try std.fmt.allocPrint(allocator, "curl -s --connect-timeout 30 --max-time 120 -X {s} '{s}' {s} {s} -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers, header_file.path });
     defer allocator.free(cmd);
 
     const run = std.process.Child.run(.{
@@ -402,9 +441,9 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
     const trimmed_status = mem.trim(u8, status_str, &std.ascii.whitespace);
     const status = std.fmt.parseInt(i32, trimmed_status, 10) catch 0;
 
-    if (status == 402 or status == 429) {
+    if (isPaymentRateError(status, response_body)) {
         printPaymentRateError(status, response_body, retryAfterFromHeaders(allocator, header_file.path));
-        setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
+        setLastError(paymentRateLastError(status));
     }
 
     return CurlResult{
@@ -414,7 +453,7 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
 }
 
 /// CLI request: returns the owned response body on 2xx. Otherwise reports
-/// the error (402/429 already printed by execCurlWithStatus) and returns null
+/// the error (402/429/credit-403 already printed by execCurlWithStatus) and returns null
 /// so our caller can exit 1.
 fn cliFetch(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !?[]const u8 {
     const r = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, "");
@@ -422,7 +461,7 @@ fn cliFetch(allocator: std.mem.Allocator, method: []const u8, endpoint: []const 
     defer allocator.free(r.body);
     if (r.status == 0) {
         std.debug.print("{s}Error: request to {s} {s} failed (no HTTP response){s}\n", .{ RED, method, endpoint, RESET });
-    } else if (r.status != 402 and r.status != 429) {
+    } else if (!isPaymentRateError(r.status, r.body)) {
         std.debug.print("{s}Error: HTTP {d}{s}\n", .{ RED, r.status, RESET });
         if (r.body.len > 0) std.debug.print("{s}\n", .{r.body});
     }
@@ -491,8 +530,8 @@ fn execDestructiveCurl(allocator: std.mem.Allocator, method: []const u8, endpoin
         std.debug.print("{s}{s}{s}\n", .{ GREEN, success_msg, RESET });
         return true;
     } else {
-        // 402 / 429 were already reported by execCurlWithStatus.
-        if (result.status != 402 and result.status != 429) {
+        // 402 / 429 / credit-403 were already reported by execCurlWithStatus.
+        if (!isPaymentRateError(result.status, result.body)) {
             std.debug.print("{s}\n", .{result.body});
         }
         allocator.free(result.body);
@@ -507,7 +546,7 @@ fn execCurlPut(allocator: std.mem.Allocator, endpoint: []const u8, body: []const
     if (r.status >= 200 and r.status < 300) return true;
     if (r.status == 0) {
         std.debug.print("{s}Error: PUT {s} failed (no HTTP response){s}\n", .{ RED, endpoint, RESET });
-    } else if (r.status != 402 and r.status != 429) {
+    } else if (!isPaymentRateError(r.status, r.body)) {
         std.debug.print("{s}Error: HTTP {d}{s}\n{s}\n", .{ RED, r.status, RESET, r.body });
     }
     return false;
@@ -522,10 +561,10 @@ pub const SDK_VERSION = "4.4.0";
 // Generic API request helper
 fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, "");
-    // 402 / 429 details were already printed to stderr by execCurlWithStatus.
-    if (result.status == 402 or result.status == 429) {
+    // 402 / 429 / credit-403 details were already printed to stderr by execCurlWithStatus.
+    if (isPaymentRateError(result.status, result.body)) {
         allocator.free(result.body);
-        return if (result.status == 402) ApiError.PaymentRequired else ApiError.RateLimited;
+        return if (result.status == 429) ApiError.RateLimited else ApiError.PaymentRequired;
     }
     return result.body;
 }
@@ -971,7 +1010,7 @@ fn logsFetchRaw(allocator: std.mem.Allocator, source: []const u8, lines: u32, si
     defer header_file.deinit(allocator);
     const run = std.process.Child.run(.{
         .allocator = allocator,
-        .argv = &[_][]const u8{ "curl", "-s", "-X", "GET", url.items, "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n%{http_code}" },
+        .argv = &[_][]const u8{ "curl", "-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url.items, "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n%{http_code}" },
         .max_output_bytes = 64 * 1024 * 1024,
     }) catch return CurlResult{ .body = try allocator.dupe(u8, ""), .status = 0 };
     defer allocator.free(run.stdout);
@@ -980,9 +1019,9 @@ fn logsFetchRaw(allocator: std.mem.Allocator, source: []const u8, lines: u32, si
     const status_str = mem.trim(u8, if (split) |i| run.stdout[i + 1 ..] else run.stdout, &std.ascii.whitespace);
     const status = std.fmt.parseInt(i32, status_str, 10) catch 0;
     const resp_body = try allocator.dupe(u8, if (split) |i| run.stdout[0..i] else "");
-    if (status == 402 or status == 429) {
+    if (isPaymentRateError(status, resp_body)) {
         printPaymentRateError(status, resp_body, retryAfterFromHeaders(allocator, header_file.path));
-        setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
+        setLastError(paymentRateLastError(status));
     }
     return CurlResult{ .body = resp_body, .status = status };
 }
@@ -1151,8 +1190,8 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
         return 1;
     }
     if (r.status != 200) {
-        // 402 / 429 were already reported (with Retry-After) by logsFetchRaw.
-        if (r.status != 402 and r.status != 429) printPaasError(allocator, r.status, r.body);
+        // 402 / 429 / credit-403 were already reported (with Retry-After) by logsFetchRaw.
+        if (!isPaymentRateError(r.status, r.body)) printPaasError(allocator, r.status, r.body);
         return 1;
     }
     writePaasCursor(allocator);
@@ -1221,7 +1260,7 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
         // -D dumps response headers to a private temp file for Retry-After.
         const header_file = try createPrivateTemp(allocator, "hdr", "");
         defer header_file.deinit(allocator);
-        // Bounded capture of non-SSE body bytes (402/429 JSON error body).
+        // Bounded capture of non-SSE body bytes (402/429/403 JSON error body).
         var err_body = std.ArrayList(u8).init(allocator);
         defer err_body.deinit();
         var child = std.process.Child.init(&[_][]const u8{ "curl", "-s", "-N", "--http1.1", "-H", "Accept: text/event-stream", "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n" ++ STATUS_MARK ++ "%{http_code}\n", url.items }, allocator);
@@ -1264,13 +1303,13 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
             }
         }
         _ = child.wait() catch {};
-        if (status == 401 or status == 403) {
-            std.debug.print("Error: HTTP {d} (auth failed)\n", .{status});
+        if (isPaymentRateError(status, err_body.items)) {
+            printPaymentRateError(status, err_body.items, retryAfterFromHeaders(allocator, header_file.path));
+            setLastError(paymentRateLastError(status));
             return 1;
         }
-        if (status == 402 or status == 429) {
-            printPaymentRateError(status, err_body.items, retryAfterFromHeaders(allocator, header_file.path));
-            setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
+        if (status == 401 or status == 403) {
+            std.debug.print("Error: HTTP {d} (auth failed)\n", .{status});
             return 1;
         }
         if (status != 0 and status != 200 and status < 500) {
@@ -1299,12 +1338,14 @@ pub fn hmacSign(allocator: std.mem.Allocator, secret_key: []const u8, message: [
 }
 
 pub fn healthCheck(allocator: std.mem.Allocator) !bool {
-    const cmd = try std.fmt.allocPrint(allocator, "curl -s -o /dev/null -w '%{{http_code}}' '{s}/health' 2>/dev/null", .{apiBase()});
-    defer allocator.free(cmd);
+    const url = try std.fmt.allocPrint(allocator, "{s}/health", .{apiBase()});
+    defer allocator.free(url);
 
+    // curl argv directly (no shell), so apiBase() is never shell-interpreted;
+    // bounded so an unreachable API cannot hang our caller.
     const result = try std.process.Child.run(.{
         .allocator = allocator,
-        .argv = &[_][]const u8{ "sh", "-c", cmd },
+        .argv = &[_][]const u8{ "curl", "-s", "--connect-timeout", "10", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", url },
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
@@ -1783,8 +1824,10 @@ fn cmdKeyRotate(allocator: std.mem.Allocator, public_key: []const u8, secret_key
         };
         defer allocator.free(saved);
         result = try postRotateSecret(allocator, public_key, secret_key, mem.trim(u8, otp_raw, &std.ascii.whitespace), mem.trim(u8, saved, &std.ascii.whitespace));
-        // status 0: curl never reached the API; keep the challenge for a retry
-        if (result.status != 0) fs.cwd().deleteFile(challenge_file) catch {};
+        // Drop the challenge only once spent (2xx) or gone (404 / 410); keep it
+        // on 400/401/403/429/5xx/0 so a mistyped code or rate limit can retry.
+        if ((result.status >= 200 and result.status < 300) or result.status == 404 or result.status == 410)
+            fs.cwd().deleteFile(challenge_file) catch {};
     } else {
         result = try postRotateSecret(allocator, public_key, secret_key, null, "");
         if (result.status == 428) {
@@ -1825,6 +1868,9 @@ fn cmdKeyRotate(allocator: std.mem.Allocator, public_key: []const u8, secret_key
     defer allocator.free(result.body);
 
     if (result.status != 200) {
+        // 402 / 429 / credit-403 (Retry-After + buy-credit hints) were already
+        // reported to stderr by execCurlWithStatus via printPaymentRateError.
+        if (isPaymentRateError(result.status, result.body)) return 4;
         const err_field = jsonStringField(result.body, "error") orelse "";
         if (result.status == 403 and mem.eql(u8, err_field, "email_required")) {
             std.debug.print("Error: this key has no email; add one or use POST /keys/recover\n", .{});
@@ -2665,8 +2711,8 @@ pub fn main() !u8 {
         return 1;
     }
 
-    // 402 / 429 were already reported (with Retry-After) by execCurlWithStatus.
-    if (http_status == 402 or http_status == 429) return 1;
+    // 402 / 429 / credit-403 were already reported (with Retry-After) by execCurlWithStatus.
+    if (isPaymentRateError(http_status, response_content)) return 1;
 
     if (http_status < 200 or http_status >= 300) {
         std.debug.print("\x1b[31mError: HTTP {d}\x1b[0m\n{s}\n", .{ http_status, response_content });

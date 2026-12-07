@@ -213,12 +213,17 @@ fn split_curl_status(output string) (string, int) {
 	return output[..idx], output[idx + 1..].trim_space().int()
 }
 
-// Print 402 (payment) / 429 (rate limit) errors like our C print_http_error.
-// Returns true when status was 402 or 429.
+// 403 `error` codes that mean "buy credit", not "bad credentials".
+const credit_required_errors = ['credit_required', 'out_of_credit', 'payment_required',
+	'insufficient_credit']
+
+// Print 402 (payment) / credit-403 / 429 (rate limit) errors like our C
+// print_http_error. Returns true when status was 402 or 429, or a 403 whose
+// body says credit is required (or carries a buy-credit URL).
 // retry_after_hdr is our parsed Retry-After header (0 when absent); it wins
 // over any retry_after_s / retry_after field in our body.
 fn print_payment_rate_error(status int, body string, retry_after_hdr int) bool {
-	if status != 402 && status != 429 {
+	if status != 402 && status != 403 && status != 429 {
 		return false
 	}
 	// Tolerate pretty-printed JSON ("key": value) in the field helpers.
@@ -233,11 +238,16 @@ fn print_payment_rate_error(status int, body string, retry_after_hdr int) bool {
 	if buy_url == '' {
 		buy_url = extract_json_string(j, 'topup_url')
 	}
-	if status == 402 {
+	if status == 403 && err_code !in credit_required_errors && buy_url == '' {
+		return false
+	}
+	if status == 402 || status == 403 {
 		if err_code == 'out_of_credit' {
-			eprintln('Error: Out of credit (HTTP 402)')
-		} else if err_code == 'deep_freeze' {
+			eprintln('Error: Out of credit (HTTP ${status})')
+		} else if status == 402 && err_code == 'deep_freeze' {
 			eprintln('Error: Account in deep freeze (HTTP 402)')
+		} else if status == 403 {
+			eprintln('Error: Credit required (HTTP 403)')
 		} else {
 			eprintln('Error: Payment required (HTTP 402)')
 		}
@@ -1968,6 +1978,8 @@ struct RotateResponse {
 	challenge_id string
 	err_code     string
 	message      string
+	body         string // raw response body
+	retry_after  int    // Retry-After header seconds (0 when absent)
 }
 
 // String value of "field" in a flat JSON object, tolerating whitespace around ':'.
@@ -2036,6 +2048,8 @@ fn post_rotate_secret(pub_key string, secret_key string, otp string, challenge s
 		challenge_id: json_string_field(resp.body, 'challenge_id')
 		err_code:     json_string_field(resp.body, 'error')
 		message:      json_string_field(resp.body, 'message')
+		body:         resp.body
+		retry_after:  (resp.header.get_custom('Retry-After') or { '' }).trim_space().int()
 	}
 	return resp.status_code, parsed
 }
@@ -2056,7 +2070,11 @@ fn cmd_key_rotate(otp_flag string, creds_csv string) {
 			exit(2)
 		}
 		status, data = post_rotate_secret(pub_key, secret_key, otp_flag.trim_space(), saved.trim_space())
-		os.rm(challenge_file) or {}
+		// Spent on success, gone on 404/410; kept on 400/401/403/429/5xx so a
+		// mistyped code or a rate limit can be retried.
+		if (status >= 200 && status < 300) || status == 404 || status == 410 {
+			os.rm(challenge_file) or {}
+		}
 	} else {
 		status, data = post_rotate_secret(pub_key, secret_key, '', '')
 		if status == 428 {
@@ -2099,6 +2117,9 @@ fn cmd_key_rotate(otp_flag string, creds_csv string) {
 		if status == 401 {
 			eprintln('Error: authentication failed')
 			exit(3)
+		}
+		if print_payment_rate_error(status, data.body.replace('": ', '":'), data.retry_after) {
+			exit(4)
 		}
 		msg := if data.message != '' {
 			data.message

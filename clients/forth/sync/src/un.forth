@@ -225,17 +225,20 @@ SCR-MAX 2048 + constant CMD-MAX
     dup scr-cmd-len @ + CMD-MAX > abort" command script too long"
     >r scr-cmd scr-cmd-len @ + r@ move r> scr-cmd-len +!
 ;
-\ bash curl wrapper prepended to every request script: on HTTP 402 / 429 it
-\ prints our API message, the top-up link (buy_credit_url / fund.card_url /
-\ topup_url) and Retry-After / retry_after_s to stderr, then exits non-zero
+\ bash curl wrapper prepended to every request script: on HTTP 402 / 429, or
+\ a 403 whose body says credit is required (error credit_required /
+\ out_of_credit / payment_required / insufficient_credit, or a buy_credit_url /
+\ fund.card_url / topup_url), it prints our API message, the top-up link and
+\ Retry-After / retry_after_s / retry_after to stderr, then exits non-zero
 \ (USR1 to the script shell, so $(curl ...) and pipelines fail too).
 \ Never passes -L: signed requests are not replayed to redirect targets.
 : curl-fn ( -- )
     s\" trap 'exit 1' USR1\n" cmd+
     s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl -D \"$h\" \"$@\" >\"$b\"; rc=$?; " cmd+
-    s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); if [ \"$st\" != 402 ] && [ \"$st\" != 429 ]; then cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; fi; f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; " cmd+
-    s\" p=$a; done; msg=$(jq -r '.message // .error // empty' \"$f\" 2>/dev/null); url=$(jq -r '.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty' \"$f\" 2>/dev/null); " cmd+
-    s\" ra=$(awk '{sub(/\\r$/,\"\")} tolower($1)==\"retry-after:\"{v=$2} END{print v}' \"$h\"); case $ra in ''|*[!0-9]*) ra=$(jq -r '.retry_after_s | numbers | ceil' \"$f\" 2>/dev/null);; esac; " cmd+
+    s\" st=$(awk '{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}' \"$h\"); f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; p=$a; done; " cmd+
+    s\" case $st in 402|429) ;; 403) jq -e '((.error // \"\") as $e | [\"credit_required\",\"out_of_credit\",\"payment_required\",\"insufficient_credit\"] | index($e)) or ([.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != \"\")) | length > 0)' \"$f\" >/dev/null 2>&1 || { cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; } ;; " cmd+
+    s\" *) cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc ;; esac; msg=$(jq -r '.message // .error // empty' \"$f\" 2>/dev/null); url=$(jq -r '.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty' \"$f\" 2>/dev/null); " cmd+
+    s\" ra=$(awk '{sub(/\\r$/,\"\")} tolower($1)==\"retry-after:\"{v=$2} END{print v}' \"$h\"); case $ra in ''|*[!0-9]*) ra=$(jq -r '(.retry_after_s // .retry_after) | numbers | ceil' \"$f\" 2>/dev/null);; esac; " cmd+
     s\" echo \"Error: ${msg:-HTTP $st}\" >&2; [ -n \"$url\" ] && echo \"Top up credit: $url\" >&2; [ \"$st\" = 429 ] && [ -n \"$ra\" ] && echo \"Retry after ${ra}s\" >&2; rm -f \"$h\" \"$b\"; kill -USR1 $$; return 22; }\n" cmd+
 ;
 : script-cmd ( -- addr len )
@@ -892,10 +895,11 @@ variable rot-len
     s\" RB=$(mktemp) || exit 1; trap '\\''rm -f \"$RB\"'\\'' EXIT\n" rot+
     s\" trap '\\''exit 1'\\'' USR1\n" rot+
     s\" curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; command curl -D \"$h\" \"$@\" >\"$b\"; rc=$?; " rot+
-    s\" st=$(awk '\\''{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}'\\'' \"$h\"); if [ \"$st\" != 402 ] && [ \"$st\" != 429 ]; then cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; fi; f=$b; for a in \"$@\"; " rot+
-    s\" do [ \"$p\" = -o ] && f=$a; p=$a; done; msg=$(jq -r '\\''.message // .error // empty'\\'' \"$f\" 2>/dev/null); " rot+
+    s\" st=$(awk '\\''{sub(/\\r$/,\"\")} /^HTTP\\//{c=$2} END{print c}'\\'' \"$h\"); f=$b; for a in \"$@\"; do [ \"$p\" = -o ] && f=$a; p=$a; done; " rot+
+    s\" case $st in 402|429) ;; 403) jq -e '\\''((.error // \"\") as $e | [\"credit_required\",\"out_of_credit\",\"payment_required\",\"insufficient_credit\"] | index($e)) or ([.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != \"\")) | length > 0)'\\'' \"$f\" >/dev/null 2>&1 || { cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc; } ;; " rot+
+    s\" *) cat \"$b\"; rm -f \"$h\" \"$b\"; return $rc ;; esac; msg=$(jq -r '\\''.message // .error // empty'\\'' \"$f\" 2>/dev/null); " rot+
     s\" url=$(jq -r '\\''.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty'\\'' \"$f\" 2>/dev/null); ra=$(awk '\\''{sub(/\\r$/,\"\")} tolower($1)==\"retry-after:\"{v=$2} END{print v}'\\'' \"$h\"); " rot+
-    s\" case $ra in '\\'''\\''|*[!0-9]*) ra=$(jq -r '\\''.retry_after_s | numbers | ceil'\\'' \"$f\" 2>/dev/null);; esac; echo \"Error: ${msg:-HTTP $st}\" >&2; [ -n \"$url\" ] && echo \"Top up credit: $url\" >&2; " rot+
+    s\" case $ra in '\\'''\\''|*[!0-9]*) ra=$(jq -r '\\''(.retry_after_s // .retry_after) | numbers | ceil'\\'' \"$f\" 2>/dev/null);; esac; echo \"Error: ${msg:-HTTP $st}\" >&2; [ -n \"$url\" ] && echo \"Top up credit: $url\" >&2; " rot+
     s\" [ \"$st\" = 429 ] && [ -n \"$ra\" ] && echo \"Retry after ${ra}s\" >&2; rm -f \"$h\" \"$b\"; kill -USR1 $$; return 22; }\n" rot+
     s\" hmac() { local k=$1 i c ip= op= ih= x\n" rot+
     s\"   for ((i=0;i<64;i++)); do if ((i<${#k})); then printf -v c %d \"'\\''${k:i:1}\"; else c=0; fi\n" rot+
@@ -911,7 +915,7 @@ variable rot-len
     s\"     printf '\\''data = \"{}\"\\n'\\''; } | curl -s -K - -o \"$RB\" -w '\\''%{http_code}'\\''; }\n" rot+
     s\" if [ -n \"${UN_OTP:-}\" ]; then\n" rot+
     s\"   CH=$(cat \"$CF\" 2>/dev/null) || { echo \"Error: no rotation in progress; run: un key --rotate\" >&2; exit 2; }\n" rot+
-    s\"   CODE=$(post \"$UN_OTP\" \"$CH\"); rm -f \"$CF\"\n" rot+
+    s\"   CODE=$(post \"$UN_OTP\" \"$CH\"); case $CODE in 2[0-9][0-9]|404|410) rm -f \"$CF\" ;; esac\n" rot+
     s\" else\n" rot+
     s\"   CODE=$(post)\n" rot+
     s\"   if [ \"$CODE\" = 428 ]; then CH=$(jq -r '\\''.challenge_id // empty'\\'' \"$RB\")\n" rot+

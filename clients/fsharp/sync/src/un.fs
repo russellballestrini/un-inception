@@ -504,6 +504,8 @@ let printCreditOrRateError (status: int) (body: string) (retryAfterHeader: strin
         && (buyUrl.IsSome
             || error = Some "credit_required"
             || error = Some "out_of_credit"
+            || error = Some "payment_required"
+            || error = Some "insufficient_credit"
             || error = Some "free_cap_reached")
     if status = 402 then
         let title =
@@ -1036,8 +1038,9 @@ let openBrowser (url: string) =
     with ex ->
         eprintfn "%sError opening browser: %s%s" red ex.Message reset
 
-// Signed POST; returns (status, raw JSON body) for any status (non-2xx bodies included).
-let signedPost (publicKey: string) (secretKey: string) (path: string) (body: string) (otp: string option) (challenge: string) =
+// Signed POST; returns (status, raw JSON body, Retry-After header) for any
+// status (non-2xx bodies included).
+let signedPostRaw (publicKey: string) (secretKey: string) (path: string) (body: string) (otp: string option) (challenge: string) =
     let request = WebRequest.Create(apiBase + path) :?> HttpWebRequest
     // Never follow redirects: HMAC auth headers must not leak cross-origin
     request.AllowAutoRedirect <- false
@@ -1062,12 +1065,18 @@ let signedPost (publicKey: string) (secretKey: string) (path: string) (body: str
     try
         use response = request.GetResponse() :?> HttpWebResponse
         use reader = new StreamReader(response.GetResponseStream())
-        (int response.StatusCode, reader.ReadToEnd())
+        (int response.StatusCode, reader.ReadToEnd(), "")
     with
     | :? WebException as ex when ex.Response <> null ->
         let httpResponse = ex.Response :?> HttpWebResponse
+        let retryAfter = match httpResponse.Headers.["Retry-After"] with | null -> "" | h -> h
         use reader = new StreamReader(httpResponse.GetResponseStream())
-        (int httpResponse.StatusCode, reader.ReadToEnd())
+        (int httpResponse.StatusCode, reader.ReadToEnd(), retryAfter)
+
+// Signed POST; returns (status, raw JSON body) for any status (non-2xx bodies included).
+let signedPost (publicKey: string) (secretKey: string) (path: string) (body: string) (otp: string option) (challenge: string) =
+    let (status, text, _) = signedPostRaw publicKey secretKey path body otp challenge
+    (status, text)
 
 let cmdKey (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
@@ -1221,9 +1230,10 @@ let rewriteAccountsCsv (path: string) (publicKey: string) (newSecret: string) =
             raise (IOException(sprintf "rename failed for %s" full))
         true
 
-// POST /keys/self/rotate-secret with body {}; returns (status, raw JSON body).
+// POST /keys/self/rotate-secret with body {}; returns (status, raw JSON body,
+// Retry-After header) so 402 / credit-403 / 429 hints can be shown.
 let rotatePost (publicKey: string) (secretKey: string) (otp: string option) (challenge: string) =
-    signedPost publicKey secretKey "/keys/self/rotate-secret" "{}" otp challenge
+    signedPostRaw publicKey secretKey "/keys/self/rotate-secret" "{}" otp challenge
 
 // un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
 let cmdKeyRotate (args: Args) =
@@ -1247,11 +1257,15 @@ let cmdKeyRotate (args: Args) =
                 exit 2
             let challenge = File.ReadAllText(challengeFile).Trim()
             let resp = rotatePost publicKey secretKey (Some (code.Trim())) challenge
-            File.Delete(challengeFile)
+            let (otpStatus, _, _) = resp
+            // Keep our challenge on 400/401/403/429/5xx/0 so a mistyped OTP or a
+            // rate limit can be retried; drop it once consumed or gone.
+            if (otpStatus >= 200 && otpStatus < 300) || otpStatus = 404 || otpStatus = 410 then
+                File.Delete(challengeFile)
             Some resp
         | None ->
-            let (status, text) = rotatePost publicKey secretKey None ""
-            if status <> 428 then Some (status, text)
+            let (status, text, retryAfter) = rotatePost publicKey secretKey None ""
+            if status <> 428 then Some (status, text, retryAfter)
             else
                 let challenge = defaultArg (field text "challenge_id") ""
                 if not Console.IsInputRedirected then
@@ -1273,9 +1287,9 @@ let cmdKeyRotate (args: Args) =
 
     match finalResponse with
     | None -> ()
-    | Some (status, text) ->
+    | Some (status, text, retryAfter) ->
         if status <> 200 then
-            exitOnCreditOrRateError status text ""
+            exitOnCreditOrRateError status text retryAfter
             if status = 403 && field text "error" = Some "email_required" then
                 eprintfn "Error: this key has no email; add one or use POST /keys/recover"
                 exit 3

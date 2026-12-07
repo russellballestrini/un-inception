@@ -138,18 +138,28 @@ module unsandbox_sdk
         'x=; for c in $ih; do x="$x\\$((c>>6))$((c>>3&7))$((c&7))"; done; ' // &
         '{ printf "$op"; printf "$x"; } | $S | cut -c1-64'
 
-    ! HTTP 402/429 reporter (POSIX sh, mirrors C print_http_error). Exported as
-    ! UNSB_PAYERR. Usage: printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ CODE [HDRFILE]
-    ! Reads the JSON body on stdin; for 402/429 prints the formatted error to
-    ! stderr and exits 1, otherwise exits 0. HDRFILE (curl -D) gives Retry-After.
+    ! HTTP 402/429/credit-403 reporter (POSIX sh, mirrors C print_http_error).
+    ! Exported as UNSB_PAYERR.
+    ! Usage: printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ CODE [HDRFILE]
+    ! Reads the JSON body on stdin; for 402/429, and a 403 whose body says credit
+    ! is required (credit_required / out_of_credit / payment_required /
+    ! insufficient_credit error, or a buy_credit_url / fund.card_url / topup_url
+    ! link), prints the formatted error to stderr and exits 1, otherwise exits 0.
+    ! HDRFILE (curl -D) gives Retry-After.
     character(len=*), parameter :: PAYERR_SH = &
-        'b=$(cat); case "$1" in 402|429) ;; *) exit 0;; esac; ' // &
+        'b=$(cat); case "$1" in 402|403|429) ;; *) exit 0;; esac; ' // &
         'J() { printf %s "$b" | jq -r "$1" 2>/dev/null; }; ' // &
         'm=$(J ''.message // .error // empty''); ' // &
         'u=$(J ''.buy_credit_url // .fund.card_url? // .topup_url // empty''); ' // &
-        'if [ "$1" = 402 ]; then case $(J ''.error // empty'') in ' // &
+        'e=$(J ''.error // empty''); ' // &
+        'if [ "$1" = 403 ]; then case "$e" in ' // &
+        'credit_required|out_of_credit|payment_required|insufficient_credit) ;; ' // &
+        '*) [ -n "$u" ] || exit 0;; esac; fi; ' // &
+        'if [ "$1" != 429 ]; then case "$e" in ' // &
         'out_of_credit) t=''Out of credit'';; deep_freeze) t=''Account in deep freeze'';; ' // &
-        '*) t=''Payment required'';; esac; echo "Error: $t (HTTP 402)" >&2; ' // &
+        '*) t=''Payment required'';; esac; ' // &
+        '[ "$1" = 403 ] && [ "$e" != out_of_credit ] && t=''Credit required''; ' // &
+        'echo "Error: $t (HTTP $1)" >&2; ' // &
         '[ -z "$m" ] || echo "  $m" >&2; ' // &
         'else if [ -n "$m" ]; then echo "Error: Rate limit exceeded (HTTP 429): $m" >&2; ' // &
         'else echo ''Error: Too many requests (HTTP 429). Please wait and try again.'' >&2; fi; ' // &
@@ -163,14 +173,14 @@ module unsandbox_sdk
     ! Shared API request helper (POSIX sh). Exported as UNSB_CURL.
     ! Usage: R=$(sh -c "$UNSB_CURL" _ CURL_ARGS...) || exit 1
     ! Headers and body land in private mktemp files (no fixed /tmp paths), curl
-    ! runs with -D "$HF" -w '%{http_code}', 402/429 go through UNSB_PAYERR
+    ! runs with -D "$HF" -w '%{http_code}', 402/429/credit-403 go through UNSB_PAYERR
     ! (Retry-After from $HF), other non-2xx print "Error: HTTP N" plus body to
     ! stderr. Prints the body on stdout and exits 0 only on 2xx; exits 1
     ! otherwise. Temp files are removed on every path (trap EXIT).
     character(len=*), parameter :: CURL_SH = &
         'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ' // &
         'trap ''rm -f "$HF" "$BF"'' EXIT; ' // &
-        'C=$(curl -s --max-time 120 -D "$HF" -o "$BF" -w ''%{http_code}'' "$@") || ' // &
+        'C=$(curl -s --connect-timeout 30 --max-time 120 -D "$HF" -o "$BF" -w ''%{http_code}'' "$@") || ' // &
         '{ e=$?; echo "Error: request failed (curl exit $e)" >&2; exit 1; }; ' // &
         'sh -c "$UNSB_PAYERR" _ "$C" "$HF" < "$BF" || exit 1; ' // &
         'case "$C" in 2??) cat "$BF";; ' // &
@@ -1374,7 +1384,8 @@ contains
             'BODY=$(jq -Rs ''{language: "', trim(language), '", code: .', os_jq(), '}'' < "', trim(fname), '"); ', &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
             'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; trap ''rm -f "$HF" "$BF"'' EXIT; ', &
-            'CODE=$(curl -s -D "$HF" -o "$BF" -w "%{http_code}" -X POST $UN_API/execute ', &
+            'CODE=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                '-D "$HF" -o "$BF" -w "%{http_code}" -X POST $UN_API/execute ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
@@ -1786,7 +1797,8 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/services/', trim(service_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/services/', &
+                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/services/', &
                 trim(service_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
@@ -2015,7 +2027,8 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/snapshots/', trim(snapshot_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
+                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG"); ', &
@@ -2055,7 +2068,8 @@ contains
                 'BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
+                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
@@ -2236,7 +2250,8 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/images/', trim(image_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/images/', trim(image_id), ' ', &
+                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/images/', trim(image_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
@@ -2273,7 +2288,8 @@ contains
                 'TS=$(date +%s); BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'HF=$(mktemp) || exit 1; ' // &
-                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X POST $UN_API/images/', trim(image_id), '/unlock ', &
+                    'RESP=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X POST $UN_API/images/', trim(image_id), '/unlock ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" -d "$BODY"); ', &
@@ -2459,7 +2475,8 @@ contains
             'PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while [ "${PB%/}" != "$PB" ]; do PB=${PB%/}; done' // nl // &
             'TS=$(date +%s); SIG=$(printf %s "$TS:POST:/keys/validate:" | sh -c "$UNSB_HMAC")' // nl // &
             'HF=$(mktemp) || exit 1; trap ''rm -f "$HF"'' EXIT' // nl // &
-            'raw=$(curl -s -D "$HF" -w ''\n%{http_code}'' -X POST "$UN_API/keys/validate" -H "Authorization: Bea' // &
+            'raw=$(curl -s --connect-timeout 30 --max-time 120 ' // &
+                '-D "$HF" -w ''\n%{http_code}'' -X POST "$UN_API/keys/validate" -H "Authorization: Bea' // &
             'rer $PK" -H "X-Timestamp: $TS" -H "X-Signature: $SIG") || { echo ''Error: request to /keys' // &
             '/validate failed'' >&2; exit 1; }' // nl // &
             'code=$(printf ''%s\n'' "$raw" | tail -n 1); resp=$(printf ''%s\n'' "$raw" | sed ''$d'')' // nl // &
@@ -2529,11 +2546,15 @@ contains
             '    printf ''header = "X-Timestamp: %s"\nheader = "X-Signature: %s"\n'' "$ts" "$sig"' // nl // &
             '    if [ -n "$1" ]; then printf ''header = "X-Sudo-OTP: %s"\nheader = "X-Sudo-Challenge:' // &
             ' %s"\n'' "$1" "$2"; fi' // nl // &
-            '    printf ''data = "{}"\n''; } | curl -s -K - -o "$RB" -D "$RH" -w ''%{http_code}''; }' // nl // &
+            '    printf ''data = "{}"\n''; } | curl -s ' // &
+            '--connect-timeout 30 --max-time 120 -K - -o "$RB" -D "$RH" -w ''%{http_code}''; }' // nl // &
             'if [ -n "${UN_OTP:-}" ]; then' // nl // &
             '  CH=$(cat "$CF" 2>/dev/null) || { echo "Error: no rotation in progress; run: un key --r' // &
             'otate" >&2; exit 2; }' // nl // &
-            '  CODE=$(post "$UN_OTP" "$CH"); rm -f "$CF"' // nl // &
+            '  CODE=$(post "$UN_OTP" "$CH")' // nl // &
+            ! Drop the challenge only once spent (2xx) or gone (404/410); keep it on
+            ! 400/401/403/429/5xx/000 so a mistyped code or rate limit can be retried.
+            '  case "$CODE" in 2??|404|410) rm -f "$CF";; esac' // nl // &
             'else' // nl // &
             '  CODE=$(post)' // nl // &
             '  if [ "$CODE" = 428 ]; then CH=$(jq -r ''.challenge_id // empty'' "$RB")' // nl // &

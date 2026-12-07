@@ -284,8 +284,27 @@ proc jsonInt(n: JsonNode): int =
   elif n.kind == JFloat: int(n.getFloat())
   else: 0
 
+const CREDIT_REQUIRED_ERRORS = ["credit_required", "out_of_credit",
+                                "payment_required", "insufficient_credit"]
+
+proc isPaymentRate(status: int, body: string): bool =
+  ## HTTP 402, 429, or a 403 whose body says credit is required (an `error`
+  ## in CREDIT_REQUIRED_ERRORS, or a buy_credit_url / fund.card_url / topup_url).
+  if status == 402 or status == 429: return true
+  if status != 403: return false
+  var j: JsonNode = nil
+  try:
+    j = parseJson(body)
+  except CatchableError:
+    return false
+  if j.isNil or j.kind != JObject: return false
+  if j{"error"}.getStr() in CREDIT_REQUIRED_ERRORS: return true
+  result = j{"buy_credit_url"}.getStr() != "" or
+           j{"fund", "card_url"}.getStr() != "" or
+           j{"topup_url"}.getStr() != ""
+
 proc printPaymentRateError(status: int, body: string, retryAfterHeader = "") =
-  ## HTTP 402 / 429 report on stderr (mirrors C print_http_error).
+  ## HTTP 402 / credit-403 / 429 report on stderr (mirrors C print_http_error).
   var j: JsonNode = nil
   try:
     j = parseJson(body)
@@ -297,12 +316,13 @@ proc printPaymentRateError(status: int, body: string, retryAfterHeader = "") =
   var buyUrl = j{"buy_credit_url"}.getStr()
   if buyUrl == "": buyUrl = j{"fund", "card_url"}.getStr()
   if buyUrl == "": buyUrl = j{"topup_url"}.getStr()
-  if status == 402:
-    let title = case err
-      of "out_of_credit": "Out of credit"
-      of "deep_freeze": "Account in deep freeze"
+  if status == 402 or (status == 403 and isPaymentRate(status, body)):
+    let title =
+      if err == "out_of_credit": "Out of credit"
+      elif status == 402 and err == "deep_freeze": "Account in deep freeze"
+      elif status == 403: "Credit required"
       else: "Payment required"
-    stderr.writeLine("Error: " & title & " (HTTP 402)")
+    stderr.writeLine("Error: " & title & " (HTTP " & $status & ")")
     if msg != "": stderr.writeLine("  " & msg)
   elif status == 429:
     if msg != "":
@@ -375,8 +395,8 @@ proc curlCapture(cmd: string, body = "", bodyFile = false): CurlResult =
       discard
 
 proc quitOnPaymentRate(r: CurlResult) =
-  ## Report HTTP 402 / 429 (honoring Retry-After) and exit non-zero.
-  if r.status == 402 or r.status == 429:
+  ## Report HTTP 402 / credit-403 / 429 (honoring Retry-After) and exit non-zero.
+  if isPaymentRate(r.status, r.body):
     printPaymentRateError(r.status, r.body, r.retryAfter)
     quit(1)
 
@@ -1771,7 +1791,9 @@ proc jsonStringField(json, field: string): string =
       return value
     pos = k + 1
 
-proc postRotateSecret(publicKey, secretKey, otp, challenge: string): (int, string) =
+proc postRotateSecret(publicKey, secretKey, otp, challenge: string): (int, string, string) =
+  ## Returns (status, body, Retry-After); 402 / credit-403 / 429 are reported
+  ## by cmdKeyRotate so our OTP challenge file is handled first.
   ## POST /keys/self/rotate-secret, body {}, fresh in-process signature per call.
   let path = "/keys/self/rotate-secret"
   let authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey)
@@ -1783,10 +1805,7 @@ proc postRotateSecret(publicKey, secretKey, otp, challenge: string): (int, strin
     sudoHeaders = fmt"-H 'X-Sudo-OTP: {otp}' -H 'X-Sudo-Challenge: {challenge}'"
   let cmd = fmt"""curl -s -X POST '{API_BASE}{path}' -H 'Content-Type: application/json' {authHeaders} {sudoHeaders} -d '{{}}'"""
   let r = curlCapture(cmd)
-  quitOnPaymentRate(r)
-  let body = r.body
-  let status = r.status
-  return (status, body)
+  return (r.status, r.body, r.retryAfter)
 
 proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
   ## un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -1794,6 +1813,7 @@ proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
   let challengeFile = unsandboxDir / ("rotate-" & sha256Hex(publicKey)[0 ..< 16] & ".challenge")
   var status: int
   var body: string
+  var retryAfter: string
   if otpFlag != "":
     var challenge: string
     try:
@@ -1801,11 +1821,13 @@ proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
     except IOError:
       stderr.writeLine("Error: no rotation in progress; run: un key --rotate")
       quit(2)
-    (status, body) = postRotateSecret(publicKey, secretKey, otpFlag.strip(), challenge)
-    if status != 0:  # 0: curl never reached the API; keep the challenge for a retry
+    (status, body, retryAfter) = postRotateSecret(publicKey, secretKey, otpFlag.strip(), challenge)
+    # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx so a
+    # mistyped code or a rate limit can be retried.
+    if (status >= 200 and status < 300) or status == 404 or status == 410:
       discard tryRemoveFile(challengeFile)
   else:
-    (status, body) = postRotateSecret(publicKey, secretKey, "", "")
+    (status, body, retryAfter) = postRotateSecret(publicKey, secretKey, "", "")
     if status == 428:
       let challenge = jsonStringField(body, "challenge_id")
       if isatty(stdin):
@@ -1820,7 +1842,7 @@ proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
         if otp == "":
           stderr.writeLine("Error: cancelled")
           quit(1)
-        (status, body) = postRotateSecret(publicKey, secretKey, otp, challenge)
+        (status, body, retryAfter) = postRotateSecret(publicKey, secretKey, otp, challenge)
       else:
         if not dirExists(unsandboxDir):
           try:
@@ -1843,6 +1865,9 @@ proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
     if status == 401:
       stderr.writeLine("Error: authentication failed")
       quit(3)
+    if isPaymentRate(status, body):
+      printPaymentRateError(status, body, retryAfter)
+      quit(4)
     var msg = jsonStringField(body, "message")
     if msg == "": msg = errField
     if msg == "": msg = "HTTP " & $status

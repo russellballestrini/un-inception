@@ -273,19 +273,42 @@ static long long json_scan_number(const string& body, const string& key) {
     return atoll(body.c_str() + i);
 }
 
-// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
-// retry_after_header is the Retry-After response header value in seconds (0 if unknown).
-void print_payment_rate_error(int status, const string& body, long long retry_after_header = 0) {
-    if (status != 402 && status != 429) return;
-    string error = json_scan_string(body, "error");
-    string message = json_scan_string(body, "message");
+// buy_credit_url, else fund.card_url, else topup_url ("" if none).
+static string scan_buy_credit_url(const string& body) {
     string buy_url = json_scan_string(body, "buy_credit_url");
     if (buy_url.empty()) buy_url = json_scan_string(body, "card_url");  // fund.card_url
     if (buy_url.empty()) buy_url = json_scan_string(body, "topup_url");
+    return buy_url;
+}
 
-    if (status == 402) {
-        if (error == "out_of_credit") cerr << "Error: Out of credit (HTTP 402)" << endl;
-        else if (error == "deep_freeze") cerr << "Error: Account in deep freeze (HTTP 402)" << endl;
+// HTTP 403 whose body says credit is required (credit_required, out_of_credit,
+// payment_required, insufficient_credit, or a buy-credit URL is present).
+static bool is_credit_403(int status, const string& body) {
+    if (status != 403) return false;
+    string error = json_scan_string(body, "error");
+    if (error == "credit_required" || error == "out_of_credit" ||
+        error == "payment_required" || error == "insufficient_credit") return true;
+    return !scan_buy_credit_url(body).empty();
+}
+
+// 402, 429, or a credit-required 403.
+static bool is_payment_rate_status(int status, const string& body) {
+    return status == 402 || status == 429 || is_credit_403(status, body);
+}
+
+// Print a structured 402 / 429 / credit-403 error to stderr (mirrors C print_http_error).
+// retry_after_header is the Retry-After response header value in seconds (0 if unknown).
+void print_payment_rate_error(int status, const string& body, long long retry_after_header = 0) {
+    if (!is_payment_rate_status(status, body)) return;
+    string error = json_scan_string(body, "error");
+    string message = json_scan_string(body, "message");
+    string buy_url = scan_buy_credit_url(body);
+
+    if (status == 402 || status == 403) {
+        string code = status == 402 ? "402" : "403";
+        if (error == "out_of_credit") cerr << "Error: Out of credit (HTTP " << code << ")" << endl;
+        else if (status == 402 && error == "deep_freeze") cerr << "Error: Account in deep freeze (HTTP 402)" << endl;
+        else if (status == 403) cerr << "Error: Credit required (HTTP 403)" << endl;
         else cerr << "Error: Payment required (HTTP 402)" << endl;
         if (!message.empty()) cerr << "  " << message << endl;
         else if (!error.empty()) cerr << "  " << error << endl;
@@ -339,8 +362,9 @@ static long long parse_retry_after(const string& headers) {
 
 // Run one plain curl invocation with --max-time, a status trailer (-w) and a
 // header dump (-D) into a private 0700 mkdtemp dir that is removed before we
-// return. HTTP 402 / 429 are reported (honoring Retry-After) and exit non-zero.
-static CurlCapture curl_capture(const string& cmd) {
+// return. HTTP 402 / 429 / credit-403 are reported (honoring Retry-After) and
+// exit non-zero, unless report_and_exit is false (our caller handles them).
+static CurlCapture curl_capture(const string& cmd, bool report_and_exit = true) {
     CurlCapture out;
     string dir = make_private_dir();
     if (dir.empty()) {
@@ -371,7 +395,7 @@ static CurlCapture curl_capture(const string& cmd) {
     }
     unlink(hdr_file.c_str());
     rmdir(dir.c_str());
-    if (out.status == 402 || out.status == 429) {
+    if (report_and_exit && is_payment_rate_status(out.status, out.body)) {
         print_payment_rate_error(out.status, out.body, out.retry_after);
         exit(1);
     }
@@ -412,7 +436,7 @@ string exec_curl(const string& cmd) {
 // Defined below; used by the sudo OTP retry helpers.
 string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key);
 
-// Execute curl and get HTTP status code (402/429 exit via curl_capture)
+// Execute curl and get HTTP status code (402/429/credit-403 exit via curl_capture)
 pair<string, int> exec_curl_with_status(const string& cmd) {
     CurlCapture r = curl_capture(cmd);
     return {r.body, r.status};
@@ -2496,7 +2520,8 @@ static string trim_ws(string s) {
 }
 
 // POST /keys/self/rotate-secret, body {}, fresh signature each call.
-static pair<string, int> rotate_secret_post(const string& public_key, const string& secret_key,
+// 402 / 429 / credit-403 come back to our caller (rotate_fail reports them).
+static CurlCapture rotate_secret_post(const string& public_key, const string& secret_key,
                                             const string& otp, const string& challenge) {
     const string path = "/keys/self/rotate-secret";
     const string body = "{}";
@@ -2508,7 +2533,7 @@ static pair<string, int> rotate_secret_post(const string& public_key, const stri
     string cmd = "curl -s -X POST '" + API_BASE + path + "' "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + shell_quote(body);
-    return exec_curl_with_status(cmd);
+    return curl_capture(cmd, false);
 }
 
 // Replace the secret (2nd field) on the line whose 1st field equals public_key.
@@ -2553,7 +2578,11 @@ static bool rewrite_accounts_csv(const string& path, const string& public_key, c
     return ok;
 }
 
-static int rotate_fail(int status, const string& response) {
+static int rotate_fail(int status, const string& response, long long retry_after = 0) {
+    if (is_payment_rate_status(status, response)) {
+        print_payment_rate_error(status, response, retry_after);
+        return 4;
+    }
     string error = json_string_field(response, "error");
     string message = json_string_field(response, "message");
     if (status == 403 && error == "email_required") {
@@ -2589,7 +2618,7 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
     }
     string challenge_file = dir + "/rotate-" + prefix + ".challenge";
 
-    pair<string, int> resp;
+    CurlCapture resp;
     if (!otp_arg.empty()) {
         ifstream cf(challenge_file);
         if (!cf) {
@@ -2606,11 +2635,15 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
             return 2;
         }
         resp = rotate_secret_post(public_key, secret_key, otp, challenge);
-        unlink(challenge_file.c_str());
+        // Drop the challenge only once it is spent (2xx) or gone (404 / 410);
+        // keep it on 400/401/403/429/5xx/0 so the user can retry.
+        if ((resp.status >= 200 && resp.status < 300) || resp.status == 404 || resp.status == 410) {
+            unlink(challenge_file.c_str());
+        }
     } else {
         resp = rotate_secret_post(public_key, secret_key, "", "");
-        if (resp.second == 428) {
-            string challenge = json_string_field(resp.first, "challenge_id");
+        if (resp.status == 428) {
+            string challenge = json_string_field(resp.body, "challenge_id");
             if (isatty(STDIN_FILENO)) {
                 cerr << "One-time code emailed to the key owner." << endl;
                 cerr << "Code: " << flush;
@@ -2644,8 +2677,8 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
         }
     }
 
-    if (resp.second != 200) return rotate_fail(resp.second, resp.first);
-    string new_secret = json_string_field(resp.first, "secret");
+    if (resp.status != 200) return rotate_fail(resp.status, resp.body, resp.retry_after);
+    string new_secret = json_string_field(resp.body, "secret");
     if (new_secret.empty()) {
         cerr << "Error: API returned no secret" << endl;
         return 4;
