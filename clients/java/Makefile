@@ -112,7 +112,7 @@ build-async:
 # TEST: All 4 Modes
 # ============================================================================
 
-test: test-cli test-library test-integration test-functional
+test: test-cli test-library test-key test-integration test-functional
 	@echo ""
 	@echo "$(GREEN)✓ Java Client: All 4 test modes complete$(NC)"
 
@@ -126,20 +126,22 @@ test-cli:
 	@echo "CLI MODE: Testing Java CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test sync SDK compile
-	@if [ -f "$(SYNC_DIR)/pom.xml" ]; then \
-		cd $(SYNC_DIR) && $(MAVEN) compile -q 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles (Maven)" || echo "  $(RED)✗$(NC) CLI: Sync SDK compile failed"; \
-	elif [ -f "$(SYNC_DIR)/build.gradle" ]; then \
-		cd $(SYNC_DIR) && $(GRADLE) compileJava -q 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles (Gradle)" || echo "  $(RED)✗$(NC) CLI: Sync SDK compile failed"; \
-	elif [ -d "$(SYNC_DIR)/src" ]; then \
-		echo "  $(YELLOW)⊘$(NC) CLI: Sync SDK needs build configuration"; \
-	fi
-	@# Test async SDK compile
-	@if [ -f "$(ASYNC_DIR)/pom.xml" ]; then \
-		cd $(ASYNC_DIR) && $(MAVEN) compile -q 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Async SDK compiles (Maven)" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet buildable"; \
-	elif [ -f "$(ASYNC_DIR)/build.gradle" ]; then \
-		cd $(ASYNC_DIR) && $(GRADLE) compileJava -q 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Async SDK compiles (Gradle)" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet buildable"; \
-	fi
+	@# Compile each SDK with its build tool, or plain javac into a mktemp dir
+	@# when it has no build configuration (async). Any failure exits non-zero.
+	@for d in "$(SYNC_DIR)" "$(ASYNC_DIR)"; do \
+		if [ -f "$$d/pom.xml" ]; then \
+			(cd "$$d" && $(MAVEN) compile -q) || { echo "  $(RED)✗$(NC) CLI: $$d SDK compile failed (Maven)"; exit 1; }; \
+		elif [ -f "$$d/build.gradle" ]; then \
+			(cd "$$d" && $(GRADLE) compileJava -q) || { echo "  $(RED)✗$(NC) CLI: $$d SDK compile failed (Gradle)"; exit 1; }; \
+		elif ls "$$d"/src/*.java >/dev/null 2>&1; then \
+			tmp=$$(mktemp -d); \
+			$(JAVAC) -nowarn -d "$$tmp" "$$d"/src/*.java; rc=$$?; rm -rf "$$tmp"; \
+			[ $$rc -eq 0 ] || { echo "  $(RED)✗$(NC) CLI: $$d SDK compile failed (javac)"; exit 1; }; \
+		else \
+			echo "  $(RED)✗$(NC) CLI: $$d SDK sources not found"; exit 1; \
+		fi; \
+		echo "  $(GREEN)✓$(NC) CLI: $$d SDK compiles"; \
+	done
 
 # ============================================================================
 # TEST: Library Mode
@@ -151,19 +153,22 @@ test-library:
 	@echo "LIBRARY MODE: Testing Java classes"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test sync SDK with Maven/Gradle test
 	@if [ -f "$(SYNC_DIR)/pom.xml" ]; then \
-		cd $(SYNC_DIR) && $(MAVEN) test -q 2>&1 | tail -10 || echo "  $(YELLOW)⊘$(NC) Library: Sync tests incomplete"; \
+		(cd $(SYNC_DIR) && $(MAVEN) test -q) || { echo "  $(RED)✗$(NC) Library: Sync tests failed (Maven)"; exit 1; }; \
 	elif [ -f "$(SYNC_DIR)/build.gradle" ]; then \
-		cd $(SYNC_DIR) && $(GRADLE) test -q 2>&1 | tail -10 || echo "  $(YELLOW)⊘$(NC) Library: Sync tests incomplete"; \
+		(cd $(SYNC_DIR) && $(GRADLE) test -q) || { echo "  $(RED)✗$(NC) Library: Sync tests failed (Gradle)"; exit 1; }; \
 	else \
-		echo "  $(YELLOW)⊘$(NC) Library: Sync SDK needs build configuration"; \
+		echo "  $(RED)✗$(NC) Library: Sync SDK has no build configuration"; exit 1; \
 	fi
-	@# Test async SDK
+	@echo "  $(GREEN)✓$(NC) Library: Sync tests passed"
 	@if [ -f "$(ASYNC_DIR)/pom.xml" ]; then \
-		cd $(ASYNC_DIR) && $(MAVEN) test -q 2>&1 | tail -10 || echo "  $(YELLOW)⊘$(NC) Library: Async tests incomplete"; \
+		(cd $(ASYNC_DIR) && $(MAVEN) test -q) || { echo "  $(RED)✗$(NC) Library: Async tests failed (Maven)"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Library: Async tests passed"; \
 	elif [ -f "$(ASYNC_DIR)/build.gradle" ]; then \
-		cd $(ASYNC_DIR) && $(GRADLE) test -q 2>&1 | tail -10 || echo "  $(YELLOW)⊘$(NC) Library: Async tests incomplete"; \
+		(cd $(ASYNC_DIR) && $(GRADLE) test -q) || { echo "  $(RED)✗$(NC) Library: Async tests failed (Gradle)"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Library: Async tests passed"; \
+	else \
+		echo "  $(YELLOW)SKIP$(NC) Library: Async SDK has no unit test suite (compiled in test-cli)"; \
 	fi
 
 # ============================================================================
@@ -199,10 +204,12 @@ test-functional:
 	else \
 		echo "  Running functional tests..."; \
 		if [ -f "$(SYNC_DIR)/tests/TestFunctional.java" ] && [ -f "$(SYNC_DIR)/src/Un.java" ]; then \
-			$(JAVAC) -cp $(SYNC_DIR)/src $(SYNC_DIR)/tests/TestFunctional.java -d /tmp/un-java-test 2>&1 && \
-			$(JAVA) -cp /tmp/un-java-test:$(SYNC_DIR)/src TestFunctional 2>&1 && \
-			echo "  $(GREEN)✓$(NC) Functional: All tests passed" || echo "  $(RED)✗$(NC) Functional: Tests failed"; \
-			rm -rf /tmp/un-java-test; \
+			tmp=$$(mktemp -d); \
+			$(JAVAC) -cp $(SYNC_DIR)/src $(SYNC_DIR)/tests/TestFunctional.java -d "$$tmp" && \
+			$(JAVA) -cp "$$tmp":$(SYNC_DIR)/src TestFunctional; rc=$$?; \
+			rm -rf "$$tmp"; \
+			[ $$rc -eq 0 ] || { echo "  $(RED)✗$(NC) Functional: Tests failed"; exit 1; }; \
+			echo "  $(GREEN)✓$(NC) Functional: All tests passed"; \
 		fi; \
 	fi
 
@@ -246,8 +253,8 @@ examples:
 
 test-os:
 	@rm -rf build/os-sync build/os-async && mkdir -p build/os-sync build/os-async
-	@$(JAVAC) -nowarn -d build/os-sync $(SYNC_DIR)/src/Un.java 2>&1 | grep -v '^Note:' || true
-	@$(JAVAC) -nowarn -d build/os-async $(ASYNC_DIR)/src/UnsandboxAsync.java 2>&1 | grep -v '^Note:' || true
+	@$(JAVAC) -nowarn -d build/os-sync $(SYNC_DIR)/src/Un.java
+	@$(JAVAC) -nowarn -d build/os-async $(ASYNC_DIR)/src/UnsandboxAsync.java
 	@bash $(ROOT_DIR)/tests/os_flag_cli.sh $(JAVA) -cp build/os-sync Un
 	@bash $(ROOT_DIR)/tests/os_flag_cli.sh $(JAVA) -cp build/os-async UnsandboxAsync
 
@@ -258,7 +265,7 @@ test-os:
 
 test-key:
 	@rm -rf build/key-sync && mkdir -p build/key-sync
-	@$(JAVAC) -nowarn -d build/key-sync $(SYNC_DIR)/src/Un.java 2>&1 | grep -v '^Note:' || true
+	@$(JAVAC) -nowarn -d build/key-sync $(SYNC_DIR)/src/Un.java
 	@bash $(ROOT_DIR)/tests/key_output_cli.sh $(JAVA) -cp build/key-sync Un
 
 # ============================================================================

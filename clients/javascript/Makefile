@@ -94,40 +94,34 @@ test-cli:
 	@echo "CLI MODE: Testing JavaScript CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
+	@for f in "$(SYNC_DIR)/src/un.js" "$(ASYNC_DIR)/src/un_async.js"; do \
+		if [ ! -f "$$f" ]; then echo "  $(RED)✗$(NC) CLI: $$f not found"; exit 1; fi; \
+		node --check "$$f" || { echo "  $(RED)✗$(NC) CLI: Syntax error in $$f"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($$f)"; \
+	done
 	@if [ -f "$(ROOT_DIR)/un.js" ]; then \
-		node --check "$(ROOT_DIR)/un.js" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.js)" || echo "  $(RED)✗$(NC) CLI: Syntax error in un.js"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/un.js" ]; then \
-		node --check "$(SYNC_DIR)/src/un.js" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync SDK syntax error"; \
-	fi
-	@if [ -f "$(ASYNC_DIR)/src/un_async.js" ]; then \
-		node --check "$(ASYNC_DIR)/src/un_async.js" 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Async SDK syntax valid" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK ES module (use --input-type=module)"; \
+		node --check "$(ROOT_DIR)/un.js" || { echo "  $(RED)✗$(NC) CLI: Syntax error in root un.js"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid (root un.js)"; \
 	fi
 
 # ============================================================================
 # TEST: Library Mode
 # ============================================================================
 
-test-library: sync-deps
+test-library: sync-deps async-deps
 	@echo ""
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "LIBRARY MODE: Testing JavaScript imports"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@if [ -f "$(SYNC_DIR)/src/un.js" ]; then \
-		node --input-type=module -e "const un = await import('./$(SYNC_DIR)/src/un.js'); const fns = Object.keys(un).filter(k => typeof un[k] === 'function'); console.log('  ✓ Library: Sync SDK importable, exports:', fns.length, 'functions')" 2>/dev/null || echo "  $(RED)✗$(NC) Library: Sync import failed"; \
-	fi
-	@if [ -f "$(ASYNC_DIR)/src/un_async.js" ]; then \
-		node --input-type=module -e "const un = await import('./$(ASYNC_DIR)/src/un_async.js'); const fns = Object.keys(un).filter(k => typeof un[k] === 'function'); console.log('  ✓ Library: Async SDK importable, exports:', fns.length, 'functions')" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Async import check (ES module)"; \
-	fi
+	@node --input-type=module -e "const un = await import('./$(SYNC_DIR)/src/un.js'); const fns = Object.keys(un).filter(k => typeof un[k] === 'function'); if (!fns.length) throw new Error('no exported functions'); console.log('  ✓ Library: Sync SDK importable, exports:', fns.length, 'functions')" || { echo "  $(RED)✗$(NC) Library: Sync import failed"; exit 1; }
+	@node --input-type=module -e "const un = await import('./$(ASYNC_DIR)/src/un_async.js'); const fns = Object.keys(un).filter(k => typeof un[k] === 'function'); if (!fns.length) throw new Error('no exported functions'); console.log('  ✓ Library: Async SDK importable, exports:', fns.length, 'functions')" || { echo "  $(RED)✗$(NC) Library: Async import failed"; exit 1; }
 	@echo ""
 	@echo "Running unit tests..."
-	@if [ -d "$(SYNC_DIR)/tests" ] && [ -f "$(SYNC_DIR)/package.json" ]; then \
-		cd $(SYNC_DIR) && npm test 2>&1 && echo "  $(GREEN)✓$(NC) Sync SDK tests passed" || echo "  $(RED)✗$(NC) Sync tests failed"; \
-	fi
-	@if [ -d "$(ASYNC_DIR)/tests" ] && [ -f "$(ASYNC_DIR)/package.json" ]; then \
-		cd $(ASYNC_DIR) && npm test 2>&1 && echo "  $(GREEN)✓$(NC) Async SDK tests passed" || echo "  $(RED)✗$(NC) Async tests failed"; \
-	fi
+	@cd $(SYNC_DIR) && npm test || { echo "  $(RED)✗$(NC) Sync SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Sync SDK tests passed"
+	@cd $(ASYNC_DIR) && npm test || { echo "  $(RED)✗$(NC) Async SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Async SDK tests passed"
 
 # ============================================================================
 # TEST: Integration Mode
@@ -144,9 +138,7 @@ test-integration:
 		echo "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY"; \
 	else \
 		echo "  Testing API authentication..."; \
-		if [ -f "$(SYNC_DIR)/src/un.js" ]; then \
-			node --input-type=module -e "const un = await import('./$(SYNC_DIR)/src/un.js'); const r = await un.executeCode('python', 'print(42)'); if(r.stdout && r.stdout.includes('42')) console.log('  ✓ Integration: API auth works'); else console.log('  ✗ Integration: Unexpected response');" 2>/dev/null || echo "  $(RED)✗$(NC) Integration: SDK error"; \
-		fi; \
+		node --input-type=module -e "const un = await import('./$(SYNC_DIR)/src/un.js'); const r = await un.executeCode('python', 'print(42)'); if (!(r.stdout && r.stdout.includes('42'))) { console.error('Unexpected response:', JSON.stringify(r)); process.exit(1); } console.log('  ✓ Integration: API auth works');" || { echo "  $(RED)✗$(NC) Integration: API call failed"; exit 1; }; \
 	fi
 
 # ============================================================================
@@ -163,9 +155,8 @@ test-functional:
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else \
 		echo "  Running functional tests..."; \
-		if [ -f "$(SYNC_DIR)/tests/test_functional.mjs" ]; then \
-			node $(SYNC_DIR)/tests/test_functional.mjs 2>&1 && echo "  $(GREEN)✓$(NC) Functional: All tests passed" || echo "  $(RED)✗$(NC) Functional: Tests failed"; \
-		fi; \
+		node $(SYNC_DIR)/tests/test_functional.mjs || { echo "  $(RED)✗$(NC) Functional: Tests failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Functional: All tests passed"; \
 	fi
 
 # ============================================================================

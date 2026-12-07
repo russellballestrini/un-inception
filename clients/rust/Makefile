@@ -22,6 +22,11 @@
 .PHONY: all build test test-cli test-library test-integration test-functional
 .PHONY: test-sync test-async test-key clean help examples fmt clippy doc
 
+# Run every recipe under bash with pipefail so piped cargo output
+# (e.g. `cargo build | tail`) can never mask a non-zero exit code.
+SHELL := /bin/bash
+.SHELLFLAGS := -o pipefail -c
+
 # Paths
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
@@ -126,19 +131,18 @@ test-cli:
 	@echo "CLI MODE: Testing Rust CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test root-level un.rs if it exists
-	@if [ -f "$(ROOT_DIR)/un.rs" ]; then \
-		rustc --edition 2021 --emit=metadata "$(ROOT_DIR)/un.rs" -o /tmp/un_check 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Root un.rs syntax valid" || echo "  $(YELLOW)⊘$(NC) CLI: Root un.rs (check dependencies)"; \
-		rm -f /tmp/un_check 2>/dev/null; \
+	@# Root un.rs is a symlink to sync/src/lib.rs (needs crate deps), so it
+	@# is covered by cargo check below. Any other un.rs is checked standalone.
+	@if [ -f "$(ROOT_DIR)/un.rs" ] && ! [ "$(ROOT_DIR)/un.rs" -ef "$(SYNC_DIR)/src/lib.rs" ]; then \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		rustc --edition 2021 --emit=metadata --out-dir "$$tmp" "$(ROOT_DIR)/un.rs" || { echo "  $(RED)✗$(NC) CLI: Root un.rs failed to compile"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Root un.rs syntax valid"; \
 	fi
-	@# Test sync SDK compile
-	@if [ -f "$(SYNC_DIR)/Cargo.toml" ]; then \
-		cd $(SYNC_DIR) && cargo check 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(RED)✗$(NC) CLI: Sync SDK compile failed"; \
-	fi
-	@# Test async SDK compile
-	@if [ -f "$(ASYNC_DIR)/Cargo.toml" ]; then \
-		cd $(ASYNC_DIR) && cargo check 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Async SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet buildable"; \
-	fi
+	@for d in "$(SYNC_DIR)" "$(ASYNC_DIR)"; do \
+		if [ ! -f "$$d/Cargo.toml" ]; then echo "  $(RED)✗$(NC) CLI: $$d/Cargo.toml not found"; exit 1; fi; \
+		(cd "$$d" && cargo check) || { echo "  $(RED)✗$(NC) CLI: $$d SDK compile failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: $$d SDK compiles"; \
+	done
 
 # ============================================================================
 # TEST: Library Mode
@@ -150,16 +154,11 @@ test-library:
 	@echo "LIBRARY MODE: Testing Rust crate"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test sync SDK with cargo test
-	@if [ -f "$(SYNC_DIR)/Cargo.toml" ]; then \
-		cd $(SYNC_DIR) && cargo test 2>&1 | tail -20 || echo "  $(YELLOW)⊘$(NC) Library: Sync tests incomplete"; \
-	else \
-		echo "  $(YELLOW)⊘$(NC) Library: Sync SDK needs Cargo.toml"; \
-	fi
-	@# Test async SDK with cargo test
-	@if [ -f "$(ASYNC_DIR)/Cargo.toml" ]; then \
-		cd $(ASYNC_DIR) && cargo test 2>&1 | tail -20 || echo "  $(YELLOW)⊘$(NC) Library: Async tests incomplete"; \
-	fi
+	@for d in "$(SYNC_DIR)" "$(ASYNC_DIR)"; do \
+		if [ ! -f "$$d/Cargo.toml" ]; then echo "  $(RED)✗$(NC) Library: $$d/Cargo.toml not found"; exit 1; fi; \
+		(cd "$$d" && cargo test) || { echo "  $(RED)✗$(NC) Library: $$d tests failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Library: $$d tests passed"; \
+	done
 
 # ============================================================================
 # TEST: Integration Mode
@@ -176,9 +175,11 @@ test-integration:
 		echo "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY"; \
 	else \
 		echo "  Testing API authentication..."; \
-		if [ -f "$(SYNC_DIR)/Cargo.toml" ]; then \
-			cd $(SYNC_DIR) && cargo run --release -- -s python -c 'print(42)' 2>&1 | grep -q "42" && echo "  $(GREEN)✓$(NC) Integration: API auth works" || echo "  $(YELLOW)⊘$(NC) Integration: Check API connectivity"; \
+		out=$$(cd $(SYNC_DIR) && cargo run --release --bin un -- -s python 'print(42)' 2>&1); rc=$$?; \
+		if [ $$rc -ne 0 ] || ! printf '%s\n' "$$out" | grep -q "42"; then \
+			echo "  $(RED)✗$(NC) Integration: API call failed (exit $$rc)"; printf '%s\n' "$$out"; exit 1; \
 		fi; \
+		echo "  $(GREEN)✓$(NC) Integration: API auth works"; \
 	fi
 
 # ============================================================================
@@ -195,9 +196,8 @@ test-functional:
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else \
 		echo "  Running functional tests..."; \
-		if [ -f "$(SYNC_DIR)/Cargo.toml" ]; then \
-			cd $(SYNC_DIR) && cargo test --test functional_test -- --nocapture 2>&1 && echo "  $(GREEN)✓$(NC) Functional: All tests passed" || echo "  $(RED)✗$(NC) Functional: Tests failed"; \
-		fi; \
+		(cd $(SYNC_DIR) && cargo test --test functional_test -- --nocapture) || { echo "  $(RED)✗$(NC) Functional: Tests failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Functional: All tests passed"; \
 	fi
 
 # ============================================================================

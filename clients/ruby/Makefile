@@ -17,7 +17,7 @@
 #   make clean        # Remove build artifacts
 #
 # Dependencies:
-#   gem install bundler rspec
+#   gem install minitest webmock   (or: cd sync && bundle install)
 
 .PHONY: all test test-cli test-library test-integration test-functional
 .PHONY: test-sync test-async test-key install dev-install lint format clean help examples
@@ -26,6 +26,9 @@
 ROOT_DIR := $(shell cd ../.. && pwd)
 SYNC_DIR := sync
 ASYNC_DIR := async
+
+# Minitest files (relative to $(SYNC_DIR)) run by test-library / test-sync
+RUBY_UNIT_TESTS := test/un_test.rb test/os_test.rb test/test_new_functions.rb
 
 # Colors
 GREEN := \033[32m
@@ -93,19 +96,14 @@ test-cli:
 	@echo "CLI MODE: Testing Ruby CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test root-level un.rb if it exists
+	@for f in "$(SYNC_DIR)/src/un.rb" "$(ASYNC_DIR)/src/un_async.rb"; do \
+		if [ ! -f "$$f" ]; then echo "  $(RED)✗$(NC) CLI: $$f not found"; exit 1; fi; \
+		ruby -c "$$f" > /dev/null || { echo "  $(RED)✗$(NC) CLI: Syntax error in $$f"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid ($$f)"; \
+	done
 	@if [ -f "$(ROOT_DIR)/un.rb" ]; then \
-		ruby -c "$(ROOT_DIR)/un.rb" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Syntax valid (un.rb)" || echo "  $(RED)✗$(NC) CLI: Syntax error in un.rb"; \
-	fi
-	@# Test sync SDK syntax
-	@if [ -f "$(SYNC_DIR)/lib/unsandbox.rb" ]; then \
-		ruby -c "$(SYNC_DIR)/lib/unsandbox.rb" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync SDK syntax error"; \
-	elif [ -f "$(SYNC_DIR)/src/un.rb" ]; then \
-		ruby -c "$(SYNC_DIR)/src/un.rb" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Sync SDK syntax valid" || echo "  $(RED)✗$(NC) CLI: Sync SDK syntax error"; \
-	fi
-	@# Test async SDK syntax
-	@if [ -f "$(ASYNC_DIR)/lib/unsandbox.rb" ]; then \
-		ruby -c "$(ASYNC_DIR)/lib/unsandbox.rb" > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Async SDK syntax valid" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet implemented"; \
+		ruby -c "$(ROOT_DIR)/un.rb" > /dev/null || { echo "  $(RED)✗$(NC) CLI: Syntax error in root un.rb"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) CLI: Syntax valid (root un.rb)"; \
 	fi
 
 # ============================================================================
@@ -118,25 +116,14 @@ test-library:
 	@echo "LIBRARY MODE: Testing Ruby imports"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@# Test sync SDK import
-	@if [ -f "$(SYNC_DIR)/lib/unsandbox.rb" ]; then \
-		ruby -I$(SYNC_DIR)/lib -e "require 'unsandbox'; puts '  ✓ Library: Sync SDK importable'" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Sync import needs dependencies"; \
-	elif [ -f "$(SYNC_DIR)/src/un.rb" ]; then \
-		ruby -I$(SYNC_DIR)/src -e "require 'un'; puts '  ✓ Library: Sync SDK importable'" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Sync import needs dependencies"; \
-	fi
-	@# Test async SDK import
-	@if [ -f "$(ASYNC_DIR)/lib/unsandbox.rb" ]; then \
-		ruby -I$(ASYNC_DIR)/lib -e "require 'unsandbox'; puts '  ✓ Library: Async SDK importable'" 2>/dev/null || echo "  $(YELLOW)⊘$(NC) Library: Async import needs dependencies"; \
-	fi
-	@# Run rspec tests
+	@ruby -I$(SYNC_DIR)/src -e "require 'un'; raise 'Un module missing' unless defined?(Un)" || { echo "  $(RED)✗$(NC) Library: Sync import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Sync SDK importable"
+	@ruby -I$(ASYNC_DIR)/src -e "require 'un_async'; raise 'UnAsync module missing' unless defined?(UnAsync)" || { echo "  $(RED)✗$(NC) Library: Async import failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Library: Async SDK importable"
 	@echo ""
-	@echo "Running unit tests..."
-	@if [ -d "$(SYNC_DIR)/spec" ]; then \
-		cd $(SYNC_DIR) && bundle exec rspec spec/ 2>/dev/null && echo "  $(GREEN)✓$(NC) Sync SDK tests passed" || echo "  $(YELLOW)⊘$(NC) Sync tests need: bundle install"; \
-	fi
-	@if [ -d "$(ASYNC_DIR)/spec" ]; then \
-		cd $(ASYNC_DIR) && bundle exec rspec spec/ 2>/dev/null && echo "  $(GREEN)✓$(NC) Async SDK tests passed" || echo "  $(YELLOW)⊘$(NC) Async tests need: bundle install"; \
-	fi
+	@echo "Running Minitest suite..."
+	@cd $(SYNC_DIR) && ruby -Itest -Isrc -e 'ARGV.each { |f| require File.expand_path(f) }' $(RUBY_UNIT_TESTS) || { echo "  $(RED)✗$(NC) Sync SDK tests failed"; exit 1; }
+	@echo "  $(GREEN)✓$(NC) Sync SDK tests passed"
 
 # ============================================================================
 # TEST: Integration Mode
@@ -170,9 +157,8 @@ test-functional:
 		echo "  $(YELLOW)⊘$(NC) Skipping (no API credentials)"; \
 	else \
 		echo "  Running functional tests..."; \
-		if [ -f "$(SYNC_DIR)/test/test_functional.rb" ]; then \
-			cd $(SYNC_DIR) && ruby test/test_functional.rb 2>&1 && echo "  $(GREEN)✓$(NC) Functional: All tests passed" || echo "  $(RED)✗$(NC) Functional: Tests failed"; \
-		fi; \
+		(cd $(SYNC_DIR) && ruby test/test_functional.rb) || { echo "  $(RED)✗$(NC) Functional: Tests failed"; exit 1; }; \
+		echo "  $(GREEN)✓$(NC) Functional: All tests passed"; \
 	fi
 
 # ============================================================================
@@ -181,23 +167,13 @@ test-functional:
 
 test-sync:
 	@echo "Testing Sync SDK..."
-	@if [ -f "$(SYNC_DIR)/Gemfile" ]; then \
-		cd $(SYNC_DIR) && bundle exec rspec spec/; \
-	elif [ -d "$(SYNC_DIR)/spec" ]; then \
-		cd $(SYNC_DIR) && rspec spec/; \
-	else \
-		echo "  $(YELLOW)⊘$(NC) Sync SDK tests not found"; \
-	fi
+	@cd $(SYNC_DIR) && ruby -Itest -Isrc -e 'ARGV.each { |f| require File.expand_path(f) }' $(RUBY_UNIT_TESTS)
 
 test-async:
 	@echo "Testing Async SDK..."
-	@if [ -f "$(ASYNC_DIR)/Gemfile" ]; then \
-		cd $(ASYNC_DIR) && bundle exec rspec spec/; \
-	elif [ -d "$(ASYNC_DIR)/spec" ]; then \
-		cd $(ASYNC_DIR) && rspec spec/; \
-	else \
-		echo "  $(YELLOW)⊘$(NC) Async SDK tests not found"; \
-	fi
+	@ruby -c "$(ASYNC_DIR)/src/un_async.rb" > /dev/null
+	@ruby -I$(ASYNC_DIR)/src -e "require 'un_async'; raise 'UnAsync module missing' unless defined?(UnAsync)"
+	@echo "  $(YELLOW)SKIP$(NC) Async SDK has no unit test suite (syntax + import verified)"
 
 # ============================================================================
 # Development

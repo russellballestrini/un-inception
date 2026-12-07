@@ -97,27 +97,34 @@ build: build-sync build-async
 
 build-sync: check-go $(SYNC_DIR)/go.mod
 	@echo "Building sync SDK..."
-	@if [ -f "$(SYNC_DIR)/src/un.go" ]; then \
-		cd $(SYNC_DIR)/src && $(GO) build $(GOFLAGS) -o ../un . 2>&1 | head -5 || true; \
-		echo "$(GREEN)✓$(NC) Sync SDK compiled"; \
-	else \
-		echo "$(YELLOW)⊘$(NC) Sync SDK source not found"; \
-	fi
+	@if [ ! -f "$(SYNC_DIR)/src/un.go" ]; then echo "$(RED)✗$(NC) Sync SDK source not found"; exit 1; fi
+	@cd $(SYNC_DIR)/src && $(GO) build $(GOFLAGS) . || { echo "$(RED)✗$(NC) Sync SDK compile failed"; exit 1; }
+	@echo "$(GREEN)✓$(NC) Sync SDK compiled"
 
 build-async: check-go
 	@echo "Building async SDK..."
-	@if [ -f "$(ASYNC_DIR)/src/un.go" ]; then \
-		cd $(ASYNC_DIR)/src && $(GO) build $(GOFLAGS) -o ../un . 2>&1 | head -5 || true; \
-		echo "$(GREEN)✓$(NC) Async SDK compiled"; \
-	elif [ -d "$(ASYNC_DIR)/src" ]; then \
-		echo "$(YELLOW)⊘$(NC) Async SDK not yet implemented"; \
-	fi
+	@if [ ! -f "$(ASYNC_DIR)/src/un_async.go" ]; then echo "$(RED)✗$(NC) Async SDK source not found"; exit 1; fi
+	@cd $(ASYNC_DIR) && $(GO) build $(GOFLAGS) ./src/ || { echo "$(RED)✗$(NC) Async SDK compile failed"; exit 1; }
+	@echo "$(GREEN)✓$(NC) Async SDK compiled"
+
+# Both SDKs are library packages (package un / un_async) exposing CliMain().
+# build_cli <module-path> <module-dir> <out-binary>: wrap CliMain in a
+# throwaway main package inside a mktemp dir and build it.
+define build_cli
+tmpmain=$$(mktemp -d) && \
+printf 'package main\n\nimport un "%s"\n\nfunc main() { un.CliMain() }\n' "$(1)" > $$tmpmain/main.go && \
+printf 'module unclitest\n\ngo 1.23.6\n\nrequire %s v0.0.0\n\nreplace %s => %s\n' "$(4)" "$(4)" "$(2)" > $$tmpmain/go.mod && \
+$(GO) build -C $$tmpmain -o "$(3)" .; rc=$$?; rm -rf $$tmpmain; [ $$rc -eq 0 ]
+endef
+
+SYNC_MOD := github.com/russellballestrini/un-inception/clients/go/sync/src
+ASYNC_MOD := github.com/unsandbox/un-go-async
 
 # ============================================================================
 # TEST: All 4 Modes
 # ============================================================================
 
-test: test-cli test-library test-integration test-functional
+test: test-cli test-library test-key test-integration test-functional
 	@echo ""
 	@echo "$(GREEN)✓ Go Client: All 4 test modes complete$(NC)"
 
@@ -131,17 +138,14 @@ test-cli: check-go
 	@echo "CLI MODE: Testing Go CLI interface"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo ""
-	@if [ -f "$(ROOT_DIR)/un.go" ]; then \
-		cd $(ROOT_DIR) && $(GO) run un.go --help > /dev/null 2>&1 && echo "  $(GREEN)✓$(NC) CLI: Root un.go --help works" || echo "  $(YELLOW)⊘$(NC) CLI: Root un.go --help (check syntax)"; \
-	fi
-	@if [ -f "$(SYNC_DIR)/src/un.go" ]; then \
-		cd $(SYNC_DIR)/src && $(GO) build -o /tmp/un_test . 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles" || echo "  $(RED)✗$(NC) CLI: Sync SDK compile failed"; \
-		rm -f /tmp/un_test; \
-	fi
-	@if [ -f "$(ASYNC_DIR)/src/un.go" ]; then \
-		cd $(ASYNC_DIR)/src && $(GO) build -o /tmp/un_test . 2>/dev/null && echo "  $(GREEN)✓$(NC) CLI: Async SDK compiles" || echo "  $(YELLOW)⊘$(NC) CLI: Async SDK not yet buildable"; \
-		rm -f /tmp/un_test 2>/dev/null || true; \
-	fi
+	@for f in "$(SYNC_DIR)/src/un.go" "$(ASYNC_DIR)/src/un_async.go"; do \
+		if [ ! -f "$$f" ]; then echo "  $(RED)✗$(NC) CLI: $$f not found"; exit 1; fi; \
+	done
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	{ $(call build_cli,$(SYNC_MOD),$(CURDIR)/$(SYNC_DIR)/src,$$tmp/un-sync,$(SYNC_MOD)); } || { echo "  $(RED)✗$(NC) CLI: Sync SDK compile failed"; exit 1; }; \
+	echo "  $(GREEN)✓$(NC) CLI: Sync SDK compiles"; \
+	{ $(call build_cli,$(ASYNC_MOD)/src,$(CURDIR)/$(ASYNC_DIR),$$tmp/un-async,$(ASYNC_MOD)); } || { echo "  $(RED)✗$(NC) CLI: Async SDK compile failed"; exit 1; }; \
+	echo "  $(GREEN)✓$(NC) CLI: Async SDK compiles"
 
 # ============================================================================
 # TEST: Library Mode
@@ -162,13 +166,13 @@ test-library: check-go
 		(cd $(SYNC_DIR)/src && $(GO) test -short -v . 2>&1); rc=$$?; \
 		rm -f $$new; \
 		exit $$rc; \
-	elif [ -d "$(SYNC_DIR)/src" ]; then \
-		cd $(SYNC_DIR)/src && $(GO) test -short -v . 2>&1 | head -20 || echo "  $(YELLOW)⊘$(NC) Library: No tests defined yet"; \
+	else \
+		cd $(SYNC_DIR)/src && $(GO) test -short -v .; \
 	fi
 	@if [ -d "$(ASYNC_DIR)/tests" ] && [ -d "$(ASYNC_DIR)/src" ]; then \
 		cd $(ASYNC_DIR) && $(GO) test -short -v ./tests/ 2>&1; \
-	elif [ -d "$(ASYNC_DIR)/src" ]; then \
-		cd $(ASYNC_DIR)/src && $(GO) test -short -v . 2>&1 | head -20 || echo "  $(YELLOW)⊘$(NC) Library: Async tests not defined"; \
+	else \
+		cd $(ASYNC_DIR)/src && $(GO) test -short -v .; \
 	fi
 
 # ============================================================================
@@ -198,9 +202,13 @@ test-integration: check-go
 		echo "  Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY"; \
 	else \
 		echo "  Testing API authentication..."; \
-		if [ -f "$(ROOT_DIR)/un.go" ]; then \
-			cd $(ROOT_DIR) && $(GO) run un.go -s python -c 'print(42)' 2>&1 | grep -q "42" && echo "  $(GREEN)✓$(NC) Integration: API auth works" || echo "  $(RED)✗$(NC) Integration: Check API connectivity"; \
+		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		{ $(call build_cli,$(SYNC_MOD),$(CURDIR)/$(SYNC_DIR)/src,$$tmp/un-sync,$(SYNC_MOD)); } || { echo "  $(RED)✗$(NC) Integration: Sync CLI build failed"; exit 1; }; \
+		out=$$("$$tmp/un-sync" -s python 'print(42)' 2>&1); rc=$$?; \
+		if [ $$rc -ne 0 ] || ! printf '%s\n' "$$out" | grep -q "42"; then \
+			echo "  $(RED)✗$(NC) Integration: API call failed (exit $$rc)"; printf '%s\n' "$$out"; exit 1; \
 		fi; \
+		echo "  $(GREEN)✓$(NC) Integration: API auth works"; \
 	fi
 
 # ============================================================================
