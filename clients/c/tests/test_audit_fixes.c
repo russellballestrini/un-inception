@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +43,8 @@ extern CURLcode apply_curl_defaults(CURL *curl, long timeout_s);
 extern CURL *un_curl_init(long timeout_s);
 extern int parse_retry_after_header(const char *line, size_t len, long *out);
 extern void print_http_error_ex(long http_code, const char *body, long retry_after_hdr);
+extern char *un_read_log_cursor(const char *custom_path);
+extern int un_write_log_cursor(const char *custom_path);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -1326,6 +1329,62 @@ static void test_base_url_validation(void) {
     }
 }
 
+static void test_paas_log_cursor_file(void) {
+    printf("\nTesting paas logs --cursor-file (un_read/write_log_cursor)...\n");
+    char dir[] = "/tmp/un-cursor-test.XXXXXX";
+    if (!mkdtemp(dir)) { FAIL("mkdtemp failed"); return; }
+    chmod(dir, 0755);  /* custom parent dir mode must be left untouched */
+
+    char path[256], target[256], link[256], missing[256];
+    snprintf(path, sizeof(path), "%s/ops.cursor", dir);
+    snprintf(target, sizeof(target), "%s/victim", dir);
+    snprintf(link, sizeof(link), "%s/link.cursor", dir);
+    snprintf(missing, sizeof(missing), "%s/nope/ops.cursor", dir);
+
+    CHECK(un_read_log_cursor(path) == NULL, "missing custom cursor reads as NULL");
+
+    time_t before = time(NULL);
+    CHECK(un_write_log_cursor(path) == 0, "write to custom cursor path succeeds");
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600,
+          "custom cursor file is a regular 0600 file");
+    FILE *f = fopen(path, "r");
+    long ts = 0;
+    if (f) { if (fscanf(f, "%ld", &ts) != 1) ts = 0; fclose(f); }
+    CHECK(ts >= (long)before && ts <= (long)time(NULL) + 1, "custom cursor holds current Unix timestamp");
+
+    char *since = un_read_log_cursor(path);
+    CHECK(since && strlen(since) >= 2 && since[strlen(since) - 1] == 's' && atol(since) >= 5,
+          "custom cursor read back as seconds-ago string (>= 5s)");
+
+    CHECK(stat(dir, &st) == 0 && (st.st_mode & 0777) == 0755,
+          "custom cursor parent directory mode left untouched (0755)");
+
+    CHECK(un_write_log_cursor(missing) != 0 && access(missing, F_OK) != 0,
+          "custom cursor never creates a missing parent directory");
+
+    /* Symlink refusal: neither read nor write may follow a link */
+    f = fopen(target, "w");
+    if (f) { fputs("1\n", f); fclose(f); }
+    if (symlink(target, link) != 0) { FAIL("symlink() failed"); }
+    else {
+        CHECK(un_read_log_cursor(link) == NULL, "symlinked cursor file refused on read");
+        errno = 0;
+        int rc = un_write_log_cursor(link);
+        CHECK(rc != 0 && errno == ELOOP, "symlinked cursor file refused on write (ELOOP)");
+        char buf[16] = {0};
+        f = fopen(target, "r");
+        if (f) { if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0'; fclose(f); }
+        CHECK(strcmp(buf, "1\n") == 0, "symlink target content unchanged");
+        CHECK(lstat(link, &st) == 0 && S_ISLNK(st.st_mode), "symlink itself not replaced");
+    }
+
+    unlink(link);
+    unlink(target);
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1341,6 +1400,7 @@ int main(void) {
     test_safe_path_segment();
     test_empty_home();
     test_base_url_validation();
+    test_paas_log_cursor_file();
     test_curl_defaults_and_error_ux();
     test_http_and_library_contracts();
 
