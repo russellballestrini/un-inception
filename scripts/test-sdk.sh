@@ -258,6 +258,7 @@ get_qr_file() {
         crystal)     echo "test/qr.cr" ;;
         fortran)     echo "test/qr.f90" ;;
         cobol)       echo "test/qr.cob" ;;
+        lumbda)      echo "test/qr.lsp" ;;
         deno)        echo "test/qr.deno.ts" ;;
         *)           echo "" ;;
     esac

@@ -40,7 +40,14 @@ export UNSANDBOX_SECRET_KEY="unsb-sk-xxxxx-xxxxx-xxxxx-xxxxx"
 python3 un.py test/fib.py
 node un.js test/fib.py
 ruby un.rb test/fib.py
-go run un.go test/fib.py
+
+# Go: un.go is a library (package un) exposing CliMain(), so `go run un.go`
+# does not work. Wrap CliMain in a tiny main package (what clients/go/Makefile
+# does for `make -C clients/go test-cli`) and run that binary:
+GO_SDK="$PWD/clients/go/sync/src"
+mkdir -p /tmp/un-go && printf 'package main\n\nimport un "github.com/russellballestrini/un-inception/clients/go/sync/src"\n\nfunc main() { un.CliMain() }\n' > /tmp/un-go/main.go
+printf 'module ungo\n\ngo 1.23.6\n\nrequire github.com/russellballestrini/un-inception/clients/go/sync/src v0.0.0\n\nreplace github.com/russellballestrini/un-inception/clients/go/sync/src => %s\n' "$GO_SDK" > /tmp/un-go/go.mod
+go build -C /tmp/un-go -o "$PWD/un-go" . && ./un-go test/fib.py
 
 # They all produce the same output:
 # fib(10) = 55
@@ -148,9 +155,15 @@ Each implementation supports:
 - **Input files** (`-f file.txt`)
 - **Artifact collection** (`-a -o ./output`)
 - **Interactive sessions** (`session` subcommand)
-- **Persistent services** (`service` subcommand)
-- **API key management** (`key` subcommand)
+- **Persistent services** (`service` subcommand, plus `service env` vault)
+- **Snapshots** (`snapshot` subcommand: list, info, delete, lock, unlock, clone)
+- **Images** (`image` subcommand: list, info, publish, visibility, spawn, clone, lock, unlock, delete)
+- **API key management** (`key` subcommand: status, `--buy-credit`, `--rotate [--otp CODE]`)
+- **Platform logs** (`paas logs` subcommand, partner keys)
+- **Target OS** (`--os linux|freebsd`, default linux)
 - **Network modes** (`-n zerotrust` or `-n semitrusted`)
+
+See [clients/CLI_SPEC.md](clients/CLI_SPEC.md) for our full CLI specification.
 
 ## Usage
 
@@ -178,6 +191,29 @@ Each implementation supports:
 
 # Buy credit for this API key (opens browser)
 ./un.py key --buy-credit
+
+# Rotate this key's secret (sudo OTP); finish without a terminal via --otp
+./un.py key --rotate
+./un.py key --rotate --otp 123456
+
+# Run on FreeBSD instead of Linux (default: linux)
+./un.py --os freebsd script.sh
+./un.py --os freebsd session
+
+# Snapshots
+./un.py snapshot --list
+./un.py snapshot --clone SNAPSHOT_ID --type service --name myapp --ports 80
+
+# Images
+./un.py image --list
+./un.py image --publish SERVICE_ID --source-type service
+./un.py image --visibility IMAGE_ID public
+./un.py image --spawn IMAGE_ID
+
+# Platform logs (partner keys)
+./un.py paas logs --api -n 500
+./un.py paas logs --portal --grep error
+./un.py paas logs --follow
 ```
 
 ## Testing

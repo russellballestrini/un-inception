@@ -100,6 +100,7 @@ bump clients/javascript/async/package.json   '"version": "'          '"'
 bump clients/rust/sync/Cargo.toml            'version = "'           '"'   anchor
 bump clients/rust/async/Cargo.toml           'version = "'           '"'   anchor
 bump clients/ruby/sync/un.gemspec            "spec.version       = '" "'"
+bump clients/java/sync/pom.xml               '    <version>'          '</version>' anchor
 
 # --- SDK version constants / functions --------------------------------------
 bump clients/c/src/un.c                      '    return "'           '";'
@@ -140,6 +141,10 @@ bump clients/dotnet/sync/src/Un.cs           'const string VERSION = "' '";'
 bump clients/dotnet/sync/src/Un.cs           'public static string Version() => "' '";'
 bump clients/dotnet/async/src/Un.cs          'const string VERSION = "' '";'
 bump clients/csharp/sync/src/Un.cs           'private const string VERSION = "' '";'
+bump clients/nim/sync/src/un.nim             '  echo "un.nim version ' '"'
+bump clients/crystal/sync/src/un.cr          '  puts "un.cr version '   '"'
+bump clients/objective-c/sync/src/un.m       '    printf("un.m version ' '\n");'
+bump clients/v/sync/src/un.v                 "	println('un.v version " "')"
 
 # --- Tests that pin the SDK version ------------------------------------------
 bump clients/haskell/sync/tests/test_library.hs 'sdkVersion = "'     '"'

@@ -183,6 +183,9 @@ detect_language() {
         pro|p) echo "prolog" ;;
         4th|forth|fth) echo "forth" ;;
         ps1) echo "powershell" ;;
+        # Swift is an SDK language (clients/swift) but not an API runtime; map it
+        # so .swift files are named honestly instead of "Unknown language".
+        swift) echo "swift" ;;
         *) echo "" ;;
     esac
 }
@@ -321,14 +324,26 @@ compile_c_example() {
 }
 
 # Helper: Execute Python async example via subprocess
+# Our example code is piped on stdin and never interpolated into program text
+# (no shell / Python injection, no quote-induced SyntaxError). It is compiled
+# with top-level await allowed: code with top-level `await` yields a coroutine
+# that asyncio.run drives; plain code (e.g. one calling asyncio.run itself) is
+# exec'd directly.
 execute_python_async() {
     local python_code=$1
 
     debug "Executing Python async code"
 
-    # Use Python to run async code via asyncio.run()
-    # This allows testing of async/await patterns
-    python3 -c "import asyncio; asyncio.run(eval('async def _async_main():\\n' + '\\n'.join('    ' + line for line in '''$python_code'''.split('\\n')) + '\\n\\nasyncio.run(_async_main())'))" 2>&1
+    printf '%s' "$python_code" | timeout "$TIMEOUT_SECONDS" python3 -c '
+import ast, asyncio, inspect, sys
+src = sys.stdin.read()
+code = compile(src, "<async-example>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+ns = {"__name__": "__main__", "__builtins__": __builtins__}
+if code.co_flags & inspect.CO_COROUTINE:
+    asyncio.run(eval(code, ns))
+else:
+    exec(code, ns)
+' 2>&1
     return $?
 }
 

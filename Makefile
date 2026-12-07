@@ -283,7 +283,7 @@ test-ci-locally:
 	@bash scripts/detect-changes.sh > changes.json
 	@echo "Changes detected:"
 	@cat changes.json
-	@bash scripts/generate-matrix.sh > test-matrix.yml
+	@bash scripts/generate-matrix.sh  # writes test-matrix.yml itself
 	@echo "Test matrix generated:"
 	@cat test-matrix.yml
 	@bash scripts/build-clients.sh || true
@@ -367,7 +367,7 @@ perf-aggregate-report:
 	rm -f perf-*.json; \
 	mv -f *.png reports/ 2>/dev/null || true; \
 	echo "Step 4: Generating markdown report..."; \
-	python3 scripts/aggregate-performance-reports.py reports AGGREGATED-PERFORMANCE.md; \
+	python3 scripts/aggregate-performance-reports.py reports -o AGGREGATED-PERFORMANCE.md; \
 	echo "✓ Aggregated report generated: AGGREGATED-PERFORMANCE.md"; \
 	echo "✓ Charts generated via UN:"; \
 	ls -lh reports/aggregated-*.png 2>/dev/null || true
