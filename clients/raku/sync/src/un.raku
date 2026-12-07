@@ -3080,20 +3080,33 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
 }
 
 # paas logs CLI (mirrors the C client)
-sub paas-cursor-path() { my $d = unsandbox-home-dir(); $d.defined ?? $d.add('paas_log_cursor') !! IO::Path }
+# Cursor path: a non-empty custom $cursor-file (--cursor-file) is used as-is,
+# relative to CWD, and never consults HOME; Str/"" falls back to our default.
+sub paas-cursor-custom($cursor-file --> Bool) { so ($cursor-file.defined && $cursor-file ne '') }
 
-sub paas-read-cursor() {
-    my $p = paas-cursor-path();
+sub paas-cursor-path($cursor-file = Str) {
+    return $cursor-file.IO if paas-cursor-custom($cursor-file);
+    my $d = unsandbox-home-dir();
+    $d.defined ?? $d.add('paas_log_cursor') !! IO::Path
+}
+
+sub paas-read-cursor($cursor-file = Str) {
+    my $p = paas-cursor-path($cursor-file);
     return Str unless $p.defined && !$p.l && $p.e;
     my $ts = try $p.slurp.trim.Int;
     return Str unless $ts && $ts > 0;
     return "{max(5, now.Int - $ts)}s";
 }
 
-sub paas-write-cursor() {
-    my $p = paas-cursor-path() or return;
-    my $dir = $p.parent;
-    unless $dir.d { try { $dir.mkdir(0o700) } }
+# Only our default ~/.unsandbox is created & tightened to 0700; a custom
+# $cursor-file never creates or chmods its parent directory.
+sub paas-write-cursor($cursor-file = Str) {
+    my $p = paas-cursor-path($cursor-file) or return;
+    unless paas-cursor-custom($cursor-file) {
+        my $dir = $p.parent;
+        unless $dir.d { try { $dir.mkdir(0o700) } }
+        try { $dir.chmod(0o700) unless $dir.l };
+    }
     try { write-private-atomic($p, "{now.Int}\n") };
 }
 
@@ -3124,6 +3137,8 @@ sub cmd-paas-logs(@args, Int :$account-index = -1) {
             when '--level' | '-l' { if $v.defined { %o<level> = $v; $i++ } }
             when '--follow' | '-f' { %o<follow> = True }
             when '--json'    { %o<json> = True }
+            when '--cursor-file' { if $v.defined { %o<cursor-file> = $v; $i++ } }
+            when .starts-with('--cursor-file=') { %o<cursor-file> = .substr('--cursor-file='.chars) }
             when '-h' | '--help' { %o<help> = True }
         }
         $i++;
@@ -3148,6 +3163,7 @@ sub cmd-paas-logs(@args, Int :$account-index = -1) {
           --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
           --follow, -f       Follow logs in real-time (Ctrl+C to stop)
           --json             Output raw JSON response
+          --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
           -p KEY             Public key
           -k KEY             Secret key
           -h                 Show this help
@@ -3162,13 +3178,19 @@ sub cmd-paas-logs(@args, Int :$account-index = -1) {
         ?? (public-key => %o<pk>, secret-key => %o<sk>) !! (account-index => $account-index);
     if %o<follow> {
         note "Streaming %o<source> logs... (Ctrl+C to stop)";
+        my $cursor-file = %o<cursor-file> // Str;
+        signal(SIGINT).tap({
+            paas-write-cursor($cursor-file);
+            note "\nStream stopped.";
+            exit 0;
+        });
         my $code = logs-stream(:source(%o<source>), :grep(%o<grep>), :level(%o<level>),
                                :callback(&paas-print-tagged), |%cred);
         if $code == 401 || $code == 403 { note "Error: HTTP $code (auth failed)"; exit 1 }
         note "Error: HTTP $code";
         exit 1;
     }
-    my $since = %o<since> // paas-read-cursor() // '5m';
+    my $since = %o<since> // paas-read-cursor(%o<cursor-file> // Str) // '5m';
     my ($code, $body) = portal-logs-get(%o<source>, %o<lines>, $since, %o<grep>, %o<level>, |%cred);
     if $code == 0 { note "Error: Network error fetching logs"; exit 1 }
     if $code != 200 {
@@ -3177,7 +3199,7 @@ sub cmd-paas-logs(@args, Int :$account-index = -1) {
         note "Error: HTTP $code$err";
         exit 1;
     }
-    paas-write-cursor();
+    paas-write-cursor(%o<cursor-file> // Str);
     if %o<json> { say $body; exit 0 }
     my $obj = try from-json($body);
     unless $obj ~~ Associative && $obj<lines> ~~ Positional {

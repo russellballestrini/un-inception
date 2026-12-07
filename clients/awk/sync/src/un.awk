@@ -2397,13 +2397,17 @@ function private_dir(    cmd, dir) {
     return dir
 }
 
-function log_cursor_path(    d) {
+# Cursor path: a non-empty custom cursor_file (--cursor-file) is used as-is,
+# relative to CWD, and never consults HOME; "" falls back to ~/.unsandbox.
+function log_cursor_path(cursor_file    , d) {
+    if (cursor_file != "") return cursor_file
     d = unsandbox_home_dir()
     return (d != "") ? d "/paas_log_cursor" : ""
 }
 
-function read_log_cursor(    f, ts, ago) {
-    f = log_cursor_path(); ts = ""
+# safe_regular_file refuses symlinks before any read.
+function read_log_cursor(cursor_file    , f, ts, ago) {
+    f = log_cursor_path(cursor_file); ts = ""
     if (!safe_regular_file(f)) return ""
     if ((getline ts < f) <= 0) { close(f); return "" }
     close(f)
@@ -2413,11 +2417,16 @@ function read_log_cursor(    f, ts, ago) {
     return ago "s"
 }
 
-function write_log_cursor(    d, f) {
-    d = unsandbox_home_dir()
-    if (d == "") return
-    system("mkdir -p " shq(d) " && chmod 700 " shq(d))
-    f = log_cursor_path()
+# Only our default ~/.unsandbox is created & tightened to 0700; a custom
+# cursor_file never creates or chmods its parent directory.
+function write_log_cursor(cursor_file    , d, f) {
+    if (cursor_file == "") {
+        d = unsandbox_home_dir()
+        if (d == "") return
+        system("mkdir -p " shq(d) " && chmod 700 " shq(d))
+    }
+    f = log_cursor_path(cursor_file)
+    if (f == "") return
     write_private_atomic(f, systime() "\n")
 }
 
@@ -2442,7 +2451,7 @@ function logs_fetch(source, lines, since, grep_pattern, level    , path, q, dir,
 }
 
 # CLI: `paas logs` batch fetch, same output as the C client. Returns exit code.
-function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output    , path, q, dir, cmd, code, body, err) {
+function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output, cursor_file    , path, q, dir, cmd, code, body, err) {
     path = "/logs/" source
     q = logs_q("", "lines", lines); q = logs_q(q, "since", since)
     q = logs_q(q, "grep", grep_pattern); q = logs_q(q, "level", level)
@@ -2461,7 +2470,7 @@ function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output 
         printf "Error: HTTP %s%s\n", code, (err != "" ? " — " err : "") > "/dev/stderr"
         return 1
     }
-    write_log_cursor()
+    write_log_cursor(cursor_file)
     if (json_output) { print body; return 0 }
     if (logs_print_lines(body) != 0) {
         print "Error: Invalid response format" > "/dev/stderr"
@@ -2472,7 +2481,7 @@ function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output 
 
 # Library + CLI: stream /logs/{source}/stream (SSE), reconnecting like the C
 # client (2 s backoff doubling to 30 s, since=<gap>s). Returns exit code.
-function logs_stream(source, grep_pattern, level    , path, base_q, q, dir, cmd, line, payload, src, ln, code, rc, delay, reconnect, last, gap, started) {
+function logs_stream(source, grep_pattern, level, cursor_file    , path, base_q, q, dir, cmd, line, payload, src, ln, code, rc, delay, reconnect, last, gap, started) {
     if (source == "") source = "all"
     path = "/logs/" source "/stream"
     base_q = logs_q("", "grep", grep_pattern); base_q = logs_q(base_q, "level", level)
@@ -2525,7 +2534,7 @@ function logs_stream(source, grep_pattern, level    , path, base_q, q, dir, cmd,
         break
     }
     system("rm -rf " shq(dir))
-    write_log_cursor()
+    write_log_cursor(cursor_file)
     print "\nStream stopped." > "/dev/stderr"
     return 0
 }
@@ -2557,6 +2566,7 @@ function paas_logs_help(    p) {
     print "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit" > "/dev/stderr"
     print "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)" > "/dev/stderr"
     print "  --json             Output raw JSON response" > "/dev/stderr"
+    print "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)" > "/dev/stderr"
     print "  -p KEY             Public key" > "/dev/stderr"
     print "  -k KEY             Secret key" > "/dev/stderr"
     print "  -h                 Show this help" > "/dev/stderr"
@@ -2578,7 +2588,7 @@ function clamp_lines(v    , n) {
     return n
 }
 
-function cmd_paas(    i, source, lines, since, since_explicit, grep_pattern, level, follow, json_output, help) {
+function cmd_paas(    i, source, lines, since, since_explicit, grep_pattern, level, follow, json_output, help, cursor_file) {
     if (ARGC < 3) {
         print "Usage: awk -f un.awk paas <command> [options]\n" > "/dev/stderr"
         print "Commands:" > "/dev/stderr"
@@ -2592,7 +2602,7 @@ function cmd_paas(    i, source, lines, since, since_explicit, grep_pattern, lev
         return 1
     }
     source = "all"; lines = 100; since = ""; since_explicit = 0; grep_pattern = ""; level = ""
-    follow = 0; json_output = 0; help = 0
+    follow = 0; json_output = 0; help = 0; cursor_file = ""
     for (i = 3; i < ARGC; i++) {
         if ((ARGV[i] == "-p" || ARGV[i] == "-k" || ARGV[i] == "--account") && i + 1 < ARGC) i++
         else if (ARGV[i] == "--source" && i + 1 < ARGC) source = ARGV[++i]
@@ -2606,16 +2616,18 @@ function cmd_paas(    i, source, lines, since, since_explicit, grep_pattern, lev
         else if ((ARGV[i] == "--level" || ARGV[i] == "-l") && i + 1 < ARGC) level = ARGV[++i]
         else if (ARGV[i] == "--follow" || ARGV[i] == "-f") follow = 1
         else if (ARGV[i] == "--json") json_output = 1
+        else if (ARGV[i] == "--cursor-file" && i + 1 < ARGC) cursor_file = ARGV[++i]
+        else if (index(ARGV[i], "--cursor-file=") == 1) cursor_file = substr(ARGV[i], 15)
         else if (ARGV[i] == "-h" || ARGV[i] == "--help") help = 1
     }
     if (help) { paas_logs_help(); return 0 }
     get_api_keys()
     if (!since_explicit) {
-        since = read_log_cursor()
+        since = read_log_cursor(cursor_file)
         if (since == "") since = "5m"
     }
-    if (follow) return logs_stream(source, grep_pattern, level)
-    return paas_logs_fetch(source, lines, since, grep_pattern, level, json_output)
+    if (follow) return logs_stream(source, grep_pattern, level, cursor_file)
+    return paas_logs_fetch(source, lines, since, grep_pattern, level, json_output, cursor_file)
 }
 
 function session_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {

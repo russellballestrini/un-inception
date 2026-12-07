@@ -1409,15 +1409,18 @@ function Un.logs_stream(opts, on_line)
     end
 end
 
--- ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch
-local function paas_cursor_path()
+-- ~/.unsandbox/paas_log_cursor: Unix time of the last successful fetch.
+-- A non-empty custom cursor_file (--cursor-file) is used as-is, relative to
+-- CWD, and never consults HOME; nil/"" falls back to our default.
+local function paas_cursor_path(cursor_file)
+    if cursor_file and cursor_file ~= "" then return cursor_file end
     local home = home_dir()
     if not home then return nil end
     return home .. "/.unsandbox/paas_log_cursor"
 end
 
-local function paas_read_cursor()
-    local p = paas_cursor_path()
+local function paas_read_cursor(cursor_file)
+    local p = paas_cursor_path(cursor_file)
     local f = p and not is_symlink(p) and io.open(p, "r")
     if not f then return nil end
     local ts = tonumber((f:read("*l") or ""):match("^%s*(%d+)"))
@@ -1426,11 +1429,16 @@ local function paas_read_cursor()
     return tostring(math.max(5, os.time() - ts)) .. "s"
 end
 
-local function paas_write_cursor()
-    local p = paas_cursor_path()
+-- Only our default ~/.unsandbox is created (0700); a custom cursor_file never
+-- creates or chmods its parent directory.
+local function paas_write_cursor(cursor_file)
+    local custom = cursor_file and cursor_file ~= ""
+    local p = paas_cursor_path(cursor_file)
     if not p then return end
-    local dir = p:match("^(.*)/[^/]*$")
-    if dir then os.execute("mkdir -p -m 700 " .. shell_quote(dir)) end
+    if not custom then
+        local dir = p:match("^(.*)/[^/]*$")
+        if dir then os.execute("mkdir -p -m 700 " .. shell_quote(dir)) end
+    end
     write_private_file(p, tostring(os.time()) .. "\n")
 end
 
@@ -1463,6 +1471,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1490,6 +1499,8 @@ function Un.cli_paas_logs(args)
         elseif (a == "--level" or a == "-l") and v then o.level = v; i = i + 1
         elseif a == "--follow" or a == "-f" then o.follow = true
         elseif a == "--json" then o.json = true
+        elseif a == "--cursor-file" and v then o.cursor_file = v; i = i + 1
+        elseif a:sub(1, 14) == "--cursor-file=" then o.cursor_file = a:sub(15)
         elseif a == "-h" or a == "--help" then o.help = true
         end
         i = i + 1
@@ -1505,7 +1516,7 @@ function Un.cli_paas_logs(args)
         io.stderr:write("Streaming " .. o.source .. " logs... (Ctrl+C to stop)\n")
         kopts.source, kopts.grep, kopts.level = o.source, o.grep, o.level
         local ok, status = Un.logs_stream(kopts, paas_print_tagged)
-        if ok then os.exit(0) end
+        if ok then paas_write_cursor(o.cursor_file); os.exit(0) end
         if status == 401 or status == 403 then
             io.stderr:write("Error: HTTP " .. status .. " (auth failed)\n")
         else
@@ -1513,7 +1524,7 @@ function Un.cli_paas_logs(args)
         end
         os.exit(1)
     end
-    local since = o.since or paas_read_cursor() or "5m"
+    local since = o.since or paas_read_cursor(o.cursor_file) or "5m"
     local body, status = Un.portal_logs_get(o.source, o.lines, since, o.grep, o.level, kopts)
     if not status then
         io.stderr:write("Error: " .. Un.LAST_ERROR .. "\n"); os.exit(1)
@@ -1524,7 +1535,7 @@ function Un.cli_paas_logs(args)
         io.stderr:write("Error: HTTP " .. status .. msg .. "\n")
         os.exit(1)
     end
-    paas_write_cursor()
+    paas_write_cursor(o.cursor_file)
     if o.json then print(body); os.exit(0) end
     local ok, obj = pcall(json.decode, body or "")
     if not ok or type(obj) ~= "table" or type(obj.lines) ~= "table" then
