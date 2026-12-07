@@ -3257,13 +3257,24 @@ async def logs_stream(
                 print(f"{src:<12} {line}", flush=True)
 
 
-def _log_cursor_path() -> Path:
-    return Path(os.environ.get("HOME", str(Path.home()))) / ".unsandbox" / "paas_log_cursor"
+def _log_cursor_path() -> Optional[Path]:
+    """~/.unsandbox/paas_log_cursor, or None when HOME is unset/empty.
+
+    Never fall back to a relative path: an empty HOME would otherwise put our
+    cursor in the current working directory.
+    """
+    home = os.environ.get("HOME", "")
+    if not home:
+        return None
+    return Path(home) / ".unsandbox" / "paas_log_cursor"
 
 
 def _read_log_cursor() -> Optional[str]:
+    p = _log_cursor_path()
+    if p is None:
+        return None
     try:
-        ts = int(_log_cursor_path().read_text().strip())
+        ts = int(p.read_text().strip())
     except (OSError, ValueError):
         return None
     if ts <= 0:
@@ -3272,8 +3283,10 @@ def _read_log_cursor() -> Optional[str]:
 
 
 def _write_log_cursor() -> None:
+    p = _log_cursor_path()
+    if p is None:
+        return
     try:
-        p = _log_cursor_path()
         p.parent.mkdir(mode=0o700, exist_ok=True)
         try:
             os.chmod(p.parent, 0o700)
@@ -3448,6 +3461,7 @@ async def _paas_logs_follow(source, grep, level, public_key, secret_key) -> int:
             delay = min(30, delay * 2)
             reconnect = True
     except KeyboardInterrupt:
+        _write_log_cursor()
         return 0
 
 
@@ -3717,6 +3731,9 @@ Examples:
                                 help="Live snapshot (no freeze)")
     session_parser.add_argument("--audit", action="store_true",
                                 help="Record session")
+    session_parser.add_argument("--os", type=str.lower, choices=OS_CHOICES, metavar="OS",
+                                default=argparse.SUPPRESS,
+                                help="Target OS: linux (default) or freebsd")
 
     # Service subcommand
     service_parser = subparsers.add_parser("service", help="Manage persistent services")
@@ -3755,6 +3772,9 @@ Examples:
                                help="Create snapshot of service")
     service_parser.add_argument("--name", metavar="NAME",
                                 help="Service name (creates new)")
+    service_parser.add_argument("--os", type=str.lower, choices=OS_CHOICES, metavar="OS",
+                                default=argparse.SUPPRESS,
+                                help="Target OS: linux (default) or freebsd")
     service_parser.add_argument("--ports", metavar="PORTS",
                                 help="Comma-separated ports")
     service_parser.add_argument("--domains", metavar="DOMAINS",
@@ -3867,11 +3887,17 @@ CLI_SUBCOMMANDS = ("session", "service", "service-env", "snapshot", "image", "ke
 
 def _first_positional(parser: argparse.ArgumentParser, argv: List[str]) -> Optional[str]:
     """Return our first argv token that is not a global option or its value."""
+    idx = _first_positional_index(parser, argv)
+    return argv[idx] if idx is not None else None
+
+
+def _first_positional_index(parser: argparse.ArgumentParser, argv: List[str]) -> Optional[int]:
+    """Index of our first argv token that is not a global option or its value."""
     i = 0
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
-            return argv[i + 1] if i + 1 < len(argv) else None
+            return i + 1 if i + 1 < len(argv) else None
         if tok.startswith("-") and tok != "-":
             if tok.startswith("--"):
                 name, has_inline = tok.split("=", 1)[0], "=" in tok
@@ -3882,21 +3908,53 @@ def _first_positional(parser: argparse.ArgumentParser, argv: List[str]) -> Optio
                 i += 1  # skip this option's value
             i += 1
             continue
-        return tok
+        return i
     return None
+
+
+def _paas_argv(global_argv: List[str], paas_argv: List[str]) -> List[str]:
+    """Forward credential flags given before `paas` (e.g. `--account 1 paas logs`,
+    `-p PK -k SK paas logs`) into our paas argv, after its subcommand."""
+    forwarded: List[str] = []
+    names = {"-p": "-p", "--public-key": "-p", "-k": "-k", "--secret-key": "-k", "--account": "--account"}
+    i = 0
+    while i < len(global_argv):
+        tok = global_argv[i]
+        if tok.startswith("--") and "=" in tok:
+            name, value = tok.split("=", 1)
+        elif tok[:2] in ("-p", "-k") and len(tok) > 2 and not tok.startswith("--"):
+            name, value = tok[:2], tok[2:]
+        else:
+            name, value = tok, None
+            if name in names and i + 1 < len(global_argv):
+                i += 1
+                value = global_argv[i]
+        if name in names and value is not None:
+            forwarded += [names[name], value]
+        i += 1
+    if not paas_argv:
+        return paas_argv
+    # Explicit flags after `paas <cmd>` still win: they are parsed last.
+    return [paas_argv[0]] + forwarded + paas_argv[1:]
 
 
 async def _async_main():
     """Async main entry point for CLI."""
-    if len(sys.argv) > 1 and sys.argv[1] == "paas":
-        sys.exit(await _paas_command(sys.argv[2:]))
     argv = sys.argv[1:]
     parser = _build_parser()
+    paas_idx = _first_positional_index(parser, argv)
+    if paas_idx is not None and argv[paas_idx] == "paas":
+        sys.exit(await _paas_command(_paas_argv(argv[:paas_idx], argv[paas_idx + 1:])))
     first = _first_positional(parser, argv)
     if first is not None and first not in CLI_SUBCOMMANDS:
         # Execute mode: un_async.py FILE  or  un_async.py -s LANG 'code'
         parser = _build_parser(subcommands=False)
     args = parser.parse_args(argv)
+
+    # Show help before credential lookup when invoked with no command/source
+    if not args.command and not args.source and not args.shell:
+        parser.print_help()
+        sys.exit(2)
 
     # Resolve credentials
     try:
@@ -4506,10 +4564,12 @@ def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
     lock_fd = None
     if fcntl is not None:
         lock_path = path.with_name(f".{path.name}.lock")
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        # O_NOFOLLOW: never follow a symlink planted at our lock path, and
+        # fchmod our opened descriptor rather than chmod-by-path.
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            os.chmod(lock_path, 0o600)
-        except OSError:
+            os.fchmod(lock_fd, 0o600)
+        except (OSError, AttributeError):
             pass
     try:
         if lock_fd is not None:

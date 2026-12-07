@@ -457,6 +457,17 @@ int parse_account_index(const char *str, int *out_index) {
     return 0;
 }
 
+// fopen(path, "r") that refuses to follow a symlink at path (O_NOFOLLOW).
+// Returns NULL with errno set (ELOOP for a symlink) on failure.
+static FILE* fopen_read_nofollow(const char *path) {
+    if (!path) { errno = EINVAL; return NULL; }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { int e = errno; close(fd); errno = e; return NULL; }
+    return f;
+}
+
 // Load account from ~/.unsandbox/accounts.csv by index (0-based)
 // Format: public_key,secret_key (one per line)
 // index -1 means use first valid account
@@ -464,7 +475,7 @@ static UnsandboxCredentials* load_credentials_from_csv(int account_index) {
     char *path = get_accounts_csv_path();
     if (!path) return NULL;
 
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_read_nofollow(path);  // refuse a symlinked accounts.csv
     free(path);
     if (!f) return NULL;
 
@@ -529,7 +540,7 @@ static int count_accounts_in_csv(void) {
     char *path = get_accounts_csv_path();
     if (!path) return 0;
 
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_read_nofollow(path);  // refuse a symlinked accounts.csv
     free(path);
     if (!f) return 0;
 
@@ -3554,17 +3565,6 @@ static int write_file_atomic_safe(const char *path, const char *data, size_t len
     free(tmp);
     if (!ok) { errno = saved_errno ? saved_errno : EIO; return -1; }
     return 0;
-}
-
-// fopen(path, "r") that refuses to follow a symlink at path (O_NOFOLLOW).
-// Returns NULL with errno set (ELOOP for a symlink) on failure.
-static FILE* fopen_read_nofollow(const char *path) {
-    if (!path) { errno = EINVAL; return NULL; }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return NULL;
-    FILE *f = fdopen(fd, "r");
-    if (!f) { int e = errno; close(fd); errno = e; return NULL; }
-    return f;
 }
 
 // Save languages to cache

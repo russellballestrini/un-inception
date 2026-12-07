@@ -53,7 +53,8 @@ class TestBaseUrlValidationAndRedirects:
 
     @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE"])
     def test_make_request_disables_redirects(self, monkeypatch, method):
-        resp = Mock()
+        # Integer status_code like a real requests.Response: _check_response compares it.
+        resp = Mock(status_code=200, text='{"ok": true}')
         resp.json.return_value = {"ok": True}
         transport = Mock(return_value=resp)
         monkeypatch.setattr(un.requests, method.lower(), transport)
@@ -80,7 +81,7 @@ class TestBaseUrlValidationAndRedirects:
             assert call.kwargs["allow_redirects"] is False
 
     def test_validate_keys_and_portal_logs_disable_redirects(self, monkeypatch):
-        post_resp = Mock()
+        post_resp = Mock(status_code=200, text='{"valid": true}')
         post_resp.json.return_value = {"valid": True}
         post_mock = Mock(return_value=post_resp)
         monkeypatch.setattr(un.requests, "post", post_mock)
