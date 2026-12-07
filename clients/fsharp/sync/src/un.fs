@@ -1198,10 +1198,13 @@ let credentialsCsvPath (args: Args) =
                 else match System.Int32.TryParse(envIdx) with | (true, n) -> n | _ -> 0
             findIn idx
 
+let isUnixLike () =
+    Environment.OSVersion.Platform = PlatformID.Unix || Environment.OSVersion.Platform = PlatformID.MacOSX
+
 // True when path itself is a symlink (dangling ones included); never follows it.
 let isSymlink (path: string) =
     let unixHit =
-        if not (OperatingSystem.IsWindows()) then
+        if isUnixLike () then
             try
                 let buf = Array.zeroCreate<byte> 1
                 int64 (readlink(path, buf, nativeint 1)) >= 0L
@@ -1226,7 +1229,7 @@ let writePrivateFile (path: string) (content: string) =
     let tmp =
         Path.Combine(Path.GetDirectoryName(full),
                      sprintf ".%s.%s.tmp" (Path.GetFileName(full)) (Path.GetRandomFileName()))
-    let unix = not (OperatingSystem.IsWindows())
+    let unix = isUnixLike ()
     try
         let oldMask = if unix then umask(Convert.ToUInt32("077", 8)) else 0u
         try
@@ -1394,40 +1397,35 @@ let paasLogsQuery (lines: int option) (since: string option) (grep: string optio
         | _ -> ()
     if parts.Count = 0 then "" else "?" + String.Join("&", parts)
 
-// Redirects never followed (HMAC headers must not leak); 30s connect timeout.
-let makePortalClient (timeout: TimeSpan) =
-    let handler = new System.Net.Http.SocketsHttpHandler(AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(30.0))
-    new System.Net.Http.HttpClient(handler, Timeout = timeout)
-
-// Batch: 120s overall. Stream (SSE): no overall limit, idle guard in paasLogsStream.
-let portalBatchClient = lazy (makePortalClient (TimeSpan.FromSeconds(120.0)))
-let portalStreamClient = lazy (makePortalClient System.Threading.Timeout.InfiniteTimeSpan)
-
-// Signed GET on our portal; HMAC covers "{ts}:GET:{path}:" (path only, no query).
-let portalRequest (path: string) (query: string) (publicKey: string) (secretKey: string) (stream: bool) =
-    let request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, logsPortalBase + path + query)
+// Signed GET on our portal using HttpWebRequest (Mono/.NET compatible);
+// HMAC covers "{ts}:GET:{path}:" (path only, no query). Redirects never followed.
+let portalRequest (path: string) (query: string) (publicKey: string) (secretKey: string) (stream: bool) (timeoutMs: int) (readWriteTimeoutMs: int) =
+    ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
+    let request = WebRequest.Create(logsPortalBase + path + query) :?> HttpWebRequest
+    request.Method <- "GET"
+    request.AllowAutoRedirect <- false
+    request.Timeout <- timeoutMs
+    request.ReadWriteTimeout <- readWriteTimeoutMs
     let timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
     use hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey))
     let hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(sprintf "%d:GET:%s:" timestamp path))
-    request.Headers.Add("Authorization", sprintf "Bearer %s" publicKey)
-    request.Headers.Add("X-Timestamp", timestamp.ToString())
-    request.Headers.Add("X-Signature", BitConverter.ToString(hash).Replace("-", "").ToLower())
-    if stream then request.Headers.Add("Accept", "text/event-stream")
+    request.Headers.["Authorization"] <- sprintf "Bearer %s" publicKey
+    request.Headers.["X-Timestamp"] <- timestamp.ToString()
+    request.Headers.["X-Signature"] <- BitConverter.ToString(hash).Replace("-", "").ToLower()
+    if stream then request.Accept <- "text/event-stream"
     request
-
-let retryAfterText (response: System.Net.Http.HttpResponseMessage) =
-    match response.Headers.RetryAfter with
-    | null -> ""
-    | ra when ra.Delta.HasValue -> string (int ra.Delta.Value.TotalSeconds)
-    | ra -> ra.ToString()
 
 // Signed batch GET; (status, body, Retry-After header) for any status.
 let portalGet (path: string) (query: string) (publicKey: string) (secretKey: string) =
-    use request = portalRequest path query publicKey secretKey false
-    use response = portalBatchClient.Force().Send(request)
-    use reader = new StreamReader(response.Content.ReadAsStream())
-    let body = reader.ReadToEnd()
-    (int response.StatusCode, body, retryAfterText response)
+    let request = portalRequest path query publicKey secretKey false 120000 120000
+    try
+        use response = request.GetResponse() :?> HttpWebResponse
+        let retryAfter = match response.Headers.["Retry-After"] with | null -> "" | h -> h
+        use reader = new StreamReader(response.GetResponseStream(), UTF8Encoding(false))
+        (int response.StatusCode, reader.ReadToEnd(), retryAfter)
+    with
+    | :? WebException as ex ->
+        webErrorDetails ex
 
 /// Library: fetch platform logs (partner keys with log access) from
 /// GET {portal}/logs/{source}, source = all, api, portal or pool/NODE.
@@ -1490,7 +1488,7 @@ let paasCursorWrite (path: string option) =
             let created = not (Directory.Exists(dir))
             if created then Directory.CreateDirectory(dir) |> ignore
             // ~/.unsandbox (and any directory we create) stays 0700
-            if not (OperatingSystem.IsWindows()) && (created || ownDir) then
+            if isUnixLike () && (created || ownDir) then
                 chmod(dir, Convert.ToUInt32("700", 8)) |> ignore
             writePrivateFile p (sprintf "%d\n" (DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
         | None -> ()
@@ -1536,25 +1534,18 @@ let paasLogsStream (source: string) (path: string) (grep: string option) (level:
         let mutable errBody = ""
         let mutable retryAfter = ""
         try
-            // Fresh HMAC headers each connection (timestamps expire)
-            use request = portalRequest path (paasLogsQuery None since grep level sinceId) publicKey secretKey true
+            // Fresh HMAC headers each connection (timestamps expire); 30s connect/headers, 120s idle read
+            let request = portalRequest path (paasLogsQuery None since grep level sinceId) publicKey secretKey true 30000 120000
             match sinceId with
-            | Some id -> request.Headers.TryAddWithoutValidation("Last-Event-ID", id) |> ignore
+            | Some id -> request.Headers.["Last-Event-ID"] <- id
             | None -> ()
-            // 30s to response headers (TCP connect is capped by our handler's ConnectTimeout)
-            use headersCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30.0))
-            use response =
-                portalStreamClient.Force().Send(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, headersCts.Token)
-            headersCts.CancelAfter(System.Threading.Timeout.InfiniteTimeSpan)
+            use response = request.GetResponse() :?> HttpWebResponse
             status <- int response.StatusCode
             if status = 200 then
-                use reader = new StreamReader(response.Content.ReadAsStream(), UTF8Encoding(false))
-                // Idle guard: 120s without a byte (keepalives included) drops our connection
-                use idle = new System.Threading.CancellationTokenSource()
+                use reader = new StreamReader(response.GetResponseStream(), UTF8Encoding(false))
                 let mutable fin = false
                 while not fin do
-                    idle.CancelAfter(TimeSpan.FromSeconds(120.0))
-                    let line = reader.ReadLineAsync(idle.Token).AsTask().GetAwaiter().GetResult()
+                    let line = reader.ReadLine()
                     if isNull line then fin <- true
                     elif line.StartsWith("id:") then
                         let id = line.Substring(3).Trim()
@@ -1567,11 +1558,19 @@ let paasLogsStream (source: string) (path: string) (grep: string option) (level:
                             paasPrintEvent payload
                 paasCursorWrite cursorPath
             else
-                retryAfter <- retryAfterText response
-                use bodyCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30.0))
-                use reader = new StreamReader(response.Content.ReadAsStream())
-                errBody <- reader.ReadToEndAsync(bodyCts.Token).GetAwaiter().GetResult()
-        with _ ->
+                retryAfter <- match response.Headers.["Retry-After"] with | null -> "" | h -> h
+                use reader = new StreamReader(response.GetResponseStream(), UTF8Encoding(false))
+                errBody <- reader.ReadToEnd()
+        with
+        | :? WebException as ex ->
+            let (code, body, ra) = webErrorDetails ex
+            if code > 0 then
+                status <- code
+                errBody <- body
+                retryAfter <- ra
+            elif status = 200 then
+                paasCursorWrite cursorPath
+        | _ ->
             // Dropped connection, connect / header timeout or idle timeout: reconnect
             if status = 200 then paasCursorWrite cursorPath
         if (DateTime.UtcNow - started).TotalSeconds > 30.0 then delay <- 2
