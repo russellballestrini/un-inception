@@ -34,6 +34,7 @@ Un.VERSION = "4.4.0"
 Un.LAST_ERROR = ""
 Un.ACCOUNT_INDEX = -1  -- -1 means not set; set to N to use accounts.csv row N
 Un.CLI_MODE = false  -- set by the CLI: 402 / 403 / 429 print details and exit 1
+Un.LAST_RETRY_AFTER = ""  -- seconds to wait from the last 429 (header first, then body)
 
 -- Colors
 local BLUE = "\027[34m"
@@ -295,6 +296,28 @@ end
 -- API Communication
 -- ============================================================================
 
+-- Seconds to wait from a 429: a numeric Retry-After header wins, then the
+-- body's retry_after_s / retry_after (matching clients/c/src/un.c). "" if none.
+local function retry_after_of(data, resp_headers)
+    local function num(v)
+        if v == nil or type(v) == "table" then return "" end
+        local t = tostring(v):match("^%s*(.-)%s*$")
+        if t:match("^%d+$") or t:match("^%d+%.%d+$") then return t end
+        return ""
+    end
+    if type(resp_headers) == "table" then
+        local h = num(resp_headers["retry-after"] or resp_headers["Retry-After"])
+        if h ~= "" then return h end
+    end
+    if type(data) == "table" then
+        local b = num(data.retry_after_s)
+        if b == "" then b = num(data.retry_after) end
+        return b
+    end
+    return ""
+end
+Un.retry_after_of = retry_after_of
+
 -- Describe an HTTP error. For 402 / 403 / 429 this surfaces the API message,
 -- the buy-credit URL (buy_credit_url, fund.card_url, topup_url) and
 -- Retry-After / retry_after(_s), matching print_http_error() in clients/c/src/un.c.
@@ -325,9 +348,7 @@ function Un.describe_http_error(status, response_text, resp_headers)
         if msg ~= "" then lines[#lines + 1] = "Rate limit exceeded (HTTP 429): " .. msg
         elseif err ~= "" then lines[#lines + 1] = "Rate limit exceeded (HTTP 429): " .. err
         else lines[#lines + 1] = "Too many requests (HTTP 429). Please wait and try again." end
-        local ra = str(data.retry_after)
-        if ra == "" then ra = str(data.retry_after_s) end
-        if ra == "" and type(resp_headers) == "table" then ra = str(resp_headers["retry-after"]) end
+        local ra = retry_after_of(data, resp_headers)
         if ra ~= "" and ra ~= "0" then lines[#lines + 1] = "  Retry after " .. ra .. " seconds." end
     elseif status == 403 then
         lines[#lines + 1] = "HTTP 403: " .. (msg ~= "" and msg or (err ~= "" and err or "Forbidden"))
@@ -348,7 +369,13 @@ end
 
 -- Record an HTTP error; in CLI mode a 402 / 403 / 429 is final: print and exit.
 local function fail_http(status, resp_body, resp_headers)
-    Un.set_error(Un.describe_http_error(status, table.concat(resp_body), resp_headers))
+    local text = table.concat(resp_body)
+    Un.LAST_RETRY_AFTER = ""
+    if status == 429 then
+        local ok, decoded = pcall(json.decode, text)
+        Un.LAST_RETRY_AFTER = retry_after_of(ok and decoded or nil, resp_headers)
+    end
+    Un.set_error(Un.describe_http_error(status, text, resp_headers))
     if Un.CLI_MODE and (status == 402 or status == 403 or status == 429) then
         io.stderr:write(RED .. "Error: " .. Un.LAST_ERROR .. RESET .. "\n")
         os.exit(1)
@@ -557,16 +584,44 @@ function Un.wait_job(job_id, opts)
     opts = opts or {}
     local delays = {300, 450, 700, 900, 650, 1600, 2000}
 
-    for i = 0, 119 do
-        local job = Un.get_job(job_id, opts)
-        if job and job.status == "completed" then return job end
-        if job and job.status == "failed" then
-            Un.set_error("Job failed")
-            return nil
+    local cli = Un.CLI_MODE
+    local rate_limited, max_429 = 0, 6
+    local function cli_fail()
+        if cli then
+            io.stderr:write(RED .. "Error: " .. Un.LAST_ERROR .. RESET .. "\n")
+            os.exit(1)
         end
+        return nil
+    end
 
-        local delay = delays[(i % 7) + 1] or 2000
-        require("socket").sleep(delay / 1000)
+    for i = 0, 119 do
+        -- Suppress the CLI's immediate exit so a transient 429 can be retried.
+        Un.CLI_MODE = false
+        local ok, job, status = pcall(Un.get_job, job_id, opts)
+        Un.CLI_MODE = cli
+        if not ok then error(job, 0) end
+        if not job and (status == 402 or status == 403) then return cli_fail() end
+        if not job and status == 429 then
+            rate_limited = rate_limited + 1
+            if rate_limited > max_429 then
+                Un.set_error(Un.LAST_ERROR .. "\n  Giving up after " .. max_429 .. " rate-limit retries.")
+                return cli_fail()
+            end
+            local wait = tonumber(Un.LAST_RETRY_AFTER) or (2 ^ rate_limited)
+            if wait < 1 then wait = 1 end
+            if wait > 30 then wait = 30 end
+            require("socket").sleep(wait)
+        else
+            if job then rate_limited = 0 end
+            if job and job.status == "completed" then return job end
+            if job and job.status == "failed" then
+                Un.set_error("Job failed")
+                return nil
+            end
+
+            local delay = delays[(i % 7) + 1] or 2000
+            require("socket").sleep(delay / 1000)
+        end
     end
 
     Un.set_error("Max polls exceeded")

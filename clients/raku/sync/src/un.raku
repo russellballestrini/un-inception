@@ -187,6 +187,10 @@ class ExecutionError is UnsandboxError is export {
 class APIError is UnsandboxError is export {
     has $.status-code;
     has $.response;
+    # The base class's positional new() would reject the named attributes
+    method new($message, :$status-code = 0, :$response = '') {
+        self.bless(:$message, :$status-code, :$response)
+    }
 }
 
 #| Execution timed out
@@ -297,7 +301,10 @@ sub describe-http-error(Int $code, Str $body, Str $retry-after = '') returns Str
         @lines.push: $msg ?? "Rate limit exceeded (HTTP 429): $msg"
                   !! $err ?? "Rate limit exceeded (HTTP 429): $err"
                   !! 'Too many requests (HTTP 429). Please wait and try again.';
-        my $ra = str-of(%d<retry_after>) || str-of(%d<retry_after_s>) || $retry-after;
+        # A numeric Retry-After header wins, then body retry_after_s / retry_after
+        # (matching clients/c/src/un.c)
+        my $ra = $retry-after.trim ~~ /^ \d+ ['.' \d+]? $/ ?? $retry-after.trim
+              !! (str-of(%d<retry_after_s>), str-of(%d<retry_after>)).first(/^ \d+ ['.' \d+]? $/) // '';
         @lines.push: "  Retry after $ra seconds." if $ra && $ra ne '0';
     } elsif $code == 403 {
         @lines.push: "HTTP 403: " ~ ($msg || $err || 'Forbidden');
