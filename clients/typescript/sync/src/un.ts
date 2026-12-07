@@ -1249,21 +1249,31 @@ async function cmdService(args: Args): Promise<void> {
 }
 
 function openBrowser(url: string): void {
-  const { exec } = child_process;
+  // argv arrays only, never a shell: our URL carries the public key and must
+  // not be interpreted by sh / cmd.exe.
   const platform = process.platform;
-  let command: string;
+  let cmd: string;
+  let argv: string[];
 
   if (platform === 'darwin') {
-    command = `open "${url}"`;
+    cmd = 'open';
+    argv = [url];
   } else if (platform === 'win32') {
-    command = `start "${url}"`;
+    cmd = 'rundll32';
+    argv = ['url.dll,FileProtocolHandler', url];
   } else {
-    command = `xdg-open "${url}"`;
+    cmd = 'xdg-open';
+    argv = [url];
   }
 
-  exec(command, (error: any) => {
-    if (error) {
-      console.error(`${RED}Error opening browser: ${error.message}${RESET}`);
+  const child = child_process.spawn(cmd, argv, { stdio: 'ignore', shell: false });
+  child.on('error', (error: any) => {
+    console.error(`${RED}Error opening browser: ${error.message}${RESET}`);
+    console.log(`Please visit: ${url}`);
+  });
+  child.on('exit', (code: number | null) => {
+    if (code !== null && code !== 0) {
+      console.error(`${RED}Error opening browser: ${cmd} exited with ${code}${RESET}`);
       console.log(`Please visit: ${url}`);
     }
   });
@@ -1774,6 +1784,432 @@ async function keyRotate(args: Args, keys: ApiKeys): Promise<void> {
   }
 }
 
+// =============================================================================
+// PaaS logs (portal, partner keys): GET {PORTAL_BASE}/logs/{source}[/stream]
+// HMAC signs our path only ("ts:GET:path:"), never our query string.
+// =============================================================================
+
+const CREDIT_REQUIRED_ERRORS = ['credit_required', 'out_of_credit', 'payment_required', 'insufficient_credit'];
+
+const PAAS_LOGS_HELP = `Usage: un.ts paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.`;
+
+/** Validate a log source and return our request path; throws on anything else. */
+function logsPath(source: string | null | undefined, stream: boolean): string {
+  const raw = (source === null || source === undefined || source === '') ? 'all' : source;
+  let normalized: string;
+  if (raw === 'all' || raw === 'api' || raw === 'portal') {
+    normalized = raw;
+  } else if (raw.startsWith('pool/')) {
+    const node = raw.slice(5);
+    if (!/^[A-Za-z0-9._-]+$/.test(node) || node === '.' || node === '..') {
+      throw new Error(`Invalid log source: ${raw}`);
+    }
+    normalized = `pool/${node}`;
+  } else {
+    throw new Error(`Invalid log source: ${raw}`);
+  }
+  return `/logs/${normalized}` + (stream ? '/stream' : '');
+}
+
+/** RFC 3986 percent-encoding (unreserved A-Z a-z 0-9 - _ . ~ kept). */
+function rfc3986(v: string): string {
+  return encodeURIComponent(v).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function logsQuery(params: Array<[string, string | number | null | undefined]>): string {
+  const parts = params
+    .filter(([, v]) => v !== null && v !== undefined && v !== '')
+    .map(([k, v]) => `${k}=${rfc3986(String(v))}`);
+  return parts.length ? '?' + parts.join('&') : '';
+}
+
+function clampLines(v: any): number {
+  const n = parseInt(String(v), 10);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(10000, n));
+}
+
+/**
+ * Open a signed GET to our portal. Connect timeout 30s; socket idle timeout
+ * 120s (for SSE this is our low-speed detection, never an overall max-time).
+ * Redirects are never followed (node's http(s) never does).
+ */
+function portalLogsOpen(logPath: string, query: string, keys: ApiKeys, stream: boolean,
+                        lastEventId: string | null): Promise<{ req: http.ClientRequest; res: http.IncomingMessage }> {
+  return new Promise((resolve, reject) => {
+    let url: URL;
+    try {
+      url = new URL(PORTAL_BASE + logPath + query);
+    } catch (e: any) {
+      reject(new Error(`Invalid UNSANDBOX_PORTAL_URL: ${PORTAL_BASE}`));
+      return;
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      reject(new Error(`Invalid UNSANDBOX_PORTAL_URL: ${PORTAL_BASE}`));
+      return;
+    }
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signature = hmacSign(keys.secretKey, `${timestamp}:GET:${logPath}:`);
+    const headers: Record<string, string> = {
+      'Authorization': `Bearer ${keys.publicKey}`,
+      'X-Timestamp': timestamp,
+      'X-Signature': signature,
+    };
+    if (stream) {
+      headers['Accept'] = 'text/event-stream';
+      if (lastEventId) headers['Last-Event-ID'] = lastEventId;
+    }
+    const req = transport(url).request({
+      hostname: url.hostname,
+      port: url.port || undefined,
+      path: url.pathname + url.search,
+      method: 'GET',
+      headers,
+      timeout: 120000,
+    }, (res) => {
+      clearTimeout(connectTimer);
+      resolve({ req, res });
+    });
+    const connectTimer = setTimeout(() => req.destroy(new Error('Connection timed out')), 30000);
+    req.on('socket', (sock: any) => {
+      if (!sock.connecting) {
+        clearTimeout(connectTimer);
+        return;
+      }
+      sock.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => clearTimeout(connectTimer));
+    });
+    req.on('timeout', () => req.destroy(new Error('Read timed out')));
+    req.on('error', (e) => {
+      clearTimeout(connectTimer);
+      reject(e);
+    });
+    req.end();
+  });
+}
+
+/** Batch GET: whole body with a 120s total deadline. */
+async function portalLogsGet(logPath: string, query: string, keys: ApiKeys): Promise<{ status: number; body: string; retryAfter?: string | string[] }> {
+  const { req, res } = await portalLogsOpen(logPath, query, keys, false, null);
+  return new Promise((resolve, reject) => {
+    const total = setTimeout(() => req.destroy(new Error('Request timed out')), 120000);
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk: string) => { body += chunk; });
+    res.on('end', () => {
+      clearTimeout(total);
+      resolve({ status: res.statusCode || 0, body, retryAfter: res.headers['retry-after'] });
+    });
+    res.on('error', (e) => { clearTimeout(total); reject(e); });
+    req.on('error', (e) => { clearTimeout(total); reject(e); });
+  });
+}
+
+function isCredit403(body: string): boolean {
+  try {
+    const d = JSON.parse(body);
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+    if (typeof d.error === 'string' && CREDIT_REQUIRED_ERRORS.includes(d.error)) return true;
+    if (typeof d.buy_credit_url === 'string' && d.buy_credit_url) return true;
+    if (d.fund && typeof d.fund === 'object' && typeof d.fund.card_url === 'string' && d.fund.card_url) return true;
+    return typeof d.topup_url === 'string' && d.topup_url !== '';
+  } catch (e) {
+    return false;
+  }
+}
+
+function errorField(body: string): string {
+  try {
+    const d = JSON.parse(body);
+    if (d && typeof d === 'object') {
+      const v = d.message || d.error;
+      if (typeof v === 'string' && v) return v;
+    }
+  } catch (e) { /* non-JSON body */ }
+  return body.trim().slice(0, 500);
+}
+
+/** Print our error for a non-200 logs response (to stderr). */
+function printLogsHttpError(status: number, body: string, retryAfter?: string | string[]): void {
+  if (status === 401) {
+    console.error(`${RED}Error: HTTP 401 (auth failed)${RESET}`);
+  } else if (status === 402 || (status === 403 && isCredit403(body))) {
+    printHttpError(status, body, retryAfter);
+    console.error(`To buy credit: Visit ${PORTAL_BASE}/buy-credit`);
+  } else if (status === 403) {
+    console.error(`${RED}Error: HTTP 403: forbidden (log access not enabled for this key)${RESET}`);
+  } else if (status === 429) {
+    const hdr = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter;
+    console.error(`${RED}Error: HTTP 429: rate limited, retry later${RESET}`);
+    if (hdr && /^\d+$/.test(hdr.trim())) console.error(`  Retry after ${hdr.trim()} seconds.`);
+  } else {
+    console.error(`${RED}Error: HTTP ${status} — ${errorField(body) || 'request failed'}${RESET}`);
+  }
+}
+
+function defaultLogCursorPath(): string {
+  const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
+  return path.join(homeDir, '.unsandbox', 'paas_log_cursor');
+}
+
+/** "<now - cursor>s" (at least 5s) from our cursor file, or null. */
+function readLogCursor(cursorPath: string): string | null {
+  try {
+    const ts = parseInt(fs.readFileSync(cursorPath, 'utf-8').trim(), 10);
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    return `${Math.max(5, Math.floor(Date.now() / 1000) - ts)}s`;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Best effort: atomic 0600 write (symlink refused), ~/.unsandbox at 0700. */
+function writeLogCursor(cursorPath: string): void {
+  try {
+    const dir = path.dirname(cursorPath);
+    if (cursorPath === defaultLogCursorPath()) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(dir, 0o700); } catch (e) { /* not ours to chmod */ }
+    }
+    writeFileAtomic0600(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);
+  } catch (e) {
+    // cursor write failure is silent
+  }
+}
+
+function printLogEntry(entry: any): void {
+  if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+    const line = entry.line === undefined || entry.line === null ? '' : String(entry.line);
+    if (entry.source !== undefined && entry.source !== null) {
+      console.log(`${String(entry.source).padEnd(12)} ${line}`);
+    } else {
+      console.log(line);
+    }
+  } else {
+    console.log(typeof entry === 'string' ? entry : JSON.stringify(entry));
+  }
+}
+
+/**
+ * Fetch batch logs from our portal (partner log access).
+ * source: "all" | "api" | "portal" | "pool/NODE"; lines clamped to 1..10000.
+ * Resolves with our parsed JSON body; rejects with an Error on non-200.
+ */
+export async function logsFetch(source: string = 'all', lines: number = 100, since: string = '5m',
+                                grep: string | null = null, level: string | null = null,
+                                publicKey: string | null = null, secretKey: string | null = null): Promise<any> {
+  const keys: ApiKeys = (publicKey && secretKey)
+    ? { publicKey, secretKey }
+    : getApiKeys(publicKey, secretKey, null);
+  const logPath = logsPath(source, false);
+  const resp = await portalLogsGet(logPath,
+    logsQuery([['lines', clampLines(lines)], ['since', since], ['grep', grep], ['level', level]]), keys);
+  if (resp.status !== 200) {
+    _lastError = `HTTP ${resp.status}: ${errorField(resp.body)}`;
+    throw new Error(_lastError);
+  }
+  return JSON.parse(resp.body);
+}
+
+const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function paasLogsFollow(source: string, grep: string | null, level: string | null,
+                              keys: ApiKeys, cursorPath: string): Promise<number> {
+  console.error(`Streaming ${source} logs... (Ctrl+C to stop)`);
+  const logPath = logsPath(source, true);
+  let delay = 2;
+  let lastRecv = 0;
+  let lastId: string | null = null;
+  let reconnect = false;
+  let current: http.ClientRequest | null = null;
+  process.once('SIGINT', () => {
+    if (current) current.destroy();
+    if (lastRecv > 0) writeLogCursor(cursorPath);
+    process.exit(0);
+  });
+  for (;;) {
+    let since: string | null = null;
+    if (reconnect && lastRecv > 0) {
+      since = `${Math.max(10, Math.floor((Date.now() - lastRecv) / 1000) + 5)}s`;
+    }
+    const connected = Date.now();
+    try {
+      // fresh signature each connection (timestamps expire)
+      const { req, res } = await portalLogsOpen(logPath,
+        logsQuery([['grep', grep], ['level', level], ['since', since], ['since_id', since ? lastId : null]]),
+        keys, true, lastId);
+      current = req;
+      const status = res.statusCode || 0;
+      if (status !== 200) {
+        let body = '';
+        res.setEncoding('utf8');
+        await new Promise<void>((r) => {
+          res.on('data', (c: string) => { if (body.length < 65536) body += c; });
+          res.on('end', () => r());
+          res.on('error', () => r());
+          req.on('error', () => r());
+        });
+        if (status === 401 || status === 403) {
+          if (status === 403 && isCredit403(body)) printLogsHttpError(status, body, res.headers['retry-after']);
+          else console.error(`${RED}Error: HTTP ${status} (auth failed)${RESET}`);
+          return 1;
+        }
+        if (status < 500 && status !== 429) {
+          printLogsHttpError(status, body, res.headers['retry-after']);
+          return 1;
+        }
+      } else {
+        await new Promise<void>((r) => {
+          const rl = readline.createInterface({ input: res, crlfDelay: Infinity });
+          rl.on('line', (raw: string) => {
+            if (raw.startsWith('id:')) {
+              const id = raw.slice(3).trim();
+              if (id) lastId = id;
+              return;
+            }
+            if (!raw.startsWith('data: ')) return;
+            const data = raw.slice(6);
+            if (data === ':keepalive') return;
+            lastRecv = Date.now();
+            let entry: any;
+            try {
+              entry = JSON.parse(data);
+            } catch (e) {
+              console.log(data);
+              return;
+            }
+            if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+              if ('line' in entry) printLogEntry(entry);
+            } else {
+              console.log(data);
+            }
+          });
+          rl.on('close', () => r());
+          res.on('error', () => { rl.close(); r(); });
+          req.on('error', () => { rl.close(); r(); });
+        });
+        if (lastRecv > 0) writeLogCursor(cursorPath);
+      }
+    } catch (e) {
+      // dropped / timed out / refused: reconnect
+    }
+    current = null;
+    if (Date.now() - connected > 30000) delay = 2;
+    await sleepMs(delay * 1000);
+    delay = Math.min(30, delay * 2);
+    reconnect = true;
+  }
+}
+
+/** `un paas logs ...` - flags, output and exit codes match our other SDKs. */
+async function cmdPaas(argv: string[], pre: { pk: string | null; sk: string | null; account: number | null }): Promise<number> {
+  if (argv.length === 0) {
+    console.error('Usage: un.ts paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs');
+    return 1;
+  }
+  if (argv[0] !== 'logs') {
+    console.error(`Error: Unknown paas command '${argv[0]}'`);
+    return 1;
+  }
+  let source = 'all';
+  let lines = 100;
+  let since: string | null = null;
+  let grep: string | null = null;
+  let level: string | null = null;
+  let follow = false;
+  let asJson = false;
+  let cursorPath: string | null = null;
+  let pk = pre.pk;
+  let sk = pre.sk;
+  let account = pre.account;
+  const a = argv.slice(1);
+  for (let i = 0; i < a.length; i++) {
+    const arg = a[i];
+    const has = i + 1 < a.length;
+    if (arg === '-p' && has) pk = a[++i];
+    else if (arg === '-k' && has) sk = a[++i];
+    else if (arg === '--account' && has) { const n = parseInt(a[++i], 10); account = Number.isFinite(n) ? n : 0; }
+    else if (arg === '--source' && has) source = a[++i];
+    else if (arg === '--all') source = 'all';
+    else if (arg === '--api') source = 'api';
+    else if (arg === '--portal') source = 'portal';
+    else if (arg === '--pool' && has) source = `pool/${a[++i]}`;
+    else if ((arg === '--lines' || arg === '-n') && has) lines = clampLines(a[++i]);
+    else if (arg === '--since' && has) since = a[++i];
+    else if (arg === '--grep' && has) grep = a[++i];
+    else if ((arg === '--level' || arg === '-l') && has) level = a[++i];
+    else if (arg === '--cursor-file' && has) cursorPath = a[++i];
+    else if (arg === '--follow' || arg === '-f') follow = true;
+    else if (arg === '--json') asJson = true;
+    else if (arg === '-h' || arg === '--help') {
+      console.error(PAAS_LOGS_HELP);
+      return 0;
+    } else if (!arg.startsWith('-')) source = arg;
+  }
+  let logPath: string;
+  try {
+    logPath = logsPath(source, follow);
+  } catch (e: any) {
+    console.error(`${RED}Error: ${e.message}${RESET}`);
+    return 1;
+  }
+  const keys = getApiKeys(pk, sk, account);
+  const cursor = cursorPath || defaultLogCursorPath();
+  if (follow) return paasLogsFollow(source, grep, level, keys, cursor);
+  if (since === null) since = readLogCursor(cursor) || '5m';
+  let resp: { status: number; body: string; retryAfter?: string | string[] };
+  try {
+    resp = await portalLogsGet(logPath,
+      logsQuery([['lines', lines], ['since', since], ['grep', grep], ['level', level]]), keys);
+  } catch (e: any) {
+    console.error(`${RED}Error: Network error fetching logs: ${e && e.message ? e.message : e}${RESET}`);
+    return 1;
+  }
+  if (resp.status !== 200) {
+    printLogsHttpError(resp.status, resp.body, resp.retryAfter);
+    return 1;
+  }
+  writeLogCursor(cursor);
+  if (asJson) {
+    console.log(resp.body);
+    return 0;
+  }
+  let entries: any;
+  try {
+    entries = JSON.parse(resp.body).lines;
+  } catch (e) {
+    entries = undefined;
+  }
+  if (!Array.isArray(entries)) {
+    console.error(`${RED}Error: Invalid response format${RESET}`);
+    return 1;
+  }
+  for (const e of entries) printLogEntry(e);
+  return 0;
+}
+
 function parseArgs(argv: string[]): Args {
   const args: Args = {
     command: null,
@@ -2079,6 +2515,23 @@ function parseArgs(argv: string[]): Args {
 }
 
 async function main(): Promise<void> {
+  // `paas` has its own flag set (-n, -l, -f mean other things there): route it
+  // before our general parser. Leading -p/-k/--account are honoured.
+  {
+    const pre = { pk: null as string | null, sk: null as string | null, account: null as number | null };
+    let i = 2;
+    const av = process.argv;
+    while (i + 1 < av.length && (av[i] === '-p' || av[i] === '-k' || av[i] === '--account')) {
+      if (av[i] === '-p') pre.pk = av[i + 1];
+      else if (av[i] === '-k') pre.sk = av[i + 1];
+      else { const n = parseInt(av[i + 1], 10); pre.account = Number.isFinite(n) ? n : 0; }
+      i += 2;
+    }
+    if (av[i] === 'paas') {
+      process.exit(await cmdPaas(av.slice(i + 1), pre));
+    }
+  }
+
   const args = parseArgs(process.argv);
 
   if (args.command === 'session') {
@@ -2112,6 +2565,10 @@ Usage:
   ${process.argv[1]} image [options]
   ${process.argv[1]} key [options]
   ${process.argv[1]} languages [--json]
+  ${process.argv[1]} paas logs [options]
+
+Commands:
+  paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)
 
 Execute options:
   -e KEY=VALUE      Environment variable (multiple allowed)

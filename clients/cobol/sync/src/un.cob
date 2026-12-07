@@ -114,6 +114,19 @@
        01  WS-OTP              PIC X(64).
        01  WS-ROT-CMD          PIC X(8192).
        01  WS-CRED-PATH        PIC X(512).
+      *> paas logs options (passed to our script via UN_L* env vars)
+       01  WS-LOG-ARG          PIC X(1024).
+       01  WS-LOG-VAL          PIC X(1024).
+       01  WS-LOG-HAS          PIC X(1).
+       01  WS-LOG-SRC          PIC X(1024).
+       01  WS-LOG-LINES        PIC X(64).
+       01  WS-LOG-SINCE        PIC X(256).
+       01  WS-LOG-SINCE-SET    PIC X(1).
+       01  WS-LOG-GREP         PIC X(1024).
+       01  WS-LOG-LEVEL        PIC X(64).
+       01  WS-LOG-JSON         PIC X(1).
+       01  WS-LOG-FOLLOW       PIC X(1).
+       01  WS-LOG-CURSOR       PIC X(1024).
       *> Global --os flag: WS-TARGET-OS is linux, freebsd, or SPACES (the
       *> "os" field is then left out of request bodies; API default linux)
        01  WS-TARGET-OS        PIC X(16) VALUE SPACES.
@@ -249,6 +262,9 @@
                DISPLAY "       un.cob key [--buy-credit | --rotate [--otp CODE]]"
                DISPLAY "         --buy-credit: open portal to buy credit"
                    UPON SYSERR
+               DISPLAY "       un.cob paas logs [options]" UPON SYSERR
+               DISPLAY "  paas logs     Fetch or stream platform logs "
+                   "(partner keys; see paas logs -h)" UPON SYSERR
                DISPLAY "  --os OS   Target OS: linux (default) or freebsd "
                    "(execute, session, service)" UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -286,14 +302,20 @@
                STOP RUN
            END-IF.
 
+           IF WS-ARG1 = "paas"
+               PERFORM HANDLE-PAAS
+               STOP RUN
+           END-IF.
+
       *> Default: execute command
            MOVE WS-ARG1 TO WS-FILENAME.
            PERFORM HANDLE-EXECUTE.
            STOP RUN.
 
        GET-CREDENTIALS.
-      *> If already set, return immediately
+      *> If already set (e.g. paas logs -p KEY -k KEY), only export them
            IF WS-PUBLIC-KEY NOT = SPACES AND WS-SECRET-KEY NOT = SPACES
+               PERFORM EXPORT-SIGNING-ENV
                EXIT PARAGRAPH
            END-IF.
 
@@ -308,13 +330,19 @@
            END-STRING.
            MOVE WS-ROT-CMD TO WS-CRED-PATH.
            MOVE SPACES TO WS-ROT-CMD.
+      *> Path and account index reach our resolver script through the
+      *> environment, so nothing dynamic is spliced into its text
+           DISPLAY "UN_CRED_F" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-CRED-PATH UPON ENVIRONMENT-VALUE.
 
       *> Build shell script to resolve credentials with full priority
            IF WS-ACCOUNT-INDEX >= 0
                MOVE WS-ACCOUNT-INDEX TO WS-ACCOUNT-STR
-               STRING "umask 077; F='" FUNCTION TRIM(WS-CRED-PATH) "'; "
+               DISPLAY "UN_ACCT" UPON ENVIRONMENT-NAME
+               DISPLAY WS-ACCOUNT-STR UPON ENVIRONMENT-VALUE
+               STRING "umask 077; F=""$UN_CRED_F""; "
                    "mkdir -p ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
-                   "IDX=" FUNCTION TRIM(WS-ACCOUNT-STR) "; "
+                   "IDX=""$UN_ACCT""; "
                    "PK=''; SK=''; CNT=-1; "
                    "for CSV in ""$HOME/.unsandbox/accounts.csv"" "
                    """./accounts.csv""; do "
@@ -328,15 +356,14 @@
                    "SRC=""$CSV""; break 2; fi; "
                    "done < ""$CSV""; done; "
                    "if [ -z ""$PK"" ]; then "
-                   "printf '\033[31m%s\033[0m\n' 'Error: Account index "
-                   FUNCTION TRIM(WS-ACCOUNT-STR)
-                   " not found in accounts.csv' >&2; exit 1; fi; "
+                   "printf '\033[31m%s\033[0m\n' ""Error: Account index "
+                   "$IDX not found in accounts.csv"" >&2; exit 1; fi; "
                    "printf '%s\n%s\n%s\n' ""$PK"" ""$SK"" ""$SRC"" "
                    "> ""$F"""
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            ELSE
-               STRING "umask 077; F='" FUNCTION TRIM(WS-CRED-PATH) "'; "
+               STRING "umask 077; F=""$UN_CRED_F""; "
                    "mkdir -p ""${F%/*}"" && rm -f ""$F"" || exit 1; SRC=''; "
                    "PK=""$UNSANDBOX_PUBLIC_KEY""; "
                    "SK=""$UNSANDBOX_SECRET_KEY""; "
@@ -391,7 +418,16 @@
                CLOSE CRED-FILE
            END-IF.
            CALL "CBL_DELETE_FILE" USING WS-CRED-PATH.
+           PERFORM EXPORT-SIGNING-ENV.
 
+           IF WS-PUBLIC-KEY = SPACES
+               DISPLAY "Error: Could not resolve credentials"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+
+       EXPORT-SIGNING-ENV.
       *> Secret and signing helper reach child shells via the environment
            DISPLAY "UNSB_SK" UPON ENVIRONMENT-NAME.
            DISPLAY WS-SECRET-KEY UPON ENVIRONMENT-VALUE.
@@ -401,13 +437,9 @@
            DISPLAY WS-PAYERR-SH UPON ENVIRONMENT-VALUE.
            DISPLAY "UNSB_REQ" UPON ENVIRONMENT-NAME.
            DISPLAY WS-REQ-SH UPON ENVIRONMENT-VALUE.
-
-           IF WS-PUBLIC-KEY = SPACES
-               DISPLAY "Error: Could not resolve credentials"
-                   UPON SYSERR
-               MOVE 1 TO RETURN-CODE
-               STOP RUN
-           END-IF.
+      *> Public key for every Authorization header ("$UN_PK" in scripts)
+           DISPLAY "UN_PK" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-PUBLIC-KEY UPON ENVIRONMENT-VALUE.
 
        PARSE-OS-FLAG.
       *> --os OS or --os=OS: linux or freebsd, case-insensitive
@@ -653,24 +685,20 @@
 
       *> Build curl command using shell with HMAC signature
            STRING "TS=$(date +%s); "
-               "BODY=$(jq -Rs '{language: """
-               FUNCTION TRIM(WS-LANGUAGE)
-               """, code: ." WS-OS-JQ "}' < '"
-               FUNCTION TRIM(WS-FILENAME)
-               "'); "
+               "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
+               "'{language: $l, code: .} + (if $os != """" then "
+               "{os: $os} else {} end)' < ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
                "HF=$(mktemp) && RF=$(mktemp) || exit 1; "
                "trap 'rm -f ""$HF"" ""$RF""' EXIT; "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
-               "$UN_API/execute "
+               """$UN_API/execute"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "--data-binary ""$BODY"") || { echo 'Error: request "
                "to /execute failed' >&2; exit 1; }; "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
@@ -706,10 +734,9 @@
        SESSION-LIST.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/sessions:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET $UN_API/sessions "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/sessions"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "') || exit 1; printf '%s\n' ""$R"" | jq -r '.sessions[] | "
+               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.sessions[] | "
                '"\(.id) \(.shell) \(.status) \(.created_at)"'' '
                "2>/dev/null || echo 'No active sessions'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -719,15 +746,12 @@
 
        SESSION-KILL.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:DELETE:/sessions/" FUNCTION TRIM(WS-ID) ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:DELETE:/sessions/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "sh -c ""$UNSB_REQ"" _ -X DELETE "
-               "$UN_API/sessions/"
-               FUNCTION TRIM(WS-ID) " "
+               """$UN_API/sessions/$UN_ID"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "' >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Session terminated: "
-               FUNCTION TRIM(WS-ID) "'"
+               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Session terminated: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -762,40 +786,27 @@
            END-PERFORM.
 
        SESSION-CREATE.
-      *> Build curl command for session creation with input_files support
-           STRING "INPUT_FILES=''; "
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-           IF WS-INPUT-FILES NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   "rest='"
-                   FUNCTION TRIM(WS-INPUT-FILES)
-                   ",'; "
-                   "while [ -n ""$rest"" ]; do f=${rest%%,*}; "
-                   "rest=${rest#*,}; [ -n ""$f"" ] || continue; "
-                   "b64=$(base64 -w0 ""$f"" 2>/dev/null || base64 ""$f""); "
-                   "name=$(basename ""$f""); "
-                   "if [ -n ""$INPUT_FILES"" ]; then INPUT_FILES=""$INPUT_FILES,""; fi; "
-                   "INPUT_FILES=""$INPUT_FILES{\\""filename\\"":\\""$name\\"",\\""content\\"":\\""$b64\\""}""; "
-                   "done; "
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           STRING FUNCTION TRIM(WS-CURL-CMD)
-               "if [ -n ""$INPUT_FILES"" ]; then "
-               "JSON='{""shell"":""bash""" FUNCTION TRIM(WS-OS-JSON)
-               ",""input_files"":['""$INPUT_FILES""']}'; "
-               "else JSON='{""shell"":""bash""" FUNCTION TRIM(WS-OS-JSON)
-               "}'; fi; "
+      *> Build curl command for session creation with input_files support.
+      *> -f paths come from $UN_FILES (comma list); jq builds every JSON
+      *> string, so file names and contents are escaped, never spliced.
+           STRING "FL=$(mktemp) || exit 1; trap 'rm -f ""$FL""' EXIT; "
+               "rest=""$UN_FILES,""; "
+               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
+               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
+               "[ -f ""$f"" ] || { echo ""Error: File not found: $f"" >&2; "
+               "exit 1; }; base64 < ""$f"" | tr -d '\n' | jq -Rsc "
+               "--arg n ""$(basename ""$f"")"" "
+               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; done; "
+               "JSON=$(jq -sc --arg os ""$UN_OS"" '{shell: ""bash""} + "
+               "(if $os != """" then {os: $os} else {} end) + "
+               "(if length > 0 then {input_files: .} else {} end)' "
+               """$FL"") || exit 1; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/sessions:$JSON"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST $UN_API/sessions "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/sessions"" "
                "-H 'Content-Type: application/json' "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "' --data-binary ""$JSON"" && "
+               "-H ""Authorization: Bearer $UN_PK"" --data-binary ""$JSON"" && "
                "printf '\033[33m%s\033[0m\n' 'Session created (WebSocket required)'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -805,10 +816,9 @@
        SERVICE-LIST.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET $UN_API/services "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "') || exit 1; printf '%s\n' ""$R"" | jq -r '.services[] | "
+               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.services[] | "
                '"\(.id) \(.name) \(.status)"'' '
                "2>/dev/null || echo 'No services'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -818,13 +828,11 @@
 
        SERVICE-INFO.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:GET:/services/" FUNCTION TRIM(WS-ID) ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:GET:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(sh -c ""$UNSB_REQ"" _ -X GET "
-               "$UN_API/services/"
-               FUNCTION TRIM(WS-ID) " "
+               """$UN_API/services/$UN_ID"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "') || exit 1; printf '%s\n' ""$R"" | jq ."
+               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -832,13 +840,11 @@
 
        SERVICE-LOGS.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:GET:/services/" FUNCTION TRIM(WS-ID) "/logs:"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(sh -c ""$UNSB_REQ"" _ -X GET "
-               "$UN_API/services/"
-               FUNCTION TRIM(WS-ID) "/logs "
+               """$UN_API/services/$UN_ID/logs"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "') || exit 1; printf '%s\n' ""$R"" | jq -r '.logs'"
+               "-H ""Authorization: Bearer $UN_PK"") || exit 1; printf '%s\n' ""$R"" | jq -r '.logs'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -846,15 +852,12 @@
 
        SERVICE-SLEEP.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:POST:/services/" FUNCTION TRIM(WS-ID) "/freeze:"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/freeze:"" | sh -c ""$UNSB_HMAC""); "
                "sh -c ""$UNSB_REQ"" _ -X POST "
-               "$UN_API/services/"
-               FUNCTION TRIM(WS-ID) "/freeze "
+               """$UN_API/services/$UN_ID/freeze"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "' >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Service frozen: "
-               FUNCTION TRIM(WS-ID) "'"
+               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Service frozen: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -862,15 +865,12 @@
 
        SERVICE-WAKE.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:POST:/services/" FUNCTION TRIM(WS-ID) "/unfreeze:"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/unfreeze:"" | sh -c ""$UNSB_HMAC""); "
                "sh -c ""$UNSB_REQ"" _ -X POST "
-               "$UN_API/services/"
-               FUNCTION TRIM(WS-ID) "/unfreeze "
+               """$UN_API/services/$UN_ID/unfreeze"" "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "' >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Service unfreezing: "
-               FUNCTION TRIM(WS-ID) "'"
+               "-H ""Authorization: Bearer $UN_PK"" >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Service unfreezing: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -878,19 +878,13 @@
 
        SERVICE-DESTROY.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:DELETE:/services/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:DELETE:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
-               """$UN_API""'/services/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG); "
+               """$UN_API/services/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG""); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
@@ -902,34 +896,26 @@
                "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
-               "SIG2=$(printf %s ""$TS2:DELETE:/services/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG2=$(printf %s ""$TS2:DELETE:/services/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
-               """$UN_API""'/services/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
-               "-H 'X-Sudo-OTP: '$OTP "
-               "-H 'X-Sudo-Challenge: '$CHALLENGE_ID); "
+               """$UN_API/services/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
+               "-H ""X-Sudo-OTP: $OTP"" "
+               "-H ""X-Sudo-Challenge: $CHALLENGE_ID""); "
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Service destroyed: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Service destroyed: $UN_ID""; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Service destroyed: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Service destroyed: $UN_ID""; "
                "else printf %s ""$BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$BODY"" | jq . 2>/dev/null || "
@@ -947,18 +933,15 @@
                ACCEPT WS-BOOTSTRAP FROM ARGUMENT-VALUE
            END-IF.
 
-           STRING "echo 'Fetching bootstrap script from "
-               FUNCTION TRIM(WS-ID) "...' >&2; "
+           STRING "echo ""Fetching bootstrap script from $UN_ID..."" >&2; "
                "DBODY='{""command"":""cat /tmp/bootstrap.sh""}'; "
                "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:POST:/services/" FUNCTION TRIM(WS-ID) "/execute:$DBODY"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/execute:$DBODY"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(sh -c ""$UNSB_REQ"" _ -X POST "
-               "$UN_API/services/"
-               FUNCTION TRIM(WS-ID) "/execute "
+               """$UN_API/services/$UN_ID/execute"" "
                "-H 'Content-Type: application/json' "
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
-               "' --data-binary ""$DBODY"") || exit 1; "
+               "-H ""Authorization: Bearer $UN_PK"" --data-binary ""$DBODY"") || exit 1; "
                "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // empty'); "
                "if [ -n ""$STDOUT"" ]; then "
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -966,17 +949,15 @@
 
            IF WS-BOOTSTRAP NOT = SPACES
                STRING FUNCTION TRIM(WS-CURL-CMD)
-                   "echo ""$STDOUT"" > '"
-                   FUNCTION TRIM(WS-BOOTSTRAP)
-                   "' && chmod 755 '"
-                   FUNCTION TRIM(WS-BOOTSTRAP)
-                   "' && echo 'Bootstrap saved to "
-                   FUNCTION TRIM(WS-BOOTSTRAP) "'; "
+      *> Leading space: TRIM drops our "then " trailing blank
+                   " printf '%s\n' ""$STDOUT"" > ""$UN_BOOTSTRAP"" && "
+                   "chmod 755 ""$UN_BOOTSTRAP"" && "
+                   "echo ""Bootstrap saved to $UN_BOOTSTRAP"" || exit 1; "
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            ELSE
                STRING FUNCTION TRIM(WS-CURL-CMD)
-                   "echo ""$STDOUT""; "
+                   " echo ""$STDOUT""; "
                    DELIMITED BY SIZE INTO WS-CURL-CMD
                END-STRING
            END-IF.
@@ -1079,17 +1060,11 @@
 
        SERVICE-ENV-STATUS.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:GET:/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq ."
+               "SIG=$(printf %s ""$TS:GET:/services/$UN_TARGET/env:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/services/$UN_TARGET/env"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1097,14 +1072,10 @@
 
        SERVICE-ENV-SET.
            STRING "ENV_CONTENT=''; "
-               "ENV_LINES='"
-               FUNCTION TRIM(WS-SVC-ENVS)
-               "'; "
+               "ENV_LINES=""$UN_ENVS""; "
                "if [ -n ""$ENV_LINES"" ]; then "
                "ENV_CONTENT=""$ENV_LINES""; fi; "
-               "ENV_FILE='"
-               FUNCTION TRIM(WS-SVC-ENV-FILE)
-               "'; "
+               "ENV_FILE=""$UN_ENV_FILE""; "
                "if [ -n ""$ENV_FILE"" ] && [ -f ""$ENV_FILE"" ]; then "
                "while IFS= read -r line || [ -n ""$line"" ]; do "
                "case ""$line"" in ""#""*|"""") continue ;; esac; "
@@ -1118,17 +1089,11 @@
                "printf '\033[31m%s\033[0m\n' 'Error: No environment variables "
                "to set' >&2; exit 1; fi; "
                "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:PUT:/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env:$ENV_CONTENT"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "SIG=$(printf %s ""$TS:PUT:/services/$UN_TARGET/env:$ENV_CONTENT"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API/services/$UN_TARGET/env"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-H 'Content-Type: text/plain' "
                "--data-binary ""$ENV_CONTENT"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1138,17 +1103,11 @@
 
        SERVICE-ENV-EXPORT.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:POST:/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env/export:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env/export' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq -r '.content // empty'"
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_TARGET/env/export:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_TARGET/env/export"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq -r '.content // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1156,90 +1115,44 @@
 
        SERVICE-ENV-DELETE.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:DELETE:/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env:"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "/env' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Vault deleted for: "
-               FUNCTION TRIM(WS-ENV-TARGET)
-               "'"
+               "SIG=$(printf %s ""$TS:DELETE:/services/$UN_TARGET/env:"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API/services/$UN_TARGET/env"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Vault deleted for: $UN_TARGET"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
            PERFORM RUN-SYSTEM-CMD.
 
        SERVICE-CREATE.
-      *> Build service creation with HMAC auth and auto-vault
-           STRING "BODY='{""name"":""" FUNCTION TRIM(WS-NAME) """"
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-      *> Add ports if provided
-           IF WS-PORTS NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""ports"":[" FUNCTION TRIM(WS-PORTS) "]"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Add domains if provided
-           IF WS-DOMAINS NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""domains"":[""" FUNCTION TRIM(WS-DOMAINS) """]"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Add service_type if provided
-           IF WS-SERVICE-TYPE NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""service_type"":""" FUNCTION TRIM(WS-SERVICE-TYPE) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Add bootstrap if provided
-           IF WS-BOOTSTRAP NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""bootstrap"":""" FUNCTION TRIM(WS-BOOTSTRAP) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Add unfreeze_on_demand if provided
-           IF WS-UNFREEZE-ON-DEMAND NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""unfreeze_on_demand"":"
-                   FUNCTION TRIM(WS-UNFREEZE-ON-DEMAND)
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Add os if --os was given
-           IF WS-TARGET-OS NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   FUNCTION TRIM(WS-OS-JSON)
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-      *> Close JSON body
-           STRING FUNCTION TRIM(WS-CURL-CMD) "}'; "
+      *> Build service creation with HMAC auth and auto-vault. jq builds
+      *> our JSON body from $UN_NAME, $UN_PORTS, ... so every value is
+      *> escaped; optional fields are left out when empty.
+           STRING "BODY=$(jq -cn --arg n ""$UN_NAME"" --arg p ""$UN_PORTS"" "
+               "--arg d ""$UN_DOMAINS"" --arg t ""$UN_SVC_TYPE"" "
+               "--arg b ""$UN_BOOTSTRAP"" --arg u ""$UN_UOD"" "
+               "--arg os ""$UN_OS"" '{name: $n} "
+               "+ (if $p != """" then {ports: ($p | split("","") "
+               "| map(tonumber))} else {} end) "
+               "+ (if $d != """" then {domains: ($d | split("",""))} "
+               "else {} end) "
+               "+ (if $t != """" then {service_type: $t} else {} end) "
+               "+ (if $b != """" then {bootstrap: $b} else {} end) "
+               "+ (if $u != """" then {unfreeze_on_demand: ($u | "
+               "ascii_downcase | test(""^(true|1|yes|on)$""))} "
+               "else {} end) "
+               "+ (if $os != """" then {os: $os} else {} end)') "
+               "|| exit 1; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "RESP=$(sh -c ""$UNSB_REQ"" _ -X POST $UN_API/services "
+               "RESP=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-PUBLIC-KEY) "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"") || exit 1; "
                "SVC_ID=$(echo ""$RESP"" | jq -r '.id // empty'); "
                "if [ -n ""$SVC_ID"" ]; then "
@@ -1250,9 +1163,9 @@
       *> Add auto-vault logic
            STRING FUNCTION TRIM(WS-CURL-CMD)
                "ENV_CONTENT=''; "
-               "ENV_LINES='" FUNCTION TRIM(WS-SVC-ENVS) "'; "
+               "ENV_LINES=""$UN_ENVS""; "
                "if [ -n ""$ENV_LINES"" ]; then ENV_CONTENT=""$ENV_LINES""; fi; "
-               "ENV_FILE='" FUNCTION TRIM(WS-SVC-ENV-FILE) "'; "
+               "ENV_FILE=""$UN_ENV_FILE""; "
                "if [ -n ""$ENV_FILE"" ] && [ -f ""$ENV_FILE"" ]; then "
                "while IFS= read -r line || [ -n ""$line"" ]; do "
                "case ""$line"" in ""#""*|"""") continue ;; esac; "
@@ -1265,9 +1178,9 @@
                "SIG2=$(printf %s ""$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"" | "
                "sh -c ""$UNSB_HMAC""); "
                "sh -c ""$UNSB_REQ"" _ -X PUT ""$UN_API/services/$SVC_ID/env"" "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-PUBLIC-KEY) "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
                "-H 'Content-Type: text/plain' "
                "--data-binary ""$ENV_CONTENT"" >/dev/null && "
                "printf '\033[32m%s\033[0m\n' 'Vault configured'; fi; "
@@ -1376,8 +1289,9 @@
                X"0A"
                "if [ -n ""${UN_OTP:-}"" ]; then"
                X"0A"
-               "  CH=$(cat ""$CF"" 2>/dev/null) || { echo ""Error: no rotation "
-               "in progress; run: un key --rotate"" >&2; exit 2; }"
+               "  [ ! -L ""$CF"" ] && CH=$(cat ""$CF"" 2>/dev/null) || { echo "
+               """Error: no rotation in progress; run: un key --rotate"" >&2; "
+               "exit 2; }"
                X"0A"
                "  CODE=$(post ""$UN_OTP"" ""$CH"")"
                X"0A"
@@ -1398,8 +1312,13 @@
                "      [ -n ""$OTP"" ] || { echo ""Error: cancelled"" >&2; exit 1"
                "; }; CODE=$(post ""$OTP"" ""$CH"")"
                X"0A"
-               "    else (umask 077; mkdir -p ""$D"" && printf %s ""$CH"" > ""$CF"
-               """) && chmod 600 ""$CF"" || exit 1"
+      *> Save our challenge atomically: refuse a symlinked target, write a
+      *> private 0600 temp file in our 0700 dir, then rename it into place.
+               "    else mkdir -p ""$D"" && chmod 700 ""$D"" && [ ! -L ""$CF"" ] &&"
+               " CT=$(mktemp ""$D/.challenge.XXXXXX"") && chmod 600 ""$CT"" && "
+               "printf %s ""$CH"" > ""$CT"" && mv -f ""$CT"" ""$CF"" || { rm -f "
+               """${CT:-}""; echo ""Error: could not save rotation challenge"" "
+               ">&2; exit 1; }"
                X"0A"
                "      echo ""One-time code emailed to the key owner. Finish w"
                "ith: un key --rotate --otp CODE""; exit 0; fi; fi"
@@ -1461,7 +1380,7 @@
       *> (ticket #155); portal base honors UNSANDBOX_PORTAL_URL.
            IF WS-BUY-CREDIT-FLAG = "true"
                MOVE SPACES TO WS-ROT-CMD
-               STRING "PK='" FUNCTION TRIM(WS-API-KEY) "'"
+               STRING "PK=""$UN_PK"""
                X"0A"
                "PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while"
                " [ ""${PB%/}"" != ""$PB"" ]; do PB=${PB%/}; done"
@@ -1478,7 +1397,7 @@
                EXIT PARAGRAPH
            END-IF.
            MOVE SPACES TO WS-ROT-CMD.
-           STRING "PK='" FUNCTION TRIM(WS-API-KEY) "'"
+           STRING "PK=""$UN_PK"""
                X"0A"
                "PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while"
                " [ ""${PB%/}"" != ""$PB"" ]; do PB=${PB%/}; done"
@@ -1580,20 +1499,17 @@
 
       *> Build and execute resize request with HMAC auth
            STRING "TS=$(date +%s); "
-               "BODY='{""vcpu"":" WS-VCPU "}'; "
-               "SIG=$(printf %s ""$TS:PATCH:/services/"
-               FUNCTION TRIM(WS-ID)
-               ":$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ID)
-               "' "
+               "V=$(jq -n --arg v ""$UN_VCPU"" '$v | tonumber') || exit 1; "
+               "BODY=""{\""vcpu\"":$V}""; "
+               "SIG=$(printf %s ""$TS:PATCH:/services/$UN_ID:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API/services/$UN_ID"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-PUBLIC-KEY) "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Service resized to " WS-VCPU
-               " vCPU, " WS-RAM " GB RAM'"
+               "printf '\033[32m%s\033[0m\n' ""Service resized to $V vCPU, "
+               "$((V * 2)) GB RAM"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1621,21 +1537,17 @@
 
       *> Build and execute set unfreeze_on_demand request with HMAC auth
            STRING "TS=$(date +%s); "
-               "BODY='{""unfreeze_on_demand"":"
-               FUNCTION TRIM(WS-UOD-ENABLED) "}'; "
-               "SIG=$(printf %s ""$TS:PATCH:/services/"
-               FUNCTION TRIM(WS-ID)
-               ":$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API""'/services/"
-               FUNCTION TRIM(WS-ID)
-               "' "
+               "BODY=$(jq -cn --argjson u ""$UN_UOD_ENABLED"" "
+               "'{unfreeze_on_demand: $u}') || exit 1; "
+               "SIG=$(printf %s ""$TS:PATCH:/services/$UN_ID:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X PATCH ""$UN_API/services/$UN_ID"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer " FUNCTION TRIM(WS-PUBLIC-KEY) "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Service unfreeze_on_demand set to "
-               FUNCTION TRIM(WS-UOD-ENABLED) "'"
+               "printf '\033[32m%s\033[0m\n' "
+               """Service unfreeze_on_demand set to $UN_UOD_ENABLED"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1665,17 +1577,15 @@
                    "CACHE_TS=$(jq -r '.timestamp // 0' ""$CACHE_FILE"" 2>/dev/null); "
                    "CURRENT_TS=$(date +%s); "
                    "AGE=$((CURRENT_TS - CACHE_TS)); "
-                   "if [ $AGE -lt $CACHE_TTL ]; then "
+                   "if [ ""$AGE"" -lt ""$CACHE_TTL"" ]; then "
                    "jq -c '.languages' ""$CACHE_FILE""; exit 0; fi; fi; "
                    "TS=$(date +%s); "
                    "SIG=$(printf %s ""$TS:GET:/languages:"" | "
                    "sh -c ""$UNSB_HMAC""); "
-                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/languages' "
-                   "-H 'Authorization: Bearer "
-                   FUNCTION TRIM(WS-PUBLIC-KEY)
-                   "' "
-                   "-H 'X-Timestamp: '$TS "
-                   "-H 'X-Signature: '$SIG) || exit 1; "
+                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
+                   "-H ""Authorization: Bearer $UN_PK"" "
+                   "-H ""X-Timestamp: $TS"" "
+                   "-H ""X-Signature: $SIG"") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
                    "mkdir -p ""$HOME/.unsandbox""; "
                    "echo ""{\\""languages\\"":$LANGS,\\""timestamp\\"":$(date +%s)}"" "
@@ -1691,17 +1601,15 @@
                    "CACHE_TS=$(jq -r '.timestamp // 0' ""$CACHE_FILE"" 2>/dev/null); "
                    "CURRENT_TS=$(date +%s); "
                    "AGE=$((CURRENT_TS - CACHE_TS)); "
-                   "if [ $AGE -lt $CACHE_TTL ]; then "
+                   "if [ ""$AGE"" -lt ""$CACHE_TTL"" ]; then "
                    "jq -r '.languages[]' ""$CACHE_FILE""; exit 0; fi; fi; "
                    "TS=$(date +%s); "
                    "SIG=$(printf %s ""$TS:GET:/languages:"" | "
                    "sh -c ""$UNSB_HMAC""); "
-                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/languages' "
-                   "-H 'Authorization: Bearer "
-                   FUNCTION TRIM(WS-PUBLIC-KEY)
-                   "' "
-                   "-H 'X-Timestamp: '$TS "
-                   "-H 'X-Signature: '$SIG) || exit 1; "
+                   "RESP=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/languages"" "
+                   "-H ""Authorization: Bearer $UN_PK"" "
+                   "-H ""X-Timestamp: $TS"" "
+                   "-H ""X-Signature: $SIG"") || exit 1; "
                    "LANGS=$(echo ""$RESP"" | jq -c '[.languages[].name]'); "
                    "mkdir -p ""$HOME/.unsandbox""; "
                    "echo ""{\\""languages\\"":$LANGS,\\""timestamp\\"":$(date +%s)}"" "
@@ -1768,12 +1676,10 @@
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/images:"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/images' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1781,17 +1687,11 @@
 
        IMAGE-INFO.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:GET:/images/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq ."
+               "SIG=$(printf %s ""$TS:GET:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/images/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1799,19 +1699,13 @@
 
        IMAGE-DELETE.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:DELETE:/images/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:DELETE:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
-               """$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG); "
+               """$UN_API/images/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG""); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
@@ -1823,34 +1717,26 @@
                "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
-               "SIG2=$(printf %s ""$TS2:DELETE:/images/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG2=$(printf %s ""$TS2:DELETE:/images/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
-               """$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
-               "-H 'X-Sudo-OTP: '$OTP "
-               "-H 'X-Sudo-Challenge: '$CHALLENGE_ID); "
+               """$UN_API/images/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
+               "-H ""X-Sudo-OTP: $OTP"" "
+               "-H ""X-Sudo-Challenge: $CHALLENGE_ID""); "
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Image deleted: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Image deleted: $UN_ID""; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Image deleted: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Image deleted: $UN_ID""; "
                "else printf %s ""$BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$BODY"" | jq . 2>/dev/null || "
@@ -1863,21 +1749,14 @@
        IMAGE-LOCK.
            STRING "TS=$(date +%s); "
                "BODY='{}'; "
-               "SIG=$(printf %s ""$TS:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/lock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/lock' "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/lock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/lock"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Image locked: "
-               FUNCTION TRIM(WS-ID) "'"
+               "printf '\033[32m%s\033[0m\n' ""Image locked: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1886,20 +1765,14 @@
        IMAGE-UNLOCK.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "BODY='{}'; "
-               "SIG=$(printf %s ""$TS:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
-               """$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock' "
+               """$UN_API/images/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY""); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
                "RESP_BODY=$(echo ""$RESP"" | sed '$d'); "
@@ -1912,36 +1785,28 @@
                "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
-               "SIG2=$(printf %s ""$TS2:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "SIG2=$(printf %s ""$TS2:POST:/images/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
                "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
-               """$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock' "
+               """$UN_API/images/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
-               "-H 'X-Sudo-OTP: '$OTP "
-               "-H 'X-Sudo-Challenge: '$CHALLENGE_ID "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
+               "-H ""X-Sudo-OTP: $OTP"" "
+               "-H ""X-Sudo-Challenge: $CHALLENGE_ID"" "
                "-d ""$BODY""); "
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Image unlocked: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Image unlocked: $UN_ID""; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "printf '\033[32m%s\033[0m\n' 'Image unlocked: "
-               FUNCTION TRIM(WS-ID) "'; "
+               "printf '\033[32m%s\033[0m\n' ""Image unlocked: $UN_ID""; "
                "else printf %s ""$RESP_BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$RESP_BODY"" | jq . 2>/dev/null || "
@@ -1974,33 +1839,18 @@
                STOP RUN
            END-IF.
 
-      *> Build publish request
+      *> Build publish request (jq escapes every value)
            STRING "TS=$(date +%s); "
-               "BODY='{""source_type"":"""
-               FUNCTION TRIM(WS-IMAGE-SOURCE-TYPE)
-               """,""source_id"":"""
-               FUNCTION TRIM(WS-ID) """"
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-           IF WS-NAME NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""name"":""" FUNCTION TRIM(WS-NAME) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           STRING FUNCTION TRIM(WS-CURL-CMD)
-               "}'; "
+               "BODY=$(jq -cn --arg t ""$UN_SRC_TYPE"" --arg i ""$UN_ID"" "
+               "--arg n ""$UN_NAME"" '{source_type: $t, source_id: $i} + "
+               "(if $n != """" then {name: $n} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/publish:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/images/publish' "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/publish"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" && "
                "printf '\033[32m%s\033[0m\n' 'Image published'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -2010,24 +1860,16 @@
 
        IMAGE-VISIBILITY.
            STRING "TS=$(date +%s); "
-               "BODY='{""visibility"":"""
-               FUNCTION TRIM(WS-IMAGE-VISIBILITY)
-               """}'; "
-               "SIG=$(printf %s ""$TS:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/visibility:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/visibility' "
+               "BODY=$(jq -cn --arg v ""$UN_VIS"" '{visibility: $v}') "
+               "|| exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/visibility:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/visibility"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' 'Image visibility set to: "
-               FUNCTION TRIM(WS-IMAGE-VISIBILITY) "'"
+               "printf '\033[32m%s\033[0m\n' ""Image visibility set to: $UN_VIS"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2048,45 +1890,18 @@
            END-PERFORM.
 
        IMAGE-SPAWN.
-      *> Build spawn request
+      *> Build spawn request (jq escapes every value)
            STRING "TS=$(date +%s); "
-               "BODY='{"
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-           IF WS-NAME NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   """name"":""" FUNCTION TRIM(WS-NAME) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           IF WS-PORTS NOT = SPACES
-               IF WS-NAME NOT = SPACES
-                   STRING FUNCTION TRIM(WS-CURL-CMD) ","
-                       DELIMITED BY SIZE INTO WS-CURL-CMD
-                   END-STRING
-               END-IF
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   """ports"":[" FUNCTION TRIM(WS-PORTS) "]"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           STRING FUNCTION TRIM(WS-CURL-CMD)
-               "}'; "
-               "SIG=$(printf %s ""$TS:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/spawn:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/spawn' "
+               "BODY=$(jq -cn --arg n ""$UN_NAME"" --arg p ""$UN_PORTS"" "
+               "'(if $n != """" then {name: $n} else {} end) + "
+               "(if $p != """" then {ports: ($p | split("","") "
+               "| map(tonumber))} else {} end)') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/spawn:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/spawn"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" && "
                "printf '\033[32m%s\033[0m\n' 'Service spawned from image'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -2106,33 +1921,16 @@
            END-PERFORM.
 
        IMAGE-CLONE.
-      *> Build clone request
+      *> Build clone request (jq escapes every value)
            STRING "TS=$(date +%s); "
-               "BODY='{"
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-           IF WS-NAME NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   """name"":""" FUNCTION TRIM(WS-NAME) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           STRING FUNCTION TRIM(WS-CURL-CMD)
-               "}'; "
-               "SIG=$(printf %s ""$TS:POST:/images/"
-               FUNCTION TRIM(WS-ID)
-               "/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/images/"
-               FUNCTION TRIM(WS-ID)
-               "/clone' "
+               "BODY=$(jq -cn --arg n ""$UN_NAME"" "
+               "'if $n != """" then {name: $n} else {} end') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/clone"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"" && "
                "printf '\033[32m%s\033[0m\n' 'Image cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -2190,12 +1988,10 @@
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/snapshots:"" | "
                "sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/snapshots' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq ."
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2203,17 +1999,11 @@
 
        SNAPSHOT-INFO.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:GET:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq ."
+               "SIG=$(printf %s ""$TS:GET:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X GET ""$UN_API/snapshots/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq ."
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2221,37 +2011,25 @@
 
        SNAPSHOT-DELETE.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:DELETE:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:DELETE:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
-               """$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG); "
+               """$UN_API/snapshots/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG""); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -1); "
                "BODY=$(echo ""$RESP"" | head -n -1); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
                "OTP=$(echo ""$BODY"" | jq -r '.otp // empty'); "
                "if [ -n ""$OTP"" ]; then "
                "TS2=$(date +%s); "
-               "SIG2=$(printf %s ""$TS2:DELETE:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               ":"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
-               "-H 'X-Sudo-OTP: '$OTP) || exit 1; printf '%s\n' ""$R"" | jq .; "
+               "SIG2=$(printf %s ""$TS2:DELETE:/snapshots/$UN_ID:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X DELETE ""$UN_API/snapshots/$UN_ID"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
+               "-H ""X-Sudo-OTP: $OTP"") || exit 1; printf '%s\n' ""$R"" | jq .; "
                "printf '\033[32m%s\033[0m\n' 'Snapshot deleted'; fi; "
                "else printf %s ""$BODY"" | sh -c ""$UNSB_PAYERR"" _ "
                """$HTTP_CODE"" ""$HF"" || exit 1; echo ""$BODY"" | jq .; "
@@ -2263,17 +2041,11 @@
 
        SNAPSHOT-LOCK.
            STRING "TS=$(date +%s); "
-               "SIG=$(printf %s ""$TS:POST:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/lock:"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/lock' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq . && "
+               "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/lock:"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/lock"" "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"") || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot locked'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -2283,20 +2055,14 @@
        SNAPSHOT-UNLOCK.
            STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
                "BODY='{}'; "
-               "SIG=$(printf %s ""$TS:POST:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
                "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
                "-D ""$HF"" -w '\n%{http_code}' -X POST "
-               """$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock' "
+               """$UN_API/snapshots/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY""); "
                "HTTP_CODE=$(echo ""$RESP"" | tail -1); "
                "BODY_RESP=$(echo ""$RESP"" | head -n -1); "
@@ -2304,19 +2070,13 @@
                "OTP=$(echo ""$BODY_RESP"" | jq -r '.otp // empty'); "
                "if [ -n ""$OTP"" ]; then "
                "TS2=$(date +%s); "
-               "SIG2=$(printf %s ""$TS2:POST:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/unlock' "
+               "SIG2=$(printf %s ""$TS2:POST:/snapshots/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/unlock"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS2 "
-               "-H 'X-Signature: '$SIG2 "
-               "-H 'X-Sudo-OTP: '$OTP "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS2"" "
+               "-H ""X-Signature: $SIG2"" "
+               "-H ""X-Sudo-OTP: $OTP"" "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq .; "
                "printf '\033[32m%s\033[0m\n' 'Snapshot unlocked'; fi; "
                "else printf %s ""$BODY_RESP"" | sh -c ""$UNSB_PAYERR"" _ "
@@ -2330,18 +2090,12 @@
        SNAPSHOT-RESTORE.
            STRING "TS=$(date +%s); "
                "BODY='{}'; "
-               "SIG=$(printf %s ""$TS:POST:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/restore:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/restore' "
+               "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/restore:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/restore"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot restored'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -2377,47 +2131,20 @@
            END-IF.
 
        SNAPSHOT-CLONE.
-      *> Build clone request
+      *> Build clone request (jq escapes every value)
            STRING "TS=$(date +%s); "
-               "BODY='{""type"":""" FUNCTION TRIM(WS-TYPE) """"
-               DELIMITED BY SIZE INTO WS-CURL-CMD
-           END-STRING.
-
-           IF WS-NAME NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""name"":""" FUNCTION TRIM(WS-NAME) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           IF WS-PORTS NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""ports"":[" FUNCTION TRIM(WS-PORTS) "]"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           IF WS-SHELL NOT = SPACES
-               STRING FUNCTION TRIM(WS-CURL-CMD)
-                   ",""shell"":""" FUNCTION TRIM(WS-SHELL) """"
-                   DELIMITED BY SIZE INTO WS-CURL-CMD
-               END-STRING
-           END-IF.
-
-           STRING FUNCTION TRIM(WS-CURL-CMD)
-               "}'; "
-               "SIG=$(printf %s ""$TS:POST:/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API""'/snapshots/"
-               FUNCTION TRIM(WS-ID)
-               "/clone' "
+               "BODY=$(jq -cn --arg t ""$UN_TYPE"" --arg n ""$UN_NAME"" "
+               "--arg p ""$UN_PORTS"" --arg sh ""$UN_SHELL"" '{type: $t} + "
+               "(if $n != """" then {name: $n} else {} end) + "
+               "(if $p != """" then {ports: ($p | split("","") "
+               "| map(tonumber))} else {} end) + "
+               "(if $sh != """" then {shell: $sh} else {} end)') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/snapshots/$UN_ID/clone"" "
                "-H 'Content-Type: application/json' "
-               "-H 'Authorization: Bearer "
-               FUNCTION TRIM(WS-PUBLIC-KEY)
-               "' "
-               "-H 'X-Timestamp: '$TS "
-               "-H 'X-Signature: '$SIG "
+               "-H ""Authorization: Bearer $UN_PK"" "
+               "-H ""X-Timestamp: $TS"" "
+               "-H ""X-Signature: $SIG"" "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
                "printf '\033[32m%s\033[0m\n' 'Snapshot cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -2425,9 +2152,426 @@
 
            PERFORM RUN-SYSTEM-CMD.
 
+       HANDLE-PAAS.
+      *> un paas logs [options]: fetch or stream platform logs from our
+      *> portal (partner keys with log access). Flags are parsed here and
+      *> every value reaches our shell script through the environment
+      *> (UN_LSRC, UN_LLINES, UN_LSINCE, ...), referenced double-quoted;
+      *> the script text itself is static. Signing via $UNSB_HMAC over
+      *> "ts:GET:/logs/SOURCE[/stream]:" (path only, no query).
+           MOVE SPACES TO WS-ARG2.
+           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG2
+           END-ACCEPT.
+           IF WS-ARG2 = SPACES
+               DISPLAY "Usage: un.cob paas <command> [options]"
+                   UPON SYSERR
+               DISPLAY " " UPON SYSERR
+               DISPLAY "Commands:" UPON SYSERR
+               DISPLAY "  logs    Fetch or stream production logs"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           IF WS-ARG2 NOT = "logs"
+               DISPLAY "Error: Unknown paas command '"
+                   FUNCTION TRIM(WS-ARG2) "'" UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+
+           MOVE "all" TO WS-LOG-SRC.
+           MOVE "100" TO WS-LOG-LINES.
+           MOVE SPACES TO WS-LOG-SINCE WS-LOG-GREP WS-LOG-LEVEL
+               WS-LOG-CURSOR.
+           MOVE "0" TO WS-LOG-SINCE-SET WS-LOG-JSON WS-LOG-FOLLOW.
+           MOVE "x" TO WS-LOG-ARG.
+           PERFORM UNTIL WS-LOG-ARG = SPACES
+               MOVE SPACES TO WS-LOG-ARG
+               ACCEPT WS-LOG-ARG FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-LOG-ARG
+               END-ACCEPT
+               EVALUATE WS-LOG-ARG
+                   WHEN SPACES
+                       CONTINUE
+                   WHEN "-h"
+                   WHEN "--help"
+                       PERFORM PAAS-LOGS-HELP
+                       MOVE 0 TO RETURN-CODE
+                       STOP RUN
+                   WHEN "--all"
+                       MOVE "all" TO WS-LOG-SRC
+                   WHEN "--api"
+                       MOVE "api" TO WS-LOG-SRC
+                   WHEN "--portal"
+                       MOVE "portal" TO WS-LOG-SRC
+                   WHEN "--source"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-SRC
+                       END-IF
+                   WHEN "--pool"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE SPACES TO WS-LOG-SRC
+                           STRING "pool/" FUNCTION TRIM(WS-LOG-VAL)
+                               DELIMITED BY SIZE INTO WS-LOG-SRC
+                           END-STRING
+                       END-IF
+                   WHEN "--lines"
+                   WHEN "-n"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-LINES
+                       END-IF
+                   WHEN "--since"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-SINCE
+                           MOVE "1" TO WS-LOG-SINCE-SET
+                       END-IF
+                   WHEN "--grep"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-GREP
+                       END-IF
+                   WHEN "--level"
+                   WHEN "-l"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-LEVEL
+                       END-IF
+                   WHEN "--cursor-file"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-LOG-CURSOR
+                       END-IF
+                   WHEN "-p"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-PUBLIC-KEY
+                       END-IF
+                   WHEN "-k"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE WS-LOG-VAL TO WS-SECRET-KEY
+                       END-IF
+                   WHEN "--account"
+                       PERFORM PAAS-NEXT-VAL
+                       IF WS-LOG-HAS = "Y"
+                           MOVE FUNCTION NUMVAL(WS-LOG-VAL)
+                               TO WS-ACCOUNT-INDEX
+                       END-IF
+                   WHEN "--json"
+                       MOVE "1" TO WS-LOG-JSON
+                   WHEN "-f"
+                   WHEN "--follow"
+                       MOVE "1" TO WS-LOG-FOLLOW
+                   WHEN OTHER
+      *> Bare positional source (paas logs api); unknown flags ignored
+                       IF WS-LOG-ARG(1:1) NOT = "-"
+                           MOVE WS-LOG-ARG TO WS-LOG-SRC
+                       END-IF
+               END-EVALUATE
+           END-PERFORM.
+
+      *> -p and -k together skip resolution; otherwise our usual chain
+           IF WS-PUBLIC-KEY = SPACES OR WS-SECRET-KEY = SPACES
+               MOVE SPACES TO WS-PUBLIC-KEY WS-SECRET-KEY
+           END-IF.
+           PERFORM GET-CREDENTIALS.
+
+           DISPLAY "UN_LSRC" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-SRC UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LLINES" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-LINES UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LSINCE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-SINCE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LSINCE_SET" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-SINCE-SET UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LGREP" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-GREP UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LLEVEL" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-LEVEL UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LJSON" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-JSON UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LFOLLOW" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-FOLLOW UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LCURSOR" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LOG-CURSOR UPON ENVIRONMENT-VALUE.
+
+      *> Cursor: $HOME/.unsandbox/paas_log_cursor (shared by every SDK) or
+      *> --cursor-file, unix seconds + newline, written atomically 0600
+      *> (temp file in our dir + rename, symlinks refused) after a batch
+      *> fetch and when a follow stream is stopped with Ctrl+C.
+           MOVE SPACES TO WS-ROT-CMD.
+           STRING
+               "PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; "
+               "while [ ""${PB%/}"" != ""$PB"" ]; do PB=${PB%/}; done"
+               X"0A"
+               "S=${UN_LSRC:-all}; case ""$S"" in all|api|portal) ;; "
+               "pool/*) N=${S#pool/}"
+               X"0A"
+               "  case ""$N"" in ''|.|..|*[!A-Za-z0-9._-]*) echo ""Error: "
+               "Invalid log source: $S"" >&2; exit 1;; esac;;"
+               X"0A"
+               "  *) echo ""Error: Invalid log source: $S"" >&2; exit 1;; "
+               "esac"
+               X"0A"
+               "L=$(printf %s ""${UN_LLINES:-100}"" | sed -n "
+               "'s/^[[:space:]]*\(-\{0,1\}[0-9]\{1,9\}\).*/\1/p')"
+               X"0A"
+               "[ -n ""$L"" ] || L=0; [ ""$L"" -lt 1 ] && L=1; [ ""$L"" -gt "
+               "10000 ] && L=10000"
+               X"0A"
+               "CF=${UN_LCURSOR:-$HOME/.unsandbox/paas_log_cursor}; "
+               "CD=$(dirname ""$CF"")"
+               X"0A"
+               "wcur() { if [ -z ""$UN_LCURSOR"" ]; then mkdir -p ""$CD"" "
+               "&& chmod 700 ""$CD"" || return 0"
+               X"0A"
+               "  else mkdir -p ""$CD"" || return 0; fi"
+               X"0A"
+               "  [ ! -L ""$CF"" ] || return 0; T=$(mktemp "
+               """$CD/.paas_log_cursor.XXXXXX"") || return 0"
+               X"0A"
+               "  chmod 600 ""$T"" && date +%s > ""$T"" && mv -f ""$T"" ""$CF"" "
+               "|| rm -f ""$T""; } 2>/dev/null"
+               X"0A"
+               "if [ ""$UN_LSINCE_SET"" = 1 ]; then SN=$UN_LSINCE; else "
+               "SN=5m; C0=$(head -n 1 ""$CF"" 2>/dev/null)"
+               X"0A"
+               "  case ""$C0"" in ''|*[!0-9]*) ;; *) if [ ""$C0"" -gt 0 ] "
+               "2>/dev/null; then"
+               X"0A"
+               "    A=$(( $(date +%s) - C0 )); [ ""$A"" -lt 5 ] && A=5; "
+               "SN=""${A}s""; fi;; esac; fi"
+               X"0A"
+               "q() { [ -n ""$2"" ] || return 0; V=$(jq -rn --arg v ""$2"" "
+               "'$v|@uri') || exit 1; Q=""${Q:+$Q&}$1=$V""; }"
+               X"0A"
+               "sig() { printf %s ""$1:GET:$2:"" | sh -c ""$UNSB_HMAC""; }"
+               X"0A"
+               "W=$(mktemp -d) || exit 1; trap 'rm -rf ""$W""' EXIT; "
+               "HF=""$W/h""; BF=""$W/b"""
+               X"0A"
+               "cred() { sh -c ""$UNSB_PAYERR"" _ ""$1"" ""$HF"" < ""$BF"" && "
+               "return 0"
+               X"0A"
+               "  [ ""$1"" = 429 ] || echo ""  Visit $PB/buy-credit"" >&2; "
+               "exit 1; }"
+               X"0A"
+               "E() { jq -r '.error // .message // empty' ""$BF"" "
+               "2>/dev/null; }"
+               X"0A"
+               "F='if type == ""object"" then (if .source != null then "
+               "((.source|tostring) as $s | $s + ("" "" * ([12 - "
+               "($s|length), 0] | max)) + "" "") else """" end) + ((.line "
+               "// """")|tostring) elif type == ""string"" then . else "
+               "tostring end'"
+               X"0A"
+               "if [ ""$UN_LFOLLOW"" != 1 ]; then P=""/logs/$S""; Q="
+               X"0A"
+               "  q lines ""$L""; q since ""$SN""; q grep ""$UN_LGREP""; q "
+               "level ""$UN_LLEVEL"""
+               X"0A"
+               "  TS=$(date +%s); SG=$(sig ""$TS"" ""$P"")"
+               X"0A"
+               "  C=$(curl -s --connect-timeout 30 --max-time 120 -D "
+               """$HF"" -o ""$BF"" -w '%{http_code}' \"
+               X"0A"
+               "    -H ""Authorization: Bearer $UN_PK"" -H ""X-Timestamp: "
+               "$TS"" -H ""X-Signature: $SG"" \"
+               X"0A"
+               "    ""$PB$P${Q:+?$Q}"") || { echo ""Error: Network error "
+               "fetching logs (curl exit $?)"" >&2; exit 1; }"
+               X"0A"
+               "  if [ ""$C"" != 200 ]; then case ""$C"" in 402|403|429) "
+               "cred ""$C"";; esac; R=$(E)"
+               X"0A"
+               "    case ""$C"" in 401) echo ""Error: HTTP 401 — "
+               "authentication failed${R:+ ($R)}"" >&2;;"
+               X"0A"
+               "      403) echo ""Error: HTTP 403 — forbidden (log "
+               "access not enabled for this key)"" >&2;;"
+               X"0A"
+               "      *) echo ""Error: HTTP $C${R:+ — $R}"" >&2;; esac; "
+               "exit 1; fi"
+               X"0A"
+               "  wcur; if [ ""$UN_LJSON"" = 1 ]; then cat ""$BF""; echo; "
+               "exit 0; fi"
+               X"0A"
+               "  jq -e '.lines | type == ""array""' ""$BF"" >/dev/null "
+               "2>&1 || { echo ""Error: Invalid response format"" >&2; "
+               "exit 1; }"
+               X"0A"
+               "  jq -r "".lines[] | $F"" ""$BF""; exit; fi"
+               X"0A"
+               "P=""/logs/$S/stream""; DL=2; LR=0; LID=; CR=$(printf '\r')"
+               X"0A"
+               "echo ""Streaming $S logs... (Ctrl+C to stop)"" >&2"
+               X"0A"
+               "trap 'wcur; echo >&2; echo ""Stream stopped."" >&2; exit "
+               "0' INT"
+               X"0A"
+               "while :; do Q=; q grep ""$UN_LGREP""; q level ""$UN_LLEVEL"""
+               X"0A"
+               "  if [ ""$LR"" -gt 0 ]; then G=$(( $(date +%s) - LR + 5 "
+               ")); [ ""$G"" -lt 10 ] && G=10; q since ""${G}s""; fi"
+               X"0A"
+               "  q since_id ""$LID""; set --; [ -z ""$LID"" ] || set -- -H "
+               """Last-Event-ID: $LID"""
+               X"0A"
+               "  : > ""$HF""; : > ""$BF""; rm -f ""$W/t""; ST=$(date +%s); "
+               "SG=$(sig ""$ST"" ""$P"")"
+               X"0A"
+               "  curl -s -N --connect-timeout 30 -y 120 -Y 1 -D ""$HF"" "
+               "-H ""Accept: text/event-stream"" \"
+               X"0A"
+               "    -H ""Authorization: Bearer $UN_PK"" -H ""X-Timestamp: "
+               "$ST"" -H ""X-Signature: $SG"" ""$@"" \"
+               X"0A"
+               "    ""$PB$P${Q:+?$Q}"" 2>/dev/null | while IFS= read -r "
+               "LN || [ -n ""$LN"" ]; do LN=${LN%""$CR""}"
+               X"0A"
+               "    case ""$LN"" in 'id:'*) V=${LN#id:}; printf %s ""${V# "
+               "}"" > ""$W/i"";;"
+               X"0A"
+               "      'data:'*) D=${LN#data:}; D=${D# }; [ ""$D"" = "
+               ":keepalive ] && continue; date +%s > ""$W/t"""
+               X"0A"
+               "        printf %s ""$D"" | jq -r ""if type == \""object\"" "
+               "and has(\""line\"") then $F elif type == \""object\"" then "
+               "empty else error end"" 2>/dev/null || printf '%s\n' "
+               """$D"";;"
+               X"0A"
+               "      ''|:*|'event:'*|'retry:'*) ;; *) printf '%s\n' "
+               """$LN"" >> ""$BF"";; esac; done"
+               X"0A"
+               "  [ -s ""$W/t"" ] && LR=$(cat ""$W/t""); [ -s ""$W/i"" ] && "
+               "LID=$(cat ""$W/i"")"
+               X"0A"
+               "  C=$(tr -d '\r' < ""$HF"" | sed -n 's/^HTTP\/[0-9.]* "
+               "\([0-9][0-9]*\).*/\1/p' | tail -n 1)"
+               X"0A"
+               "  case ""${C:-000}"" in 401|403) cred ""$C""; echo ""Error: "
+               "HTTP $C (auth failed)"" >&2; exit 1;;"
+               X"0A"
+               "    402) cred ""$C""; exit 1;; 429) ;; 4??) R=$(E); echo "
+               """Error: HTTP $C${R:+ — $R}"" >&2; exit 1;; esac"
+               X"0A"
+               "  [ ""$(( $(date +%s) - ST ))"" -gt 30 ] && DL=2"
+               X"0A"
+               "  sleep ""$DL""; DL=$(( DL * 2 )); [ ""$DL"" -gt 30 ] && "
+               "DL=30"
+               X"0A"
+               "done"
+               X"0A"
+               DELIMITED BY SIZE INTO WS-ROT-CMD
+           END-STRING.
+           CALL "SYSTEM" USING WS-ROT-CMD
+               RETURNING WS-EXIT-CODE.
+      *> SYSTEM hands back the raw wait status (exit code * 256)
+           IF WS-EXIT-CODE > 255
+               DIVIDE WS-EXIT-CODE BY 256 GIVING WS-EXIT-CODE
+           END-IF.
+           MOVE WS-EXIT-CODE TO RETURN-CODE.
+
+       PAAS-NEXT-VAL.
+      *> Next argument as an option value; WS-LOG-HAS = "N" past our end
+           MOVE SPACES TO WS-LOG-VAL.
+           MOVE "Y" TO WS-LOG-HAS.
+           ACCEPT WS-LOG-VAL FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE "N" TO WS-LOG-HAS
+           END-ACCEPT.
+
+       PAAS-LOGS-HELP.
+           DISPLAY "Usage: un.cob paas logs [options]" UPON SYSERR.
+           DISPLAY " " UPON SYSERR.
+           DISPLAY "Fetch or stream PaaS production logs." UPON SYSERR.
+           DISPLAY " " UPON SYSERR.
+           DISPLAY "Sources:" UPON SYSERR.
+           DISPLAY "  --all              All sources (default)" UPON SYSERR.
+           DISPLAY "  --api              API server logs" UPON SYSERR.
+           DISPLAY "  --portal           Portal server logs" UPON SYSERR.
+           DISPLAY "  --pool NODE        Pool node logs (e.g., cammy, ai)"
+               UPON SYSERR.
+           DISPLAY "  --source SOURCE    Source string (api, portal, "
+               "pool/cammy, all)" UPON SYSERR.
+           DISPLAY " " UPON SYSERR.
+           DISPLAY "Options:" UPON SYSERR.
+           DISPLAY "  --lines N, -n N    Number of lines (default: 100, "
+               "max: 10000)" UPON SYSERR.
+           DISPLAY "  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, "
+               "1d (default: 5m)" UPON SYSERR.
+           DISPLAY "  --grep PATTERN     Filter log lines by pattern"
+               UPON SYSERR.
+           DISPLAY "  --level LVL, -l    Min log level: debug, info, "
+               "notice, warning, err, crit" UPON SYSERR.
+           DISPLAY "  --follow, -f       Follow logs in real-time "
+               "(Ctrl+C to stop)" UPON SYSERR.
+           DISPLAY "  --json             Output raw JSON response"
+               UPON SYSERR.
+           DISPLAY "  --cursor-file PATH Cursor file (default: "
+               "~/.unsandbox/paas_log_cursor)" UPON SYSERR.
+           DISPLAY "  -p KEY             Public key" UPON SYSERR.
+           DISPLAY "  -k KEY             Secret key" UPON SYSERR.
+           DISPLAY "  -h                 Show this help" UPON SYSERR.
+           DISPLAY " " UPON SYSERR.
+           DISPLAY "Requires a partner API key with log access enabled."
+               UPON SYSERR.
+
+       EXPORT-REQUEST-ENV.
+      *> Every user-supplied value (ids, names, file paths, env lines,
+      *> bootstrap, ports, ...) reaches our request scripts through the
+      *> environment and is referenced there double-quoted ("$UN_ID").
+      *> Nothing dynamic is spliced into script text, so quotes, $( ) or
+      *> ; inside an argument can never run as shell code.
+           DISPLAY "UN_ID" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-ID UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_TARGET" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-ENV-TARGET UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_FILE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-FILENAME UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_LANG" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-LANGUAGE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_FILES" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-INPUT-FILES UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_ENVS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-SVC-ENVS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_ENV_FILE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-SVC-ENV-FILE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_BOOTSTRAP" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-BOOTSTRAP UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_NAME" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-NAME UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_PORTS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-PORTS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_DOMAINS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-DOMAINS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_SVC_TYPE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-SERVICE-TYPE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_UOD" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-UNFREEZE-ON-DEMAND UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_UOD_ENABLED" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-UOD-ENABLED UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_SRC_TYPE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-SOURCE-TYPE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_VIS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-VISIBILITY UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_TYPE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-TYPE UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_SHELL" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-SHELL UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_OS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-TARGET-OS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_VCPU" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-VCPU UPON ENVIRONMENT-VALUE.
+
        RUN-SYSTEM-CMD.
       *> Run WS-CURL-CMD through /bin/sh and propagate its exit status.
       *> SYSTEM hands back the raw wait status (exit code * 256).
+           PERFORM EXPORT-REQUEST-ENV.
            CALL "SYSTEM" USING WS-CURL-CMD
                RETURNING WS-EXIT-CODE.
            IF WS-EXIT-CODE > 255

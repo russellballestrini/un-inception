@@ -55,14 +55,14 @@ Uses curl for HTTP (no external dependencies)
 import System.Environment (getArgs, getEnv, lookupEnv)
 import System.Exit (exitWith, ExitCode(..), exitFailure)
 import System.FilePath (takeExtension, takeFileName)
-import System.Process (readProcessWithExitCode)
-import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose)
+import System.Process (readProcessWithExitCode, createProcess, proc, CreateProcess(std_out), StdStream(CreatePipe), waitForProcess)
+import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose, Handle, hGetLine, hIsEOF, hSetEncoding, mkTextEncoding)
 import System.Directory (createDirectoryIfMissing, setPermissions, getPermissions, setOwnerExecutable, removeFile, getTemporaryDirectory)
 import Data.List (isPrefixOf, intercalate)
-import Data.Char (isDigit, ord, toLower)
+import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
-import Control.Exception (try, catch, Exception, throwIO, finally)
+import Control.Exception (try, catch, Exception, throwIO, finally, onException, SomeException, AsyncException(UserInterrupt))
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
@@ -70,7 +70,7 @@ import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Base64 as B64
 import Crypto.MAC.HMAC (HMAC, hmac, hmacGetDigest)
 import Crypto.Hash (SHA256(..), hashWith)
-import Numeric (showHex)
+import Numeric (showHex, readHex)
 import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Data.Time.Clock (diffUTCTime)
 import Data.Time.Format (formatTime, defaultTimeLocale)
@@ -181,7 +181,7 @@ escapeJSON = concatMap escape
     escape c = [c]
 
 -- Parse command line arguments
-data Command = Execute ExecuteOpts | Session SessionOpts | Service ServiceOpts | Key KeyOpts | Snapshot SnapshotOpts | Image ImageOpts | Languages LanguagesOpts | Help
+data Command = Execute ExecuteOpts | Session SessionOpts | Service ServiceOpts | Key KeyOpts | Snapshot SnapshotOpts | Image ImageOpts | Languages LanguagesOpts | Paas [String] | Help
 
 data LanguagesOpts = LanguagesOpts
   { langJson :: Bool
@@ -271,6 +271,7 @@ parseArgs ("key":rest) = Key <$> parseKey rest
 parseArgs ("snapshot":rest) = Snapshot <$> parseSnapshot rest
 parseArgs ("image":rest) = Image <$> parseImage rest
 parseArgs ("languages":rest) = Languages <$> parseLanguages rest
+parseArgs ("paas":rest) = return (Paas rest)
 parseArgs args = parseExecute args
 
 parseLanguages :: [String] -> IO LanguagesOpts
@@ -915,6 +916,164 @@ validateKeys = do
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/keys/validate") "{}"
   return stdout
 
+-- ============================================================================
+-- Platform logs (paas logs, partner keys). Logs live on our portal, not our
+-- API host: GET {portalBase}/logs/{all|api|portal|pool/NODE}[/stream]?query.
+-- HMAC signs our path only ("ts:GET:path:"), never our query string.
+-- ============================================================================
+
+-- | Minimal JSON value, enough to read our logs responses
+data LogJson = LJNull | LJBool Bool | LJNum String | LJStr String
+             | LJArr [LogJson] | LJObj [(String, LogJson)]
+
+-- | Parse a complete JSON document
+parseLogJson :: String -> Maybe LogJson
+parseLogJson input = case jValue (jWs input) of
+  Just (v, rest) | all (`elem` " \t\r\n") rest -> Just v
+  _ -> Nothing
+  where
+    jWs = dropWhile (`elem` " \t\r\n")
+    jValue ('"':r) = do
+      (str, r') <- jString r
+      return (LJStr str, r')
+    jValue ('{':r) = jObject (jWs r) []
+    jValue ('[':r) = jArray (jWs r) []
+    jValue r
+      | "true" `isPrefixOf` r = Just (LJBool True, drop 4 r)
+      | "false" `isPrefixOf` r = Just (LJBool False, drop 5 r)
+      | "null" `isPrefixOf` r = Just (LJNull, drop 4 r)
+      | otherwise = case span (`elem` "0123456789+-.eE") r of
+          ([], _) -> Nothing
+          (num, r') -> Just (LJNum num, r')
+    jObject ('}':r) [] = Just (LJObj [], r)
+    jObject ('"':r) acc = do
+      (k, r1) <- jString r
+      r2 <- case jWs r1 of
+        (':':r') -> Just (jWs r')
+        _ -> Nothing
+      (v, r3) <- jValue r2
+      case jWs r3 of
+        (',':r') -> jObject (jWs r') ((k, v) : acc)
+        ('}':r') -> Just (LJObj (reverse ((k, v) : acc)), r')
+        _ -> Nothing
+    jObject _ _ = Nothing
+    jArray (']':r) [] = Just (LJArr [], r)
+    jArray r acc = do
+      (v, r1) <- jValue r
+      case jWs r1 of
+        (',':r') -> jArray (jWs r') (v : acc)
+        (']':r') -> Just (LJArr (reverse (v : acc)), r')
+        _ -> Nothing
+    jString = go []
+    go acc ('"':r) = Just (reverse acc, r)
+    go acc ('\\':c:r) = case c of
+      '"' -> go ('"' : acc) r
+      '\\' -> go ('\\' : acc) r
+      '/' -> go ('/' : acc) r
+      'b' -> go ('\b' : acc) r
+      'f' -> go ('\f' : acc) r
+      'n' -> go ('\n' : acc) r
+      'r' -> go ('\r' : acc) r
+      't' -> go ('\t' : acc) r
+      'u' -> do
+        (cp, r1) <- hex4 r
+        if cp >= 0xD800 && cp <= 0xDBFF
+          then case r1 of
+            ('\\':'u':r2) -> do
+              (lo, r3) <- hex4 r2
+              if lo >= 0xDC00 && lo <= 0xDFFF
+                then go (chr (0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)) : acc) r3
+                else go ('\xFFFD' : acc) r3
+            _ -> go ('\xFFFD' : acc) r1
+          else if cp >= 0xDC00 && cp <= 0xDFFF
+            then go ('\xFFFD' : acc) r1
+            else go (chr cp : acc) r1
+      _ -> Nothing
+    go acc (c:r) = go (c : acc) r
+    go _ [] = Nothing
+    hex4 :: String -> Maybe (Int, String)
+    hex4 r =
+      let (h, r') = splitAt 4 r
+      in if length h == 4 && all isHexDigit h
+           then case readHex h of
+             [(n, "")] -> Just (n, r')
+             _ -> Nothing
+           else Nothing
+
+-- | Pool node names: [A-Za-z0-9._-]+, never "." or ".."
+validPoolNode :: String -> Bool
+validPoolNode node = not (null node) && node /= "." && node /= ".." && all ok node
+  where
+    ok c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+           || c `elem` "._-"
+
+-- | Logs path for a source (all, api, portal, pool/NODE; "" means all),
+-- with "/stream" for SSE. Left "Invalid log source: X" for anything else.
+logsPath :: Bool -> String -> Either String String
+logsPath stream source =
+  let src = if null source then "all" else source
+      ok = src `elem` ["all", "api", "portal"]
+           || ("pool/" `isPrefixOf` src && validPoolNode (drop 5 src))
+  in if ok
+       then Right ("/logs/" ++ src ++ (if stream then "/stream" else ""))
+       else Left ("Invalid log source: " ++ source)
+
+-- | Percent-encode a query value as UTF-8 (RFC 3986 unreserved kept)
+logsUrlEncode :: String -> String
+logsUrlEncode = concatMap enc . BS.unpack . utf8Bytes
+  where
+    enc w =
+      let n = fromIntegral w :: Int
+          c = chr n
+      in if unreserved c then [c] else ['%', hexDigit (n `div` 16), hexDigit (n `mod` 16)]
+    unreserved c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                   || c `elem` "-_.~"
+    hexDigit d = "0123456789ABCDEF" !! d
+
+-- | "?k=v&..." from (key, value) pairs; Nothing / "" values are dropped
+logsQuery :: [(String, Maybe String)] -> String
+logsQuery params =
+  case [ k ++ "=" ++ logsUrlEncode v | (k, Just v) <- params, not (null v) ] of
+    [] -> ""
+    parts -> "?" ++ intercalate "&" parts
+
+-- | Signed GET to our portal (batch logs) through curlRun: 30s connect
+-- timeout, 120s total, no redirects; throws ApiError on 402 / credit-403 /
+-- 429. Returns (HTTP status, body); status 0 on a network failure.
+portalLogsGet :: String -> Maybe String -> String -> String -> IO (Int, String)
+portalLogsGet publicKey mSecret path query = do
+  authHeaders <- buildAuthHeaders publicKey mSecret "GET" path ""
+  (_, status, body, _) <- curlRun (["--url", portalBase ++ path ++ query] ++ authHeaders)
+  return (status, body)
+
+-- | Fetch batch platform logs with our resolved credentials.
+-- logsFetch source lines since grep level: source is "all", "api", "portal"
+-- or "pool/NODE"; lines is clamped to 1..10000; since is "5m"-style or an
+-- ISO timestamp. Right raw JSON body ({"source","lines":[...]} or, for
+-- "all", lines of {"source","line"}); Left on a bad source or non-200.
+-- Throws ApiError on 402 / credit-403 / 429.
+logsFetch :: String -> Int -> String -> Maybe String -> Maybe String -> IO (Either String String)
+logsFetch source n since grep level = do
+  (publicKey, mSecret) <- getApiKeys
+  logsFetchWith publicKey mSecret source n since grep level
+
+-- | logsFetch with explicit credentials (public key, secret key)
+logsFetchWith :: String -> Maybe String -> String -> Int -> String -> Maybe String -> Maybe String
+              -> IO (Either String String)
+logsFetchWith publicKey mSecret source n since grep level =
+  case logsPath False source of
+    Left err -> return (Left err)
+    Right path -> do
+      (status, body) <- portalLogsGet publicKey mSecret path query
+      return $ if status == 200
+        then Right body
+        else Left ("HTTP " ++ show status ++ ": " ++ body)
+  where
+    query = logsQuery [ ("lines", Just (show (max 1 (min 10000 n))))
+                      , ("since", Just since)
+                      , ("grep", grep)
+                      , ("level", level) ]
+
 -- Helper for threadDelay (microseconds)
 threadDelay :: Int -> IO ()
 threadDelay us = do
@@ -945,7 +1104,7 @@ stripOsArg ["--os"] = osMissing
 stripOsArg ("--os":v:rest) = setOs v >> stripOsArg rest
 stripOsArg (arg:rest)
   | "--os=" `isPrefixOf` arg = setOs (drop 5 arg) >> stripOsArg rest
-  | arg `elem` ["session", "service", "key", "snapshot", "image", "languages"] = return (arg : rest)
+  | arg `elem` ["session", "service", "key", "snapshot", "image", "languages", "paas"] = return (arg : rest)
   | otherwise = do
       rest' <- stripOsArg rest
       return (arg : rest')
@@ -983,6 +1142,7 @@ runMain = do
     Snapshot opts -> snapshotCommand opts
     Image opts -> imageCommand opts
     Languages opts -> languagesCommand opts
+    Paas pargs -> paasCommand pargs
     Help -> printHelp
 
 printHelp :: IO ()
@@ -996,6 +1156,7 @@ printHelp = do
   putStrLn "  un.hs image [options]                  Manage images"
   putStrLn "  un.hs languages [--json]               List available languages"
   putStrLn "  un.hs key [options]                    Validate API key, buy credit"
+  putStrLn "  un.hs paas logs [options]              Fetch or stream platform logs (partner keys; see paas logs -h)"
   putStrLn ""
   putStrLn "Global options:"
   putStrLn "  --account N     Use accounts.csv row N (bypasses env vars)"
@@ -2144,10 +2305,17 @@ buyCreditKey _ = do
   let buyCreditUrl = portalBase ++ "/buy-credit?key=" ++ publicKey
   putStrLn "Opening buy credit page in browser..."
   putStrLn $ "If browser doesn't open, visit: " ++ buyCreditUrl
-  _ <- readProcessWithExitCode "sh"
-    ["-c", "xdg-open '" ++ buyCreditUrl ++ "' 2>/dev/null || sensible-browser '" ++ buyCreditUrl ++ "' 2>/dev/null || true"]
-    ""
-  return ()
+  -- No shell: our url (it carries a public key) travels as one argv entry.
+  -- A missing opener (IOError) or a non-zero exit falls through to our next.
+  let tryOpen browser = do
+        r <- try (readProcessWithExitCode browser [buyCreditUrl] "") :: IO (Either IOError (ExitCode, String, String))
+        return $ case r of
+          Right (ExitSuccess, _, _) -> True
+          _ -> False
+  opened <- tryOpen "xdg-open"
+  unless opened $ do
+    _ <- tryOpen "sensible-browser"
+    return ()
 
 -- ============================================================================
 -- un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
@@ -2184,13 +2352,25 @@ splitOnChar c str = case break (== c) str of
   (a, []) -> [a]
   (a, _:rest) -> a : splitOnChar c rest
 
--- | Write a file created 0600 (umask 077 while creating, chmod after)
+-- | Write a file 0600, atomically: refuse a symlinked target, write a fresh
+-- O_EXCL temp (openTempFile creates it 0600) in our same directory, then
+-- rename it over path. Our temp is removed on any failure.
 writePrivateFile :: FilePath -> String -> IO ()
 writePrivateFile path content = do
-  old <- System.Posix.Files.setFileCreationMask 0o077
-  writeFile path content
-  _ <- System.Posix.Files.setFileCreationMask old
-  System.Posix.Files.setFileMode path 0o600
+  st <- try (System.Posix.Files.getSymbolicLinkStatus path) :: IO (Either IOError System.Posix.Files.FileStatus)
+  case st of
+    Right fs | System.Posix.Files.isSymbolicLink fs ->
+      ioError (userError (path ++ ": refusing to write through a symlink"))
+    _ -> return ()
+  (tmp, h) <- openTempFile (takeDirectory path) ("." ++ takeFileName path ++ ".tmp")
+  (do System.Posix.Files.setFileMode tmp 0o600
+      BS.hPut h (utf8Bytes content)
+      hClose h
+      System.Posix.Files.rename tmp path)
+    `onException` (do
+      hClose h
+      _ <- try (removeFile tmp) :: IO (Either IOError ())
+      return ())
 
 -- | Replace the secret on the line whose first field equals publicKey. Every
 -- other line, field, comment and the order stay as they are. Temp file + rename.
@@ -2209,10 +2389,8 @@ rewriteAccountsCsv path publicKey newSecret = do
   if not changed
     then return False
     else do
-      pid <- System.Posix.Process.getProcessID
-      let tmp = takeDirectory path </> ("." ++ takeFileName path ++ "." ++ show pid ++ ".tmp")
-      writePrivateFile tmp (intercalate "\n" (reverse revLines))
-      System.Posix.Files.rename tmp path
+      -- writePrivateFile: 0600 temp in our same directory + rename
+      writePrivateFile path (intercalate "\n" (reverse revLines))
       return True
 
 -- | Escape a value for a curl config file string
@@ -2340,3 +2518,294 @@ rotateKeyCommand mOtp = do
         _ -> do
           putStrLn $ "New secret (shown once, store it now): " ++ newSecret
           putStrLn "Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret."
+
+-- ============================================================================
+-- un paas logs: fetch or stream platform logs (partner keys)
+-- ============================================================================
+
+paasLogsHelp :: String
+paasLogsHelp = unlines
+  [ "Usage: un.hs paas logs [options]"
+  , ""
+  , "Fetch or stream PaaS production logs."
+  , ""
+  , "Sources:"
+  , "  --all              All sources (default)"
+  , "  --api              API server logs"
+  , "  --portal           Portal server logs"
+  , "  --pool NODE        Pool node logs (e.g., cammy, ai)"
+  , "  --source SOURCE    Source string (api, portal, pool/cammy, all)"
+  , ""
+  , "Options:"
+  , "  --lines N, -n N    Number of lines (default: 100, max: 10000)"
+  , "  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)"
+  , "  --grep PATTERN     Filter log lines by pattern"
+  , "  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit"
+  , "  --follow, -f       Follow logs in real-time (Ctrl+C to stop)"
+  , "  --json             Output raw JSON response"
+  , "  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)"
+  , "  -p KEY             Public key"
+  , "  -k KEY             Secret key"
+  , "  -h                 Show this help"
+  , ""
+  , "Requires a partner API key with log access enabled."
+  ]
+
+data PaasLogsOpts = PaasLogsOpts
+  { plSource :: String
+  , plLines :: Int
+  , plSince :: Maybe String
+  , plGrep :: Maybe String
+  , plLevel :: Maybe String
+  , plJson :: Bool
+  , plFollow :: Bool
+  , plCursor :: Maybe FilePath
+  , plPublicKey :: Maybe String
+  , plSecretKey :: Maybe String
+  , plHelp :: Bool
+  }
+
+defaultPaasLogsOpts :: PaasLogsOpts
+defaultPaasLogsOpts = PaasLogsOpts "all" 100 Nothing Nothing Nothing False False Nothing Nothing Nothing False
+
+parsePaasLogs :: [String] -> PaasLogsOpts -> PaasLogsOpts
+parsePaasLogs [] o = o
+parsePaasLogs (a:_) o
+  | a `elem` ["-h", "--help"] = o { plHelp = True }
+parsePaasLogs ("-p":v:rest) o = parsePaasLogs rest o { plPublicKey = Just v }
+parsePaasLogs ("-k":v:rest) o = parsePaasLogs rest o { plSecretKey = Just v }
+parsePaasLogs ("--source":v:rest) o = parsePaasLogs rest o { plSource = v }
+parsePaasLogs ("--all":rest) o = parsePaasLogs rest o { plSource = "all" }
+parsePaasLogs ("--api":rest) o = parsePaasLogs rest o { plSource = "api" }
+parsePaasLogs ("--portal":rest) o = parsePaasLogs rest o { plSource = "portal" }
+parsePaasLogs ("--pool":v:rest) o = parsePaasLogs rest o { plSource = "pool/" ++ v }
+parsePaasLogs (a:v:rest) o
+  | a `elem` ["--lines", "-n"] = parsePaasLogs rest o { plLines = clampLines v }
+  | a `elem` ["--level", "-l"] = parsePaasLogs rest o { plLevel = Just v }
+  where
+    clampLines s = case reads s :: [(Integer, String)] of
+      [(n, rest')] | all (`elem` " \t") rest' -> fromIntegral (max 1 (min 10000 n))
+      _ -> 1
+parsePaasLogs ("--since":v:rest) o = parsePaasLogs rest o { plSince = Just v }
+parsePaasLogs ("--grep":v:rest) o = parsePaasLogs rest o { plGrep = Just v }
+parsePaasLogs ("--cursor-file":v:rest) o = parsePaasLogs rest o { plCursor = Just v }
+parsePaasLogs ("--json":rest) o = parsePaasLogs rest o { plJson = True }
+parsePaasLogs (a:rest) o
+  | a `elem` ["-f", "--follow"] = parsePaasLogs rest o { plFollow = True }
+  | not (null a) && head a /= '-' = parsePaasLogs rest o { plSource = a }
+  | otherwise = parsePaasLogs rest o
+
+-- | Shared with every other SDK: ~/.unsandbox/paas_log_cursor
+defaultLogCursorPath :: IO FilePath
+defaultLogCursorPath = do
+  home <- maybe "." id <$> lookupEnv "HOME"
+  return (home ++ "/.unsandbox/paas_log_cursor")
+
+-- | "<seconds>s" since our last successful fetch (at least 5s), or Nothing
+readLogCursor :: FilePath -> IO (Maybe String)
+readLogCursor path = do
+  r <- try (BSC.unpack <$> BS.readFile path) :: IO (Either IOError String)
+  now <- getPOSIXTime
+  let nowS = floor now :: Integer
+  return $ case r of
+    Right content -> case reads content :: [(Integer, String)] of
+      [(ts, rest)] | ts > 0 && all (`elem` " \t\r\n") rest -> Just (show (max 5 (nowS - ts)) ++ "s")
+      _ -> Nothing
+    Left _ -> Nothing
+
+-- | Best effort: unix seconds + "\n", 0600, atomic, never through a symlink
+writeLogCursor :: FilePath -> IO ()
+writeLogCursor path = do
+  _ <- try (do
+      let dir = takeDirectory path
+      createDirectoryIfMissing True dir
+      defPath <- defaultLogCursorPath
+      when (dir == takeDirectory defPath) $ System.Posix.Files.setFileMode dir 0o700
+      now <- getPOSIXTime
+      writePrivateFile path (show (floor now :: Integer) ++ "\n")) :: IO (Either SomeException ())
+  return ()
+
+logScalar :: LogJson -> String
+logScalar (LJStr s) = s
+logScalar (LJNum n) = n
+logScalar (LJBool b) = if b then "true" else "false"
+logScalar _ = ""
+
+-- | One log entry: strings as-is, {source,line} as "%-12s %s", {line} as line
+printLogEntry :: LogJson -> IO ()
+printLogEntry (LJObj fields) =
+  case lookup "source" fields of
+    Just (LJStr src) -> putStrLn (src ++ replicate (12 - length src) ' ' ++ " " ++ line)
+    _ -> putStrLn line
+  where
+    line = maybe "" logScalar (lookup "line" fields)
+printLogEntry LJNull = putStrLn "null"
+printLogEntry v = putStrLn (logScalar v)
+
+-- | stderr lines for a 402 / credit-403 / 429 ApiError
+paasLimitLines :: ApiError -> [String]
+paasLimitLines e
+  | apiErrorStatus e == 429 =
+      "Error: rate limited, retry later"
+      : maybe [] (\n -> ["Retry after " ++ show n ++ "s"]) (apiErrorRetryAfter e)
+  | otherwise =
+      [ "Error: HTTP " ++ show (apiErrorStatus e) ++ " payment required: " ++ apiErrorMessage e
+      , maybe ("Visit " ++ portalBase ++ "/buy-credit to add credit") ("Top up credit: " ++) (apiErrorUrl e)
+      ]
+
+-- | stderr lines for a non-200 logs response
+paasErrorLines :: Int -> String -> String -> IO [String]
+paasErrorLines status body headers = do
+  r <- try (checkHttpLimits status body headers) :: IO (Either ApiError ())
+  return $ case r of
+    Left e -> paasLimitLines e
+    Right () -> case status of
+      0 -> ["Error: Network error fetching logs"]
+      401 -> ["Error: HTTP 401 (auth failed)"]
+      403 -> ["Error: HTTP 403 forbidden (log access not enabled for this key)"]
+      _ -> case detail of
+        Just d -> ["Error: HTTP " ++ show status ++ " \x2014 " ++ d]
+        Nothing -> ["Error: HTTP " ++ show status]
+  where
+    detail = case [ v | k <- ["message", "error"], Just v <- [extractJsonString body k]
+                      , any (`notElem` " \t\r\n") v ] of
+      (v:_) -> Just v
+      [] -> Nothing
+
+paasCommand :: [String] -> IO ()
+paasCommand ("logs":rest) = paasLogsCommand rest
+paasCommand [] = do
+  hPutStrLn stderr "Usage: un.hs paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs"
+  exitWith (ExitFailure 1)
+paasCommand (cmd:_) = do
+  hPutStrLn stderr $ "Error: Unknown paas command '" ++ cmd ++ "'"
+  exitWith (ExitFailure 1)
+
+paasLogsCommand :: [String] -> IO ()
+paasLogsCommand args = do
+  let o = parsePaasLogs args defaultPaasLogsOpts
+  when (plHelp o) $ do
+    hPutStr stderr paasLogsHelp
+    exitWith ExitSuccess
+  -- Validate our source before touching credentials or our network
+  path <- case logsPath (plFollow o) (plSource o) of
+    Right p -> return p
+    Left err -> do
+      hPutStrLn stderr ("Error: " ++ err)
+      exitWith (ExitFailure 1)
+  (publicKey, mSecret) <- case (plPublicKey o, plSecretKey o) of
+    (Just pk, Just sk) -> return (pk, Just sk)
+    _ -> getApiKeys
+  cursor <- maybe defaultLogCursorPath return (plCursor o)
+  if plFollow o
+    then paasLogsFollow publicKey mSecret cursor (plSource o) path (plGrep o) (plLevel o)
+    else do
+      since <- case plSince o of
+        Just s -> return s
+        Nothing -> maybe "5m" id <$> readLogCursor cursor
+      let query = logsQuery [ ("lines", Just (show (plLines o)))
+                            , ("since", Just since)
+                            , ("grep", plGrep o)
+                            , ("level", plLevel o) ]
+      r <- try (portalLogsGet publicKey mSecret path query) :: IO (Either ApiError (Int, String))
+      (status, body) <- case r of
+        Left e -> do
+          mapM_ (hPutStrLn stderr) (paasLimitLines e)
+          exitWith (ExitFailure 1)
+        Right sb -> return sb
+      when (status /= 200) $ do
+        errLines <- paasErrorLines status body ""
+        mapM_ (hPutStrLn stderr) errLines
+        exitWith (ExitFailure 1)
+      writeLogCursor cursor
+      if plJson o
+        then putStrLn body
+        else case parseLogJson body of
+          Just (LJObj fields) | Just (LJArr entries) <- lookup "lines" fields ->
+            mapM_ printLogEntry entries
+          _ -> do
+            hPutStrLn stderr "Error: Invalid response format"
+            exitWith (ExitFailure 1)
+
+-- | Marker line our curl -w writes after an SSE response body
+sseMarker :: String
+sseMarker = "UNSB_HTTP_STATUS:"
+
+-- | Read one SSE connection to EOF, printing data events as they arrive.
+-- Returns (HTTP status, non-event body text, last receive time, last SSE id).
+sseReadLoop :: Handle -> Int -> String -> Integer -> Maybe String -> IO (Int, String, Integer, Maybe String)
+sseReadLoop h status body recv lid = do
+  eof <- hIsEOF h
+  if eof
+    then return (status, body, recv, lid)
+    else do
+      raw <- hGetLine h
+      handleLine (if not (null raw) && last raw == '\r' then init raw else raw)
+  where
+    next = sseReadLoop h
+    handleLine line
+      | sseMarker `isPrefixOf` line =
+          next (parseStatus (drop (length sseMarker) line)) body recv lid
+      | "id:" `isPrefixOf` line =
+          next status body recv (Just (trimWs (drop 3 line)))
+      | "data: " `isPrefixOf` line = do
+          let payload = drop 6 line
+          if payload == ":keepalive"
+            then next status body recv lid
+            else do
+              case parseLogJson payload of
+                Just obj@(LJObj fields) -> case lookup "line" fields of
+                  Just _ -> printLogEntry obj
+                  Nothing -> return ()
+                _ -> putStrLn payload
+              hFlush stdout
+              t <- getPOSIXTime
+              next status body (floor t) lid
+      | length body < 65536 = next status (body ++ line ++ "\n") recv lid
+      | otherwise = next status body recv lid
+    parseStatus s = case filter isDigit s of
+      ds@(_:_) -> read ds :: Int
+      [] -> 0
+    trimWs = reverse . dropWhile (`elem` " \t") . reverse . dropWhile (`elem` " \t")
+
+-- | paas logs --follow: SSE through curl -N (argv, no shell), reconnecting
+-- with backoff (2s doubling to 30s, reset after a connection that lived >
+-- 30s). Fresh HMAC per connection. Never an overall max-time: curl
+-- -y 120 -Y 1 aborts a stream idle for 120s instead.
+paasLogsFollow :: String -> Maybe String -> FilePath -> String -> String -> Maybe String -> Maybe String -> IO ()
+paasLogsFollow publicKey mSecret cursor source path grep level = do
+  hPutStrLn stderr $ "Streaming " ++ source ++ " logs... (Ctrl+C to stop)"
+  enc <- mkTextEncoding "UTF-8//TRANSLIT"
+  let loop delay lastRecv lastId reconnect = do
+        now <- getPOSIXTime
+        let nowS = floor now :: Integer
+            since = if reconnect && lastRecv > 0
+                      then Just (show (max 10 (nowS - lastRecv + 5)) ++ "s")
+                      else Nothing
+            query = logsQuery [("grep", grep), ("level", level), ("since", since), ("since_id", lastId)]
+        authHeaders <- buildAuthHeaders publicKey mSecret "GET" path ""
+        let idHeader = maybe [] (\i -> ["-H", "Last-Event-ID: " ++ i]) lastId
+            curlArgs = [ "-sN", "--connect-timeout", "30", "-y", "120", "-Y", "1"
+                       , "-w", "\n" ++ sseMarker ++ "%{http_code}\n"
+                       , "--url", portalBase ++ path ++ query ]
+                       ++ authHeaders ++ ["-H", "Accept: text/event-stream"] ++ idHeader
+        (_, Just hOut, _, ph) <- createProcess (proc "curl" curlArgs) { std_out = CreatePipe }
+        hSetEncoding hOut enc
+        (status, body, recv, lid) <- sseReadLoop hOut 0 "" lastRecv lastId
+        hClose hOut
+        _ <- waitForProcess ph
+        when (status `elem` [401, 402, 403] || (status >= 400 && status < 500 && status /= 429)) $ do
+          errLines <- paasErrorLines status body ""
+          mapM_ (hPutStrLn stderr) errLines
+          exitWith (ExitFailure 1)
+        when (status == 200) $ writeLogCursor cursor
+        -- 200 end / network drop / idle timeout / 5xx / 429: back off, reconnect
+        ended <- getPOSIXTime
+        let delay' = if ended - now > 30 then 2 else delay
+        threadDelay (delay' * 1000000)
+        loop (min 30 (delay' * 2)) recv lid True
+  loop (2 :: Int) 0 Nothing False `catch` \e -> case e of
+    UserInterrupt -> do
+      writeLogCursor cursor
+      exitWith ExitSuccess
+    _ -> throwIO e
