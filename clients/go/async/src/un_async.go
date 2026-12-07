@@ -530,6 +530,148 @@ func makeRequest(method, path string, creds *Credentials, data interface{}) (map
 	return result, nil
 }
 
+// SudoChallengeError is returned when our API answers 428 (sudo OTP
+// required) and we cannot prompt for a code (stdin is not a terminal).
+type SudoChallengeError struct {
+	ChallengeID string
+	Message     string
+	StatusCode  int
+	Body        []byte
+}
+
+func (e *SudoChallengeError) Error() string {
+	return fmt.Sprintf("HTTP 428: sudo challenge required (challenge_id: %s)", e.ChallengeID)
+}
+
+// makeRequestWithSudo makes an authenticated HTTP request with optional sudo
+// headers. It returns our decoded body, HTTP status and raw body.
+func makeRequestWithSudo(method, path string, creds *Credentials, data interface{}, sudoOTP, sudoChallengeID string) (map[string]interface{}, int, []byte, error) {
+	if creds == nil {
+		return nil, 0, nil, fmt.Errorf("credentials are required")
+	}
+	timestamp := time.Now().Unix()
+
+	var body []byte
+	var err error
+	if data != nil {
+		body, err = json.Marshal(data)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+	}
+
+	signature := signRequest(creds.SecretKey, timestamp, method, path, body)
+
+	req, err := http.NewRequest(method, APIBase+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", creds.PublicKey))
+	req.Header.Set("X-Timestamp", fmt.Sprintf("%d", timestamp))
+	req.Header.Set("X-Signature", signature)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "un-go-async/2.0")
+	if sudoOTP != "" {
+		req.Header.Set("X-Sudo-OTP", sudoOTP)
+	}
+	if sudoChallengeID != "" {
+		req.Header.Set("X-Sudo-Challenge", sudoChallengeID)
+	}
+
+	client := noRedirectClient(120 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, nil, err
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, resp.StatusCode, respBody, newAPIError(resp.StatusCode, resp.Header, respBody)
+	}
+
+	var result map[string]interface{}
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return map[string]interface{}{}, resp.StatusCode, respBody, nil
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, resp.StatusCode, respBody, fmt.Errorf("failed to parse response: %w", err)
+	}
+	return result, resp.StatusCode, respBody, nil
+}
+
+// handleSudoChallenge handles a 428 sudo OTP challenge: prompts for our
+// one-time code on an interactive terminal and retries with sudo headers.
+// Without a terminal it returns a *SudoChallengeError instead of blocking.
+func handleSudoChallenge(method, path string, creds *Credentials, data interface{}, responseBody []byte) (map[string]interface{}, error) {
+	var challenge map[string]interface{}
+	_ = json.Unmarshal(responseBody, &challenge)
+	challengeID, _ := challenge["challenge_id"].(string)
+	message, _ := challenge["message"].(string)
+
+	if !stdinIsTerminal() {
+		return nil, &SudoChallengeError{
+			ChallengeID: challengeID,
+			Message:     message,
+			StatusCode:  428,
+			Body:        responseBody,
+		}
+	}
+
+	fmt.Fprintf(os.Stderr, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m\n")
+	fmt.Fprintf(os.Stderr, "Enter OTP: ")
+
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return nil, fmt.Errorf("failed to read OTP: %w", err)
+	}
+	otp := strings.TrimSpace(line)
+	if otp == "" {
+		return nil, fmt.Errorf("operation cancelled")
+	}
+
+	result, statusCode, retryBody, err := makeRequestWithSudo(method, path, creds, data, otp, challengeID)
+	if err != nil {
+		if statusCode >= 200 && statusCode < 300 && result != nil {
+			return result, nil
+		}
+		// Keep structured payment / rate-limit errors intact for our CLI hint
+		if apiErrorHint(err) != "" {
+			return nil, err
+		}
+		if retryBody != nil {
+			var errResp map[string]interface{}
+			if json.Unmarshal(retryBody, &errResp) == nil {
+				if errMsg, ok := errResp["error"].(string); ok && errMsg != "" {
+					return nil, fmt.Errorf("HTTP %d: %s", statusCode, errMsg)
+				}
+			}
+		}
+		return nil, err
+	}
+
+	fmt.Fprintf(os.Stderr, "\033[32mOperation completed successfully\033[0m\n")
+	return result, nil
+}
+
+// makeDestructiveRequest makes a request that may require sudo OTP
+// confirmation (HTTP 428) - used for delete and unlock routes.
+func makeDestructiveRequest(method, path string, creds *Credentials, data interface{}) (map[string]interface{}, error) {
+	result, statusCode, respBody, err := makeRequestWithSudo(method, path, creds, data, "", "")
+	if statusCode == 428 {
+		return handleSudoChallenge(method, path, creds, data, respBody)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // decodeJobsList decodes a GET /jobs body. Our API returns a bare JSON
 // array; an object of the form {"jobs": [...]} is also accepted.
 func decodeJobsList(body []byte) ([]map[string]interface{}, error) {
@@ -1091,7 +1233,7 @@ func DeleteSnapshot(creds *Credentials, snapshotID string) <-chan DeleteResult {
 			resultChan <- DeleteResult{Err: err}
 			return
 		}
-		response, err := makeRequest("DELETE", fmt.Sprintf("/snapshots/%s", id), creds, nil)
+		response, err := makeDestructiveRequest("DELETE", fmt.Sprintf("/snapshots/%s", id), creds, nil)
 		resultChan <- DeleteResult{Data: response, Err: err}
 	}()
 
@@ -1529,7 +1671,7 @@ func DeleteService(creds *Credentials, serviceID string) <-chan ServiceResult {
 			resultChan <- ServiceResult{Err: err}
 			return
 		}
-		response, err := makeRequest("DELETE", fmt.Sprintf("/services/%s", id), creds, nil)
+		response, err := makeDestructiveRequest("DELETE", fmt.Sprintf("/services/%s", id), creds, nil)
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -1609,7 +1751,7 @@ func UnlockService(creds *Credentials, serviceID string) <-chan ServiceResult {
 			resultChan <- ServiceResult{Err: err}
 			return
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/unlock", id), creds, map[string]interface{}{})
+		response, err := makeDestructiveRequest("POST", fmt.Sprintf("/services/%s/unlock", id), creds, map[string]interface{}{})
 		resultChan <- ServiceResult{Data: response, Err: err}
 	}()
 
@@ -2012,7 +2154,7 @@ func UnlockSnapshot(creds *Credentials, snapshotID string) <-chan DeleteResult {
 			resultChan <- DeleteResult{Err: err}
 			return
 		}
-		response, err := makeRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", id), creds, map[string]interface{}{})
+		response, err := makeDestructiveRequest("POST", fmt.Sprintf("/snapshots/%s/unlock", id), creds, map[string]interface{}{})
 		resultChan <- DeleteResult{Data: response, Err: err}
 	}()
 
@@ -2621,6 +2763,218 @@ func readPrivateNoFollow(path string) ([]byte, error) {
 }
 
 // ============================================================================
+// LXD Container Images API
+// ============================================================================
+
+// ImageResult contains our result of a single-image operation.
+type ImageResult struct {
+	Data map[string]interface{}
+	Err  error
+}
+
+// ImageListResult contains our result of an image listing.
+type ImageListResult struct {
+	Images []map[string]interface{}
+	Data   map[string]interface{}
+	Err    error
+}
+
+// ImagePublishOptions contains optional parameters for publishing an image.
+type ImagePublishOptions struct {
+	Name        string // Optional name for our image
+	Description string // Optional description for our image
+}
+
+// SpawnFromImageOptions contains options for spawning a service from an image.
+type SpawnFromImageOptions struct {
+	Name        string // Service name
+	Ports       []int  // Ports to expose
+	Bootstrap   string // Bootstrap script
+	NetworkMode string // "zerotrust" (default) or "semitrusted"
+}
+
+// CloneImageOptions contains options for cloning an image.
+type CloneImageOptions struct {
+	Name        string // Name for our cloned image
+	Description string // Description for our cloned image
+}
+
+// imageRequestAsync validates imageID, then runs one request in a goroutine.
+// suffix is appended after /images/{id}; destructive selects our 428 sudo path.
+func imageRequestAsync(creds *Credentials, imageID, method, suffix string, data interface{}, destructive bool) <-chan ImageResult {
+	resultChan := make(chan ImageResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		id, err := validatePathSegment(imageID, "imageID")
+		if err != nil {
+			resultChan <- ImageResult{Err: err}
+			return
+		}
+		path := fmt.Sprintf("/images/%s%s", id, suffix)
+		var response map[string]interface{}
+		if destructive {
+			response, err = makeDestructiveRequest(method, path, creds, data)
+		} else {
+			response, err = makeRequest(method, path, creds, data)
+		}
+		resultChan <- ImageResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
+// ImagePublish publishes a service or snapshot as a portable LXD image.
+// sourceType is "service" or "snapshot". POST /images.
+// Returns a channel that receives exactly one ImageResult then closes.
+func ImagePublish(creds *Credentials, sourceType, sourceID string, opts *ImagePublishOptions) <-chan ImageResult {
+	resultChan := make(chan ImageResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		data := map[string]interface{}{
+			"source_type": sourceType,
+			"source_id":   sourceID,
+		}
+		if opts != nil {
+			if opts.Name != "" {
+				data["name"] = opts.Name
+			}
+			if opts.Description != "" {
+				data["description"] = opts.Description
+			}
+		}
+		response, err := makeRequest("POST", "/images", creds, data)
+		resultChan <- ImageResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
+// ListImages lists images accessible to this API key. filterType may be
+// "" (all accessible), "owned", "shared" or "public".
+// Returns a channel that receives exactly one ImageListResult then closes.
+func ListImages(creds *Credentials, filterType string) <-chan ImageListResult {
+	resultChan := make(chan ImageListResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		path := "/images"
+		if filterType != "" {
+			ft, err := validatePathSegment(filterType, "filterType")
+			if err != nil {
+				resultChan <- ImageListResult{Err: err}
+				return
+			}
+			path = fmt.Sprintf("/images/%s", ft)
+		}
+
+		response, err := makeRequest("GET", path, creds, nil)
+		if err != nil {
+			resultChan <- ImageListResult{Err: err}
+			return
+		}
+
+		images := []map[string]interface{}{}
+		if list, ok := response["images"].([]interface{}); ok {
+			for _, item := range list {
+				if m, ok := item.(map[string]interface{}); ok {
+					images = append(images, m)
+				}
+			}
+		}
+		resultChan <- ImageListResult{Images: images, Data: response}
+	}()
+
+	return resultChan
+}
+
+// GetImage gets details of a specific image. GET /images/{id}.
+func GetImage(creds *Credentials, imageID string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "GET", "", nil, false)
+}
+
+// DeleteImage deletes an image. Locked images cannot be deleted.
+// May require sudo OTP confirmation (HTTP 428).
+func DeleteImage(creds *Credentials, imageID string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "DELETE", "", nil, true)
+}
+
+// LockImage locks an image to prevent deletion.
+func LockImage(creds *Credentials, imageID string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/lock", map[string]interface{}{}, false)
+}
+
+// UnlockImage unlocks a previously locked image.
+// May require sudo OTP confirmation (HTTP 428).
+func UnlockImage(creds *Credentials, imageID string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/unlock", map[string]interface{}{}, true)
+}
+
+// SetImageVisibility sets image visibility: "private", "unlisted" or "public".
+func SetImageVisibility(creds *Credentials, imageID, visibility string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/visibility", map[string]interface{}{"visibility": visibility}, false)
+}
+
+// GrantImageAccess grants another API key access to an image.
+func GrantImageAccess(creds *Credentials, imageID, trustedAPIKey string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/grant", map[string]interface{}{"trusted_api_key": trustedAPIKey}, false)
+}
+
+// RevokeImageAccess revokes another API key's access to an image.
+func RevokeImageAccess(creds *Credentials, imageID, trustedAPIKey string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/revoke", map[string]interface{}{"trusted_api_key": trustedAPIKey}, false)
+}
+
+// ListImageTrusted lists API keys with access to an image (Data["trusted_keys"]).
+func ListImageTrusted(creds *Credentials, imageID string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "GET", "/trusted", nil, false)
+}
+
+// TransferImage transfers image ownership to another API key.
+func TransferImage(creds *Credentials, imageID, toAPIKey string) <-chan ImageResult {
+	return imageRequestAsync(creds, imageID, "POST", "/transfer", map[string]interface{}{"to_api_key": toAPIKey}, false)
+}
+
+// SpawnFromImage creates a new service from an image.
+// NetworkMode defaults to "zerotrust".
+func SpawnFromImage(creds *Credentials, imageID string, opts *SpawnFromImageOptions) <-chan ImageResult {
+	data := map[string]interface{}{"network_mode": "zerotrust"}
+	if opts != nil {
+		if opts.NetworkMode != "" {
+			data["network_mode"] = opts.NetworkMode
+		}
+		if opts.Name != "" {
+			data["name"] = opts.Name
+		}
+		if len(opts.Ports) > 0 {
+			data["ports"] = opts.Ports
+		}
+		if opts.Bootstrap != "" {
+			data["bootstrap"] = opts.Bootstrap
+		}
+	}
+	return imageRequestAsync(creds, imageID, "POST", "/spawn", data, false)
+}
+
+// CloneImage creates a copy of an image.
+func CloneImage(creds *Credentials, imageID string, opts *CloneImageOptions) <-chan ImageResult {
+	data := map[string]interface{}{}
+	if opts != nil {
+		if opts.Name != "" {
+			data["name"] = opts.Name
+		}
+		if opts.Description != "" {
+			data["description"] = opts.Description
+		}
+	}
+	return imageRequestAsync(creds, imageID, "POST", "/clone", data, false)
+}
+
+// ============================================================================
 // CLI Implementation
 // ============================================================================
 
@@ -2667,6 +3021,7 @@ Usage:
   un session [options]              Interactive session
   un service [options]              Manage services
   un snapshot [options]             Manage snapshots
+  un image [options]                Manage images
   un key                            Check API key
   un key --rotate [--otp CODE]      Rotate API secret (sudo OTP)
   un key --buy-credit               Open portal to buy credit
@@ -2694,6 +3049,7 @@ Examples:
   un -n semitrusted crawler.py      With network access
   un session --tmux                 Persistent interactive session
   un service --list                 List all services
+  un image --list                   List images
 `)
 }
 
@@ -2809,6 +3165,52 @@ Examples:
   un snapshot --info abc123
   un snapshot --delete abc123
   un snapshot --clone abc123 --type service --name myapp --ports 80
+`)
+}
+
+// printImageUsage prints image subcommand help
+func printImageUsage() {
+	fmt.Fprintf(os.Stderr, `un image - Image management
+
+Usage:
+  un image --list                   List all accessible images
+  un image --info ID                Get image details
+  un image --publish ID --source-type TYPE [--name N] [--description D]
+  un image --delete ID              Delete image (may require sudo OTP)
+  un image --spawn ID [--name N] [--ports P] [--bootstrap CMD] [--network MODE]
+
+Options:
+  -l, --list             List all accessible images
+  --owned                List images owned by this key
+  --shared               List images shared with this key
+  --public               List public images
+  --info ID              Get image details
+  --publish ID           Publish image from service/snapshot (requires --source-type)
+  --source-type TYPE     Source type: service or snapshot
+  --description D        Description for published or cloned image
+  --delete ID            Delete image (may require sudo OTP)
+  --lock ID              Prevent deletion
+  --unlock ID            Allow deletion (may require sudo OTP)
+  --visibility ID MODE   Set visibility (private, unlisted, public)
+  --grant ID KEY         Grant API key access to image
+  --revoke ID KEY        Revoke API key access to image
+  --trusted ID           List API keys with access
+  --transfer ID KEY      Transfer ownership to API key
+  --spawn ID             Spawn new service from image
+  --clone ID             Clone an image
+  --name NAME            Name for published/cloned image or spawned service
+  --ports PORTS          Comma-separated ports for spawned service
+  --bootstrap CMD        Bootstrap command for spawned service
+  -n, --network MODE     Network for spawned service: zerotrust or semitrusted
+
+Examples:
+  un image --list
+  un image --owned
+  un image --info abc123
+  un image --publish svc123 --source-type service --name myimage
+  un image --spawn img123 --name myservice --ports 80,443
+  un image --visibility img123 public
+  un image --grant img123 unsb-pk-xxxx-xxxx-xxxx-xxxx
 `)
 }
 
@@ -3832,6 +4234,291 @@ func parseSnapshotFlags(args []string, fs *snapshotFlags) {
 	}
 }
 
+type imageFlags struct {
+	list        bool
+	filter      string
+	info        string
+	deleteID    string
+	lock        string
+	unlock      string
+	publish     string
+	sourceType  string
+	description string
+	visibility  string
+	visMode     string
+	grant       string
+	revoke      string
+	trustKey    string
+	trusted     string
+	transfer    string
+	transferTo  string
+	spawn       string
+	clone       string
+	name        string
+	ports       string
+	bootstrap   string
+	network     string
+	help        bool
+}
+
+func parseImageFlags(args []string, fs *imageFlags) {
+	next := func(i *int) string {
+		if *i+1 < len(args) {
+			*i++
+			return args[*i]
+		}
+		return ""
+	}
+	// optional positional second value (MODE / KEY) that is not a flag
+	nextPositional := func(i *int) string {
+		if *i+1 < len(args) && !strings.HasPrefix(args[*i+1], "-") {
+			*i++
+			return args[*i]
+		}
+		return ""
+	}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-l", "--list":
+			fs.list = true
+		case "--owned":
+			fs.list, fs.filter = true, "owned"
+		case "--shared":
+			fs.list, fs.filter = true, "shared"
+		case "--public":
+			fs.list, fs.filter = true, "public"
+		case "--info":
+			fs.info = next(&i)
+		case "--delete":
+			fs.deleteID = next(&i)
+		case "--lock":
+			fs.lock = next(&i)
+		case "--unlock":
+			fs.unlock = next(&i)
+		case "--publish":
+			fs.publish = next(&i)
+		case "--source-type":
+			fs.sourceType = next(&i)
+		case "--description":
+			fs.description = next(&i)
+		case "--visibility":
+			fs.visibility = next(&i)
+			fs.visMode = nextPositional(&i)
+		case "--grant":
+			fs.grant = next(&i)
+			fs.trustKey = nextPositional(&i)
+		case "--revoke":
+			fs.revoke = next(&i)
+			fs.trustKey = nextPositional(&i)
+		case "--trusted":
+			fs.trusted = next(&i)
+		case "--transfer":
+			fs.transfer = next(&i)
+			fs.transferTo = nextPositional(&i)
+		case "--spawn":
+			fs.spawn = next(&i)
+		case "--clone":
+			fs.clone = next(&i)
+		case "--name":
+			fs.name = next(&i)
+		case "--ports":
+			fs.ports = next(&i)
+		case "--bootstrap":
+			fs.bootstrap = next(&i)
+		case "--network":
+			fs.network = next(&i)
+		case "-h", "--help":
+			fs.help = true
+		}
+	}
+}
+
+// imageIDFrom returns our image_id (or id) from an API response.
+func imageIDFrom(data map[string]interface{}, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := data[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// runImage handles the image command
+func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
+	fs := &imageFlags{}
+	parseImageFlags(args, fs)
+
+	if fs.help {
+		printImageUsage()
+		return ExitSuccess
+	}
+
+	printJSON := func(v interface{}) {
+		jsonOut, _ := json.MarshalIndent(v, "", "  ")
+		fmt.Println(string(jsonOut))
+	}
+
+	switch {
+	case fs.list:
+		result := <-ListImages(creds, fs.filter)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		formatList(result.Images, []string{"id", "name", "visibility", "source_type", "created_at"})
+		return ExitSuccess
+
+	case fs.info != "":
+		result := <-GetImage(creds, fs.info)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		printJSON(result.Data)
+		return ExitSuccess
+
+	case fs.deleteID != "":
+		result := <-DeleteImage(creds, fs.deleteID)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image %s deleted\n", fs.deleteID)
+		return ExitSuccess
+
+	case fs.lock != "":
+		result := <-LockImage(creds, fs.lock)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image %s locked\n", fs.lock)
+		return ExitSuccess
+
+	case fs.unlock != "":
+		result := <-UnlockImage(creds, fs.unlock)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image %s unlocked\n", fs.unlock)
+		return ExitSuccess
+
+	case fs.publish != "":
+		if fs.sourceType == "" {
+			return cliError("--source-type required for --publish (service or snapshot)", ExitInvalidArgs)
+		}
+		result := <-ImagePublish(creds, fs.sourceType, fs.publish, &ImagePublishOptions{
+			Name:        fs.name,
+			Description: fs.description,
+		})
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image published: %s\n", imageIDFrom(result.Data, "image_id", "id"))
+		return ExitSuccess
+
+	case fs.visibility != "":
+		if fs.visMode != "private" && fs.visMode != "unlisted" && fs.visMode != "public" {
+			return cliError("--visibility ID MODE: MODE must be private, unlisted, or public", ExitInvalidArgs)
+		}
+		result := <-SetImageVisibility(creds, fs.visibility, fs.visMode)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image %s visibility set to %s\n", fs.visibility, fs.visMode)
+		return ExitSuccess
+
+	case fs.grant != "":
+		if fs.trustKey == "" {
+			return cliError("--grant ID KEY: KEY required", ExitInvalidArgs)
+		}
+		result := <-GrantImageAccess(creds, fs.grant, fs.trustKey)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Access granted to %s for image %s\n", fs.trustKey, fs.grant)
+		return ExitSuccess
+
+	case fs.revoke != "":
+		if fs.trustKey == "" {
+			return cliError("--revoke ID KEY: KEY required", ExitInvalidArgs)
+		}
+		result := <-RevokeImageAccess(creds, fs.revoke, fs.trustKey)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Access revoked from %s for image %s\n", fs.trustKey, fs.revoke)
+		return ExitSuccess
+
+	case fs.trusted != "":
+		result := <-ListImageTrusted(creds, fs.trusted)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		keys, ok := result.Data["trusted_keys"].([]interface{})
+		if !ok {
+			keys, _ = result.Data["trusted"].([]interface{})
+		}
+		if len(keys) == 0 {
+			fmt.Println("No trusted keys.")
+			return ExitSuccess
+		}
+		for _, k := range keys {
+			if s, ok := k.(string); ok {
+				fmt.Println(s)
+			} else {
+				printJSON(k)
+			}
+		}
+		return ExitSuccess
+
+	case fs.transfer != "":
+		if fs.transferTo == "" {
+			return cliError("--transfer ID KEY: KEY required", ExitInvalidArgs)
+		}
+		result := <-TransferImage(creds, fs.transfer, fs.transferTo)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image %s transferred to %s\n", fs.transfer, fs.transferTo)
+		return ExitSuccess
+
+	case fs.spawn != "":
+		network := fs.network
+		if network == "" {
+			network = opts.Network
+		}
+		spawnOpts := &SpawnFromImageOptions{
+			Name:        fs.name,
+			Bootstrap:   fs.bootstrap,
+			NetworkMode: network,
+		}
+		if fs.ports != "" {
+			ports, err := parsePorts(fs.ports)
+			if err != nil {
+				return cliErrorFrom(err, ExitInvalidArgs)
+			}
+			spawnOpts.Ports = ports
+		}
+		result := <-SpawnFromImage(creds, fs.spawn, spawnOpts)
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Service spawned: %s\n", imageIDFrom(result.Data, "service_id", "id"))
+		return ExitSuccess
+
+	case fs.clone != "":
+		result := <-CloneImage(creds, fs.clone, &CloneImageOptions{
+			Name:        fs.name,
+			Description: fs.description,
+		})
+		if result.Err != nil {
+			return cliErrorFrom(result.Err, ExitAPIError)
+		}
+		fmt.Printf("Image cloned: %s\n", imageIDFrom(result.Data, "image_id", "id"))
+		return ExitSuccess
+	}
+
+	printImageUsage()
+	return ExitInvalidArgs
+}
+
 // runKey handles the key command
 func runKey(creds *Credentials) int {
 	resultChan := ValidateKeys(creds)
@@ -4484,7 +5171,7 @@ func parseGlobalFlags(args []string) (*CLIOptions, []string) {
 		default:
 			if len(remaining) == 0 {
 				switch arg {
-				case "session", "service", "snapshot", "key":
+				case "session", "service", "snapshot", "image", "key":
 					inSubcommand = true
 				}
 			}
@@ -4537,7 +5224,7 @@ func CliMain() {
 	cmdArgs := remaining
 	if len(remaining) > 0 {
 		switch remaining[0] {
-		case "session", "service", "snapshot", "key":
+		case "session", "service", "snapshot", "image", "key":
 			command = remaining[0]
 			cmdArgs = remaining[1:]
 		default:
@@ -4556,6 +5243,9 @@ func CliMain() {
 			os.Exit(ExitSuccess)
 		case "snapshot":
 			printSnapshotUsage()
+			os.Exit(ExitSuccess)
+		case "image":
+			printImageUsage()
 			os.Exit(ExitSuccess)
 		case "key", "execute", "":
 			printUsage()
@@ -4586,6 +5276,8 @@ func CliMain() {
 		exitCode = runService(creds, cmdArgs, opts)
 	case "snapshot":
 		exitCode = runSnapshot(creds, cmdArgs, opts)
+	case "image":
+		exitCode = runImage(creds, cmdArgs, opts)
 	case "key":
 		rotate, buyCredit, otp := false, false, ""
 		for i := 0; i < len(cmdArgs); i++ {

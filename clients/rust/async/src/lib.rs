@@ -573,6 +573,103 @@ pub struct ServiceUpdateOptions {
     pub vcpu: Option<u32>,
 }
 
+/// Deserialize a field that our API may send as `null` into its default value.
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// LXD container image information (`/images` API)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LxdImage {
+    /// Image ID (`unsb-image-...`)
+    #[serde(default, deserialize_with = "null_default")]
+    pub image_id: String,
+    /// Alternate ID field some responses use (e.g. publish returns `id`)
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    /// Image name
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    /// Image description
+    #[serde(default, deserialize_with = "null_default")]
+    pub description: String,
+    /// Source type: "service" or "snapshot"
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_type: String,
+    /// Source ID (service_id or snapshot_id)
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_id: String,
+    /// Visibility: "private", "unlisted", or "public"
+    #[serde(default, deserialize_with = "null_default")]
+    pub visibility: String,
+    /// Whether the image is locked (cannot be deleted)
+    #[serde(default, deserialize_with = "null_default")]
+    pub locked: bool,
+    /// Owner API key
+    #[serde(default, deserialize_with = "null_default")]
+    pub owner_key: String,
+    /// API keys with access to this image
+    #[serde(default, deserialize_with = "null_default")]
+    pub trusted_keys: Vec<String>,
+    /// LXD image fingerprint
+    #[serde(default, deserialize_with = "null_default")]
+    pub fingerprint: String,
+    /// Created timestamp
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_at: String,
+    /// Size in bytes
+    #[serde(default, deserialize_with = "null_default")]
+    pub size_bytes: u64,
+}
+
+impl LxdImage {
+    /// Image ID from whichever field our API populated (`image_id` or `id`).
+    pub fn id(&self) -> &str {
+        if self.image_id.is_empty() {
+            &self.id
+        } else {
+            &self.image_id
+        }
+    }
+}
+
+/// Result of spawning a service from an image (`POST /images/{id}/spawn`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpawnFromImageResult {
+    /// Service ID of the spawned service
+    #[serde(default, deserialize_with = "null_default")]
+    pub service_id: String,
+    /// Service name
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    /// Service URL
+    #[serde(default, deserialize_with = "null_default")]
+    pub url: String,
+    /// Service status
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    /// Image ID our service was spawned from
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_image: String,
+}
+
+/// Options for [`spawn_from_image`]
+#[derive(Debug, Clone, Default)]
+pub struct SpawnFromImageOptions {
+    /// Optional service name
+    pub name: Option<String>,
+    /// Optional ports to expose
+    pub ports: Option<Vec<u16>>,
+    /// Optional bootstrap command
+    pub bootstrap: Option<String>,
+    /// Network mode: "zerotrust" (default) or "semitrusted"
+    pub network_mode: Option<String>,
+}
+
 // =============================================================================
 // Internal Response Types
 // =============================================================================
@@ -662,6 +759,18 @@ struct ServicesListResponse {
 struct EnvExportResponse {
     #[serde(default, alias = "content")]
     env: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImagesListResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    images: Vec<LxdImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrustedKeysResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    trusted_keys: Vec<String>,
 }
 
 // =============================================================================
@@ -1163,26 +1272,24 @@ fn get_timestamp() -> u64 {
 // HTTP Client
 // =============================================================================
 
-/// Make an authenticated HTTP request to the API
-async fn make_request<T: for<'de> Deserialize<'de>>(
+/// Send one signed request and return (status, Retry-After, body text).
+///
+/// `sudo` carries `(otp, challenge_id)` for a retry after a 428 sudo challenge.
+async fn send_signed(
     method: &str,
     path: &str,
     creds: &Credentials,
-    body: Option<&impl Serialize>,
-) -> Result<T> {
+    body_str: &str,
+    sudo: Option<(&str, &str)>,
+) -> Result<(u16, Option<u64>, String)> {
     let client = Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()?;
 
     let url = format!("{}{}", api_base(), path);
+    // Fresh timestamp + signature on every attempt (including sudo retries).
     let timestamp = get_timestamp();
-
-    let body_str = match body {
-        Some(b) => serde_json::to_string(b)?,
-        None => String::new(),
-    };
-
-    let signature = sign_request(&creds.secret_key, timestamp, method, path, &body_str);
+    let signature = sign_request(&creds.secret_key, timestamp, method, path, body_str);
 
     let mut request = match method {
         "GET" => client.get(&url),
@@ -1200,20 +1307,98 @@ async fn make_request<T: for<'de> Deserialize<'de>>(
         .header("Content-Type", "application/json")
         .header("User-Agent", "un-rust-async/2.0");
 
+    if let Some((otp, challenge)) = sudo {
+        request = request
+            .header("X-Sudo-OTP", otp)
+            .header("X-Sudo-Challenge", challenge);
+    }
+
     if !body_str.is_empty() {
-        request = request.body(body_str);
+        request = request.body(body_str.to_string());
     }
 
     let response = request.send().await?;
     let status = response.status().as_u16();
     let retry_hdr = retry_after_header(response.headers());
     let response_text = response.text().await?;
+    Ok((status, retry_hdr, response_text))
+}
+
+/// Make an authenticated HTTP request to the API.
+///
+/// A 428 response is a sudo OTP challenge (destructive/unlock routes such as
+/// DELETE /snapshots/{id}, POST /services/{id}/unlock, DELETE /images/{id},
+/// POST /images/{id}/unlock). It is handled here by [`handle_sudo_challenge`],
+/// so every route automatically supports sudo confirmation.
+async fn make_request<T: for<'de> Deserialize<'de>>(
+    method: &str,
+    path: &str,
+    creds: &Credentials,
+    body: Option<&impl Serialize>,
+) -> Result<T> {
+    let body_str = match body {
+        Some(b) => serde_json::to_string(b)?,
+        None => String::new(),
+    };
+
+    let (mut status, mut retry_hdr, mut response_text) =
+        send_signed(method, path, creds, &body_str, None).await?;
+
+    if status == 428 {
+        let (s, r, t) = handle_sudo_challenge(method, path, creds, &body_str, response_text).await?;
+        status = s;
+        retry_hdr = r;
+        response_text = t;
+    }
 
     if status < 200 || status >= 300 {
         return Err(api_error(status, response_text, retry_hdr));
     }
 
     let result: T = serde_json::from_str(&response_text)?;
+    Ok(result)
+}
+
+/// Handle a 428 sudo OTP challenge: prompt on a terminal for the emailed
+/// one-time code and retry the request once with `X-Sudo-OTP` and
+/// `X-Sudo-Challenge`. Returns the retried (status, Retry-After, body).
+///
+/// When stdin is not a terminal we cannot prompt, so our original 428 is
+/// returned as an API error (never a silent success). An empty code cancels.
+async fn handle_sudo_challenge(
+    method: &str,
+    path: &str,
+    creds: &Credentials,
+    body_str: &str,
+    response_text: String,
+) -> Result<(u16, Option<u64>, String)> {
+    use std::io::{IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        return Err(api_error(428, response_text, None));
+    }
+
+    let challenge_id = serde_json::from_str::<serde_json::Value>(&response_text)
+        .ok()
+        .and_then(|v| v.get("challenge_id").and_then(|c| c.as_str()).map(|c| c.to_string()))
+        .unwrap_or_default();
+
+    eprintln!("\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m");
+    eprint!("Enter OTP: ");
+    let _ = std::io::stderr().flush();
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let otp = line.trim().to_string();
+
+    if otp.is_empty() {
+        return Err(api_error(428, "Operation cancelled".to_string(), None));
+    }
+
+    let result = send_signed(method, path, creds, body_str, Some((otp.as_str(), challenge_id.as_str()))).await?;
+    if (200..300).contains(&result.0) {
+        eprintln!("\x1b[32mOperation completed successfully\x1b[0m");
+    }
     Ok(result)
 }
 
@@ -1623,6 +1808,8 @@ pub async fn restore_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<
 /// # Arguments
 /// * `snapshot_id` - Snapshot ID to delete
 /// * `creds` - API credentials
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
 pub async fn delete_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<()> {
     let path = format!("/snapshots/{}", validate_path_segment(snapshot_id, "snapshot_id")?);
     let _: serde_json::Value = make_request("DELETE", &path, creds, None::<&()>).await?;
@@ -1651,6 +1838,8 @@ pub async fn lock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Sna
 ///
 /// # Returns
 /// Updated Snapshot information
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
 pub async fn unlock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
     let path = format!("/snapshots/{}/unlock", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
@@ -1671,6 +1860,181 @@ pub async fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) 
     let body = serde_json::json!({
         "name": name
     });
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+// =============================================================================
+// Image API Functions
+// =============================================================================
+
+/// Publish a service or snapshot as a portable LXD image.
+///
+/// `POST /images` with `{source_type, source_id, name?, description?}`.
+///
+/// # Arguments
+/// * `source_type` - "service" or "snapshot"
+/// * `source_id` - ID of our service or snapshot to publish
+/// * `name` - Optional friendly name
+/// * `description` - Optional description
+/// * `creds` - API credentials
+pub async fn image_publish(
+    source_type: &str,
+    source_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    creds: &Credentials,
+) -> Result<LxdImage> {
+    let mut body = serde_json::json!({
+        "source_type": source_type,
+        "source_id": source_id
+    });
+    if let Some(n) = name.filter(|n| !n.is_empty()) {
+        body["name"] = serde_json::json!(n);
+    }
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        body["description"] = serde_json::json!(d);
+    }
+    make_request("POST", "/images", creds, Some(&body)).await
+}
+
+/// List images accessible to this API key.
+///
+/// `GET /images`, or `GET /images/{filter_type}` where `filter_type` is
+/// "owned", "shared", or "public".
+pub async fn list_images(filter_type: Option<&str>, creds: &Credentials) -> Result<Vec<LxdImage>> {
+    let path = match filter_type {
+        Some(ft) => format!("/images/{}", validate_path_segment(ft, "filter_type")?),
+        None => "/images".to_string(),
+    };
+    let response: ImagesListResponse = make_request("GET", &path, creds, None::<&()>).await?;
+    Ok(response.images)
+}
+
+/// Get details of an image (`GET /images/{id}`).
+pub async fn get_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
+    let path = format!("/images/{}", validate_path_segment(image_id, "image_id")?);
+    make_request("GET", &path, creds, None::<&()>).await
+}
+
+/// Delete an image (`DELETE /images/{id}`).
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
+pub async fn delete_image(image_id: &str, creds: &Credentials) -> Result<()> {
+    let path = format!("/images/{}", validate_path_segment(image_id, "image_id")?);
+    let _: serde_json::Value = make_request("DELETE", &path, creds, None::<&()>).await?;
+    Ok(())
+}
+
+/// Lock an image to prevent deletion (`POST /images/{id}/lock`).
+pub async fn lock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
+    let path = format!("/images/{}/lock", validate_path_segment(image_id, "image_id")?);
+    let body = serde_json::json!({});
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Unlock an image (`POST /images/{id}/unlock`).
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
+pub async fn unlock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
+    let path = format!("/images/{}/unlock", validate_path_segment(image_id, "image_id")?);
+    let body = serde_json::json!({});
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Set image visibility (`POST /images/{id}/visibility`).
+///
+/// `visibility` must be "private", "unlisted", or "public".
+pub async fn set_image_visibility(
+    image_id: &str,
+    visibility: &str,
+    creds: &Credentials,
+) -> Result<LxdImage> {
+    let path = format!("/images/{}/visibility", validate_path_segment(image_id, "image_id")?);
+    if !matches!(visibility, "private" | "unlisted" | "public") {
+        return Err(UnsandboxError::InvalidInput {
+            label: "visibility",
+            value: visibility.to_string(),
+        });
+    }
+    let body = serde_json::json!({ "visibility": visibility });
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Grant another API key access to an image (`POST /images/{id}/grant`).
+pub async fn grant_image_access(
+    image_id: &str,
+    trusted_api_key: &str,
+    creds: &Credentials,
+) -> Result<LxdImage> {
+    let path = format!("/images/{}/grant", validate_path_segment(image_id, "image_id")?);
+    let body = serde_json::json!({ "trusted_api_key": trusted_api_key });
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Revoke an API key's access to an image (`POST /images/{id}/revoke`).
+pub async fn revoke_image_access(
+    image_id: &str,
+    trusted_api_key: &str,
+    creds: &Credentials,
+) -> Result<LxdImage> {
+    let path = format!("/images/{}/revoke", validate_path_segment(image_id, "image_id")?);
+    let body = serde_json::json!({ "trusted_api_key": trusted_api_key });
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// List API keys trusted to access an image (`GET /images/{id}/trusted`).
+pub async fn list_image_trusted(image_id: &str, creds: &Credentials) -> Result<Vec<String>> {
+    let path = format!("/images/{}/trusted", validate_path_segment(image_id, "image_id")?);
+    let response: TrustedKeysResponse = make_request("GET", &path, creds, None::<&()>).await?;
+    Ok(response.trusted_keys)
+}
+
+/// Transfer image ownership to another API key (`POST /images/{id}/transfer`).
+pub async fn transfer_image(image_id: &str, to_api_key: &str, creds: &Credentials) -> Result<LxdImage> {
+    let path = format!("/images/{}/transfer", validate_path_segment(image_id, "image_id")?);
+    let body = serde_json::json!({ "to_api_key": to_api_key });
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Spawn a new service from an image (`POST /images/{id}/spawn`).
+///
+/// Body: `{network_mode, name?, ports?, bootstrap?}`; `network_mode`
+/// defaults to "zerotrust".
+pub async fn spawn_from_image(
+    image_id: &str,
+    opts: &SpawnFromImageOptions,
+    creds: &Credentials,
+) -> Result<SpawnFromImageResult> {
+    let path = format!("/images/{}/spawn", validate_path_segment(image_id, "image_id")?);
+    let network_mode = opts.network_mode.as_deref().unwrap_or("zerotrust");
+    let mut body = serde_json::json!({ "network_mode": network_mode });
+    if let Some(n) = opts.name.as_deref().filter(|n| !n.is_empty()) {
+        body["name"] = serde_json::json!(n);
+    }
+    if let Some(p) = opts.ports.as_ref().filter(|p| !p.is_empty()) {
+        body["ports"] = serde_json::json!(p);
+    }
+    if let Some(b) = opts.bootstrap.as_deref().filter(|b| !b.is_empty()) {
+        body["bootstrap"] = serde_json::json!(b);
+    }
+    make_request("POST", &path, creds, Some(&body)).await
+}
+
+/// Clone an image (`POST /images/{id}/clone`) with `{name?, description?}`.
+pub async fn clone_image(
+    image_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    creds: &Credentials,
+) -> Result<LxdImage> {
+    let path = format!("/images/{}/clone", validate_path_segment(image_id, "image_id")?);
+    let mut body = serde_json::json!({});
+    if let Some(n) = name.filter(|n| !n.is_empty()) {
+        body["name"] = serde_json::json!(n);
+    }
+    if let Some(d) = description.filter(|d| !d.is_empty()) {
+        body["description"] = serde_json::json!(d);
+    }
     make_request("POST", &path, creds, Some(&body)).await
 }
 
@@ -2012,6 +2376,8 @@ pub async fn update_service(
 /// # Arguments
 /// * `service_id` - Service ID to delete
 /// * `creds` - API credentials
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
 pub async fn delete_service(service_id: &str, creds: &Credentials) -> Result<()> {
     let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
     let _: serde_json::Value = make_request("DELETE", &path, creds, None::<&()>).await?;
@@ -2068,6 +2434,8 @@ pub async fn lock_service(service_id: &str, creds: &Credentials) -> Result<Servi
 ///
 /// # Returns
 /// Updated Service information
+///
+/// May require sudo OTP confirmation (428 handled by `make_request`).
 pub async fn unlock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}/unlock", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
@@ -3183,6 +3551,19 @@ struct CliOptions {
     clone_name: Option<String>,
     clone_shell: Option<String>,
     clone_ports: Option<String>,
+
+    // Image options (--list/--info/--delete/--lock/--unlock/--clone/--name/
+    // --ports/--bootstrap/--network share fields with snapshot/service)
+    image_filter: Option<String>,          // --owned / --shared / --public
+    image_publish: Option<String>,         // --publish SOURCE_ID
+    image_source_type: Option<String>,     // --source-type TYPE
+    image_description: Option<String>,     // --description D
+    image_visibility: Option<(String, Option<String>)>, // --visibility ID MODE
+    image_grant: Option<(String, Option<String>)>,      // --grant ID KEY
+    image_revoke: Option<(String, Option<String>)>,     // --revoke ID KEY
+    image_trusted: Option<String>,         // --trusted ID
+    image_transfer: Option<(String, Option<String>)>,   // --transfer ID KEY
+    image_spawn: Option<String>,           // --spawn ID
 }
 
 fn print_help() {
@@ -3194,6 +3575,7 @@ USAGE:
     un session [OPTIONS]                 Interactive session
     un service [OPTIONS]                 Manage services
     un snapshot [OPTIONS]                Manage snapshots
+    un image [OPTIONS]                   Manage images
     un key                               Check API key
     un key --rotate [--otp CODE]         Rotate API secret (sudo OTP)
     un key --buy-credit                  Buy credit in browser
@@ -3267,6 +3649,27 @@ SNAPSHOT COMMANDS:
     un snapshot --lock ID          Prevent deletion
     un snapshot --unlock ID        Allow deletion
     un snapshot --clone ID         Clone snapshot
+
+IMAGE COMMANDS:
+    un image --list                List all accessible images (also -l)
+    un image --owned               List images you own
+    un image --shared              List images shared with you
+    un image --public              List public images
+    un image --info ID             Get image details
+    un image --publish ID --source-type TYPE [--name N] [--description D]
+                                   Publish service/snapshot as image
+    un image --delete ID           Delete image (sudo OTP)
+    un image --lock ID             Prevent deletion
+    un image --unlock ID           Allow deletion (sudo OTP)
+    un image --visibility ID MODE  Set private, unlisted, or public
+    un image --grant ID KEY        Grant access to API key
+    un image --revoke ID KEY       Revoke access from API key
+    un image --trusted ID          List trusted API keys
+    un image --transfer ID KEY     Transfer ownership
+    un image --spawn ID [--name N] [--ports P] [--bootstrap CMD] [--network MODE]
+                                   Spawn service from image
+    un image --clone ID [--name N] [--description D]
+                                   Clone image
 
 EXAMPLES:
     un script.py                   Execute Python script
@@ -3658,11 +4061,77 @@ fn parse_args(args: &[String]) -> CliOptions {
                     i += 1;
                 }
             }
+            "--owned" | "--shared" | "--public" => {
+                opts.image_filter = Some(arg[2..].to_string());
+                i += 1;
+            }
+            "--publish" => {
+                if i + 1 < args.len() {
+                    opts.image_publish = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--source-type" => {
+                if i + 1 < args.len() {
+                    opts.image_source_type = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--description" => {
+                if i + 1 < args.len() {
+                    opts.image_description = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--trusted" => {
+                if i + 1 < args.len() {
+                    opts.image_trusted = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--spawn" => {
+                if i + 1 < args.len() {
+                    opts.image_spawn = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--visibility" | "--grant" | "--revoke" | "--transfer" => {
+                // Two-value flags: ID then MODE/KEY.
+                if i + 1 < args.len() {
+                    let id = args[i + 1].clone();
+                    let second = if i + 2 < args.len() && !args[i + 2].starts_with('-') {
+                        Some(args[i + 2].clone())
+                    } else {
+                        None
+                    };
+                    let step = if second.is_some() { 3 } else { 2 };
+                    let pair = Some((id, second));
+                    match arg.as_str() {
+                        "--visibility" => opts.image_visibility = pair,
+                        "--grant" => opts.image_grant = pair,
+                        "--revoke" => opts.image_revoke = pair,
+                        _ => opts.image_transfer = pair,
+                    }
+                    i += step;
+                } else {
+                    i += 1;
+                }
+            }
             _ => {
                 // Positional argument or subcommand
                 if opts.command.is_none() && !arg.starts_with('-') {
                     match arg.as_str() {
-                        "session" | "service" | "snapshot" | "key" | "env" => {
+                        "session" | "service" | "snapshot" | "image" | "key" | "env" => {
                             if opts.command.is_some() {
                                 opts.subcommand = Some(arg.clone());
                             } else {
@@ -4438,6 +4907,303 @@ async fn cmd_snapshot(opts: &CliOptions) -> i32 {
     }
 }
 
+fn format_image_list(images: &[LxdImage]) {
+    if images.is_empty() {
+        println!("No images found.");
+        return;
+    }
+    println!("{:<40} {:<20} {:<10} {}", "ID", "NAME", "VISIBILITY", "CREATED");
+    for img in images {
+        println!(
+            "{:<40} {:<20} {:<10} {}",
+            img.id(), img.name, img.visibility, img.created_at
+        );
+    }
+}
+
+fn print_image_info(img: &LxdImage) {
+    println!("Image ID: {}", img.id());
+    println!("Name: {}", img.name);
+    println!("Description: {}", img.description);
+    println!("Source Type: {}", img.source_type);
+    println!("Source ID: {}", img.source_id);
+    println!("Visibility: {}", img.visibility);
+    println!("Locked: {}", img.locked);
+    if !img.fingerprint.is_empty() {
+        println!("Fingerprint: {}", img.fingerprint);
+    }
+    println!("Size: {} bytes", img.size_bytes);
+    println!("Created: {}", img.created_at);
+}
+
+fn print_image_help() {
+    println!("Usage: un image [OPTIONS]
+
+Options:
+    -l, --list                     List all accessible images
+    --owned                        List images you own
+    --shared                       List images shared with you
+    --public                       List public images
+    --info ID                      Get image details
+    --publish ID --source-type TYPE [--name N] [--description D]
+                                   Publish a service or snapshot as an image
+    --delete ID                    Delete image (may require sudo OTP)
+    --lock ID                      Lock image to prevent deletion
+    --unlock ID                    Unlock image (may require sudo OTP)
+    --visibility ID MODE           Set visibility: private, unlisted, public
+    --grant ID KEY                 Grant access to an API key
+    --revoke ID KEY                Revoke access from an API key
+    --trusted ID                   List trusted API keys
+    --transfer ID KEY              Transfer ownership to an API key
+    --spawn ID [--name N] [--ports P] [--bootstrap CMD] [--network MODE]
+                                   Spawn a new service from an image
+    --clone ID [--name N] [--description D]
+                                   Clone an image");
+}
+
+/// Report an image CLI API error and return our exit code.
+fn image_cli_error(e: UnsandboxError) -> i32 {
+    eprintln!("Error: {}", e);
+    match e {
+        UnsandboxError::InvalidInput { .. } => EXIT_INVALID_ARGS,
+        UnsandboxError::ApiError { status: 401, .. } => EXIT_AUTH_ERROR,
+        _ => EXIT_API_ERROR,
+    }
+}
+
+async fn cmd_image(opts: &CliOptions) -> i32 {
+    if opts.help {
+        print_image_help();
+        return EXIT_SUCCESS;
+    }
+
+    let creds = match get_credentials(opts) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return EXIT_AUTH_ERROR;
+        }
+    };
+
+    if opts.snapshot_list || opts.image_filter.is_some() {
+        return match list_images(opts.image_filter.as_deref(), &creds).await {
+            Ok(images) => {
+                format_image_list(&images);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.snapshot_info {
+        return match get_image(id, &creds).await {
+            Ok(img) => {
+                print_image_info(&img);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref source_id) = opts.image_publish {
+        let source_type = match opts.image_source_type.as_deref() {
+            Some(t) => t,
+            None => {
+                eprintln!("Error: --publish requires --source-type (service or snapshot)");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        return match image_publish(
+            source_type,
+            source_id,
+            opts.service_name.as_deref(),
+            opts.image_description.as_deref(),
+            &creds,
+        )
+        .await
+        {
+            Ok(img) => {
+                println!("Image published: {}", img.id());
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.snapshot_delete {
+        return match delete_image(id, &creds).await {
+            Ok(()) => {
+                println!("Image {} deleted.", id);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.snapshot_lock {
+        return match lock_image(id, &creds).await {
+            Ok(_) => {
+                println!("Image {} locked.", id);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.snapshot_unlock {
+        return match unlock_image(id, &creds).await {
+            Ok(_) => {
+                println!("Image {} unlocked.", id);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some((ref id, ref mode)) = opts.image_visibility {
+        let mode = match mode.as_deref() {
+            Some(m) => m,
+            None => {
+                eprintln!("Error: --visibility requires ID and MODE (private, unlisted, or public)");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        return match set_image_visibility(id, mode, &creds).await {
+            Ok(_) => {
+                println!("Image {} visibility set to {}.", id, mode);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some((ref id, ref key)) = opts.image_grant {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --grant requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        return match grant_image_access(id, key, &creds).await {
+            Ok(_) => {
+                println!("Access to image {} granted to {}.", id, key);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some((ref id, ref key)) = opts.image_revoke {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --revoke requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        return match revoke_image_access(id, key, &creds).await {
+            Ok(_) => {
+                println!("Access to image {} revoked from {}.", id, key);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.image_trusted {
+        return match list_image_trusted(id, &creds).await {
+            Ok(keys) => {
+                if keys.is_empty() {
+                    println!("No trusted keys.");
+                } else {
+                    for k in keys {
+                        println!("{}", k);
+                    }
+                }
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some((ref id, ref key)) = opts.image_transfer {
+        let key = match key.as_deref() {
+            Some(k) => k,
+            None => {
+                eprintln!("Error: --transfer requires ID and KEY");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        return match transfer_image(id, key, &creds).await {
+            Ok(_) => {
+                println!("Image {} transferred to {}.", id, key);
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.image_spawn {
+        let mut ports: Option<Vec<u16>> = None;
+        if let Some(ref ps) = opts.service_ports {
+            let mut parsed = Vec::new();
+            for p in ps.split(',').map(|p| p.trim()).filter(|p| !p.is_empty()) {
+                match p.parse::<u16>() {
+                    Ok(n) => parsed.push(n),
+                    Err(_) => {
+                        eprintln!("Error: invalid port '{}'", p);
+                        return EXIT_INVALID_ARGS;
+                    }
+                }
+            }
+            ports = Some(parsed);
+        }
+        let spawn_opts = SpawnFromImageOptions {
+            name: opts.service_name.clone(),
+            ports,
+            bootstrap: opts.service_bootstrap.clone(),
+            network_mode: opts.network.clone(),
+        };
+        return match spawn_from_image(id, &spawn_opts, &creds).await {
+            Ok(res) => {
+                println!("Service spawned: {}", res.service_id);
+                if !res.url.is_empty() {
+                    println!("URL: {}", res.url);
+                }
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    if let Some(ref id) = opts.snapshot_clone {
+        return match clone_image(
+            id,
+            opts.service_name.as_deref(),
+            opts.image_description.as_deref(),
+            &creds,
+        )
+        .await
+        {
+            Ok(img) => {
+                println!("Image cloned: {}", img.id());
+                EXIT_SUCCESS
+            }
+            Err(e) => image_cli_error(e),
+        };
+    }
+
+    // Default: list all accessible images
+    match list_images(None, &creds).await {
+        Ok(images) => {
+            format_image_list(&images);
+            EXIT_SUCCESS
+        }
+        Err(e) => image_cli_error(e),
+    }
+}
+
 async fn cmd_key(opts: &CliOptions) -> i32 {
     let creds = match get_credentials(opts) {
         Ok(c) => c,
@@ -4756,7 +5522,11 @@ async fn cli_main_async() -> i32 {
     let opts = parse_args(&args);
 
     if opts.help {
-        print_help();
+        if opts.command.as_deref() == Some("image") {
+            print_image_help();
+        } else {
+            print_help();
+        }
         return EXIT_SUCCESS;
     }
 
@@ -4770,6 +5540,7 @@ async fn cli_main_async() -> i32 {
         Some("session") => cmd_session(&opts).await,
         Some("service") => cmd_service(&opts).await,
         Some("snapshot") => cmd_snapshot(&opts).await,
+        Some("image") => cmd_image(&opts).await,
         Some("key") => cmd_key(&opts).await,
         None => {
             // Default: execute code

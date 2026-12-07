@@ -617,7 +617,7 @@ class UnsandboxAsync {
     public function deleteSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/snapshots/{$sid}", $publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/snapshots/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -645,7 +645,7 @@ class UnsandboxAsync {
     public function unlockSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         $sid = self::validatePathSegment($snapshotId, 'snapshotId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/snapshots/{$sid}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequestWithSudo('POST', "/snapshots/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -683,6 +683,299 @@ class UnsandboxAsync {
         }
 
         return $this->makeRequest('POST', "/snapshots/{$sid}/clone", $publicKey, $secretKey, $data);
+    }
+
+    // =========================================================================
+    // Image Methods
+    // =========================================================================
+
+    /**
+     * Publish an image from a service or snapshot.
+     *
+     * @param string $sourceType Source type: "service" or "snapshot"
+     * @param string $sourceId Service ID or Snapshot ID to publish from
+     * @param string|null $name Optional name for the image
+     * @param string|null $description Optional description for the image
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with image_id and image details
+     */
+    public function imagePublish(
+        string $sourceType,
+        string $sourceId,
+        ?string $name = null,
+        ?string $description = null,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+
+        $data = [
+            'source_type' => $sourceType,
+            'source_id' => $sourceId,
+        ];
+        if ($name !== null) {
+            $data['name'] = $name;
+        }
+        if ($description !== null) {
+            $data['description'] = $description;
+        }
+
+        return $this->makeRequest('POST', '/images', $publicKey, $secretKey, $data);
+    }
+
+    /**
+     * List images, optionally filtered.
+     *
+     * @param string|null $filterType Optional filter: "owned", "shared", "public", or null for all
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to list of image arrays
+     */
+    public function listImages(?string $filterType = null, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $ft = $filterType !== null ? self::validatePathSegment($filterType, 'filterType') : null;
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+
+        $path = $ft !== null ? "/images/{$ft}" : '/images';
+        return $this->makeRequest('GET', $path, $publicKey, $secretKey)->then(function (array $response) {
+            return $response['images'] ?? [];
+        });
+    }
+
+    /**
+     * Get details of a specific image.
+     *
+     * @param string $imageId Image ID
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to image details
+     */
+    public function getImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('GET', "/images/{$iid}", $publicKey, $secretKey);
+    }
+
+    /**
+     * Delete an image (may require sudo OTP confirmation via HTTP 428).
+     *
+     * @param string $imageId Image ID to delete
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with deletion confirmation
+     */
+    public function deleteImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/images/{$iid}", $publicKey, $secretKey);
+    }
+
+    /**
+     * Lock an image to prevent deletion.
+     *
+     * @param string $imageId Image ID to lock
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with lock confirmation
+     */
+    public function lockImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/images/{$iid}/lock", $publicKey, $secretKey, []);
+    }
+
+    /**
+     * Unlock an image to allow deletion (may require sudo OTP confirmation via HTTP 428).
+     *
+     * @param string $imageId Image ID to unlock
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with unlock confirmation
+     */
+    public function unlockImage(string $imageId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequestWithSudo('POST', "/images/{$iid}/unlock", $publicKey, $secretKey, []);
+    }
+
+    /**
+     * Set visibility of an image.
+     *
+     * @param string $imageId Image ID
+     * @param string $visibility Visibility level: "private", "unlisted", or "public"
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with visibility update confirmation
+     */
+    public function setImageVisibility(
+        string $imageId,
+        string $visibility,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/images/{$iid}/visibility", $publicKey, $secretKey, [
+            'visibility' => $visibility,
+        ]);
+    }
+
+    /**
+     * Grant access to an image for another API key.
+     *
+     * @param string $imageId Image ID
+     * @param string $trustedApiKey The API key to grant access to
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with grant confirmation
+     */
+    public function grantImageAccess(
+        string $imageId,
+        string $trustedApiKey,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/images/{$iid}/grant", $publicKey, $secretKey, [
+            'trusted_api_key' => $trustedApiKey,
+        ]);
+    }
+
+    /**
+     * Revoke access to an image from another API key.
+     *
+     * @param string $imageId Image ID
+     * @param string $trustedApiKey The API key to revoke access from
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with revoke confirmation
+     */
+    public function revokeImageAccess(
+        string $imageId,
+        string $trustedApiKey,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/images/{$iid}/revoke", $publicKey, $secretKey, [
+            'trusted_api_key' => $trustedApiKey,
+        ]);
+    }
+
+    /**
+     * List API keys that have been granted access to an image.
+     *
+     * @param string $imageId Image ID
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to list of trusted API key information
+     */
+    public function listImageTrusted(string $imageId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('GET', "/images/{$iid}/trusted", $publicKey, $secretKey)->then(function (array $response) {
+            return $response['trusted'] ?? [];
+        });
+    }
+
+    /**
+     * Transfer ownership of an image to another API key.
+     *
+     * @param string $imageId Image ID to transfer
+     * @param string $toApiKey The API key to transfer ownership to
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with transfer confirmation
+     */
+    public function transferImage(
+        string $imageId,
+        string $toApiKey,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('POST', "/images/{$iid}/transfer", $publicKey, $secretKey, [
+            'to_api_key' => $toApiKey,
+        ]);
+    }
+
+    /**
+     * Spawn a new service from an image.
+     *
+     * @param string $imageId Image ID to spawn from
+     * @param string|null $name Optional service name
+     * @param array|string|null $ports Optional port(s) to expose (array of ints or comma-separated string)
+     * @param string|null $bootstrap Optional bootstrap command or URL
+     * @param string $networkMode Network mode: "zerotrust" or "semitrusted"
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with spawned service info
+     */
+    public function spawnFromImage(
+        string $imageId,
+        ?string $name = null,
+        $ports = null,
+        ?string $bootstrap = null,
+        string $networkMode = 'zerotrust',
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+
+        $data = [
+            'network_mode' => $networkMode,
+        ];
+        if ($name !== null) {
+            $data['name'] = $name;
+        }
+        if ($ports !== null) {
+            if (is_string($ports)) {
+                $ports = array_values(array_map('intval', array_filter(array_map('trim', explode(',', $ports)), function ($p) {
+                    return $p !== '';
+                })));
+            }
+            $data['ports'] = $ports;
+        }
+        if ($bootstrap !== null) {
+            $data['bootstrap'] = $bootstrap;
+        }
+
+        return $this->makeRequest('POST', "/images/{$iid}/spawn", $publicKey, $secretKey, $data);
+    }
+
+    /**
+     * Clone an image to create a new image with a different name/description.
+     *
+     * @param string $imageId Image ID to clone
+     * @param string|null $name Optional name for the cloned image
+     * @param string|null $description Optional description for the cloned image
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to response array with cloned image info
+     */
+    public function cloneImage(
+        string $imageId,
+        ?string $name = null,
+        ?string $description = null,
+        ?string $publicKey = null,
+        ?string $secretKey = null
+    ): PromiseInterface {
+        $iid = self::validatePathSegment($imageId, 'imageId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+
+        $data = [];
+        if ($name !== null) {
+            $data['name'] = $name;
+        }
+        if ($description !== null) {
+            $data['description'] = $description;
+        }
+
+        return $this->makeRequest('POST', "/images/{$iid}/clone", $publicKey, $secretKey, $data);
     }
 
     // =========================================================================
@@ -983,7 +1276,7 @@ class UnsandboxAsync {
     public function deleteService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('DELETE', "/services/{$sid}", $publicKey, $secretKey);
+        return $this->makeRequestWithSudo('DELETE', "/services/{$sid}", $publicKey, $secretKey);
     }
 
     /**
@@ -1039,7 +1332,7 @@ class UnsandboxAsync {
     public function unlockService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$sid}/unlock", $publicKey, $secretKey, []);
+        return $this->makeRequestWithSudo('POST', "/services/{$sid}/unlock", $publicKey, $secretKey, []);
     }
 
     /**
@@ -1892,6 +2185,92 @@ class UnsandboxAsync {
     }
 
     /**
+     * Make an authenticated request with sudo OTP challenge handling.
+     *
+     * If the server answers 428 (Precondition Required), prompt on an interactive
+     * terminal for the one-time code emailed to the key owner, then retry once with
+     * a fresh X-Timestamp/X-Signature plus X-Sudo-OTP and X-Sudo-Challenge headers.
+     * Non-interactive stdin or an empty code rejects with AsyncApiException.
+     *
+     * Used for destructive operations: service destroy/unlock, snapshot delete/unlock,
+     * image delete/unlock.
+     *
+     * @param string $method HTTP method
+     * @param string $path API endpoint path
+     * @param string $publicKey API public key
+     * @param string $secretKey API secret key
+     * @param array|null $data Request data (optional)
+     * @return PromiseInterface Resolves to decoded JSON response array
+     */
+    private function makeRequestWithSudo(string $method, string $path, string $publicKey, string $secretKey, ?array $data = null): PromiseInterface {
+        // An empty body is the object {} (json_encode([]) gives [])
+        $body = $data !== null ? ($data === [] ? '{}' : json_encode($data)) : '';
+        $signBody = $data !== null ? $body : null;
+
+        $send = function (?string $otp, ?string $challenge) use ($method, $path, $publicKey, $secretKey, $data, $body, $signBody): PromiseInterface {
+            $timestamp = time();
+            $headers = [
+                'Authorization' => 'Bearer ' . $publicKey,
+                'X-Timestamp' => (string)$timestamp,
+                'X-Signature' => $this->signRequest($secretKey, $timestamp, $method, $path, $signBody),
+                'Content-Type' => 'application/json',
+            ];
+            if ($otp !== null) {
+                $headers['X-Sudo-OTP'] = $otp;
+                $headers['X-Sudo-Challenge'] = $challenge ?? '';
+            }
+            $options = [
+                'headers' => $headers,
+                'allow_redirects' => false,
+                'http_errors' => false,
+            ];
+            if ($data !== null) {
+                $options['body'] = $body;
+            }
+            return $this->httpClient->requestAsync($method, $path, $options);
+        };
+
+        $onTransportError = function ($exception) {
+            throw self::toApiException($exception);
+        };
+
+        return $send(null, null)->then(
+            function ($response) use ($send, $onTransportError) {
+                if ((int)$response->getStatusCode() !== 428) {
+                    return self::decodeHttpResponse($response);
+                }
+
+                $challengeData = json_decode((string)$response->getBody(), true);
+                $challengeId = is_array($challengeData) ? (string)($challengeData['challenge_id'] ?? '') : '';
+
+                if (!defined('STDIN') || !stream_isatty(STDIN)) {
+                    throw new AsyncApiException(
+                        'Confirmation required (HTTP 428): cannot read sudo OTP in non-interactive mode',
+                        428,
+                        is_array($challengeData) ? $challengeData : null
+                    );
+                }
+
+                fwrite(STDERR, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m\n");
+                fwrite(STDERR, "Enter OTP: ");
+                $line = fgets(STDIN);
+                $otp = trim($line === false ? '' : $line);
+                if ($otp === '') {
+                    throw new AsyncApiException('Operation cancelled', 428);
+                }
+
+                return $send($otp, $challengeId)->then(
+                    function ($retryResponse) {
+                        return self::decodeHttpResponse($retryResponse);
+                    },
+                    $onTransportError
+                );
+            },
+            $onTransportError
+        );
+    }
+
+    /**
      * Make an authenticated HTTP request with raw body content (non-JSON) asynchronously.
      *
      * @param string $method HTTP method (PUT, POST, etc.)
@@ -2411,6 +2790,9 @@ HELP;
                 case 'snapshot':
                     $this->cliHandleSnapshot(array_slice($args, 1), $opts);
                     break;
+                case 'image':
+                    $this->cliHandleImage(array_slice($args, 1), $opts);
+                    break;
                 case 'key':
                     if ($opts['rotate']) {
                         $this->cliHandleKeyRotate($opts);
@@ -2508,6 +2890,7 @@ HELP;
                 $i++;
                 $opts['secret_key'] = $argv[$i] ?? null;
             } elseif ($arg === '-n' || $arg === '--network') {
+                // Also consumed by `image --spawn ID --network MODE`
                 $i++;
                 $opts['network'] = $argv[$i] ?? 'zerotrust';
             } elseif ($arg === '--os' || strpos($arg, '--os=') === 0) {
@@ -3309,6 +3692,354 @@ HELP;
     }
 
     /**
+     * Handle image subcommand.
+     *
+     * @param array $args Command arguments
+     * @param array $opts Global options
+     */
+    private function cliHandleImage(array $args, array $opts): void {
+        $imageOpts = $this->cliParseImageOptions($args);
+
+        if ($imageOpts['help']) {
+            $this->cliShowImageHelp();
+            return;
+        }
+
+        if ($imageOpts['list'] || $imageOpts['filter'] !== null) {
+            $images = $this->listImages($imageOpts['filter'])->wait();
+            $this->cliPrintImagesTable($images);
+            return;
+        }
+
+        if ($imageOpts['info']) {
+            $image = $this->getImage($imageOpts['info'])->wait();
+            $this->cliPrintImageInfo($image);
+            return;
+        }
+
+        if ($imageOpts['publish']) {
+            if (empty($imageOpts['sourceType'])) {
+                $this->cliError("--source-type required for --publish (service or snapshot)");
+                exit(2);
+            }
+            if (!in_array($imageOpts['sourceType'], ['service', 'snapshot'], true)) {
+                $this->cliError("--source-type must be service or snapshot");
+                exit(2);
+            }
+            $result = $this->imagePublish(
+                $imageOpts['sourceType'],
+                $imageOpts['publish'],
+                $imageOpts['name'],
+                $imageOpts['description']
+            )->wait();
+            $imageId = $result['image_id'] ?? $result['id'] ?? '';
+            echo "Image published: {$imageId}\n";
+            return;
+        }
+
+        if ($imageOpts['delete']) {
+            if (!$opts['yes']) {
+                fwrite(STDERR, "Warning: This will permanently delete the image. Use -y to confirm.\n");
+                exit(2);
+            }
+            $this->deleteImage($imageOpts['delete'])->wait();
+            echo "Image deleted: " . $imageOpts['delete'] . "\n";
+            return;
+        }
+
+        if ($imageOpts['lock']) {
+            $this->lockImage($imageOpts['lock'])->wait();
+            echo "Image locked: " . $imageOpts['lock'] . "\n";
+            return;
+        }
+
+        if ($imageOpts['unlock']) {
+            $this->unlockImage($imageOpts['unlock'])->wait();
+            echo "Image unlocked: " . $imageOpts['unlock'] . "\n";
+            return;
+        }
+
+        if ($imageOpts['visibility']) {
+            $mode = $imageOpts['visibilityMode'];
+            if ($mode === null || !in_array($mode, ['private', 'unlisted', 'public'], true)) {
+                $this->cliError("--visibility ID MODE: MODE must be private, unlisted, or public");
+                exit(2);
+            }
+            $this->setImageVisibility($imageOpts['visibility'], $mode)->wait();
+            echo "Image {$imageOpts['visibility']} visibility set to {$mode}\n";
+            return;
+        }
+
+        if ($imageOpts['grant']) {
+            if (empty($imageOpts['grantKey'])) {
+                $this->cliError("--grant ID KEY: trusted API key required");
+                exit(2);
+            }
+            $this->grantImageAccess($imageOpts['grant'], $imageOpts['grantKey'])->wait();
+            echo "Access granted to {$imageOpts['grantKey']} for image {$imageOpts['grant']}\n";
+            return;
+        }
+
+        if ($imageOpts['revoke']) {
+            if (empty($imageOpts['revokeKey'])) {
+                $this->cliError("--revoke ID KEY: trusted API key required");
+                exit(2);
+            }
+            $this->revokeImageAccess($imageOpts['revoke'], $imageOpts['revokeKey'])->wait();
+            echo "Access revoked from {$imageOpts['revokeKey']} for image {$imageOpts['revoke']}\n";
+            return;
+        }
+
+        if ($imageOpts['trusted']) {
+            $trusted = $this->listImageTrusted($imageOpts['trusted'])->wait();
+            if (empty($trusted)) {
+                echo "No trusted keys for image {$imageOpts['trusted']}.\n";
+                return;
+            }
+            foreach ($trusted as $entry) {
+                if (is_array($entry)) {
+                    echo ($entry['api_key'] ?? $entry['trusted_api_key'] ?? $entry['public_key'] ?? json_encode($entry)) . "\n";
+                } else {
+                    echo $entry . "\n";
+                }
+            }
+            return;
+        }
+
+        if ($imageOpts['transfer']) {
+            if (empty($imageOpts['transferKey'])) {
+                $this->cliError("--transfer ID KEY: destination API key required");
+                exit(2);
+            }
+            $this->transferImage($imageOpts['transfer'], $imageOpts['transferKey'])->wait();
+            echo "Image {$imageOpts['transfer']} transferred to {$imageOpts['transferKey']}\n";
+            return;
+        }
+
+        if ($imageOpts['spawn']) {
+            $ports = null;
+            if (!empty($imageOpts['ports'])) {
+                $ports = array_values(array_map('intval', array_filter(array_map('trim', explode(',', $imageOpts['ports'])), function ($p) {
+                    return $p !== '';
+                })));
+            }
+            $network = $opts['network'] ?? 'zerotrust';
+            $result = $this->spawnFromImage(
+                $imageOpts['spawn'],
+                $imageOpts['name'],
+                $ports,
+                $imageOpts['bootstrap'],
+                $network
+            )->wait();
+            $serviceId = $result['service_id'] ?? $result['id'] ?? '';
+            echo "Service spawned: {$serviceId}\n";
+            return;
+        }
+
+        if ($imageOpts['clone']) {
+            $result = $this->cloneImage($imageOpts['clone'], $imageOpts['name'], $imageOpts['description'])->wait();
+            $imageId = $result['image_id'] ?? $result['id'] ?? '';
+            echo "Image cloned: {$imageId}\n";
+            return;
+        }
+
+        $this->cliError("No action specified for image command. Use --list, --info, --publish, --delete, --spawn, --clone, etc.");
+        $this->cliShowImageHelp();
+        exit(2);
+    }
+
+    /**
+     * Parse image-specific options.
+     *
+     * @param array $args Arguments to parse
+     * @return array Parsed options
+     */
+    private function cliParseImageOptions(array $args): array {
+        $opts = [
+            'help' => false,
+            'list' => false,
+            'filter' => null,
+            'info' => null,
+            'publish' => null,
+            'sourceType' => null,
+            'delete' => null,
+            'lock' => null,
+            'unlock' => null,
+            'visibility' => null,
+            'visibilityMode' => null,
+            'grant' => null,
+            'grantKey' => null,
+            'revoke' => null,
+            'revokeKey' => null,
+            'trusted' => null,
+            'transfer' => null,
+            'transferKey' => null,
+            'spawn' => null,
+            'clone' => null,
+            'name' => null,
+            'description' => null,
+            'ports' => null,
+            'bootstrap' => null,
+        ];
+
+        $i = 0;
+        $n = count($args);
+        while ($i < $n) {
+            $arg = $args[$i];
+
+            if ($arg === 'help') {
+                $opts['help'] = true;
+            } elseif ($arg === '--list' || $arg === '-l') {
+                $opts['list'] = true;
+            } elseif ($arg === '--owned') {
+                $opts['filter'] = 'owned';
+            } elseif ($arg === '--shared') {
+                $opts['filter'] = 'shared';
+            } elseif ($arg === '--public') {
+                $opts['filter'] = 'public';
+            } elseif ($arg === '--info') {
+                $opts['info'] = $args[++$i] ?? null;
+            } elseif ($arg === '--publish') {
+                $opts['publish'] = $args[++$i] ?? null;
+            } elseif ($arg === '--source-type') {
+                $opts['sourceType'] = $args[++$i] ?? null;
+            } elseif ($arg === '--delete') {
+                $opts['delete'] = $args[++$i] ?? null;
+            } elseif ($arg === '--lock') {
+                $opts['lock'] = $args[++$i] ?? null;
+            } elseif ($arg === '--unlock') {
+                $opts['unlock'] = $args[++$i] ?? null;
+            } elseif ($arg === '--visibility') {
+                $opts['visibility'] = $args[++$i] ?? null;
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
+                    $opts['visibilityMode'] = $args[++$i];
+                }
+            } elseif ($arg === '--grant') {
+                $opts['grant'] = $args[++$i] ?? null;
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
+                    $opts['grantKey'] = $args[++$i];
+                }
+            } elseif ($arg === '--revoke') {
+                $opts['revoke'] = $args[++$i] ?? null;
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
+                    $opts['revokeKey'] = $args[++$i];
+                }
+            } elseif ($arg === '--trusted') {
+                $opts['trusted'] = $args[++$i] ?? null;
+            } elseif ($arg === '--transfer') {
+                $opts['transfer'] = $args[++$i] ?? null;
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
+                    $opts['transferKey'] = $args[++$i];
+                }
+            } elseif ($arg === '--spawn') {
+                $opts['spawn'] = $args[++$i] ?? null;
+            } elseif ($arg === '--clone') {
+                $opts['clone'] = $args[++$i] ?? null;
+            } elseif ($arg === '--name') {
+                $opts['name'] = $args[++$i] ?? null;
+            } elseif ($arg === '--description') {
+                $opts['description'] = $args[++$i] ?? null;
+            } elseif ($arg === '--ports') {
+                $opts['ports'] = $args[++$i] ?? null;
+            } elseif ($arg === '--bootstrap') {
+                $opts['bootstrap'] = $args[++$i] ?? null;
+            } else {
+                $this->cliError("Unknown image option: {$arg}");
+                $this->cliShowImageHelp();
+                exit(2);
+            }
+
+            $i++;
+        }
+
+        return $opts;
+    }
+
+    /**
+     * Print images list in tabular format.
+     *
+     * @param array $images Images to print
+     */
+    private function cliPrintImagesTable(array $images): void {
+        if (empty($images)) {
+            echo "No images found.\n";
+            return;
+        }
+
+        printf("%-38s  %-20s  %-10s  %-10s  %s\n", 'ID', 'NAME', 'VISIBILITY', 'SOURCE', 'CREATED');
+
+        foreach ($images as $image) {
+            if (!is_array($image)) {
+                continue;
+            }
+            printf(
+                "%-38s  %-20s  %-10s  %-10s  %s\n",
+                substr((string)($image['image_id'] ?? $image['id'] ?? '-'), 0, 38),
+                substr((string)($image['name'] ?? '-'), 0, 20),
+                substr((string)($image['visibility'] ?? 'private'), 0, 10),
+                substr((string)($image['source_type'] ?? '-'), 0, 10),
+                (string)($image['created_at'] ?? '-')
+            );
+        }
+    }
+
+    /**
+     * Print image information.
+     *
+     * @param array $image Image data
+     */
+    private function cliPrintImageInfo(array $image): void {
+        echo "ID: " . ($image['image_id'] ?? $image['id'] ?? '-') . "\n";
+        foreach ([
+            'name' => 'Name',
+            'description' => 'Description',
+            'visibility' => 'Visibility',
+            'source_type' => 'Source Type',
+            'source_id' => 'Source ID',
+            'size' => 'Size',
+            'created_at' => 'Created',
+        ] as $key => $label) {
+            if (isset($image[$key]) && $image[$key] !== '' && !is_array($image[$key])) {
+                echo "{$label}: {$image[$key]}\n";
+            }
+        }
+        if (isset($image['locked'])) {
+            echo "Locked: " . ($image['locked'] ? 'yes' : 'no') . "\n";
+        }
+    }
+
+    /**
+     * Show image subcommand help.
+     */
+    private function cliShowImageHelp(): void {
+        echo <<<HELP
+Usage: php UnsandboxAsync.php image [options]
+
+IMAGE OPTIONS:
+    --list, -l              List all images
+    --owned                 List images owned by this key
+    --shared                List images shared with this key
+    --public                List public images
+    --info ID               Get image details
+    --publish ID --source-type TYPE [--name N] [--description D]
+                            Publish image from a service or snapshot
+    --delete ID             Delete image (requires -y; sudo OTP)
+    --lock ID               Prevent image deletion
+    --unlock ID             Allow image deletion (sudo OTP)
+    --visibility ID MODE    Set visibility: private, unlisted, or public
+    --grant ID KEY          Grant image access to another API key
+    --revoke ID KEY         Revoke image access from an API key
+    --trusted ID            List API keys with access to the image
+    --transfer ID KEY       Transfer image ownership to another API key
+    --spawn ID [--name N] [--ports P] [--bootstrap CMD] [--network MODE]
+                            Spawn a service from the image
+    --clone ID [--name N] [--description D]
+                            Clone the image
+
+HELP;
+    }
+
+    /**
      * Handle key subcommand.
      *
      * @param array $opts Global options
@@ -3700,6 +4431,7 @@ USAGE:
     php UnsandboxAsync.php session [options]
     php UnsandboxAsync.php service [options]
     php UnsandboxAsync.php snapshot [options]
+    php UnsandboxAsync.php image [options]
     php UnsandboxAsync.php key
     php UnsandboxAsync.php key --rotate [--otp CODE]
     php UnsandboxAsync.php key --buy-credit
@@ -3725,6 +4457,7 @@ COMMANDS:
     session                 Manage interactive sessions
     service                 Manage persistent services
     snapshot                Manage snapshots
+    image                   Manage images (publish, share, spawn, clone)
     key                     Validate API key
     key --rotate [--otp CODE]  Rotate key secret (sudo OTP; updates accounts.csv)
     key --buy-credit        Buy credit in browser
@@ -3785,6 +4518,27 @@ SNAPSHOT OPTIONS:
     --shell SHELL           Shell for cloned session
     --ports PORTS           Ports for cloned service
 
+IMAGE OPTIONS:
+    --list, -l              List all images
+    --owned                 List images owned by this key
+    --shared                List images shared with this key
+    --public                List public images
+    --info ID               Get image details
+    --publish ID --source-type TYPE [--name N] [--description D]
+                            Publish image from a service or snapshot
+    --delete ID             Delete image (requires -y; sudo OTP)
+    --lock ID               Prevent image deletion
+    --unlock ID             Allow image deletion (sudo OTP)
+    --visibility ID MODE    Set visibility: private, unlisted, or public
+    --grant ID KEY          Grant image access to another API key
+    --revoke ID KEY         Revoke image access from an API key
+    --trusted ID            List API keys with access to the image
+    --transfer ID KEY       Transfer image ownership to another API key
+    --spawn ID [--name N] [--ports P] [--bootstrap CMD] [--network MODE]
+                            Spawn a service from the image
+    --clone ID [--name N] [--description D]
+                            Clone the image
+
 EXAMPLES:
     php UnsandboxAsync.php script.py
     php UnsandboxAsync.php -s bash 'echo hello'
@@ -3794,6 +4548,9 @@ EXAMPLES:
     php UnsandboxAsync.php service --name myapp --ports 80 --bootstrap 'python -m http.server 80'
     php UnsandboxAsync.php service --execute <id> 'ls -la'
     php UnsandboxAsync.php snapshot --list
+    php UnsandboxAsync.php image --list
+    php UnsandboxAsync.php image --publish <service-id> --source-type service --name myimage
+    php UnsandboxAsync.php image --spawn <image-id> --name myapp --ports 80
     php UnsandboxAsync.php key
     php UnsandboxAsync.php key --rotate
     php UnsandboxAsync.php paas logs --api --since 1h --grep error

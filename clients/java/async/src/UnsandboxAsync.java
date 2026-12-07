@@ -219,6 +219,29 @@ public class UnsandboxAsync {
         }
     }
 
+    /**
+     * Thrown when a destructive operation answers HTTP 428 (sudo OTP required)
+     * and no interactive TTY is available to collect the one-time code.
+     */
+    public static class SudoChallengeException extends RuntimeException {
+        private final String challengeId;
+        private final String responseBody;
+
+        public SudoChallengeException(String challengeId, String responseBody) {
+            super("Sudo OTP confirmation required (HTTP 428), but stdin is not an interactive TTY");
+            this.challengeId = challengeId;
+            this.responseBody = responseBody;
+        }
+
+        public String getChallengeId() {
+            return challengeId;
+        }
+
+        public String getResponseBody() {
+            return responseBody;
+        }
+    }
+
     /** Parse an error body as a JSON object; empty map on anything else. */
     @SuppressWarnings("unchecked")
     private static Map<String, Object> parseErrorBody(String body) {
@@ -662,6 +685,139 @@ public class UnsandboxAsync {
         return CompletableFuture.supplyAsync(() -> {
             try {
                 return makeRequestSync(method, path, publicKey, secretKey, data);
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+        }, executor);
+    }
+
+    // ========================================================================
+    // Sudo OTP (HTTP 428) Handling for Destructive Operations
+    // ========================================================================
+
+    /**
+     * Signed request with optional sudo headers. Returns {statusCode, body, Retry-After}
+     * for any status so callers can react to 428. Each call signs with a fresh timestamp.
+     */
+    private static Object[] makeRequestWithSudoSync(
+        String method,
+        String path,
+        String publicKey,
+        String secretKey,
+        Map<String, Object> data,
+        String otp,
+        String challengeId
+    ) throws IOException {
+        String url = API_BASE + path;
+        long timestamp = System.currentTimeMillis() / 1000;
+        // A GET carries no body, so it signs none; every other method signs what it sends
+        boolean sendsBody = data != null && !"GET".equals(method);
+        String body = sendsBody ? mapToJson(data) : "";
+
+        String signature = signRequest(secretKey, timestamp, method, path, sendsBody ? body : null);
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        int responseCode;
+        String responseBody;
+        String retryAfter;
+        try {
+            // Never follow redirects: HMAC and sudo headers must not leak to another host
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setReadTimeout(DEFAULT_TIMEOUT_MS);
+            conn.setRequestProperty("Authorization", "Bearer " + publicKey);
+            conn.setRequestProperty("X-Timestamp", String.valueOf(timestamp));
+            conn.setRequestProperty("X-Signature", signature);
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (otp != null) {
+                conn.setRequestProperty("X-Sudo-OTP", otp);
+                conn.setRequestProperty("X-Sudo-Challenge", challengeId != null ? challengeId : "");
+            }
+            // Send every signed body (POST, PUT, DELETE): signed bytes == sent bytes
+            if (sendsBody) {
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            responseCode = conn.getResponseCode();
+            retryAfter = conn.getHeaderField("Retry-After");
+            responseBody = readBody((responseCode >= 200 && responseCode < 300)
+                ? conn.getInputStream()
+                : conn.getErrorStream());
+        } finally {
+            conn.disconnect();
+        }
+        return new Object[]{responseCode, responseBody, retryAfter};
+    }
+
+    /**
+     * Answer a 428 sudo challenge: prompt for our emailed one-time code on an
+     * interactive TTY and retry once with X-Sudo-OTP / X-Sudo-Challenge.
+     * Without a TTY, throws SudoChallengeException instead of hanging on stdin.
+     */
+    private static Object[] handleSudoChallenge(
+        String responseBody,
+        String method,
+        String path,
+        String publicKey,
+        String secretKey,
+        Map<String, Object> data
+    ) throws IOException {
+        String challengeId = "";
+        Object cid = parseErrorBody(responseBody).get("challenge_id");
+        if (cid != null) {
+            challengeId = cid.toString();
+        }
+        if (!stdinIsTerminal()) {
+            throw new SudoChallengeException(challengeId, responseBody);
+        }
+        System.err.println("\033[33mConfirmation required. Check your email for a one-time code.\033[0m");
+        System.err.print("Enter OTP: ");
+        System.err.flush();
+        String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+        String otp = line != null ? line.trim() : "";
+        if (otp.isEmpty()) {
+            throw new IllegalStateException("Operation cancelled - no OTP provided");
+        }
+        return makeRequestWithSudoSync(method, path, publicKey, secretKey, data, otp, challengeId);
+    }
+
+    /** Blocking destructive request: on 428, collect the sudo OTP and retry. */
+    private static Map<String, Object> makeDestructiveRequestSync(
+        String method,
+        String path,
+        String publicKey,
+        String secretKey,
+        Map<String, Object> data
+    ) throws IOException {
+        Object[] resp = makeRequestWithSudoSync(method, path, publicKey, secretKey, data, null, null);
+        if ((Integer) resp[0] == 428) {
+            resp = handleSudoChallenge((String) resp[1], method, path, publicKey, secretKey, data);
+        }
+        int code = (Integer) resp[0];
+        String body = (String) resp[1];
+        if (code < 200 || code >= 300) {
+            throw ApiException.fromResponse(code, body, (String) resp[2]);
+        }
+        return parseJson(body);
+    }
+
+    /**
+     * Destructive operation (delete / unlock) with 428 sudo OTP handling.
+     * If our API answers 428, prompts for the emailed OTP and retries.
+     */
+    private static CompletableFuture<Map<String, Object>> makeDestructiveRequest(
+        String method,
+        String path,
+        String publicKey,
+        String secretKey,
+        Map<String, Object> data
+    ) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return makeDestructiveRequestSync(method, path, publicKey, secretKey, data);
             } catch (IOException e) {
                 throw new CompletionException(e);
             }
@@ -1535,7 +1691,7 @@ public class UnsandboxAsync {
     ) {
         String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/snapshots/" + sid, creds[0], creds[1], null);
+        return makeDestructiveRequest("DELETE", "/snapshots/" + sid, creds[0], creds[1], null);
     }
 
     // ========================================================================
@@ -1915,7 +2071,7 @@ public class UnsandboxAsync {
     ) {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("DELETE", "/services/" + sid, creds[0], creds[1], null);
+        return makeDestructiveRequest("DELETE", "/services/" + sid, creds[0], creds[1], null);
     }
 
     /**
@@ -1987,7 +2143,7 @@ public class UnsandboxAsync {
     ) {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeDestructiveRequest("POST", "/services/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2485,7 +2641,7 @@ public class UnsandboxAsync {
     ) {
         String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/snapshots/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+        return makeDestructiveRequest("POST", "/snapshots/" + sid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
     }
 
     /**
@@ -2510,6 +2666,261 @@ public class UnsandboxAsync {
             data.put("name", name);
         }
         return makeRequest("POST", "/snapshots/" + sid + "/clone", creds[0], creds[1], data);
+    }
+
+    // ========================================================================
+    // Images API Methods (LXD Container Images)
+    // ========================================================================
+
+    /**
+     * Publish a service or snapshot as a portable LXD image (POST /images).
+     *
+     * @param sourceType Source type: "service" or "snapshot"
+     * @param sourceId ID of the service or snapshot to publish
+     * @param name Optional name for the image
+     * @param description Optional description for the image
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture containing response map with image id
+     */
+    public static CompletableFuture<Map<String, Object>> imagePublish(
+        String sourceType,
+        String sourceId,
+        String name,
+        String description,
+        String publicKey,
+        String secretKey
+    ) {
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("source_type", sourceType);
+        data.put("source_id", sourceId);
+        if (name != null && !name.isEmpty()) {
+            data.put("name", name);
+        }
+        if (description != null && !description.isEmpty()) {
+            data.put("description", description);
+        }
+        return makeRequest("POST", "/images", creds[0], creds[1], data);
+    }
+
+    /**
+     * List images accessible to this API key (GET /images or /images/{filterType}).
+     *
+     * @param filterType Optional filter: "owned", "shared", "public", or null for all
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture containing list of image maps
+     */
+    @SuppressWarnings("unchecked")
+    public static CompletableFuture<List<Map<String, Object>>> listImages(
+        String filterType,
+        String publicKey,
+        String secretKey
+    ) {
+        String path = "/images";
+        if (filterType != null && !filterType.isEmpty()) {
+            path = "/images/" + validatePathSegment(filterType, "filterType");
+        }
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("GET", path, creds[0], creds[1], null).thenApply(response -> {
+            List<Map<String, Object>> result = new ArrayList<>();
+            Object images = response.get("images");
+            if (images instanceof List) {
+                for (Object item : (List<?>) images) {
+                    if (item instanceof Map) {
+                        result.add((Map<String, Object>) item);
+                    }
+                }
+            }
+            return result;
+        });
+    }
+
+    /** Get details of a specific image (GET /images/{id}). */
+    public static CompletableFuture<Map<String, Object>> getImage(
+        String imageId,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("GET", "/images/" + iid, creds[0], creds[1], null);
+    }
+
+    /** Delete an image (DELETE /images/{id}); prompts for sudo OTP on HTTP 428. */
+    public static CompletableFuture<Map<String, Object>> deleteImage(
+        String imageId,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeDestructiveRequest("DELETE", "/images/" + iid, creds[0], creds[1], null);
+    }
+
+    /** Lock an image to prevent deletion (POST /images/{id}/lock). */
+    public static CompletableFuture<Map<String, Object>> lockImage(
+        String imageId,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("POST", "/images/" + iid + "/lock", creds[0], creds[1], new LinkedHashMap<>());
+    }
+
+    /** Unlock an image (POST /images/{id}/unlock); prompts for sudo OTP on HTTP 428. */
+    public static CompletableFuture<Map<String, Object>> unlockImage(
+        String imageId,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeDestructiveRequest("POST", "/images/" + iid + "/unlock", creds[0], creds[1], new LinkedHashMap<>());
+    }
+
+    /**
+     * Set image visibility (POST /images/{id}/visibility).
+     *
+     * @param visibility One of "private", "unlisted", "public"
+     */
+    public static CompletableFuture<Map<String, Object>> setImageVisibility(
+        String imageId,
+        String visibility,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        if (!"private".equals(visibility) && !"unlisted".equals(visibility) && !"public".equals(visibility)) {
+            throw new IllegalArgumentException("Invalid visibility: must be private, unlisted, or public");
+        }
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("visibility", visibility);
+        return makeRequest("POST", "/images/" + iid + "/visibility", creds[0], creds[1], data);
+    }
+
+    /** Grant another API key access to an image (POST /images/{id}/grant). */
+    public static CompletableFuture<Map<String, Object>> grantImageAccess(
+        String imageId,
+        String trustedApiKey,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("trusted_api_key", trustedApiKey);
+        return makeRequest("POST", "/images/" + iid + "/grant", creds[0], creds[1], data);
+    }
+
+    /** Revoke another API key's access to an image (POST /images/{id}/revoke). */
+    public static CompletableFuture<Map<String, Object>> revokeImageAccess(
+        String imageId,
+        String trustedApiKey,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("trusted_api_key", trustedApiKey);
+        return makeRequest("POST", "/images/" + iid + "/revoke", creds[0], creds[1], data);
+    }
+
+    /** List API keys trusted for an image (GET /images/{id}/trusted). */
+    public static CompletableFuture<Map<String, Object>> listImageTrusted(
+        String imageId,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        return makeRequest("GET", "/images/" + iid + "/trusted", creds[0], creds[1], null);
+    }
+
+    /** Transfer image ownership to another API key (POST /images/{id}/transfer). */
+    public static CompletableFuture<Map<String, Object>> transferImage(
+        String imageId,
+        String toApiKey,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("to_api_key", toApiKey);
+        return makeRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
+    }
+
+    /**
+     * Spawn a new service from an image (POST /images/{id}/spawn).
+     *
+     * @param imageId Image ID to spawn from
+     * @param name Optional service name
+     * @param ports Optional comma-separated ports (e.g. "80,443")
+     * @param bootstrap Optional bootstrap command
+     * @param networkMode "zerotrust" (default when null) or "semitrusted"
+     */
+    public static CompletableFuture<Map<String, Object>> spawnFromImage(
+        String imageId,
+        String name,
+        String ports,
+        String bootstrap,
+        String networkMode,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        List<Integer> portList = new ArrayList<>();
+        if (ports != null && !ports.isEmpty()) {
+            for (String p : ports.split(",")) {
+                String t = p.trim();
+                if (t.isEmpty()) {
+                    continue;
+                }
+                try {
+                    portList.add(Integer.parseInt(t));
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("Invalid port: " + t);
+                }
+            }
+        }
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("network_mode", (networkMode != null && !networkMode.isEmpty()) ? networkMode : "zerotrust");
+        if (name != null && !name.isEmpty()) {
+            data.put("name", name);
+        }
+        if (!portList.isEmpty()) {
+            data.put("ports", portList);
+        }
+        if (bootstrap != null && !bootstrap.isEmpty()) {
+            data.put("bootstrap", bootstrap);
+        }
+        return makeRequest("POST", "/images/" + iid + "/spawn", creds[0], creds[1], data);
+    }
+
+    /** Clone an image (POST /images/{id}/clone). */
+    public static CompletableFuture<Map<String, Object>> cloneImage(
+        String imageId,
+        String name,
+        String description,
+        String publicKey,
+        String secretKey
+    ) {
+        String iid = validatePathSegment(imageId, "imageId");
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        if (name != null && !name.isEmpty()) {
+            data.put("name", name);
+        }
+        if (description != null && !description.isEmpty()) {
+            data.put("description", description);
+        }
+        return makeRequest("POST", "/images/" + iid + "/clone", creds[0], creds[1], data);
     }
 
     // ========================================================================
@@ -3083,7 +3494,7 @@ public class UnsandboxAsync {
 
     /** Subcommands whose own options follow them on the command line. */
     private static final Set<String> SUBCOMMANDS = new HashSet<>(Arrays.asList(
-        "session", "service", "snapshot"));
+        "session", "service", "snapshot", "image"));
 
     /**
      * CLI main implementation.
@@ -3237,6 +3648,9 @@ public class UnsandboxAsync {
                 case "snapshot":
                     handleSnapshot(positionalArgs, publicKey, secretKey);
                     break;
+                case "image":
+                    handleImage(positionalArgs, publicKey, secretKey, networkMode);
+                    break;
                 case "key":
                     if (rotateKey) {
                         String[] creds = resolveCredentials(publicKey, secretKey);
@@ -3267,6 +3681,7 @@ public class UnsandboxAsync {
         System.out.println("  java UnsandboxAsync session [options]              Interactive session");
         System.out.println("  java UnsandboxAsync service [options]              Manage services");
         System.out.println("  java UnsandboxAsync snapshot [options]             Manage snapshots");
+        System.out.println("  java UnsandboxAsync image [options]                Manage images");
         System.out.println("  java UnsandboxAsync key                            Check API key");
         System.out.println("  java UnsandboxAsync key --rotate [--otp CODE]      Rotate API key secret (emailed OTP)");
         System.out.println("  java UnsandboxAsync key --buy-credit               Open portal to buy credit");
@@ -3325,6 +3740,30 @@ public class UnsandboxAsync {
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
         System.out.println("  --clone ID            Clone snapshot");
+        System.out.println();
+        System.out.println("Image Options:");
+        System.out.println("  --list, -l            List all images");
+        System.out.println("  --owned               List images you own");
+        System.out.println("  --shared              List images shared with you");
+        System.out.println("  --public              List public images");
+        System.out.println("  --info ID             Get image details");
+        System.out.println("  --publish ID          Publish from service/snapshot (requires --source-type)");
+        System.out.println("  --source-type TYPE    Source type: service or snapshot");
+        System.out.println("  --description DESC    Description for published or cloned image");
+        System.out.println("  --delete ID           Delete an image (sudo OTP)");
+        System.out.println("  --lock ID             Lock image to prevent deletion");
+        System.out.println("  --unlock ID           Unlock image (sudo OTP)");
+        System.out.println("  --visibility ID MODE  Set visibility (private/unlisted/public)");
+        System.out.println("  --grant ID KEY        Grant an API key access to an image");
+        System.out.println("  --revoke ID KEY       Revoke an API key's access to an image");
+        System.out.println("  --trusted ID          List API keys trusted for an image");
+        System.out.println("  --transfer ID KEY     Transfer image ownership to another API key");
+        System.out.println("  --spawn ID            Spawn service from image");
+        System.out.println("  --clone ID            Clone an image");
+        System.out.println("  --name NAME           Name for published/cloned image or spawned service");
+        System.out.println("  --ports PORTS         Ports for spawned service (comma-separated)");
+        System.out.println("  --bootstrap CMD       Bootstrap command for spawned service");
+        System.out.println("  --network MODE        Network for spawned service: zerotrust or semitrusted");
         System.out.println();
         System.out.println("Key Options:");
         System.out.println("  --rotate              Rotate this key's secret (one-time code emailed to owner)");
@@ -3928,6 +4367,213 @@ public class UnsandboxAsync {
         } else {
             System.err.println("Error: No snapshot action specified. Use --list, --info, --delete, etc.");
             System.exit(2);
+        }
+    }
+
+    /** Value following option {@code args[i]}, or exit 2 with a usage error. */
+    private static String imageArg(List<String> args, int i, String what) {
+        if (i + 1 >= args.size()) {
+            System.err.println("Error: " + args.get(i) + " requires " + what);
+            System.exit(2);
+        }
+        return args.get(i + 1);
+    }
+
+    private static void handleImage(
+        List<String> args,
+        String publicKey,
+        String secretKey,
+        String globalNetwork
+    ) throws Exception {
+        boolean list = false;
+        String filter = null;
+        String infoId = null;
+        String deleteId = null;
+        String lockId = null;
+        String unlockId = null;
+        String publishId = null;
+        String sourceType = null;
+        String description = null;
+        String visibilityId = null;
+        String visibilityMode = null;
+        String grantId = null;
+        String revokeId = null;
+        String accessKey = null;
+        String trustedId = null;
+        String transferId = null;
+        String spawnId = null;
+        String cloneId = null;
+        String name = null;
+        String ports = null;
+        String bootstrap = null;
+        String network = null;
+
+        int i = 1; // Skip "image" command
+        while (i < args.size()) {
+            String arg = args.get(i);
+            switch (arg) {
+                case "--list":
+                case "-l":
+                    list = true;
+                    i++;
+                    break;
+                case "--owned":
+                    list = true;
+                    filter = "owned";
+                    i++;
+                    break;
+                case "--shared":
+                    list = true;
+                    filter = "shared";
+                    i++;
+                    break;
+                case "--public":
+                    list = true;
+                    filter = "public";
+                    i++;
+                    break;
+                case "--info":
+                    infoId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--delete":
+                    deleteId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--lock":
+                    lockId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--unlock":
+                    unlockId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--publish":
+                    publishId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--source-type":
+                    sourceType = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                case "--description":
+                    description = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                case "--visibility":
+                    visibilityId = imageArg(args, i, "ID and MODE");
+                    visibilityMode = imageArg(args, i + 1, "ID and MODE");
+                    i += 3;
+                    break;
+                case "--grant":
+                    grantId = imageArg(args, i, "ID and KEY");
+                    accessKey = imageArg(args, i + 1, "ID and KEY");
+                    i += 3;
+                    break;
+                case "--revoke":
+                    revokeId = imageArg(args, i, "ID and KEY");
+                    accessKey = imageArg(args, i + 1, "ID and KEY");
+                    i += 3;
+                    break;
+                case "--trusted":
+                    trustedId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--transfer":
+                    transferId = imageArg(args, i, "ID and KEY");
+                    accessKey = imageArg(args, i + 1, "ID and KEY");
+                    i += 3;
+                    break;
+                case "--spawn":
+                    spawnId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--clone":
+                    cloneId = imageArg(args, i, "an ID");
+                    i += 2;
+                    break;
+                case "--name":
+                    name = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                case "--ports":
+                    ports = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                case "--bootstrap":
+                    bootstrap = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                case "--network":
+                case "-n":
+                    network = imageArg(args, i, "a value");
+                    i += 2;
+                    break;
+                default:
+                    System.err.println("Error: Unknown image option: " + arg);
+                    System.exit(2);
+                    return;
+            }
+        }
+
+        if (list) {
+            printImageList(listImages(filter, publicKey, secretKey).get());
+        } else if (infoId != null) {
+            printMap(getImage(infoId, publicKey, secretKey).get());
+        } else if (publishId != null) {
+            if (sourceType == null) {
+                System.err.println("Error: --publish requires --source-type (service or snapshot)");
+                System.exit(2);
+            }
+            Map<String, Object> result = imagePublish(sourceType, publishId, name, description, publicKey, secretKey).get();
+            System.out.println("Image published:");
+            printMap(result);
+        } else if (deleteId != null) {
+            deleteImage(deleteId, publicKey, secretKey).get();
+            System.out.println("Image deleted: " + deleteId);
+        } else if (lockId != null) {
+            lockImage(lockId, publicKey, secretKey).get();
+            System.out.println("Image locked: " + lockId);
+        } else if (unlockId != null) {
+            unlockImage(unlockId, publicKey, secretKey).get();
+            System.out.println("Image unlocked: " + unlockId);
+        } else if (visibilityId != null) {
+            setImageVisibility(visibilityId, visibilityMode, publicKey, secretKey).get();
+            System.out.println("Image visibility set to " + visibilityMode + ": " + visibilityId);
+        } else if (grantId != null) {
+            grantImageAccess(grantId, accessKey, publicKey, secretKey).get();
+            System.out.println("Access granted to " + accessKey + " for image " + grantId);
+        } else if (revokeId != null) {
+            revokeImageAccess(revokeId, accessKey, publicKey, secretKey).get();
+            System.out.println("Access revoked from " + accessKey + " for image " + revokeId);
+        } else if (trustedId != null) {
+            printMap(listImageTrusted(trustedId, publicKey, secretKey).get());
+        } else if (transferId != null) {
+            transferImage(transferId, accessKey, publicKey, secretKey).get();
+            System.out.println("Image " + transferId + " transferred to " + accessKey);
+        } else if (spawnId != null) {
+            String net = network != null ? network : globalNetwork;
+            Map<String, Object> result = spawnFromImage(spawnId, name, ports, bootstrap, net, publicKey, secretKey).get();
+            System.out.println("Service spawned:");
+            printMap(result);
+        } else if (cloneId != null) {
+            Map<String, Object> result = cloneImage(cloneId, name, description, publicKey, secretKey).get();
+            System.out.println("Image cloned:");
+            printMap(result);
+        } else {
+            System.err.println("Error: No image action specified. Use --list, --info, --publish, --delete, etc.");
+            System.exit(2);
+        }
+    }
+
+    private static void printImageList(List<Map<String, Object>> images) {
+        System.out.printf("%-40s %-20s %-10s %-20s%n", "ID", "NAME", "VISIBILITY", "CREATED");
+        for (Map<String, Object> image : images) {
+            String id = getStr(image, "id", "image_id");
+            String name = getStr(image, "name", "");
+            String visibility = getStr(image, "visibility", "access");
+            String created = getStr(image, "created_at", "created");
+            System.out.printf("%-40s %-20s %-10s %-20s%n", id, name, visibility, created);
         }
     }
 

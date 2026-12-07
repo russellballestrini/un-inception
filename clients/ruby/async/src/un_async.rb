@@ -628,7 +628,7 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/snapshots/#{sid}", pk, sk)
+        make_request_with_sudo_sync('DELETE', "/snapshots/#{sid}", pk, sk)
       end
     end
 
@@ -666,7 +666,7 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(snapshot_id, 'snapshot_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/snapshots/#{sid}/unlock", pk, sk, {})
+        make_request_with_sudo_sync('POST', "/snapshots/#{sid}/unlock", pk, sk, {})
       end
     end
 
@@ -695,6 +695,179 @@ module UnAsync
         data[:shell] = shell if shell
         data[:ports] = ports if ports
         make_request_sync('POST', "/snapshots/#{sid}/clone", pk, sk, data)
+      end
+    end
+
+    # ============================================================================
+    # Image Functions (LXD container images)
+    # ============================================================================
+
+    # Publish an image from a service or snapshot
+    #
+    # @param source_type [String] "service" or "snapshot"
+    # @param source_id [String] ID of the source service or snapshot
+    # @param name [String, nil] Optional image name
+    # @param description [String, nil] Optional image description
+    # @return [Future<Hash>] Future resolving to response hash with image_id
+    #
+    # @example
+    #     result = UnAsync.image_publish('service', service_id, name: 'my-image').value
+    #     puts result['image_id']
+    def image_publish(source_type, source_id, name: nil, description: nil, public_key: nil, secret_key: nil)
+      Future.new do
+        pk, sk = resolve_credentials(public_key, secret_key)
+        data = { source_type: source_type, source_id: source_id }
+        data[:name] = name if name
+        data[:description] = description if description
+        make_request_sync('POST', '/images', pk, sk, data)
+      end
+    end
+
+    # List images, optionally filtered by "owned", "shared", or "public"
+    #
+    # @return [Future<Array<Hash>>] Future resolving to list of image hashes
+    #
+    # @example
+    #     UnAsync.list_images(filter_type: 'owned').value.each { |i| puts i['image_id'] }
+    def list_images(filter_type: nil, public_key: nil, secret_key: nil)
+      Future.new do
+        ft = filter_type ? validate_path_segment(filter_type, 'filter_type') : nil
+        pk, sk = resolve_credentials(public_key, secret_key)
+        path = ft ? "/images/#{ft}" : '/images'
+        response = make_request_sync('GET', path, pk, sk)
+        response['images'] || []
+      end
+    end
+
+    # Get image details by ID
+    #
+    # @return [Future<Hash>] Future resolving to image details hash
+    def get_image(image_id, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('GET', "/images/#{iid}", pk, sk)
+      end
+    end
+
+    # Delete an image (may require sudo OTP confirmation via HTTP 428)
+    #
+    # @return [Future<Hash>] Future resolving to deletion confirmation
+    def delete_image(image_id, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_with_sudo_sync('DELETE', "/images/#{iid}", pk, sk)
+      end
+    end
+
+    # Lock an image to prevent deletion
+    #
+    # @return [Future<Hash>] Future resolving to lock confirmation
+    def lock_image(image_id, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('POST', "/images/#{iid}/lock", pk, sk, {})
+      end
+    end
+
+    # Unlock an image to allow deletion (may require sudo OTP confirmation via HTTP 428)
+    #
+    # @return [Future<Hash>] Future resolving to unlock confirmation
+    def unlock_image(image_id, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_with_sudo_sync('POST', "/images/#{iid}/unlock", pk, sk, {})
+      end
+    end
+
+    # Set image visibility: "private", "unlisted", or "public"
+    #
+    # @return [Future<Hash>] Future resolving to visibility confirmation
+    def set_image_visibility(image_id, visibility, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('POST', "/images/#{iid}/visibility", pk, sk, { visibility: visibility })
+      end
+    end
+
+    # Grant another API key access to an image
+    #
+    # @return [Future<Hash>] Future resolving to grant confirmation
+    def grant_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('POST', "/images/#{iid}/grant", pk, sk, { trusted_api_key: trusted_api_key })
+      end
+    end
+
+    # Revoke another API key's access to an image
+    #
+    # @return [Future<Hash>] Future resolving to revoke confirmation
+    def revoke_image_access(image_id, trusted_api_key, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('POST', "/images/#{iid}/revoke", pk, sk, { trusted_api_key: trusted_api_key })
+      end
+    end
+
+    # List API keys trusted to access an image
+    #
+    # @return [Future<Array>] Future resolving to list of trusted keys
+    def list_image_trusted(image_id, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        response = make_request_sync('GET', "/images/#{iid}/trusted", pk, sk)
+        response['trusted'] || []
+      end
+    end
+
+    # Transfer image ownership to another API key
+    #
+    # @return [Future<Hash>] Future resolving to transfer confirmation
+    def transfer_image(image_id, to_api_key, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
+      end
+    end
+
+    # Spawn a new service from an image
+    #
+    # @return [Future<Hash>] Future resolving to response hash with service_id
+    #
+    # @example
+    #     UnAsync.spawn_from_image(image_id, name: 'web', ports: [80]).value['service_id']
+    def spawn_from_image(image_id, name: nil, ports: nil, bootstrap: nil, network_mode: 'zerotrust', public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        data = { network_mode: network_mode }
+        data[:name] = name if name
+        data[:ports] = ports if ports
+        data[:bootstrap] = bootstrap if bootstrap
+        make_request_sync('POST', "/images/#{iid}/spawn", pk, sk, data)
+      end
+    end
+
+    # Clone an image into a new image
+    #
+    # @return [Future<Hash>] Future resolving to response hash with new image_id
+    def clone_image(image_id, name: nil, description: nil, public_key: nil, secret_key: nil)
+      Future.new do
+        iid = validate_path_segment(image_id, 'image_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        data = {}
+        data[:name] = name if name
+        data[:description] = description if description
+        make_request_sync('POST', "/images/#{iid}/clone", pk, sk, data)
       end
     end
 
@@ -1009,7 +1182,7 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('DELETE', "/services/#{sid}", pk, sk)
+        make_request_with_sudo_sync('DELETE', "/services/#{sid}", pk, sk)
       end
     end
 
@@ -1085,7 +1258,7 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(service_id, 'service_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/services/#{sid}/unlock", pk, sk, {})
+        make_request_with_sudo_sync('POST', "/services/#{sid}/unlock", pk, sk, {})
       end
     end
 
@@ -2040,6 +2213,102 @@ module UnAsync
       raise
     end
 
+    # Send one signed JSON request (Net::HTTP never follows redirects) and
+    # return the raw response. extra_headers carries X-Sudo-* on a retry.
+    def send_signed_request_sync(method, path, public_key, secret_key, data, extra_headers = {})
+      uri = URI.parse("#{API_BASE}#{path}")
+      timestamp = Time.now.to_i
+      body = data ? JSON.generate(data) : ''
+      signature = sign_request(secret_key, timestamp, method, path, data ? body : nil)
+
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.open_timeout = REQUEST_TIMEOUT
+      http.read_timeout = REQUEST_TIMEOUT
+
+      headers = {
+        'Authorization' => "Bearer #{public_key}",
+        'X-Timestamp' => timestamp.to_s,
+        'X-Signature' => signature,
+        'Content-Type' => 'application/json'
+      }.merge(extra_headers)
+
+      case method
+      when 'GET'
+        http.get(uri.request_uri, headers)
+      when 'POST'
+        http.post(uri.request_uri, body, headers)
+      when 'PATCH'
+        http.patch(uri.request_uri, body, headers)
+      when 'PUT'
+        http.put(uri.request_uri, body, headers)
+      when 'DELETE'
+        req = Net::HTTP::Delete.new(uri.request_uri, headers)
+        req.body = body if data
+        http.request(req)
+      else
+        raise APIError, "Unsupported HTTP method: #{method}"
+      end
+    end
+
+    # Make a synchronous authenticated request with sudo OTP challenge handling.
+    #
+    # If our server answers 428 (Precondition Required), read a one-time code
+    # (prompting only on a terminal; a piped stdin may carry our code) and retry
+    # once with fresh X-Timestamp/X-Signature plus X-Sudo-OTP/X-Sudo-Challenge.
+    # Fails loudly (APIError 428) when no code is available on a non-TTY stdin.
+    #
+    # Used for destructive operations: service destroy/unlock, snapshot
+    # delete/unlock, image delete/unlock.
+    #
+    # @return [Hash] Parsed JSON response
+    # @raise [APIError] If request fails or is cancelled
+    def make_request_with_sudo_sync(method, path, public_key, secret_key, data = nil)
+      response = send_signed_request_sync(method, path, public_key, secret_key, data)
+
+      if response.code.to_i == 428
+        challenge_id = ''
+        begin
+          challenge_data = JSON.parse(response.body.to_s)
+          challenge_id = challenge_data['challenge_id'].to_s if challenge_data.is_a?(Hash)
+        rescue JSON::ParserError
+          # No challenge id in body; retry with an empty one
+        end
+
+        $stderr.puts "\e[33mConfirmation required. Check your email for a one-time code.\e[0m"
+        if $stdin.tty?
+          $stderr.print 'Enter OTP: '
+          $stderr.flush
+        end
+        otp = begin
+          $stdin.gets&.strip
+        rescue IOError, SystemCallError
+          nil
+        end
+        if (otp.nil? || otp.empty?) && !$stdin.tty?
+          raise APIError.new('Confirmation required: one-time code needed but stdin is not a terminal ' \
+                             '(pipe our emailed code on stdin)', status_code: 428, response_body: response.body)
+        end
+        raise APIError.new('Operation cancelled', status_code: 428, response_body: response.body) if otp.nil? || otp.empty?
+
+        response = send_signed_request_sync(method, path, public_key, secret_key, data,
+                                            'X-Sudo-OTP' => otp, 'X-Sudo-Challenge' => challenge_id)
+      end
+
+      raise APIError.from_response(response) unless response.is_a?(Net::HTTPSuccess)
+
+      body = response.body.to_s
+      body.strip.empty? ? {} : JSON.parse(body)
+    rescue JSON::ParserError => e
+      raise APIError, "Invalid JSON response: #{e.message}"
+    rescue Net::OpenTimeout, Net::ReadTimeout => e
+      raise APIError, "Request timeout: #{e.message}"
+    rescue StandardError => e
+      raise APIError, "Request failed: #{e.message}" unless e.is_a?(APIError)
+
+      raise
+    end
+
     # Make a synchronous authenticated HTTP request with text/plain content type
     #
     # @param method [String] HTTP method (PUT)
@@ -2230,6 +2499,9 @@ module UnAsync
       when 'snapshot'
         ARGV.shift
         cli_snapshot(options)
+      when 'image'
+        ARGV.shift
+        cli_image(options)
       when 'key'
         ARGV.shift
         cli_key(options)
@@ -2330,6 +2602,7 @@ module UnAsync
           ruby un_async.rb session [options]            Manage sessions
           ruby un_async.rb service [options]            Manage services
           ruby un_async.rb snapshot [options]           Manage snapshots
+          ruby un_async.rb image [options]              Manage images
           ruby un_async.rb key                          Check API key
           ruby un_async.rb key --buy-credit             Buy credit in browser
           ruby un_async.rb key --rotate [--otp CODE]    Rotate key secret (sudo OTP)
@@ -2356,6 +2629,7 @@ module UnAsync
           ruby un_async.rb -s python 'print("hello")'
           ruby un_async.rb -n semitrusted crawler.py
           ruby un_async.rb session --list
+          ruby un_async.rb image --list
           ruby un_async.rb service --name web --ports 80 --bootstrap "python -m http.server 80"
       HELP
     end
@@ -3353,6 +3627,212 @@ module UnAsync
         Examples:
           ruby un_async.rb snapshot --list
           ruby un_async.rb snapshot --clone abc123 --type service --name myapp --ports 80
+      HELP
+    end
+
+    # Two-argument image flags (--visibility ID MODE, --grant ID KEY, ...)
+    IMAGE_PAIR_FLAGS = %w[--visibility --grant --revoke --transfer].freeze
+
+    # Image subcommand
+    def cli_image(options)
+      image_opts = {
+        list: false, filter: nil, info: nil, delete: nil, lock: nil, unlock: nil,
+        publish: nil, source_type: nil, trusted: nil, spawn: nil, clone: nil,
+        name: nil, description: nil, ports: nil, bootstrap: nil,
+        visibility: nil, grant: nil, revoke: nil, transfer: nil
+      }
+
+      # Pull two-argument flags out of ARGV before OptionParser sees them.
+      rest = []
+      i = 0
+      while i < ARGV.length
+        arg = ARGV[i]
+        if IMAGE_PAIR_FLAGS.include?(arg)
+          id = ARGV[i + 1]
+          val = ARGV[i + 2]
+          if id.nil? || val.nil? || id.start_with?('-') || val.start_with?('-')
+            $stderr.puts "Error: #{arg} requires ID and #{arg == '--visibility' ? 'MODE' : 'KEY'}"
+            exit(EXIT_INVALID_ARGS)
+          end
+          image_opts[arg.delete_prefix('--').to_sym] = [id, val]
+          i += 3
+        else
+          rest << arg
+          i += 1
+        end
+      end
+      ARGV.replace(rest)
+
+      parser = parse_global_options(options) do
+        cli_image_help
+      end
+
+      parser.on('-l', '--list', 'List all images') { image_opts[:list] = true }
+      parser.on('--owned', 'List owned images') { image_opts[:list] = true; image_opts[:filter] = 'owned' }
+      parser.on('--shared', 'List images shared with you') { image_opts[:list] = true; image_opts[:filter] = 'shared' }
+      parser.on('--public', 'List public images') { image_opts[:list] = true; image_opts[:filter] = 'public' }
+      parser.on('--info ID', 'Get image details') { |v| image_opts[:info] = v }
+      parser.on('--publish ID', 'Publish image from service/snapshot') { |v| image_opts[:publish] = v }
+      parser.on('--source-type TYPE', 'Source type: service or snapshot') { |v| image_opts[:source_type] = v }
+      parser.on('--delete ID', 'Delete image') { |v| image_opts[:delete] = v }
+      parser.on('--lock ID', 'Prevent deletion') { |v| image_opts[:lock] = v }
+      parser.on('--unlock ID', 'Allow deletion') { |v| image_opts[:unlock] = v }
+      parser.on('--trusted ID', 'List trusted keys') { |v| image_opts[:trusted] = v }
+      parser.on('--spawn ID', 'Spawn new service from image') { |v| image_opts[:spawn] = v }
+      parser.on('--clone ID', 'Clone an image') { |v| image_opts[:clone] = v }
+      parser.on('--name NAME', 'Name for published/cloned image or spawned service') { |v| image_opts[:name] = v }
+      parser.on('--description DESC', 'Description for published/cloned image') { |v| image_opts[:description] = v }
+      parser.on('--ports PORTS', 'Ports for spawned service (comma-separated)') do |v|
+        image_opts[:ports] = v.split(',').map(&:strip).reject(&:empty?).map do |p|
+          Integer(p, 10)
+        rescue ArgumentError
+          $stderr.puts "Error: invalid port: #{p}"
+          exit(EXIT_INVALID_ARGS)
+        end
+      end
+      parser.on('--bootstrap CMD', 'Bootstrap command for spawned service') { |v| image_opts[:bootstrap] = v }
+
+      parser.parse!(ARGV)
+
+      unless ARGV.empty?
+        $stderr.puts "Error: unexpected argument: #{ARGV.first}"
+        exit(EXIT_INVALID_ARGS)
+      end
+
+      creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
+
+      if image_opts[:list]
+        cli_print_images_table(list_images(filter_type: image_opts[:filter], **creds).value)
+      elsif image_opts[:info]
+        cli_print_image_info(get_image(image_opts[:info], **creds).value)
+      elsif image_opts[:publish]
+        unless image_opts[:source_type]
+          $stderr.puts 'Error: --source-type required for --publish (service or snapshot)'
+          exit(EXIT_INVALID_ARGS)
+        end
+        result = image_publish(image_opts[:source_type], image_opts[:publish],
+                               name: image_opts[:name], description: image_opts[:description], **creds).value
+        puts "Image published: #{result['image_id'] || result['id']}"
+      elsif image_opts[:delete]
+        delete_image(image_opts[:delete], **creds).value
+        puts "Image #{image_opts[:delete]} deleted"
+      elsif image_opts[:lock]
+        lock_image(image_opts[:lock], **creds).value
+        puts "Image #{image_opts[:lock]} locked"
+      elsif image_opts[:unlock]
+        unlock_image(image_opts[:unlock], **creds).value
+        puts "Image #{image_opts[:unlock]} unlocked"
+      elsif image_opts[:visibility]
+        id, mode = image_opts[:visibility]
+        unless %w[private unlisted public].include?(mode)
+          $stderr.puts 'Error: visibility must be private, unlisted, or public'
+          exit(EXIT_INVALID_ARGS)
+        end
+        set_image_visibility(id, mode, **creds).value
+        puts "Image #{id} visibility set to #{mode}"
+      elsif image_opts[:grant]
+        id, key = image_opts[:grant]
+        grant_image_access(id, key, **creds).value
+        puts "Access granted to #{key} for image #{id}"
+      elsif image_opts[:revoke]
+        id, key = image_opts[:revoke]
+        revoke_image_access(id, key, **creds).value
+        puts "Access revoked from #{key} for image #{id}"
+      elsif image_opts[:trusted]
+        trusted = list_image_trusted(image_opts[:trusted], **creds).value
+        if trusted.empty?
+          puts 'No trusted keys'
+        else
+          trusted.each { |t| puts(t.is_a?(Hash) ? (t['api_key'] || t['public_key'] || t.to_json) : t.to_s) }
+        end
+      elsif image_opts[:transfer]
+        id, key = image_opts[:transfer]
+        transfer_image(id, key, **creds).value
+        puts "Image #{id} transferred to #{key}"
+      elsif image_opts[:spawn]
+        result = spawn_from_image(image_opts[:spawn], name: image_opts[:name], ports: image_opts[:ports],
+                                  bootstrap: image_opts[:bootstrap], network_mode: options[:network], **creds).value
+        puts "Service spawned: #{result['service_id'] || result['id']}"
+      elsif image_opts[:clone]
+        result = clone_image(image_opts[:clone], name: image_opts[:name],
+                             description: image_opts[:description], **creds).value
+        puts "Image cloned: #{result['image_id'] || result['id']}"
+      else
+        cli_image_help
+        exit(EXIT_INVALID_ARGS)
+      end
+    end
+
+    # Print images table
+    def cli_print_images_table(images)
+      if images.empty?
+        puts 'No images'
+        return
+      end
+
+      puts format('%-38s %-20s %-10s %-10s %-20s', 'ID', 'NAME', 'VISIBILITY', 'SOURCE', 'CREATED')
+      images.each do |img|
+        puts format('%-38s %-20s %-10s %-10s %-20s',
+                    img['image_id'] || img['id'] || '-',
+                    (img['name'] || '-').to_s[0..19],
+                    img['visibility'] || 'private',
+                    (img['source_type'] || '-').to_s[0..9],
+                    img['created_at'] || '-')
+      end
+    end
+
+    # Print image info
+    def cli_print_image_info(image)
+      puts "ID: #{image['image_id'] || image['id']}"
+      puts "Name: #{image['name']}" if image['name']
+      puts "Description: #{image['description']}" if image['description']
+      puts "Visibility: #{image['visibility']}" if image['visibility']
+      puts "Source Type: #{image['source_type']}" if image['source_type']
+      puts "Source ID: #{image['source_id']}" if image['source_id']
+      puts "Size: #{image['size']}" if image['size']
+      puts "Locked: #{image['locked']}" if image.key?('locked')
+      puts "Created: #{image['created_at']}" if image['created_at']
+    end
+
+    # Image help
+    def cli_image_help
+      puts <<~HELP
+        Image Management
+
+        Usage:
+          ruby un_async.rb image [options]
+
+        Options:
+          -l, --list                 List all images
+          --owned                    List images you own
+          --shared                   List images shared with you
+          --public                   List public images
+          --info ID                  Get image details
+          --publish ID               Publish image (requires --source-type)
+          --source-type TYPE         Source type: service or snapshot
+          --delete ID                Delete image (sudo OTP)
+          --lock ID                  Prevent deletion
+          --unlock ID                Allow deletion (sudo OTP)
+          --visibility ID MODE       Set visibility (private, unlisted, public)
+          --grant ID KEY             Grant access to another API key
+          --revoke ID KEY            Revoke access from an API key
+          --trusted ID               List API keys with access
+          --transfer ID KEY          Transfer ownership to another API key
+          --spawn ID                 Spawn new service from image
+          --clone ID                 Clone an image
+          --name NAME                Name for published/cloned image or spawned service
+          --description DESC         Description for published/cloned image
+          --ports PORTS              Ports for spawned service (e.g. 80,443)
+          --bootstrap CMD            Bootstrap command for spawned service
+          -n, --network MODE         Network mode for spawned service
+
+        Examples:
+          ruby un_async.rb image --list
+          ruby un_async.rb image --owned
+          ruby un_async.rb image --publish svc123 --source-type service --name myimage
+          ruby un_async.rb image --spawn img123 --name myservice --ports 80,443
+          ruby un_async.rb image --visibility img123 public
+          ruby un_async.rb image --grant img123 unsb-pk-xxxx-xxxx-xxxx-xxxx
       HELP
     end
 
