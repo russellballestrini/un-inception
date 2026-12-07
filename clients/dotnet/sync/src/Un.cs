@@ -368,12 +368,20 @@ bool RewriteAccountsCsv(string path, string publicKey, string newSecret)
     return true;
 }
 
-// POST /keys/self/rotate-secret with body {}; returns (status, json).
-(int Status, JsonElement Data) RotatePost(string publicKey, string secretKey, string? otp, string? challenge) =>
-    SignedPost(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge);
+// POST /keys/self/rotate-secret with body {}; returns (status, json, raw body,
+// Retry-After) so 402 / credit-403 / 429 can be surfaced via UnsandboxApiException.
+(int Status, JsonElement Data, string Body, string? RetryAfter) RotatePost(string publicKey, string secretKey, string? otp, string? challenge) =>
+    SignedPostRaw(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge);
 
 // Signed POST; returns (status, json) for any status (non-2xx bodies included).
 (int Status, JsonElement Data) SignedPost(string publicKey, string secretKey, string path, string body, string? otp, string? challenge)
+{
+    var r = SignedPostRaw(publicKey, secretKey, path, body, otp, challenge);
+    return (r.Status, r.Data);
+}
+
+// Signed POST; returns (status, json, raw body, Retry-After) for any status.
+(int Status, JsonElement Data, string Body, string? RetryAfter) SignedPostRaw(string publicKey, string secretKey, string path, string body, string? otp, string? challenge)
 {
     using var request = new HttpRequestMessage(HttpMethod.Post, path);
     request.Content = new StringContent(body, Encoding.UTF8, "application/json");
@@ -396,7 +404,7 @@ bool RewriteAccountsCsv(string path, string publicKey, string newSecret)
     try { data = JsonDocument.Parse(text).RootElement.Clone(); }
     catch { data = JsonDocument.Parse("{}").RootElement.Clone(); }
     if (data.ValueKind != JsonValueKind.Object) data = JsonDocument.Parse("{}").RootElement.Clone();
-    return ((int)response.StatusCode, data);
+    return ((int)response.StatusCode, data, text, UnsandboxApiException.RetryAfterHeader(response));
 }
 
 // Billing from a /keys/validate payload: "billing" when set, else derived from
@@ -436,6 +444,8 @@ void CmdKeyRotate(Args args)
 
     int status;
     JsonElement data;
+    string rawBody;
+    string? retryAfter;
     if (args.KeyOtp != null)
     {
         if (!File.Exists(challengeFile))
@@ -444,12 +454,15 @@ void CmdKeyRotate(Args args)
             Environment.Exit(2);
         }
         var challenge = File.ReadAllText(challengeFile).Trim();
-        (status, data) = RotatePost(publicKey, secretKey, args.KeyOtp.Trim(), challenge);
-        File.Delete(challengeFile);
+        (status, data, rawBody, retryAfter) = RotatePost(publicKey, secretKey, args.KeyOtp.Trim(), challenge);
+        // Keep our challenge on 400/401/403/429/5xx/0 so a mistyped OTP or a
+        // rate limit can be retried; drop it once consumed or gone.
+        if ((status >= 200 && status < 300) || status == 404 || status == 410)
+            File.Delete(challengeFile);
     }
     else
     {
-        (status, data) = RotatePost(publicKey, secretKey, null, null);
+        (status, data, rawBody, retryAfter) = RotatePost(publicKey, secretKey, null, null);
         if (status == 428)
         {
             var challenge = JsonField(data, "challenge_id") ?? "";
@@ -464,7 +477,7 @@ void CmdKeyRotate(Args args)
                     Console.Error.WriteLine("Error: cancelled");
                     Environment.Exit(1);
                 }
-                (status, data) = RotatePost(publicKey, secretKey, code, challenge);
+                (status, data, rawBody, retryAfter) = RotatePost(publicKey, secretKey, code, challenge);
             }
             else
             {
@@ -489,6 +502,16 @@ void CmdKeyRotate(Args args)
         {
             Console.Error.WriteLine("Error: authentication failed");
             Environment.Exit(3);
+        }
+        if (status == 402 || status == 403 || status == 429)
+        {
+            // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
+            var apiErr = new UnsandboxApiException(status, rawBody, retryAfter);
+            if (status != 403 || apiErr.CreditRequired)
+            {
+                Console.Error.WriteLine($"{RED}Error: {apiErr.Message}{RESET}");
+                Environment.Exit(4);
+            }
         }
         Console.Error.WriteLine($"Error: {JsonField(data, "message") ?? JsonField(data, "error") ?? "HTTP " + status}");
         Environment.Exit(4);

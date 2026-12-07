@@ -85,7 +85,10 @@ BEGIN {
     TARGET_OS = ""
 
     # Every API curl runs through un_curl: its stdout is exactly curl's, except
-    # on HTTP 402 / 429, where status, Retry-After and body go to
+    # on HTTP 402 / 429 (and a 403 whose body says credit is required:
+    # error credit_required / out_of_credit / payment_required /
+    # insufficient_credit, or a buy_credit_url / fund.card_url / topup_url),
+    # where status, Retry-After and body go to
     # HTTP_ERR_FILE instead and http_check() reports them (API message,
     # buy-credit URL, retry-after) the way print_http_error() in
     # clients/c/src/un.c does. curl never follows redirects here (no -L), so
@@ -97,11 +100,13 @@ BEGIN {
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
            "curl --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
-           "case \"$_c\" in 402|429) " \
+           "_e=; case \"$_c\" in 402|429) _e=1 ;; " \
+           "403) grep -Eq '\"error\"[[:space:]]*:[[:space:]]*\"(credit_required|out_of_credit|payment_required|insufficient_credit)\"|\"(buy_credit_url|card_url|topup_url)\"' \"$_t/b\" && _e=1 ;; esac; " \
+           "if [ -n \"$_e\" ]; then " \
            "_ra=$(grep -i '^retry-after:' \"$_t/h\" | tail -n 1 | cut -d : -f 2- | tr -d ' \\r'); " \
            "mkdir -p " shq(HTTP_ERR_DIR) "; " \
-           "{ echo \"$_c\"; echo \"$_ra\"; cat \"$_t/b\"; } > " shq(HTTP_ERR_FILE) " ;; " \
-           "*) cat \"$_t/b\" ;; esac; rm -rf \"$_t\"; return $_r; }; un_curl"
+           "{ echo \"$_c\"; echo \"$_ra\"; cat \"$_t/b\"; } > " shq(HTTP_ERR_FILE) "; " \
+           "else cat \"$_t/b\"; fi; rm -rf \"$_t\"; return $_r; }; un_curl"
 
     # Our CLI lives in END and reads ARGV itself; exit here so awk never tries
     # to open "key", "session", ... as input files. END still runs.
@@ -150,7 +155,7 @@ function json_num_field(body, key    , arr) {
     return ""
 }
 
-# Print a 402 / 429 error: API message, buy-credit URL (buy_credit_url,
+# Print a 402 / 429 / credit-403 error: API message, buy-credit URL (buy_credit_url,
 # fund.card_url, topup_url) and Retry-After / retry_after(_s), matching
 # print_http_error() in clients/c/src/un.c.
 function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
@@ -165,6 +170,11 @@ function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
         bal = json_num_field(body, "credit_balance_usd")
         if (bal == "") bal = json_num_field(body, "balance")
         if (bal != "") print "  Balance: $" bal > "/dev/stderr"
+    } else if (code == 403) {
+        if (err == "out_of_credit") print RED "Error: Out of credit (HTTP 403)" RESET > "/dev/stderr"
+        else print RED "Error: Credit required (HTTP 403)" RESET > "/dev/stderr"
+        if (msg != "") print "  " msg > "/dev/stderr"
+        else if (err != "") print "  " err > "/dev/stderr"
     } else {
         if (msg != "") print RED "Error: Rate limit exceeded (HTTP 429): " msg RESET > "/dev/stderr"
         else if (err != "") print RED "Error: Rate limit exceeded (HTTP 429): " err RESET > "/dev/stderr"
@@ -183,7 +193,8 @@ function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
     }
 }
 
-# After each API curl: if un_curl recorded a 402 / 429, report it and exit.
+# After each API curl: if un_curl recorded a 402 / 429 / credit-403, report
+# it and exit.
 function http_check(exit_code    , st, ra, body, line) {
     st = ""
     if ((getline st < HTTP_ERR_FILE) <= 0) { close(HTTP_ERR_FILE); return }
@@ -1419,8 +1430,14 @@ function cmd_key_rotate(otp_given, otp    , dir, cf, chal, code, msg, new_secret
         close(cf)
         gsub(/[[:space:]]/, "", chal)
         gsub(/[[:space:]]/, "", otp)
+        # 402 / 429 / credit-403 exit inside http_check() (with the API
+        # message, Retry-After and buy-credit hint) before we get here, so
+        # the challenge survives. Only drop it once the API is done with it
+        # (2xx, or 404 / 410 for an unknown / expired challenge); keep it on
+        # 400 / 401 / 403 / 5xx / curl failure so the user can retry.
         rotate_secret_request(otp, chal)
-        system("rm -f " shq(cf))
+        if ((ROT_STATUS >= 200 && ROT_STATUS < 300) || ROT_STATUS == 404 || ROT_STATUS == 410)
+            system("rm -f " shq(cf))
     } else {
         rotate_secret_request("", "")
         if (ROT_STATUS == 428) {

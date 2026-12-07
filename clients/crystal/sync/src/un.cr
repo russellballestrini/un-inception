@@ -228,10 +228,15 @@ def json_int_field(h : Hash(String, JSON::Any)?, key : String) : Int64?
   v.as_i64? || v.as_f?.try(&.to_i64)
 end
 
-# Print 402 (payment) / 429 (rate limit) errors like our C print_http_error.
-# Returns true when status was 402 or 429.
+CREDIT_REQUIRED_ERRORS = ["credit_required", "out_of_credit", "payment_required", "insufficient_credit"]
+
+# Print 402 (payment) / 429 (rate limit) / credit-required 403 errors like our
+# C print_http_error. A 403 counts when its error is credit_required,
+# out_of_credit, payment_required or insufficient_credit, or its body carries
+# buy_credit_url / fund.card_url / topup_url.
+# Returns true when status was 402, 429 or a credit-required 403.
 def print_payment_rate_error(status : Int32, body : String, retry_after_header : String? = nil) : Bool
-  return false unless status == 402 || status == 429
+  return false unless status == 402 || status == 429 || status == 403
   j = begin
     JSON.parse(body).as_h?
   rescue
@@ -242,7 +247,15 @@ def print_payment_rate_error(status : Int32, body : String, retry_after_header :
   detail = message || error
   fund = j ? j["fund"]?.try(&.as_h?) : nil
   buy_url = json_str_field(j, "buy_credit_url") || json_str_field(fund, "card_url") || json_str_field(j, "topup_url")
-  if status == 402
+  if status == 403
+    return false unless buy_url || (error && CREDIT_REQUIRED_ERRORS.includes?(error))
+    if error == "out_of_credit"
+      STDERR.puts "Error: Out of credit (HTTP 403)"
+    else
+      STDERR.puts "Error: Credit required (HTTP 403)"
+    end
+    STDERR.puts "  #{detail}" if detail
+  elsif status == 402
     if error == "out_of_credit"
       STDERR.puts "Error: Out of credit (HTTP 402)"
     elsif error == "deep_freeze"
@@ -280,7 +293,7 @@ end
 
 # Crystal's HTTP::Client never follows redirects, so HMAC headers cannot leak
 # cross-origin; a 3xx is surfaced as an error instead of being followed.
-# 402/429 are reported via print_payment_rate_error. Both exit non-zero.
+# 402/429/credit-403 are reported via print_payment_rate_error. Both exit non-zero.
 def check_http_response(response : HTTP::Client::Response)
   code = response.status_code
   if code >= 300 && code < 400
@@ -928,6 +941,8 @@ def rotate_fail(response : HTTP::Client::Response)
     STDERR.puts "Error: authentication failed"
     exit 3
   end
+  # 402 / 429 / credit-403: structured hint with Retry-After & buy-credit URL.
+  exit 4 if print_payment_rate_error(response.status_code, response.body, response.headers["Retry-After"]?)
   STDERR.puts "Error: #{message || error || "HTTP #{response.status_code}"}"
   exit 4
 end
@@ -957,7 +972,12 @@ def cmd_key_rotate(args)
       end
       challenge = File.read(challenge_file).strip
       response = rotate_secret_post(public_key, sk, otp_arg.strip, challenge)
-      File.delete(challenge_file) if File.exists?(challenge_file)
+      # Drop the challenge only once spent (2xx) or gone (404 / 410); keep it
+      # on 400/401/403/429/5xx so the user can retry.
+      code = response.status_code
+      if ((code >= 200 && code < 300) || code == 404 || code == 410) && File.exists?(challenge_file)
+        File.delete(challenge_file)
+      end
     else
       response = rotate_secret_post(public_key, sk)
       if response.status_code == 428

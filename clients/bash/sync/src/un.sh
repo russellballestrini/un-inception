@@ -1368,7 +1368,12 @@ cmd_key_rotate() {
         fi
         challenge=$(tr -d ' \t\r\n' < "$challenge_file")
         result=$(rotate_secret_request "$pk" "$sk" "$otp" "$challenge" "$hdr_file")
-        rm -f "$challenge_file"
+        # Only drop the challenge once our API is done with it (2xx, or
+        # 404 / 410 for an unknown / expired challenge); keep it on
+        # 400 / 401 / 403 / 429 / 5xx / curl failure so the user can retry.
+        case "$(echo "$result" | tail -1)" in
+            2[0-9][0-9]|404|410) rm -f "$challenge_file" ;;
+        esac
     else
         result=$(rotate_secret_request "$pk" "$sk" "" "" "$hdr_file")
         http_code=$(echo "$result" | tail -1)
@@ -1410,6 +1415,13 @@ cmd_key_rotate() {
         retry_hdr=$(_retry_after_from "$hdr_file")
         case "$http_code" in
             402|429) http_error_detail "$http_code" "$response_body" "$retry_hdr" && exit 4 ;;
+            403)
+                # 403 credit_required / out_of_credit / payment_required /
+                # insufficient_credit, or a body naming where to buy credit
+                if printf '%s' "$response_body" | jq -e '((.error // "") as $e | ["credit_required","out_of_credit","payment_required","insufficient_credit"] | index($e)) or ([.buy_credit_url, (.fund | objects | .card_url), .topup_url] | map(strings | select(. != "")) | length > 0)' >/dev/null 2>&1; then
+                    http_error_detail "$http_code" "$response_body" "$retry_hdr" && exit 4
+                fi
+                ;;
         esac
         local msg
         msg=$(echo "$response_body" | jq -r '.message // .error // empty' 2>/dev/null || true)

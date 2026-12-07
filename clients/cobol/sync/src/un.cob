@@ -140,23 +140,34 @@
            & "} | $S | cut -c1-64 | sed ""s/../0x& /g""); x=; "
            & "for c in $ih; do x=""$x\\$((c>>6))$((c>>3&7))$((c&7))""; "
            & "done; { printf ""$op""; printf ""$x""; } | $S | cut -c1-64".
-      *> HTTP 402/429 reporter (POSIX sh, mirrors C print_http_error).
+      *> HTTP 402/429/credit-403 reporter (POSIX sh, mirrors C
+      *> print_http_error).
       *> Usage: printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ CODE [HDRFILE]
-      *> Reads the JSON body on stdin. For 402/429 it prints the formatted
-      *> error to stderr and exits 1; for any other code it exits 0.
+      *> Reads the JSON body on stdin. For 402/429, and a 403 whose body
+      *> says credit is required (credit_required / out_of_credit /
+      *> payment_required / insufficient_credit error, or a buy_credit_url /
+      *> fund.card_url / topup_url link), it prints the formatted error to
+      *> stderr and exits 1; for any other code it exits 0.
       *> HDRFILE (optional, from curl -D) supplies the Retry-After header.
        01  WS-PAYERR-SH        PIC X(1536)
-           VALUE "b=$(cat); case ""$1"" in 402|429) ;; *) exit 0;; esac; "
+           VALUE "b=$(cat); case ""$1"" in 402|403|429) ;; *) exit 0;; "
+           & "esac; "
            & "J() { printf %s ""$b"" | jq -r ""$1"" 2>/dev/null; }; "
            & "m=$(J '.message // .error // empty'); "
            & "u=$(J '.buy_credit_url // .fund.card_url? // .topup_url "
-           & "// empty'); "
-           & "if [ ""$1"" = 402 ]; then "
-           & "case $(J '.error // empty') in "
+           & "// empty'); e=$(J '.error // empty'); "
+           & "if [ ""$1"" = 403 ]; then case ""$e"" in "
+           & "credit_required|out_of_credit|payment_required|"
+           & "insufficient_credit) ;; *) [ -n ""$u"" ] || exit 0;; esac; "
+           & "fi; "
+           & "if [ ""$1"" != 429 ]; then "
+           & "case ""$e"" in "
            & "out_of_credit) t='Out of credit';; "
            & "deep_freeze) t='Account in deep freeze';; "
            & "*) t='Payment required';; esac; "
-           & "echo ""Error: $t (HTTP 402)"" >&2; "
+           & "[ ""$1"" = 403 ] && [ ""$e"" != out_of_credit ] && "
+           & "t='Credit required'; "
+           & "echo ""Error: $t (HTTP $1)"" >&2; "
            & "[ -z ""$m"" ] || echo ""  $m"" >&2; "
            & "else if [ -n ""$m"" ]; then "
            & "echo ""Error: Rate limit exceeded (HTTP 429): $m"" >&2; "
@@ -174,14 +185,15 @@
       *> Shared curl wrapper (POSIX sh). Usage:
       *>   sh -c "$UNSB_REQ" _ <curl args...>
       *> Captures headers and body in private mktemp files (removed on
-      *> exit), reports 402/429 through UNSB_PAYERR (Retry-After from our
+      *> exit), reports 402/429/credit-403 through UNSB_PAYERR (Retry-After from our
       *> captured headers), prints our body on 2xx, and otherwise prints
       *> "Error: HTTP <code>" plus body to stderr and exits 1. Curl
       *> failures (DNS, TLS, timeout) also exit 1.
        01  WS-REQ-SH           PIC X(1024)
            VALUE "HF=$(mktemp) && BF=$(mktemp) || exit 1; "
            & "trap 'rm -f ""$HF"" ""$BF""' EXIT; "
-           & "curl -s --max-time 120 -D ""$HF"" -w '\n%{http_code}' ""$@"" > ""$BF""; "
+           & "curl -s --connect-timeout 30 --max-time 120 -D ""$HF"" "
+           & "-w '\n%{http_code}' ""$@"" > ""$BF""; "
            & "rc=$?; if [ $rc -ne 0 ]; then "
            & "echo ""Error: request failed (curl exit $rc)"" >&2; "
            & "exit 1; fi; "
@@ -650,7 +662,8 @@
                "sh -c ""$UNSB_HMAC""); "
                "HF=$(mktemp) && RF=$(mktemp) || exit 1; "
                "trap 'rm -f ""$HF"" ""$RF""' EXIT; "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
                "$UN_API/execute "
                "-H 'Content-Type: application/json' "
                "-H 'Authorization: Bearer "
@@ -868,7 +881,8 @@
                "SIG=$(printf %s ""$TS:DELETE:/services/"
                FUNCTION TRIM(WS-ID)
                ":"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X DELETE "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API""'/services/"
                FUNCTION TRIM(WS-ID)
                "' "
@@ -891,7 +905,8 @@
                "SIG2=$(printf %s ""$TS2:DELETE:/services/"
                FUNCTION TRIM(WS-ID)
                ":"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X DELETE "
+               "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API""'/services/"
                FUNCTION TRIM(WS-ID)
                "' "
@@ -1355,7 +1370,8 @@
                "    if [ -n ""$1"" ]; then printf '\''header = ""X-Sudo-OTP: %s"
                """\nheader = ""X-Sudo-Challenge: %s""\n'\'' ""$1"" ""$2""; fi"
                X"0A"
-               "    printf '\''data = ""{}""\n'\''; } | curl -s -K - -D ""$HF"" -o ""$RB"" "
+               "    printf '\''data = ""{}""\n'\''; } | curl -s --connect-timeout 30 "
+               "--max-time 120 -K - -D ""$HF"" -o ""$RB"" "
                "-w '\''%{http_code}'\''; }"
                X"0A"
                "if [ -n ""${UN_OTP:-}"" ]; then"
@@ -1363,7 +1379,11 @@
                "  CH=$(cat ""$CF"" 2>/dev/null) || { echo ""Error: no rotation "
                "in progress; run: un key --rotate"" >&2; exit 2; }"
                X"0A"
-               "  CODE=$(post ""$UN_OTP"" ""$CH""); rm -f ""$CF"""
+               "  CODE=$(post ""$UN_OTP"" ""$CH"")"
+               X"0A"
+      *> Drop the challenge only once spent (2xx) or gone (404/410); keep
+      *> it on 400/401/403/429/5xx/000 so a mistyped code can be retried.
+               "  case ""$CODE"" in 2??|404|410) rm -f ""$CF"";; esac"
                X"0A"
                "else"
                X"0A"
@@ -1468,7 +1488,8 @@
                X"0A"
                "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT"
                X"0A"
-               "raw=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST ""$UN_API/keys/"
+               "raw=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST ""$UN_API/keys/"
                "validate"" -H ""Authorization: Bearer $PK"" -H ""X-Timestamp"
                ": $TS"" -H ""X-Signature: $SIG"") || { echo 'Error: request"
                " to /keys/validate failed' >&2; exit 1; }"
@@ -1781,7 +1802,8 @@
                "SIG=$(printf %s ""$TS:DELETE:/images/"
                FUNCTION TRIM(WS-ID)
                ":"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X DELETE "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API""'/images/"
                FUNCTION TRIM(WS-ID)
                "' "
@@ -1804,7 +1826,8 @@
                "SIG2=$(printf %s ""$TS2:DELETE:/images/"
                FUNCTION TRIM(WS-ID)
                ":"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X DELETE "
+               "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API""'/images/"
                FUNCTION TRIM(WS-ID)
                "' "
@@ -1866,7 +1889,8 @@
                "SIG=$(printf %s ""$TS:POST:/images/"
                FUNCTION TRIM(WS-ID)
                "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API""'/images/"
                FUNCTION TRIM(WS-ID)
                "/unlock' "
@@ -1891,7 +1915,8 @@
                "SIG2=$(printf %s ""$TS2:POST:/images/"
                FUNCTION TRIM(WS-ID)
                "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP2=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST "
+               "RESP2=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API""'/images/"
                FUNCTION TRIM(WS-ID)
                "/unlock' "
@@ -2199,7 +2224,8 @@
                "SIG=$(printf %s ""$TS:DELETE:/snapshots/"
                FUNCTION TRIM(WS-ID)
                ":"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X DELETE "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X DELETE "
                """$UN_API""'/snapshots/"
                FUNCTION TRIM(WS-ID)
                "' "
@@ -2260,7 +2286,8 @@
                "SIG=$(printf %s ""$TS:POST:/snapshots/"
                FUNCTION TRIM(WS-ID)
                "/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
-               "RESP=$(curl -s -D ""$HF"" -w '\n%{http_code}' -X POST "
+               "RESP=$(curl -s --connect-timeout 30 --max-time 120 "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
                """$UN_API""'/snapshots/"
                FUNCTION TRIM(WS-ID)
                "/unlock' "

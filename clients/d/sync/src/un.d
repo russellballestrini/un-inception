@@ -371,10 +371,38 @@ string buildAuthHeaders(string method, string path, string body, string publicKe
                   publicKey, timestamp, signature);
 }
 
-// Print a structured 402 / 429 error to stderr (mirrors C print_http_error).
+// buy_credit_url, else fund.card_url, else topup_url ("" if none).
+string buyCreditUrlOf(JSONValue root) {
+    string buyUrl = jStr(root, "buy_credit_url");
+    if (buyUrl.empty && root.type == JSONType.object) {
+        auto fund = "fund" in root.object;
+        if (fund !is null) buyUrl = jStr(*fund, "card_url");
+    }
+    if (buyUrl.empty) buyUrl = jStr(root, "topup_url");
+    return buyUrl;
+}
+
+// HTTP 403 whose body says credit is required (credit_required, out_of_credit,
+// payment_required, insufficient_credit, or a buy-credit URL is present).
+bool isCredit403(int status, string body_) {
+    if (status != 403) return false;
+    JSONValue root;
+    try { root = parseJSON(body_); } catch (Exception) {}
+    string error = jStr(root, "error");
+    if (error == "credit_required" || error == "out_of_credit" ||
+        error == "payment_required" || error == "insufficient_credit") return true;
+    return !buyCreditUrlOf(root).empty;
+}
+
+// 402, 429, or a credit-required 403.
+bool isPaymentRateStatus(int status, string body_) {
+    return status == 402 || status == 429 || isCredit403(status, body_);
+}
+
+// Print a structured 402 / 429 / credit-403 error to stderr (mirrors C print_http_error).
 // retryAfterHeader is the Retry-After response header in seconds (0 if unknown).
 void printPaymentRateError(int status, string body_, long retryAfterHeader = 0) {
-    if (status != 402 && status != 429) return;
+    if (!isPaymentRateStatus(status, body_)) return;
     JSONValue root;
     try { root = parseJSON(body_); } catch (Exception) {}
 
@@ -390,14 +418,14 @@ void printPaymentRateError(int status, string body_, long retryAfterHeader = 0) 
 
     string error = jStr(root, "error");
     string message = jStr(root, "message");
-    string buyUrl = jStr(root, "buy_credit_url");
-    if (buyUrl.empty && root.type == JSONType.object) {
-        auto fund = "fund" in root.object;
-        if (fund !is null) buyUrl = jStr(*fund, "card_url");
-    }
-    if (buyUrl.empty) buyUrl = jStr(root, "topup_url");
+    string buyUrl = buyCreditUrlOf(root);
 
-    if (status == 402) {
+    if (status == 403) {
+        if (error == "out_of_credit") stderr.writeln("Error: Out of credit (HTTP 403)");
+        else stderr.writeln("Error: Credit required (HTTP 403)");
+        if (!message.empty) stderr.writefln("  %s", message);
+        else if (!error.empty) stderr.writefln("  %s", error);
+    } else if (status == 402) {
         if (error == "out_of_credit") stderr.writeln("Error: Out of credit (HTTP 402)");
         else if (error == "deep_freeze") stderr.writeln("Error: Account in deep freeze (HTTP 402)");
         else stderr.writeln("Error: Payment required (HTTP 402)");
@@ -445,8 +473,9 @@ void cleanupDir(string dir) {
 
 // Run one plain curl invocation with --max-time, a status trailer (-w) and a
 // header dump (-D) into a private 0700 mkdtemp dir removed on exit. HTTP 402 /
-// 429 are reported (honoring Retry-After) and exit non-zero.
-CurlResult curlCapture(string cmd) {
+// 429 / credit-403 are reported (honoring Retry-After) and exit non-zero,
+// unless reportAndExit is false (our caller handles them).
+CurlResult curlCapture(string cmd, bool reportAndExit = true) {
     string dir = makePrivateDir();
     scope(exit) cleanupDir(dir);
     string hdrFile = buildPath(dir, "headers");
@@ -464,7 +493,7 @@ CurlResult curlCapture(string cmd) {
     try {
         if (exists(hdrFile)) retryAfter = parseRetryAfter(readText(hdrFile));
     } catch (Exception) {}
-    if (status == 402 || status == 429) {
+    if (reportAndExit && isPaymentRateStatus(status, output)) {
         printPaymentRateError(status, output, retryAfter);
         exit(1);
     }
@@ -1165,7 +1194,7 @@ string jStr(JSONValue v, string key) {
 }
 
 void printPaasError(int status, string body_) {
-    if (status == 402 || status == 429) { printPaymentRateError(status, body_); return; }
+    if (isPaymentRateStatus(status, body_)) { printPaymentRateError(status, body_); return; }
     string msg;
     try { msg = jStr(parseJSON(body_), "error"); } catch (Exception) {}
     if (!msg.empty) stderr.writefln("Error: HTTP %d — %s", status, msg);
@@ -2118,6 +2147,7 @@ bool writePrivateFile(string path, string data) {
 }
 
 // POST /keys/self/rotate-secret, body {}, fresh signature each call.
+// 402 / 429 / credit-403 come back to our caller (rotateFail reports them).
 CurlResult rotateSecretPost(string publicKey, string secretKey, string otp, string challenge) {
     immutable string path = "/keys/self/rotate-secret";
     immutable string body_ = "{}";
@@ -2127,7 +2157,7 @@ CurlResult rotateSecretPost(string publicKey, string secretKey, string otp, stri
     }
     string cmd = format(`curl -s -X POST '%s%s' -H 'Content-Type: application/json' %s --data-binary @%s`,
                         API_BASE, path, authHeaders, bodyFile(body_));
-    return execCurlWithStatus(cmd);
+    return curlCapture(cmd, false);
 }
 
 // Replace the secret (2nd field) on the line whose 1st field equals publicKey.
@@ -2170,6 +2200,10 @@ bool rewriteAccountsCSV(string path, string publicKey, string newSecret) {
 }
 
 int rotateFail(CurlResult r) {
+    if (isPaymentRateStatus(r.status, r.body)) {
+        printPaymentRateError(r.status, r.body, r.retryAfter);
+        return 4;
+    }
     string error = rotateJsonField(r.body, "error");
     string message = rotateJsonField(r.body, "message");
     if (r.status == 403 && error == "email_required") {
@@ -2217,7 +2251,11 @@ int rotateKey(string publicKey, string secretKey, string otpArg, string csvPath)
             return 2;
         }
         r = rotateSecretPost(publicKey, secretKey, otp, challenge);
-        try { remove(challengeFile); } catch (Exception e) {}
+        // Drop the challenge only once spent (2xx) or gone (404 / 410); keep it
+        // on 400/401/403/429/5xx/0 so the user can retry.
+        if ((r.status >= 200 && r.status < 300) || r.status == 404 || r.status == 410) {
+            try { remove(challengeFile); } catch (Exception e) {}
+        }
     } else {
         r = rotateSecretPost(publicKey, secretKey, "", "");
         if (r.status == 428) {

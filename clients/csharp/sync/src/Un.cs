@@ -476,6 +476,11 @@ class Un
         return SignedPost(publicKey, secretKey, "/keys/self/rotate-secret", "{}", otp, challenge);
     }
 
+    // Raw body and Retry-After header of our last SignedPost response, so
+    // callers can surface 402 / credit-403 / 429 details via UnsandboxApiException.
+    static string _lastSignedBody = "";
+    static string _lastSignedRetryAfter = null;
+
     // Signed POST; returns (status, json) for any status (non-2xx bodies included).
     static (int, Dictionary<string, object>) SignedPost(string publicKey, string secretKey, string path, string body, string otp, string challenge)
     {
@@ -505,6 +510,7 @@ class Un
         }
         int status;
         string text = "";
+        _lastSignedRetryAfter = null;
         try
         {
             using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
@@ -517,11 +523,13 @@ class Un
         catch (WebException ex) when (ex.Response is HttpWebResponse errResponse)
         {
             status = (int)errResponse.StatusCode;
+            _lastSignedRetryAfter = errResponse.Headers["Retry-After"];
             using (StreamReader reader = new StreamReader(errResponse.GetResponseStream()))
             {
                 text = reader.ReadToEnd();
             }
         }
+        _lastSignedBody = text ?? "";
         Dictionary<string, object> data;
         try { data = ParseJson(text) ?? new Dictionary<string, object>(); }
         catch { data = new Dictionary<string, object>(); }
@@ -563,7 +571,10 @@ class Un
             }
             string challenge = File.ReadAllText(challengeFile).Trim();
             (status, data) = RotatePost(publicKey, secretKey, args.KeyOtp.Trim(), challenge);
-            File.Delete(challengeFile);
+            // Keep our challenge on 400/401/403/429/5xx/0 so a mistyped OTP or a
+            // rate limit can be retried; drop it once consumed or gone.
+            if ((status >= 200 && status < 300) || status == 404 || status == 410)
+                File.Delete(challengeFile);
         }
         else
         {
@@ -606,6 +617,16 @@ class Un
             {
                 Console.Error.WriteLine("Error: authentication failed");
                 Environment.Exit(3);
+            }
+            if (status == 402 || status == 403 || status == 429)
+            {
+                // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
+                var apiErr = new UnsandboxApiException(status, _lastSignedBody, _lastSignedRetryAfter);
+                if (status != 403 || apiErr.CreditRequired)
+                {
+                    Console.Error.WriteLine($"{RED}Error: {apiErr.Message}{RESET}");
+                    Environment.Exit(4);
+                }
             }
             Console.Error.WriteLine($"Error: {Field(data, "message") ?? Field(data, "error") ?? "HTTP " + status}");
             Environment.Exit(4);

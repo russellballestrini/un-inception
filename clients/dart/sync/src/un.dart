@@ -369,10 +369,16 @@ Future<void> saveLanguagesCache(Map<String, dynamic> response) async {
   }
 }
 
-/// Print a 402 (payment) or 429 (rate limit) API error to stderr, matching
-/// our C print_http_error. Returns true when [status] was 402 or 429.
+/// 403 `error` codes that mean "buy credit", not "bad credentials".
+const List<String> creditRequiredErrors = [
+  'credit_required', 'out_of_credit', 'payment_required', 'insufficient_credit'
+];
+
+/// Print a 402 (payment), credit-403 or 429 (rate limit) API error to stderr,
+/// matching our C print_http_error. Returns true when [status] was 402, 429,
+/// or a 403 whose body says credit is required (or carries a buy-credit URL).
 bool printPaymentRateError(int status, String body, [String? retryAfterHeader]) {
-  if (status != 402 && status != 429) return false;
+  if (status != 402 && status != 403 && status != 429) return false;
   Map<String, dynamic> j = {};
   try {
     final d = jsonDecode(body);
@@ -385,11 +391,16 @@ bool printPaymentRateError(int status, String body, [String? retryAfterHeader]) 
   final buyUrl = str(j['buy_credit_url']) ??
       (fund is Map ? str(fund['card_url']) : null) ??
       str(j['topup_url']);
-  if (status == 402) {
+  if (status == 403 && !creditRequiredErrors.contains(error) && buyUrl == null) {
+    return false;
+  }
+  if (status == 402 || status == 403) {
     if (error == 'out_of_credit') {
-      stderr.writeln('Error: Out of credit (HTTP 402)');
-    } else if (error == 'deep_freeze') {
+      stderr.writeln('Error: Out of credit (HTTP $status)');
+    } else if (status == 402 && error == 'deep_freeze') {
       stderr.writeln('Error: Account in deep freeze (HTTP 402)');
+    } else if (status == 403) {
+      stderr.writeln('Error: Credit required (HTTP 403)');
     } else {
       stderr.writeln('Error: Payment required (HTTP 402)');
     }
@@ -1879,7 +1890,8 @@ Future<List<dynamic>> rotatePost(String publicKey, String secretKey, String? otp
       final decoded = jsonDecode(text);
       if (decoded is Map<String, dynamic>) data = decoded;
     } catch (_) {}
-    return [resp.statusCode, data];
+    // [status, parsed body, raw body, Retry-After header]
+    return [resp.statusCode, data, text, resp.headers.value('retry-after')];
   } finally {
     client.close();
   }
@@ -1918,7 +1930,12 @@ Future<void> cmdKeyRotate(Args args) async {
     }
     final challenge = (await challengeFile.readAsString()).trim();
     result = await rotatePost(publicKey, secretKey, args.keyOtp!.trim(), challenge);
-    if (challengeFile.existsSync()) await challengeFile.delete();
+    // Keep our challenge on 400/401/403/429/5xx so a mistyped code or a rate
+    // limit can be retried; it is spent on success and gone on 404/410.
+    final otpStatus = result[0] as int;
+    if ((otpStatus >= 200 && otpStatus < 300) || otpStatus == 404 || otpStatus == 410) {
+      if (challengeFile.existsSync()) await challengeFile.delete();
+    }
   } else {
     result = await rotatePost(publicKey, secretKey, null, null);
     if (result[0] == 428) {
@@ -1956,6 +1973,9 @@ Future<void> cmdKeyRotate(Args args) async {
     if (code == 401) {
       stderr.writeln('Error: authentication failed');
       exit(3);
+    }
+    if (printPaymentRateError(code, result[2] as String, result[3] as String?)) {
+      exit(4);
     }
     stderr.writeln('Error: ${data['message'] ?? data['error'] ?? 'HTTP $code'}');
     exit(4);
