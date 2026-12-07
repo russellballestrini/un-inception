@@ -982,7 +982,7 @@ string snapshotClone(string snapshotId, string cloneType, string name, string po
 
 // Image functions
 string imageList(string filter, string publicKey, string secretKey) {
-    string path = filter.empty ? "/images" : format("/images?filter=%s", filter);
+    string path = filter.empty ? "/images" : "/images/" ~ pctEncode(filter);
     string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
     string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
@@ -1954,23 +1954,47 @@ void cmdLanguages(bool jsonOutput, string publicKey, string secretKey) {
     }
 }
 
+// Strict browser URL check: http(s) scheme, non-empty host, and no
+// whitespace / control characters anywhere in our url.
+bool isSafeBrowserURL(string url) {
+    string rest;
+    auto lower = url.toLower;
+    if (lower.startsWith("https://")) rest = url[8 .. $];
+    else if (lower.startsWith("http://")) rest = url[7 .. $];
+    else return false;
+    foreach (char c; url) {
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    size_t hostLen = 0;
+    while (hostLen < rest.length && rest[hostLen] != '/' && rest[hostLen] != '?' && rest[hostLen] != '#') hostLen++;
+    return hostLen > 0;
+}
+
 // Spawn our opener directly (argv, never a shell): url is one argument and
-// cannot inject commands. Not waited on, matching our old backgrounded call.
+// cannot inject commands. Windows uses rundll32 url.dll,FileProtocolHandler
+// (never explorer / cmd /c start). Not waited on, matching our old call.
 void openBrowser(string url) {
+    if (!isSafeBrowserURL(url)) {
+        stderr.writefln("%sError: refusing to open unexpected URL%s", RED, RESET);
+        return;
+    }
     version(OSX) {
-        immutable string[] openers = ["open"];
+        immutable string[][] openers = [["open"]];
     } else version(Windows) {
-        immutable string[] openers = ["explorer"];
+        immutable string[][] openers = [["rundll32", "url.dll,FileProtocolHandler"]];
     } else {
-        immutable string[] openers = ["xdg-open", "open"];
+        immutable string[][] openers = [["xdg-open"], ["open"]];
     }
     foreach (opener; openers) {
         try {
+            string[] argv;
+            foreach (a; opener) argv ~= a;
+            argv ~= url;
             version(Posix) {
                 auto devNull = File("/dev/null", "r+");
-                spawnProcess([opener, url], devNull, devNull, devNull);
+                spawnProcess(argv, devNull, devNull, devNull);
             } else {
-                spawnProcess([opener, url]);
+                spawnProcess(argv);
             }
             return;
         } catch (Exception e) {
@@ -2000,7 +2024,7 @@ void validateKey(string publicKey, string secretKey, bool buyCredit) {
 
     if (buyCredit) {
         // --buy-credit: open our portal's buy credit page
-        string buyCreditURL = PORTAL_BASE ~ "/buy-credit?key=" ~ publicKey;
+        string buyCreditURL = PORTAL_BASE ~ "/buy-credit?key=" ~ pctEncode(publicKey);
         writeln("Opening buy credit page in browser...");
         writefln("If browser doesn't open, visit: %s", buyCreditURL);
         openBrowser(buyCreditURL);

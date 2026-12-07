@@ -972,7 +972,7 @@ namespace eval Un {
     proc image_list {{filter ""} {public_key ""} {secret_key ""}} {
         set endpoint "/images"
         if {$filter ne ""} {
-            append endpoint "?filter=$filter"
+            append endpoint "/[uri_escape $filter]"
         }
         return [api_request_json $endpoint "GET" "" $public_key $secret_key]
     }
@@ -1006,16 +1006,17 @@ namespace eval Un {
     }
 
     proc image_grant_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        set body "\{\"api_key\":\"$trusted_key\"\}"
-        return [api_request_json "/images/$image_id/access" "POST" $body $public_key $secret_key]
+        set body "\{\"trusted_api_key\":\"[string map {\\ \\\\ \" \\\"} $trusted_key]\"\}"
+        return [api_request_json "/images/$image_id/grant" "POST" $body $public_key $secret_key]
     }
 
     proc image_revoke_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        return [api_request_json "/images/$image_id/access/$trusted_key" "DELETE" "" $public_key $secret_key]
+        set body "\{\"trusted_api_key\":\"[string map {\\ \\\\ \" \\\"} $trusted_key]\"\}"
+        return [api_request_json "/images/$image_id/revoke" "POST" $body $public_key $secret_key]
     }
 
     proc image_list_trusted {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/images/$image_id/access" "GET" "" $public_key $secret_key]
+        return [api_request_json "/images/$image_id/trusted" "GET" "" $public_key $secret_key]
     }
 
     proc image_transfer {image_id to_key {public_key ""} {secret_key ""}} {

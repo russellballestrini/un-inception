@@ -132,6 +132,14 @@ class Un
             {
                 CmdService(parsedArgs);
             }
+            else if (parsedArgs.Command == "snapshot")
+            {
+                CmdSnapshot(parsedArgs);
+            }
+            else if (parsedArgs.Command == "image")
+            {
+                CmdImage(parsedArgs);
+            }
             else if (parsedArgs.Command == "key")
             {
                 if (parsedArgs.KeyRotate) CmdKeyRotate(parsedArgs);
@@ -313,7 +321,7 @@ class Un
         if (args.KeyBuyCredit)
         {
             // key --buy-credit: open our portal's buy credit page
-            string url = $"{PORTAL_BASE}/buy-credit?key={publicKey}";
+            string url = $"{PORTAL_BASE}/buy-credit?key={Uri.EscapeDataString(publicKey ?? "")}";
             Console.WriteLine("Opening buy credit page in browser...");
             Console.WriteLine($"If browser doesn't open, visit: {url}");
             try { OpenBrowser(url); } catch (Exception) { }
@@ -715,27 +723,274 @@ class Un
         }
     }
 
+    // Strict browser URL check: http(s) scheme, non-empty host, and no
+    // whitespace, control characters, quotes or backslashes (our url becomes a
+    // single token in ProcessStartInfo.Arguments, so it must never need quoting).
+    static bool IsSafeBrowserUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        string rest;
+        if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) rest = url.Substring(8);
+        else if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) rest = url.Substring(7);
+        else return false;
+        foreach (char c in url)
+        {
+            if (c <= ' ' || c >= '\u007f' || c == '"' || c == '\\') return false;
+        }
+        int hostEnd = rest.IndexOfAny(new[] { '/', '?', '#' });
+        string host = hostEnd < 0 ? rest : rest.Substring(0, hostEnd);
+        return host.Length > 0;
+    }
+
+    // Launch our opener directly (UseShellExecute = false, never cmd.exe / a
+    // shell / explorer). Windows: rundll32 url.dll,FileProtocolHandler;
+    // macOS: open; Linux: xdg-open. Mono-friendly (no ArgumentList).
     static void OpenBrowser(string url)
     {
+        if (!IsSafeBrowserUrl(url))
+        {
+            Console.Error.WriteLine($"{RED}Error: refusing to open unexpected URL{RESET}");
+            return;
+        }
         try
         {
-            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            var platform = Environment.OSVersion.Platform;
+            string fileName;
+            string arguments;
+            if (platform == PlatformID.MacOSX || (platform == PlatformID.Unix && Directory.Exists("/System/Library/CoreServices")))
             {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+                fileName = "open";
+                arguments = url;
             }
-            else if (Environment.OSVersion.Platform == PlatformID.Unix)
+            else if (platform == PlatformID.Unix)
             {
-                System.Diagnostics.Process.Start("xdg-open", url);
+                fileName = "xdg-open";
+                arguments = url;
             }
-            else if (Environment.OSVersion.Platform == PlatformID.MacOSX)
+            else
             {
-                System.Diagnostics.Process.Start("open", url);
+                fileName = "rundll32";
+                arguments = "url.dll,FileProtocolHandler " + url;
+            }
+            var psi = new System.Diagnostics.ProcessStartInfo(fileName, arguments) { UseShellExecute = false };
+            using (var proc = System.Diagnostics.Process.Start(psi))
+            {
+                if (proc != null) proc.WaitForExit();
             }
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"{RED}Failed to open browser: {ex.Message}{RESET}");
         }
+    }
+
+    static string IdFrom(Dictionary<string, object> result)
+    {
+        return result != null && result.ContainsKey("id") && result["id"] != null ? result["id"].ToString() : "unknown";
+    }
+
+    static string FieldOf(Dictionary<string, object> obj, string key)
+    {
+        return obj != null && obj.ContainsKey(key) && obj[key] != null ? obj[key].ToString() : "";
+    }
+
+    static List<int> ParsePorts(string ports)
+    {
+        var list = new List<int>();
+        foreach (var p in ports.Split(','))
+        {
+            if (p.Trim().Length > 0) list.Add(int.Parse(p.Trim()));
+        }
+        return list;
+    }
+
+    static void CmdSnapshot(Args args)
+    {
+        var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
+
+        if (args.SnapshotList)
+        {
+            var result = ApiRequest("/snapshots", "GET", null, publicKey, secretKey);
+            var snapshots = result.ContainsKey("snapshots") ? result["snapshots"] as List<object> : null;
+            if (snapshots == null || snapshots.Count == 0)
+            {
+                Console.WriteLine("No snapshots");
+                return;
+            }
+            Console.WriteLine("{0,-40} {1,-20} {2,-10} {3,-10} {4}", "ID", "Name", "Type", "Status", "Created");
+            foreach (var item in snapshots)
+            {
+                var s = item as Dictionary<string, object>;
+                if (s == null) continue;
+                Console.WriteLine("{0,-40} {1,-20} {2,-10} {3,-10} {4}",
+                    FieldOf(s, "id"), FieldOf(s, "name"), FieldOf(s, "source_type"), FieldOf(s, "status"), FieldOf(s, "created_at"));
+            }
+            return;
+        }
+
+        if (args.SnapshotInfo != null)
+        {
+            var result = ApiRequest($"/snapshots/{args.SnapshotInfo}", "GET", null, publicKey, secretKey);
+            Console.WriteLine(ToJson(result));
+            return;
+        }
+
+        if (args.SnapshotDelete != null)
+        {
+            ApiRequestWithSudo($"/snapshots/{args.SnapshotDelete}", "DELETE", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Snapshot deleted: {args.SnapshotDelete}{RESET}");
+            return;
+        }
+
+        if (args.SnapshotLock != null)
+        {
+            ApiRequest($"/snapshots/{args.SnapshotLock}/lock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Snapshot locked: {args.SnapshotLock}{RESET}");
+            return;
+        }
+
+        if (args.SnapshotUnlock != null)
+        {
+            ApiRequestWithSudo($"/snapshots/{args.SnapshotUnlock}/unlock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Snapshot unlocked: {args.SnapshotUnlock}{RESET}");
+            return;
+        }
+
+        if (args.SnapshotRestore != null)
+        {
+            var result = ApiRequest($"/snapshots/{args.SnapshotRestore}/restore", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Restored from snapshot: {IdFrom(result)}{RESET}");
+            return;
+        }
+
+        if (args.SnapshotClone != null)
+        {
+            string cloneType = args.SnapshotCloneType ?? "session";
+            var payload = new Dictionary<string, object> { ["type"] = cloneType };
+            if (args.ServiceName != null) payload["name"] = args.ServiceName;
+            if (args.SessionShell != null) payload["shell"] = args.SessionShell;
+            if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
+            if (args.Network != null) payload["network"] = args.Network;
+
+            var result = ApiRequest($"/snapshots/{args.SnapshotClone}/clone", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Cloned to {cloneType}: {IdFrom(result)}{RESET}");
+            return;
+        }
+
+        Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --restore, or --clone{RESET}");
+        Environment.Exit(1);
+    }
+
+    static void CmdImage(Args args)
+    {
+        var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
+
+        if (args.ImageList)
+        {
+            var result = ApiRequest("/images", "GET", null, publicKey, secretKey);
+            var images = result.ContainsKey("images") ? result["images"] as List<object> : null;
+            if (images == null || images.Count == 0)
+            {
+                Console.WriteLine("No images");
+                return;
+            }
+            Console.WriteLine("{0,-40} {1,-20} {2,-12} {3,-10} {4}", "ID", "Name", "Visibility", "Status", "Created");
+            foreach (var item in images)
+            {
+                var img = item as Dictionary<string, object>;
+                if (img == null) continue;
+                Console.WriteLine("{0,-40} {1,-20} {2,-12} {3,-10} {4}",
+                    FieldOf(img, "id"), FieldOf(img, "name"), FieldOf(img, "visibility"), FieldOf(img, "status"), FieldOf(img, "created_at"));
+            }
+            return;
+        }
+
+        if (args.ImageInfo != null)
+        {
+            var result = ApiRequest($"/images/{args.ImageInfo}", "GET", null, publicKey, secretKey);
+            Console.WriteLine(ToJson(result));
+            return;
+        }
+
+        if (args.ImageDelete != null)
+        {
+            ApiRequestWithSudo($"/images/{args.ImageDelete}", "DELETE", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image deleted: {args.ImageDelete}{RESET}");
+            return;
+        }
+
+        if (args.ImageLock != null)
+        {
+            ApiRequest($"/images/{args.ImageLock}/lock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image locked: {args.ImageLock}{RESET}");
+            return;
+        }
+
+        if (args.ImageUnlock != null)
+        {
+            ApiRequestWithSudo($"/images/{args.ImageUnlock}/unlock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image unlocked: {args.ImageUnlock}{RESET}");
+            return;
+        }
+
+        if (args.ImagePublish != null)
+        {
+            if (args.ImageSourceType == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --publish requires --source-type (service or snapshot){RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object>
+            {
+                ["source_type"] = args.ImageSourceType,
+                ["source_id"] = args.ImagePublish
+            };
+            if (args.ServiceName != null) payload["name"] = args.ServiceName;
+
+            var result = ApiRequest("/images", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image published: {IdFrom(result)}{RESET}");
+            return;
+        }
+
+        if (args.ImageVisibility != null)
+        {
+            if (args.ImageVisibilityMode == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --visibility requires ID and MODE (private, unlisted, public){RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { ["visibility"] = args.ImageVisibilityMode };
+            ApiRequest($"/images/{args.ImageVisibility}/visibility", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image visibility set to {args.ImageVisibilityMode}: {args.ImageVisibility}{RESET}");
+            return;
+        }
+
+        if (args.ImageSpawn != null)
+        {
+            var payload = new Dictionary<string, object>();
+            if (args.ServiceName != null) payload["name"] = args.ServiceName;
+            if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
+            if (args.Network != null) payload["network"] = args.Network;
+
+            var result = ApiRequest($"/images/{args.ImageSpawn}/spawn", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Service spawned: {IdFrom(result)}{RESET}");
+            string url = FieldOf(result, "url");
+            if (url.Length > 0) Console.WriteLine($"URL: {url}");
+            return;
+        }
+
+        if (args.ImageClone != null)
+        {
+            var payload = new Dictionary<string, object>();
+            if (args.ServiceName != null) payload["name"] = args.ServiceName;
+
+            var result = ApiRequest($"/images/{args.ImageClone}/clone", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image cloned: {IdFrom(result)}{RESET}");
+            return;
+        }
+
+        Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone{RESET}");
+        Environment.Exit(1);
     }
 
     static void CmdService(Args args)
@@ -1765,6 +2020,25 @@ class Un
         public string EnvFile = null;
         public string EnvAction = null;
         public string EnvTarget = null;
+        public bool SnapshotList = false;
+        public string SnapshotInfo = null;
+        public string SnapshotDelete = null;
+        public string SnapshotLock = null;
+        public string SnapshotUnlock = null;
+        public string SnapshotRestore = null;
+        public string SnapshotClone = null;
+        public string SnapshotCloneType = null;
+        public bool ImageList = false;
+        public string ImageInfo = null;
+        public string ImageDelete = null;
+        public string ImageLock = null;
+        public string ImageUnlock = null;
+        public string ImagePublish = null;
+        public string ImageSourceType = null;
+        public string ImageVisibility = null;
+        public string ImageVisibilityMode = null;
+        public string ImageSpawn = null;
+        public string ImageClone = null;
         public bool KeyBuyCredit = false;
         public bool KeyRotate = false;
         public string KeyOtp = null;
@@ -1782,6 +2056,8 @@ class Un
             else if (arg == "service") result.Command = "service";
             else if (arg == "key") result.Command = "key";
             else if (arg == "languages") result.Command = "languages";
+            else if (arg == "snapshot" && result.Command == null) result.Command = "snapshot";
+            else if (arg == "image" && result.Command == null) result.Command = "image";
             else if (arg == "env" && result.Command == "service")
             {
                 // Parse: service env <action> <target>
@@ -1808,6 +2084,8 @@ class Un
             {
                 if (result.Command == "session") result.SessionList = true;
                 else if (result.Command == "service") result.ServiceList = true;
+                else if (result.Command == "snapshot") result.SnapshotList = true;
+                else if (result.Command == "image") result.ImageList = true;
             }
             else if (arg == "-s" || arg == "--shell") result.SessionShell = args[++i];
             else if (arg == "--kill") result.SessionKill = args[++i];
@@ -1815,7 +2093,47 @@ class Un
             else if (arg == "--ports") result.ServicePorts = args[++i];
             else if (arg == "--type") result.ServiceType = args[++i];
             else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
-            else if (arg == "--info") result.ServiceInfo = args[++i];
+            else if (arg == "--info")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotInfo = val;
+                else if (result.Command == "image") result.ImageInfo = val;
+                else result.ServiceInfo = val;
+            }
+            else if (arg == "--delete")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotDelete = val;
+                else if (result.Command == "image") result.ImageDelete = val;
+            }
+            else if (arg == "--lock")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotLock = val;
+                else if (result.Command == "image") result.ImageLock = val;
+            }
+            else if (arg == "--unlock")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotUnlock = val;
+                else if (result.Command == "image") result.ImageUnlock = val;
+            }
+            else if (arg == "--clone")
+            {
+                var val = args[++i];
+                if (result.Command == "snapshot") result.SnapshotClone = val;
+                else if (result.Command == "image") result.ImageClone = val;
+            }
+            else if (arg == "--clone-type") result.SnapshotCloneType = args[++i];
+            else if (arg == "--restore") result.SnapshotRestore = args[++i];
+            else if (arg == "--publish") result.ImagePublish = args[++i];
+            else if (arg == "--source-type") result.ImageSourceType = args[++i];
+            else if (arg == "--visibility")
+            {
+                result.ImageVisibility = args[++i];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageVisibilityMode = args[++i];
+            }
+            else if (arg == "--spawn") result.ImageSpawn = args[++i];
             else if (arg == "--logs") result.ServiceLogs = args[++i];
             else if (arg == "--tail") result.ServiceTail = args[++i];
             else if (arg == "--freeze") result.ServiceSleep = args[++i];
@@ -2230,6 +2548,8 @@ Requires a partner API key with log access enabled.";
        Un session [options]
        Un service [options]
        Un service env <action> <service_id> [options]
+       Un snapshot [options]
+       Un image [options]
        Un key [options]
        Un languages [--json]
        Un paas logs [options]
@@ -2282,6 +2602,32 @@ Service env commands:
   env set ID        Set vault (use -e or --env-file)
   env export ID     Export vault contents
   env delete ID     Delete vault
+
+Snapshot options:
+  --list            List all snapshots
+  --info ID         Get snapshot details
+  --delete ID       Delete snapshot
+  --lock ID         Prevent deletion
+  --unlock ID       Allow deletion
+  --restore ID      Restore from snapshot
+  --clone ID        Clone snapshot to session/service
+  --clone-type TYPE Clone type: session or service
+  --name NAME       Name for cloned resource
+  --shell NAME      Shell for cloned session
+  --ports PORTS     Ports for cloned service
+
+Image options:
+  --list            List all images
+  --info ID         Get image details
+  --delete ID       Delete image
+  --lock ID         Prevent deletion
+  --unlock ID       Allow deletion
+  --publish ID      Publish from service/snapshot (requires --source-type)
+  --source-type TYPE   Source type: service or snapshot
+  --name NAME       Name for published image / spawned service / clone
+  --visibility ID MODE   Set visibility (private/unlisted/public)
+  --spawn ID        Spawn new service from image
+  --clone ID        Clone image
 
 Key options:
   --buy-credit      Open browser to buy credit
@@ -2945,7 +3291,7 @@ public static class Unsandbox
     public static List<ImageInfo> ImageList(string filter = null, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var endpoint = filter != null ? $"/images?filter={filter}" : "/images";
+        var endpoint = !string.IsNullOrEmpty(filter) ? "/images/" + Uri.EscapeDataString(filter) : "/images";
         try
         {
             var result = ApiCall(endpoint, "GET", null, pk, sk);
@@ -3008,23 +3354,23 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["visibility"] = visibility };
-        try { ApiCall($"/images/{imageId}", "PATCH", payload, pk, sk); return true; }
+        try { ApiCall($"/images/{imageId}/visibility", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageGrantAccess(string imageId, string trustedApiKey, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/access", "POST", payload, pk, sk); return true; }
+        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        try { ApiCall($"/images/{imageId}/grant", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageRevokeAccess(string imageId, string trustedApiKey, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/access", "DELETE", payload, pk, sk); return true; }
+        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        try { ApiCall($"/images/{imageId}/revoke", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3033,7 +3379,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/images/{imageId}/access", "GET", null, pk, sk);
+            var result = ApiCall($"/images/{imageId}/trusted", "GET", null, pk, sk);
             if (result.ContainsKey("trusted_keys") && result["trusted_keys"] is List<object> keys)
                 return keys.ConvertAll(x => x.ToString());
             return new List<string>();

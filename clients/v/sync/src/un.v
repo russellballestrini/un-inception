@@ -159,10 +159,43 @@ fn escape_json(s string) string {
 			`\n` { result += '\\n' }
 			`\r` { result += '\\r' }
 			`\t` { result += '\\t' }
-			else { result += c.ascii_str() }
+			else {
+				if c < 0x20 || c == 0x7f {
+					// Remaining control characters: \u00XX keeps our JSON valid
+					hex := '0123456789abcdef'
+					result += '\\u00' + hex[int(c >> 4)].ascii_str() + hex[int(c & 0x0f)].ascii_str()
+				} else {
+					result += c.ascii_str()
+				}
+			}
 		}
 	}
 	return result
+}
+
+// Validate a comma-separated port list ("80,443") and rebuild it from parsed
+// integers, so --ports can never splice arbitrary text into a JSON body.
+fn json_ports(ports string) string {
+	mut out := []string{}
+	for raw in ports.split(',') {
+		p := raw.trim_space()
+		if p == '' {
+			continue
+		}
+		for ch in p {
+			if !ch.is_digit() {
+				eprintln('Error: invalid port: ${p}')
+				exit(1)
+			}
+		}
+		n := p.int()
+		if n < 1 || n > 65535 {
+			eprintln('Error: invalid port: ${p}')
+			exit(1)
+		}
+		out << n.str()
+	}
+	return out.join(',')
 }
 
 // Base64-encode a file in-process (no shell, no base64 subprocess).
@@ -182,7 +215,7 @@ fn build_input_files_json(files []string) string {
 	for f in files {
 		basename := os.file_name(f)
 		content := base64_encode_file(f)
-		entries << '{"filename":"${basename}","content":"${content}"}'
+		entries << '{"filename":"${escape_json(basename)}","content":"${escape_json(content)}"}'
 	}
 	return ',"input_files":[' + entries.join(',') + ']'
 }
@@ -763,7 +796,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 		exit(1)
 	}
 
-	mut json := '{"language":"${lang}","code":"${escape_json(code)}"'
+	mut json := '{"language":"${escape_json(lang)}","code":"${escape_json(code)}"'
 
 	if envs.len > 0 {
 		json += ',"env":{'
@@ -773,7 +806,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 				if i > 0 {
 					json += ','
 				}
-				json += '"${parts[0]}":"${escape_json(parts[1])}"'
+				json += '"${escape_json(parts[0])}":"${escape_json(parts[1])}"'
 			}
 		}
 		json += '}'
@@ -783,13 +816,13 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 		json += ',"return_artifacts":true'
 	}
 	if network != '' {
-		json += ',"network":"${network}"'
+		json += ',"network":"${escape_json(network)}"'
 	}
 	if vcpu > 0 {
 		json += ',"vcpu":${vcpu}'
 	}
 	if target_os != '' {
-		json += ',"os":"${target_os}"'
+		json += ',"os":"${escape_json(target_os)}"'
 	}
 	json += '}'
 
@@ -820,15 +853,15 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 	}
 
 	sh := if shell != '' { shell } else { 'bash' }
-	mut json := '{"shell":"${sh}"'
+	mut json := '{"shell":"${escape_json(sh)}"'
 	if network != '' {
-		json += ',"network":"${network}"'
+		json += ',"network":"${escape_json(network)}"'
 	}
 	if vcpu > 0 {
 		json += ',"vcpu":${vcpu}'
 	}
 	if target_os != '' {
-		json += ',"os":"${target_os}"'
+		json += ',"os":"${escape_json(target_os)}"'
 	}
 	if tmux {
 		json += ',"persistence":"tmux"'
@@ -979,12 +1012,12 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 	}
 
 	if name != '' {
-		mut json := '{"name":"${name}"'
+		mut json := '{"name":"${escape_json(name)}"'
 		if ports != '' {
-			json += ',"ports":[${ports}]'
+			json += ',"ports":[${json_ports(ports)}]'
 		}
 		if service_type != '' {
-			json += ',"service_type":"${service_type}"'
+			json += ',"service_type":"${escape_json(service_type)}"'
 		}
 		if bootstrap != '' {
 			json += ',"bootstrap":"${escape_json(bootstrap)}"'
@@ -1002,13 +1035,13 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			}
 		}
 		if network != '' {
-			json += ',"network":"${network}"'
+			json += ',"network":"${escape_json(network)}"'
 		}
 		if vcpu > 0 {
 			json += ',"vcpu":${vcpu}'
 		}
 		if target_os != '' {
-			json += ',"os":"${target_os}"'
+			json += ',"os":"${escape_json(target_os)}"'
 		}
 		if unfreeze_on_demand {
 			json += ',"unfreeze_on_demand":true'
@@ -1117,7 +1150,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		mut json := '{'
 		mut has_content := false
 		if name != '' {
-			json += '"name":"${name}"'
+			json += '"name":"${escape_json(name)}"'
 			has_content = true
 		}
 		if hot {
@@ -1137,7 +1170,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 		mut json := '{'
 		mut has_content := false
 		if name != '' {
-			json += '"name":"${name}"'
+			json += '"name":"${escape_json(name)}"'
 			has_content = true
 		}
 		if hot {
@@ -1196,9 +1229,9 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 
 	if clone != '' {
 		ct := if clone_type != '' { clone_type } else { 'session' }
-		mut json := '{"clone_type":"${ct}"'
-		if name != '' { json += ',"name":"${name}"' }
-		if ports != '' { json += ',"ports":[${ports}]' }
+		mut json := '{"clone_type":"${escape_json(ct)}"'
+		if name != '' { json += ',"name":"${escape_json(name)}"' }
+		if ports != '' { json += ',"ports":[${json_ports(ports)}]' }
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/snapshots/${clone}/clone', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/snapshots/' + clone + '/clone', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
@@ -1708,9 +1741,9 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --publish requires --source-type (service or snapshot)${reset}')
 			exit(1)
 		}
-		mut json := '{"source_type":"${source_type}","source_id":"${publish}"'
+		mut json := '{"source_type":"${escape_json(source_type)}","source_id":"${escape_json(publish)}"'
 		if name != '' {
-			json += ',"name":"${name}"'
+			json += ',"name":"${escape_json(name)}"'
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/publish', json, secret_key)
@@ -1725,7 +1758,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --visibility requires a mode (private, unlisted, or public)${reset}')
 			exit(1)
 		}
-		json := '{"visibility":"${visibility_mode}"}'
+		json := '{"visibility":"${escape_json(visibility_mode)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${visibility_id}/visibility', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + visibility_id + '/visibility', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
@@ -1734,9 +1767,9 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 	}
 
 	if spawn_id != '' {
-		mut json := '{"name":"${name}"'
+		mut json := '{"name":"${escape_json(name)}"'
 		if ports != '' {
-			json += ',"ports":[${ports}]'
+			json += ',"ports":[${json_ports(ports)}]'
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${spawn_id}/spawn', json, secret_key)
@@ -1749,7 +1782,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 	if clone != '' {
 		mut json := '{'
 		if name != '' {
-			json += '"name":"${name}"'
+			json += '"name":"${escape_json(name)}"'
 		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${clone}/clone', json, secret_key)
@@ -1764,7 +1797,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --grant requires --trusted-key${reset}')
 			exit(1)
 		}
-		json := '{"trusted_api_key":"${trusted_key}"}'
+		json := '{"trusted_api_key":"${escape_json(trusted_key)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${grant}/grant', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + grant + '/grant', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
@@ -1777,7 +1810,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --revoke requires --trusted-key${reset}')
 			exit(1)
 		}
-		json := '{"trusted_api_key":"${trusted_key}"}'
+		json := '{"trusted_api_key":"${escape_json(trusted_key)}"}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${revoke}/revoke', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + revoke + '/revoke', pub_key) + " -H 'Content-Type: application/json' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
 		exec_curl_body(cmd, json)
@@ -1797,7 +1830,7 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 			eprintln('${red}Error: --transfer requires --to-key${reset}')
 			exit(1)
 		}
-		json := '{"to_api_key":"${to_key}"}'
+		json := '{"to_api_key":"${escape_json(to_key)}"}'
 		endpoint := '/images/${transfer}/transfer'
 		status := exec_curl_post_with_sudo(endpoint, json, pub_key, secret_key)
 		if status >= 200 && status < 300 {
@@ -1895,11 +1928,11 @@ fn save_languages_cache(languages []string) {
 		if i > 0 {
 			lang_json += ','
 		}
-		lang_json += '"${lang}"'
+		lang_json += '"${escape_json(lang)}"'
 	}
 	lang_json += ']'
 
-	cache_content := '{"languages":${lang_json},"timestamp":${timestamp}}'
+	cache_content := '{"languages":${lang_json},"timestamp":${timestamp.i64()}}'
 	os.write_file(cache_path, cache_content) or {}
 }
 
@@ -1912,7 +1945,7 @@ fn cmd_languages(json_output bool, api_key string) {
 				if i > 0 {
 					lang_json += ','
 				}
-				lang_json += '"${lang}"'
+				lang_json += '"${escape_json(lang)}"'
 			}
 			lang_json += ']'
 			println(lang_json)
