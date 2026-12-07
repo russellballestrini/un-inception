@@ -314,25 +314,59 @@ pub fn printPaymentRateError(status: i32, body: []const u8, retry_after_header: 
     if (buy_url.len > 0) std.debug.print("  Buy credit: {s}\n", .{buy_url});
 }
 
-/// Quote a value for a POSIX shell: wrap it in single quotes, '\'' for each
-/// quote inside. Request bodies reach curl through `sh -c`; unquoted, a ' in
-/// code or a name would change the bytes sent but not the bytes signed.
-fn shellQuote(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
-    var list = std.ArrayList(u8).init(allocator);
-    errdefer list.deinit();
-    try list.append('\'');
-    for (s) |c| {
-        if (c == '\'') {
-            try list.appendSlice("'\\''");
-        } else {
-            try list.append(c);
+/// Private temp file under /tmp, named unsb-<tag>-<pid>-<ms>-<random> and
+/// created O_EXCL with mode 0600, so another local user can neither read it
+/// nor pre-plant a symlink at a predictable path. deinit deletes it.
+const TempFile = struct {
+    path: []u8,
+    fn deinit(self: TempFile, allocator: std.mem.Allocator) void {
+        fs.deleteFileAbsolute(self.path) catch {};
+        allocator.free(self.path);
+    }
+};
+
+fn createPrivateTemp(allocator: std.mem.Allocator, tag: []const u8, contents: []const u8) !TempFile {
+    var attempt: u8 = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const path = try std.fmt.allocPrint(allocator, "/tmp/unsb-{s}-{d}-{d}-{x}", .{ tag, getpid(), std.time.milliTimestamp(), std.crypto.random.int(u64) });
+        const file = fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 }) catch |err| {
+            allocator.free(path);
+            if (err == error.PathAlreadyExists) continue;
+            return err;
+        };
+        defer file.close();
+        file.writeAll(contents) catch |err| {
+            fs.deleteFileAbsolute(path) catch {};
+            allocator.free(path);
+            return err;
+        };
+        return TempFile{ .path = path };
+    }
+    return error.PathAlreadyExists;
+}
+
+/// Retry-After (seconds) from a curl -D header dump, last occurrence wins.
+fn retryAfterFromHeaders(allocator: std.mem.Allocator, header_path: []const u8) ?i64 {
+    const data = fs.cwd().readFileAlloc(allocator, header_path, 64 * 1024) catch return null;
+    defer allocator.free(data);
+    var found: ?i64 = null;
+    var it = mem.splitScalar(u8, data, '\n');
+    while (it.next()) |raw| {
+        const line = mem.trim(u8, raw, &std.ascii.whitespace);
+        const name = "retry-after:";
+        if (line.len > name.len and std.ascii.startsWithIgnoreCase(line, name)) {
+            const v = mem.trim(u8, line[name.len..], &std.ascii.whitespace);
+            if (std.fmt.parseInt(i64, v, 10)) |n| found = n else |_| {}
         }
     }
-    try list.append('\'');
-    return list.toOwnedSlice();
+    return found;
 }
 
 fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const u8) !CurlResult {
+    return execCurlWithStatusCt(allocator, method, endpoint, body, public_key, secret_key, extra_headers, "application/json");
+}
+
+fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const u8, content_type: []const u8) !CurlResult {
     const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ apiBase(), endpoint });
     defer allocator.free(url);
 
@@ -340,25 +374,23 @@ fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint
     defer allocator.free(auth_headers);
 
     // Response body + status come back on curl's stdout, never via a file:
-    // a rotate-secret response carries the new secret, and a fixed /tmp path
-    // would hold it world-readable (and symlink-redirectable) until deleted.
-    const body_file = "/tmp/unsandbox_curl_body.txt";
-    const cmd = if (body.len > 0) blk: {
-        const file = try fs.cwd().createFile(body_file, .{});
-        try file.writeAll(body);
-        file.close();
+    // a rotate-secret response carries the new secret. The request body and
+    // the -D header dump (for Retry-After) use private 0600 temp files.
+    const header_file = try createPrivateTemp(allocator, "hdr", "");
+    defer header_file.deinit(allocator);
+    const body_file: ?TempFile = if (body.len > 0) try createPrivateTemp(allocator, "body", body) else null;
+    defer if (body_file) |bf| bf.deinit(allocator);
 
-        break :blk try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' -H 'Content-Type: application/json' {s} {s} --data-binary @{s} -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers, body_file });
-    } else blk: {
-        break :blk try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' {s} {s} -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers });
-    };
+    const cmd = if (body_file) |bf|
+        try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' -H 'Content-Type: {s}' {s} {s} --data-binary @'{s}' -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, content_type, auth_headers, extra_headers, bf.path, header_file.path })
+    else
+        try std.fmt.allocPrint(allocator, "curl -s -X {s} '{s}' {s} {s} -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers, header_file.path });
     defer allocator.free(cmd);
-    defer if (body.len > 0) fs.cwd().deleteFile(body_file) catch {};
 
     const run = std.process.Child.run(.{
         .allocator = allocator,
         .argv = &[_][]const u8{ "sh", "-c", cmd },
-        .max_output_bytes = 1024 * 1024 + 16,
+        .max_output_bytes = 16 * 1024 * 1024 + 16,
     }) catch return CurlResult{ .body = try allocator.dupe(u8, ""), .status = 0 };
     defer allocator.free(run.stdout);
     defer allocator.free(run.stderr);
@@ -371,7 +403,7 @@ fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint
     const status = std.fmt.parseInt(i32, trimmed_status, 10) catch 0;
 
     if (status == 402 or status == 429) {
-        printPaymentRateError(status, response_body, null);
+        printPaymentRateError(status, response_body, retryAfterFromHeaders(allocator, header_file.path));
         setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
     }
 
@@ -379,6 +411,31 @@ fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint
         .body = response_body,
         .status = status,
     };
+}
+
+/// CLI request: returns the owned response body on 2xx. Otherwise reports
+/// the error (402/429 already printed by execCurlWithStatus) and returns null
+/// so our caller can exit 1.
+fn cliFetch(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !?[]const u8 {
+    const r = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, "");
+    if (r.status >= 200 and r.status < 300) return r.body;
+    defer allocator.free(r.body);
+    if (r.status == 0) {
+        std.debug.print("{s}Error: request to {s} {s} failed (no HTTP response){s}\n", .{ RED, method, endpoint, RESET });
+    } else if (r.status != 402 and r.status != 429) {
+        std.debug.print("{s}Error: HTTP {d}{s}\n", .{ RED, r.status, RESET });
+        if (r.body.len > 0) std.debug.print("{s}\n", .{r.body});
+    }
+    return null;
+}
+
+/// cliFetch, printing the body to stdout. Returns false on any error.
+fn cliCall(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !bool {
+    const resp = (try cliFetch(allocator, method, endpoint, body, public_key, secret_key)) orelse return false;
+    defer allocator.free(resp);
+    const out = std.io.getStdOut().writer();
+    out.print("{s}\n", .{resp}) catch {};
+    return true;
 }
 
 fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, challenge_response: []const u8) !bool {
@@ -444,24 +501,16 @@ fn execDestructiveCurl(allocator: std.mem.Allocator, method: []const u8, endpoin
 }
 
 fn execCurlPut(allocator: std.mem.Allocator, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !bool {
-    const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ apiBase(), endpoint });
-    defer allocator.free(url);
-
-    const auth_headers = try buildAuthCmd(allocator, "PUT", endpoint, body, public_key, secret_key);
-    defer allocator.free(auth_headers);
-
-    // Write body to temp file to avoid shell escaping issues
-    const body_file = "/tmp/unsandbox_env_body.txt";
-    const file = try fs.cwd().createFile(body_file, .{});
-    try file.writeAll(body);
-    file.close();
-    defer fs.cwd().deleteFile(body_file) catch {};
-
-    const cmd = try std.fmt.allocPrint(allocator, "curl -s -X PUT '{s}' -H 'Content-Type: text/plain' {s} --data-binary @{s}", .{ url, auth_headers, body_file });
-    defer allocator.free(cmd);
-
-    const ret = runShell(cmd);
-    return ret == 0;
+    // Body goes through a private 0600 temp file (no shell escaping).
+    const r = try execCurlWithStatusCt(allocator, "PUT", endpoint, body, public_key, secret_key, "", "text/plain");
+    defer allocator.free(r.body);
+    if (r.status >= 200 and r.status < 300) return true;
+    if (r.status == 0) {
+        std.debug.print("{s}Error: PUT {s} failed (no HTTP response){s}\n", .{ RED, endpoint, RESET });
+    } else if (r.status != 402 and r.status != 429) {
+        std.debug.print("{s}Error: HTTP {d}{s}\n{s}\n", .{ RED, r.status, RESET, r.body });
+    }
+    return false;
 }
 
 // ============================================================================
@@ -917,19 +966,25 @@ fn logsFetchRaw(allocator: std.mem.Allocator, source: []const u8, lines: u32, si
     try addQuery(&url, "level", level);
     const h = try portalAuth(allocator, path, public_key, secret_key);
     defer h.deinit(allocator);
+    // -D dumps response headers to a private temp file for Retry-After.
+    const header_file = try createPrivateTemp(allocator, "hdr", "");
+    defer header_file.deinit(allocator);
     const run = std.process.Child.run(.{
         .allocator = allocator,
-        .argv = &[_][]const u8{ "curl", "-s", "-X", "GET", url.items, "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-w", "\n%{http_code}" },
+        .argv = &[_][]const u8{ "curl", "-s", "-X", "GET", url.items, "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n%{http_code}" },
         .max_output_bytes = 64 * 1024 * 1024,
     }) catch return CurlResult{ .body = try allocator.dupe(u8, ""), .status = 0 };
     defer allocator.free(run.stdout);
     defer allocator.free(run.stderr);
     const split = mem.lastIndexOfScalar(u8, run.stdout, '\n');
     const status_str = mem.trim(u8, if (split) |i| run.stdout[i + 1 ..] else run.stdout, &std.ascii.whitespace);
-    return CurlResult{
-        .body = try allocator.dupe(u8, if (split) |i| run.stdout[0..i] else ""),
-        .status = std.fmt.parseInt(i32, status_str, 10) catch 0,
-    };
+    const status = std.fmt.parseInt(i32, status_str, 10) catch 0;
+    const resp_body = try allocator.dupe(u8, if (split) |i| run.stdout[0..i] else "");
+    if (status == 402 or status == 429) {
+        printPaymentRateError(status, resp_body, retryAfterFromHeaders(allocator, header_file.path));
+        setLastError(if (status == 402) "HTTP 402: payment required" else "HTTP 429: rate limit exceeded");
+    }
+    return CurlResult{ .body = resp_body, .status = status };
 }
 
 // PaaS Logs functions
@@ -1096,7 +1151,8 @@ fn cmdPaas(allocator: std.mem.Allocator, args: []const [:0]u8, public_key: []con
         return 1;
     }
     if (r.status != 200) {
-        printPaasError(allocator, r.status, r.body);
+        // 402 / 429 were already reported (with Retry-After) by logsFetchRaw.
+        if (r.status != 402 and r.status != 429) printPaasError(allocator, r.status, r.body);
         return 1;
     }
     writePaasCursor(allocator);
@@ -1252,56 +1308,45 @@ pub fn lastError() []const u8 {
     return last_error_msg;
 }
 
-fn cmdServiceEnv(allocator: std.mem.Allocator, action: []const u8, target: []const u8, envs: std.ArrayList([]const u8), env_file: ?[]const u8, public_key: []const u8, secret_key: []const u8) !void {
+fn cmdServiceEnv(allocator: std.mem.Allocator, action: []const u8, target: []const u8, envs: std.ArrayList([]const u8), env_file: ?[]const u8, public_key: []const u8, secret_key: []const u8) !u8 {
     if (mem.eql(u8, action, "status")) {
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
-        const auth_headers = try buildAuthCmd(allocator, "GET", path, "", public_key, secret_key);
-        defer allocator.free(auth_headers);
-        const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}{s}' {s}", .{ apiBase(), path, auth_headers });
-        defer allocator.free(cmd);
-        _ = runShell(cmd);
-        std.debug.print("\n", .{});
+        if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
     } else if (mem.eql(u8, action, "set")) {
         if (envs.items.len == 0 and env_file == null) {
             std.debug.print("{s}Error: No environment variables specified. Use -e KEY=VALUE or --env-file FILE{s}\n", .{ RED, RESET });
-            return;
+            return 1;
         }
         const content = try buildEnvContent(allocator, envs, env_file);
         defer allocator.free(content);
 
         if (content.len > MAX_ENV_CONTENT_SIZE) {
             std.debug.print("{s}Error: Environment content exceeds 64KB limit{s}\n", .{ RED, RESET });
-            return;
+            return 1;
         }
 
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
 
-        _ = try execCurlPut(allocator, path, content, public_key, secret_key);
-        std.debug.print("\n{s}Vault updated for service {s}{s}\n", .{ GREEN, target, RESET });
+        if (!try execCurlPut(allocator, path, content, public_key, secret_key)) return 1;
+        std.debug.print("{s}Vault updated for service {s}{s}\n", .{ GREEN, target, RESET });
     } else if (mem.eql(u8, action, "export")) {
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env/export", .{target});
         defer allocator.free(path);
-        const auth_headers = try buildAuthCmd(allocator, "POST", path, "", public_key, secret_key);
-        defer allocator.free(auth_headers);
-        const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}{s}' {s}", .{ apiBase(), path, auth_headers });
-        defer allocator.free(cmd);
-        _ = runShell(cmd);
-        std.debug.print("\n", .{});
+        if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
     } else if (mem.eql(u8, action, "delete")) {
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
-        const auth_headers = try buildAuthCmd(allocator, "DELETE", path, "", public_key, secret_key);
-        defer allocator.free(auth_headers);
-        const cmd = try std.fmt.allocPrint(allocator, "curl -s -X DELETE '{s}{s}' {s}", .{ apiBase(), path, auth_headers });
-        defer allocator.free(cmd);
-        _ = runShell(cmd);
-        std.debug.print("\n{s}Vault deleted for service {s}{s}\n", .{ GREEN, target, RESET });
+        const resp = (try cliFetch(allocator, "DELETE", path, "", public_key, secret_key)) orelse return 1;
+        allocator.free(resp);
+        std.debug.print("{s}Vault deleted for service {s}{s}\n", .{ GREEN, target, RESET });
     } else {
         std.debug.print("{s}Error: Unknown env action: {s}{s}\n", .{ RED, action, RESET });
         std.debug.print("Usage: un service env <status|set|export|delete> <service_id>\n", .{});
+        return 1;
     }
+    return 0;
 }
 
 fn serviceEnvSet(allocator: std.mem.Allocator, service_id: []const u8, content: []const u8, public_key: []const u8, secret_key: []const u8) !bool {
@@ -1907,20 +1952,12 @@ pub fn main() !u8 {
         }
 
         if (list) {
-            const auth_headers = try buildAuthCmd(allocator, "GET", "/sessions", "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/sessions' {s}", .{ apiBase(), auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "GET", "/sessions", "", public_key, secret_key)) return 1;
         } else if (kill) |k| {
             const path = try std.fmt.allocPrint(allocator, "/sessions/{s}", .{k});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "DELETE", path, "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X DELETE '{s}/sessions/{s}' {s}", .{ apiBase(), k, auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
+            const resp = (try cliFetch(allocator, "DELETE", path, "", public_key, secret_key)) orelse return 1;
+            allocator.free(resp);
             std.debug.print("\x1b[32mSession terminated: {s}\x1b[0m\n", .{k});
         } else {
             const sh = shell orelse "bash";
@@ -1928,15 +1965,8 @@ pub fn main() !u8 {
             defer allocator.free(input_files_json);
             const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}}}", .{ sh, input_files_json, osJsonField(g_target_os) catch "" });
             defer allocator.free(json);
-            const auth_headers = try buildAuthCmd(allocator, "POST", "/sessions", json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body1 = try shellQuote(allocator, json);
-            defer allocator.free(q_body1);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/sessions' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), auth_headers, q_body1 });
-            defer allocator.free(cmd);
             std.debug.print("\x1b[33mCreating session...\x1b[0m\n", .{});
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "POST", "/sessions", json, public_key, secret_key)) return 1;
         }
         return 0;
     }
@@ -2044,63 +2074,31 @@ pub fn main() !u8 {
         // Handle env subcommand
         if (env_action) |action| {
             if (env_target) |target| {
-                try cmdServiceEnv(allocator, action, target, svc_envs, svc_env_file, public_key, secret_key);
-                return 0;
+                return try cmdServiceEnv(allocator, action, target, svc_envs, svc_env_file, public_key, secret_key);
             }
         }
 
         if (list) {
-            const auth_headers = try buildAuthCmd(allocator, "GET", "/services", "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/services' {s}", .{ apiBase(), auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "GET", "/services", "", public_key, secret_key)) return 1;
         } else if (info) |inf| {
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{inf});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "GET", path, "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/services/{s}' {s}", .{ apiBase(), inf, auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (execute_id) |exec_id| {
             const cmd_text = command orelse "";
             const json = try std.fmt.allocPrint(allocator, "{{\"command\":\"{s}\"}}", .{cmd_text});
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{exec_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body2 = try shellQuote(allocator, json);
-            defer allocator.free(q_body2);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/services/{s}/execute' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), exec_id, auth_headers, q_body2 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
         } else if (dump_bootstrap) |bootstrap_id| {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});
-            const tmp_file = "/tmp/unsandbox_bootstrap_dump.txt";
-            const json = "{{\"command\":\"cat /tmp/bootstrap.sh\"}}";
+            // Plain literal, not a format string: single braces.
+            const json = "{\"command\":\"cat /tmp/bootstrap.sh\"}";
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{bootstrap_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body3 = try shellQuote(allocator, json);
-            defer allocator.free(q_body3);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/services/{s}/execute' -H 'Content-Type: application/json' {s} --data-binary {s} -o {s}", .{ apiBase(), bootstrap_id, auth_headers, q_body3, tmp_file });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-
-            // Read the JSON response
-            const json_content = fs.cwd().readFileAlloc(allocator, tmp_file, 1024 * 1024) catch |err| {
-                std.debug.print("\x1b[31mError reading response: {}\x1b[0m\n", .{err});
-                std.fs.cwd().deleteFile(tmp_file) catch {};
-                return 1;
-            };
+            const json_content = (try cliFetch(allocator, "POST", path, json, public_key, secret_key)) orelse return 1;
             defer allocator.free(json_content);
-            std.fs.cwd().deleteFile(tmp_file) catch {};
 
             // Extract stdout from JSON (simple string search)
             const stdout_prefix = "\"stdout\":\"";
@@ -2148,16 +2146,8 @@ pub fn main() !u8 {
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{resize_id});
             defer allocator.free(path);
 
-            // Build auth headers
-            const auth_headers = try buildAuthCmd(allocator, "PATCH", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-
             // Execute PATCH request
-            const q_body4 = try shellQuote(allocator, json);
-            defer allocator.free(q_body4);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X PATCH '{s}/services/{s}' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), resize_id, auth_headers, q_body4 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
+            if (!try cliCall(allocator, "PATCH", path, json, public_key, secret_key)) return 1;
 
             // Calculate RAM
             const ram = vcpu * 2;
@@ -2175,14 +2165,7 @@ pub fn main() !u8 {
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{svc_id});
             defer allocator.free(path);
 
-            const auth_headers = try buildAuthCmd(allocator, "PATCH", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-
-            const q_body5 = try shellQuote(allocator, json);
-            defer allocator.free(q_body5);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X PATCH '{s}/services/{s}' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), svc_id, auth_headers, q_body5 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
+            if (!try cliCall(allocator, "PATCH", path, json, public_key, secret_key)) return 1;
 
             if (enabled) {
                 std.debug.print("\n{s}Unfreeze-on-demand enabled for service {s}{s}\n", .{ GREEN, svc_id, RESET });
@@ -2246,29 +2229,14 @@ pub fn main() !u8 {
             try writer.writeAll("}");
             const json_str = json_stream.getWritten();
 
-            const auth_headers = try buildAuthCmd(allocator, "POST", "/services", json_str, public_key, secret_key);
-            defer allocator.free(auth_headers);
-
             // Check if we need auto-vault
             const has_env = svc_envs.items.len > 0 or svc_env_file != null;
 
             if (has_env) {
-                // Capture response to temp file to extract service_id
-                const response_file = "/tmp/unsandbox_service_create.json";
-                const q_body6 = try shellQuote(allocator, json_str);
-                defer allocator.free(q_body6);
-                const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/services' -H 'Content-Type: application/json' {s} --data-binary {s} -o {s}", .{ apiBase(), auth_headers, q_body6, response_file });
-                defer allocator.free(cmd);
+                // Keep our response in memory to extract service_id
                 std.debug.print("{s}Creating service...{s}\n", .{ YELLOW, RESET });
-                _ = runShell(cmd);
-
-                // Read response
-                const response_content = fs.cwd().readFileAlloc(allocator, response_file, 1024 * 1024) catch {
-                    std.debug.print("{s}Error: Failed to read service creation response{s}\n", .{ RED, RESET });
-                    return 1;
-                };
+                const response_content = (try cliFetch(allocator, "POST", "/services", json_str, public_key, secret_key)) orelse return 1;
                 defer allocator.free(response_content);
-                fs.cwd().deleteFile(response_file) catch {};
 
                 // Print the response
                 std.debug.print("{s}\n", .{response_content});
@@ -2281,17 +2249,14 @@ pub fn main() !u8 {
                     if (env_content.len > 0) {
                         if (try serviceEnvSet(allocator, service_id, env_content, public_key, secret_key)) {
                             std.debug.print("\n{s}Vault configured for service {s}{s}\n", .{ GREEN, service_id, RESET });
+                        } else {
+                            return 1;
                         }
                     }
                 }
             } else {
-                const q_body7 = try shellQuote(allocator, json_str);
-                defer allocator.free(q_body7);
-                const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/services' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), auth_headers, q_body7 });
-                defer allocator.free(cmd);
                 std.debug.print("{s}Creating service...{s}\n", .{ YELLOW, RESET });
-                _ = runShell(cmd);
-                std.debug.print("\n", .{});
+                if (!try cliCall(allocator, "POST", "/services", json_str, public_key, secret_key)) return 1;
             }
         }
         return 0;
@@ -2357,22 +2322,9 @@ pub fn main() !u8 {
             json_content = cache_content.?;
         } else {
             // Fetch languages from API
-            const json_file = "/tmp/unsandbox_languages_tmp.json";
-            const auth_headers = try buildAuthCmd(allocator, "GET", "/languages", "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/languages' {s} -o {s}", .{ apiBase(), auth_headers, json_file });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-
-            // Read the JSON response
-            const api_content = fs.cwd().readFileAlloc(allocator, json_file, 1024 * 1024) catch |err| {
-                std.debug.print("{s}Error reading languages response: {}{s}\n", .{ RED, err, RESET });
-                std.fs.cwd().deleteFile(json_file) catch {};
-                return 1;
-            };
+            const api_content = (try cliFetch(allocator, "GET", "/languages", "", public_key, secret_key)) orelse return 1;
             json_content = api_content;
             json_content_owned = true;
-            std.fs.cwd().deleteFile(json_file) catch {};
 
             // Save to cache with timestamp
             const arr_prefix = "\"languages\":[";
@@ -2499,42 +2451,29 @@ pub fn main() !u8 {
         }
 
         if (list) {
-            const auth_headers = try buildAuthCmd(allocator, "GET", "/images", "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/images' {s}", .{ apiBase(), auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "GET", "/images", "", public_key, secret_key)) return 1;
         } else if (info) |inf| {
             const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{inf});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "GET", path, "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X GET '{s}/images/{s}' {s}", .{ apiBase(), inf, auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (delete) |del_id| {
             const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{del_id});
             defer allocator.free(path);
             const success_msg = try std.fmt.allocPrint(allocator, "Image deleted: {s}", .{del_id});
             defer allocator.free(success_msg);
-            _ = try execDestructiveCurl(allocator, "DELETE", path, "", public_key, secret_key, success_msg);
+            if (!try execDestructiveCurl(allocator, "DELETE", path, "", public_key, secret_key, success_msg)) return 1;
         } else if (lock) |lock_id| {
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/lock", .{lock_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, "", public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/images/{s}/lock' {s}", .{ apiBase(), lock_id, auth_headers });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n{s}Image locked: {s}{s}\n", .{ GREEN, lock_id, RESET });
+            const resp = (try cliFetch(allocator, "POST", path, "", public_key, secret_key)) orelse return 1;
+            allocator.free(resp);
+            std.debug.print("{s}Image locked: {s}{s}\n", .{ GREEN, lock_id, RESET });
         } else if (unlock) |unlock_id| {
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/unlock", .{unlock_id});
             defer allocator.free(path);
             const success_msg = try std.fmt.allocPrint(allocator, "Image unlocked: {s}", .{unlock_id});
             defer allocator.free(success_msg);
-            _ = try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg);
+            if (!try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg)) return 1;
         } else if (publish) |pub_id| {
             if (source_type == null) {
                 std.debug.print("{s}Error: --publish requires --source-type (service or snapshot){s}\n", .{ RED, RESET });
@@ -2543,14 +2482,7 @@ pub fn main() !u8 {
             const nm = name orelse "";
             const json = try std.fmt.allocPrint(allocator, "{{\"source_type\":\"{s}\",\"source_id\":\"{s}\",\"name\":\"{s}\"}}", .{ source_type.?, pub_id, nm });
             defer allocator.free(json);
-            const auth_headers = try buildAuthCmd(allocator, "POST", "/images/publish", json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body8 = try shellQuote(allocator, json);
-            defer allocator.free(q_body8);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/images/publish' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), auth_headers, q_body8 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "POST", "/images/publish", json, public_key, secret_key)) return 1;
         } else if (visibility_id) |vis_id| {
             if (visibility_mode == null) {
                 std.debug.print("{s}Error: --visibility requires a mode (private, unlisted, or public){s}\n", .{ RED, RESET });
@@ -2560,14 +2492,8 @@ pub fn main() !u8 {
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/visibility", .{vis_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body9 = try shellQuote(allocator, json);
-            defer allocator.free(q_body9);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/images/{s}/visibility' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), vis_id, auth_headers, q_body9 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n{s}Image visibility set to {s}: {s}{s}\n", .{ GREEN, visibility_mode.?, vis_id, RESET });
+            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
+            std.debug.print("{s}Image visibility set to {s}: {s}{s}\n", .{ GREEN, visibility_mode.?, vis_id, RESET });
         } else if (spawn) |spawn_id| {
             const nm = name orelse "";
             const pt = ports orelse "";
@@ -2575,28 +2501,14 @@ pub fn main() !u8 {
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/spawn", .{spawn_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body10 = try shellQuote(allocator, json);
-            defer allocator.free(q_body10);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/images/{s}/spawn' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), spawn_id, auth_headers, q_body10 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
         } else if (clone) |clone_id| {
             const nm = name orelse "";
             const json = try std.fmt.allocPrint(allocator, "{{\"name\":\"{s}\"}}", .{nm});
             defer allocator.free(json);
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/clone", .{clone_id});
             defer allocator.free(path);
-            const auth_headers = try buildAuthCmd(allocator, "POST", path, json, public_key, secret_key);
-            defer allocator.free(auth_headers);
-            const q_body11 = try shellQuote(allocator, json);
-            defer allocator.free(q_body11);
-            const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/images/{s}/clone' -H 'Content-Type: application/json' {s} --data-binary {s}", .{ apiBase(), clone_id, auth_headers, q_body11 });
-            defer allocator.free(cmd);
-            _ = runShell(cmd);
-            std.debug.print("\n", .{});
+            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
         } else {
             std.debug.print("{s}Error: No image action specified. Use --list, --info, --delete, --publish, etc.{s}\n", .{ RED, RESET });
             return 1;
@@ -2687,11 +2599,11 @@ pub fn main() !u8 {
     };
     defer allocator.free(code);
 
-    // Build JSON (simplified - doesn't handle all escape sequences)
-    const json_file = "/tmp/unsandbox_request.json";
-    const file = try std.fs.cwd().createFile(json_file, .{});
-    defer file.close();
-    const writer = file.writer();
+    // Build JSON in memory (simplified - doesn't handle all escape sequences).
+    // execCurlWithStatus hands it to curl via a private 0600 temp file.
+    var json_buf = std.ArrayList(u8).init(allocator);
+    defer json_buf.deinit();
+    const writer = json_buf.writer();
     try writer.print("{{\"language\":\"{s}\",\"code\":\"", .{lang});
 
     // Escape JSON
@@ -2709,36 +2621,15 @@ pub fn main() !u8 {
     try writer.writeAll(osJsonField(g_target_os) catch "");
     try writer.writeAll("}");
 
-    // Read back the JSON to compute HMAC
-    const json_content = try fs.cwd().readFileAlloc(allocator, json_file, 10 * 1024 * 1024);
-    defer allocator.free(json_content);
-
-    // Execute with curl
-    const auth_headers = try buildAuthCmd(allocator, "POST", "/execute", json_content, public_key, secret_key);
-    defer allocator.free(auth_headers);
-    const response_file = "/tmp/unsandbox_response.json";
-    const cmd = try std.fmt.allocPrint(allocator, "curl -s -X POST '{s}/execute' -H 'Content-Type: application/json' {s} -d @{s} -o {s} -w '%{{http_code}}'", .{ apiBase(), auth_headers, json_file, response_file });
-    defer allocator.free(cmd);
-
-    // Body goes to response_file; stdout carries only the HTTP status (-w).
-    var http_status: i32 = 0;
-    if (std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &[_][]const u8{ "sh", "-c", cmd },
-    })) |run| {
-        defer allocator.free(run.stdout);
-        defer allocator.free(run.stderr);
-        http_status = std.fmt.parseInt(i32, mem.trim(u8, run.stdout, &std.ascii.whitespace), 10) catch 0;
-    } else |_| {}
-
-    // Read response to check for clock drift errors
-    const response_content = fs.cwd().readFileAlloc(allocator, response_file, 10 * 1024 * 1024) catch |err| {
-        std.debug.print("\x1b[31mError reading response: {}\x1b[0m\n", .{err});
-        std.fs.cwd().deleteFile(json_file) catch {};
-        std.fs.cwd().deleteFile(response_file) catch {};
-        return 1;
-    };
+    const result = try execCurlWithStatus(allocator, "POST", "/execute", json_buf.items, public_key, secret_key, "");
+    const response_content = result.body;
     defer allocator.free(response_content);
+    const http_status = result.status;
+
+    if (http_status == 0) {
+        std.debug.print("\x1b[31mError: request to POST /execute failed (no HTTP response)\x1b[0m\n", .{});
+        return 1;
+    }
 
     // Check for clock drift errors
     if (mem.indexOf(u8, response_content, "timestamp") != null and
@@ -2752,24 +2643,19 @@ pub fn main() !u8 {
         std.debug.print("\x1b[33m  Linux:   sudo ntpdate -s time.nist.gov\x1b[0m\n", .{});
         std.debug.print("\x1b[33m  macOS:   sudo sntp -sS time.apple.com\x1b[0m\n", .{});
         std.debug.print("\x1b[33m  Windows: w32tm /resync\x1b[0m\n", .{});
-        std.fs.cwd().deleteFile(json_file) catch {};
-        std.fs.cwd().deleteFile(response_file) catch {};
         return 1;
     }
 
-    if (http_status == 402 or http_status == 429) {
-        printPaymentRateError(http_status, response_content, null);
-        std.fs.cwd().deleteFile(json_file) catch {};
-        std.fs.cwd().deleteFile(response_file) catch {};
+    // 402 / 429 were already reported (with Retry-After) by execCurlWithStatus.
+    if (http_status == 402 or http_status == 429) return 1;
+
+    if (http_status < 200 or http_status >= 300) {
+        std.debug.print("\x1b[31mError: HTTP {d}\x1b[0m\n{s}\n", .{ http_status, response_content });
         return 1;
     }
 
     // Print response
     std.debug.print("{s}\n", .{response_content});
-
-    // Cleanup
-    std.fs.cwd().deleteFile(json_file) catch {};
-    std.fs.cwd().deleteFile(response_file) catch {};
 
     return 0;
 }

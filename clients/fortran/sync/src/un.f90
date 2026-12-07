@@ -159,6 +159,22 @@ module unsandbox_sdk
         '[ -n "$r" ] || r=$(J ''(.retry_after_s // .retry_after // 0) | tonumber? // 0 | floor''); ' // &
         '[ "${r:-0}" -gt 0 ] 2>/dev/null && echo "  Retry after $r seconds." >&2; fi; ' // &
         '[ -z "$u" ] || echo "  Buy credit: $u" >&2; exit 1'
+
+    ! Shared API request helper (POSIX sh). Exported as UNSB_CURL.
+    ! Usage: R=$(sh -c "$UNSB_CURL" _ CURL_ARGS...) || exit 1
+    ! Headers and body land in private mktemp files (no fixed /tmp paths), curl
+    ! runs with -D "$HF" -w '%{http_code}', 402/429 go through UNSB_PAYERR
+    ! (Retry-After from $HF), other non-2xx print "Error: HTTP N" plus body to
+    ! stderr. Prints the body on stdout and exits 0 only on 2xx; exits 1
+    ! otherwise. Temp files are removed on every path (trap EXIT).
+    character(len=*), parameter :: CURL_SH = &
+        'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ' // &
+        'trap ''rm -f "$HF" "$BF"'' EXIT; ' // &
+        'C=$(curl -s -D "$HF" -o "$BF" -w ''%{http_code}'' "$@") || ' // &
+        '{ e=$?; echo "Error: request failed (curl exit $e)" >&2; exit 1; }; ' // &
+        'sh -c "$UNSB_PAYERR" _ "$C" "$HF" < "$BF" || exit 1; ' // &
+        'case "$C" in 2??) cat "$BF";; ' // &
+        '*) echo "Error: HTTP $C" >&2; cat "$BF" >&2; echo >&2; exit 1;; esac'
     character(len=*), parameter, public :: PORTAL_BASE = 'https://unsandbox.com'
     integer, parameter, public :: DEFAULT_TTL = 60
     integer, parameter, public :: DEFAULT_TIMEOUT = 300
@@ -376,7 +392,8 @@ contains
     !--------------------------------------------------------------------------
     ! Subroutine: export_signing_env
     ! Description: Hand the secret and the signing helper to child shells via
-    !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR). See HMAC_SH.
+    !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR, UNSB_CURL).
+    !              See HMAC_SH, PAYERR_SH and CURL_SH.
     !--------------------------------------------------------------------------
     subroutine export_signing_env(secret_key)
         character(len=*), intent(in) :: secret_key
@@ -384,6 +401,7 @@ contains
         call set_env('UNSB_SK', trim(secret_key))
         call set_env('UNSB_HMAC', HMAC_SH)
         call set_env('UNSB_PAYERR', PAYERR_SH)
+        call set_env('UNSB_CURL', CURL_SH)
     end subroutine export_signing_env
 
     !--------------------------------------------------------------------------
@@ -788,13 +806,14 @@ contains
             'BODY=$(jq -Rs ''{language: "', trim(language), '", code: .', trim(os_jq), '}'' < "$TMPFILE"); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/execute/async:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X POST ', trim(api_base_url()), '/execute/async ', &
+            'rm -f "$TMPFILE"; ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X POST ', trim(api_base_url()), '/execute/async ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary "$BODY" | jq -r ".job_id // empty"; ', &
-            'rm -f "$TMPFILE"'
+            '--data-binary "$BODY") || exit 1; ', &
+            'printf "%s\n" "$R" | jq -r ".job_id // empty"'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_execute_async
@@ -819,13 +838,14 @@ contains
         status = 0
         info%job_id = job_id
 
-        write(cmd, '(15A)') &
+        write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:GET:/jobs/', trim(job_id), ':" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X GET ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X GET ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
-            '-H "X-Signature: $SIG" | jq .'
+            '-H "X-Signature: $SIG") || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_get_job
@@ -856,16 +876,16 @@ contains
         status = 0
 
         ! Use shell loop for polling with exponential backoff
-        write(cmd, '(30A,I0,A)') &
-            'DELAYS=(300 450 700 900 650 1600 2000); ', &
-            'for i in $(seq 1 ', polls, '); do ', &
-            'sleep $(echo "scale=3; ${DELAYS[$(( (i-1) % 7 ))]}/1000" | bc); ', &
+        write(cmd, '(A,I0,40A)') &
+            'i=0; while [ $i -lt ', polls, ' ]; do i=$((i+1)); ', &
+            'D=$(echo "300 450 700 900 650 1600 2000" | cut -d" " -f$(( (i-1) % 7 + 1 ))); ', &
+            'sleep $(echo "scale=3; $D/1000" | bc); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:GET:/jobs/', trim(job_id), ':" | sh -c "$UNSB_HMAC"); ', &
-            'RESP=$(curl -s -X GET ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
+            'RESP=$(sh -c "$UNSB_CURL" _ -X GET ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
-            '-H "X-Signature: $SIG"); ', &
+            '-H "X-Signature: $SIG") || exit 1; ', &
             'STATUS=$(echo "$RESP" | jq -r ".status // empty"); ', &
             'case "$STATUS" in ', &
             'completed|failed|timeout|cancelled) ', &
@@ -896,13 +916,14 @@ contains
         integer, intent(out) :: status
         character(len=4096) :: cmd
 
-        write(cmd, '(15A)') &
+        write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:DELETE:/jobs/', trim(job_id), ':" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X DELETE ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X DELETE ', trim(api_base_url()), '/jobs/', trim(job_id), ' ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
-            '-H "X-Signature: $SIG" | jq .'
+            '-H "X-Signature: $SIG") || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_cancel_job
@@ -920,13 +941,14 @@ contains
         integer, intent(out) :: status
         character(len=4096) :: cmd
 
-        write(cmd, '(15A)') &
+        write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:GET:/jobs:" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X GET ', trim(api_base_url()), '/jobs ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X GET ', trim(api_base_url()), '/jobs ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
-            '-H "X-Signature: $SIG" | jq .'
+            '-H "X-Signature: $SIG") || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_list_jobs
@@ -956,13 +978,13 @@ contains
             'BODY=$(cat "$TMPFILE"); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/run:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'printf %s "$BODY" | curl -s -X POST ', trim(api_base_url()), '/run ', &
+            'R=$(printf %s "$BODY" | sh -c "$UNSB_CURL" _ -X POST ', trim(api_base_url()), '/run ', &
             '-H "Content-Type: text/plain" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary @- | jq .; ', &
-            'rm -f "$TMPFILE"'
+            '--data-binary @-); RC=$?; rm -f "$TMPFILE"; [ $RC -eq 0 ] || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
         result%success = (status == 0)
@@ -994,13 +1016,13 @@ contains
             'BODY=$(cat "$TMPFILE"); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/run/async:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'printf %s "$BODY" | curl -s -X POST ', trim(api_base_url()), '/run/async ', &
+            'R=$(printf %s "$BODY" | sh -c "$UNSB_CURL" _ -X POST ', trim(api_base_url()), '/run/async ', &
             '-H "Content-Type: text/plain" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary @- | jq -r ".job_id // empty"; ', &
-            'rm -f "$TMPFILE"'
+            '--data-binary @-); RC=$?; rm -f "$TMPFILE"; [ $RC -eq 0 ] || exit 1; ', &
+            'printf "%s\n" "$R" | jq -r ".job_id // empty"'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_run_async
@@ -1020,16 +1042,17 @@ contains
         integer, intent(out) :: status
         character(len=8192) :: cmd
 
-        write(cmd, '(15A)') &
+        write(cmd, '(40A)') &
             'BODY=''{"prompt":"', trim(prompt), '","size":"1024x1024"}''; ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/image:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X POST ', trim(api_base_url()), '/image ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X POST ', trim(api_base_url()), '/image ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '-d "$BODY" | jq .'
+            '-d "$BODY") || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_image
@@ -1047,13 +1070,14 @@ contains
         integer, intent(out) :: status
         character(len=4096) :: cmd
 
-        write(cmd, '(15A)') &
+        write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:GET:/languages:" | sh -c "$UNSB_HMAC"); ', &
-            'curl -s -X GET ', trim(api_base_url()), '/languages ', &
+            'R=$(sh -c "$UNSB_CURL" _ -X GET ', trim(api_base_url()), '/languages ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
-            '-H "X-Signature: $SIG" | jq .'
+            '-H "X-Signature: $SIG") || exit 1; ', &
+            'printf "%s\n" "$R" | jq .'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
     end subroutine client_languages
@@ -1152,6 +1176,17 @@ program unsandbox_cli
     end if
 
 contains
+
+    ! Run one CLI request script and propagate failure: the shell's non-zero
+    ! exit status (UNSB_CURL errors, 402/429, non-2xx) becomes our exit code.
+    subroutine run_cli(script)
+        character(len=*), intent(in) :: script
+        integer :: rc
+
+        rc = 0
+        call execute_command_line(trim(script), wait=.true., exitstat=rc)
+        if (rc /= 0) call exit(rc)
+    end subroutine run_cli
 
     ! Remove --os OS / --os=OS from the arguments (any position) and validate
     ! it: linux or freebsd, case-insensitive. Anything else exits non-zero.
@@ -1340,15 +1375,15 @@ contains
             'TS=$(date +%s); ', &
             'BODY=$(jq -Rs ''{language: "', trim(language), '", code: .', os_jq(), '}'' < "', trim(fname), '"); ', &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'HF=$(mktemp); CODE=$(curl -s -D "$HF" -w "%{http_code}" -X POST $UN_API/execute ', &
+            'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; trap ''rm -f "$HF" "$BF"'' EXIT; ', &
+            'CODE=$(curl -s -D "$HF" -o "$BF" -w "%{http_code}" -X POST $UN_API/execute ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary "$BODY" -o /tmp/unsandbox_resp.json); ', &
-            'sh -c "$UNSB_PAYERR" _ "$CODE" "$HF" < /tmp/unsandbox_resp.json || ', &
-            '{ rm -f "$HF" /tmp/unsandbox_resp.json; exit 1; }; rm -f "$HF"; ', &
-            'RESP=$(cat /tmp/unsandbox_resp.json); ', &
+            '--data-binary "$BODY") || { echo "Error: request failed (curl exit $?)" >&2; exit 1; }; ', &
+            'sh -c "$UNSB_PAYERR" _ "$CODE" "$HF" < "$BF" || exit 1; ', &
+            'RESP=$(cat "$BF"); ', &
             'if echo "$RESP" | grep -q "timestamp" && ', &
             '(echo "$RESP" | grep -Eq "(401|expired|invalid)"); then ', &
             'echo -e "\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\x1b[0m" >&2; ', &
@@ -1357,18 +1392,17 @@ contains
             'echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; ', &
             'echo "  macOS:   sudo sntp -sS time.apple.com" >&2; ', &
             'echo -e "  Windows: w32tm /resync\x1b[0m" >&2; ', &
-            'rm -f /tmp/unsandbox_resp.json; exit 1; fi; ', &
-            'jq -r ".stdout // empty" /tmp/unsandbox_resp.json | ', &
+            'exit 1; fi; ', &
+            'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ', &
+            'jq -r ".stdout // empty" "$BF" | ', &
             'sed "s/^/\x1b[34m/" | sed "s/$/\x1b[0m/"; ', &
-            'jq -r ".stderr // empty" /tmp/unsandbox_resp.json | ', &
+            'jq -r ".stderr // empty" "$BF" | ', &
             'sed "s/^/\x1b[31m/" | sed "s/$/\x1b[0m/" >&2; ', &
-            'rm -f /tmp/unsandbox_resp.json'
+            'EC=$(jq -r ".exit_code // 0" "$BF"); exit "${EC:-0}"'
 
-        call execute_command_line(trim(full_cmd), wait=.true., exitstat=stat)
-        if (stat /= 0) then
-            write(0, '(A)') 'Error: Request failed'
-            stop 1
-        end if
+        ! Non-zero: request error (already reported on stderr) or our remote
+        ! program's own exit code, passed through like our C CLI.
+        call run_cli(full_cmd)
     end subroutine handle_execute
 
     subroutine handle_session()
@@ -1426,24 +1460,24 @@ contains
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/sessions:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/sessions ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/sessions ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | ', &
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | ', &
                 'jq -r ''.sessions[] | "\(.id) \(.shell) \(.status) \(.created_at)"'' ', &
                 '2>/dev/null || echo "No active sessions"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (kill_mode .and. len_trim(session_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/sessions/', trim(session_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X DELETE $UN_API/sessions/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/sessions/', &
                 trim(session_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" >/dev/null && ', &
+                '-H "X-Signature: $SIG") || exit 1; ', &
                 'echo -e "\x1b[32mSession terminated: ', trim(session_id), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else
             if (len_trim(input_files) > 0) then
                 write(full_cmd, '(30A)') &
@@ -1458,27 +1492,27 @@ contains
                     'BODY=''{"shell":"bash"', os_json(), ',"input_files":[''"$INPUT_FILES"'']}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/sessions:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/sessions ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/sessions ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG" ', &
-                    '-d "$BODY" && ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R"; ', &
                     'echo -e "\x1b[33mSession created (WebSocket required)\x1b[0m"'
             else
                 write(full_cmd, '(20A)') &
                     'BODY=''{"shell":"bash"', os_json(), '}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/sessions:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/sessions ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/sessions ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG" ', &
-                    '-d "$BODY" && ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R"; ', &
                     'echo -e "\x1b[33mSession created (WebSocket required)\x1b[0m"'
             end if
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         end if
     end subroutine handle_session
 
@@ -1632,11 +1666,11 @@ contains
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:GET:/services/', trim(env_target), '/env:" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X GET "$UN_API/services/', trim(env_target), '/env" ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/', trim(env_target), '/env" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
-                    '-H "X-Signature: $SIG" | jq .'
-                call execute_command_line(trim(full_cmd), wait=.true.)
+                    '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+                call run_cli(full_cmd)
                 return
             else if (trim(env_action) == 'set') then
                 write(full_cmd, '(50A)') &
@@ -1657,36 +1691,36 @@ contains
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:PUT:/services/', trim(env_target), '/env:$ENV_CONTENT" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X PUT "$UN_API/services/', trim(env_target), '/env" ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X PUT "$UN_API/services/', trim(env_target), '/env" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG" ', &
                     '-H "Content-Type: text/plain" ', &
-                    '--data-binary "$ENV_CONTENT" | jq .'
-                call execute_command_line(trim(full_cmd), wait=.true.)
+                    '--data-binary "$ENV_CONTENT") || exit 1; printf "%s\n" "$R" | jq .'
+                call run_cli(full_cmd)
                 return
             else if (trim(env_action) == 'export') then
                 write(full_cmd, '(20A)') &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/services/', trim(env_target), '/env/export:" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST "$UN_API/services/', trim(env_target), '/env/export" ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/', trim(env_target), '/env/export" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
-                    '-H "X-Signature: $SIG" | jq -r ".content // empty"'
-                call execute_command_line(trim(full_cmd), wait=.true.)
+                    '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq -r ".content // empty"'
+                call run_cli(full_cmd)
                 return
             else if (trim(env_action) == 'delete') then
                 write(full_cmd, '(20A)') &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:DELETE:/services/', trim(env_target), '/env:" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X DELETE "$UN_API/services/', trim(env_target), '/env" ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/services/', trim(env_target), '/env" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
-                    '-H "X-Signature: $SIG" >/dev/null && ', &
+                    '-H "X-Signature: $SIG") || exit 1; ', &
                     'echo -e "\x1b[32mVault deleted for: ', trim(env_target), '\x1b[0m"'
-                call execute_command_line(trim(full_cmd), wait=.true.)
+                call run_cli(full_cmd)
                 return
             else
                 write(0, '(A,A)') 'Error: Unknown env action: ', trim(env_action)
@@ -1699,66 +1733,69 @@ contains
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/services ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/services ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | ', &
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | ', &
                 'jq -r ''.services[] | "\(.id) \(.name) \(.status)"'' ', &
                 '2>/dev/null || echo "No services"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'info' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services/', trim(service_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/services/', &
                 trim(service_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | jq .'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'logs' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services/', trim(service_id), '/logs:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/services/', &
                 trim(service_id), '/logs ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | jq -r ".logs"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq -r ".logs"'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'sleep' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services/', trim(service_id), '/freeze:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/services/', &
                 trim(service_id), '/freeze ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" >/dev/null && ', &
+                '-H "X-Signature: $SIG") || exit 1; ', &
                 'echo -e "\x1b[32mService frozen: ', trim(service_id), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'wake' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services/', trim(service_id), '/unfreeze:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/services/', &
                 trim(service_id), '/unfreeze ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" >/dev/null && ', &
+                '-H "X-Signature: $SIG") || exit 1; ', &
                 'echo -e "\x1b[32mService unfreezing: ', trim(service_id), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'destroy' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(50A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/services/', trim(service_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -w "\n%{http_code}" -X DELETE $UN_API/services/', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/services/', &
                 trim(service_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'BODY=$(echo "$RESP" | sed ''$d''); ', &
+                'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
                 'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
@@ -1766,37 +1803,37 @@ contains
                 'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/services/', trim(service_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X DELETE $UN_API/services/', trim(service_id), ' ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/services/', trim(service_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" ', &
                 '-H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP" ', &
-                '-H "X-Sudo-Challenge: $CHALLENGE_ID" >/dev/null && ', &
+                '-H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
                 'echo -e "\x1b[32mService destroyed: ', trim(service_id), '\x1b[0m"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'echo -e "\x1b[32mService destroyed: ', trim(service_id), '\x1b[0m"; ', &
                 'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$BODY" >&2; exit 1; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'resize' .and. len_trim(service_id) > 0) then
             if (resize_vcpu < 1 .or. resize_vcpu > 8) then
                 write(0, '(A)') char(27)//'[31mError: --vcpu must be between 1 and 8'//char(27)//'[0m'
                 stop 1
             end if
-            write(full_cmd, '(30A,I0,A,I0,A,I0,A)') &
+            write(full_cmd, '(A,I0,18A,I0,A,I0,A)') &
                 'VCPU=', resize_vcpu, '; ', &
                 'RAM=$((VCPU * 2)); ', &
                 'BODY=''{"vcpu":''$VCPU''}''; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:PATCH:/services/', trim(service_id), ':$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X PATCH $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X PATCH $UN_API/services/', &
                 trim(service_id), ' ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
-                '-d "$BODY" >/dev/null && ', &
+                '-d "$BODY") || exit 1; ', &
                 'echo -e "\x1b[32mService resized to ', resize_vcpu, ' vCPU, ', resize_vcpu * 2, ' GB RAM\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'set-unfreeze-on-demand' .and. len_trim(service_id) > 0) then
             ! service_type holds the enabled value (true/false/1/0/yes/no/on/off)
             write(full_cmd, '(30A)') &
@@ -1805,28 +1842,28 @@ contains
                 'BODY="{\"unfreeze_on_demand\":$ENABLED}"; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:PATCH:/services/', trim(service_id), ':$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X PATCH $UN_API/services/', &
+                'R=$(sh -c "$UNSB_CURL" _ -X PATCH $UN_API/services/', &
                 trim(service_id), ' ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
-                '-d "$BODY" >/dev/null && ', &
+                '-d "$BODY") || exit 1; ', &
                 'echo -e "\x1b[32mService unfreeze_on_demand set to $ENABLED: ', trim(service_id), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'dump-bootstrap' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(40A)') &
                 'echo "Fetching bootstrap script from ', trim(service_id), '..." >&2; ', &
                 'BODY=''{"command":"cat /tmp/bootstrap.sh"}''; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services/', trim(service_id), '/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -X POST $UN_API/services/', &
+                'RESP=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/services/', &
                 trim(service_id), '/execute ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
-                '-d "$BODY"); ', &
+                '-d "$BODY") || exit 1; ', &
                 'STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); ', &
                 'if [ -n "$STDOUT" ]; then ', &
                 'if [ -n "', trim(service_type), '" ]; then ', &
@@ -1834,18 +1871,18 @@ contains
                 'echo "Bootstrap saved to ', trim(service_type), '"; ', &
                 'else echo "$STDOUT"; fi; ', &
                 'else echo -e "\x1b[31mError: Failed to fetch bootstrap\x1b[0m" >&2; exit 1; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
             write(full_cmd, '(60A)') &
                 'BODY=''{"name":"', trim(service_name), '"', os_json(), '}''; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -X POST $UN_API/services ', &
+                'RESP=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/services ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
-                '-d "$BODY"); ', &
+                '-d "$BODY") || exit 1; ', &
                 'SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); ', &
                 'if [ -n "$SVC_ID" ]; then ', &
                 'echo -e "\x1b[32m$SVC_ID created\x1b[0m"; ', &
@@ -1862,15 +1899,15 @@ contains
                 'if [ -n "$ENV_CONTENT" ]; then ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X PUT "$UN_API/services/$SVC_ID/env" ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X PUT "$UN_API/services/$SVC_ID/env" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" ', &
                 '-H "X-Signature: $SIG2" ', &
                 '-H "Content-Type: text/plain" ', &
-                '--data-binary "$ENV_CONTENT" >/dev/null && ', &
+                '--data-binary "$ENV_CONTENT") || exit 1; ', &
                 'echo -e "\x1b[32mVault configured\x1b[0m"; fi; ', &
                 'else echo "$RESP" | jq .; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
@@ -1958,63 +1995,68 @@ contains
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/snapshots:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/snapshots ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/snapshots ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | jq .'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'info' .and. len_trim(snapshot_id) > 0) then
             ! Get snapshot info
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/snapshots/', trim(snapshot_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/snapshots/', trim(snapshot_id), ' ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/snapshots/', trim(snapshot_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | jq .'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'delete' .and. len_trim(snapshot_id) > 0) then
             ! Delete snapshot (with sudo)
             write(full_cmd, '(40A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/snapshots/', trim(snapshot_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -w "\n%{http_code}" -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -1); ', &
                 'BODY=$(echo "$RESP" | head -n -1); ', &
+                'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'OTP=$(echo "$BODY" | jq -r ".otp // empty"); ', &
                 'if [ -n "$OTP" ]; then ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/snapshots/', trim(snapshot_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/snapshots/', trim(snapshot_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" ', &
                 '-H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" | jq .; ', &
+                '-H "X-Sudo-OTP: $OTP") || exit 1; printf "%s\n" "$R" | jq .; ', &
                 'echo -e "\x1b[32mSnapshot deleted\x1b[0m"; fi; ', &
-                'else echo "$BODY" | jq .; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                'elif [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "$BODY" | jq .; ', &
+                'else echo "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'lock' .and. len_trim(snapshot_id) > 0) then
             ! Lock snapshot
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/lock:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/snapshots/', trim(snapshot_id), '/lock ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/snapshots/', trim(snapshot_id), '/lock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG" | jq . && ', &
+                '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq . && ', &
                 'echo -e "\x1b[32mSnapshot locked\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'unlock' .and. len_trim(snapshot_id) > 0) then
             ! Unlock snapshot (with sudo)
-            write(full_cmd, '(40A)') &
+            write(full_cmd, '(50A)') &
                 'TS=$(date +%s); ', &
                 'BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -w "\n%{http_code}" -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
@@ -2022,35 +2064,38 @@ contains
                 '-d "$BODY"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -1); ', &
                 'BODY_RESP=$(echo "$RESP" | head -n -1); ', &
+                'printf %s "$BODY_RESP" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'OTP=$(echo "$BODY_RESP" | jq -r ".otp // empty"); ', &
                 'if [ -n "$OTP" ]; then ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/snapshots/', trim(snapshot_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/snapshots/', trim(snapshot_id), '/unlock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" ', &
                 '-H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP" ', &
                 '-H "Content-Type: application/json" ', &
-                '-d "$BODY" | jq .; ', &
+                '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                 'echo -e "\x1b[32mSnapshot unlocked\x1b[0m"; fi; ', &
-                'else echo "$BODY_RESP" | jq .; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                'elif [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "$BODY_RESP" | jq .; ', &
+                'else echo "Error: HTTP $HTTP_CODE" >&2; echo "$BODY_RESP" >&2; exit 1; fi'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'restore' .and. len_trim(snapshot_id) > 0) then
             ! Restore snapshot
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/restore:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/snapshots/', trim(snapshot_id), '/restore ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/snapshots/', trim(snapshot_id), '/restore ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
                 '-H "Content-Type: application/json" ', &
-                '-d "$BODY" | jq . && ', &
+                '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq . && ', &
                 'echo -e "\x1b[32mSnapshot restored\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'clone' .and. len_trim(snapshot_id) > 0) then
             ! Clone snapshot
             if (len_trim(clone_type) == 0) then
@@ -2071,14 +2116,14 @@ contains
             end if
             write(full_cmd, '(A,20A)') trim(full_cmd), '}''; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/', trim(snapshot_id), '/clone:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/snapshots/', trim(snapshot_id), '/clone ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/snapshots/', trim(snapshot_id), '/clone ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
                 '-H "Content-Type: application/json" ', &
-                '-d "$BODY" | jq . && ', &
+                '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq . && ', &
                 'echo -e "\x1b[32mSnapshot cloned\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info, --delete, --lock, --unlock, --restore, or --clone'
             stop 1
@@ -2175,27 +2220,30 @@ contains
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/images:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/images ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/images ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
-                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" | jq .'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'info' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/images/', trim(image_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X GET $UN_API/images/', trim(image_id), ' ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/images/', trim(image_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
-                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" | jq .'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq .'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'delete' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(50A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:DELETE:/images/', trim(image_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -w "\n%{http_code}" -X DELETE $UN_API/images/', trim(image_id), ' ', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X DELETE $UN_API/images/', trim(image_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'BODY=$(echo "$RESP" | sed ''$d''); ', &
+                'printf %s "$BODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
                 'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
@@ -2203,34 +2251,37 @@ contains
                 'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/images/', trim(image_id), ':" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X DELETE $UN_API/images/', trim(image_id), ' ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/images/', trim(image_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID" >/dev/null && ', &
+                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
                 'echo -e "\x1b[32mImage deleted: ', trim(image_id), '\x1b[0m"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'echo -e "\x1b[32mImage deleted: ', trim(image_id), '\x1b[0m"; ', &
                 'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$BODY" >&2; exit 1; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'lock' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/lock:" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/images/', trim(image_id), '/lock ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/lock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
-                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" >/dev/null; ', &
+                '-H "X-Timestamp: $TS" -H "X-Signature: $SIG") || exit 1; ', &
                 'echo -e "\x1b[32mImage locked: ', trim(image_id), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'unlock' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(50A)') &
                 'TS=$(date +%s); BODY="{}"; ', &
                 'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -w "\n%{http_code}" -X POST $UN_API/images/', trim(image_id), '/unlock ', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(curl -s -D "$HF" -w "\n%{http_code}" -X POST $UN_API/images/', trim(image_id), '/unlock ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" -d "$BODY"); ', &
                 'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
                 'RESPBODY=$(echo "$RESP" | sed ''$d''); ', &
+                'printf %s "$RESPBODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$RESPBODY" | jq -r ".challenge_id // empty"); ', &
                 'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
@@ -2238,16 +2289,16 @@ contains
                 'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/images/', trim(image_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/images/', trim(image_id), '/unlock ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/unlock ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
-                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID" -d "$BODY" >/dev/null && ', &
+                '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID" -d "$BODY") || exit 1; ', &
                 'echo -e "\x1b[32mImage unlocked: ', trim(image_id), '\x1b[0m"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'echo -e "\x1b[32mImage unlocked: ', trim(image_id), '\x1b[0m"; ', &
                 'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$RESPBODY" >&2; exit 1; fi'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'publish' .and. len_trim(image_id) > 0) then
             if (len_trim(source_type) == 0) then
                 write(0, '(A)') 'Error: --source-type required (service or snapshot)'
@@ -2258,98 +2309,98 @@ contains
                     'BODY=''{"source_type":"', trim(source_type), '","source_id":"', trim(image_id), '","name":"', trim(name), '"}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/publish:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/publish ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/publish ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mImage published\x1b[0m"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{"source_type":"', trim(source_type), '","source_id":"', trim(image_id), '"}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/publish:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/publish ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/publish ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mImage published\x1b[0m"'
             end if
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'visibility' .and. len_trim(image_id) > 0 .and. len_trim(visibility_mode) > 0) then
             write(full_cmd, '(25A)') &
                 'BODY=''{"visibility":"', trim(visibility_mode), '"}''; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/visibility:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'curl -s -X POST $UN_API/images/', trim(image_id), '/visibility ', &
+                'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/visibility ', &
                 '-H "Content-Type: application/json" ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                '-d "$BODY" >/dev/null; ', &
+                '-d "$BODY") || exit 1; ', &
                 'echo -e "\x1b[32mImage visibility set to ', trim(visibility_mode), '\x1b[0m"'
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'spawn' .and. len_trim(image_id) > 0) then
             if (len_trim(name) > 0 .and. len_trim(ports) > 0) then
                 write(full_cmd, '(25A)') &
                     'BODY=''{"name":"', trim(name), '","ports":[', trim(ports), ']}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/spawn:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/', trim(image_id), '/spawn ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/spawn ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mService spawned from image\x1b[0m"'
             else if (len_trim(name) > 0) then
                 write(full_cmd, '(25A)') &
                     'BODY=''{"name":"', trim(name), '"}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/spawn:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/', trim(image_id), '/spawn ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/spawn ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mService spawned from image\x1b[0m"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/spawn:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/', trim(image_id), '/spawn ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/spawn ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mService spawned from image\x1b[0m"'
             end if
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else if (trim(operation) == 'clone' .and. len_trim(image_id) > 0) then
             if (len_trim(name) > 0) then
                 write(full_cmd, '(25A)') &
                     'BODY=''{"name":"', trim(name), '"}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/clone:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/', trim(image_id), '/clone ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/clone ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mImage cloned\x1b[0m"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{}''; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:POST:/images/', trim(image_id), '/clone:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                    'curl -s -X POST $UN_API/images/', trim(image_id), '/clone ', &
+                    'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/clone ', &
                     '-H "Content-Type: application/json" ', &
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
-                    '-d "$BODY" | jq .; ', &
+                    '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
                     'echo -e "\x1b[32mImage cloned\x1b[0m"'
             end if
-            call execute_command_line(trim(full_cmd), wait=.true.)
+            call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID'
             stop 1
@@ -2408,10 +2459,12 @@ contains
         script = 'PK=''' // trim(public_key) // '''' // nl // &
             'PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while [ "${PB%/}" != "$PB" ]; do PB=${PB%/}; done' // nl // &
             'TS=$(date +%s); SIG=$(printf %s "$TS:POST:/keys/validate:" | sh -c "$UNSB_HMAC")' // nl // &
-            'raw=$(curl -s -w ''\n%{http_code}'' -X POST "$UN_API/keys/validate" -H "Authorization: Bea' // &
+            'HF=$(mktemp) || exit 1; trap ''rm -f "$HF"'' EXIT' // nl // &
+            'raw=$(curl -s -D "$HF" -w ''\n%{http_code}'' -X POST "$UN_API/keys/validate" -H "Authorization: Bea' // &
             'rer $PK" -H "X-Timestamp: $TS" -H "X-Signature: $SIG") || { echo ''Error: request to /keys' // &
             '/validate failed'' >&2; exit 1; }' // nl // &
             'code=$(printf ''%s\n'' "$raw" | tail -n 1); resp=$(printf ''%s\n'' "$raw" | sed ''$d'')' // nl // &
+            'printf %s "$resp" | sh -c "$UNSB_PAYERR" _ "$code" "$HF" || exit 4' // nl // &
             'case "$code" in 200) st=$(printf ''%s'' "$resp" | jq -r ''.status // (if .valid then "acti' // &
             've" else "invalid" end)''); reason="status $st";; 401) reason=$(printf ''%s'' "$resp" | jq' // &
             ' -r ''.error // "unauthorized"''); case "$reason" in :expired|expired) st=expired;; :suspe' // &
@@ -2460,7 +2513,8 @@ contains
             'P=/keys/self/rotate-secret; D="$HOME/.unsandbox"' // nl // &
             'if command -v sha256sum >/dev/null 2>&1; then S=sha256sum; else S="shasum -a 256"; fi' // nl // &
             'CF="$D/rotate-$(printf %s "$UN_PK" | $S | cut -c1-16).challenge"' // nl // &
-            'RB=$(mktemp) || exit 1; trap ''rm -f "$RB"'' EXIT' // nl // &
+            'RB=$(mktemp) || exit 1; RH=$(mktemp) || { rm -f "$RB"; exit 1; }' // nl // &
+            'trap ''rm -f "$RB" "$RH"'' EXIT' // nl // &
             'hmac() { local k=$1 i c ip= op= ih= x' // nl // &
             '  for ((i=0;i<64;i++)); do if ((i<${#k})); then printf -v c %d "''${k:i:1}"; else c=0; f' // &
             'i' // nl // &
@@ -2476,7 +2530,7 @@ contains
             '    printf ''header = "X-Timestamp: %s"\nheader = "X-Signature: %s"\n'' "$ts" "$sig"' // nl // &
             '    if [ -n "$1" ]; then printf ''header = "X-Sudo-OTP: %s"\nheader = "X-Sudo-Challenge:' // &
             ' %s"\n'' "$1" "$2"; fi' // nl // &
-            '    printf ''data = "{}"\n''; } | curl -s -K - -o "$RB" -w ''%{http_code}''; }' // nl // &
+            '    printf ''data = "{}"\n''; } | curl -s -K - -o "$RB" -D "$RH" -w ''%{http_code}''; }' // nl // &
             'if [ -n "${UN_OTP:-}" ]; then' // nl // &
             '  CH=$(cat "$CF" 2>/dev/null) || { echo "Error: no rotation in progress; run: un key --r' // &
             'otate" >&2; exit 2; }' // nl // &
@@ -2494,6 +2548,7 @@ contains
             'ODE"; exit 0; fi; fi' // nl // &
             'fi' // nl // &
             'if [ "$CODE" != 200 ]; then' // nl // &
+            '  sh -c "$UNSB_PAYERR" _ "$CODE" "$RH" < "$RB" || exit 4' // nl // &
             '  if [ "$CODE" = 403 ] && [ "$(jq -r ''.error // empty'' "$RB" 2>/dev/null)" = email_req' // &
             'uired ]; then' // nl // &
             '    echo "Error: this key has no email; add one or use POST /keys/recover" >&2; exit 3; ' // &
@@ -2562,10 +2617,10 @@ contains
                 'jq -c ".languages" "$CACHE_FILE"; exit 0; fi; fi; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/languages:" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -X GET $UN_API/languages ', &
+                'RESP=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/languages ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG"); ', &
+                '-H "X-Signature: $SIG") || exit 1; ', &
                 'LANGS=$(echo "$RESP" | jq -c ".languages // []"); ', &
                 'mkdir -p "$HOME/.unsandbox"; ', &
                 'echo "{\"languages\":$LANGS,\"timestamp\":$(date +%s)}" > "$CACHE_FILE"; ', &
@@ -2583,10 +2638,10 @@ contains
                 'jq -r ".languages[]" "$CACHE_FILE"; exit 0; fi; fi; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/languages:" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(curl -s -X GET $UN_API/languages ', &
+                'RESP=$(sh -c "$UNSB_CURL" _ -X GET $UN_API/languages ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
-                '-H "X-Signature: $SIG"); ', &
+                '-H "X-Signature: $SIG") || exit 1; ', &
                 'LANGS=$(echo "$RESP" | jq -c ".languages // []"); ', &
                 'mkdir -p "$HOME/.unsandbox"; ', &
                 'echo "{\"languages\":$LANGS,\"timestamp\":$(date +%s)}" > "$CACHE_FILE"; ', &
