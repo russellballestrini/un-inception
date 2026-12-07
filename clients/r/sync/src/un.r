@@ -1676,6 +1676,20 @@ paas_read_cursor <- function() {
     paste0(max(5, as.integer(Sys.time()) - ts), "s")
 }
 
+# Strict basename check for server-supplied artifact filenames (matches C's
+# is_safe_artifact_filename): rejects NULL/NA/non-strings, empty, ".", "..", a
+# leading "-", path separators ("/", "\\"), control characters (< 0x20, 0x7F)
+# and names longer than 255 bytes.
+is_safe_artifact_filename <- function(name) {
+    if (!is.character(name) || length(name) != 1 || is.na(name)) return(FALSE)
+    if (name == "" || name == "." || name == "..") return(FALSE)
+    if (startsWith(name, "-")) return(FALSE)
+    b <- as.integer(charToRaw(enc2utf8(name)))
+    if (length(b) > 255) return(FALSE)
+    if (any(b == 0x2f | b == 0x5c | b < 0x20 | b == 0x7f)) return(FALSE)
+    TRUE
+}
+
 # Atomic private write: refuse symlinks (dangling ones too); exclusively
 # create a random 0700 staging dir in our target's directory (mkdir is
 # O_EXCL-atomic, retried on collision), create our 0600 temp inside it BEFORE
@@ -1698,7 +1712,8 @@ write_private_atomic <- function(path, content, mode = "0600") {
         if (!file.create(tmp, showWarnings = FALSE)) stop("create failed")
         if (!Sys.chmod(tmp, mode, use_umask = FALSE)) stop("chmod failed")
         con <- file(tmp, open = "wb")
-        tryCatch(writeChar(content, con, eos = NULL, useBytes = TRUE), finally = close(con))
+        tryCatch(if (is.raw(content)) writeBin(content, con) else writeChar(content, con, eos = NULL, useBytes = TRUE),
+                 finally = close(con))
         file.rename(tmp, path)
     }, error = function(e) FALSE)
     isTRUE(ok)
@@ -2209,11 +2224,20 @@ cmd_execute <- function(args) {
         out_dir <- if (!is.null(args$output_dir)) args$output_dir else "."
         dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
         for (artifact in result$artifacts) {
-            filename <- if (!is.null(artifact$filename)) artifact$filename else "artifact"
+            filename <- artifact$filename
+            if (!is_safe_artifact_filename(filename)) {
+                shown <- if (is.character(filename) && length(filename) == 1) filename else "(null)"
+                cat(sprintf("%sError: refusing unsafe artifact filename '%s'%s\n", RED, shown, RESET), file = stderr())
+                quit(status = 1)
+            }
             content <- base64enc::base64decode(what = artifact$content_base64)
+            # filename is a validated basename, so our path stays inside out_dir
             path <- file.path(out_dir, filename)
-            writeBin(content, path)
-            Sys.chmod(path, mode = "0755")
+            # Refuse symlinks; private staging temp + rename, owner-only rwx (0700)
+            if (!write_private_atomic(path, content, mode = "0700")) {
+                cat(sprintf("%sError: could not write artifact %s (symlink or unwritable)%s\n", RED, path, RESET), file = stderr())
+                quit(status = 1)
+            }
             cat(sprintf("%sSaved: %s%s\n", GREEN, path, RESET), file = stderr())
         }
     }

@@ -2065,10 +2065,23 @@ sub cmd-execute(@args, Int :$account-index = -1) {
         mkdir $output-dir unless $output-dir.IO.d;
         for %result<artifacts>.list -> %artifact {
             my $filename = %artifact<filename>;
+            unless is-safe-artifact-filename($filename) {
+                note "{$RED}Error: refusing unsafe artifact filename '{$filename // '(null)'}'{$RESET}";
+                exit 1;
+            }
             my $content = %artifact<content_base64>.decode('base64');
+            # $filename is a validated basename, so our path stays inside $output-dir
             my $path = "$output-dir/$filename";
-            $path.IO.spurt($content, :bin);
-            CORE::<&run>('chmod', '755', $path);
+            # Refuse symlinks; O_EXCL temp + rename, owner-only rwx (0700)
+            {
+                write-private-atomic($path, $content, :mode(0o700));
+                CATCH {
+                    default {
+                        note "{$RED}Error: could not write artifact $path: {.message}{$RESET}";
+                        exit 1;
+                    }
+                }
+            }
             note "{$GREEN}Saved: $path{$RESET}";
         }
     }
@@ -2460,23 +2473,42 @@ sub rewrite-accounts-csv(IO::Path $path, Str $public-key, Str $new-secret) retur
     return True;
 }
 
-#| Write $content to $path as 0600 via a random O_EXCL temp file in our same
-#| directory + rename. Refuses to follow a symlink at $path (dangling included).
-sub write-private-atomic($path, Str $content) {
+#| Strict basename check for server-supplied artifact filenames (matches C's
+#| is_safe_artifact_filename): rejects undefined/non-strings, empty, '.', '..',
+#| a leading '-', path separators ('/', '\\'), control characters (< 0x20,
+#| 0x7F) and names longer than 255 bytes.
+sub is-safe-artifact-filename($name --> Bool) {
+    return False unless $name.defined && $name ~~ Str;
+    return False if $name eq '' || $name eq '.' || $name eq '..';
+    return False if $name.starts-with('-');
+    my $bytes = $name.encode('utf-8');
+    return False if $bytes.bytes > 255;
+    for $bytes.list -> $b {
+        return False if $b == 0x2F || $b == 0x5C || $b < 0x20 || $b == 0x7F;
+    }
+    return True;
+}
+
+#| Write $content (Str or Blob) to $path via a random O_EXCL temp file in our
+#| same directory + rename; the temp is 0600 before any byte is written, then
+#| set to :$mode (0600 default, 0700 for executables). Refuses to follow a
+#| symlink at $path (dangling included).
+sub write-private-atomic($path, $content where Str|Blob, Int :$mode = 0o600) {
     my $target = $path.IO;
     die "refusing to write through symlink: $target" if $target.l;
     my $dir = $target.absolute.IO.parent;
     my ($tmp, $fh);
     for ^8 {
         $tmp = $dir.add(".{$target.basename}.{$*PID}.{(^1_000_000_000).pick}.tmp");
-        $fh = try $tmp.open(:x);
+        $fh = try $tmp.open(:x, :bin);
         last if $fh;
     }
     die "could not create temp file for $target" unless $fh;
     {
         $tmp.chmod(0o600);
-        $fh.print($content);
+        $fh.write($content ~~ Blob ?? $content !! $content.encode('utf-8'));
         $fh.close;
+        $tmp.chmod($mode) if $mode != 0o600;
         $tmp.rename($target);
         CATCH {
             default {
@@ -2636,16 +2668,17 @@ sub cmd-key(@args, Int :$account-index = -1) {
     my @curl-args = 'curl', '-s', '--connect-timeout', '30', '--max-time', '120',
                     '-w', "\n%\{http_code\}", '-X', 'POST';
     @curl-args.append: $url;
-    @curl-args.append: '-H', 'Content-Type: application/json';
-    @curl-args.append: '-H', "Authorization: Bearer $public-key";
 
     my $timestamp = now.Int;
     my $sig-input = "{$timestamp}:POST:/keys/validate:";
     my $signature = hmac-sha256-hex($secret-key, $sig-input);
-    @curl-args.append: '-H', "X-Timestamp: $timestamp";
-    @curl-args.append: '-H', "X-Signature: $signature";
 
-    my $proc = CORE::<&run>(|@curl-args, :out, :err);
+    # Auth headers go to curl on stdin (-K -), never argv (ps)
+    my $config = curl-header-config('Content-Type: application/json',
+                                    "Authorization: Bearer $public-key",
+                                    "X-Timestamp: $timestamp",
+                                    "X-Signature: $signature");
+    my $proc = run-curl(@curl-args, $config, :out, :err);
     my $raw = $proc.out.slurp;
     my $nl = $raw.rindex("\n");
     my $code = ($nl.defined ?? $raw.substr($nl + 1) !! $raw).trim;

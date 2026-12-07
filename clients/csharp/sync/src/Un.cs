@@ -245,10 +245,25 @@ class Un
             Directory.CreateDirectory(outDir);
             foreach (Dictionary<string, object> artifact in artifacts)
             {
-                string filename = artifact.ContainsKey("filename") ? (string)artifact["filename"] : "artifact";
+                string filename = artifact.ContainsKey("filename") ? artifact["filename"] as string : null;
+                if (!IsSafeArtifactFilename(filename))
+                {
+                    Console.Error.WriteLine($"{RED}Error: refusing unsafe artifact filename '{filename ?? "(null)"}'{RESET}");
+                    Environment.Exit(1);
+                }
                 byte[] content = Convert.FromBase64String((string)artifact["content_base64"]);
+                // filename is a validated basename, so our path stays inside outDir
                 string path = Path.Combine(outDir, filename);
-                File.WriteAllBytes(path, content);
+                try
+                {
+                    // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+                    WritePrivateFile(path, content, "700");
+                }
+                catch (Exception e)
+                {
+                    Console.Error.WriteLine($"{RED}Error: could not write artifact {path}: {e.Message}{RESET}");
+                    Environment.Exit(1);
+                }
                 Console.Error.WriteLine($"{GREEN}Saved: {path}{RESET}");
             }
         }
@@ -525,6 +540,30 @@ class Un
     // Same as above with an explicit octal mode (e.g. "700" for scripts).
     internal static void WritePrivateFile(string path, string content, string octalMode)
     {
+        WritePrivateFile(path, new UTF8Encoding(false).GetBytes(content), octalMode);
+    }
+
+    // Strict basename check for server-supplied artifact filenames (matches C's
+    // is_safe_artifact_filename): rejects null/empty, ".", "..", a leading '-',
+    // path separators ('/', '\\'), control characters (< 0x20, 0x7F) and names
+    // longer than 255 bytes. Path.Combine would otherwise drop our output dir
+    // for a rooted name.
+    internal static bool IsSafeArtifactFilename(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        if (name == "." || name == "..") return false;
+        if (name[0] == '-') return false;
+        if (new UTF8Encoding(false).GetByteCount(name) > 255) return false;
+        foreach (char c in name)
+        {
+            if (c == '/' || c == '\\' || c < (char)0x20 || c == (char)0x7F) return false;
+        }
+        return true;
+    }
+
+    // Binary variant: our bytes are written as-is.
+    internal static void WritePrivateFile(string path, byte[] bytes, string octalMode)
+    {
         string full = Path.GetFullPath(path);
         if (IsSymlink(full)) throw new IOException($"refusing to write through symlink: {full}");
         string tmp = Path.Combine(Path.GetDirectoryName(full),
@@ -537,7 +576,6 @@ class Un
             {
                 using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    byte[] bytes = new UTF8Encoding(false).GetBytes(content);
                     fs.Write(bytes, 0, bytes.Length);
                     fs.Flush(true);
                 }

@@ -717,11 +717,18 @@ def cmd_execute(args)
     out_dir = args[:output_dir]?.as?(String) || "."
     Dir.mkdir_p(out_dir)
     artifacts.each do |artifact|
-      filename = artifact["filename"]?.try(&.as_s?) || "artifact"
+      filename = artifact["filename"]?.try(&.as_s?) || ""
+      unless safe_artifact_filename?(filename)
+        STDERR.puts "#{RED}Error: refusing unsafe artifact filename #{filename.inspect}#{RESET}"
+        exit 1
+      end
       content = Base64.decode(artifact["content_base64"].as_s)
       path = File.join(out_dir, filename)
-      File.write(path, content)
-      File.chmod(path, 0o755)
+      # Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+      unless write_private_atomic(path, content, 0o700)
+        STDERR.puts "#{RED}Error: could not write artifact #{path} (symlink or unwritable)#{RESET}"
+        exit 1
+      end
       STDERR.puts "#{GREEN}Saved: #{path}#{RESET}"
     end
   end
@@ -920,13 +927,27 @@ def rewrite_accounts_csv(path : String, public_key : String, new_secret : String
   write_private_atomic(path, lines.join('\n'))
 end
 
+# Strict basename check for server-supplied artifact filenames (matches C's
+# is_safe_artifact_filename): rejects empty, ".", "..", a leading "-", path
+# separators ("/", "\"), control characters (< 0x20, 0x7F) and names longer
+# than 255 bytes.
+def safe_artifact_filename?(name : String) : Bool
+  return false if name.empty? || name == "." || name == ".."
+  return false if name.starts_with?('-')
+  return false if name.bytesize > 255
+  name.each_byte do |b|
+    return false if b == '/'.ord || b == '\\'.ord || b < 0x20 || b == 0x7f
+  end
+  true
+end
+
 # Write content to path atomically and privately. Refuses a symlink at path
 # (File.symlink? uses lstat, so dangling links too), creates a random temp
 # file in the same directory with O_CREAT|O_EXCL (which never follows a
 # symlink at the temp name) and mode 0600 before any byte is written, then
 # chmods it to mode (0600 default, 0700 for executables) and renames it over
 # path. The temp file is removed on any failure. Returns true on success.
-def write_private_atomic(path : String, content : String, mode : Int32 = 0o600) : Bool
+def write_private_atomic(path : String, content : String | Bytes, mode : Int32 = 0o600) : Bool
   return false if File.symlink?(path)
   tmp = File.join(File.dirname(path), ".#{File.basename(path)}.#{Random::Secure.hex(16)}.tmp")
   fd = LibC.open(tmp.check_no_null_byte, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL | LibC::O_CLOEXEC, 0o600)
@@ -934,7 +955,11 @@ def write_private_atomic(path : String, content : String, mode : Int32 = 0o600) 
   begin
     io = IO::FileDescriptor.new(fd)
     begin
-      io.print(content)
+      if content.is_a?(Bytes)
+        io.write(content)
+      else
+        io.print(content)
+      end
       io.flush
     ensure
       io.close

@@ -2460,11 +2460,20 @@ def cmdExecute(args) {
         def outDir = args.outputDir ?: '.'
         new File(outDir).mkdirs()
         result.artifacts.each { artifact ->
-            def filename = artifact.filename ?: 'artifact'
+            def filename = artifact.filename instanceof String ? artifact.filename : null
+            if (!isSafeArtifactFilename(filename)) {
+                System.err.println("${RED}Error: refusing unsafe artifact filename '${filename ?: '(null)'}'${RESET}")
+                System.exit(1)
+            }
             def content = artifact.content_base64.decodeBase64()
             def filepath = new File(outDir, filename)
-            filepath.bytes = content
-            ['chmod', '755', '--', filepath.absolutePath].execute().waitFor()
+            try {
+                // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+                writePrivateAtomicBytes(filepath, content as byte[], 'rwx------')
+            } catch (Exception e) {
+                System.err.println("${RED}Error: could not write artifact ${filepath.absolutePath}: ${e.message}${RESET}")
+                System.exit(1)
+            }
             System.err.println("${GREEN}Saved: ${filepath.absolutePath}${RESET}")
         }
     }
@@ -2755,6 +2764,34 @@ def rewriteAccountsCsv(File path, String publicKey, String newSecret) {
  * then ATOMIC_MOVE it over the target. The temp file is removed on error.
  */
 def writePrivateAtomic(File target, String content) {
+    writePrivateAtomicBytes(target, content.getBytes('UTF-8'), 'rw-------')
+}
+
+/**
+ * Strict basename check for server-supplied artifact filenames (matches C's
+ * is_safe_artifact_filename): rejects null/empty, '.', '..', a leading '-',
+ * path separators ('/', '\\'), control characters (< 0x20, 0x7F) and names
+ * longer than 255 bytes.
+ */
+boolean isSafeArtifactFilename(String name) {
+    if (name == null || name.isEmpty()) return false
+    if (name == '.' || name == '..') return false
+    if (name.startsWith('-')) return false
+    byte[] raw = name.getBytes('UTF-8')
+    if (raw.length > 255) return false
+    for (byte rb : raw) {
+        int b = rb & 0xff
+        if (b == 0x2f || b == 0x5c || b < 0x20 || b == 0x7f) return false
+    }
+    return true
+}
+
+/**
+ * Binary variant of writePrivateAtomic: bytes are written as-is to a 0600
+ * temp file, which is set to mode (e.g. 'rwx------' for executables) before
+ * the ATOMIC_MOVE over our target.
+ */
+def writePrivateAtomicBytes(File target, byte[] bytes, String mode) {
     def targetPath = target.absoluteFile.toPath()
     if (java.nio.file.Files.isSymbolicLink(targetPath)) {
         throw new IOException("refusing to follow symlink at ${targetPath}")
@@ -2769,7 +2806,15 @@ def writePrivateAtomic(File target, String content) {
         tmp = java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", '.tmp')
     }
     try {
-        java.nio.file.Files.write(tmp, content.getBytes('UTF-8'))
+        java.nio.file.Files.write(tmp, bytes)
+        if (mode != 'rw-------') {
+            try {
+                java.nio.file.Files.setPosixFilePermissions(tmp,
+                    java.nio.file.attribute.PosixFilePermissions.fromString(mode))
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem: no permission bits to set
+            }
+        }
         java.nio.file.Files.move(tmp, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
             java.nio.file.StandardCopyOption.ATOMIC_MOVE)
     } catch (Exception e) {

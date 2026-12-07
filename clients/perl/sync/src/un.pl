@@ -1104,12 +1104,30 @@ sub read_private_nofollow {
     return $content;
 }
 
+# Strict basename check for server-supplied artifact filenames (matches C's
+# is_safe_artifact_filename): rejects undef/refs, empty, '.', '..', a leading
+# '-', path separators ('/', '\\'), control characters (< 0x20, 0x7F) and
+# names longer than 255 bytes.
+sub is_safe_artifact_filename {
+    my ($name) = @_;
+    return 0 if !defined $name || ref $name;
+    return 0 if $name eq '' || $name eq '.' || $name eq '..';
+    return 0 if substr($name, 0, 1) eq '-';
+    return 0 if $name =~ m{[/\\\x00-\x1f\x7f]};
+    my $octets = $name;
+    utf8::encode($octets) if utf8::is_utf8($octets);
+    return 0 if length($octets) > 255;
+    return 1;
+}
+
 # Atomic private write: refuse symlinks (dangling ones too), create a random
 # temp in our target's directory with O_WRONLY|O_CREAT|O_EXCL and mode 0600
-# BEFORE any content is written, flush/close, then rename over our target.
-# Our temp is removed on any error. Returns 1 on success, 0 on failure.
+# BEFORE any content is written, flush/close, chmod to $mode (0600 default,
+# 0700 for executables), then rename over our target. Our temp is removed on
+# any error. Returns 1 on success, 0 on failure.
 sub write_private_atomic {
-    my ($path, $content) = @_;
+    my ($path, $content, $mode) = @_;
+    $mode = 0600 unless defined $mode;
     if (-l $path) {
         set_error("Refusing to follow symlink: $path");
         return 0;
@@ -1133,6 +1151,7 @@ sub write_private_atomic {
     chmod 0600, $tmp;
     my $ok = (print {$fh} $content);
     $ok = close($fh) && $ok;
+    $ok = chmod($mode, $tmp) if $ok && $mode != 0600;
     $ok = rename($tmp, $path) if $ok;
     unless ($ok) {
         unlink $tmp;
@@ -1345,13 +1364,20 @@ sub cmd_execute {
         my $out_dir = $options->{output_dir} || '.';
         make_path($out_dir) unless -d $out_dir;
         foreach my $artifact (@{$result->{artifacts}}) {
-            my $filename = $artifact->{filename} || 'artifact';
+            my $filename = $artifact->{filename};
+            unless (Un::is_safe_artifact_filename($filename)) {
+                my $shown = defined $filename && !ref $filename ? $filename : '(null)';
+                print STDERR "${RED}Error: refusing unsafe artifact filename '$shown'${RESET}\n";
+                exit 1;
+            }
             my $content = decode_base64($artifact->{content_base64});
+            # $filename is a validated basename, so our path stays inside $out_dir
             my $filepath = "$out_dir/$filename";
-            open my $f, '>:raw', $filepath or die "Cannot write file: $!";
-            print $f $content;
-            close $f;
-            chmod 0755, $filepath;
+            # Refuse symlinks; O_EXCL|O_NOFOLLOW temp + rename, owner-only rwx (0700)
+            unless (Un::write_private_atomic($filepath, $content, 0700)) {
+                print STDERR "${RED}Error: could not write artifact $filepath: " . (Un::last_error() || $!) . "${RESET}\n";
+                exit 1;
+            }
             print STDERR "${GREEN}Saved: $filepath${RESET}\n";
         }
     }

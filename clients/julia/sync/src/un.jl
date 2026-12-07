@@ -711,11 +711,21 @@ function cmd_execute(args)
         out_dir = something(args["output-dir"], ".")
         mkpath(out_dir)
         for artifact in result["artifacts"]
-            filename = get(artifact, "filename", "artifact")
+            filename = get(artifact, "filename", nothing)
+            if !is_safe_artifact_filename(filename)
+                println(stderr, "$(RED)Error: refusing unsafe artifact filename $(repr(filename))$(RESET)")
+                exit(1)
+            end
             content = base64decode(artifact["content_base64"])
+            # filename is a validated basename, so joinpath stays inside out_dir
             path = joinpath(out_dir, filename)
-            write(path, content)
-            chmod(path, 0o755)
+            try
+                # Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+                write_private_atomic(path, content; mode=0o700)
+            catch e
+                println(stderr, "$(RED)Error: could not write artifact $path: $e$(RESET)")
+                exit(1)
+            end
             println(stderr, "$(GREEN)Saved: $path$(RESET)")
         end
     end
@@ -876,8 +886,7 @@ function cmd_service(args)
                 # Write to file
                 try
                     # Atomic write (symlinks refused); bootstrap is a script: owner-only 0700
-                    write_private_atomic(args["dump-file"], bootstrap)
-                    chmod(args["dump-file"], 0o700)
+                    write_private_atomic(args["dump-file"], bootstrap; mode=0o700)
                     println("Bootstrap saved to $(args["dump-file"])")
                 catch e
                     println(stderr, "$(RED)Error: Could not write to $(args["dump-file"]): $e$(RESET)")
@@ -1168,11 +1177,30 @@ function credentials_csv_path(args_key, account_index::Int)
     return nothing
 end
 
+# Strict basename check for server-supplied artifact filenames (matches C's
+# is_safe_artifact_filename): rejects nothing/non-strings, empty, ".", "..", a
+# leading '-', path separators ('/', '\\'), control characters (< 0x20, 0x7F)
+# and names longer than 255 bytes. joinpath would otherwise drop out_dir for a
+# rooted name.
+function is_safe_artifact_filename(name)
+    name isa AbstractString || return false
+    (isempty(name) || name == "." || name == "..") && return false
+    startswith(name, "-") && return false
+    ncodeunits(name) > 255 && return false
+    for b in codeunits(name)
+        (b == 0x2f || b == 0x5c || b < 0x20 || b == 0x7f) && return false
+    end
+    return true
+end
+
 # Atomic private write: refuse symlinks (dangling ones too), create a random
 # temp in our target's directory via mktemp (mkstemp: O_CREAT|O_EXCL, 0600)
-# BEFORE any content is written, flush/close, then rename over our target.
-# Our temp is removed on any error. Throws on failure.
-function write_private_atomic(path::AbstractString, content::AbstractString)
+# BEFORE any content is written, flush/close, chmod to mode (0600 default,
+# 0700 for executables), then rename over our target. Content may be a string
+# or raw bytes. Our temp is removed on any error. Throws on failure.
+function write_private_atomic(path::AbstractString,
+                              content::Union{AbstractString,AbstractVector{UInt8}};
+                              mode::Integer=0o600)
     islink(path) && error("Refusing to follow symlink: $path")
     (tmp_path, tmp_io) = mktemp(dirname(abspath(path)); cleanup=false)
     try
@@ -1180,6 +1208,7 @@ function write_private_atomic(path::AbstractString, content::AbstractString)
         write(tmp_io, content)
         flush(tmp_io)
         close(tmp_io)
+        mode == 0o600 || chmod(tmp_path, mode)
         mv(tmp_path, path; force=true)
     catch
         isopen(tmp_io) && close(tmp_io)

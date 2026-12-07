@@ -1003,11 +1003,21 @@ async function cmdExecute(args: Args): Promise<void> {
     const outDir = args.outputDir || '.';
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
     result.artifacts.forEach((artifact: any) => {
-      const filename = artifact.filename || 'artifact';
+      const filename = artifact ? artifact.filename : undefined;
+      if (!isSafeArtifactFilename(filename)) {
+        console.error(`${RED}Error: refusing unsafe artifact filename '${typeof filename === 'string' ? filename : '(null)'}'${RESET}`);
+        process.exit(1);
+      }
       const content = Buffer.from(artifact.content_base64, 'base64');
+      // filename is a validated basename, so our path stays inside outDir
       const filepath = path.join(outDir, filename);
-      fs.writeFileSync(filepath, content);
-      fs.chmodSync(filepath, 0o755);
+      try {
+        // Refuse symlinks; O_EXCL temp + rename, owner-only rwx (0700)
+        writeFileAtomic0600(filepath, content, 0o700);
+      } catch (e: any) {
+        console.error(`${RED}Error: could not write artifact ${filepath}: ${e && e.message ? e.message : e}${RESET}`);
+        process.exit(1);
+      }
       console.error(`${GREEN}Saved: ${filepath}${RESET}`);
     });
   }
@@ -1689,11 +1699,30 @@ function rewriteAccountsCsv(csvPath: string, publicKey: string, newSecret: strin
 }
 
 /**
+ * Strict basename check for server-supplied artifact filenames (matches C's
+ * is_safe_artifact_filename): rejects non-strings/empty, '.', '..', a leading
+ * '-', path separators ('/', '\\'), control characters (< 0x20, 0x7F) and
+ * names longer than 255 bytes. path.join would otherwise resolve '..'.
+ */
+function isSafeArtifactFilename(name: unknown): name is string {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  if (name === '.' || name === '..') return false;
+  if (name.startsWith('-')) return false;
+  const bytes = Buffer.from(name, 'utf8');
+  if (bytes.length > 255) return false;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0x2f || b === 0x5c || b < 0x20 || b === 0x7f) return false;
+  }
+  return true;
+}
+
+/**
  * Write content to targetPath atomically with mode 0600: refuse a symlink at
  * the target, write a fresh temp file (O_EXCL, random suffix) in the same
  * directory, then rename() it into place. The temp file is removed on error.
  */
-function writeFileAtomic0600(targetPath: string, content: string, mode: number = 0o600): void {
+function writeFileAtomic0600(targetPath: string, content: string | Buffer, mode: number = 0o600): void {
   let st: fs.Stats | null = null;
   try {
     st = fs.lstatSync(targetPath);

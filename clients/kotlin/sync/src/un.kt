@@ -400,11 +400,20 @@ fun cmdExecute(args: Args) {
         val outDir = args.outputDir ?: "."
         File(outDir).mkdirs()
         artifacts?.forEach { artifact ->
-            val filename = artifact["filename"] ?: "artifact"
+            val filename = (artifact as Map<*, *>)["filename"] as? String
+            if (!isSafeArtifactFilename(filename)) {
+                System.err.println("${RED}Error: refusing unsafe artifact filename '${filename ?: "(null)"}'${RESET}")
+                exitProcess(1)
+            }
             val content = Base64.getDecoder().decode(artifact["content_base64"])
-            val file = File(outDir, filename)
-            file.writeBytes(content)
-            file.setExecutable(true)
+            val file = File(outDir, filename!!)
+            try {
+                // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+                writePrivateAtomic(file, content, "rwx------")
+            } catch (e: Exception) {
+                System.err.println("${RED}Error: could not write artifact ${file.path}: ${e.message}${RESET}")
+                exitProcess(1)
+            }
             System.err.println("${GREEN}Saved: ${file.path}${RESET}")
         }
     }
@@ -1055,6 +1064,28 @@ fun rewriteAccountsCsv(path: File, publicKey: String, newSecret: String): Boolea
 // with CREATE_NEW (O_CREAT|O_EXCL) and mode 0600 before any byte is written,
 // then ATOMIC_MOVE it over the target. The temp file is removed on error.
 fun writePrivateAtomic(target: File, content: String, mode: String = "rw-------") {
+    writePrivateAtomic(target, content.toByteArray(Charsets.UTF_8), mode)
+}
+
+// Strict basename check for server-supplied artifact filenames (matches C's
+// is_safe_artifact_filename): rejects null/empty, ".", "..", a leading '-',
+// path separators ('/', '\\'), control characters (< 0x20, 0x7F) and names
+// longer than 255 bytes.
+fun isSafeArtifactFilename(name: String?): Boolean {
+    if (name.isNullOrEmpty()) return false
+    if (name == "." || name == "..") return false
+    if (name.startsWith("-")) return false
+    val raw = name.toByteArray(Charsets.UTF_8)
+    if (raw.size > 255) return false
+    for (rb in raw) {
+        val b = rb.toInt() and 0xff
+        if (b == 0x2f || b == 0x5c || b < 0x20 || b == 0x7f) return false
+    }
+    return true
+}
+
+// Binary variant of writePrivateAtomic: bytes are written as-is.
+fun writePrivateAtomic(target: File, bytes: ByteArray, mode: String = "rw-------") {
     val targetPath = target.absoluteFile.toPath()
     if (java.nio.file.Files.isSymbolicLink(targetPath)) {
         throw java.io.IOException("refusing to follow symlink at $targetPath")
@@ -1068,7 +1099,7 @@ fun writePrivateAtomic(target: File, content: String, mode: String = "rw-------"
         java.nio.file.Files.createTempFile(targetPath.parent, ".${target.name}.", ".tmp")
     }
     try {
-        java.nio.file.Files.write(tmp, content.toByteArray(Charsets.UTF_8))
+        java.nio.file.Files.write(tmp, bytes)
         java.nio.file.Files.move(tmp, targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
             java.nio.file.StandardCopyOption.ATOMIC_MOVE)
     } catch (e: Exception) {

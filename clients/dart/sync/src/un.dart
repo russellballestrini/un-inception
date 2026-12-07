@@ -896,12 +896,22 @@ Future<void> cmdExecute(Args args) async {
     await Directory(outDir).create(recursive: true);
     for (final artifact in artifacts) {
       final artifactMap = artifact as Map<String, dynamic>;
-      final filename = artifactMap['filename'] as String? ?? 'artifact';
+      final rawName = artifactMap['filename'];
+      final filename = rawName is String ? rawName : null;
+      if (!isSafeArtifactFilename(filename)) {
+        stderr.writeln("${red}Error: refusing unsafe artifact filename '${filename ?? '(null)'}'$reset");
+        exit(1);
+      }
       final content = base64Decode(artifactMap['content_base64'] as String);
-      final file = File('$outDir/$filename');
-      await file.writeAsBytes(content);
-      await Process.run('chmod', ['+x', file.path]);
-      stderr.writeln('${green}Saved: ${file.path}$reset');
+      final path = '$outDir/$filename';
+      try {
+        // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+        writePrivateAtomicBytes(path, content, mode: '700');
+      } catch (e) {
+        stderr.writeln('${red}Error: could not write artifact $path: $e$reset');
+        exit(1);
+      }
+      stderr.writeln('${green}Saved: $path$reset');
     }
   }
 
@@ -1103,8 +1113,8 @@ Future<void> cmdService(Args args) async {
     if (bootstrap != null && bootstrap.isNotEmpty) {
       if (args.serviceDumpFile != null) {
         try {
-          await File(args.serviceDumpFile!).writeAsString(bootstrap);
-          await Process.run('chmod', ['755', args.serviceDumpFile!]);
+          // Refuse symlinks; atomic temp + rename, owner-only rwx (0700)
+          writePrivateAtomic(args.serviceDumpFile!, bootstrap, mode: '700');
           print('Bootstrap saved to ${args.serviceDumpFile}');
         } catch (e) {
           stderr.writeln('${red}Error: Could not write to ${args.serviceDumpFile}: $e$reset');
@@ -1587,11 +1597,33 @@ String? _readLogCursor() {
   }
 }
 
+/// Strict basename check for server-supplied artifact filenames (matches C's
+/// is_safe_artifact_filename): rejects null/empty, '.', '..', a leading '-',
+/// path separators ('/', '\\'), control characters (< 0x20, 0x7F) and names
+/// longer than 255 bytes.
+bool isSafeArtifactFilename(String? name) {
+  if (name == null || name.isEmpty) return false;
+  if (name == '.' || name == '..') return false;
+  if (name.startsWith('-')) return false;
+  final bytes = utf8.encode(name);
+  if (bytes.length > 255) return false;
+  for (final b in bytes) {
+    if (b == 0x2f || b == 0x5c || b < 0x20 || b == 0x7f) return false;
+  }
+  return true;
+}
+
 /// Atomic private write: refuse symlinks (dangling ones too), create a random
 /// temp in our target's directory exclusively (O_CREAT|O_EXCL) and chmod it
-/// 0600 BEFORE any content is written, flush/close, then rename over our
-/// target. Our temp is removed on any error. Throws on failure.
-void writePrivateAtomic(String path, String content) {
+/// 0600 BEFORE any content is written, flush/close, chmod to [mode] (0600
+/// default, 0700 for executables), then rename over our target. Our temp is
+/// removed on any error. Throws on failure.
+void writePrivateAtomic(String path, String content, {String mode = '600'}) {
+  writePrivateAtomicBytes(path, utf8.encode(content), mode: mode);
+}
+
+/// Binary variant of [writePrivateAtomic]: our bytes are written as-is.
+void writePrivateAtomicBytes(String path, List<int> bytes, {String mode = '600'}) {
   if (FileSystemEntity.isLinkSync(path)) {
     throw FileSystemException('Refusing to follow symlink', path);
   }
@@ -1602,15 +1634,19 @@ void writePrivateAtomic(String path, String content) {
   tmp.createSync(exclusive: true);
   try {
     if (!Platform.isWindows) {
-      final r = Process.runSync('chmod', ['600', tmp.path]);
+      final r = Process.runSync('chmod', ['--', '600', tmp.path]);
       if (r.exitCode != 0) throw FileSystemException('chmod 600 failed', tmp.path);
     }
     final raf = tmp.openSync(mode: FileMode.writeOnly);
     try {
-      raf.writeStringSync(content);
+      raf.writeFromSync(bytes);
       raf.flushSync();
     } finally {
       raf.closeSync();
+    }
+    if (!Platform.isWindows && mode != '600') {
+      final r = Process.runSync('chmod', ['--', mode, tmp.path]);
+      if (r.exitCode != 0) throw FileSystemException('chmod $mode failed', tmp.path);
     }
     tmp.renameSync(path);
   } catch (_) {

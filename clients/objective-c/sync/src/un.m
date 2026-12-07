@@ -777,6 +777,8 @@ static NSString* UNReadStringNofollow(NSString* path) {
 }
 
 static BOOL UNWritePrivateAtomic(NSString* path, NSString* content);
+static BOOL UNWritePrivateAtomicData(NSString* path, NSData* data, mode_t mode);
+static BOOL UNIsSafeArtifactFilename(id name);
 
 // Global account index: -1 means not set (use env vars / default CSV row).
 // Set by main() when --account N is parsed.
@@ -2071,12 +2073,30 @@ void cmdExecute(NSArray* args) {
             NSEnumerator* artifactEnum = [[result objectForKey:@"artifacts"] objectEnumerator];
             NSDictionary* artifact;
             while ((artifact = [artifactEnum nextObject]) != nil) {
-                NSString* filename = [artifact objectForKey:@"filename"];
+                id filename = [artifact objectForKey:@"filename"];
                 NSString* b64Content = [artifact objectForKey:@"content_base64"];
-                NSData* content = UN_AUTORELEASE([[NSData alloc] initWithBase64EncodedString:b64Content options:0]);
-                NSString* path = [outputDir stringByAppendingPathComponent:filename];
-                [content writeToFile:path atomically:YES];
-                [fm setAttributes:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:0755], NSFilePosixPermissions, nil] ofItemAtPath:path error:NULL];
+                NSData* content;
+                NSString* path;
+                if (!UNIsSafeArtifactFilename(filename)) {
+                    fprintf(stderr, "%sError: refusing unsafe artifact filename '%s'%s\n", [RED UTF8String],
+                            [filename isKindOfClass:[NSString class]] ? [filename UTF8String] : "(null)",
+                            [RESET UTF8String]);
+                    exit(1);
+                }
+                content = UN_AUTORELEASE([[NSData alloc] initWithBase64EncodedString:b64Content options:0]);
+                if (content == nil) {
+                    fprintf(stderr, "%sError: invalid base64 content for artifact '%s'%s\n", [RED UTF8String],
+                            [filename UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                /* filename is a validated basename, so our path stays inside outputDir */
+                path = [outputDir stringByAppendingPathComponent:filename];
+                /* Refuse symlinks; mkstemp temp + rename, owner-only rwx (0700) */
+                if (!UNWritePrivateAtomicData(path, content, 0700)) {
+                    fprintf(stderr, "%sError: could not write artifact %s (symlink or unwritable)%s\n",
+                            [RED UTF8String], [path UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 fprintf(stderr, "%sSaved: %s%s\n", [GREEN UTF8String], [path UTF8String], [RESET UTF8String]);
             }
         }
@@ -2469,34 +2489,74 @@ void cmdService(NSArray* args) {
 }
 
 /**
+ * Strict basename check for server-supplied artifact filenames (matches C's
+ * is_safe_artifact_filename): rejects nil/non-strings, empty, ".", "..", a
+ * leading '-', path separators ('/', '\\'), NUL and other control characters
+ * (< 0x20, 0x7F) and names longer than 255 bytes.
+ */
+static BOOL UNIsSafeArtifactFilename(id name) {
+    const char* p;
+    size_t len;
+    if (name == nil || ![name isKindOfClass:[NSString class]]) return NO;
+    p = [(NSString*)name UTF8String];
+    if (p == NULL || p[0] == '\0') return NO;
+    len = strlen(p);
+    /* An embedded NUL would silently truncate our C string: refuse it */
+    if (len != [(NSString*)name lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return NO;
+    if (len > 255) return NO;
+    if (strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return NO;
+    if (p[0] == '-') return NO;
+    for (; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) return NO;
+    }
+    return YES;
+}
+
+/**
  * Write content to path as a private (0600) file, atomically: refuse when
  * path is a symlink, create a temp file in the same directory under
  * umask(077) with mkstemp, fchmod 0600, write, fsync, then rename over path.
  */
 static BOOL UNWritePrivateAtomic(NSString* path, NSString* content) {
+    return UNWritePrivateAtomicData(path, [content dataUsingEncoding:NSUTF8StringEncoding], 0600);
+}
+
+/**
+ * Binary variant of UNWritePrivateAtomic: data is written as-is and our temp
+ * is fchmod'ed to mode (0600, or 0700 for executables) before the rename.
+ */
+static BOOL UNWritePrivateAtomicData(NSString* path, NSData* data, mode_t mode) {
     struct stat st;
+    NSString* dir;
+    NSString* tmpl;
+    const char* tmplC;
+    char tmpPath[4096];
+    mode_t oldMask;
+    int fd;
+    const char* bytes;
+    size_t left;
+
     if (lstat([path fileSystemRepresentation], &st) == 0 && S_ISLNK(st.st_mode)) {
         fprintf(stderr, "Error: refusing to write %s: it is a symlink\n", [path UTF8String]);
         return NO;
     }
-    NSString* dir = [path stringByDeletingLastPathComponent];
+    dir = [path stringByDeletingLastPathComponent];
     if ([dir length] == 0) dir = @".";
-    NSString* tmpl = [dir stringByAppendingPathComponent:
+    tmpl = [dir stringByAppendingPathComponent:
         [NSString stringWithFormat:@".%@.XXXXXX", [path lastPathComponent]]];
-    const char* tmplC = [tmpl fileSystemRepresentation];
-    char tmpPath[4096];
+    tmplC = [tmpl fileSystemRepresentation];
     if (strlen(tmplC) >= sizeof(tmpPath)) return NO;
     strcpy(tmpPath, tmplC);
 
-    mode_t oldMask = umask(077);
-    int fd = mkstemp(tmpPath);
+    oldMask = umask(077);
+    fd = mkstemp(tmpPath);
     umask(oldMask);
     if (fd < 0) return NO;
-    if (fchmod(fd, 0600) != 0) { close(fd); unlink(tmpPath); return NO; }
+    if (fchmod(fd, mode) != 0) { close(fd); unlink(tmpPath); return NO; }
 
-    NSData* data = [content dataUsingEncoding:NSUTF8StringEncoding];
-    const char* bytes = (const char*)[data bytes];
-    size_t left = [data length];
+    bytes = (const char*)[data bytes];
+    left = [data length];
     while (left > 0) {
         ssize_t n = write(fd, bytes, left);
         if (n <= 0) { close(fd); unlink(tmpPath); return NO; }
