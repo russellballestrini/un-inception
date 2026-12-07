@@ -1462,7 +1462,7 @@ image_set_visibility <- function(image_id, visibility, public_key = NULL, secret
 image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     api_request(paste0("/images/", image_id, "/grant"), creds$public_key, creds$secret_key,
-                method = "POST", data = list(trusted_api_key = trusted_api_key))
+                method = "POST", data = list(api_key = trusted_api_key))
     return(TRUE)
 }
 
@@ -1477,7 +1477,7 @@ image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, sec
 image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     api_request(paste0("/images/", image_id, "/revoke"), creds$public_key, creds$secret_key,
-                method = "POST", data = list(trusted_api_key = trusted_api_key))
+                method = "POST", data = list(api_key = trusted_api_key))
     return(TRUE)
 }
 

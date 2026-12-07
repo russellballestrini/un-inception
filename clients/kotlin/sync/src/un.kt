@@ -2429,12 +2429,12 @@ fun imageSetVisibility(imageId: String, visibility: String, publicKey: String? =
 
 fun imageGrantAccess(imageId: String, trustedApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/${pathSeg(imageId)}/grant", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/grant", "POST", mapOf("api_key" to trustedApiKey), pk, sk)
 }
 
 fun imageRevokeAccess(imageId: String, trustedApiKey: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/images/${pathSeg(imageId)}/revoke", "POST", mapOf("trusted_api_key" to trustedApiKey), pk, sk)
+    return apiRequest("/images/${pathSeg(imageId)}/revoke", "POST", mapOf("api_key" to trustedApiKey), pk, sk)
 }
 
 fun imageListTrusted(imageId: String, publicKey: String? = null, secretKey: String? = null): List<String> {

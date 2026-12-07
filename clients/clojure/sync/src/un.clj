@@ -519,6 +519,10 @@
   (let [challenge-id (extract-field "challenge_id" response-data)]
     (binding [*out* *err*]
       (println (str yellow "Confirmation required. Check your email for a one-time code." reset)))
+    (when (nil? (System/console))
+      (binding [*out* *err*]
+        (println (str red "Error: sudo OTP required but stdin is not a terminal; re-run interactively" reset)))
+      (System/exit 1))
     (print "Enter OTP: ")
     (flush)
     (let [otp (str/trim (or (read-line) ""))]
@@ -531,7 +535,10 @@
             sudo-headers ["-H" (str "X-Sudo-OTP: " otp)
                           "-H" (str "X-Sudo-Challenge: " (or challenge-id ""))]
             content-type-headers (if body ["-H" "Content-Type: application/json"] [])
-            body-args (if body ["-d" body] [])
+            ;; Body travels via a 0600 temp file, never on curl argv (ps / /proc).
+            tmp (when (seq body) (secure-temp-file "un_clj_sudo" ".json"))
+            _ (when tmp (spit tmp body))
+            body-args (if tmp ["--data-binary" (str "@" (.getPath ^java.io.File tmp))] [])
             method-args (cond
                           (= method "DELETE") ["-X" "DELETE"]
                           (= method "POST") ["-X" "POST"]
@@ -543,7 +550,8 @@
                          sudo-headers
                          content-type-headers
                          body-args)
-            {http-code :code resp-body :body retry-after :retry-after} (curl-run args)]
+            {http-code :code resp-body :body retry-after :retry-after}
+            (try (curl-run args) (finally (when tmp (.delete ^java.io.File tmp))))]
         (if (and (>= http-code 200) (< http-code 300))
           {:success true :response resp-body}
           (do
@@ -1330,13 +1338,13 @@
 ;; Image access management functions
 (defn image-grant-access [id trusted-key]
   (let [api-key (get-api-key)
-        json (str "{\"trusted_api_key\":\"" (escape-json trusted-key) "\"}")]
+        json (str "{\"api_key\":\"" (escape-json trusted-key) "\"}")]
     (curl-post api-key (str "/images/" id "/grant") json)
     (println (str green "Access granted to: " trusted-key reset))))
 
 (defn image-revoke-access [id trusted-key]
   (let [api-key (get-api-key)
-        json (str "{\"trusted_api_key\":\"" (escape-json trusted-key) "\"}")]
+        json (str "{\"api_key\":\"" (escape-json trusted-key) "\"}")]
     (curl-post api-key (str "/images/" id "/revoke") json)
     (println (str green "Access revoked from: " trusted-key reset))))
 

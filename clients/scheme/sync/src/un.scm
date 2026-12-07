@@ -1082,13 +1082,13 @@
 ;; Image access management functions
 (define (image-grant-access id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
+         (json (format #f "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format #f "/images/~a/grant" id) json)
     (format #t "~aAccess granted to: ~a~a\n" green trusted-key reset)))
 
 (define (image-revoke-access id trusted-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"trusted_api_key\":\"~a\"}" (escape-json trusted-key))))
+         (json (format #f "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format #f "/images/~a/revoke" id) json)
     (format #t "~aAccess revoked from: ~a~a\n" green trusted-key reset)))
 

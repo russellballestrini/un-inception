@@ -1664,7 +1664,7 @@ variable rot-len
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" BODY=$(jq -cn --arg k \"$TRUSTED_KEY\" '{trusted_api_key: $k}')" r@ write-line throw
+    s\" BODY=$(jq -cn --arg k \"$TRUSTED_KEY\" '{api_key: $k}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/grant:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -1689,7 +1689,7 @@ variable rot-len
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" BODY=$(jq -cn --arg k \"$TRUSTED_KEY\" '{trusted_api_key: $k}')" r@ write-line throw
+    s\" BODY=$(jq -cn --arg k \"$TRUSTED_KEY\" '{api_key: $k}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/revoke:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw

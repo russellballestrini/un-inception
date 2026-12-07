@@ -391,6 +391,11 @@ function Invoke-SudoChallenge {
     } catch {}
 
     Write-Host "`e[33mConfirmation required. Check your email for a one-time code.`e[0m" -ForegroundColor Yellow
+    # Never consume piped input as an OTP: require an interactive terminal.
+    if ([Console]::IsInputRedirected) {
+        [Console]::Error.WriteLine("Error: sudo OTP required but stdin is not a terminal; re-run interactively")
+        exit 1
+    }
     $otp = Read-Host "Enter OTP"
 
     if (-not $otp) {

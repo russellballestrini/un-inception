@@ -1621,7 +1621,7 @@ def imageSetVisibility(String imageId, String visibility, Map options = [:]) {
  */
 def imageGrantAccess(String imageId, String trustedApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/grant", 'POST', [trusted_api_key: trustedApiKey], publicKey, secretKey)
+    return apiRequest("/images/${imageId}/grant", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
 }
 
 /**
@@ -1629,7 +1629,7 @@ def imageGrantAccess(String imageId, String trustedApiKey, Map options = [:]) {
  */
 def imageRevokeAccess(String imageId, String trustedApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/revoke", 'POST', [trusted_api_key: trustedApiKey], publicKey, secretKey)
+    return apiRequest("/images/${imageId}/revoke", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
 }
 
 /**

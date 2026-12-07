@@ -364,6 +364,11 @@ function handle_sudo_challenge(endpoint::String, public_key::String, secret_key:
     challenge_id = get(parsed, "challenge_id", nothing)
 
     println(stderr, "$(YELLOW)Confirmation required. Check your email for a one-time code.$(RESET)")
+    # Never consume piped input as an OTP: require an interactive terminal.
+    if !(stdin isa Base.TTY)
+        println(stderr, "$(RED)Error: sudo OTP required but stdin is not a terminal; re-run interactively$(RESET)")
+        exit(1)
+    end
     print(stderr, "Enter OTP: ")
     otp = readline()
 
@@ -2949,7 +2954,7 @@ function image_grant_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/grant", pk, sk, method="POST", data=Dict("trusted_api_key" => trusted_api_key))
+    api_request("/images/$image_id/grant", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
     return true
 end
 
@@ -2967,7 +2972,7 @@ function image_revoke_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/revoke", pk, sk, method="POST", data=Dict("trusted_api_key" => trusted_api_key))
+    api_request("/images/$image_id/revoke", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
     return true
 end
 

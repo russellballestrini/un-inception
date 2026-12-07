@@ -975,7 +975,7 @@ image_grant_access() {
     _valid_id "$image_id" || return 1
     local trusted_key="$2"
     local body
-    body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
+    body=$(jq -n --arg k "$trusted_key" '{api_key: $k}') || return 1
     api_request "POST" "/images/$image_id/grant" "$body"
 }
 
@@ -984,7 +984,7 @@ image_revoke_access() {
     _valid_id "$image_id" || return 1
     local trusted_key="$2"
     local body
-    body=$(jq -n --arg k "$trusted_key" '{trusted_api_key: $k}') || return 1
+    body=$(jq -n --arg k "$trusted_key" '{api_key: $k}') || return 1
     api_request "POST" "/images/$image_id/revoke" "$body"
 }
 

@@ -617,6 +617,12 @@ namespace eval Un {
             }
 
             puts stderr "${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}"
+            # Never consume piped input as an OTP: require an interactive terminal.
+            if {[catch {fconfigure stdin -mode}]} {
+                puts stderr "${RED}Error: sudo OTP required but stdin is not a terminal; re-run interactively${RESET}"
+                set_error "sudo OTP required but stdin is not a terminal"
+                error "sudo OTP required but stdin is not a terminal"
+            }
             puts -nonewline stderr "Enter OTP: "
             flush stderr
 
@@ -1039,12 +1045,12 @@ namespace eval Un {
     }
 
     proc image_grant_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        set body [::json::write object trusted_api_key [::json::write string $trusted_key]]
+        set body [::json::write object api_key [::json::write string $trusted_key]]
         return [api_request_json "/images/$image_id/grant" "POST" $body $public_key $secret_key]
     }
 
     proc image_revoke_access {image_id trusted_key {public_key ""} {secret_key ""}} {
-        set body [::json::write object trusted_api_key [::json::write string $trusted_key]]
+        set body [::json::write object api_key [::json::write string $trusted_key]]
         return [api_request_json "/images/$image_id/revoke" "POST" $body $public_key $secret_key]
     }
 
