@@ -2297,7 +2297,16 @@ function logsQuery(params) {
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
-/** Signed GET to the portal; resolves to the fetch Response (caller checks status). */
+const STREAM_CONNECT_TIMEOUT_MS = 30000;
+const STREAM_IDLE_TIMEOUT_MS = 120000;
+
+/**
+ * Signed GET to the portal; resolves to the fetch Response (caller checks status).
+ *
+ * In stream mode our request is aborted when response headers take longer than
+ * 30s, or when our body goes quiet for 120s (sseEntries re-arms our idle timer
+ * on every chunk) so a half-open connection reconnects instead of hanging.
+ */
 async function portalLogsGet(urlPath, query, publicKey, secretKey, stream = false) {
   const timestamp = Math.floor(Date.now() / 1000);
   const headers = {
@@ -2308,8 +2317,34 @@ async function portalLogsGet(urlPath, query, publicKey, secretKey, stream = fals
   };
   if (stream) headers['Accept'] = 'text/event-stream';
   const options = { method: 'GET', headers, redirect: 'manual' };
-  if (!stream) options.signal = AbortSignal.timeout(120000);
-  return fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
+  if (!stream) {
+    options.signal = AbortSignal.timeout(120000);
+    return fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
+  }
+  const controller = new AbortController();
+  options.signal = controller.signal;
+  let timer = null;
+  const arm = (ms, why) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error(why)), ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  };
+  const clear = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+  arm(STREAM_CONNECT_TIMEOUT_MS, 'stream connect timeout');
+  let response;
+  try {
+    response = await fetch(`${PORTAL_BASE}${urlPath}${query}`, options);
+  } catch (e) {
+    clear();
+    throw e;
+  }
+  arm(STREAM_IDLE_TIMEOUT_MS, 'stream idle timeout');
+  response.unTouchIdle = () => arm(STREAM_IDLE_TIMEOUT_MS, 'stream idle timeout');
+  response.unClearIdle = clear;
+  return response;
 }
 
 /**
@@ -2341,23 +2376,28 @@ async function logsFetch(source = 'all', lines = 100, since = '5m', grep = null,
 async function* sseEntries(response) {
   const decoder = new TextDecoder();
   let buf = '';
-  for await (const chunk of response.body) {
-    buf += decoder.decode(chunk, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).replace(/\r$/, '');
-      buf = buf.slice(idx + 1);
-      if (!line.startsWith('data: ')) continue;
-      const data = line.substring(6);
-      if (data === ':keepalive') continue;
-      let entry;
-      try { entry = JSON.parse(data); } catch (e) { yield { source: null, line: data }; continue; }
-      if (entry && typeof entry === 'object') {
-        if ('line' in entry) yield { source: entry.source ?? null, line: entry.line };
-      } else {
-        yield { source: null, line: data };
+  try {
+    for await (const chunk of response.body) {
+      if (typeof response.unTouchIdle === 'function') response.unTouchIdle();
+      buf += decoder.decode(chunk, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line.startsWith('data: ')) continue;
+        const data = line.substring(6);
+        if (data === ':keepalive') continue;
+        let entry;
+        try { entry = JSON.parse(data); } catch (e) { yield { source: null, line: data }; continue; }
+        if (entry && typeof entry === 'object') {
+          if ('line' in entry) yield { source: entry.source ?? null, line: entry.line };
+        } else {
+          yield { source: null, line: data };
+        }
       }
     }
+  } finally {
+    if (typeof response.unClearIdle === 'function') response.unClearIdle();
   }
 }
 
@@ -4054,13 +4094,18 @@ Options:
 
 Requires a partner API key with log access enabled.`;
 
+/** Cursor file path, or null when HOME is unset/empty (never write into CWD). */
 function logCursorPath() {
-  return path.join(process.env.HOME || '', '.unsandbox', 'paas_log_cursor');
+  const home = process.env.HOME;
+  if (!home) return null;
+  return path.join(home, '.unsandbox', 'paas_log_cursor');
 }
 
 function readLogCursor() {
+  const cursorPath = logCursorPath();
+  if (!cursorPath) return null;
   try {
-    const ts = parseInt(fs.readFileSync(logCursorPath(), 'utf8').trim(), 10);
+    const ts = parseInt(fs.readFileSync(cursorPath, 'utf8').trim(), 10);
     if (!(ts > 0)) return null;
     return `${Math.max(5, Math.floor(Date.now() / 1000) - ts)}s`;
   } catch (e) {
@@ -4069,9 +4114,11 @@ function readLogCursor() {
 }
 
 function writeLogCursor() {
+  const cursorPath = logCursorPath();
+  if (!cursorPath) return;
   try {
-    fs.mkdirSync(path.dirname(logCursorPath()), { recursive: true, mode: 0o700 });
-    writePrivateAtomic(logCursorPath(), `${Math.floor(Date.now() / 1000)}\n`);
+    fs.mkdirSync(path.dirname(cursorPath), { recursive: true, mode: 0o700 });
+    writePrivateAtomic(cursorPath, `${Math.floor(Date.now() / 1000)}\n`);
   } catch (e) { /* best effort */ }
 }
 
@@ -4118,12 +4165,19 @@ async function paasCommand(argv) {
     console.error(`Error: ${e.message}`);
     return 1;
   }
+  let urlPath;
+  try {
+    urlPath = logsPath(source, follow);
+  } catch (e) {
+    console.error(`Error: ${e.message}`);
+    return 1;
+  }
   if (since === null) since = readLogCursor() || '5m';
   if (follow) return paasLogsFollow(source, grep, level, publicKey, secretKey);
 
   let response;
   try {
-    response = await portalLogsGet(logsPath(source), logsQuery({ lines, since, grep, level }), publicKey, secretKey);
+    response = await portalLogsGet(urlPath, logsQuery({ lines, since, grep, level }), publicKey, secretKey);
   } catch (e) {
     console.error(`Error: Network error fetching logs: ${e.cause ? e.cause.message : e.message}`);
     return 1;
@@ -4158,9 +4212,15 @@ async function paasCommand(argv) {
 }
 
 async function paasLogsFollow(source, grep, level, publicKey, secretKey) {
+  let urlPath;
+  try {
+    urlPath = logsPath(source, true);
+  } catch (e) {
+    console.error(`Error: ${e.message}`);
+    return 1;
+  }
   console.error(`Streaming ${source} logs... (Ctrl+C to stop)`);
   process.on('SIGINT', () => process.exit(0));
-  const urlPath = logsPath(source, true);
   let delay = 2, lastRecv = 0, reconnect = false;
   for (;;) {
     let since = null;
