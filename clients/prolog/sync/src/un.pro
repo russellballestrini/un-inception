@@ -293,7 +293,7 @@ hmac_prelude(Prelude) :-
     '  for ((i=0;i<64;i+=2)); do x="$x\\\\x${ih:i:2}"; done',
     '  { printf "$op"; printf "$x"; } | $S | cut -c1-64; }',
     'trap \'exit 1\' USR1',
-    'curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl -D "$h" "$@" >"$b"; rc=$?;',
+    'curl() { local h b f a p= rc st ra msg url; h=$(mktemp) || return 1; b=$(mktemp) || { rm -f "$h"; return 1; }; command curl --max-time "${UN_CURL_TIMEOUT:-120}" -D "$h" "$@" >"$b"; rc=$?;',
     '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); if [ "$st" != 402 ] && [ "$st" != 429 ]; then cat "$b"; rm -f "$h" "$b"; return $rc; fi; f=$b;',
     '  for a in "$@"; do [ "$p" = -o ] && f=$a; p=$a; done; msg=$(jq -r \'.message // .error // empty\' "$f" 2>/dev/null);',
     '  url=$(jq -r \'.buy_credit_url // (.fund | objects | .card_url) // .topup_url // empty\' "$f" 2>/dev/null);',
@@ -389,7 +389,7 @@ execute_source(Language, Filename) :-
 
     % Build and execute curl command with HMAC
     format(atom(Cmd),
-        'BODY=$(jq -Rs \'{language: "~w", code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\' < "~w"); TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/execute -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" -o /tmp/unsandbox_resp.json; RESP=$(cat /tmp/unsandbox_resp.json); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f /tmp/unsandbox_resp.json; exit 1; fi; jq -r ".stdout // empty" /tmp/unsandbox_resp.json | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" /tmp/unsandbox_resp.json | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2; rm -f /tmp/unsandbox_resp.json',
+        'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT; BODY=$(jq -Rs \'{language: "~w", code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\' < "~w"); TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST $UN_API/execute -H "Content-Type: application/json" -H "Authorization: Bearer ~w" -H "X-Timestamp: $TIMESTAMP" -H "X-Signature: $SIGNATURE" -d "$BODY" -o "$RF"; RESP=$(cat "$RF"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi; jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2; rm -f "$RF"',
         [Language, Filename, PublicKey]),
     signed_shell(SecretKey, Cmd, 0).
 

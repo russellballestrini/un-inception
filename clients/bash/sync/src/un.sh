@@ -250,6 +250,11 @@ http_error_detail() {
     return 0
 }
 
+# Last Retry-After value from a curl -D header dump (empty if none).
+_retry_after_from() {
+    grep -i '^retry-after:' "$1" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r' || true
+}
+
 api_request() {
     local method="$1"
     local endpoint="$2"
@@ -271,7 +276,7 @@ api_request() {
         signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
     fi
 
-    local curl_args=(-s -X "$method" "$API_BASE$endpoint"
+    local curl_args=(-s --max-time "${UN_CURL_TIMEOUT:-120}" -X "$method" "$API_BASE$endpoint"
         -H "Authorization: Bearer $pk"
         -H "Content-Type: $content_type")
 
@@ -298,7 +303,7 @@ api_request() {
     local http_code="${result##*$'\n'}"
     local response_body="${result%$'\n'*}"
     local retry_hdr
-    retry_hdr=$(grep -i '^retry-after:' "$hdr_file" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d ' \r' || true)
+    retry_hdr=$(_retry_after_from "$hdr_file")
     rm -f "$hdr_file"
 
     if http_error_detail "$http_code" "$response_body" "$retry_hdr"; then
@@ -328,12 +333,18 @@ api_request_with_sudo() {
         signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
     fi
 
-    local result
-    result=$(curl -s -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+    # Capture headers so 402 / 429 report Retry-After
+    local result hdr_file retry_hdr rc=0
+    hdr_file=$(mktemp) || return 1
+    result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
         -H "Authorization: Bearer $pk" \
         -H "Content-Type: application/json" \
         ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
-        ${body_str:+-d "$body_str"})
+        ${body_str:+-d "$body_str"}) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$hdr_file"
+        return "$rc"
+    fi
 
     local http_code
     http_code=$(echo "$result" | tail -1)
@@ -350,6 +361,7 @@ api_request_with_sudo() {
         read -r otp
 
         if [ -z "$otp" ]; then
+            rm -f "$hdr_file"
             set_error "Operation cancelled"
             return 1
         fi
@@ -360,20 +372,27 @@ api_request_with_sudo() {
             signature=$(hmac_sign "$sk" "$timestamp:$method:${endpoint%%\?*}:$body_str")  # server verifies HMAC over path without query
         fi
 
-        result=$(curl -s -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
+        result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -D "$hdr_file" -w '\n%{http_code}' -X "$method" "$API_BASE$endpoint" \
             -H "Authorization: Bearer $pk" \
             -H "Content-Type: application/json" \
             ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"} \
             -H "X-Sudo-OTP: $otp" \
             ${challenge_id:+-H "X-Sudo-Challenge: $challenge_id"} \
-            ${body_str:+-d "$body_str"})
+            ${body_str:+-d "$body_str"}) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            rm -f "$hdr_file"
+            return "$rc"
+        fi
 
         http_code=$(echo "$result" | tail -1)
         response_body=$(echo "$result" | sed '$d')
     fi
 
+    retry_hdr=$(_retry_after_from "$hdr_file")
+    rm -f "$hdr_file"
+
     if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-        http_error_detail "$http_code" "$response_body" || true
+        http_error_detail "$http_code" "$response_body" "$retry_hdr" || true
         set_error "API error ($http_code)"
         return 1
     fi
@@ -931,7 +950,7 @@ logs_fetch() {
     _logs_q query lines "$lines"; _logs_q query since "$since"
     _logs_q query grep "$grep_pattern"; _logs_q query level "$level"
     tmp=$(umask 077; mktemp -d) || return 1
-    _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr" || { rm -rf "$tmp"; return 1; }
+    _portal_get "$path" "$query" "$tmp/body" "$tmp/hdr" --max-time "${UN_CURL_TIMEOUT:-120}" || { rm -rf "$tmp"; return 1; }
     code=$(_http_status "$tmp/hdr")
     if [ "$code" != 200 ]; then
         set_error "HTTP $code $(jq -r '.error // empty' "$tmp/body" 2>/dev/null)"
@@ -1181,7 +1200,7 @@ validate_keys() {
         signature=$(hmac_sign "$sk" "$timestamp:POST:/keys/validate:")
     fi
 
-    curl -s "$@" -X POST "$API_BASE/keys/validate" \
+    curl -s --max-time "${UN_CURL_TIMEOUT:-120}" "$@" -X POST "$API_BASE/keys/validate" \
         -H "Authorization: Bearer $pk" \
         -H "Content-Type: application/json" \
         ${signature:+-H "X-Timestamp: $timestamp" -H "X-Signature: $signature"}
@@ -1189,7 +1208,7 @@ validate_keys() {
 
 health_check() {
     local result
-    result=$(curl -s -o /dev/null -w '%{http_code}' "$API_BASE/health")
+    result=$(curl -s --max-time "${UN_CURL_TIMEOUT:-120}" -o /dev/null -w '%{http_code}' "$API_BASE/health")
     [ "$result" = "200" ]
 }
 
@@ -1306,16 +1325,20 @@ rewrite_accounts_csv() {
 }
 
 # un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
+# Usage: rotate_secret_request PK SK [OTP CHALLENGE [HEADER_FILE]]
 rotate_secret_request() {
-    local pk="$1" sk="$2" otp="${3:-}" challenge="${4:-}"
+    local pk="$1" sk="$2" otp="${3:-}" challenge="${4:-}" hdr_out="${5:-}"
     local endpoint="/keys/self/rotate-secret" body='{}'
     local timestamp signature
     timestamp=$(date +%s)
     signature=$(hmac_sign "$sk" "$timestamp:POST:$endpoint:$body")
-    local curl_args=(-s -w '\n%{http_code}' -X POST "$API_BASE$endpoint"
+    local curl_args=(-s --max-time "${UN_CURL_TIMEOUT:-120}" -w '\n%{http_code}' -X POST "$API_BASE$endpoint"
         -H "Authorization: Bearer $pk"
         -H "Content-Type: application/json"
         -H "X-Timestamp: $timestamp" -H "X-Signature: $signature")
+    if [ -n "$hdr_out" ]; then
+        curl_args+=(-D "$hdr_out")
+    fi
     if [ -n "$otp" ]; then
         curl_args+=(-H "X-Sudo-OTP: $otp" -H "X-Sudo-Challenge: $challenge")
     fi
@@ -1334,7 +1357,9 @@ cmd_key_rotate() {
     local dir="$HOME/.unsandbox"
     local challenge_file
     challenge_file="$dir/rotate-$(printf '%s' "$pk" | openssl dgst -sha256 2>/dev/null | sed 's/^.* //' | cut -c1-16).challenge"
-    local result http_code response_body challenge
+    local result http_code response_body challenge hdr_file retry_hdr
+    hdr_file=$(mktemp) || exit 1
+    trap "rm -f '$hdr_file'" EXIT
 
     if [ -n "$otp" ]; then
         if [ ! -f "$challenge_file" ]; then
@@ -1342,10 +1367,10 @@ cmd_key_rotate() {
             exit 2
         fi
         challenge=$(tr -d ' \t\r\n' < "$challenge_file")
-        result=$(rotate_secret_request "$pk" "$sk" "$otp" "$challenge")
+        result=$(rotate_secret_request "$pk" "$sk" "$otp" "$challenge" "$hdr_file")
         rm -f "$challenge_file"
     else
-        result=$(rotate_secret_request "$pk" "$sk")
+        result=$(rotate_secret_request "$pk" "$sk" "" "" "$hdr_file")
         http_code=$(echo "$result" | tail -1)
         if [ "$http_code" = "428" ]; then
             challenge=$(echo "$result" | sed '$d' | jq -r '.challenge_id // empty' 2>/dev/null || true)
@@ -1359,7 +1384,7 @@ cmd_key_rotate() {
                     echo -e "${RED}Error: cancelled${RESET}" >&2
                     exit 1
                 fi
-                result=$(rotate_secret_request "$pk" "$sk" "$otp" "$challenge")
+                result=$(rotate_secret_request "$pk" "$sk" "$otp" "$challenge" "$hdr_file")
             else
                 (umask 077 && mkdir -p "$dir")
                 chmod 700 "$dir"
@@ -1382,6 +1407,10 @@ cmd_key_rotate() {
             echo -e "${RED}Error: authentication failed${RESET}" >&2
             exit 3
         fi
+        retry_hdr=$(_retry_after_from "$hdr_file")
+        case "$http_code" in
+            402|429) http_error_detail "$http_code" "$response_body" "$retry_hdr" && exit 4 ;;
+        esac
         local msg
         msg=$(echo "$response_body" | jq -r '.message // .error // empty' 2>/dev/null || true)
         echo -e "${RED}Error: ${msg:-HTTP $http_code}${RESET}" >&2
@@ -1432,8 +1461,10 @@ cmd_key() {
         return
     fi
 
-    local raw code result
-    raw=$(validate_keys -w '\n%{http_code}') || { echo -e "${RED}Error: request to $API_BASE/keys/validate failed${RESET}" >&2; exit 1; }
+    local raw code result hdr_file
+    hdr_file=$(mktemp) || exit 1
+    trap "rm -f '$hdr_file'" EXIT
+    raw=$(validate_keys -D "$hdr_file" -w '\n%{http_code}') || { echo -e "${RED}Error: request to $API_BASE/keys/validate failed${RESET}" >&2; exit 1; }
     code="${raw##*$'\n'}"
     result="${raw%$'\n'*}"
 
@@ -1450,7 +1481,7 @@ cmd_key() {
                 *) state=invalid ;;
             esac ;;
         *)
-            http_error_detail "$code" "$result" && exit 4
+            http_error_detail "$code" "$result" "$(_retry_after_from "$hdr_file")" && exit 4
             echo -e "${RED}Error: HTTP $code $(echo "$result" | jq -r '.error // .message // empty' 2>/dev/null)${RESET}" >&2
             exit 4 ;;
     esac
