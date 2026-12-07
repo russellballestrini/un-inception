@@ -617,7 +617,7 @@ function Un.describe_http_error(status, response_text, resp_headers)
     if url == "" then url = str(data.topup_url) end
     if url ~= "" then
         lines[#lines + 1] = "  Buy credit: " .. url
-        lines[#lines + 1] = "Hint: add credit with 'un key --buy 20 --coin CARD' or open " .. url
+        lines[#lines + 1] = "Hint: add credit with 'un key --buy-credit' or open " .. url
     end
     return table.concat(lines, "\n")
 end

@@ -2072,7 +2072,7 @@ Requires a partner API key with log access enabled.";
         {
             Console.Error.WriteLine($"{RED}Error: {err.Message}{RESET}");
             if (err.UpgradeUrl == null)
-                Console.Error.WriteLine($"Payment required: Visit {Unsandbox.PortalBase}/buy-credit (or: un key --buy 20 --coin CARD)");
+                Console.Error.WriteLine($"Payment required: Visit {Unsandbox.PortalBase}/buy-credit (or: un key --buy-credit)");
         }
         else if (status == 403)
         {
@@ -3673,7 +3673,7 @@ public class UnsandboxApiException : Exception
         if (status == 402 || status == 403 || status == 429)
         {
             string url = ExtractUpgradeUrl(json);
-            if (url != null) sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy 20 --coin CARD)");
+            if (url != null) sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
         }
         if (status == 429)
         {

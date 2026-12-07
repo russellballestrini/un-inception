@@ -222,7 +222,7 @@ void CmdKey(Args args)
     if (args.KeyBuyCredit)
     {
         // key --buy-credit: open our portal's buy credit page
-        var url = $"{PORTAL_BASE}/buy-credit?key={publicKey}";
+        var url = BuyCreditUrl(publicKey);
         Console.WriteLine("Opening buy credit page in browser...");
         Console.WriteLine($"If browser doesn't open, visit: {url}");
         try { OpenBrowser(url); } catch (Exception) { }
@@ -265,7 +265,7 @@ void CmdKey(Args args)
     {
         Console.WriteLine($"{RED}Expired{RESET}");
         Console.WriteLine($"Public Key: {publicKey}");
-        Console.WriteLine($"{YELLOW}To buy credit: Visit {PORTAL_BASE}/buy-credit?key={publicKey}{RESET}");
+        Console.WriteLine($"{YELLOW}To buy credit: Visit {BuyCreditUrl(publicKey)}{RESET}");
         Environment.Exit(3);
     }
     else if (state == "suspended")
@@ -570,16 +570,43 @@ void CmdKeyRotate(Args args)
     }
 }
 
+// {PORTAL_BASE}/buy-credit?key={percent-encoded public key}, or
+// {PORTAL_BASE}/buy-credit when no key is known.
+string BuyCreditUrl(string? publicKey) =>
+    string.IsNullOrEmpty(publicKey)
+        ? $"{PORTAL_BASE}/buy-credit"
+        : $"{PORTAL_BASE}/buy-credit?key={Uri.EscapeDataString(publicKey)}";
+
+// Only absolute http(s) URLs with a host and no control or whitespace
+// characters are handed to a browser launcher (a shell or ShellExecute would
+// otherwise run files, file:// or custom protocol handlers, and spaces could
+// split arguments).
+bool IsSafeBrowserUrl(string url)
+{
+    if (string.IsNullOrEmpty(url)) return false;
+    foreach (var ch in url)
+        if (char.IsControl(ch) || char.IsWhiteSpace(ch)) return false;
+    return Uri.TryCreate(url, UriKind.Absolute, out var u)
+        && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps)
+        && !string.IsNullOrEmpty(u.Host);
+}
+
 void OpenBrowser(string url)
 {
+    if (!IsSafeBrowserUrl(url))
+    {
+        Console.Error.WriteLine($"{RED}Error: refusing to open unsafe URL in browser{RESET}");
+        return;
+    }
     try
     {
+        // argv-only launches: no shell ever sees the URL
         if (OperatingSystem.IsWindows())
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
-        else if (OperatingSystem.IsLinux())
-            System.Diagnostics.Process.Start("xdg-open", url);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("rundll32") { ArgumentList = { "url.dll,FileProtocolHandler", url }, UseShellExecute = false });
+        else if (OperatingSystem.IsLinux() || OperatingSystem.IsFreeBSD())
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("xdg-open") { ArgumentList = { url }, UseShellExecute = false });
         else if (OperatingSystem.IsMacOS())
-            System.Diagnostics.Process.Start("open", url);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("open") { ArgumentList = { url }, UseShellExecute = false });
     }
     catch (Exception ex) { Console.Error.WriteLine($"{RED}Failed to open browser: {ex.Message}{RESET}"); }
 }
@@ -2871,7 +2898,7 @@ public class UnsandboxApiException : Exception
         });
         if (msg != null) sb.Append(": ").Append(msg);
         if (status is (402 or 403 or 429) && ExtractUpgradeUrl(json) is { } url)
-            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy 20 --coin CARD)");
+            sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
         if (status == 429 && ExtractRetryAfter(retryAfterHeader, json) is var retry and >= 0)
             sb.Append($"\nRetry after {retry}s");
         return sb.ToString();

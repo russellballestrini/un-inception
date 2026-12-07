@@ -538,7 +538,7 @@ namespace eval Un {
         if {($url eq "" || $url eq "null") && [dict exists $data topup_url]} { set url [dict get $data topup_url] }
         if {$url ne "" && $url ne "null"} {
             lappend lines "  Buy credit: $url"
-            lappend lines "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url"
+            lappend lines "Hint: add credit with 'un key --buy-credit' or open $url"
         }
         return [join $lines "\n"]
     }

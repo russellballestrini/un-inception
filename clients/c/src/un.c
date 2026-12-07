@@ -1383,13 +1383,27 @@ static int write_artifact_file_safe(const char *artifact_dir, const char *fname,
     return 0;
 }
 
+// True only for an absolute http:// or https:// URL with a non-empty host
+// (not starting with '-') and no control, whitespace or DEL bytes: safe to
+// hand to a browser opener as a single argv element.
+static int is_safe_browser_url(const char *url) {
+    if (!url || !*url) return 0;
+    const char *rest;
+    if (strncasecmp(url, "https://", 8) == 0) rest = url + 8;
+    else if (strncasecmp(url, "http://", 7) == 0) rest = url + 7;
+    else return 0;
+    if (*rest == '\0' || *rest == '/' || *rest == '?' || *rest == '#' || *rest == '-') return 0;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F) return 0;
+    }
+    return 1;
+}
+
 // Validate portal base URL scheme and build percent-encoded buy-credit URL.
 // Returns heap-allocated URL string (caller must free), or NULL on invalid input.
 char* build_key_buy_credit_url(const char *portal_url, const char *public_key) {
     if (!portal_url || !public_key || !public_key[0]) return NULL;
-    if (strncmp(portal_url, "https://", 8) != 0 && strncmp(portal_url, "http://", 7) != 0) {
-        return NULL;
-    }
+    if (!is_safe_browser_url(portal_url)) return NULL;
     for (const unsigned char *p = (const unsigned char *)portal_url; *p; p++) {
         if (*p <= 0x20 || *p == 0x7F || *p == '\'' || *p == '"' || *p == '<' || *p == '>') {
             return NULL;
@@ -1454,7 +1468,8 @@ static int exec_browser_cmd(const char *prog, const char *url) {
 
 __attribute__((unused))
 static void launch_browser_url(const char *url) {
-    if (!url) return;
+    // argv-only launch (fork + execvp, never system() / a shell / cmd start)
+    if (!is_safe_browser_url(url)) return;
 #ifdef __APPLE__
     (void)exec_browser_cmd("open", url);
 #elif defined(__linux__)

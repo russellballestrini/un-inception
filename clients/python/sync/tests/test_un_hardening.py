@@ -194,12 +194,40 @@ class TestAccountEnvAndUrlEncoding:
             un._resolve_credentials()
 
     def test_buy_credit_url_encodes_public_key(self, monkeypatch, capsys):
-        opened = []
-        monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url))
+        launched = []
+        monkeypatch.setattr("subprocess.Popen", lambda argv, **kw: launched.append((argv, kw)))
         un._handle_key_buy_credit("pk+with&special=chars#1", "sk")
         expected = f"{un.PORTAL_BASE}/buy-credit?key=pk%2Bwith%26special%3Dchars%231"
-        assert opened == [expected]
+        assert len(launched) == 1
+        argv, kw = launched[0]
+        # argv-only launch: URL is one argv element, never a shell
+        assert argv[-1] == expected
+        assert argv[0] in ("xdg-open", "open", "rundll32")
+        assert kw.get("shell") is False
         assert expected in capsys.readouterr().out
+
+    @pytest.mark.parametrize("url,ok", [
+        ("https://unsandbox.com/buy-credit?key=unsb-pk-x", True),
+        ("http://localhost:8080/buy-credit", True),
+        ("javascript:alert(1)", False),
+        ("file:///etc/passwd", False),
+        ("https://", False),
+        ("https://x.com/a b", False),
+        ("https://x.com/a\nb", False),
+        ("https://x.com/\x7f", False),
+        ("", False),
+    ])
+    def test_is_safe_browser_url(self, url, ok):
+        assert un._is_safe_browser_url(url) is ok
+
+    def test_buy_credit_refuses_unsafe_url(self, monkeypatch):
+        launched = []
+        monkeypatch.setattr("subprocess.Popen", lambda argv, **kw: launched.append(argv))
+        monkeypatch.setattr(un, "buy_credit_url", lambda *a, **k: "file:///etc/passwd")
+        with pytest.raises(SystemExit) as exc:
+            un._handle_key_buy_credit("pk", "sk")
+        assert exc.value.code == 2
+        assert launched == []
 
     def test_expired_key_command_encodes_public_key_in_url(self, monkeypatch, capsys):
         resp = Mock(status_code=401)

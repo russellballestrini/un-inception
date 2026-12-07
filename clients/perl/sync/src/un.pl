@@ -215,7 +215,7 @@ sub describe_http_error {
     $url = $data->{topup_url} if !defined $url || $url eq '';
     if (defined $url && !ref($url) && $url ne '') {
         push @lines, "  Buy credit: $url";
-        push @lines, "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url";
+        push @lines, "Hint: add credit with 'un key --buy-credit' or open $url";
     }
     return join("\n", @lines);
 }

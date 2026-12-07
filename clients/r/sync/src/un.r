@@ -132,7 +132,7 @@ format_http_error <- function(status, response_text, response = NULL) {
     if (url == "") url <- str_of(data$topup_url)
     if (url != "") {
         lines <- c(lines, paste0("  Buy credit: ", url),
-                   paste0("Hint: add credit with 'un key --buy 20 --coin CARD' or open ", url))
+                   paste0("Hint: add credit with 'un key --buy-credit' or open ", url))
     }
     lines
 }

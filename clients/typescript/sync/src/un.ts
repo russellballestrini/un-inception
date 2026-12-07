@@ -260,7 +260,7 @@ function printHttpError(status: number | undefined, body: string, retryAfterHead
   if (!url) url = str(data.topup_url);
   if (url) {
     console.error(`  Buy credit: ${url}`);
-    console.error(`Hint: add credit with 'un key --buy 20 --coin CARD' or open ${url}`);
+    console.error(`Hint: add credit with 'un key --buy-credit' or open ${url}`);
   }
   return true;
 }

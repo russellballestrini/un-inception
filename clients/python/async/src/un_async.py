@@ -4451,17 +4451,55 @@ def _key_billing(result: dict) -> str:
     return "N/A"
 
 
+def _is_safe_browser_url(url: str) -> bool:
+    """True only for an absolute http(s) URL with a host and no control or
+    whitespace characters (safe to hand to a browser opener as one argv item)."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(host)
+
+
 def _handle_key_buy_credit(public_key: str, secret_key: str):
-    """un key --buy-credit: open our portal's buy credit page."""
+    """un key --buy-credit: open our portal's buy credit page.
+
+    Launches our opener with an argv list (never a shell, never
+    os.startfile / ShellExecute / `cmd /c start`): rundll32 on Windows,
+    open on macOS, xdg-open elsewhere."""
     public_key, _ = _resolve_credentials(public_key, secret_key)
-    url = buy_credit_url(public_key, PORTAL_BASE)
+    try:
+        url = buy_credit_url(public_key, PORTAL_BASE)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if not _is_safe_browser_url(url):
+        print(f"Error: refusing to open unsafe buy credit URL: {url!r}", file=sys.stderr)
+        sys.exit(2)
     print("Opening buy credit page in browser...")
     print(f"If browser doesn't open, visit: {url}")
+    if sys.platform == "darwin":
+        argv = ["open", url]
+    elif sys.platform.startswith("win") or sys.platform == "cygwin":
+        argv = ["rundll32", "url.dll,FileProtocolHandler", url]
+    else:
+        argv = ["xdg-open", url]
     try:
-        import webbrowser
-        webbrowser.open(url)
+        import subprocess
+        subprocess.Popen(
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except Exception:
-        pass
+        pass  # launch failure is not fatal; URL already printed
 
 
 async def _handle_key_command(public_key: str, secret_key: str):

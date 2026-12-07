@@ -3881,21 +3881,44 @@ module Un
       end
     end
 
+    # True only for an absolute http(s) URL with a host and no control or
+    # whitespace characters (safe to hand to a browser opener as one argv item)
+    def safe_browser_url?(url)
+      str = url.to_s
+      return false if str.empty? || str =~ /[[:cntrl:][:space:]\x7f]/
+
+      uri = URI.parse(str)
+      %w[http https].include?(uri.scheme.to_s.downcase) && !uri.host.to_s.empty?
+    rescue URI::InvalidURIError, ArgumentError
+      false
+    end
+
     # key --buy-credit: open our portal's buy credit page
     def cli_key_buy_credit(options)
       pk, = resolve_credentials(options[:public_key], options[:secret_key])
-      url = buy_credit_url(pk, PORTAL_BASE)
+      url = begin
+        buy_credit_url(pk, PORTAL_BASE)
+      rescue ArgumentError => e
+        $stderr.puts "Error: #{e.message}"
+        exit(EXIT_INVALID_ARGS)
+      end
+      unless safe_browser_url?(url)
+        $stderr.puts "Error: refusing to open unsafe buy credit URL: #{url.inspect}"
+        exit(EXIT_INVALID_ARGS)
+      end
+
       puts 'Opening buy credit page in browser...'
       puts "If browser doesn't open, visit: #{url}"
-      opener = if RUBY_PLATFORM =~ /darwin/ then 'open'
-               elsif RUBY_PLATFORM =~ /mswin|mingw|cygwin/ then 'start'
-               else 'xdg-open'
-               end
+      # argv-form only: never a shell string, backticks, or `cmd /c start`
+      argv = if RUBY_PLATFORM =~ /darwin/ then ['open', url]
+             elsif RUBY_PLATFORM =~ /mswin|mingw|cygwin/ then ['rundll32', 'url.dll,FileProtocolHandler', url]
+             else ['xdg-open', url]
+             end
       begin
-        pid = Process.spawn(opener, url, out: File::NULL, err: File::NULL)
+        pid = Process.spawn(*argv, in: File::NULL, out: File::NULL, err: File::NULL)
         Process.detach(pid)
       rescue StandardError
-        nil
+        nil # launch failure is not fatal; URL already printed
       end
       exit(EXIT_SUCCESS)
     end

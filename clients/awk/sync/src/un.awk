@@ -206,7 +206,7 @@ function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
     if (url == "") url = json_str_field(body, "topup_url")
     if (url != "") {
         print "  Buy credit: " url > "/dev/stderr"
-        print "Hint: add credit with 'un key --buy 20 --coin CARD' or open " url > "/dev/stderr"
+        print "Hint: add credit with 'un key --buy-credit' or open " url > "/dev/stderr"
     }
 }
 

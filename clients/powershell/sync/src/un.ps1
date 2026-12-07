@@ -247,7 +247,7 @@ function Write-HttpErrorDetail {
     }
     if ($url) {
         [Console]::Error.WriteLine("  Buy credit: $url")
-        [Console]::Error.WriteLine("Hint: add credit with 'un key --buy 20 --coin CARD' or open $url")
+        [Console]::Error.WriteLine("Hint: add credit with 'un key --buy-credit' or open $url")
     }
     return $true
 }

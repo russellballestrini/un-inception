@@ -539,7 +539,7 @@ let printCreditOrRateError (status: int) (body: string) (retryAfterHeader: strin
         match buyUrl with
         | Some u ->
             eprintfn "  Buy credit: %s" u
-            eprintfn "Hint: add credit with 'un key --buy 20 --coin CARD' or open %s" u
+            eprintfn "Hint: add credit with 'un key --buy-credit' or open %s" u
         | None -> ()
         true
     else
@@ -1448,7 +1448,7 @@ let paasHttpError (status: int) (body: string) (retryAfter: string) =
         let hasUrl =
             (jsonTopText body "buy_credit_url").IsSome || (jsonTopRaw body "fund").IsSome || (jsonTopText body "topup_url").IsSome
         if status <> 429 && not hasUrl then
-            eprintfn "  Payment required: Visit %s/buy-credit (or: un key --buy 20 --coin CARD)" logsPortalBase
+            eprintfn "  Payment required: Visit %s/buy-credit (or: un key --buy-credit)" logsPortalBase
     elif status = 403 then
         eprintfn "Error: HTTP 403 — forbidden (log access not enabled for this key)"
     else

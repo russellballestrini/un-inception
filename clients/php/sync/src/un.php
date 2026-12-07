@@ -4257,20 +4257,36 @@ HELP;
     }
 
     /**
+     * True only for an absolute http:// or https:// URL with a host and no
+     * control or whitespace characters (safe to hand to a browser launcher).
+     */
+    private static function isSafeBrowserUrl(string $url): bool {
+        if ($url === '' || preg_match('/[\s\x00-\x1f\x7f]/', $url) === 1) {
+            return false;
+        }
+        $parts = parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return false;
+        }
+        $scheme = strtolower($parts['scheme']);
+        return ($scheme === 'http' || $scheme === 'https') && $parts['host'] !== '';
+    }
+
+    /**
      * Handle key --buy-credit: open our portal's buy credit page.
      */
     private function cliHandleKeyBuyCredit(): void {
         [$pk, $sk] = $this->resolveCredentials(null, null);
         $url = self::buyCreditUrl($pk, self::portalBase());
-        echo "Opening buy credit page in browser...\n";
-        echo "If browser doesn't open, visit: {$url}\n";
-        // Only hand a plain http(s) URL with no whitespace / control chars
-        // to our opener, and never through a shell: proc_open with an argv
-        // array execs directly on both Unix and Windows.
-        if (preg_match('#^https?://#i', $url) !== 1 || preg_match('/[\s\x00-\x1f\x7f]/', $url) === 1) {
-            fwrite(STDERR, "Error: refusing to open unexpected URL\n");
+        // Only hand an absolute http(s) URL with a host and no whitespace /
+        // control chars to our opener, and never through a shell: proc_open
+        // with an argv array execs directly on both Unix and Windows.
+        if (!self::isSafeBrowserUrl($url)) {
+            fwrite(STDERR, "Error: refusing to open unsafe buy credit URL (must be http(s) with a host, no whitespace or control characters)\n");
             exit(1);
         }
+        echo "Opening buy credit page in browser...\n";
+        echo "If browser doesn't open, visit: {$url}\n";
         if (PHP_OS_FAMILY === 'Darwin') {
             $openArgv = ['open', $url];
         } elseif (PHP_OS_FAMILY === 'Windows') {

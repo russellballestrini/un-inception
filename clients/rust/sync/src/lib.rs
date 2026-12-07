@@ -5218,6 +5218,54 @@ fn cmd_image(opts: &CliOptions) -> i32 {
     }
 }
 
+/// True when `url` is an absolute http:// or https:// URL with a non-empty
+/// host and no control or whitespace characters (safe to hand to a browser
+/// opener as a single argv element).
+fn is_safe_browser_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('-')
+}
+
+/// un key --buy-credit: open our portal's buy credit page in a browser.
+/// Launches the opener directly via argv (never a shell); launch failure is
+/// not fatal since we also print our URL.
+fn cmd_key_buy_credit(creds: &Credentials) -> i32 {
+    let url = buy_credit_url(&creds.public_key);
+    if !is_safe_browser_url(&url) {
+        eprintln!("Error: refusing to open unsafe buy credit URL (must be http:// or https://, no whitespace or control characters)");
+        return EXIT_ERROR;
+    }
+    println!("Opening buy credit page in browser...");
+    println!("If browser doesn't open, visit: {}", url);
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let _ = cmd
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    EXIT_SUCCESS
+}
+
 fn cmd_key(opts: &CliOptions) -> i32 {
     let creds = match get_credentials(opts) {
         Ok(c) => c,
@@ -5232,23 +5280,7 @@ fn cmd_key(opts: &CliOptions) -> i32 {
     }
 
     if opts.key_buy_credit {
-        // key --buy-credit: open our portal's buy credit page
-        let url = buy_credit_url(&creds.public_key);
-        println!("Opening buy credit page in browser...");
-        println!("If browser doesn't open, visit: {}", url);
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(target_os = "windows") {
-            "explorer"
-        } else {
-            "xdg-open"
-        };
-        let _ = std::process::Command::new(opener)
-            .arg(&url)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        return EXIT_SUCCESS;
+        return cmd_key_buy_credit(&creds);
     }
 
     // Response handling per CLI_SPEC.md "`un key` output". The payload carries
@@ -5796,6 +5828,19 @@ pub fn cli_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_safe_browser_url() {
+        assert!(is_safe_browser_url("https://unsandbox.com/buy-credit?key=unsb-pk-x"));
+        assert!(is_safe_browser_url("http://localhost:8080/buy-credit"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_url("https://"));
+        assert!(!is_safe_browser_url("https://-evil/buy-credit"));
+        assert!(!is_safe_browser_url("https://x.com/a b"));
+        assert!(!is_safe_browser_url("https://x.com/a\nb"));
+        assert!(!is_safe_browser_url("https://x.com/\u{7f}"));
+    }
 
     #[test]
     fn test_detect_language() {

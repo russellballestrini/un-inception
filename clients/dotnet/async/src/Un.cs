@@ -580,7 +580,8 @@ bool IsSafeBrowserUrl(string url)
     foreach (var ch in url)
         if (char.IsControl(ch) || char.IsWhiteSpace(ch)) return false;
     return Uri.TryCreate(url, UriKind.Absolute, out var u)
-        && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+        && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps)
+        && !string.IsNullOrEmpty(u.Host);
 }
 
 void OpenBrowser(string url)

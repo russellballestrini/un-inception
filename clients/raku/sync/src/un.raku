@@ -556,7 +556,7 @@ sub describe-http-error(Int $code, Str $body, Str $retry-after = '') returns Str
     $url ||= str-of(%d<topup_url>);
     if $url {
         @lines.push: "  Buy credit: $url";
-        @lines.push: "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url";
+        @lines.push: "Hint: add credit with 'un key --buy-credit' or open $url";
     }
     return @lines.join("\n");
 }

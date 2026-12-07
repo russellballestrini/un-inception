@@ -4183,7 +4183,11 @@ func safeBrowserURL(u string) bool {
 			return false
 		}
 	}
-	return true
+	parsed, err := url.Parse(u)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return false
+	}
+	return parsed.Scheme == "https" || parsed.Scheme == "http"
 }
 
 // runKeyBuyCredit handles `un key --buy-credit`: open our portal's

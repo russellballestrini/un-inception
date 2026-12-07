@@ -78,6 +78,14 @@ static void test_key_buy_credit_url(void) {
           "rejects portal URL with whitespace");
     CHECK(build_key_buy_credit_url("https://unsandbox.com", "") == NULL,
           "rejects empty public_key");
+    CHECK(build_key_buy_credit_url("https://", "pk") == NULL,
+          "rejects portal URL with no host");
+    CHECK(build_key_buy_credit_url("https:///buy", "pk") == NULL,
+          "rejects portal URL with empty host before path");
+    CHECK(build_key_buy_credit_url("https://-evil", "pk") == NULL,
+          "rejects portal host starting with '-' (option injection)");
+    CHECK(build_key_buy_credit_url("https://unsandbox.com/a\tb", "pk") == NULL,
+          "rejects portal URL with control characters");
 }
 
 /* ============================================================================

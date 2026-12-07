@@ -245,7 +245,7 @@ http_error_detail() {
     esac
     if [ -n "$url" ]; then
         echo "  Buy credit: $url" >&2
-        echo "Hint: add credit with 'un key --buy 20 --coin CARD' or open $url" >&2
+        echo "Hint: add credit with 'un key --buy-credit' or open $url" >&2
     fi
     return 0
 }

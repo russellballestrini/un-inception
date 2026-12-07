@@ -4914,9 +4914,36 @@ public class Un {
         }
     }
 
-    /** un key --buy-credit: open our portal's buy credit page. */
+    /**
+     * True only for an absolute http:// or https:// URL with a host and no
+     * control or whitespace characters (safe to hand to a browser launcher).
+     */
+    private static boolean isSafeBrowserUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        for (int j = 0; j < url.length(); j++) {
+            char c = url.charAt(j);
+            if (Character.isISOControl(c) || Character.isWhitespace(c) || Character.isSpaceChar(c)) return false;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String scheme = uri.getScheme();
+            if (!uri.isAbsolute() || scheme == null) return false;
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            if (!scheme.equals("http") && !scheme.equals("https")) return false;
+            return uri.getHost() != null && !uri.getHost().isEmpty();
+        } catch (java.net.URISyntaxException e) {
+            return false;
+        }
+    }
+
+    /** un key --buy-credit: open our portal's buy credit page (argv launch, never a shell). */
     private static void handleKeyBuyCredit(String publicKey) {
         String url = buyCreditUrl(publicKey);
+        if (!isSafeBrowserUrl(url)) {
+            System.err.println("Error: refusing to open buy credit URL (must be absolute http(s) with no whitespace or control characters); check UNSANDBOX_PORTAL_URL");
+            System.exit(1);
+            return;
+        }
         System.out.println("Opening buy credit page in browser...");
         System.out.println("If browser doesn't open, visit: " + url);
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
@@ -4926,7 +4953,7 @@ public class Un {
         try {
             new ProcessBuilder(cmd).redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-        } catch (IOException e) {
+        } catch (IOException | SecurityException e) {
             // no browser: the URL above is enough
         }
     }

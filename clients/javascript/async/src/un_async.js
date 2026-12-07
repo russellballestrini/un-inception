@@ -2971,6 +2971,18 @@ async function handleSnapshot(opts) {
 }
 
 /**
+ * True only for an absolute http:// or https:// URL with a host and no
+ * control or whitespace characters (safe to hand to a browser launcher as a
+ * single argv element).
+ */
+function isSafeBrowserUrl(url) {
+  if (typeof url !== 'string' || !url || /[\s\x00-\x1f\x7f-\x9f]/.test(url)) return false;
+  let parsed;
+  try { parsed = new URL(url); } catch (e) { return false; }
+  return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.hostname;
+}
+
+/**
  * Handle key --buy-credit: open our portal's buy credit page.
  * Launches the opener with an argv array (execFile, no shell) so nothing in
  * the URL is ever interpreted by a shell.
@@ -2978,18 +2990,18 @@ async function handleSnapshot(opts) {
 async function handleKeyBuyCredit(opts) {
   const [pk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
   const url = buyCreditUrl(pk, PORTAL_BASE);
-  let parsed = null;
-  try { parsed = new URL(url); } catch (e) { parsed = null; }
-  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-    console.error(`Error: Refusing to open non-http(s) URL: ${url}`);
+  if (!isSafeBrowserUrl(url)) {
+    console.error(`Error: refusing to open unsafe buy credit URL (must be http(s) with a host, no whitespace or control characters): ${JSON.stringify(url)}`);
     process.exit(1);
   }
   console.log('Opening buy credit page in browser...');
   console.log(`If browser doesn't open, visit: ${url}`);
   try {
     const { execFile } = await import('child_process');
-    const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
-    const child = execFile(opener, [url], { windowsHide: true }, () => { /* no browser: the URL above is enough */ });
+    const [opener, ...openerArgs] = process.platform === 'darwin' ? ['open', url]
+      : process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', url]
+      : ['xdg-open', url];
+    const child = execFile(opener, openerArgs, { windowsHide: true }, () => { /* no browser: the URL above is enough */ });
     child.on('error', () => {});
     child.unref();
   } catch (e) {
