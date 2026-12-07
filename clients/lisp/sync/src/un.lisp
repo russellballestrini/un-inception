@@ -137,10 +137,16 @@
                                   basename content)))
                       files))))
 
+(defparameter *curl-max-time* "120"
+  "Seconds before a non-streaming curl call gives up (curl --max-time).")
+
 (defun write-temp-file (data)
-  (let ((tmp-file (format nil "/tmp/un_lisp_~a.json" (random 999999))))
-    (with-open-file (stream tmp-file :direction :output :if-exists :supersede)
-      (write-string data stream))
+  "Write DATA to a fresh mkstemp file (0600, O_EXCL); callers delete it in unwind-protect."
+  (let ((tmp-file (make-private-temp-path "body")))
+    (handler-bind ((error (lambda (c) (declare (ignore c))
+                            (when (probe-file tmp-file) (delete-file tmp-file)))))
+      (with-open-file (stream tmp-file :direction :output :if-exists :supersede)
+        (write-string data stream)))
     tmp-file))
 
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) surface as a
@@ -166,17 +172,14 @@
     (format *error-output* "Retry after ~as~%" (api-error-retry-after e))))
 
 (defun make-private-temp-path (kind)
-  "Create an empty 0600 file with an unguessable name (never a planted symlink)."
-  (let ((dir (let ((d (uiop:getenv "TMPDIR"))) (if (and d (plusp (length d))) (string-right-trim "/" d) "/tmp")))
-        (state (make-random-state t)))
-    (loop
-      (let ((path (format nil "~a/un_lisp_~a_~a_~36r~36r" dir kind (sb-posix:getpid)
-                          (random most-positive-fixnum state) (random most-positive-fixnum state))))
-        (handler-case
-            (progn
-              (sb-posix:close (sb-posix:open path (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o600))
-              (return path))
-          (sb-posix:syscall-error () nil))))))
+  "Create an empty 0600 file with an unguessable name via mkstemp(3)
+   (O_CREAT|O_EXCL, so never a planted symlink); returns its path string."
+  (let ((dir (let ((d (uiop:getenv "TMPDIR"))) (if (and d (plusp (length d))) (string-right-trim "/" d) "/tmp"))))
+    (multiple-value-bind (fd path)
+        (sb-posix:mkstemp (format nil "~a/un_lisp_~a_XXXXXX" dir kind))
+      (sb-posix:close fd)
+      (sb-posix:chmod path #o600)
+      path)))
 
 (defun parse-curl-headers (text)
   "From a curl -D dump return (status . retry-after-string) of the final response."
@@ -226,7 +229,9 @@
          (output
            (unwind-protect
                 (let ((output (with-output-to-string (out)
-                                (let ((process (uiop:launch-program (append args (list "-D" hdr-file))
+                                (let ((process (uiop:launch-program (append (list (first args) "--max-time" *curl-max-time*)
+                                                                            (rest args)
+                                                                            (list "-D" hdr-file))
                                                                     :output :stream :error-output nil)))
                                   (loop for line = (read-line (uiop:process-info-output process) nil)
                                         while line do (format out "~a~%" line))
@@ -927,9 +932,10 @@
   (let* ((endpoint "/keys/self/rotate-secret")
          (body "{}")
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint body))
-         (hdr-file (when otp (format nil "/tmp/un_lisp_hdr_~a_~a" (sb-posix:getpid) (random 999999)))))
+         (hdr-file nil))
     (unwind-protect
          (progn
+           (when otp (setf hdr-file (make-private-temp-path "sudo")))
            (when hdr-file
              (write-private-file hdr-file (format nil "X-Sudo-OTP: ~a~%X-Sudo-Challenge: ~a~%" otp (or challenge ""))))
            (parse-response-with-status
@@ -1401,7 +1407,7 @@
 
 ;; Utility functions
 (defun health-check ()
-  (let* ((cmd (format nil "curl -s ~a/health" *api-base*))
+  (let* ((cmd (format nil "curl -s --max-time ~a ~a/health" *curl-max-time* (uiop:escape-sh-token (format nil "~a" *api-base*))))
          (result (uiop:run-program cmd :output :string)))
     (format t "~a~%" result)
     (search "ok" result)))

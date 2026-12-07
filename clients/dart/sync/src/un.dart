@@ -414,6 +414,9 @@ bool printPaymentRateError(int status, String body, [String? retryAfterHeader]) 
   return true;
 }
 
+/// Seconds before a non-streaming curl call gives up (curl --max-time).
+const String curlMaxTime = '120';
+
 /// Read the Retry-After value from a curl -D header dump (last response wins).
 String? _retryAfterFromHeaderFile(File headerFile) {
   try {
@@ -432,8 +435,10 @@ String? _retryAfterFromHeaderFile(File headerFile) {
 
 Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, String? jsonData, String publicKey, String? secretKey, {String? baseUrl}) async {
   final base = baseUrl ?? apiBase;
-  final tempFile = await File('${Directory.systemTemp.path}/un_request_${DateTime.now().millisecondsSinceEpoch}.json').create();
-  final headerFile = File('${tempFile.path}.headers');
+  // Private (0700) unpredictable directory; our body + header dump live inside it
+  final tempDir = Directory.systemTemp.createTempSync('un_dart_');
+  final tempFile = File('${tempDir.path}/request.json');
+  final headerFile = File('${tempDir.path}/response.headers');
 
   try {
     final body = jsonData ?? '';
@@ -442,7 +447,7 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
     }
 
     // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
-    final args = ['curl', '-s', '-w', '\n%{http_code}', '-D', headerFile.path,
+    final args = ['curl', '-s', '--max-time', curlMaxTime, '-w', '\n%{http_code}', '-D', headerFile.path,
                   '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
@@ -495,16 +500,17 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
 
     return jsonDecode(response) as Map<String, dynamic>;
   } finally {
-    await tempFile.delete();
-    if (await headerFile.exists()) await headerFile.delete();
+    try { tempDir.deleteSync(recursive: true); } catch (_) {}
   }
 }
 
 /// Make authenticated API request returning status code and body
 Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, String? jsonData, String publicKey, String? secretKey, {String? baseUrl, String? sudoOtp, String? sudoChallenge}) async {
   final base = baseUrl ?? apiBase;
-  final tempFile = await File('${Directory.systemTemp.path}/un_request_${DateTime.now().millisecondsSinceEpoch}.json').create();
-  final headerFile = File('${tempFile.path}.headers');
+  // Private (0700) unpredictable directory; our body + header dump live inside it
+  final tempDir = Directory.systemTemp.createTempSync('un_dart_');
+  final tempFile = File('${tempDir.path}/request.json');
+  final headerFile = File('${tempDir.path}/response.headers');
 
   try {
     final body = jsonData ?? '';
@@ -513,7 +519,7 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
     }
 
     // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
-    final args = ['curl', '-s', '-w', '%{http_code}', '-D', headerFile.path,
+    final args = ['curl', '-s', '--max-time', curlMaxTime, '-w', '%{http_code}', '-D', headerFile.path,
                   '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
@@ -566,8 +572,7 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
 
     return (statusCode, responseBody);
   } finally {
-    await tempFile.delete();
-    if (await headerFile.exists()) await headerFile.delete();
+    try { tempDir.deleteSync(recursive: true); } catch (_) {}
   }
 }
 
@@ -614,12 +619,15 @@ Future<bool> handleSudoChallenge(String responseBody, String endpoint, String me
 }
 
 Future<Map<String, dynamic>?> apiRequestTextCurl(String endpoint, String method, String body, String publicKey, String? secretKey) async {
-  final tempFile = await File('${Directory.systemTemp.path}/un_request_${DateTime.now().millisecondsSinceEpoch}.txt').create();
+  final tempDir = Directory.systemTemp.createTempSync('un_dart_');
+  final tempFile = File('${tempDir.path}/request.txt');
+  final headerFile = File('${tempDir.path}/response.headers');
 
   try {
     await tempFile.writeAsString(body);
 
-    final args = ['curl', '-s', '-X', method, '$apiBase$endpoint',
+    final args = ['curl', '-s', '--max-time', curlMaxTime, '-D', headerFile.path,
+                  '-X', method, '$apiBase$endpoint',
                   '-H', 'Content-Type: text/plain'];
 
     if (secretKey != null && secretKey.isNotEmpty) {
@@ -645,7 +653,7 @@ Future<Map<String, dynamic>?> apiRequestTextCurl(String endpoint, String method,
     if (output.length >= 3) {
       final statusCode = int.tryParse(output.substring(output.length - 3)) ?? 0;
       final responseBody = output.substring(0, output.length - 3);
-      if (printPaymentRateError(statusCode, responseBody)) {
+      if (printPaymentRateError(statusCode, responseBody, _retryAfterFromHeaderFile(headerFile))) {
         exit(1);
       }
       if (statusCode >= 200 && statusCode < 300) {
@@ -661,7 +669,7 @@ Future<Map<String, dynamic>?> apiRequestTextCurl(String endpoint, String method,
     }
     return null;
   } finally {
-    await tempFile.delete();
+    try { tempDir.deleteSync(recursive: true); } catch (_) {}
   }
 }
 
@@ -1591,16 +1599,20 @@ Future<int> paasLogsFetch(String publicKey, String? secretKey, String source, in
   try {
     int code;
     String body;
+    String? retryAfter;
     try {
       final resp = await _logsOpen(client, publicKey, secretKey, path, url, false);
       code = resp.statusCode;
+      retryAfter = resp.headers.value('retry-after');
       body = await resp.transform(utf8.decoder).join();
     } catch (e) {
       stderr.writeln('Error: Network error fetching logs: $e');
       return 1;
     }
     if (code != 200) {
-      stderr.writeln('Error: HTTP $code${_logsErrorText(body)}');
+      if (!printPaymentRateError(code, body, retryAfter)) {
+        stderr.writeln('Error: HTTP $code${_logsErrorText(body)}');
+      }
       return 1;
     }
     _writeLogCursor();
@@ -1783,7 +1795,7 @@ Future<void> logsFetch(String source, int lines, String? since, String? grepPatt
 // Utility functions
 Future<bool> healthCheck() async {
   try {
-    final result = await Process.run('curl', ['-s', '$apiBase/health']);
+    final result = await Process.run('curl', ['-s', '--max-time', curlMaxTime, '$apiBase/health']);
     print(result.stdout);
     return result.stdout.toString().contains('ok');
   } catch (e) {

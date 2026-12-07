@@ -179,6 +179,9 @@ defmodule Un do
   @spec version() :: String.t()
   def version, do: @version
 
+  # Seconds before a non-streaming curl call gives up (curl --max-time).
+  @curl_max_time "120"
+
   @doc """
   Check API health.
 
@@ -187,7 +190,7 @@ defmodule Un do
   @spec health_check() :: boolean()
   def health_check do
     try do
-      {output, 0} = System.cmd("curl", ["-s", "-o", "/dev/null", "-w", "%{http_code}", "#{api_base()}/health"])
+      {output, 0} = System.cmd("curl", ["-s", "--max-time", @curl_max_time, "-o", "/dev/null", "-w", "%{http_code}", "#{api_base()}/health"])
       String.trim(output) == "200"
     rescue
       _ -> false
@@ -2165,10 +2168,14 @@ defmodule Un do
         )
 
     hdr_file = private_temp_file("hdr", Enum.join(header_lines, "\n") <> "\n")
+    dump_file = private_temp_file("resp", "")
 
-    args = ["-s", "-X", "POST", "-w", "\n%{http_code}", "-H", "@#{hdr_file}", "#{api_base()}#{path}"]
+    args = ["-s", "--max-time", @curl_max_time, "-X", "POST", "-w", "\n%{http_code}", "-D", dump_file,
+            "-H", "@#{hdr_file}", "#{api_base()}#{path}"]
     {output, exit_code} = System.cmd("curl", args)
+    {_status, resp_headers} = last_response_head(File.read(dump_file))
     File.rm(hdr_file)
+    File.rm(dump_file)
 
     if exit_code != 0 do
       IO.puts(:stderr, "#{@red}Error: request to #{api_base()}#{path} failed#{@reset}")
@@ -2178,7 +2185,7 @@ defmodule Un do
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
     resp = Enum.join(body_lines, "\n")
-    raise_if_limited(code, resp, [])
+    raise_if_limited(code, resp, resp_headers)
     {code, resp}
   end
 
@@ -2489,15 +2496,19 @@ defmodule Un do
 
     hdr_file = private_temp_file("hdr", Enum.join(header_lines, "\n") <> "\n")
 
-    args = ["-s", "-X", "POST", "-w", "\n%{http_code}", "-H", "@#{hdr_file}",
-            "--data-raw", body, "#{api_base()}#{path}"]
+    dump_file = private_temp_file("resp", "")
+
+    args = ["-s", "--max-time", @curl_max_time, "-X", "POST", "-w", "\n%{http_code}", "-D", dump_file,
+            "-H", "@#{hdr_file}", "--data-raw", body, "#{api_base()}#{path}"]
     {output, _exit} = System.cmd("curl", args)
+    {_status, resp_headers} = last_response_head(File.read(dump_file))
     File.rm(hdr_file)
+    File.rm(dump_file)
 
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
     resp = Enum.join(body_lines, "\n")
-    raise_if_limited(code, resp, [])
+    raise_if_limited(code, resp, resp_headers)
     {code, resp}
   end
 
@@ -2679,7 +2690,7 @@ defmodule Un do
 
     try do
       args =
-        ["-s", "-X", method, "-D", dump_file] ++
+        ["-s", "--max-time", @curl_max_time, "-X", method, "-D", dump_file] ++
           Keyword.get(opts, :curl_args, []) ++
           ["-H", "@#{hdr_file}"] ++
           if(body_file, do: ["--data-binary", "@#{body_file}"], else: []) ++

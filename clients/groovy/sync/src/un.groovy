@@ -498,7 +498,7 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
         }
 
         // No -L: curl never follows redirects, so HMAC headers never leak cross-origin
-        def curlCmd = ['curl', '-s', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: ${contentType}",
                        '-w', '%{http_code}',
                        '-o', bodyFile.absolutePath,
@@ -608,7 +608,7 @@ def apiRequestDestructive(String endpoint, String method, data, String publicKey
         def timestamp = (System.currentTimeMillis() / 1000) as long
         def signature = signRequest(secretKey, timestamp, method, endpoint, body)
 
-        def curlCmd = ['curl', '-s', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: application/json",
                        '-H', "Authorization: Bearer ${publicKey}",
                        '-H', "X-Timestamp: ${timestamp}",
@@ -675,7 +675,7 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
         def timestamp = (System.currentTimeMillis() / 1000) as long
         def signature = signRequest(secretKey, timestamp, method, endpoint, body)
 
-        def curlCmd = ['curl', '-s', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: application/json",
                        '-H', "Authorization: Bearer ${publicKey}",
                        '-H', "X-Timestamp: ${timestamp}",
@@ -755,7 +755,7 @@ def apiRequestText(endpoint, method, body, publicKey, secretKey) {
             tempFile.setText(body, 'UTF-8')
         }
 
-        def curlCmd = ['curl', '-s', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', 'Content-Type: text/plain']
 
         if (secretKey) {

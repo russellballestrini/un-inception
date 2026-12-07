@@ -67,6 +67,8 @@
 -define(API_BASE, api_base()).
 -define(PORTAL_BASE, portal_base()).
 -define(VERSION, "4.4.0").
+%% Seconds before a non-streaming curl call gives up (curl --max-time).
+-define(CURL_MAX_TIME, "120").
 -define(LANGUAGES_CACHE_TTL, 3600).
 
 %% ============================================================================
@@ -78,7 +80,8 @@ version() -> ?VERSION.
 
 %% @doc Check API health.
 health_check() ->
-    Cmd = "curl -s -o /dev/null -w '%{http_code}' " ++ ?API_BASE ++ "/health",
+    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -o /dev/null -w '%{http_code}' " ++
+          sh_quote(?API_BASE ++ "/health"),
     Result = os:cmd(Cmd),
     string:trim(Result) == "200".
 
@@ -1662,15 +1665,19 @@ key_validate_post(PublicKey, SecretKey) ->
     HeaderLines = ["Authorization: Bearer " ++ PublicKey,
                    "Content-Type: application/json"] ++ SigLines,
     HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
-    Cmd = "curl -s -X POST -w '\\n%{http_code}' -H @" ++ sh_quote(HdrFile) ++
+    DumpFile = private_temp_file("resp", ""),
+    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
+          sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
           " " ++ sh_quote(?API_BASE ++ Path),
     Output = os:cmd(Cmd),
+    {_, RespHeaders} = last_response_head(file:read_file(DumpFile)),
     file:delete(HdrFile),
+    file:delete(DumpFile),
     case lists:reverse(string:split(Output, "\n", all)) of
         [StatusStr | BodyRev] ->
             Code = try list_to_integer(string:trim(StatusStr)) catch _:_ -> 0 end,
             Resp = string:join(lists:reverse(BodyRev), "\n"),
-            raise_if_limited(Code, Resp, []),
+            raise_if_limited(Code, Resp, RespHeaders),
             {Code, Resp};
         _ -> {0, Output}
     end.
@@ -1971,15 +1978,19 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
                    "X-Signature: " ++ Signature,
                    "Content-Type: application/json"] ++ SudoLines,
     HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
-    Cmd = "curl -s -X POST -w '\\n%{http_code}' -H @" ++ sh_quote(HdrFile) ++
+    DumpFile = private_temp_file("resp", ""),
+    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
+          sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
           " --data-raw '{}' " ++ sh_quote(?API_BASE ++ Path),
     Output = os:cmd(Cmd),
+    {_, RespHeaders} = last_response_head(file:read_file(DumpFile)),
     file:delete(HdrFile),
+    file:delete(DumpFile),
     case lists:reverse(string:split(Output, "\n", all)) of
         [StatusStr | BodyRev] ->
             Code = try list_to_integer(string:trim(StatusStr)) catch _:_ -> 0 end,
             Resp = string:join(lists:reverse(BodyRev), "\n"),
-            raise_if_limited(Code, Resp, []),
+            raise_if_limited(Code, Resp, RespHeaders),
             {Code, Resp};
         _ -> {0, Output}
     end.
@@ -2146,7 +2157,7 @@ signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body, Opts) ->
         _ -> " --data-binary @" ++ sh_quote(BodyFile)
     end,
     DumpFile = private_temp_file("resp", ""),
-    Cmd = "curl -s -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
+    Cmd = "curl -s --max-time " ++ ?CURL_MAX_TIME ++ " -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
           " -H @" ++ sh_quote(HdrFile) ++ BodyArgs ++ " " ++ sh_quote(?API_BASE ++ Endpoint),
     try
         Output = os:cmd(Cmd),

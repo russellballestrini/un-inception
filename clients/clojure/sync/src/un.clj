@@ -374,13 +374,25 @@
              str/trim)
     (catch Exception _ nil)))
 
+(defn- secure-temp-file
+  "Create an unpredictable temp file (Files/createTempFile, O_EXCL) with mode
+  0600 from birth; returns its java.io.File. Callers delete it in finally."
+  ^java.io.File [prefix suffix]
+  (.toFile (java.nio.file.Files/createTempFile prefix suffix
+             (into-array java.nio.file.attribute.FileAttribute
+                         [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute
+                            (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))]))))
+
+(def ^:private curl-max-time "120")
+
 (defn curl-run
-  "Run curl (never following redirects, so HMAC headers stay on our API host);
-  returns {:code :body :retry-after}."
+  "Run curl (never following redirects, so HMAC headers stay on our API host)
+  with a --max-time cap; returns {:code :body :retry-after}."
   [args]
-  (let [hdr (java.io.File/createTempFile "un_clj_hdr" ".txt")]
+  (let [hdr (secure-temp-file "un_clj_hdr" ".txt")]
     (try
-      (let [{:keys [out]} (apply sh (concat args ["-D" (.getPath hdr) "-w" "\n%{http_code}"]))]
+      (let [{:keys [out]} (apply sh (concat [(first args) "--max-time" curl-max-time] (rest args)
+                                            ["-D" (.getPath hdr) "-w" "\n%{http_code}"]))]
         {:code (extract-http-code out)
          :body (extract-body out)
          :retry-after (retry-after-from-headers hdr)})
@@ -404,7 +416,7 @@
              (boolean (or upgrade-url (re-find #"credit|payment|insufficient" e)))))))
 
 (defn curl-post [api-key endpoint json-data]
-  (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".json")
+  (let [tmp-file (secure-temp-file "un_clj_" ".json")
         [public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data)]
     (spit tmp-file json-data)
@@ -412,7 +424,7 @@
                         (str api-base endpoint)
                         "-H" "Content-Type: application/json"]
                        auth-headers
-                       ["--data-binary" (str "@" tmp-file)])
+                       ["--data-binary" (str "@" (.getPath tmp-file))])
           resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
       (body-or-fail resp))))
 
@@ -470,76 +482,78 @@
                           (= method "DELETE") ["-X" "DELETE"]
                           (= method "POST") ["-X" "POST"]
                           :else ["-X" method])
-            args (concat ["curl" "-s" "-w" "\n%{http_code}"]
+            args (concat ["curl" "-s"]
                          method-args
                          [(str api-base endpoint)]
                          auth-headers
                          sudo-headers
                          content-type-headers
                          body-args)
-            {:keys [out]} (apply sh args)
-            http-code (extract-http-code out)]
+            {http-code :code resp-body :body retry-after :retry-after} (curl-run args)]
         (if (and (>= http-code 200) (< http-code 300))
-          {:success true :response (extract-body out)}
+          {:success true :response resp-body}
           (do
             (binding [*out* *err*]
-              (println (str red (format-api-error (api-error-info http-code (extract-body out) nil)) reset)))
+              (println (str red (format-api-error (api-error-info http-code resp-body retry-after)) reset)))
             {:success false}))))))
 
 (defn curl-delete-with-sudo [api-key endpoint]
   "DELETE request that handles 428 sudo OTP challenge"
   (let [[public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "DELETE" endpoint "")
-        args (concat ["curl" "-s" "-w" "\n%{http_code}" "-X" "DELETE"
+        args (concat ["curl" "-s" "-X" "DELETE"
                       (str api-base endpoint)]
                      auth-headers)
-        result (:out (apply sh args))
-        http-code (extract-http-code result)
-        body (extract-body result)]
+        {http-code :code body :body retry-after :retry-after} (curl-run args)]
     (check-clock-drift-error body)
     (cond
       (= http-code 428) (handle-sudo-challenge body public-key secret-key "DELETE" endpoint nil)
-      (credit-or-rate-limited? http-code body) (fail-http! http-code body nil)
+      (credit-or-rate-limited? http-code body) (fail-http! http-code body retry-after)
       :else {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))
 
 (defn curl-post-with-sudo [api-key endpoint json-data]
   "POST request that handles 428 sudo OTP challenge"
-  (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".json")
+  (let [tmp-file (secure-temp-file "un_clj_" ".json")
         [public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "POST" endpoint json-data)]
     (spit tmp-file json-data)
-    (let [args (concat ["curl" "-s" "-w" "\n%{http_code}" "-X" "POST"
+    (let [args (concat ["curl" "-s" "-X" "POST"
                         (str api-base endpoint)
                         "-H" "Content-Type: application/json"]
                        auth-headers
-                       ["--data-binary" (str "@" tmp-file)])
-          {:keys [out]} (apply sh args)]
-      (io/delete-file tmp-file true)
-      (let [http-code (extract-http-code out)
-            body (extract-body out)]
+                       ["--data-binary" (str "@" (.getPath tmp-file))])
+          {http-code :code body :body retry-after :retry-after}
+          (try (curl-run args) (finally (io/delete-file tmp-file true)))]
+      (do
         (check-clock-drift-error body)
         (cond
           (= http-code 428) (handle-sudo-challenge body public-key secret-key "POST" endpoint json-data)
-          (credit-or-rate-limited? http-code body) (fail-http! http-code body nil)
+          (credit-or-rate-limited? http-code body) (fail-http! http-code body retry-after)
           :else {:success (and (>= http-code 200) (< http-code 300)) :response body :http-code http-code})))))
 
 (defn curl-put-text [endpoint body]
-  (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".txt")
+  (let [tmp-file (secure-temp-file "un_clj_" ".txt")
         [public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "PUT" endpoint body)]
     (spit tmp-file body)
-    (let [args (concat ["curl" "-s" "-o" "/dev/null" "-w" "%{http_code}" "-X" "PUT"
+    (let [args (concat ["curl" "-s" "-X" "PUT"
                         (str api-base endpoint)
                         "-H" "Content-Type: text/plain"]
                        auth-headers
-                       ["--data-binary" (str "@" tmp-file)])
-          {:keys [out]} (apply sh args)]
-      (io/delete-file tmp-file true)
-      (let [status (Integer/parseInt (str/trim out))]
-        (and (>= status 200) (< status 300))))))
+                       ["--data-binary" (str "@" (.getPath tmp-file))])
+          {status :code resp-body :body retry-after :retry-after}
+          (try (curl-run args) (finally (io/delete-file tmp-file true)))]
+      (check-clock-drift-error resp-body)
+      (if (and (>= status 200) (< status 300))
+        true
+        (if (credit-or-rate-limited? status resp-body)
+          (fail-http! status resp-body retry-after)
+          (do (binding [*out* *err*]
+                (println (str red (format-api-error (api-error-info status resp-body retry-after)) reset)))
+              false))))))
 
 (defn curl-patch [api-key endpoint json-data]
-  (let [tmp-file (str "/tmp/un_clj_" (rand-int 999999) ".json")
+  (let [tmp-file (secure-temp-file "un_clj_" ".json")
         [public-key secret-key] (get-api-keys)
         auth-headers (build-auth-headers public-key secret-key "PATCH" endpoint json-data)]
     (spit tmp-file json-data)
@@ -547,7 +561,7 @@
                         (str api-base endpoint)
                         "-H" "Content-Type: application/json"]
                        auth-headers
-                       ["--data-binary" (str "@" tmp-file)])
+                       ["--data-binary" (str "@" (.getPath tmp-file))])
           resp (try (curl-run args) (finally (io/delete-file tmp-file true)))]
       (body-or-fail resp))))
 
@@ -968,7 +982,7 @@
                      (spit (.toFile f) (str "X-Sudo-OTP: " otp "\nX-Sudo-Challenge: " (or challenge "") "\n"))
                      f))]
     (try
-      (let [args (concat ["curl" "-s" "-w" "\n%{http_code}" "-X" "POST"
+      (let [args (concat ["curl" "-s" "--max-time" curl-max-time "-w" "\n%{http_code}" "-X" "POST"
                           (str api-base endpoint)
                           "-H" "Content-Type: application/json"]
                          auth-headers
@@ -1424,22 +1438,19 @@
     (println (format "%-12s %s" source line)))
   (flush))
 
-(defn- logs-error-text [body]
-  (let [e (get (json-parse body) "error")]
-    (if (string? e) (str " — " e) "")))
-
 (defn paas-logs-fetch
   "Batch fetch; prints lines (or raw JSON). Returns 0 or 1."
   [public-key secret-key source lines since grep-pattern level json-output]
   (let [path (str "/logs/" source)
         url (logs-query (str portal-base path) [["lines" (str lines)] ["since" since] ["grep" grep-pattern] ["level" level]])
-        res (try (let [[code conn] (logs-open public-key secret-key path url false)] [code (conn-body conn code)])
+        res (try (let [[code ^java.net.HttpURLConnection conn] (logs-open public-key secret-key path url false)]
+                   [code (conn-body conn code) (.getHeaderField conn "Retry-After")])
                  (catch Exception e (binding [*out* *err*] (println (str "Error: Network error fetching logs: " (.getMessage e)))) nil))]
     (if-not res
       1
-      (let [[code body] res]
+      (let [[code body retry-after] res]
         (if (not= code 200)
-          (do (binding [*out* *err*] (println (str "Error: HTTP " code (logs-error-text body)))) 1)
+          (do (binding [*out* *err*] (println (format-api-error (api-error-info code body retry-after)))) 1)
           (do
             (write-log-cursor)
             (if json-output
@@ -1462,8 +1473,12 @@
             url (logs-query (str portal-base path) [["grep" grep-pattern] ["level" level] ["since" since]])
             started (unix-now)
             last (volatile! last-recv)
+            err (volatile! nil)
             code (try
                    (let [[code ^java.net.HttpURLConnection conn] (logs-open public-key secret-key path url true)]
+                     (when-not (= code 200)
+                       (vreset! err [(try (conn-body conn code) (catch java.io.IOException _ ""))
+                                     (.getHeaderField conn "Retry-After")]))
                      (when (= code 200)
                        (try
                          (with-open [rdr (io/reader (.getInputStream conn) :encoding "UTF-8")]
@@ -1478,12 +1493,16 @@
                      code)
                    (catch java.io.IOException _ 0))]
         (cond
-          (#{401 403} code) (do (binding [*out* *err*] (println (str "Error: HTTP " code " (auth failed)"))) 1)
+          (#{401 403} code) (do (binding [*out* *err*]
+                                  (println (if (credit-or-rate-limited? code (first @err))
+                                             (format-api-error (api-error-info code (first @err) (second @err)))
+                                             (str "Error: HTTP " code " (auth failed)")))) 1)
           (or (= code 0) (= code 200) (>= code 500))
           (let [delay (if (> (- (unix-now) started) 30) 2 delay)]
             (Thread/sleep (* 1000 delay))
             (recur (min 30 (* 2 delay)) @last true))
-          :else (do (binding [*out* *err*] (println (str "Error: HTTP " code))) 1))))))
+          :else (do (binding [*out* *err*]
+                      (println (format-api-error (api-error-info code (first @err) (second @err))))) 1))))))
 
 (def ^:private paas-logs-help-text
   ["Usage: un.clj paas logs [options]" ""
@@ -1549,7 +1568,7 @@
 ;; Utility functions
 (defn health-check []
   (try
-    (let [result (:out (sh "curl" "-s" (str api-base "/health")))]
+    (let [result (:out (sh "curl" "-s" "--max-time" curl-max-time (str api-base "/health")))]
       (println result)
       (str/includes? result "ok"))
     (catch Exception _ false)))

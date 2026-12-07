@@ -89,11 +89,13 @@ BEGIN {
     # HTTP_ERR_FILE instead and http_check() reports them (API message,
     # buy-credit URL, retry-after) the way print_http_error() in
     # clients/c/src/un.c does. curl never follows redirects here (no -L), so
-    # signed auth headers cannot leak to another origin.
+    # signed auth headers cannot leak to another origin. --max-time caps
+    # each call at UN_CURL_TIMEOUT seconds (default 120) so a stalled API
+    # cannot hang our CLI forever.
     HTTP_ERR_DIR = ENVIRON["HOME"] != "" ? ENVIRON["HOME"] "/.unsandbox" : (ENVIRON["TMPDIR"] != "" ? ENVIRON["TMPDIR"] : "/tmp")
     HTTP_ERR_FILE = HTTP_ERR_DIR "/.un_awk_http_error." PROCINFO["pid"]
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
-           "curl \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
+           "curl --max-time \"${UN_CURL_TIMEOUT:-120}\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
            "case \"$_c\" in 402|429) " \
            "_ra=$(grep -i '^retry-after:' \"$_t/h\" | tail -n 1 | cut -d : -f 2- | tr -d ' \\r'); " \
