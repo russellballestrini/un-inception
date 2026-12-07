@@ -34,20 +34,26 @@ if [ -n "$CI_COMMIT_TAG" ]; then
     exit 0
 fi
 
-# Get the base branch for comparison
+# Get the base commit/branch for comparison
+ZERO_SHA="0000000000000000000000000000000000000000"
 if [ -n "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" ]; then
     # MR context
-    BASE="origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    DIFF_RANGE="origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD"
 elif [ "$CI_COMMIT_BRANCH" = "main" ]; then
-    # Push to main - compare with previous commit
-    BASE="HEAD~1"
+    # Push to main: compare against the pre-push SHA so multi-commit pushes
+    # test every changed language (not just the tip commit).
+    if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "$CI_COMMIT_BEFORE_SHA^{commit}" 2>/dev/null; then
+        DIFF_RANGE="$CI_COMMIT_BEFORE_SHA..HEAD"
+    else
+        DIFF_RANGE="HEAD~1..HEAD"
+    fi
 else
     # Fallback
-    BASE="origin/main"
+    DIFF_RANGE="origin/main...HEAD"
 fi
 
-# Get all changed files in this commit
-CHANGED_FILES=$(git diff --name-only "$BASE...HEAD" 2>/dev/null || echo "")
+# Get all changed files in this push/MR
+CHANGED_FILES=$(git diff --name-only "$DIFF_RANGE" 2>/dev/null || echo "")
 
 # Extract unique languages from TWO sources:
 # 1. Root-level files (un.py, un.go, un.c, etc.)
