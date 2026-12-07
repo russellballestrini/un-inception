@@ -61,8 +61,8 @@
 //   un.zig session --list
 //   un.zig service --name web --ports 8080
 //
-// Note: This implementation uses system() to call curl for simplicity
-// A production version would use Zig's HTTP client library
+// Note: This implementation spawns curl directly (argv, never a shell) for
+// simplicity. A production version would use Zig's HTTP client library.
 
 const std = @import("std");
 const fs = std.fs;
@@ -146,14 +146,18 @@ const RED = "\x1b[31m";
 const YELLOW = "\x1b[33m";
 const RESET = "\x1b[0m";
 
-extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn getpid() c_int;
 
-// Run a shell command via libc system(); cmd need not be null-terminated.
-fn runShell(cmd: []const u8) c_int {
-    const z = std.heap.c_allocator.dupeZ(u8, cmd) catch return -1;
-    defer std.heap.c_allocator.free(z);
-    return system(z.ptr);
+// Spawn argv directly (no shell). Output is discarded; spawn errors ignored.
+// Returns true when the child exited with status 0.
+fn runArgv(allocator: std.mem.Allocator, argv: []const []const u8) bool {
+    const r = std.process.Child.run(.{ .allocator = allocator, .argv = argv }) catch return false;
+    allocator.free(r.stdout);
+    allocator.free(r.stderr);
+    return switch (r.term) {
+        .Exited => |code| code == 0,
+        else => false,
+    };
 }
 
 // HMAC-SHA256 computed in-process. Returns lowercase hex (caller frees).
@@ -178,10 +182,15 @@ fn getTimestamp(allocator: std.mem.Allocator) ![]const u8 {
     return try std.fmt.allocPrint(allocator, "{d}", .{timestamp});
 }
 
-fn buildAuthCmd(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+// Append "-H <header>" auth pairs to a curl argv. Strings are allocated with
+// `allocator` (an arena owned by our caller). No shell is ever involved, so
+// key material cannot break out into shell syntax.
+fn appendAuthArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !void {
+    try argv.append("-H");
+    try argv.append(try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{public_key}));
     if (secret_key.len == 0) {
-        // Legacy mode: use public_key as bearer token
-        return try std.fmt.allocPrint(allocator, "-H 'Authorization: Bearer {s}'", .{public_key});
+        // Legacy mode: public_key alone is our bearer token
+        return;
     }
 
     // HMAC mode
@@ -197,22 +206,23 @@ fn buildAuthCmd(allocator: std.mem.Allocator, method: []const u8, path: []const 
     const signature = try computeHmac(allocator, secret_key, message);
     defer allocator.free(signature);
 
-    return try std.fmt.allocPrint(allocator, "-H 'Authorization: Bearer {s}' -H 'X-Timestamp: {s}' -H 'X-Signature: {s}'", .{ public_key, timestamp_str, signature });
+    try argv.append("-H");
+    try argv.append(try std.fmt.allocPrint(allocator, "X-Timestamp: {s}", .{timestamp_str}));
+    try argv.append("-H");
+    try argv.append(try std.fmt.allocPrint(allocator, "X-Signature: {s}", .{signature}));
 }
 
+// Base64-encode a file in-process (no shell, no base64 subprocess).
 fn base64EncodeFile(allocator: std.mem.Allocator, filename: []const u8) ![]u8 {
-    const cmd = try std.fmt.allocPrint(allocator, "base64 -w0 '{s}'", .{filename});
-    defer allocator.free(cmd);
-
-    const result = std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &[_][]const u8{ "sh", "-c", cmd },
-    }) catch return try allocator.dupe(u8, "");
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    const trimmed = mem.trim(u8, result.stdout, &std.ascii.whitespace);
-    return try allocator.dupe(u8, trimmed);
+    const data = fs.cwd().readFileAlloc(allocator, filename, 256 * 1024 * 1024) catch |err| {
+        std.debug.print("{s}Error: Cannot read file: {s} ({s}){s}\n", .{ RED, filename, @errorName(err), RESET });
+        return try allocator.dupe(u8, "");
+    };
+    defer allocator.free(data);
+    const encoder = std.base64.standard.Encoder;
+    const out = try allocator.alloc(u8, encoder.calcSize(data.len));
+    _ = encoder.encode(out, data);
+    return out;
 }
 
 fn readEnvFile(allocator: std.mem.Allocator, filename: []const u8) ![]u8 {
@@ -401,16 +411,19 @@ fn retryAfterFromHeaders(allocator: std.mem.Allocator, header_path: []const u8) 
     return found;
 }
 
-fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const u8) !CurlResult {
+// extra_headers: complete header lines ("Name: value"), each passed to curl
+// as its own argv element after -H.
+fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const []const u8) !CurlResult {
     return execCurlWithStatusCt(allocator, method, endpoint, body, public_key, secret_key, extra_headers, "application/json");
 }
 
-fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const u8, content_type: []const u8) !CurlResult {
-    const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ apiBase(), endpoint });
-    defer allocator.free(url);
+fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const []const u8, content_type: []const u8) !CurlResult {
+    // Every argv string lives in this arena; freed in one shot on return.
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const auth_headers = try buildAuthCmd(allocator, method, endpoint, body, public_key, secret_key);
-    defer allocator.free(auth_headers);
+    const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ apiBase(), endpoint });
 
     // Response body + status come back on curl's stdout, never via a file:
     // a rotate-secret response carries the new secret. The request body and
@@ -420,15 +433,28 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
     const body_file: ?TempFile = if (body.len > 0) try createPrivateTemp(allocator, "body", body) else null;
     defer if (body_file) |bf| bf.deinit(allocator);
 
-    const cmd = if (body_file) |bf|
-        try std.fmt.allocPrint(allocator, "curl -s --connect-timeout 30 --max-time 120 -X {s} '{s}' -H 'Content-Type: {s}' {s} {s} --data-binary @'{s}' -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, content_type, auth_headers, extra_headers, bf.path, header_file.path })
-    else
-        try std.fmt.allocPrint(allocator, "curl -s --connect-timeout 30 --max-time 120 -X {s} '{s}' {s} {s} -D '{s}' -w '\\n%{{http_code}}'", .{ method, url, auth_headers, extra_headers, header_file.path });
-    defer allocator.free(cmd);
+    // curl is spawned directly with an argv list: no sh -c, so nothing in
+    // url / keys / headers / paths is ever interpreted by a shell.
+    var argv = std.ArrayList([]const u8).init(arena);
+    try argv.appendSlice(&[_][]const u8{ "curl", "-s", "--connect-timeout", "30", "--max-time", "120", "-X", method, "--url", url });
+    if (body_file != null) {
+        try argv.append("-H");
+        try argv.append(try std.fmt.allocPrint(arena, "Content-Type: {s}", .{content_type}));
+    }
+    try appendAuthArgs(arena, &argv, method, endpoint, body, public_key, secret_key);
+    for (extra_headers) |h| {
+        try argv.append("-H");
+        try argv.append(h);
+    }
+    if (body_file) |bf| {
+        try argv.append("--data-binary");
+        try argv.append(try std.fmt.allocPrint(arena, "@{s}", .{bf.path}));
+    }
+    try argv.appendSlice(&[_][]const u8{ "-D", header_file.path, "-w", "\n%{http_code}" });
 
     const run = std.process.Child.run(.{
         .allocator = allocator,
-        .argv = &[_][]const u8{ "sh", "-c", cmd },
+        .argv = argv.items,
         .max_output_bytes = 16 * 1024 * 1024 + 16,
     }) catch return CurlResult{ .body = try allocator.dupe(u8, ""), .status = 0 };
     defer allocator.free(run.stdout);
@@ -456,7 +482,7 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
 /// the error (402/429/credit-403 already printed by execCurlWithStatus) and returns null
 /// so our caller can exit 1.
 fn cliFetch(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !?[]const u8 {
-    const r = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, "");
+    const r = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, &.{});
     if (r.status >= 200 and r.status < 300) return r.body;
     defer allocator.free(r.body);
     if (r.status == 0) {
@@ -498,12 +524,14 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
     }
     const otp = mem.trim(u8, otp_line.?, &std.ascii.whitespace);
 
-    // Build sudo headers
-    const sudo_headers = try std.fmt.allocPrint(allocator, "-H 'X-Sudo-OTP: {s}' -H 'X-Sudo-Challenge: {s}'", .{ otp, challenge_id });
-    defer allocator.free(sudo_headers);
+    // Build sudo headers (each a single argv element; no shell quoting needed)
+    const otp_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-OTP: {s}", .{otp});
+    defer allocator.free(otp_hdr);
+    const challenge_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-Challenge: {s}", .{challenge_id});
+    defer allocator.free(challenge_hdr);
 
     // Retry with sudo headers
-    const result = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, sudo_headers);
+    const result = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, &[_][]const u8{ otp_hdr, challenge_hdr });
     defer allocator.free(result.body);
 
     if (result.status >= 200 and result.status < 300) {
@@ -515,7 +543,7 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
 }
 
 fn execDestructiveCurl(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, success_msg: []const u8) !bool {
-    const result = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, "");
+    const result = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, &.{});
 
     if (result.status == 428) {
         // Handle sudo challenge
@@ -541,7 +569,7 @@ fn execDestructiveCurl(allocator: std.mem.Allocator, method: []const u8, endpoin
 
 fn execCurlPut(allocator: std.mem.Allocator, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !bool {
     // Body goes through a private 0600 temp file (no shell escaping).
-    const r = try execCurlWithStatusCt(allocator, "PUT", endpoint, body, public_key, secret_key, "", "text/plain");
+    const r = try execCurlWithStatusCt(allocator, "PUT", endpoint, body, public_key, secret_key, &.{}, "text/plain");
     defer allocator.free(r.body);
     if (r.status >= 200 and r.status < 300) return true;
     if (r.status == 0) {
@@ -560,7 +588,7 @@ pub const SDK_VERSION = "4.4.0";
 
 // Generic API request helper
 fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, "");
+    const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, &.{});
     // 402 / 429 / credit-403 details were already printed to stderr by execCurlWithStatus.
     if (isPaymentRateError(result.status, result.body)) {
         allocator.free(result.body);
@@ -1686,11 +1714,13 @@ fn postRotateSecret(allocator: std.mem.Allocator, public_key: []const u8, secret
             std.debug.print("Error: invalid one-time code or challenge\n", .{});
             std.process.exit(2);
         }
-        const sudo_headers = try std.fmt.allocPrint(allocator, "-H 'X-Sudo-OTP: {s}' -H 'X-Sudo-Challenge: {s}'", .{ code, challenge });
-        defer allocator.free(sudo_headers);
-        return try execCurlWithStatus(allocator, "POST", "/keys/self/rotate-secret", "{}", public_key, secret_key, sudo_headers);
+        const otp_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-OTP: {s}", .{code});
+        defer allocator.free(otp_hdr);
+        const challenge_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-Challenge: {s}", .{challenge});
+        defer allocator.free(challenge_hdr);
+        return try execCurlWithStatus(allocator, "POST", "/keys/self/rotate-secret", "{}", public_key, secret_key, &[_][]const u8{ otp_hdr, challenge_hdr });
     }
-    return try execCurlWithStatus(allocator, "POST", "/keys/self/rotate-secret", "{}", public_key, secret_key, "");
+    return try execCurlWithStatus(allocator, "POST", "/keys/self/rotate-secret", "{}", public_key, secret_key, &.{});
 }
 
 // JSON number for key ("key": 123), tolerating whitespace; null when absent.
@@ -1717,7 +1747,7 @@ fn jsonNumberField(json: []const u8, key: []const u8) ?i64 {
 /// The payload carries no public key: print the one we signed with.
 fn cmdKeyValidate(allocator: std.mem.Allocator, public_key: []const u8, secret_key: []const u8) !u8 {
     const stdout = std.io.getStdOut().writer();
-    const res = try execCurlWithStatus(allocator, "POST", "/keys/validate", "", public_key, secret_key, "-H 'Content-Type: application/json'");
+    const res = try execCurlWithStatus(allocator, "POST", "/keys/validate", "", public_key, secret_key, &[_][]const u8{"Content-Type: application/json"});
     defer allocator.free(res.body);
     const body = res.body;
 
@@ -2176,11 +2206,9 @@ pub fn main() !u8 {
                         const file = try std.fs.cwd().createFile(file_path, .{});
                         defer file.close();
                         try file.writeAll(bootstrap_content);
-                        // Set permissions (Unix only)
+                        // Set permissions (Unix only) on our open fd: no shell, no path re-resolution
                         if (@import("builtin").os.tag != .windows) {
-                            const chmod_cmd = try std.fmt.allocPrint(allocator, "chmod 755 {s}", .{file_path});
-                            defer allocator.free(chmod_cmd);
-                            _ = runShell(chmod_cmd);
+                            file.chmod(0o755) catch {};
                         }
                         std.debug.print("Bootstrap saved to {s}\n", .{file_path});
                     } else {
@@ -2611,9 +2639,10 @@ pub fn main() !u8 {
             defer allocator.free(url);
             const out = std.io.getStdOut().writer();
             try out.print("Opening buy credit page in browser...\nIf browser doesn't open, visit: {s}\n", .{url});
-            const open_cmd = try std.fmt.allocPrint(allocator, "xdg-open '{s}' 2>/dev/null || open '{s}' 2>/dev/null || start '{s}' 2>/dev/null", .{ url, url, url });
-            defer allocator.free(open_cmd);
-            _ = runShell(open_cmd);
+            // Spawn our opener directly with url as a lone argv element (no shell).
+            if (!runArgv(allocator, &[_][]const u8{ "xdg-open", url })) {
+                _ = runArgv(allocator, &[_][]const u8{ "open", url });
+            }
             return 0;
         }
         return try cmdKeyValidate(allocator, public_key, secret_key);
@@ -2686,7 +2715,7 @@ pub fn main() !u8 {
     try writer.writeAll(osJsonField(g_target_os) catch "");
     try writer.writeAll("}");
 
-    const result = try execCurlWithStatus(allocator, "POST", "/execute", json_buf.items, public_key, secret_key, "");
+    const result = try execCurlWithStatus(allocator, "POST", "/execute", json_buf.items, public_key, secret_key, &.{});
     const response_content = result.body;
     defer allocator.free(response_content);
     const http_status = result.status;
