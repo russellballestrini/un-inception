@@ -555,10 +555,14 @@ static NSString* UNNonEmptyString(id v) {
 /** Retry-After header (case-insensitive lookup; works on GNUstep and older macOS). */
 NSString* UNRetryAfterHeader(NSHTTPURLResponse* response) {
     NSDictionary* headers = [response allHeaderFields];
-    for (id k in headers) {
-        if ([k isKindOfClass:[NSString class]] && [(NSString*)k caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
-            id v = [headers objectForKey:k];
-            return [v isKindOfClass:[NSString class]] ? v : [v description];
+    {
+        NSEnumerator* kEnum = [headers keyEnumerator];
+        id k;
+        while ((k = [kEnum nextObject]) != nil) {
+            if ([k isKindOfClass:[NSString class]] && [(NSString*)k caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
+                id v = [headers objectForKey:k];
+                return [v isKindOfClass:[NSString class]] ? v : [v description];
+            }
         }
     }
     return nil;
@@ -567,7 +571,7 @@ NSString* UNRetryAfterHeader(NSHTTPURLResponse* response) {
 /** Parse an error body as a JSON object; nil on anything else. */
 NSDictionary* UNParseErrorBody(NSData* body) {
     if (!body || [body length] == 0) return nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+    id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
 }
 
@@ -593,11 +597,15 @@ NSInteger UNExtractRetryAfter(NSString* header, NSDictionary* json) {
         if ([sc scanInteger:&v] && [sc isAtEnd] && v >= 0) return v;
         // HTTP-date form: fall through to body hint
     }
-    for (NSString* k in [NSArray arrayWithObjects:@"retry_after_s", @"retry_after", nil]) {
-        id v = [json objectForKey:k];
-        if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
-            double d = [v doubleValue];
-            if (d >= 0) return (NSInteger)ceil(d);
+    {
+        NSEnumerator* kEnum = [[NSArray arrayWithObjects:@"retry_after_s", @"retry_after", nil] objectEnumerator];
+        NSString* k;
+        while ((k = [kEnum nextObject]) != nil) {
+            id v = [json objectForKey:k];
+            if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
+                double d = [v doubleValue];
+                if (d >= 0) return (NSInteger)ceil(d);
+            }
         }
     }
     return -1;
@@ -608,13 +616,17 @@ BOOL UNIsCreditRequired(NSInteger status, NSDictionary* json) {
     if (status == 402) return YES;
     if (status != 403) return NO;
     if (UNExtractUpgradeUrl(json)) return YES;
-    for (NSString* k in [NSArray arrayWithObjects:@"error", @"code", nil]) {
-        id v = [json objectForKey:k];
-        if (!v || v == [NSNull null]) continue;
-        NSString* str = [[v description] lowercaseString];
-        if ([str rangeOfString:@"credit"].location != NSNotFound ||
-            [str rangeOfString:@"payment"].location != NSNotFound ||
-            [str rangeOfString:@"insufficient"].location != NSNotFound) return YES;
+    {
+        NSEnumerator* kEnum = [[NSArray arrayWithObjects:@"error", @"code", nil] objectEnumerator];
+        NSString* k;
+        while ((k = [kEnum nextObject]) != nil) {
+            id v = [json objectForKey:k];
+            if (!v || v == [NSNull null]) continue;
+            NSString* str = [[v description] lowercaseString];
+            if ([str rangeOfString:@"credit"].location != NSNotFound ||
+                [str rangeOfString:@"payment"].location != NSNotFound ||
+                [str rangeOfString:@"insufficient"].location != NSNotFound) return YES;
+        }
     }
     return NO;
 }
@@ -679,8 +691,11 @@ NSString* UNHmacSha256Hex(NSString* key, NSString* message) {
     UNHmacSha256(cKey, strlen(cKey), cMessage, strlen(cMessage), digest);
 
     NSMutableString* hex = [NSMutableString stringWithCapacity:UN_SHA256_DIGEST_LENGTH * 2];
-    for (int i = 0; i < UN_SHA256_DIGEST_LENGTH; i++) {
-        [hex appendFormat:@"%02x", digest[i]];
+    {
+        int i;
+        for (i = 0; i < UN_SHA256_DIGEST_LENGTH; i++) {
+            [hex appendFormat:@"%02x", digest[i]];
+        }
     }
     return hex;
 }
@@ -755,23 +770,27 @@ void UNLoadCredentialsFromCSV(NSString* csvPath, NSInteger rowIndex, NSString** 
     NSFileManager* fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:csvPath]) return;
 
-    NSString* content = [NSString stringWithContentsOfFile:csvPath encoding:NSUTF8StringEncoding error:nil];
+    NSString* content = [NSString stringWithContentsOfFile:csvPath encoding:NSUTF8StringEncoding error:NULL];
     if (!content) return;
 
     NSArray* lines = [content componentsSeparatedByString:@"\n"];
     NSInteger dataIndex = 0;
-    for (NSString* line in lines) {
-        NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
-        if (dataIndex == rowIndex) {
-            NSArray* parts = [trimmed componentsSeparatedByString:@","];
-            if ([parts count] >= 2) {
-                *outPk = [[parts objectAtIndex:0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                *outSk = [[parts objectAtIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    {
+        NSEnumerator* lineEnum = [lines objectEnumerator];
+        NSString* line;
+        while ((line = [lineEnum nextObject]) != nil) {
+            NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
+            if (dataIndex == rowIndex) {
+                NSArray* parts = [trimmed componentsSeparatedByString:@","];
+                if ([parts count] >= 2) {
+                    *outPk = [[parts objectAtIndex:0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    *outSk = [[parts objectAtIndex:1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                }
+                return;
             }
-            return;
+            dataIndex++;
         }
-        dataIndex++;
     }
 }
 
@@ -952,7 +971,7 @@ void UNWriteLanguagesCache(NSDictionary* data) {
 
     // Create directory if needed
     if (![fm fileExistsAtPath:cacheDir]) {
-        [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:NULL];
     }
 
     NSError* error = nil;
@@ -1053,26 +1072,30 @@ NSString* UNDetectLanguageFromShebang(NSString* code) {
     if (eol.location != NSNotFound) line = [line substringToIndex:eol.location];
     NSArray* parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t"]];
     BOOL viaEnv = NO;
-    for (NSString* part in parts) {
-        if ([part length] == 0) continue;
-        NSString* tok = part;
-        if (viaEnv) {
-            if ([tok hasPrefix:@"-"]) {
-                // "-S" may be glued to its command: "-Sdeno"
-                if ([tok length] > 2 && [tok characterAtIndex:1] == 'S') tok = [tok substringFromIndex:2];
-                else continue;
-            } else if ([tok rangeOfString:@"="].location != NSNotFound) {
-                continue;  // env VAR=value assignment
+    {
+        NSEnumerator* partEnum = [parts objectEnumerator];
+        NSString* part;
+        while ((part = [partEnum nextObject]) != nil) {
+            if ([part length] == 0) continue;
+            NSString* tok = part;
+            if (viaEnv) {
+                if ([tok hasPrefix:@"-"]) {
+                    // "-S" may be glued to its command: "-Sdeno"
+                    if ([tok length] > 2 && [tok characterAtIndex:1] == 'S') tok = [tok substringFromIndex:2];
+                    else continue;
+                } else if ([tok rangeOfString:@"="].location != NSNotFound) {
+                    continue;  // env VAR=value assignment
+                }
             }
+            NSRange slash = [tok rangeOfString:@"/" options:NSBackwardsSearch];
+            NSString* base = slash.location == NSNotFound ? tok : [tok substringFromIndex:slash.location + 1];
+            if ([base length] == 0) return nil;
+            if (!viaEnv && [base isEqualToString:@"env"]) {
+                viaEnv = YES;
+                continue;
+            }
+            return UNShebangInterpreterLanguage(base);
         }
-        NSRange slash = [tok rangeOfString:@"/" options:NSBackwardsSearch];
-        NSString* base = slash.location == NSNotFound ? tok : [tok substringFromIndex:slash.location + 1];
-        if ([base length] == 0) return nil;
-        if (!viaEnv && [base isEqualToString:@"env"]) {
-            viaEnv = YES;
-            continue;
-        }
-        return UNShebangInterpreterLanguage(base);
     }
     return nil;
 }
@@ -1095,7 +1118,7 @@ NSString* UNDetectLanguage(NSString* filename) {
     // Try reading shebang
     NSFileManager* fm = [NSFileManager defaultManager];
     if ([fm fileExistsAtPath:filename]) {
-        NSString* content = [NSString stringWithContentsOfFile:filename encoding:NSUTF8StringEncoding error:nil];
+        NSString* content = [NSString stringWithContentsOfFile:filename encoding:NSUTF8StringEncoding error:NULL];
         if (content) {
             NSString* fromShebang = UNDetectLanguageFromShebang(content);
             if (fromShebang) return fromShebang;
@@ -1466,27 +1489,30 @@ NSString* UNDetectLanguage(NSString* filename) {
     NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
 
     int rateLimitHits = 0;
-    for (int i = 0; i < maxPolls; i++) {
-        int delayIdx = MIN(i, UN_POLL_DELAYS_COUNT - 1);
-        usleep(UN_POLL_DELAYS[delayIdx] * 1000);  // Convert ms to microseconds
+    {
+        int i;
+        for (i = 0; i < maxPolls; i++) {
+            int delayIdx = MIN(i, UN_POLL_DELAYS_COUNT - 1);
+            usleep(UN_POLL_DELAYS[delayIdx] * 1000);  // Convert ms to microseconds
 
-        NSDictionary* result = [self getJob:jobId];
-        if ([[result objectForKey:@"rate_limited"] boolValue]) {
-            // 429: wait (Retry-After, else 2s doubling capped at 60s), max 10 in a row
-            if (++rateLimitHits > 10) return result;
-            NSInteger secs = [result objectForKey:@"retry_after_s"] ? [[result objectForKey:@"retry_after_s"] integerValue]
-                                                      : (2L << MIN(rateLimitHits - 1, 5));
-            sleep((unsigned)MIN(60L, MAX(1L, (long)secs)));
-            continue;
-        }
-        rateLimitHits = 0;
-        if ([result objectForKey:@"status_code"]) {
-            return result;  // non-429 HTTP error: report it, don't spin
-        }
-        NSString* status = [result objectForKey:@"status"];
+            NSDictionary* result = [self getJob:jobId];
+            if ([[result objectForKey:@"rate_limited"] boolValue]) {
+                // 429: wait (Retry-After, else 2s doubling capped at 60s), max 10 in a row
+                if (++rateLimitHits > 10) return result;
+                NSInteger secs = [result objectForKey:@"retry_after_s"] ? [[result objectForKey:@"retry_after_s"] integerValue]
+                                                          : (2L << MIN(rateLimitHits - 1, 5));
+                sleep((unsigned)MIN(60L, MAX(1L, (long)secs)));
+                continue;
+            }
+            rateLimitHits = 0;
+            if ([result objectForKey:@"status_code"]) {
+                return result;  // non-429 HTTP error: report it, don't spin
+            }
+            NSString* status = [result objectForKey:@"status"];
 
-        if ([terminalStates containsObject:status]) {
-            return result;
+            if ([terminalStates containsObject:status]) {
+                return result;
+            }
         }
     }
 
@@ -1758,7 +1784,7 @@ NSDictionary* apiRequestWithStatusCLI(NSString* endpoint, NSString* method, NSDi
         return [NSDictionary dictionaryWithObjectsAndKeys:[error localizedDescription], @"error", nil];
     }
 
-    id parsed = responseData ? [NSJSONSerialization JSONObjectWithData:responseData options:0 error:nil] : nil;
+    id parsed = responseData ? [NSJSONSerialization JSONObjectWithData:responseData options:0 error:NULL] : nil;
     NSDictionary* result = [parsed isKindOfClass:[NSDictionary class]] ? parsed : [NSDictionary dictionary];
     // Fold a numeric Retry-After header into the body so callers read one field
     NSString* retryHeader = UNRetryAfterHeader(response);
@@ -1869,15 +1895,23 @@ NSDictionary* apiRequestPutTextCLI(NSString* endpoint, NSString* content, NSStri
 
 NSString* buildEnvContent(NSArray* envVars, NSString* envFile) {
     NSMutableArray* lines = [NSMutableArray array];
-    for (NSString* var in envVars) {
-        [lines addObject:var];
+    {
+        NSEnumerator* varEnum = [envVars objectEnumerator];
+        NSString* var;
+        while ((var = [varEnum nextObject]) != nil) {
+            [lines addObject:var];
+        }
     }
     if (envFile && [[NSFileManager defaultManager] fileExistsAtPath:envFile]) {
-        NSString* fileContent = [NSString stringWithContentsOfFile:envFile encoding:NSUTF8StringEncoding error:nil];
-        for (NSString* line in [fileContent componentsSeparatedByString:@"\n"]) {
-            NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-            if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
-            [lines addObject:line];
+        NSString* fileContent = [NSString stringWithContentsOfFile:envFile encoding:NSUTF8StringEncoding error:NULL];
+        {
+            NSEnumerator* lineEnum = [[fileContent componentsSeparatedByString:@"\n"] objectEnumerator];
+            NSString* line;
+            while ((line = [lineEnum nextObject]) != nil) {
+                NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
+                [lines addObject:line];
+            }
         }
     }
     return [lines componentsJoinedByString:@"\n"];
@@ -1887,7 +1921,7 @@ NSString* buildEnvContent(NSArray* envVars, NSString* envFile) {
 void serviceEnvStatus(NSString* serviceId, NSString* publicKey, NSString* secretKey) {
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env", serviceId];
     NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-    NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+    NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
     NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
     printf("%s\n", [jsonString UTF8String]);
 }
@@ -1895,7 +1929,7 @@ void serviceEnvStatus(NSString* serviceId, NSString* publicKey, NSString* secret
 void serviceEnvSet(NSString* serviceId, NSString* content, NSString* publicKey, NSString* secretKey) {
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env", serviceId];
     NSDictionary* result = apiRequestPutTextCLI(endpoint, content, publicKey, secretKey);
-    NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+    NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
     NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
     printf("%s\n", [jsonString UTF8String]);
 }
@@ -1929,25 +1963,28 @@ void cmdExecute(NSArray* args) {
     NSString* network = nil;
     int vcpu = 0;
 
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        NSString* arg = [args objectAtIndex:i];
-        if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
-            NSArray* parts = [[args objectAtIndex:++i] componentsSeparatedByString:@"="];
-            if ([parts count] >= 2) {
-                [envVars setObject:[[parts subarrayWithRange:NSMakeRange(1, [parts count] - 1)] componentsJoinedByString:@"="] forKey:[parts objectAtIndex:0]];
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            NSString* arg = [args objectAtIndex:i];
+            if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+                NSArray* parts = [[args objectAtIndex:++i] componentsSeparatedByString:@"="];
+                if ([parts count] >= 2) {
+                    [envVars setObject:[[parts subarrayWithRange:NSMakeRange(1, [parts count] - 1)] componentsJoinedByString:@"="] forKey:[parts objectAtIndex:0]];
+                }
+            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+                [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-a"]) {
+                artifacts = YES;
+            } else if ([arg isEqualToString:@"-o"] && i + 1 < [args count]) {
+                outputDir = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+                network = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
+                vcpu = [[args objectAtIndex:++i] intValue];
+            } else if (![arg hasPrefix:@"-"]) {
+                sourceFile = arg;
             }
-        } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
-            [inputFiles addObject:[args objectAtIndex:++i]];
-        } else if ([arg isEqualToString:@"-a"]) {
-            artifacts = YES;
-        } else if ([arg isEqualToString:@"-o"] && i + 1 < [args count]) {
-            outputDir = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
-            network = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
-            vcpu = [[args objectAtIndex:++i] intValue];
-        } else if (![arg hasPrefix:@"-"]) {
-            sourceFile = arg;
         }
     }
 
@@ -1989,18 +2026,22 @@ void cmdExecute(NSArray* args) {
 
     if ([inputFiles count] > 0) {
         NSMutableArray* files = [NSMutableArray array];
-        for (NSString* filepath in inputFiles) {
-            if (![fm fileExistsAtPath:filepath]) {
-                fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                        [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                exit(1);
+        {
+            NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
+            NSString* filepath;
+            while ((filepath = [filepathEnum nextObject]) != nil) {
+                if (![fm fileExistsAtPath:filepath]) {
+                    fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                            [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                NSData* content = [NSData dataWithContentsOfFile:filepath];
+                NSString* b64Content = [content base64EncodedStringWithOptions:0];
+                [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                    [filepath lastPathComponent], @"filename",
+                    b64Content, @"content_base64",
+                    nil]];
             }
-            NSData* content = [NSData dataWithContentsOfFile:filepath];
-            NSString* b64Content = [content base64EncodedStringWithOptions:0];
-            [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                [filepath lastPathComponent], @"filename",
-                b64Content, @"content_base64",
-                nil]];
         }
         [payload setObject:files forKey:@"input_files"];
     }
@@ -2023,15 +2064,19 @@ void cmdExecute(NSArray* args) {
     }
 
     if (artifacts && [result objectForKey:@"artifacts"]) {
-        [fm createDirectoryAtPath:outputDir withIntermediateDirectories:YES attributes:nil error:nil];
-        for (NSDictionary* artifact in [result objectForKey:@"artifacts"]) {
-            NSString* filename = [artifact objectForKey:@"filename"];
-            NSString* b64Content = [artifact objectForKey:@"content_base64"];
-            NSData* content = UN_AUTORELEASE([[NSData alloc] initWithBase64EncodedString:b64Content options:0]);
-            NSString* path = [outputDir stringByAppendingPathComponent:filename];
-            [content writeToFile:path atomically:YES];
-            [fm setAttributes:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:0755], NSFilePosixPermissions, nil] ofItemAtPath:path error:nil];
-            fprintf(stderr, "%sSaved: %s%s\n", [GREEN UTF8String], [path UTF8String], [RESET UTF8String]);
+        [fm createDirectoryAtPath:outputDir withIntermediateDirectories:YES attributes:nil error:NULL];
+        {
+            NSEnumerator* artifactEnum = [[result objectForKey:@"artifacts"] objectEnumerator];
+            NSDictionary* artifact;
+            while ((artifact = [artifactEnum nextObject]) != nil) {
+                NSString* filename = [artifact objectForKey:@"filename"];
+                NSString* b64Content = [artifact objectForKey:@"content_base64"];
+                NSData* content = UN_AUTORELEASE([[NSData alloc] initWithBase64EncodedString:b64Content options:0]);
+                NSString* path = [outputDir stringByAppendingPathComponent:filename];
+                [content writeToFile:path atomically:YES];
+                [fm setAttributes:[NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:0755], NSFilePosixPermissions, nil] ofItemAtPath:path error:NULL];
+                fprintf(stderr, "%sSaved: %s%s\n", [GREEN UTF8String], [path UTF8String], [RESET UTF8String]);
+            }
         }
     }
 
@@ -2049,20 +2094,23 @@ void cmdSession(NSArray* args) {
     int vcpu = 0;
     NSMutableArray* inputFiles = [NSMutableArray array];
 
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        NSString* arg = [args objectAtIndex:i];
-        if ([arg isEqualToString:@"--list"]) {
-            listMode = YES;
-        } else if ([arg isEqualToString:@"--kill"] && i + 1 < [args count]) {
-            killId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--shell"] && i + 1 < [args count]) {
-            shell = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
-            [inputFiles addObject:[args objectAtIndex:++i]];
-        } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
-            network = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
-            vcpu = [[args objectAtIndex:++i] intValue];
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            NSString* arg = [args objectAtIndex:i];
+            if ([arg isEqualToString:@"--list"]) {
+                listMode = YES;
+            } else if ([arg isEqualToString:@"--kill"] && i + 1 < [args count]) {
+                killId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--shell"] && i + 1 < [args count]) {
+                shell = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+                [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+                network = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
+                vcpu = [[args objectAtIndex:++i] intValue];
+            }
         }
     }
 
@@ -2073,12 +2121,16 @@ void cmdSession(NSArray* args) {
             printf("No active sessions\n");
         } else {
             printf("%-40s %-10s %-10s %s\n", "ID", "Shell", "Status", "Created");
-            for (NSDictionary* s in sessions) {
-                printf("%-40s %-10s %-10s %s\n",
-                       [[s objectForKey:@"id"] UTF8String],
-                       [[s objectForKey:@"shell"] UTF8String],
-                       [[s objectForKey:@"status"] UTF8String],
-                       [[s objectForKey:@"created_at"] UTF8String]);
+            {
+                NSEnumerator* sEnum = [sessions objectEnumerator];
+                NSDictionary* s;
+                while ((s = [sEnum nextObject]) != nil) {
+                    printf("%-40s %-10s %-10s %s\n",
+                           [[s objectForKey:@"id"] UTF8String],
+                           [[s objectForKey:@"shell"] UTF8String],
+                           [[s objectForKey:@"status"] UTF8String],
+                           [[s objectForKey:@"created_at"] UTF8String]);
+                }
             }
         }
         return;
@@ -2101,18 +2153,22 @@ void cmdSession(NSArray* args) {
     if ([inputFiles count] > 0) {
         NSFileManager* fm = [NSFileManager defaultManager];
         NSMutableArray* files = [NSMutableArray array];
-        for (NSString* filepath in inputFiles) {
-            if (![fm fileExistsAtPath:filepath]) {
-                fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                        [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                exit(1);
+        {
+            NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
+            NSString* filepath;
+            while ((filepath = [filepathEnum nextObject]) != nil) {
+                if (![fm fileExistsAtPath:filepath]) {
+                    fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                            [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                NSData* content = [NSData dataWithContentsOfFile:filepath];
+                NSString* b64Content = [content base64EncodedStringWithOptions:0];
+                [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                    [filepath lastPathComponent], @"filename",
+                    b64Content, @"content_base64",
+                    nil]];
             }
-            NSData* content = [NSData dataWithContentsOfFile:filepath];
-            NSString* b64Content = [content base64EncodedStringWithOptions:0];
-            [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                [filepath lastPathComponent], @"filename",
-                b64Content, @"content_base64",
-                nil]];
         }
         [payload setObject:files forKey:@"input_files"];
     }
@@ -2165,12 +2221,15 @@ void cmdService(NSArray* args) {
         NSString* envAction = [args objectAtIndex:1];
         NSString* envTarget = [args objectAtIndex:2];
 
-        for (NSUInteger i = 3; i < [args count]; i++) {
-            NSString* arg = [args objectAtIndex:i];
-            if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
-                [envVars addObject:[args objectAtIndex:++i]];
-            } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
-                envFile = [args objectAtIndex:++i];
+        {
+            NSUInteger i;
+            for (i = 3; i < [args count]; i++) {
+                NSString* arg = [args objectAtIndex:i];
+                if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+                    [envVars addObject:[args objectAtIndex:++i]];
+                } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
+                    envFile = [args objectAtIndex:++i];
+                }
             }
         }
 
@@ -2195,46 +2254,49 @@ void cmdService(NSArray* args) {
         return;
     }
 
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        NSString* arg = [args objectAtIndex:i];
-        if ([arg isEqualToString:@"--list"]) {
-            listMode = YES;
-        } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
-            infoId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--logs"] && i + 1 < [args count]) {
-            logsId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--freeze"] && i + 1 < [args count]) {
-            sleepId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--unfreeze"] && i + 1 < [args count]) {
-            wakeId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--destroy"] && i + 1 < [args count]) {
-            destroyId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
-            name = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
-            ports = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--type"] && i + 1 < [args count]) {
-            type = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--bootstrap"] && i + 1 < [args count]) {
-            bootstrap = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--bootstrap-file"] && i + 1 < [args count]) {
-            bootstrapFile = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
-            [inputFiles addObject:[args objectAtIndex:++i]];
-        } else if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
-            [envVars addObject:[args objectAtIndex:++i]];
-        } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
-            envFile = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
-            network = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
-            vcpu = [[args objectAtIndex:++i] intValue];
-        } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
-            unfreezeOnDemand = YES;
-        } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"] && i + 2 < [args count]) {
-            setUnfreezeOnDemandId = [args objectAtIndex:++i];
-            NSString* enabledStr = [args objectAtIndex:++i];
-            setUnfreezeOnDemandEnabled = [enabledStr isEqualToString:@"true"] || [enabledStr isEqualToString:@"1"];
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            NSString* arg = [args objectAtIndex:i];
+            if ([arg isEqualToString:@"--list"]) {
+                listMode = YES;
+            } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
+                infoId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--logs"] && i + 1 < [args count]) {
+                logsId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--freeze"] && i + 1 < [args count]) {
+                sleepId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--unfreeze"] && i + 1 < [args count]) {
+                wakeId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--destroy"] && i + 1 < [args count]) {
+                destroyId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
+                name = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
+                ports = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--type"] && i + 1 < [args count]) {
+                type = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--bootstrap"] && i + 1 < [args count]) {
+                bootstrap = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--bootstrap-file"] && i + 1 < [args count]) {
+                bootstrapFile = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
+                [inputFiles addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"-e"] && i + 1 < [args count]) {
+                [envVars addObject:[args objectAtIndex:++i]];
+            } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
+                envFile = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+                network = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
+                vcpu = [[args objectAtIndex:++i] intValue];
+            } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
+                unfreezeOnDemand = YES;
+            } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"] && i + 2 < [args count]) {
+                setUnfreezeOnDemandId = [args objectAtIndex:++i];
+                NSString* enabledStr = [args objectAtIndex:++i];
+                setUnfreezeOnDemandEnabled = [enabledStr isEqualToString:@"true"] || [enabledStr isEqualToString:@"1"];
+            }
         }
     }
 
@@ -2253,17 +2315,21 @@ void cmdService(NSArray* args) {
             printf("No services\n");
         } else {
             printf("%-20s %-15s %-10s %-15s %s\n", "ID", "Name", "Status", "Ports", "Domains");
-            for (NSDictionary* s in services) {
-                NSArray* portArray = [s objectForKey:@"ports"];
-                NSArray* domainArray = [s objectForKey:@"domains"];
-                NSString* portStr = [portArray componentsJoinedByString:@","];
-                NSString* domainStr = [domainArray componentsJoinedByString:@","];
-                printf("%-20s %-15s %-10s %-15s %s\n",
-                       [[s objectForKey:@"id"] UTF8String],
-                       [[s objectForKey:@"name"] UTF8String],
-                       [[s objectForKey:@"status"] UTF8String],
-                       [portStr UTF8String],
-                       [domainStr UTF8String]);
+            {
+                NSEnumerator* sEnum = [services objectEnumerator];
+                NSDictionary* s;
+                while ((s = [sEnum nextObject]) != nil) {
+                    NSArray* portArray = [s objectForKey:@"ports"];
+                    NSArray* domainArray = [s objectForKey:@"domains"];
+                    NSString* portStr = [portArray componentsJoinedByString:@","];
+                    NSString* domainStr = [domainArray componentsJoinedByString:@","];
+                    printf("%-20s %-15s %-10s %-15s %s\n",
+                           [[s objectForKey:@"id"] UTF8String],
+                           [[s objectForKey:@"name"] UTF8String],
+                           [[s objectForKey:@"status"] UTF8String],
+                           [portStr UTF8String],
+                           [domainStr UTF8String]);
+                }
             }
         }
         return;
@@ -2272,7 +2338,7 @@ void cmdService(NSArray* args) {
     if (infoId) {
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -2327,8 +2393,12 @@ void cmdService(NSArray* args) {
         if (ports) {
             NSArray* portStrings = [ports componentsSeparatedByString:@","];
             NSMutableArray* portNumbers = [NSMutableArray array];
-            for (NSString* p in portStrings) {
-                [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+            {
+                NSEnumerator* pEnum = [portStrings objectEnumerator];
+                NSString* p;
+                while ((p = [pEnum nextObject]) != nil) {
+                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+                }
             }
             [payload setObject:portNumbers forKey:@"ports"];
         }
@@ -2339,7 +2409,7 @@ void cmdService(NSArray* args) {
         if (bootstrapFile) {
             NSFileManager* fm = [NSFileManager defaultManager];
             if ([fm fileExistsAtPath:bootstrapFile]) {
-                NSString* content = [NSString stringWithContentsOfFile:bootstrapFile encoding:NSUTF8StringEncoding error:nil];
+                NSString* content = [NSString stringWithContentsOfFile:bootstrapFile encoding:NSUTF8StringEncoding error:NULL];
                 if (content) [payload setObject:content forKey:@"bootstrap_content"];
             } else {
                 fprintf(stderr, "%sError: Bootstrap file not found: %s%s\n",
@@ -2351,18 +2421,22 @@ void cmdService(NSArray* args) {
         if ([inputFiles count] > 0) {
             NSFileManager* fm = [NSFileManager defaultManager];
             NSMutableArray* files = [NSMutableArray array];
-            for (NSString* filepath in inputFiles) {
-                if (![fm fileExistsAtPath:filepath]) {
-                    fprintf(stderr, "%sError: Input file not found: %s%s\n",
-                            [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
-                    exit(1);
+            {
+                NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
+                NSString* filepath;
+                while ((filepath = [filepathEnum nextObject]) != nil) {
+                    if (![fm fileExistsAtPath:filepath]) {
+                        fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                                [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                        exit(1);
+                    }
+                    NSData* content = [NSData dataWithContentsOfFile:filepath];
+                    NSString* b64Content = [content base64EncodedStringWithOptions:0];
+                    [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                        [filepath lastPathComponent], @"filename",
+                        b64Content, @"content_base64",
+                        nil]];
                 }
-                NSData* content = [NSData dataWithContentsOfFile:filepath];
-                NSString* b64Content = [content base64EncodedStringWithOptions:0];
-                [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                    [filepath lastPathComponent], @"filename",
-                    b64Content, @"content_base64",
-                    nil]];
             }
             [payload setObject:files forKey:@"input_files"];
         }
@@ -2446,10 +2520,14 @@ NSString* UNCredentialsCsvPath(void) {
         index = [env objectForKey:@"UNSANDBOX_ACCOUNT"] ? [[env objectForKey:@"UNSANDBOX_ACCOUNT"] integerValue] : 0;
     }
     NSString* homeCsv = [UNHomeDirectory() stringByAppendingPathComponent:@".unsandbox/accounts.csv"];
-    for (NSString* path in [NSArray arrayWithObjects:homeCsv, @"accounts.csv", nil]) {
-        NSString* pk = nil, *sk = nil;
-        UNLoadCredentialsFromCSV(path, index, &pk, &sk);
-        if ([pk length] > 0) return path;
+    {
+        NSEnumerator* pathEnum = [[NSArray arrayWithObjects:homeCsv, @"accounts.csv", nil] objectEnumerator];
+        NSString* path;
+        while ((path = [pathEnum nextObject]) != nil) {
+            NSString* pk = nil, *sk = nil;
+            UNLoadCredentialsFromCSV(path, index, &pk, &sk);
+            if ([pk length] > 0) return path;
+        }
     }
     return nil;
 }
@@ -2459,20 +2537,23 @@ NSString* UNCredentialsCsvPath(void) {
  * line, field, comment and the order stay as they are. Written via UNWritePrivateAtomic.
  */
 BOOL UNRewriteAccountsCsv(NSString* path, NSString* publicKey, NSString* newSecret) {
-    NSString* content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSString* content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
     if (!content) return NO;
     NSMutableArray* lines = UN_AUTORELEASE([[content componentsSeparatedByString:@"\n"] mutableCopy]);
     BOOL changed = NO;
-    for (NSUInteger i = 0; i < [lines count]; i++) {
-        NSString* trimmed = [[lines objectAtIndex:i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
-        NSMutableArray* fields = UN_AUTORELEASE([[[lines objectAtIndex:i] componentsSeparatedByString:@","] mutableCopy]);
-        if ([fields count] >= 2 &&
-            [[[fields objectAtIndex:0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:publicKey]) {
-            [fields replaceObjectAtIndex:1 withObject:newSecret];
-            [lines replaceObjectAtIndex:i withObject:[fields componentsJoinedByString:@","]];
-            changed = YES;
-            break;
+    {
+        NSUInteger i;
+        for (i = 0; i < [lines count]; i++) {
+            NSString* trimmed = [[lines objectAtIndex:i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed length] == 0 || [trimmed hasPrefix:@"#"]) continue;
+            NSMutableArray* fields = UN_AUTORELEASE([[[lines objectAtIndex:i] componentsSeparatedByString:@","] mutableCopy]);
+            if ([fields count] >= 2 &&
+                [[[fields objectAtIndex:0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:publicKey]) {
+                [fields replaceObjectAtIndex:1 withObject:newSecret];
+                [lines replaceObjectAtIndex:i withObject:[fields componentsJoinedByString:@","]];
+                changed = YES;
+                break;
+            }
         }
     }
     if (!changed) return NO;
@@ -2508,7 +2589,7 @@ static NSDictionary* UNRotatePost(NSString* publicKey, NSString* secretKey, NSSt
         exit(4);
     }
     if (outRetryAfter) *outRetryAfter = UNRetryAfterHeader(response);
-    id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     return [json isKindOfClass:[NSDictionary class]] ? json : [NSDictionary dictionary];
 }
 
@@ -2521,7 +2602,10 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
     unsigned char digest[UN_SHA256_DIGEST_LENGTH];
     UNSha256(pk, strlen(pk), digest);
     NSMutableString* hex = [NSMutableString string];
-    for (int i = 0; i < 8; i++) [hex appendFormat:@"%02x", digest[i]];
+    {
+        int i;
+        for (i = 0; i < 8; i++) [hex appendFormat:@"%02x", digest[i]];
+    }
     NSString* challengeFile = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"rotate-%@.challenge", hex]];
 
     NSInteger status = 0;
@@ -2533,7 +2617,7 @@ void cmdKeyRotate(NSString* publicKey, NSString* secretKey, NSString* otpArg) {
             fprintf(stderr, "Error: refusing to read %s: it is a symlink\n", [challengeFile UTF8String]);
             exit(2);
         }
-        NSString* challenge = [NSString stringWithContentsOfFile:challengeFile encoding:NSUTF8StringEncoding error:nil];
+        NSString* challenge = [NSString stringWithContentsOfFile:challengeFile encoding:NSUTF8StringEncoding error:NULL];
         if (!challenge) {
             fprintf(stderr, "Error: no rotation in progress; run: un key --rotate\n");
             exit(2);
@@ -2621,13 +2705,16 @@ void cmdKey(NSArray* args) {
     BOOL rotate = NO;
     BOOL buyCredit = NO;
     NSString* otp = nil;
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        if ([[args objectAtIndex:i] isEqualToString:@"--buy-credit"]) {
-            buyCredit = YES;
-        } else if ([[args objectAtIndex:i] isEqualToString:@"--rotate"]) {
-            rotate = YES;
-        } else if ([[args objectAtIndex:i] isEqualToString:@"--otp"] && i + 1 < [args count]) {
-            otp = [args objectAtIndex:++i];
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            if ([[args objectAtIndex:i] isEqualToString:@"--buy-credit"]) {
+                buyCredit = YES;
+            } else if ([[args objectAtIndex:i] isEqualToString:@"--rotate"]) {
+                rotate = YES;
+            } else if ([[args objectAtIndex:i] isEqualToString:@"--otp"] && i + 1 < [args count]) {
+                otp = [args objectAtIndex:++i];
+            }
         }
     }
     if (rotate) {
@@ -2671,7 +2758,7 @@ void cmdKey(NSArray* args) {
         fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [([error localizedDescription] ?: @"request failed") UTF8String], [RESET UTF8String]);
         exit(1);
     }
-    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     NSDictionary* result = [parsed isKindOfClass:[NSDictionary class]] ? parsed : [NSDictionary dictionary];
 
     NSString* state = nil;
@@ -2770,51 +2857,54 @@ void cmdImage(NSArray* args) {
     NSString* transferId = nil;
     NSString* toKey = nil;
 
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        NSString* arg = [args objectAtIndex:i];
-        if ([arg isEqualToString:@"--list"] || [arg isEqualToString:@"-l"]) {
-            listMode = YES;
-        } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
-            infoId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--delete"] && i + 1 < [args count]) {
-            deleteId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--lock"] && i + 1 < [args count]) {
-            lockId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
-            unlockId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--publish"] && i + 1 < [args count]) {
-            publishId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--source-type"] && i + 1 < [args count]) {
-            sourceType = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--visibility"] && i + 2 < [args count]) {
-            visibilityId = [args objectAtIndex:++i];
-            visibilityMode = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--spawn"] && i + 1 < [args count]) {
-            spawnId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--clone"] && i + 1 < [args count]) {
-            cloneId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
-            name = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
-            ports = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--grant"] && i + 1 < [args count]) {
-            grantId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--revoke"] && i + 1 < [args count]) {
-            revokeId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--trusted"] && i + 1 < [args count]) {
-            trustedId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--trusted-key"] && i + 1 < [args count]) {
-            trustedKey = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--transfer"] && i + 1 < [args count]) {
-            transferId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--to-key"] && i + 1 < [args count]) {
-            toKey = [args objectAtIndex:++i];
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            NSString* arg = [args objectAtIndex:i];
+            if ([arg isEqualToString:@"--list"] || [arg isEqualToString:@"-l"]) {
+                listMode = YES;
+            } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
+                infoId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--delete"] && i + 1 < [args count]) {
+                deleteId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--lock"] && i + 1 < [args count]) {
+                lockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
+                unlockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--publish"] && i + 1 < [args count]) {
+                publishId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--source-type"] && i + 1 < [args count]) {
+                sourceType = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--visibility"] && i + 2 < [args count]) {
+                visibilityId = [args objectAtIndex:++i];
+                visibilityMode = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--spawn"] && i + 1 < [args count]) {
+                spawnId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--clone"] && i + 1 < [args count]) {
+                cloneId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
+                name = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
+                ports = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--grant"] && i + 1 < [args count]) {
+                grantId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--revoke"] && i + 1 < [args count]) {
+                revokeId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--trusted"] && i + 1 < [args count]) {
+                trustedId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--trusted-key"] && i + 1 < [args count]) {
+                trustedKey = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--transfer"] && i + 1 < [args count]) {
+                transferId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--to-key"] && i + 1 < [args count]) {
+                toKey = [args objectAtIndex:++i];
+            }
         }
     }
 
     if (listMode) {
         NSDictionary* result = apiRequestCLI(@"/images", @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -2823,7 +2913,7 @@ void cmdImage(NSArray* args) {
     if (infoId) {
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -2893,7 +2983,7 @@ void cmdImage(NSArray* args) {
         if (name) [payload setObject:name forKey:@"name"];
 
         NSDictionary* result = apiRequestCLI(@"/images/publish", @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sImage published%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -2915,14 +3005,18 @@ void cmdImage(NSArray* args) {
         if (ports) {
             NSArray* portStrings = [ports componentsSeparatedByString:@","];
             NSMutableArray* portNumbers = [NSMutableArray array];
-            for (NSString* p in portStrings) {
-                [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+            {
+                NSEnumerator* pEnum = [portStrings objectEnumerator];
+                NSString* p;
+                while ((p = [pEnum nextObject]) != nil) {
+                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+                }
             }
             [payload setObject:portNumbers forKey:@"ports"];
         }
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sService spawned from image%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -2935,7 +3029,7 @@ void cmdImage(NSArray* args) {
         if (name) [payload setObject:name forKey:@"name"];
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sImage cloned%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -2969,7 +3063,7 @@ void cmdImage(NSArray* args) {
     if (trustedId) {
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/trusted", trustedId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -2986,7 +3080,7 @@ void cmdImage(NSArray* args) {
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"POST", payload, publicKey, secretKey, &statusCode);
 
         if (statusCode == 428) {
-            NSData* bodyData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            NSData* bodyData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
             NSString* bodyStr = UN_AUTORELEASE([[NSString alloc] initWithData:bodyData encoding:NSUTF8StringEncoding]);
             if (handleSudoChallenge(response, @"POST", endpoint, bodyStr, publicKey, secretKey)) {
                 printf("%sImage transferred to %s%s\n", [GREEN UTF8String], [toKey UTF8String], [RESET UTF8String]);
@@ -3031,40 +3125,43 @@ void cmdSnapshot(NSArray* args) {
     NSString* ports = nil;
     BOOL hot = NO;
 
-    for (NSUInteger i = 0; i < [args count]; i++) {
-        NSString* arg = [args objectAtIndex:i];
-        if ([arg isEqualToString:@"--list"] || [arg isEqualToString:@"-l"]) {
-            listMode = YES;
-        } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
-            infoId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--session"] && i + 1 < [args count]) {
-            sessionId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--service"] && i + 1 < [args count]) {
-            serviceId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--restore"] && i + 1 < [args count]) {
-            restoreId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--delete"] && i + 1 < [args count]) {
-            deleteId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--lock"] && i + 1 < [args count]) {
-            lockId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
-            unlockId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--clone"] && i + 1 < [args count]) {
-            cloneId = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--clone-type"] && i + 1 < [args count]) {
-            cloneType = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
-            name = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
-            ports = [args objectAtIndex:++i];
-        } else if ([arg isEqualToString:@"--hot"]) {
-            hot = YES;
+    {
+        NSUInteger i;
+        for (i = 0; i < [args count]; i++) {
+            NSString* arg = [args objectAtIndex:i];
+            if ([arg isEqualToString:@"--list"] || [arg isEqualToString:@"-l"]) {
+                listMode = YES;
+            } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
+                infoId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--session"] && i + 1 < [args count]) {
+                sessionId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--service"] && i + 1 < [args count]) {
+                serviceId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--restore"] && i + 1 < [args count]) {
+                restoreId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--delete"] && i + 1 < [args count]) {
+                deleteId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--lock"] && i + 1 < [args count]) {
+                lockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
+                unlockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--clone"] && i + 1 < [args count]) {
+                cloneId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--clone-type"] && i + 1 < [args count]) {
+                cloneType = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
+                name = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
+                ports = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--hot"]) {
+                hot = YES;
+            }
         }
     }
 
     if (listMode) {
         NSDictionary* result = apiRequestCLI(@"/snapshots", @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -3073,7 +3170,7 @@ void cmdSnapshot(NSArray* args) {
     if (infoId) {
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
         return;
@@ -3086,7 +3183,7 @@ void cmdSnapshot(NSArray* args) {
         if (hot) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"hot"];
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sSnapshot created%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -3100,7 +3197,7 @@ void cmdSnapshot(NSArray* args) {
         if (hot) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"hot"];
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sSnapshot created%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -3110,7 +3207,7 @@ void cmdSnapshot(NSArray* args) {
     if (restoreId) {
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/restore", restoreId];
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sSnapshot restored%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -3176,14 +3273,18 @@ void cmdSnapshot(NSArray* args) {
         if (ports) {
             NSArray* portStrings = [ports componentsSeparatedByString:@","];
             NSMutableArray* portNumbers = [NSMutableArray array];
-            for (NSString* p in portStrings) {
-                [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+            {
+                NSEnumerator* pEnum = [portStrings objectEnumerator];
+                NSString* p;
+                while ((p = [pEnum nextObject]) != nil) {
+                    [portNumbers addObject:[NSNumber numberWithInt:[p intValue]]];
+                }
             }
             [payload setObject:portNumbers forKey:@"ports"];
         }
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%sSnapshot cloned%s\n", [GREEN UTF8String], [RESET UTF8String]);
         printf("%s\n", [jsonString UTF8String]);
@@ -3235,7 +3336,7 @@ static NSString* UNPaasCursorPath(void) {
 
 static NSString* UNPaasCursorRead(void) {
     NSString* p = UNPaasCursorPath();
-    NSString* txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString* txt = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL] : nil;
     long ts = txt ? atol([txt UTF8String]) : 0;
     if (ts <= 0) return nil;
     long ago = (long)[[NSDate date] timeIntervalSince1970] - ts;
@@ -3247,7 +3348,7 @@ static void UNPaasCursorWrite(void) {
     if (!p) return;
     mkdir([[p stringByDeletingLastPathComponent] fileSystemRepresentation], 0700);
     NSString* now = [NSString stringWithFormat:@"%ld\n", (long)[[NSDate date] timeIntervalSince1970]];
-    [now writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [now writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
 static void UNPaasTagged(NSString* src, NSString* line) {
@@ -3311,7 +3412,7 @@ static void UNPaasTagged(NSString* src, NSString* line) {
             NSString* payload = [line substringFromIndex:6];
             if ([payload isEqualToString:@":keepalive"]) continue;
             [self setLastRecv:[NSDate date]];
-            id obj = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            id obj = [NSJSONSerialization JSONObjectWithData:[payload dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
             if ([obj isKindOfClass:[NSDictionary class]]) {
                 NSString* l = [obj objectForKey:@"line"];
                 NSString* src = [obj objectForKey:@"source"];
@@ -3405,28 +3506,31 @@ int cmdPaasLogs(NSArray* args) {
     NSString *since = nil, *grepPattern = nil, *level = nil, *cliPk = nil, *cliSk = nil;
     BOOL follow = NO, json = NO;
     NSUInteger n = [args count];
-    for (NSUInteger i = 0; i < n; i++) {
-        NSString* a = [args objectAtIndex:i];
-        BOOL hasNext = i + 1 < n;
-        if ([a isEqualToString:@"-p"] && hasNext) cliPk = [args objectAtIndex:++i];
-        else if ([a isEqualToString:@"-k"] && hasNext) cliSk = [args objectAtIndex:++i];
-        else if ([a isEqualToString:@"--account"] && hasNext) g_accountIndex = [[args objectAtIndex:++i] integerValue];
-        else if ([a isEqualToString:@"--source"] && hasNext) source = [args objectAtIndex:++i];
-        else if ([a isEqualToString:@"--all"]) source = @"all";
-        else if ([a isEqualToString:@"--api"]) source = @"api";
-        else if ([a isEqualToString:@"--portal"]) source = @"portal";
-        else if ([a isEqualToString:@"--pool"] && hasNext) source = [NSString stringWithFormat:@"pool/%@", [args objectAtIndex:++i]];
-        else if (([a isEqualToString:@"--lines"] || [a isEqualToString:@"-n"]) && hasNext) {
-            lines = [[args objectAtIndex:++i] integerValue];
-            if (lines < 1) lines = 1;
-            if (lines > 10000) lines = 10000;
+    {
+        NSUInteger i;
+        for (i = 0; i < n; i++) {
+            NSString* a = [args objectAtIndex:i];
+            BOOL hasNext = i + 1 < n;
+            if ([a isEqualToString:@"-p"] && hasNext) cliPk = [args objectAtIndex:++i];
+            else if ([a isEqualToString:@"-k"] && hasNext) cliSk = [args objectAtIndex:++i];
+            else if ([a isEqualToString:@"--account"] && hasNext) g_accountIndex = [[args objectAtIndex:++i] integerValue];
+            else if ([a isEqualToString:@"--source"] && hasNext) source = [args objectAtIndex:++i];
+            else if ([a isEqualToString:@"--all"]) source = @"all";
+            else if ([a isEqualToString:@"--api"]) source = @"api";
+            else if ([a isEqualToString:@"--portal"]) source = @"portal";
+            else if ([a isEqualToString:@"--pool"] && hasNext) source = [NSString stringWithFormat:@"pool/%@", [args objectAtIndex:++i]];
+            else if (([a isEqualToString:@"--lines"] || [a isEqualToString:@"-n"]) && hasNext) {
+                lines = [[args objectAtIndex:++i] integerValue];
+                if (lines < 1) lines = 1;
+                if (lines > 10000) lines = 10000;
+            }
+            else if ([a isEqualToString:@"--since"] && hasNext) since = [args objectAtIndex:++i];
+            else if ([a isEqualToString:@"--grep"] && hasNext) grepPattern = [args objectAtIndex:++i];
+            else if (([a isEqualToString:@"--level"] || [a isEqualToString:@"-l"]) && hasNext) level = [args objectAtIndex:++i];
+            else if ([a isEqualToString:@"--follow"] || [a isEqualToString:@"-f"]) follow = YES;
+            else if ([a isEqualToString:@"--json"]) json = YES;
+            else if ([a isEqualToString:@"-h"] || [a isEqualToString:@"--help"]) { UNPaasHelp(); return 0; }
         }
-        else if ([a isEqualToString:@"--since"] && hasNext) since = [args objectAtIndex:++i];
-        else if ([a isEqualToString:@"--grep"] && hasNext) grepPattern = [args objectAtIndex:++i];
-        else if (([a isEqualToString:@"--level"] || [a isEqualToString:@"-l"]) && hasNext) level = [args objectAtIndex:++i];
-        else if ([a isEqualToString:@"--follow"] || [a isEqualToString:@"-f"]) follow = YES;
-        else if ([a isEqualToString:@"--json"]) json = YES;
-        else if ([a isEqualToString:@"-h"] || [a isEqualToString:@"--help"]) { UNPaasHelp(); return 0; }
     }
 
     NSString *publicKey = nil, *secretKey = nil;
@@ -3447,7 +3551,7 @@ int cmdPaasLogs(NSArray* args) {
         fprintf(stderr, "Error: Network error fetching logs: %s\n", [[error localizedDescription] UTF8String]);
         return 1;
     }
-    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
     if (status != 200) {
         NSDictionary* errJson = [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
         // 402 / credit-required 403 / 429: API message, top-up URL, retry hint
@@ -3467,11 +3571,15 @@ int cmdPaasLogs(NSArray* args) {
         fprintf(stderr, "Error: Invalid response format\n");
         return 1;
     }
-    for (id e in entries) {
-        if ([e isKindOfClass:[NSString class]]) printf("%s\n", [e UTF8String]);
-        else if ([e isKindOfClass:[NSDictionary class]] && [[e objectForKey:@"line"] isKindOfClass:[NSString class]]) {
-            if ([[e objectForKey:@"source"] isKindOfClass:[NSString class]]) UNPaasTagged([e objectForKey:@"source"], [e objectForKey:@"line"]);
-            else printf("%s\n", [[e objectForKey:@"line"] UTF8String]);
+    {
+        NSEnumerator* eEnum = [entries objectEnumerator];
+        id e;
+        while ((e = [eEnum nextObject]) != nil) {
+            if ([e isKindOfClass:[NSString class]]) printf("%s\n", [e UTF8String]);
+            else if ([e isKindOfClass:[NSDictionary class]] && [[e objectForKey:@"line"] isKindOfClass:[NSString class]]) {
+                if ([[e objectForKey:@"source"] isKindOfClass:[NSString class]]) UNPaasTagged([e objectForKey:@"source"], [e objectForKey:@"line"]);
+                else printf("%s\n", [[e objectForKey:@"line"] UTF8String]);
+            }
         }
     }
     fflush(stdout);
@@ -3495,7 +3603,7 @@ void cmdHealth(void) {
     NSHTTPURLResponse* response = nil;
     NSData* data = UNSendSynchronousRequest(request, &response, NULL);
     NSInteger statusCode = [response statusCode];
-    id responseData = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id responseData = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
 
     if (statusCode == 200) {
         printf("%sAPI is healthy%s\n", [GREEN UTF8String], [RESET UTF8String]);
@@ -3504,7 +3612,7 @@ void cmdHealth(void) {
     }
 
     if (responseData) {
-        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:responseData options:NSJSONWritingPrettyPrinted error:nil];
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:responseData options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
     }
@@ -3537,8 +3645,12 @@ void cmdLanguages(BOOL jsonOutput) {
         }
     } else {
         // Output one language per line
-        for (NSString* lang in languages) {
-            printf("%s\n", [lang UTF8String]);
+        {
+            NSEnumerator* langEnum = [languages objectEnumerator];
+            NSString* lang;
+            while ((lang = [langEnum nextObject]) != nil) {
+                printf("%s\n", [lang UTF8String]);
+            }
         }
     }
 }
@@ -3613,34 +3725,40 @@ static int UNMain(int argc, const char* argv[]) {
         }
 
         NSMutableArray* args = [NSMutableArray array];
-        for (int i = 1; i < argc; i++) {
-            [args addObject:[NSString stringWithUTF8String:argv[i]]];
+        {
+            int i;
+            for (i = 1; i < argc; i++) {
+                [args addObject:[NSString stringWithUTF8String:argv[i]]];
+            }
         }
 
         // Global --os OS / --os=OS: remove it from args and validate it
         // before any credential lookup or request
-        for (NSUInteger i = 0; i < [args count]; ) {
-            NSString* a = [args objectAtIndex:i];
-            NSString* value = nil;
-            NSUInteger consumed = 0;
-            if ([a isEqualToString:@"--os"]) {
-                value = i + 1 < [args count] ? [args objectAtIndex:i + 1] : @"";
-                consumed = i + 1 < [args count] ? 2 : 1;
-            } else if ([a hasPrefix:@"--os="]) {
-                value = [a substringFromIndex:5];
-                consumed = 1;
+        {
+            NSUInteger i;
+            for (i = 0; i < [args count]; ) {
+                NSString* a = [args objectAtIndex:i];
+                NSString* value = nil;
+                NSUInteger consumed = 0;
+                if ([a isEqualToString:@"--os"]) {
+                    value = i + 1 < [args count] ? [args objectAtIndex:i + 1] : @"";
+                    consumed = i + 1 < [args count] ? 2 : 1;
+                } else if ([a hasPrefix:@"--os="]) {
+                    value = [a substringFromIndex:5];
+                    consumed = 1;
+                }
+                if (consumed == 0) {
+                    i++;
+                    continue;
+                }
+                NSString* osError = nil;
+                g_targetOS = UNNormalizeOS(value, &osError);
+                if (!g_targetOS) {
+                    fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [osError UTF8String], [RESET UTF8String]);
+                    return 2;
+                }
+                [args removeObjectsInRange:NSMakeRange(i, consumed)];
             }
-            if (consumed == 0) {
-                i++;
-                continue;
-            }
-            NSString* osError = nil;
-            g_targetOS = UNNormalizeOS(value, &osError);
-            if (!g_targetOS) {
-                fprintf(stderr, "%sError: %s%s\n", [RED UTF8String], [osError UTF8String], [RESET UTF8String]);
-                return 2;
-            }
-            [args removeObjectsInRange:NSMakeRange(i, consumed)];
         }
         if ([args count] == 0) {
             showHelp();
@@ -3648,10 +3766,13 @@ static int UNMain(int argc, const char* argv[]) {
         }
 
         // Pre-scan for --account N before subcommand dispatch
-        for (NSUInteger i = 0; i < [args count]; i++) {
-            if ([[args objectAtIndex:i] isEqualToString:@"--account"] && i + 1 < [args count]) {
-                g_accountIndex = [[args objectAtIndex:i + 1] integerValue];
-                break;
+        {
+            NSUInteger i;
+            for (i = 0; i < [args count]; i++) {
+                if ([[args objectAtIndex:i] isEqualToString:@"--account"] && i + 1 < [args count]) {
+                    g_accountIndex = [[args objectAtIndex:i + 1] integerValue];
+                    break;
+                }
             }
         }
 
@@ -3670,9 +3791,12 @@ static int UNMain(int argc, const char* argv[]) {
             cmdImage([args subarrayWithRange:NSMakeRange(1, [args count] - 1)]);
         } else if ([firstArg isEqualToString:@"languages"]) {
             BOOL jsonOutput = NO;
-            for (NSUInteger i = 1; i < [args count]; i++) {
-                if ([[args objectAtIndex:i] isEqualToString:@"--json"]) {
-                    jsonOutput = YES;
+            {
+                NSUInteger i;
+                for (i = 1; i < [args count]; i++) {
+                    if ([[args objectAtIndex:i] isEqualToString:@"--json"]) {
+                        jsonOutput = YES;
+                    }
                 }
             }
             cmdLanguages(jsonOutput);
