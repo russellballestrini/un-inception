@@ -328,17 +328,38 @@ string? CredentialsCsvPath(Args args)
     return null;
 }
 
-// Write a file created with mode 0600.
+// Atomically write a 0600 file. Refuses a symlink at path (never writes
+// through one), creates a random sibling with FileMode.CreateNew (O_EXCL, so
+// a planted file or link there fails instead of being followed), then
+// File.Move()s it over path (rename replaces the entry, never follows it).
+// Throws IOException on any failure; our temp file is removed.
 void WritePrivateFile(string path, string content)
 {
-    var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+    var full = Path.GetFullPath(path);
+    // LinkTarget uses lstat: non-null for any symlink, dangling ones included.
+    if (new FileInfo(full).LinkTarget != null)
+        throw new IOException($"refusing to write through symlink {full}");
+    var dir = Path.GetDirectoryName(full)!;
+    var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{RandomNumberGenerator.GetHexString(16, lowercase: true)}.tmp");
+    var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
     if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    using (var stream = new FileStream(path, options))
-    using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+    try
     {
-        writer.Write(content);
+        using (var stream = new FileStream(tmp, options))
+        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+        {
+            writer.Write(content);
+            writer.Flush();
+            stream.Flush(true);
+        }
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Move(tmp, full, overwrite: true);
     }
-    if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    catch
+    {
+        try { File.Delete(tmp); } catch { }
+        throw;
+    }
 }
 
 // Replace the secret on the line whose first field is publicKey. Every other
@@ -361,10 +382,17 @@ bool RewriteAccountsCsv(string path, string publicKey, string newSecret)
         }
     }
     if (!changed) return false;
-    var full = Path.GetFullPath(path);
-    var tmp = Path.Combine(Path.GetDirectoryName(full)!, $".{Path.GetFileName(full)}.{Environment.ProcessId}.tmp");
-    WritePrivateFile(tmp, string.Join("\n", lines));
-    File.Move(tmp, full, overwrite: true);
+    try
+    {
+        // Random O_EXCL 0600 temp + atomic rename; symlinks refused.
+        WritePrivateFile(path, string.Join("\n", lines));
+    }
+    catch (Exception writeEx) when (writeEx is IOException || writeEx is UnauthorizedAccessException)
+    {
+        // Our caller then prints the new secret so it is never lost.
+        Console.Error.WriteLine($"{RED}Error: cannot update {path}: {writeEx.Message}{RESET}");
+        return false;
+    }
     return true;
 }
 
@@ -484,7 +512,15 @@ void CmdKeyRotate(Args args)
                 Directory.CreateDirectory(unsandboxDir);
                 if (!OperatingSystem.IsWindows())
                     File.SetUnixFileMode(unsandboxDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                WritePrivateFile(challengeFile, challenge);
+                try
+                {
+                    WritePrivateFile(challengeFile, challenge);
+                }
+                catch (Exception writeEx) when (writeEx is IOException || writeEx is UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"{RED}Error: cannot save challenge to {challengeFile}: {writeEx.Message}{RESET}");
+                    Environment.Exit(1);
+                }
                 Console.WriteLine("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE");
                 return;
             }
