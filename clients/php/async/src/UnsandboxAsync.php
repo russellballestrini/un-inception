@@ -1609,6 +1609,50 @@ class UnsandboxAsync {
     }
 
     /**
+     * Atomically write sensitive file contents with 0600 permissions using an
+     * unpredictable temp filename opened with O_CREAT|O_EXCL (mode 'xb'),
+     * refusing symlinks.
+     */
+    private static function writeFileAtomic0600(string $path, string $content): bool {
+        if (is_link($path)) {
+            return false;
+        }
+        $dir = dirname($path);
+        $base = basename($path);
+        try {
+            $suffix = bin2hex(random_bytes(16));
+        } catch (\Exception $e) {
+            return false;
+        }
+        $tmp = $dir . '/.' . $base . '.' . $suffix . '.tmp';
+        $oldUmask = umask(0077);
+        $fp = @fopen($tmp, 'xb');
+        umask($oldUmask);
+        if ($fp === false) {
+            return false;
+        }
+        @chmod($tmp, 0600);
+        $len = strlen($content);
+        $written = 0;
+        while ($written < $len) {
+            $n = fwrite($fp, substr($content, $written));
+            if ($n === false || $n === 0) {
+                fclose($fp);
+                @unlink($tmp);
+                return false;
+            }
+            $written += $n;
+        }
+        fflush($fp);
+        fclose($fp);
+        if (!rename($tmp, $path)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * Load credentials from a CSV file.
      *
      * @param string $csvPath Path to CSV file
@@ -1958,6 +2002,344 @@ class UnsandboxAsync {
     }
 
     // =========================================================================
+    // PaaS Logs (partner log access via the portal)
+    // =========================================================================
+
+    private static function logsPath(string $source, bool $stream = false): string {
+        if ($source === '' || $source === 'all') {
+            return '/logs/all' . ($stream ? '/stream' : '');
+        }
+        $parts = explode('/', $source);
+        if (count($parts) === 1) {
+            $seg = self::validatePathSegment($parts[0], 'source');
+            return "/logs/{$seg}" . ($stream ? '/stream' : '');
+        }
+        if (count($parts) === 2 && $parts[0] === 'pool') {
+            $node = self::validatePathSegment($parts[1], 'pool node');
+            return "/logs/pool/{$node}" . ($stream ? '/stream' : '');
+        }
+        throw new \InvalidArgumentException("Invalid log source '{$source}'");
+    }
+
+    private static function logsQuery(array $params): string {
+        $parts = [];
+        foreach ($params as $k => $v) {
+            if ($v === null || $v === '') {
+                continue;
+            }
+            $parts[] = $k . '=' . rawurlencode((string)$v);
+        }
+        return $parts ? '?' . implode('&', $parts) : '';
+    }
+
+    /**
+     * Signed GET to the portal via cURL (redirects never followed, so HMAC
+     * headers cannot leak to another host). With $onData set, streams the
+     * body through it (SSE). Returns [httpCode, body, curlError|null].
+     */
+    private function portalLogsGet(string $path, string $query, string $publicKey, string $secretKey, ?callable $onData = null): array {
+        $timestamp = time();
+        $signature = $this->signRequest($secretKey, $timestamp, 'GET', $path);
+        $headers = [
+            "Authorization: Bearer {$publicKey}",
+            "X-Timestamp: {$timestamp}",
+            "X-Signature: {$signature}",
+        ];
+        $ch = curl_init(self::portalBaseUrl() . $path . $query);
+        $body = '';
+        $opts = [
+            CURLOPT_USERAGENT => 'un-php-async/2.0',
+            CURLOPT_CONNECTTIMEOUT => 30,
+            CURLOPT_FOLLOWLOCATION => false,
+        ];
+        if ($onData !== null) {
+            $headers[] = 'Accept: text/event-stream';
+            $opts[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_1_1;
+            // read timeout: abort if < 1 byte/s for 120s (keepalives arrive more often)
+            $opts[CURLOPT_LOW_SPEED_LIMIT] = 1;
+            $opts[CURLOPT_LOW_SPEED_TIME] = 120;
+            $opts[CURLOPT_WRITEFUNCTION] = function ($ch, $data) use (&$body, $onData) {
+                if (curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200) {
+                    $onData($data);
+                } else {
+                    $body .= $data;
+                }
+                return strlen($data);
+            };
+        } else {
+            $opts[CURLOPT_RETURNTRANSFER] = true;
+            $opts[CURLOPT_TIMEOUT] = 120;
+        }
+        $opts[CURLOPT_HTTPHEADER] = $headers;
+        curl_setopt_array($ch, $opts);
+        $res = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $err = $res === false ? curl_error($ch) : null;
+        curl_close($ch);
+        if ($onData === null && is_string($res)) {
+            $body = $res;
+        }
+        return [$code, $body, $err];
+    }
+
+    /**
+     * Build an SSE parser: feed it raw chunks, it calls $emit(?source, line) per data event.
+     */
+    private static function sseParser(callable $emit): callable {
+        $buf = '';
+        return function (string $chunk) use (&$buf, $emit) {
+            $buf .= $chunk;
+            while (($idx = strpos($buf, "\n")) !== false) {
+                $line = rtrim(substr($buf, 0, $idx), "\r");
+                $buf = substr($buf, $idx + 1);
+                if (strpos($line, 'data: ') !== 0) {
+                    continue;
+                }
+                $data = substr($line, 6);
+                if ($data === ':keepalive') {
+                    continue;
+                }
+                $entry = json_decode($data, true);
+                if (is_array($entry)) {
+                    if (array_key_exists('line', $entry)) {
+                        $emit($entry['source'] ?? null, (string)$entry['line']);
+                    }
+                } else {
+                    $emit(null, $data);
+                }
+            }
+        };
+    }
+
+    private const PAAS_LOGS_HELP = <<<'HELP'
+Usage: UnsandboxAsync.php paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m,
+                     or since the last fetch recorded in the cursor file)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  --account N        Use row N of accounts.csv
+  -p KEY             Public key
+  -k KEY             Secret key
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.
+HELP;
+
+    private static function logCursorPath(): string {
+        $home = getenv('HOME') ?: (getenv('USERPROFILE') ?: '');
+        return $home === '' ? '' : $home . '/.unsandbox/paas_log_cursor';
+    }
+
+    private static function readLogCursor(string $path): ?string {
+        if ($path === '' || is_link($path)) {
+            return null;
+        }
+        $raw = @file_get_contents($path);
+        if ($raw === false) {
+            return null;
+        }
+        $ts = (int)trim($raw);
+        if ($ts <= 0) {
+            return null;
+        }
+        return max(5, time() - $ts) . 's';
+    }
+
+    private static function writeLogCursor(string $path): void {
+        if ($path === '') {
+            return;
+        }
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        if (basename($dir) === '.unsandbox') {
+            @chmod($dir, 0700);
+        }
+        // Best effort: refuses symlinks, random O_EXCL 0600 temp + rename
+        self::writeFileAtomic0600($path, time() . "\n");
+    }
+
+    private static function httpErrorText(int $code, string $body): string {
+        $e = AsyncApiException::fromHttp($code, $body);
+        $lines = array_merge(["Error: HTTP {$code} \u{2014} " . $e->getMessage()], $e->hintLines());
+        return implode("\n", $lines);
+    }
+
+    /**
+     * `paas logs` - mirrors the C / sync PHP client's flags, output and exit codes.
+     *
+     * @param array $args Arguments after "paas"
+     * @return int Exit code
+     */
+    public function cliPaas(array $args): int {
+        if (!$args) {
+            fwrite(STDERR, "Usage: UnsandboxAsync.php paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n");
+            return 1;
+        }
+        if ($args[0] !== 'logs') {
+            fwrite(STDERR, "Error: Unknown paas command '{$args[0]}'\n");
+            return 1;
+        }
+        $source = 'all';
+        $lines = 100;
+        $since = null;
+        $grep = null;
+        $level = null;
+        $follow = false;
+        $asJson = false;
+        $pk = null;
+        $sk = null;
+        $account = null;
+        $cursorFile = self::logCursorPath();
+        $a = array_slice($args, 1);
+        $n = count($a);
+        for ($i = 0; $i < $n; $i++) {
+            $x = $a[$i];
+            $has = $i + 1 < $n;
+            if ($x === '-p' && $has) {
+                $pk = $a[++$i];
+            } elseif ($x === '-k' && $has) {
+                $sk = $a[++$i];
+            } elseif ($x === '--account' && $has) {
+                $account = (int)$a[++$i];
+            } elseif ($x === '--source' && $has) {
+                $source = $a[++$i];
+            } elseif ($x === '--all') {
+                $source = 'all';
+            } elseif ($x === '--api') {
+                $source = 'api';
+            } elseif ($x === '--portal') {
+                $source = 'portal';
+            } elseif ($x === '--pool' && $has) {
+                $source = 'pool/' . $a[++$i];
+            } elseif (($x === '--lines' || $x === '-n') && $has) {
+                $lines = max(1, min(10000, (int)$a[++$i]));
+            } elseif ($x === '--since' && $has) {
+                $since = $a[++$i];
+            } elseif ($x === '--grep' && $has) {
+                $grep = $a[++$i];
+            } elseif (($x === '--level' || $x === '-l') && $has) {
+                $level = $a[++$i];
+            } elseif ($x === '--follow' || $x === '-f') {
+                $follow = true;
+            } elseif ($x === '--json') {
+                $asJson = true;
+            } elseif ($x === '--cursor-file' && $has) {
+                $cursorFile = $a[++$i];
+            } elseif ($x === '-h' || $x === '--help') {
+                fwrite(STDERR, self::PAAS_LOGS_HELP . "\n");
+                return 0;
+            }
+        }
+        try {
+            [$publicKey, $secretKey] = $this->resolveCredentials($pk, $sk, $account);
+            $path = self::logsPath($source, $follow);
+            self::portalBaseUrl();
+        } catch (AsyncCredentialsException $e) {
+            fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
+            return 1;
+        } catch (\InvalidArgumentException $e) {
+            fwrite(STDERR, "Error: " . $e->getMessage() . "\n");
+            return 1;
+        }
+        if ($since === null) {
+            $since = self::readLogCursor($cursorFile) ?? '5m';
+        }
+        if ($follow) {
+            return $this->paasLogsFollow($source, $path, $grep, $level, $publicKey, $secretKey);
+        }
+
+        [$code, $body, $err] = $this->portalLogsGet($path,
+            self::logsQuery(['lines' => $lines, 'since' => $since, 'grep' => $grep, 'level' => $level]),
+            $publicKey, $secretKey);
+        if ($err !== null) {
+            fwrite(STDERR, "Error: Network error fetching logs: {$err}\n");
+            return 1;
+        }
+        if ($code !== 200) {
+            fwrite(STDERR, self::httpErrorText($code, (string)$body) . "\n");
+            return 1;
+        }
+        self::writeLogCursor($cursorFile);
+        if ($asJson) {
+            echo $body, "\n";
+            return 0;
+        }
+        $d = json_decode($body, true);
+        if (!is_array($d) || !isset($d['lines']) || !is_array($d['lines'])) {
+            fwrite(STDERR, "Error: Invalid response format\n");
+            return 1;
+        }
+        foreach ($d['lines'] as $e) {
+            if (is_array($e)) {
+                if (isset($e['source'])) {
+                    printf("%-12s %s\n", $e['source'], $e['line'] ?? '');
+                } else {
+                    echo ($e['line'] ?? ''), "\n";
+                }
+            } else {
+                echo $e, "\n";
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Follow the SSE stream, reconnecting with exponential backoff (2s..30s)
+     * and a since= window covering the gap since the last received line.
+     */
+    private function paasLogsFollow(string $source, string $path, ?string $grep, ?string $level, string $publicKey, string $secretKey): int {
+        fwrite(STDERR, "Streaming {$source} logs... (Ctrl+C to stop)\n");
+        $delay = 2;
+        $lastRecv = 0;
+        $reconnect = false;
+        $parser = self::sseParser(function ($src, $line) use (&$lastRecv) {
+            if ($src !== null) {
+                printf("%-12s %s\n", $src, $line);
+            } else {
+                echo $line, "\n";
+            }
+            fflush(STDOUT);
+            $lastRecv = time();
+        });
+        while (true) {
+            $since = ($reconnect && $lastRecv > 0) ? max(10, time() - $lastRecv + 5) . 's' : null;
+            $connected = time();
+            // fresh signature each connection (timestamps expire)
+            [$code, $body] = $this->portalLogsGet($path,
+                self::logsQuery(['grep' => $grep, 'level' => $level, 'since' => $since]),
+                $publicKey, $secretKey, $parser);
+            if ($code !== 0 && $code !== 200 && $code < 500) {
+                // 401 / 402 / credit-required 403 / 429: API message + hints (upgrade link, retry-after)
+                fwrite(STDERR, self::httpErrorText($code, (string)$body) . "\n");
+                return 1;
+            }
+            if (time() - $connected > 30) {
+                $delay = 2;
+            }
+            sleep($delay);
+            $delay = min(30, $delay * 2);
+            $reconnect = true;
+        }
+    }
+
+    // =========================================================================
     // CLI Methods
     // =========================================================================
 
@@ -1968,6 +2350,10 @@ class UnsandboxAsync {
      */
     public function cliMain(array $argv): void {
         $script = array_shift($argv);
+
+        if (($argv[0] ?? null) === 'paas') {
+            exit($this->cliPaas(array_slice($argv, 1)));
+        }
 
         if (empty($argv)) {
             $this->cliShowHelp();
@@ -2017,7 +2403,11 @@ class UnsandboxAsync {
                     $this->cliHandleSnapshot(array_slice($args, 1), $opts);
                     break;
                 case 'key':
-                    $this->cliHandleKey($opts);
+                    if ($opts['rotate']) {
+                        $this->cliHandleKeyRotate($opts);
+                    } else {
+                        $this->cliHandleKey($opts);
+                    }
                     break;
                 case '-h':
                 case '--help':
@@ -2066,6 +2456,8 @@ class UnsandboxAsync {
             'yes' => false,
             'help' => false,
             'account' => null,
+            'rotate' => false,
+            'otp' => null,
         ];
         $args = [];
 
@@ -2139,6 +2531,11 @@ class UnsandboxAsync {
                 } else {
                     $opts['account'] = (int)substr($arg, strlen('--account='));
                 }
+            } elseif ($arg === '--rotate') {
+                $opts['rotate'] = true;
+            } elseif ($arg === '--otp') {
+                $i++;
+                $opts['otp'] = $argv[$i] ?? null;
             } else {
                 // Forward positional arguments and subcommand-specific flags intact
                 $args[] = $arg;
@@ -2914,6 +3311,210 @@ class UnsandboxAsync {
     }
 
     /**
+     * The accounts.csv the CLI's credentials came from, or null (flags / env vars).
+     * Mirrors resolveCredentials' tiers.
+     */
+    private function credentialsCsvPath(): ?string {
+        if (!empty($this->defaultPublicKey) && !empty($this->defaultSecretKey)) {
+            return null;
+        }
+        $effectiveIndex = null;
+        if ($this->accountIndexExplicit) {
+            $effectiveIndex = $this->accountIndex;
+        } else {
+            $envAccount = getenv('UNSANDBOX_ACCOUNT');
+            if ($envAccount !== false && $envAccount !== '') {
+                $effectiveIndex = (int)$envAccount;
+            } elseif ($this->accountIndex !== 0) {
+                $effectiveIndex = $this->accountIndex;
+            }
+        }
+        $paths = [$this->getUnsandboxDir() . '/accounts.csv', './accounts.csv'];
+        if ($effectiveIndex !== null) {
+            foreach ($paths as $path) {
+                if ($this->loadCredentialsFromCsv($path, $effectiveIndex) !== null) {
+                    return $path;
+                }
+            }
+            return null;
+        }
+        if (!empty(getenv('UNSANDBOX_PUBLIC_KEY')) && !empty(getenv('UNSANDBOX_SECRET_KEY'))) {
+            return null;
+        }
+        foreach ($paths as $path) {
+            if ($this->loadCredentialsFromCsv($path, 0) !== null) {
+                return $path;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Replace the secret on the line whose first field is $publicKey. Every other
+     * line, field, comment and the order stay as they are. Atomic 0600 temp + rename,
+     * refusing symlinks.
+     */
+    private function rewriteAccountsCsv(string $path, string $publicKey, string $newSecret): bool {
+        if (is_link($path)) {
+            return false;
+        }
+        $content = file_get_contents($path);
+        if ($content === false) {
+            return false;
+        }
+        $lines = explode("\n", $content);
+        $changed = false;
+        foreach ($lines as $i => $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '' || $trimmed[0] === '#') {
+                continue;
+            }
+            $fields = explode(',', $line);
+            if (count($fields) >= 2 && trim($fields[0]) === $publicKey) {
+                $fields[1] = $newSecret;
+                $lines[$i] = implode(',', $fields);
+                $changed = true;
+                break;
+            }
+        }
+        if (!$changed) {
+            return false;
+        }
+        return self::writeFileAtomic0600($path, implode("\n", $lines));
+    }
+
+    /**
+     * POST /keys/self/rotate-secret with body {}, optionally with sudo headers.
+     *
+     * @return array [httpCode, decodedBody, rawBody, retryAfterSeconds|null]
+     * @throws AsyncApiException On transport failure
+     */
+    private function rotatePost(string $publicKey, string $secretKey, ?string $otp = null, ?string $challenge = null): array {
+        $path = '/keys/self/rotate-secret';
+        $body = '{}';
+        $timestamp = time();
+        $headers = [
+            'Authorization' => 'Bearer ' . $publicKey,
+            'X-Timestamp' => (string)$timestamp,
+            'X-Signature' => $this->signRequest($secretKey, $timestamp, 'POST', $path, $body),
+            'Content-Type' => 'application/json',
+        ];
+        if ($otp !== null) {
+            $headers['X-Sudo-OTP'] = $otp;
+            $headers['X-Sudo-Challenge'] = $challenge ?? '';
+        }
+        try {
+            $response = $this->httpClient->request('POST', $path, [
+                'headers' => $headers,
+                'body' => $body,
+                'allow_redirects' => false,
+                'http_errors' => false,
+            ]);
+        } catch (\Throwable $e) {
+            throw new AsyncApiException('Request failed: ' . $e->getMessage(), 0, null, $e);
+        }
+        $status = (int)$response->getStatusCode();
+        $raw = (string)$response->getBody();
+        $retryAfter = null;
+        $h = trim((string)$response->getHeaderLine('Retry-After'));
+        if ($h !== '') {
+            if (ctype_digit($h)) {
+                $retryAfter = (int)$h;
+            } else {
+                $t = strtotime($h);
+                $retryAfter = $t === false ? null : max(0, $t - time());
+            }
+        }
+        $decoded = json_decode($raw, true);
+        return [$status, is_array($decoded) ? $decoded : [], $raw, $retryAfter];
+    }
+
+    /**
+     * Handle key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
+     *
+     * @param array $opts Global options
+     */
+    private function cliHandleKeyRotate(array $opts): void {
+        [$pk, $sk] = $this->resolveCredentials(null, null);
+        $dir = $this->getUnsandboxDir();
+        $challengeFile = $dir . '/rotate-' . substr(hash('sha256', $pk), 0, 16) . '.challenge';
+
+        if ($opts['otp'] !== null) {
+            $challenge = is_link($challengeFile) ? false : @file_get_contents($challengeFile);
+            if ($challenge === false) {
+                fwrite(STDERR, "Error: no rotation in progress; run: un key --rotate\n");
+                exit(2);
+            }
+            [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk, trim($opts['otp']), trim($challenge));
+            // Keep the challenge on 400/401/403/429/5xx/transport failure so the
+            // user can retry; only drop it on success or when it is gone (404/410).
+            if (($status >= 200 && $status < 300) || $status === 404 || $status === 410) {
+                @unlink($challengeFile);
+            }
+        } else {
+            [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk);
+            if ($status === 428) {
+                $challenge = (string)($data['challenge_id'] ?? '');
+                if (stream_isatty(STDIN)) {
+                    fwrite(STDERR, "One-time code emailed to the key owner.\n");
+                    fwrite(STDERR, "Code: ");
+                    $otp = trim((string)fgets(STDIN));
+                    if ($otp === '') {
+                        fwrite(STDERR, "Error: cancelled\n");
+                        exit(1);
+                    }
+                    [$status, $data, $rawBody, $retryAfter] = $this->rotatePost($pk, $sk, $otp, $challenge);
+                } else {
+                    if (!is_dir($dir)) {
+                        mkdir($dir, 0700, true);
+                    }
+                    @chmod($dir, 0700);
+                    if (!self::writeFileAtomic0600($challengeFile, $challenge)) {
+                        fwrite(STDERR, "Error: failed to write rotation challenge file\n");
+                        exit(1);
+                    }
+                    echo "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE\n";
+                    return;
+                }
+            }
+        }
+
+        if ($status !== 200) {
+            if ($status === 403 && ($data['error'] ?? null) === 'email_required') {
+                fwrite(STDERR, "Error: this key has no email; add one or use POST /keys/recover\n");
+                exit(3);
+            }
+            if ($status === 401) {
+                fwrite(STDERR, "Error: authentication failed\n");
+                exit(3);
+            }
+            $message = $data['message'] ?? $data['error'] ?? "HTTP {$status}";
+            fwrite(STDERR, "Error: {$message}\n");
+            $rotateErr = AsyncApiException::fromHttp($status, $rawBody, $retryAfter);
+            if ($rotateErr->isCreditRequired() || $rotateErr->isRateLimited()) {
+                foreach ($rotateErr->hintLines() as $line) {
+                    fwrite(STDERR, $line . "\n");
+                }
+            }
+            exit(4);
+        }
+
+        $newSecret = $data['secret'] ?? '';
+        if ($newSecret === '') {
+            fwrite(STDERR, "Error: API returned no secret\n");
+            exit(4);
+        }
+
+        $csvPath = $this->credentialsCsvPath();
+        if ($csvPath !== null && $this->rewriteAccountsCsv($csvPath, $pk, $newSecret)) {
+            echo "Secret rotated. Updated {$csvPath} (public key {$pk}).\n";
+        } else {
+            echo "New secret (shown once, store it now): {$newSecret}\n";
+            echo "Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.\n";
+        }
+    }
+
+    /**
      * Print list of resources in tabular format.
      *
      * @param array $items Items to print
@@ -3037,6 +3638,8 @@ USAGE:
     php UnsandboxAsync.php service [options]
     php UnsandboxAsync.php snapshot [options]
     php UnsandboxAsync.php key
+    php UnsandboxAsync.php key --rotate [--otp CODE]
+    php UnsandboxAsync.php paas logs [options]
 
 GLOBAL OPTIONS:
     -s, --shell LANG        Language for inline code execution
@@ -3059,6 +3662,8 @@ COMMANDS:
     service                 Manage persistent services
     snapshot                Manage snapshots
     key                     Validate API key
+    key --rotate [--otp CODE]  Rotate key secret (sudo OTP; updates accounts.csv)
+    paas logs               Platform logs (partner keys; -h for options)
 
 SESSION OPTIONS:
     --list, -l              List active sessions
@@ -3125,6 +3730,9 @@ EXAMPLES:
     php UnsandboxAsync.php service --execute <id> 'ls -la'
     php UnsandboxAsync.php snapshot --list
     php UnsandboxAsync.php key
+    php UnsandboxAsync.php key --rotate
+    php UnsandboxAsync.php paas logs --api --since 1h --grep error
+    php UnsandboxAsync.php paas logs --all -f
 
 HELP;
         echo $help;

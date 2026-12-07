@@ -17,14 +17,17 @@
 package un_async
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -252,7 +255,7 @@ func cliErrorFrom(err error, code int) int {
 		fmt.Fprint(os.Stderr, hint)
 		return code
 	}
-	return cliErrorFrom(err, code)
+	return cliError(err.Error(), code)
 }
 
 // Credentials holds the public and secret API keys
@@ -2362,6 +2365,301 @@ func GetSnapshot(creds *Credentials, snapshotID string) <-chan GetSnapshotResult
 }
 
 // ============================================================================
+// PaaS Logs (partner keys with log access)
+// ============================================================================
+
+// LogsFetchOptions contains options for fetching logs.
+type LogsFetchOptions struct {
+	Lines int    // Number of lines (1-10000)
+	Since string // Time window ("1m", "5m", "1h", "1d")
+	Grep  string // Optional filter pattern
+	Level string // Optional minimum level (debug, info, notice, warning, err, crit)
+}
+
+// LogsResult contains the result of a batch logs fetch.
+type LogsResult struct {
+	Data map[string]interface{}
+	Err  error
+}
+
+// LogCallback is called for each log line received during streaming.
+type LogCallback func(source, line string)
+
+// logsStreamReadTimeout bounds silence on an open SSE stream before we
+// drop our connection and reconnect.
+const logsStreamReadTimeout = 120 * time.Second
+
+// logsPath returns our portal path for a source: /logs/{source}[/stream].
+func logsPath(source string, stream bool) (string, error) {
+	if source == "" {
+		source = "all"
+	}
+	var normalized string
+	switch {
+	case source == "all" || source == "api" || source == "portal":
+		normalized = source
+	case strings.HasPrefix(source, "pool/"):
+		node, err := validatePathSegment(strings.TrimPrefix(source, "pool/"), "pool node")
+		if err != nil {
+			return "", err
+		}
+		normalized = "pool/" + node
+	default:
+		return "", fmt.Errorf("invalid log source: %q", source)
+	}
+	p := "/logs/" + normalized
+	if stream {
+		p += "/stream"
+	}
+	return p, nil
+}
+
+// logsQuery builds "?k=v&..." from ordered pairs, skipping empty values.
+func logsQuery(pairs ...string) string {
+	q := []string{}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i+1] != "" {
+			q = append(q, pairs[i]+"="+url.QueryEscape(pairs[i+1]))
+		}
+	}
+	if len(q) == 0 {
+		return ""
+	}
+	return "?" + strings.ReplaceAll(strings.Join(q, "&"), "+", "%20")
+}
+
+// portalGet signs path only (our server verifies conn.request_path, no query)
+// and sends GET {PortalBase}{path}{query}.
+func portalGet(creds *Credentials, path, query string, client *http.Client) (*http.Response, error) {
+	if creds == nil {
+		return nil, fmt.Errorf("credentials are required")
+	}
+	timestamp := time.Now().Unix()
+	req, err := http.NewRequest("GET", PortalBase+path+query, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+creds.PublicKey)
+	req.Header.Set("X-Timestamp", fmt.Sprintf("%d", timestamp))
+	req.Header.Set("X-Signature", signRequest(creds.SecretKey, timestamp, "GET", path, nil))
+	req.Header.Set("User-Agent", "un-go-async/2.0")
+	return client.Do(req)
+}
+
+// logsFetchRaw fetches {PortalBase}/logs/{source}; returns status and body.
+func logsFetchRaw(creds *Credentials, source string, opts *LogsFetchOptions) (int, []byte, error) {
+	if opts == nil {
+		opts = &LogsFetchOptions{}
+	}
+	lines := opts.Lines
+	if lines <= 0 {
+		lines = 100
+	}
+	lp, err := logsPath(source, false)
+	if err != nil {
+		return 0, nil, err
+	}
+	q := logsQuery("lines", strconv.Itoa(lines), "since", opts.Since, "grep", opts.Grep, "level", opts.Level)
+	resp, err := portalGet(creds, lp, q, noRedirectClient(120*time.Second))
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
+}
+
+// LogsFetch fetches batch logs from our portal (GET {portal}/logs/{source}).
+// source is "all", "api", "portal" or "pool/NODE"; opts may be nil.
+// Returns a channel that receives exactly one LogsResult then closes.
+// A non-200 response yields an *APIError.
+func LogsFetch(creds *Credentials, source string, opts *LogsFetchOptions) <-chan LogsResult {
+	resultChan := make(chan LogsResult, 1)
+	go func() {
+		defer close(resultChan)
+		status, body, err := logsFetchRaw(creds, source, opts)
+		if err != nil {
+			resultChan <- LogsResult{Err: err}
+			return
+		}
+		if status != 200 {
+			resultChan <- LogsResult{Err: newAPIError(status, nil, body)}
+			return
+		}
+		var result map[string]interface{}
+		if err := json.Unmarshal(body, &result); err != nil {
+			resultChan <- LogsResult{Err: fmt.Errorf("failed to parse response: %w", err)}
+			return
+		}
+		resultChan <- LogsResult{Data: result}
+	}()
+	return resultChan
+}
+
+// logsStreamOnce opens one SSE connection; returns HTTP status (0 on network error).
+// On a non-200 status our error is an *APIError carrying our API message.
+func logsStreamOnce(creds *Credentials, source, grep, level, since string, callback LogCallback) (int, error) {
+	lp, err := logsPath(source, true)
+	if err != nil {
+		return 0, err
+	}
+	q := logsQuery("grep", grep, "level", level, "since", since)
+	// No overall timeout (stream is long-lived), but bound connect,
+	// time-to-first-header and idle reads so a dead portal cannot hang us.
+	client := noRedirectClient(0)
+	client.Transport = &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	resp, err := portalGet(creds, lp, q, client)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		return resp.StatusCode, newAPIError(resp.StatusCode, resp.Header, body)
+	}
+	// Read timeout: close our body if nothing arrives (keepalives included)
+	// for logsStreamReadTimeout; the pending read then fails and we reconnect.
+	idle := time.AfterFunc(logsStreamReadTimeout, func() { resp.Body.Close() })
+	defer idle.Stop()
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadString('\n')
+		idle.Reset(logsStreamReadTimeout)
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data != "" && data != ":keepalive" && callback != nil {
+				var ev map[string]interface{}
+				if json.Unmarshal([]byte(data), &ev) == nil {
+					src, _ := ev["source"].(string)
+					if l, ok := ev["line"].(string); ok {
+						callback(src, l)
+					}
+				} else {
+					callback("", data)
+				}
+			}
+		}
+		if err != nil {
+			return 200, nil
+		}
+	}
+}
+
+// logsStreamBlocking streams until a non-retryable error. Reconnects on
+// drops (2s backoff doubling to 30s, since= overlap); 429 is retried
+// (bounded by MaxRateLimitRetries) honoring Retry-After; 401/403 and other
+// 4xx responses end our stream with an *APIError.
+func logsStreamBlocking(creds *Credentials, source, grep, level string, callback LogCallback) error {
+	// An invalid source never becomes valid; fail now instead of retrying.
+	if _, err := logsPath(source, true); err != nil {
+		return err
+	}
+	delay := 2
+	rateLimited := 0
+	var lastRecv time.Time
+	since := ""
+	for {
+		cb := func(src, l string) {
+			lastRecv = time.Now()
+			if callback != nil {
+				callback(src, l)
+			}
+		}
+		start := time.Now()
+		status, serr := logsStreamOnce(creds, source, grep, level, since, cb)
+		if time.Since(start) > 30*time.Second {
+			delay = 2
+		}
+		if status == 429 {
+			rateLimited++
+			var ae *APIError
+			errors.As(serr, &ae)
+			if rateLimited >= MaxRateLimitRetries {
+				return serr
+			}
+			time.Sleep(rateLimitWait(ae, rateLimited))
+			continue
+		}
+		if status != 0 {
+			rateLimited = 0
+		}
+		if status != 0 && status != 200 && status < 500 {
+			if serr == nil {
+				serr = fmt.Errorf("HTTP %d", status)
+			}
+			return serr
+		}
+		time.Sleep(time.Duration(delay) * time.Second)
+		delay *= 2
+		if delay > 30 {
+			delay = 30
+		}
+		if !lastRecv.IsZero() {
+			gap := int(time.Since(lastRecv).Seconds()) + 5
+			if gap < 10 {
+				gap = 10
+			}
+			since = fmt.Sprintf("%ds", gap)
+		}
+	}
+}
+
+// LogsStream streams logs via Server-Sent Events from {portal}/logs/{source}/stream,
+// invoking callback (from a background goroutine) for each line.
+// level may be "" (no minimum). Returns a channel that receives our terminal
+// error (an *APIError on 401/403/4xx or exhausted 429 retries) then closes.
+func LogsStream(creds *Credentials, source, grep, level string, callback LogCallback) <-chan error {
+	errChan := make(chan error, 1)
+	go func() {
+		defer close(errChan)
+		errChan <- logsStreamBlocking(creds, source, grep, level, callback)
+	}()
+	return errChan
+}
+
+// writePrivateAtomic writes content to targetPath via an exclusive 0600 random temp file
+// in our same directory, then renames it into place. A symlink at targetPath
+// (including a dangling one) is refused, never followed.
+func writePrivateAtomic(targetPath string, content []byte) error {
+	if fi, err := os.Lstat(targetPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to follow symlink at %s", targetPath)
+	}
+	var randBuf [8]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(targetPath), fmt.Sprintf(".%s.%s.tmp", filepath.Base(targetPath), hex.EncodeToString(randBuf[:])))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(content)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := os.Chmod(tmp, 0600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, targetPath); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ============================================================================
 // CLI Implementation
 // ============================================================================
 
@@ -2409,6 +2707,8 @@ Usage:
   un service [options]              Manage services
   un snapshot [options]             Manage snapshots
   un key                            Check API key
+  un key --rotate [--otp CODE]      Rotate API secret (sudo OTP)
+  un paas logs [options]            Fetch or stream PaaS logs
 
 Global Options:
   -s, --shell LANG       Language for inline code
@@ -3586,6 +3886,469 @@ func runKey(creds *Credentials) int {
 	return ExitSuccess
 }
 
+// ============================================================================
+// PaaS CLI (`un paas logs`)
+// ============================================================================
+
+// logCursorPath is our default cursor file, ~/.unsandbox/paas_log_cursor
+// (last fetch, Unix seconds); --cursor-file PATH overrides it.
+func logCursorPath() string {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".unsandbox", "paas_log_cursor")
+}
+
+// readLogCursor returns a since= window from cursor file p, or "".
+// A symlink at p is refused, never followed.
+func readLogCursor(p string) string {
+	if p == "" {
+		return ""
+	}
+	if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil || ts <= 0 {
+		return ""
+	}
+	ago := time.Now().Unix() - ts
+	if ago < 5 {
+		ago = 5
+	}
+	return fmt.Sprintf("%ds", ago)
+}
+
+// writeLogCursor records now in cursor file p (atomic 0600, symlinks refused).
+func writeLogCursor(p string) {
+	if p == "" {
+		return
+	}
+	os.MkdirAll(filepath.Dir(p), 0700)
+	_ = writePrivateAtomic(p, []byte(fmt.Sprintf("%d\n", time.Now().Unix())))
+}
+
+func paasLogsUsage() {
+	fmt.Fprint(os.Stderr, `Usage: un paas logs [options]
+
+Fetch or stream PaaS production logs.
+
+Sources:
+  --all              All sources (default)
+  --api              API server logs
+  --portal           Portal server logs
+  --pool NODE        Pool node logs (e.g., cammy, ai)
+  --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+Options:
+  --lines N, -n N    Number of lines (default: 100, max: 10000)
+  --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+  --grep PATTERN     Filter log lines by pattern
+  --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+  --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+  --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+  -p KEY             Public key
+  -k KEY             Secret key
+  --account N        Use row N of accounts.csv
+  -h                 Show this help
+
+Requires a partner API key with log access enabled.
+`)
+}
+
+// runPaas handles `un paas <command>` (currently: logs).
+func runPaas(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, "Usage: un paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs\n\nRun 'un paas <command> -h' for help on a specific command.\n")
+		return 1
+	}
+	if args[0] != "logs" {
+		fmt.Fprintf(os.Stderr, "Error: Unknown paas command '%s'\nRun 'un paas' for available commands.\n", args[0])
+		return 1
+	}
+	return runPaasLogs(args[1:])
+}
+
+// resolvePaasCredentials mirrors our sync SDK: flags, then an explicit
+// --account row (before env vars), then our default 4-tier resolution.
+func resolvePaasCredentials(pk, sk string, account int) (*Credentials, error) {
+	if (pk == "" || sk == "") && account >= 0 {
+		if dir, err := getUnsandboxDir(); err == nil {
+			if creds := loadCredentialsFromCsv(filepath.Join(dir, "accounts.csv"), account); creds != nil {
+				return creds, nil
+			}
+		}
+		if creds := loadCredentialsFromCsv("accounts.csv", account); creds != nil {
+			return creds, nil
+		}
+		return nil, &CredentialsError{
+			Message: fmt.Sprintf("No credentials found at account index %d in accounts.csv", account),
+		}
+	}
+	return ResolveCredentials(pk, sk)
+}
+
+func runPaasLogs(args []string) int {
+	source, lines := "all", 100
+	since, grep, level, pk, sk := "", "", "", "", ""
+	account := -1
+	follow, jsonOut := false, false
+	cursorPath := logCursorPath()
+	clamp := func(v string) int {
+		n, _ := strconv.Atoi(v)
+		if n < 1 {
+			n = 1
+		}
+		if n > 10000 {
+			n = 10000
+		}
+		return n
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() (string, bool) {
+			if i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		switch a {
+		case "-p":
+			pk, _ = next()
+		case "-k":
+			sk, _ = next()
+		case "--account":
+			if v, ok := next(); ok {
+				account, _ = strconv.Atoi(v)
+			}
+		case "--source":
+			if v, ok := next(); ok {
+				source = v
+			}
+		case "--all":
+			source = "all"
+		case "--api":
+			source = "api"
+		case "--portal":
+			source = "portal"
+		case "--pool":
+			if v, ok := next(); ok {
+				source = "pool/" + v
+			}
+		case "--lines", "-n":
+			if v, ok := next(); ok {
+				lines = clamp(v)
+			}
+		case "--since":
+			since, _ = next()
+		case "--grep":
+			grep, _ = next()
+		case "--level", "-l":
+			level, _ = next()
+		case "--follow", "-f":
+			follow = true
+		case "--json":
+			jsonOut = true
+		case "--cursor-file":
+			if v, ok := next(); ok && v != "" {
+				if abs, err := filepath.Abs(v); err == nil {
+					cursorPath = abs
+				} else {
+					cursorPath = v
+				}
+			}
+		case "-h", "--help":
+			paasLogsUsage()
+			return 0
+		}
+	}
+	creds, err := resolvePaasCredentials(pk, sk, account)
+	if err != nil || creds == nil || creds.PublicKey == "" {
+		fmt.Fprint(os.Stderr, "Error: API credentials required.\n  Set UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY env vars, or\n  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n")
+		return 1
+	}
+	if follow {
+		fmt.Fprintf(os.Stderr, "Streaming %s logs... (Ctrl+C to stop)\n", source)
+		errChan := LogsStream(creds, source, grep, level, func(src, l string) {
+			if src != "" {
+				fmt.Printf("\033[36m%-12s\033[0m %s\n", src, l)
+			} else {
+				fmt.Println(l)
+			}
+		})
+		if err := <-errChan; err != nil {
+			return cliErrorFrom(err, 1)
+		}
+		return 0
+	}
+	if since == "" {
+		if since = readLogCursor(cursorPath); since == "" {
+			since = "5m"
+		}
+	}
+	status, body, err := logsFetchRaw(creds, source, &LogsFetchOptions{Lines: lines, Since: since, Grep: grep, Level: level})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: Network error fetching logs: %s\n", err)
+		return 1
+	}
+	if status != 200 {
+		if hint := apiErrorHint(newAPIError(status, nil, body)); hint != "" {
+			fmt.Fprint(os.Stderr, hint)
+			return 1
+		}
+		var eb map[string]interface{}
+		msg := ""
+		if json.Unmarshal(body, &eb) == nil {
+			msg, _ = eb["message"].(string)
+			if msg == "" {
+				msg, _ = eb["error"].(string)
+			}
+		}
+		if msg != "" {
+			fmt.Fprintf(os.Stderr, "Error: HTTP %d — %s\n", status, msg)
+		} else {
+			fmt.Fprintf(os.Stderr, "Error: HTTP %d\n", status)
+		}
+		return 1
+	}
+	writeLogCursor(cursorPath)
+	if jsonOut {
+		fmt.Println(string(body))
+		return 0
+	}
+	var res map[string]interface{}
+	if json.Unmarshal(body, &res) != nil {
+		fmt.Fprintln(os.Stderr, "Error: Invalid response format")
+		return 1
+	}
+	arr, _ := res["lines"].([]interface{})
+	for _, e := range arr {
+		switch v := e.(type) {
+		case string:
+			fmt.Println(v)
+		case map[string]interface{}:
+			src, _ := v["source"].(string)
+			l, _ := v["line"].(string)
+			fmt.Printf("\033[36m%-12s\033[0m %s\n", src, l)
+		}
+	}
+	return 0
+}
+
+// ============================================================================
+// Key rotation (`un key --rotate [--otp CODE]`)
+// ============================================================================
+
+// credentialsCsvPath returns our accounts.csv the credentials came from, or ""
+// for flags / env vars. Mirrors ResolveCredentials' tiers.
+func credentialsCsvPath(opts *CLIOptions) string {
+	if opts.PublicKey != "" && opts.SecretKey != "" {
+		return ""
+	}
+	if os.Getenv("UNSANDBOX_PUBLIC_KEY") != "" && os.Getenv("UNSANDBOX_SECRET_KEY") != "" {
+		return ""
+	}
+	index := 0
+	if v, err := strconv.Atoi(os.Getenv("UNSANDBOX_ACCOUNT")); err == nil {
+		index = v
+	}
+	candidates := []string{}
+	if dir, err := getUnsandboxDir(); err == nil {
+		candidates = append(candidates, filepath.Join(dir, "accounts.csv"))
+	}
+	candidates = append(candidates, "accounts.csv")
+	for _, p := range candidates {
+		if loadCredentialsFromCsv(p, index) != nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// rewriteAccountsCsv replaces our secret on the line whose first field is publicKey.
+// Every other line, field, comment and our order stay as they are. Temp file (0600) + rename.
+func rewriteAccountsCsv(path, publicKey, newSecret string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(string(data), "\n")
+	changed := false
+	for i, line := range lines {
+		stripped := strings.TrimSpace(line)
+		if stripped == "" || strings.HasPrefix(stripped, "#") {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		if len(fields) >= 2 && strings.TrimSpace(fields[0]) == publicKey {
+			fields[1] = newSecret
+			lines[i] = strings.Join(fields, ",")
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return false
+	}
+	return writePrivateAtomic(path, []byte(strings.Join(lines, "\n"))) == nil
+}
+
+// stdinIsTerminal reports whether stdin is an interactive terminal
+// (a character device other than our null device).
+func stdinIsTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if null, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, null) {
+		return false
+	}
+	return true
+}
+
+// runKeyRotate handles `un key --rotate [--otp CODE]` (see CLI_SPEC.md)
+func runKeyRotate(creds *Credentials, opts *CLIOptions, otpFlag string) int {
+	const path = "/keys/self/rotate-secret"
+	body := []byte("{}")
+	unsandboxDir, err := getUnsandboxDir()
+	if err != nil {
+		return cliErrorFrom(err, ExitGeneralError)
+	}
+	pkHash := sha256.Sum256([]byte(creds.PublicKey))
+	challengeFile := filepath.Join(unsandboxDir, "rotate-"+hex.EncodeToString(pkHash[:])[:16]+".challenge")
+
+	post := func(otp, challenge string) (int, map[string]interface{}, http.Header, error) {
+		timestamp := time.Now().Unix()
+		req, err := http.NewRequest("POST", APIBase+path, bytes.NewReader(body))
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", creds.PublicKey))
+		req.Header.Set("X-Timestamp", fmt.Sprintf("%d", timestamp))
+		req.Header.Set("X-Signature", signRequest(creds.SecretKey, timestamp, "POST", path, body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "un-go-async/2.0")
+		if otp != "" {
+			req.Header.Set("X-Sudo-OTP", otp)
+			req.Header.Set("X-Sudo-Challenge", challenge)
+		}
+		client := noRedirectClient(120 * time.Second)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		defer resp.Body.Close()
+		respBody, _ := io.ReadAll(resp.Body)
+		var data map[string]interface{}
+		_ = json.Unmarshal(respBody, &data)
+		if data == nil {
+			data = map[string]interface{}{}
+		}
+		return resp.StatusCode, data, resp.Header, nil
+	}
+
+	str := func(data map[string]interface{}, key string) string {
+		if v, ok := data[key].(string); ok {
+			return v
+		}
+		return ""
+	}
+
+	var status int
+	var data map[string]interface{}
+	var respHeader http.Header
+	if otpFlag != "" {
+		raw, err := os.ReadFile(challengeFile)
+		if err != nil {
+			return cliError("no rotation in progress; run: un key --rotate", ExitInvalidArgs)
+		}
+		status, data, respHeader, err = post(strings.TrimSpace(otpFlag), strings.TrimSpace(string(raw)))
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		// Keep our challenge on 400/401/403/429/5xx so our user can retry; only
+		// drop it on success or when our server says it is gone (404/410).
+		if (status >= 200 && status < 300) || status == 404 || status == 410 {
+			os.Remove(challengeFile)
+		}
+	} else {
+		status, data, respHeader, err = post("", "")
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		if status == 428 {
+			challenge := str(data, "challenge_id")
+			if stdinIsTerminal() {
+				fmt.Fprintln(os.Stderr, "One-time code emailed to the key owner.")
+				fmt.Fprint(os.Stderr, "Code: ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				otp := strings.TrimSpace(line)
+				if otp == "" {
+					return cliError("cancelled", ExitGeneralError)
+				}
+				status, data, respHeader, err = post(otp, challenge)
+				if err != nil {
+					return cliErrorFrom(err, ExitAPIError)
+				}
+			} else {
+				if err := os.MkdirAll(unsandboxDir, 0700); err != nil {
+					return cliErrorFrom(err, ExitGeneralError)
+				}
+				if err := os.Chmod(unsandboxDir, 0700); err != nil {
+					return cliErrorFrom(err, ExitGeneralError)
+				}
+				if err := writePrivateAtomic(challengeFile, []byte(challenge)); err != nil {
+					return cliErrorFrom(err, ExitGeneralError)
+				}
+				fmt.Println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
+				return ExitSuccess
+			}
+		}
+	}
+
+	if status != 200 {
+		if raw, merr := json.Marshal(data); merr == nil {
+			if hint := apiErrorHint(newAPIError(status, respHeader, raw)); hint != "" {
+				fmt.Fprint(os.Stderr, hint)
+				return ExitAPIError
+			}
+		}
+		if status == 403 && str(data, "error") == "email_required" {
+			return cliError("this key has no email; add one or use POST /keys/recover", ExitAuthError)
+		}
+		if status == 401 {
+			return cliError("authentication failed", ExitAuthError)
+		}
+		msg := str(data, "message")
+		if msg == "" {
+			msg = str(data, "error")
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", status)
+		}
+		return cliError(msg, ExitAPIError)
+	}
+	newSecret := str(data, "secret")
+	if newSecret == "" {
+		return cliError("API returned no secret", ExitAPIError)
+	}
+
+	if csvPath := credentialsCsvPath(opts); csvPath != "" && rewriteAccountsCsv(csvPath, creds.PublicKey, newSecret) {
+		fmt.Printf("Secret rotated. Updated %s (public key %s).\n", csvPath, creds.PublicKey)
+	} else {
+		fmt.Printf("New secret (shown once, store it now): %s\n", newSecret)
+		fmt.Println("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.")
+	}
+	return ExitSuccess
+}
+
 // osMissingValue marks a --os flag given without a value (fails NormalizeOS).
 const osMissingValue = "\x00missing"
 
@@ -3724,6 +4487,11 @@ func CliMain() {
 		os.Exit(ExitInvalidArgs)
 	}
 
+	// paas has its own flags (-n, -l, -f mean lines/level/follow there)
+	if os.Args[1] == "paas" {
+		os.Exit(runPaas(os.Args[2:]))
+	}
+
 	opts, remaining := parseGlobalFlags(os.Args[1:])
 
 	// Validate --os before any request is made
@@ -3794,7 +4562,23 @@ func CliMain() {
 	case "snapshot":
 		exitCode = runSnapshot(creds, cmdArgs, opts)
 	case "key":
-		exitCode = runKey(creds)
+		rotate, otp := false, ""
+		for i := 0; i < len(cmdArgs); i++ {
+			switch cmdArgs[i] {
+			case "--rotate":
+				rotate = true
+			case "--otp":
+				if i+1 < len(cmdArgs) {
+					otp = cmdArgs[i+1]
+					i++
+				}
+			}
+		}
+		if rotate {
+			exitCode = runKeyRotate(creds, opts, otp)
+		} else {
+			exitCode = runKey(creds)
+		}
 	default:
 		printUsage()
 		exitCode = ExitInvalidArgs

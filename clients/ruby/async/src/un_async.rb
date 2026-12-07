@@ -63,6 +63,7 @@ require 'time'
 require 'json'
 require 'openssl'
 require 'fileutils'
+require 'securerandom'
 require 'thread'
 require 'optparse'
 
@@ -71,6 +72,9 @@ require 'optparse'
 module UnAsync
   # API base URL
   API_BASE = ENV.fetch('UNSANDBOX_API_URL', 'https://api.unsandbox.com').sub(%r{/+\z}, '')
+
+  # Portal base URL (platform logs live on the portal, not the API host)
+  PORTAL_BASE = (ENV['UNSANDBOX_PORTAL_URL'].to_s.empty? ? 'https://unsandbox.com' : ENV['UNSANDBOX_PORTAL_URL']).sub(%r{/+\z}, '')
 
   # Coins POST {portal}/api/invoices accepts, with each one's minimum in USD
   INVOICE_COIN_MINIMUMS = { 'CARD' => 20, 'BTC' => 20, 'LTC' => 10, 'XMR' => 10, 'DOGE' => 10 }.freeze
@@ -1792,6 +1796,97 @@ module UnAsync
       dir
     end
 
+    # Atomically write sensitive file contents with 0600 permissions using an
+    # unpredictable temp filename opened with O_CREAT|O_EXCL|O_NOFOLLOW.
+    def write_file_atomic_0600(path, content)
+      raise Errno::ELOOP, "Refusing to follow symlink: #{path}" if File.symlink?(path)
+
+      dir = File.dirname(path)
+      base = File.basename(path)
+      tmp = File.join(dir, ".#{base}.#{SecureRandom.hex(16)}.tmp")
+      flags = File::WRONLY | File::CREAT | File::EXCL
+      flags |= File::NOFOLLOW if defined?(File::NOFOLLOW)
+      begin
+        File.open(tmp, flags, 0o600) do |f|
+          f.chmod(0o600)
+          f.write(content)
+          f.flush
+        end
+        File.rename(tmp, path)
+      rescue StandardError
+        File.delete(tmp) if File.exist?(tmp)
+        raise
+      end
+    end
+
+    # Platform logs live on the portal (RequireLogAccess, partner keys), not the API host:
+    # GET {PORTAL_BASE}/logs/{api|portal|pool/NODE|all}[/stream]. HMAC signs the path only.
+    #
+    # @return [String] "/logs/<source>" (+ "/stream")
+    def logs_path(source, stream = false)
+      raw = source.to_s
+      return "/logs/all#{stream ? '/stream' : ''}" if raw.empty?
+
+      parts = raw.split('/', -1)
+      if parts.length == 1
+        seg = validate_path_segment(parts[0], 'source')
+        return "/logs/#{seg}#{stream ? '/stream' : ''}"
+      elsif parts.length == 2 && parts[0] == 'pool'
+        node = validate_path_segment(parts[1], 'pool node')
+        return "/logs/pool/#{node}#{stream ? '/stream' : ''}"
+      end
+
+      raise ArgumentError, "Invalid log source '#{raw}'"
+    end
+
+    # @return [String] "?k=v&..." with values percent-encoded, empty ones omitted
+    def logs_query(params)
+      parts = params.reject { |_, v| v.nil? || v.to_s.empty? }.map do |k, v|
+        "#{k}=#{v.to_s.b.gsub(/[^A-Za-z0-9\-_.~]/n) { |c| format('%%%02X', c.ord) }}"
+      end
+      parts.empty? ? '' : "?#{parts.join('&')}"
+    end
+
+    # Signed GET to the portal. Without a block returns the Net::HTTPResponse;
+    # with a block yields the streaming response. Redirects are not followed.
+    def portal_logs_get(path, query, public_key, secret_key, stream: false, &block)
+      uri = URI.parse("#{PORTAL_BASE}#{path}#{query}")
+      timestamp = Time.now.to_i
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.open_timeout = 30
+      http.read_timeout = stream ? 120 : REQUEST_TIMEOUT
+      req = Net::HTTP::Get.new(uri.request_uri)
+      req['Authorization'] = "Bearer #{public_key}"
+      req['X-Timestamp'] = timestamp.to_s
+      req['X-Signature'] = sign_request(secret_key, timestamp, 'GET', path)
+      req['Accept'] = 'text/event-stream' if stream
+      http.start { |h| block ? h.request(req, &block) : h.request(req) }
+    end
+
+    # Feed SSE text into buf; yields [source, line] per data event (comments yield nothing)
+    def sse_feed(buf, chunk)
+      buf << chunk
+      while (idx = buf.index("\n"))
+        line = buf.slice!(0..idx).chomp
+        next unless line.start_with?('data: ')
+
+        data = line[6..]
+        next if data == ':keepalive'
+
+        begin
+          entry = JSON.parse(data)
+          if entry.is_a?(Hash)
+            yield entry['source'], entry['line'] if entry.key?('line')
+          else
+            yield nil, data
+          end
+        rescue JSON::ParserError
+          yield nil, data
+        end
+      end
+    end
+
     # Load credentials from CSV file (public_key,secret_key per line)
     #
     # @param csv_path [String] Path to CSV file
@@ -2146,6 +2241,9 @@ module UnAsync
       when 'key'
         ARGV.shift
         cli_key(options)
+      when 'paas'
+        ARGV.shift
+        exit(cli_paas(ARGV.dup))
       when '-h', '--help', 'help'
         cli_show_help
         exit(EXIT_SUCCESS)
@@ -2241,6 +2339,8 @@ module UnAsync
           ruby un_async.rb service [options]            Manage services
           ruby un_async.rb snapshot [options]           Manage snapshots
           ruby un_async.rb key                          Check API key
+          ruby un_async.rb key --rotate [--otp CODE]    Rotate key secret (sudo OTP)
+          ruby un_async.rb paas logs [options]          Platform logs (partner keys; -h for options)
 
         Global Options:
           -s, --shell LANG       Language for inline code
@@ -2251,6 +2351,7 @@ module UnAsync
           -o, --output DIR       Output directory for artifacts
           -p, --public-key KEY   API public key
           -k, --secret-key KEY   API secret key
+              --account N        Use accounts.csv row N (overrides env vars)
           -n, --network MODE     Network mode: zerotrust or semitrusted
               --os OS            Target OS: linux (default) or freebsd (execute, session, service)
           -v, --vcpu N           vCPU count (1-8)
@@ -2264,6 +2365,219 @@ module UnAsync
           ruby un_async.rb session --list
           ruby un_async.rb service --name web --ports 80 --bootstrap "python -m http.server 80"
       HELP
+    end
+
+    PAAS_LOGS_HELP = <<~HELP
+      Usage: un_async.rb paas logs [options]
+
+      Fetch or stream PaaS production logs.
+
+      Sources:
+        --all              All sources (default)
+        --api              API server logs
+        --portal           Portal server logs
+        --pool NODE        Pool node logs (e.g., cammy, ai)
+        --source SOURCE    Source string (api, portal, pool/cammy, all)
+
+      Options:
+        --lines N, -n N    Number of lines (default: 100, max: 10000)
+        --since TIME       Time window: 1m, 5m, 15m, 1h, 6h, 1d (default: 5m)
+        --grep PATTERN     Filter log lines by pattern
+        --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
+        --follow, -f       Follow logs in real-time (Ctrl+C to stop)
+        --json             Output raw JSON response
+        --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
+        -p KEY             Public key
+        -k KEY             Secret key
+        -h                 Show this help
+
+      Requires a partner API key with log access enabled.
+    HELP
+
+    def log_cursor_path(override = nil)
+      return override unless override.nil? || override.empty?
+
+      File.join(ENV['HOME'] || Dir.home, '.unsandbox', 'paas_log_cursor')
+    end
+
+    # Refuses symlinks (treated as no cursor)
+    def read_log_cursor(path = log_cursor_path)
+      return nil if File.symlink?(path)
+
+      ts = File.read(path).strip.to_i
+      return nil unless ts.positive?
+
+      "#{[Time.now.to_i - ts, 5].max}s"
+    rescue StandardError
+      nil
+    end
+
+    def write_log_cursor(path = log_cursor_path)
+      FileUtils.mkdir_p(File.dirname(path), mode: 0o700)
+      # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
+      write_file_atomic_0600(path, "#{Time.now.to_i}\n")
+    rescue StandardError
+      nil
+    end
+
+    def http_error_text(code, body, retry_after_header = nil)
+      e = APIError.from_http(code, body, retry_after_header: retry_after_header)
+      return e.cli_lines.join("\n") if e.credit_required? || e.rate_limited?
+
+      "Error: HTTP #{code}" + (e.api_message == "HTTP #{code.to_i}" ? '' : " — #{e.api_message}")
+    end
+
+    # `un paas logs` - mirrors the C client's flags, output and exit codes
+    def cli_paas(args)
+      if args.empty?
+        $stderr.puts "Usage: un_async.rb paas <command> [options]\n\nCommands:\n  logs    Fetch or stream production logs"
+        return 1
+      end
+      unless args[0] == 'logs'
+        $stderr.puts "Error: Unknown paas command '#{args[0]}'"
+        return 1
+      end
+      source = 'all'
+      lines = 100
+      since = grep = level = pk = sk = account = cursor_file = nil
+      follow = as_json = false
+      a = args[1..]
+      i = 0
+      while i < a.length
+        x = a[i]
+        has = i + 1 < a.length
+        case x
+        when '-p' then (pk = a[i += 1]) if has
+        when '-k' then (sk = a[i += 1]) if has
+        when '--account' then (account = a[i += 1].to_i) if has
+        when '--source' then (source = a[i += 1]) if has
+        when '--all' then source = 'all'
+        when '--api' then source = 'api'
+        when '--portal' then source = 'portal'
+        when '--pool' then (source = "pool/#{a[i += 1]}") if has
+        when '--lines', '-n' then (lines = a[i += 1].to_i.clamp(1, 10_000)) if has
+        when '--since' then (since = a[i += 1]) if has
+        when '--grep' then (grep = a[i += 1]) if has
+        when '--level', '-l' then (level = a[i += 1]) if has
+        when '--follow', '-f' then follow = true
+        when '--json' then as_json = true
+        when '--cursor-file' then (cursor_file = a[i += 1]) if has
+        when '-h', '--help'
+          $stderr.puts PAAS_LOGS_HELP
+          return 0
+        end
+        i += 1
+      end
+      begin
+        public_key, secret_key = resolve_credentials(pk, sk, account)
+      rescue CredentialsError => e
+        $stderr.puts "Error: #{e.message}"
+        return 1
+      end
+      cursor_path = log_cursor_path(cursor_file)
+      since ||= read_log_cursor(cursor_path) || '5m'
+      return paas_logs_follow(source, grep, level, public_key, secret_key) if follow
+
+      begin
+        response = portal_logs_get(logs_path(source), logs_query(lines: lines, since: since, grep: grep, level: level),
+                                   public_key, secret_key)
+      rescue StandardError => e
+        $stderr.puts "Error: Network error fetching logs: #{e.message}"
+        return 1
+      end
+      unless response.code.to_i == 200
+        $stderr.puts http_error_text(response.code, response.body, response['Retry-After'])
+        return 1
+      end
+      write_log_cursor(cursor_path)
+      if as_json
+        puts response.body
+        return 0
+      end
+      entries = begin
+        JSON.parse(response.body)['lines']
+      rescue StandardError
+        nil
+      end
+      unless entries.is_a?(Array)
+        $stderr.puts 'Error: Invalid response format'
+        return 1
+      end
+      entries.each do |e|
+        if e.is_a?(Hash)
+          puts(e['source'].nil? ? e['line'].to_s : format('%-12s %s', e['source'], e['line']))
+        else
+          puts e
+        end
+      end
+      0
+    end
+
+    def paas_logs_follow(source, grep, level, public_key, secret_key)
+      $stderr.puts "Streaming #{source} logs... (Ctrl+C to stop)"
+      path = logs_path(source, true)
+      delay = 2
+      last_recv = nil
+      reconnect = false
+      rate_limited = 0
+      loop do
+        since = reconnect && last_recv ? "#{[(Time.now - last_recv).to_i + 5, 10].max}s" : nil
+        connected = Time.now
+        status = nil
+        body = nil
+        retry_after_header = nil
+        begin
+          # fresh signature each connection (timestamps expire)
+          portal_logs_get(path, logs_query(grep: grep, level: level, since: since), public_key, secret_key,
+                          stream: true) do |response|
+            status = response.code.to_i
+            if status == 200
+              buf = +''
+              response.read_body do |chunk|
+                sse_feed(buf, chunk) do |src, line|
+                  puts(src.nil? ? line.to_s : format('%-12s %s', src, line))
+                  $stdout.flush
+                  last_recv = Time.now
+                end
+              end
+            else
+              retry_after_header = response['Retry-After']
+              body = response.read_body
+            end
+          end
+        rescue Interrupt
+          return 0
+        rescue StandardError
+          nil # dropped connection: reconnect silently
+        end
+        if status == 401
+          $stderr.puts "Error: HTTP #{status} (auth failed)"
+          return 1
+        end
+        if status == 429
+          rate_limited += 1
+          if rate_limited > MAX_RATE_LIMIT_RETRIES
+            $stderr.puts http_error_text(status, body, retry_after_header)
+            return 1
+          end
+          sleep rate_limit_delay(APIError.from_http(status, body, retry_after_header: retry_after_header), rate_limited)
+          reconnect = true
+          next
+        end
+        rate_limited = 0
+        # 403 may mean credit required (show top-up link) or a real denial:
+        # either way surface our API's message, not a hardcoded label
+        if status && status != 200 && status < 500
+          $stderr.puts http_error_text(status, body, retry_after_header)
+          return 1
+        end
+        delay = 2 if Time.now - connected > 30
+        sleep delay
+        delay = [delay * 2, 30].min
+        reconnect = true
+      end
+    rescue Interrupt
+      0
     end
 
     # Parse global options from ARGV
@@ -3020,11 +3334,21 @@ module UnAsync
     # Key command
     def cli_key(options)
       parser = parse_global_options(options) do
-        puts 'Usage: ruby un_async.rb key [-p PUBLIC_KEY] [-k SECRET_KEY]'
+        puts 'Usage: ruby un_async.rb key [-p PUBLIC_KEY] [-k SECRET_KEY] [--rotate [--otp CODE]]'
         puts
         puts 'Check API key validity and show account info'
+        puts '  --rotate      Rotate this key\'s secret (sudo OTP); updates accounts.csv'
+        puts '  --otp CODE    Finish a rotation started without a terminal'
+      end
+      parser.on('--rotate', 'Rotate this key\'s secret') do
+        options[:rotate] = true
+      end
+      parser.on('--otp CODE', 'Finish a rotation started without a terminal') do |v|
+        options[:otp] = v
       end
       parser.parse!(ARGV)
+
+      return cli_key_rotate(options) if options[:rotate]
 
       creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
 
@@ -3042,6 +3366,149 @@ module UnAsync
           exit(EXIT_AUTH_ERROR)
         end
         raise
+      end
+    end
+
+    # The accounts.csv the CLI's credentials came from, or nil (flags / env vars).
+    # Mirrors resolve_credentials' tiers.
+    def credentials_csv_path(options)
+      return nil if options[:public_key] && options[:secret_key]
+
+      account = options[:account_index]
+      has_account = account && account >= 0
+      return nil if !has_account && ENV['UNSANDBOX_PUBLIC_KEY'] && ENV['UNSANDBOX_SECRET_KEY']
+
+      index = has_account ? account : ENV.fetch('UNSANDBOX_ACCOUNT', '0').to_i
+      [File.join(unsandbox_dir, 'accounts.csv'), 'accounts.csv'].find do |path|
+        load_credentials_from_csv(path, index)
+      end
+    end
+
+    # Replace the secret on the line whose first field is public_key. Every other
+    # line, field, comment and the order stay as they are. Temp file (0600) + rename.
+    def rewrite_accounts_csv(path, public_key, new_secret)
+      lines = File.read(path).split("\n", -1)
+      idx = lines.index do |line|
+        stripped = line.strip
+        next false if stripped.empty? || stripped.start_with?('#')
+
+        fields = line.split(',', -1)
+        fields.length >= 2 && fields[0].strip == public_key
+      end
+      return false unless idx
+
+      fields = lines[idx].split(',', -1)
+      fields[1] = new_secret
+      lines[idx] = fields.join(',')
+      write_file_atomic_0600(path, lines.join("\n"))
+      true
+    end
+
+    # POST /keys/self/rotate-secret with body {}, optionally with sudo headers.
+    # @return [Array] [status_code, parsed_body_hash, raw_body, retry_after_header]
+    def rotate_post(public_key, secret_key, otp = nil, challenge = nil)
+      path = '/keys/self/rotate-secret'
+      body = '{}'
+      uri = URI.parse("#{API_BASE}#{path}")
+      timestamp = Time.now.to_i
+      headers = {
+        'Authorization' => "Bearer #{public_key}",
+        'X-Timestamp' => timestamp.to_s,
+        'X-Signature' => sign_request(secret_key, timestamp, 'POST', path, body),
+        'Content-Type' => 'application/json'
+      }
+      if otp
+        headers['X-Sudo-OTP'] = otp
+        headers['X-Sudo-Challenge'] = challenge.to_s
+      end
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.open_timeout = REQUEST_TIMEOUT
+      http.read_timeout = REQUEST_TIMEOUT
+      response = http.post(uri.request_uri, body, headers)
+      data = begin
+        JSON.parse(response.body.to_s)
+      rescue JSON::ParserError
+        {}
+      end
+      [response.code.to_i, data.is_a?(Hash) ? data : {}, response.body.to_s, response['Retry-After']]
+    end
+
+    # key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
+    def cli_key_rotate(options)
+      pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
+      dir = unsandbox_dir
+      challenge_file = File.join(dir, "rotate-#{OpenSSL::Digest::SHA256.hexdigest(pk)[0, 16]}.challenge")
+
+      if options[:otp]
+        challenge = begin
+          raise Errno::ELOOP if File.symlink?(challenge_file)
+
+          File.read(challenge_file).strip
+        rescue SystemCallError
+          $stderr.puts 'Error: no rotation in progress; run: un key --rotate'
+          exit(EXIT_INVALID_ARGS)
+        end
+        status, data, raw_body, retry_after = rotate_post(pk, sk, options[:otp].strip, challenge)
+        # Keep the challenge on 400/401/403/429/5xx so the user can retry; it is
+        # only spent on success or when the server says it is gone (404/410).
+        if (status >= 200 && status < 300) || status == 404 || status == 410
+          File.delete(challenge_file) if File.exist?(challenge_file)
+        end
+      else
+        status, data, raw_body, retry_after = rotate_post(pk, sk)
+        if status == 428
+          challenge = data['challenge_id'].to_s
+          if $stdin.tty?
+            $stderr.puts 'One-time code emailed to the key owner.'
+            $stderr.print 'Code: '
+            $stderr.flush
+            otp = $stdin.gets.to_s.strip
+            if otp.empty?
+              $stderr.puts 'Error: cancelled'
+              exit(EXIT_ERROR)
+            end
+            status, data, raw_body, retry_after = rotate_post(pk, sk, otp, challenge)
+          else
+            FileUtils.mkdir_p(dir, mode: 0o700)
+            File.chmod(0o700, dir)
+            write_file_atomic_0600(challenge_file, challenge)
+            puts 'One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE'
+            return
+          end
+        end
+      end
+
+      if status != 200
+        if status == 403 && data['error'] == 'email_required'
+          $stderr.puts 'Error: this key has no email; add one or use POST /keys/recover'
+          exit(EXIT_AUTH_ERROR)
+        end
+        if status == 401
+          $stderr.puts 'Error: authentication failed'
+          exit(EXIT_AUTH_ERROR)
+        end
+        err = APIError.from_http(status, raw_body, retry_after_header: retry_after, prefix: 'Key rotation failed')
+        if err.credit_required? || err.rate_limited?
+          err.cli_lines.each { |line| $stderr.puts line }
+          exit(EXIT_API_ERROR)
+        end
+        $stderr.puts "Error: #{data['message'] || data['error'] || "HTTP #{status}"}"
+        exit(EXIT_API_ERROR)
+      end
+
+      new_secret = data['secret']
+      if new_secret.nil? || new_secret.empty?
+        $stderr.puts 'Error: API returned no secret'
+        exit(EXIT_API_ERROR)
+      end
+
+      csv_path = credentials_csv_path(options)
+      if csv_path && rewrite_accounts_csv(csv_path, pk, new_secret)
+        puts "Secret rotated. Updated #{csv_path} (public key #{pk})."
+      else
+        puts "New secret (shown once, store it now): #{new_secret}"
+        puts 'Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.'
       end
     end
   end
