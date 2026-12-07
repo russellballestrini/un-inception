@@ -58,6 +58,7 @@ let apiBase =
     let fromEnv = Environment.GetEnvironmentVariable("UNSANDBOX_API_URL")
     (if String.IsNullOrEmpty(fromEnv) then "https://api.unsandbox.com" else fromEnv).TrimEnd('/')
 let portalBase = "https://unsandbox.com"
+let sdkVersion = "4.4.0"
 let languagesCacheTtl = 3600 // 1 hour in seconds
 
 let blue = "\x1B[34m"
@@ -1023,20 +1024,47 @@ let cmdSession (args: Args) =
         | None -> printfn "%sSession created%s" green reset
         printfn "%s(Interactive sessions require WebSocket - use un2 for full support)%s" yellow reset
 
+// Strict browser URL check: http(s) scheme, non-empty host, and no whitespace,
+// control characters, quotes or backslashes (our url becomes one argument in a
+// ProcessStartInfo.Arguments string, so it must never need quoting).
+let isSafeBrowserUrl (url: string) =
+    if isNull url then false
+    else
+        let lower = url.ToLowerInvariant()
+        let rest =
+            if lower.StartsWith("https://") then Some (url.Substring(8))
+            elif lower.StartsWith("http://") then Some (url.Substring(7))
+            else None
+        let clean = url |> Seq.forall (fun c -> c > ' ' && c < '\u007f' && c <> '"' && c <> '\\')
+        match rest with
+        | Some r when clean ->
+            let hostEnd = r.IndexOfAny([| '/'; '?'; '#' |])
+            let host = if hostEnd < 0 then r else r.Substring(0, hostEnd)
+            host.Length > 0
+        | _ -> false
+
+// Launch our opener directly (UseShellExecute = false, never cmd.exe / a shell).
+// Windows: rundll32 url.dll,FileProtocolHandler; macOS: open; Linux: xdg-open.
+// Mono / .NET Framework friendly: Environment.OSVersion only, no ArgumentList.
 let openBrowser (url: string) =
-    try
-        let os = Environment.OSVersion.Platform
-        let cmd =
-            if os = PlatformID.Unix || os = PlatformID.MacOSX then
-                if System.IO.File.Exists("/usr/bin/xdg-open") then
-                    System.Diagnostics.Process.Start("xdg-open", url)
+    if not (isSafeBrowserUrl url) then
+        eprintfn "%sError: refusing to open unexpected URL%s" red reset
+    else
+        try
+            let os = Environment.OSVersion.Platform
+            let (fileName, arguments) =
+                if os = PlatformID.MacOSX || (os = PlatformID.Unix && Directory.Exists("/System/Library/CoreServices")) then
+                    ("open", url)
+                elif os = PlatformID.Unix then
+                    ("xdg-open", url)
                 else
-                    System.Diagnostics.Process.Start("open", url)
-            else
-                System.Diagnostics.Process.Start("cmd", sprintf "/c start %s" url)
-        cmd.WaitForExit()
-    with ex ->
-        eprintfn "%sError opening browser: %s%s" red ex.Message reset
+                    ("rundll32", "url.dll,FileProtocolHandler " + url)
+            let psi = System.Diagnostics.ProcessStartInfo(fileName, arguments)
+            psi.UseShellExecute <- false
+            use launched = System.Diagnostics.Process.Start(psi)
+            if not (isNull launched) then launched.WaitForExit()
+        with ex ->
+            eprintfn "%sError opening browser: %s%s" red ex.Message reset
 
 // Signed POST; returns (status, raw JSON body, Retry-After header) for any
 // status (non-2xx bodies included).
@@ -1083,7 +1111,7 @@ let cmdKey (args: Args) =
 
     if args.KeyBuyCredit then
         // key --buy-credit: open our portal's buy credit page
-        let url = sprintf "%s/buy-credit?key=%s" portalBase publicKey
+        let url = sprintf "%s/buy-credit?key=%s" portalBase (Uri.EscapeDataString(publicKey))
         printfn "Opening buy credit page in browser..."
         printfn "If browser doesn't open, visit: %s" url
         openBrowser url

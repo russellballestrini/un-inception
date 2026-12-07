@@ -1012,7 +1012,7 @@ void CmdImage(Args args)
     if (args.ImageVisibility != null)
     {
         var payload = new Dictionary<string, object> { ["visibility"] = args.ImageVisibilityMode ?? "private" };
-        ApiRequest($"/images/{args.ImageVisibility}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
+        ApiRequest($"/images/{args.ImageVisibility}/visibility", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image visibility set to {args.ImageVisibilityMode}: {args.ImageVisibility}{RESET}");
         return;
     }
@@ -2325,7 +2325,7 @@ public static class Unsandbox
     public static List<ImageInfo> ImageList(string? filter = null, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var endpoint = filter != null ? $"/images?filter={filter}" : "/images";
+        var endpoint = !string.IsNullOrEmpty(filter) ? "/images/" + Uri.EscapeDataString(filter) : "/images";
         try
         {
             var result = ApiCall(endpoint, HttpMethod.Get, null, pk, sk);
@@ -2388,23 +2388,23 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["visibility"] = visibility };
-        try { ApiCall($"/images/{imageId}", new HttpMethod("PATCH"), payload, pk, sk); return true; }
+        try { ApiCall($"/images/{imageId}/visibility", HttpMethod.Post, payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageGrantAccess(string imageId, string trustedApiKey, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/access", HttpMethod.Post, payload, pk, sk); return true; }
+        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        try { ApiCall($"/images/{imageId}/grant", HttpMethod.Post, payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
     public static bool ImageRevokeAccess(string imageId, string trustedApiKey, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
-        try { ApiCall($"/images/{imageId}/access", HttpMethod.Delete, payload, pk, sk); return true; }
+        var payload = new Dictionary<string, object> { ["trusted_api_key"] = trustedApiKey };
+        try { ApiCall($"/images/{imageId}/revoke", HttpMethod.Post, payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2413,7 +2413,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/images/{imageId}/access", HttpMethod.Get, null, pk, sk);
+            var result = ApiCall($"/images/{imageId}/trusted", HttpMethod.Get, null, pk, sk);
             if (result.TryGetValue("trusted_keys", out var obj) && obj is JsonElement el)
                 return el.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList();
             return new List<string>();

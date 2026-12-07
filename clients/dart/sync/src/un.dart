@@ -2045,12 +2045,13 @@ Future<void> cmdKey(Args args) async {
 
   // Handle --buy-credit: open our portal's buy credit page
   if (args.keyBuyCredit) {
-    final url = '$portalBase/buy-credit?key=$publicKey';
+    final url = '$portalBase/buy-credit?key=${Uri.encodeComponent(publicKey)}';
     print('Opening buy credit page in browser...');
     print("If browser doesn't open, visit: $url");
-    // Only plain http(s) URLs with no whitespace / control characters reach an
-    // opener, and never through a shell (Windows: rundll32, not cmd /c start).
-    if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(url) ||
+    // Only plain http(s) URLs with a non-empty host and no whitespace /
+    // control characters reach an opener, and never through a shell
+    // (Windows: rundll32, not cmd /c start; runInShell stays false).
+    if (!RegExp(r'^https?://[^/?#]+', caseSensitive: false).hasMatch(url) ||
         RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(url)) {
       stderr.writeln('${red}Error: refusing to open unexpected URL$reset');
       exit(1);

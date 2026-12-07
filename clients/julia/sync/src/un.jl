@@ -1330,15 +1330,15 @@ function cmd_key(args)
     # Handle --buy-credit: open our portal's buy credit page
     if args["buy-credit"]
         try
-            buy_credit_url = "$(PORTAL_BASE)/buy-credit?key=$(public_key)"
+            buy_credit_url = "$(PORTAL_BASE)/buy-credit?key=$(HTTP.URIs.escapeuri(public_key))"
 
             println("Opening buy credit page in browser...")
             println("If browser doesn't open, visit: $buy_credit_url")
 
-            # Only plain http(s) URLs with no whitespace / control characters
-            # reach an opener, and never through a shell (Windows: rundll32,
-            # not cmd /c start).
-            if !occursin(r"^https?://"i, buy_credit_url) || occursin(r"[\s\x00-\x1f\x7f]", buy_credit_url)
+            # Only plain http(s) URLs with a non-empty host and no whitespace /
+            # control characters reach an opener, and never through a shell
+            # (Windows: rundll32, not cmd /c start; backtick cmds are argv).
+            if !occursin(r"\Ahttps?://[^/?#]+"i, buy_credit_url) || occursin(r"[\s\x00-\x1f\x7f]", buy_credit_url)
                 println(stderr, "$(RED)Error: refusing to open unexpected URL$(RESET)")
                 exit(1)
             end
@@ -2779,7 +2779,7 @@ function image_list(;
         get_api_keys(nothing)
     end
 
-    endpoint = filter !== nothing ? "/images?filter=$filter" : "/images"
+    endpoint = (filter === nothing || isempty(filter)) ? "/images" : "/images/$(HTTP.URIs.escapeuri(filter))"
     result = api_request(endpoint, pk, sk)
     return get(result, "images", [])
 end
@@ -2915,7 +2915,7 @@ function image_grant_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/access", pk, sk, method="POST", data=Dict("trusted_api_key" => trusted_api_key))
+    api_request("/images/$image_id/grant", pk, sk, method="POST", data=Dict("trusted_api_key" => trusted_api_key))
     return true
 end
 
@@ -2933,7 +2933,7 @@ function image_revoke_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/access/$trusted_api_key", pk, sk, method="DELETE")
+    api_request("/images/$image_id/revoke", pk, sk, method="POST", data=Dict("trusted_api_key" => trusted_api_key))
     return true
 end
 
@@ -2951,7 +2951,7 @@ function image_list_trusted(image_id::String;
         get_api_keys(nothing)
     end
 
-    result = api_request("/images/$image_id/access", pk, sk)
+    result = api_request("/images/$image_id/trusted", pk, sk)
     return get(result, "trusted_keys", [])
 end
 

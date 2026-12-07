@@ -776,7 +776,10 @@ defmodule Un do
   @spec image_list(keyword()) :: String.t()
   def image_list(opts \\ []) do
     filter = Keyword.get(opts, :filter)
-    endpoint = if filter, do: "/images?filter=#{filter}", else: "/images"
+    endpoint =
+      if filter in [nil, ""],
+        do: "/images",
+        else: "/images/#{URI.encode(filter, &URI.char_unreserved?/1)}"
     api_get(endpoint, opts)
   end
 
@@ -859,8 +862,8 @@ defmodule Un do
   """
   @spec image_grant_access(String.t(), String.t(), keyword()) :: boolean()
   def image_grant_access(image_id, trusted_api_key, opts \\ []) do
-    json = "{\"api_key\":\"#{trusted_api_key}\"}"
-    response = api_post("/images/#{image_id}/access/grant", json, opts)
+    json = "{\"trusted_api_key\":\"#{escape_json(trusted_api_key)}\"}"
+    response = api_post("/images/#{image_id}/grant", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -869,8 +872,8 @@ defmodule Un do
   """
   @spec image_revoke_access(String.t(), String.t(), keyword()) :: boolean()
   def image_revoke_access(image_id, trusted_api_key, opts \\ []) do
-    json = "{\"api_key\":\"#{trusted_api_key}\"}"
-    response = api_post("/images/#{image_id}/access/revoke", json, opts)
+    json = "{\"trusted_api_key\":\"#{escape_json(trusted_api_key)}\"}"
+    response = api_post("/images/#{image_id}/revoke", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -879,7 +882,7 @@ defmodule Un do
   """
   @spec image_list_trusted(String.t(), keyword()) :: [String.t()]
   def image_list_trusted(image_id, opts \\ []) do
-    response = api_get("/images/#{image_id}/access", opts)
+    response = api_get("/images/#{image_id}/trusted", opts)
     extract_json_array(response, "trusted_keys")
   end
 
@@ -2187,7 +2190,7 @@ defmodule Un do
     {public_key, secret_key} = get_api_keys()
 
     if buy_credit do
-      url = "#{portal_base()}/buy-credit?key=#{public_key}"
+      url = "#{portal_base()}/buy-credit?key=#{URI.encode_www_form(public_key)}"
       IO.puts("Opening buy credit page in browser...")
       IO.puts("If browser doesn't open, visit: #{url}")
       open_browser(url)
@@ -2337,9 +2340,10 @@ defmodule Un do
   defp open_browser(url) do
     IO.puts("#{@blue}Opening browser: #{url}#{@reset}")
 
-    # Only plain http(s) URLs with no whitespace / control characters reach an
-    # opener, and never through a shell (Windows: rundll32, not cmd /c start).
-    safe_url? = Regex.match?(~r/\Ahttps?:\/\//i, url) and not Regex.match?(~r/[\s\x00-\x1f\x7f]/, url)
+    # Only plain http(s) URLs with a non-empty host and no whitespace / control
+    # characters reach an opener, and never through a shell (Windows: rundll32,
+    # not cmd /c start).
+    safe_url? = Regex.match?(~r/\Ahttps?:\/\/[^\/?#]+/i, url) and not Regex.match?(~r/[\s\x00-\x1f\x7f]/, url)
 
     case if(safe_url?, do: :os.type(), else: :unsafe_url) do
       :unsafe_url ->

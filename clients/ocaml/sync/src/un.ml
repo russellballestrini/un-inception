@@ -242,6 +242,17 @@ let escape_json s =
   ) s;
   Buffer.contents buf
 
+(** Percent-encode a string for use in a URL path segment or query value
+    (RFC 3986 unreserved characters pass through unchanged) *)
+let percent_encode s =
+  let buf = Buffer.create (String.length s * 3) in
+  String.iter (fun c ->
+    match c with
+    | 'A'..'Z' | 'a'..'z' | '0'..'9' | '-' | '_' | '.' | '~' -> Buffer.add_char buf c
+    | _ -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c))
+  ) s;
+  Buffer.contents buf
+
 (** Unescape JSON string *)
 let unescape_json s =
   let s = Str.global_replace (Str.regexp "\\\\n") "\n" s in
@@ -1414,7 +1425,7 @@ let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports 
 
 (** List images *)
 let image_list ?public_key ?secret_key ?filter () =
-  let endpoint = match filter with Some f -> Printf.sprintf "/images?filter=%s" f | None -> "/images" in
+  let endpoint = match filter with Some f when f <> "" -> "/images/" ^ percent_encode f | _ -> "/images" in
   api_get ?public_key ?secret_key endpoint
 
 (** Get image details *)
@@ -1454,19 +1465,19 @@ let image_set_visibility ?public_key ?secret_key image_id visibility =
 
 (** Grant access to an image *)
 let image_grant_access ?public_key ?secret_key image_id trusted_api_key =
-  let json = Printf.sprintf "{\"api_key\":\"%s\"}" trusted_api_key in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/access/grant" image_id) json in
+  let json = Printf.sprintf "{\"trusted_api_key\":\"%s\"}" (escape_json trusted_api_key) in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/grant" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Revoke access to an image *)
 let image_revoke_access ?public_key ?secret_key image_id trusted_api_key =
-  let json = Printf.sprintf "{\"api_key\":\"%s\"}" trusted_api_key in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/access/revoke" image_id) json in
+  let json = Printf.sprintf "{\"trusted_api_key\":\"%s\"}" (escape_json trusted_api_key) in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/revoke" image_id) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** List trusted API keys for an image *)
 let image_list_trusted ?public_key ?secret_key image_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s/access" image_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s/trusted" image_id)
 
 (** Transfer image ownership *)
 let image_transfer ?public_key ?secret_key image_id to_api_key =
@@ -1848,20 +1859,52 @@ let service_env_command action target envs env_file =
     Printf.fprintf stderr "Usage: un.ml service env <status|set|export|delete> <service_id>\n";
     exit 1
 
-(* Open browser *)
+(* Strict browser URL check: http:// or https:// scheme, non-empty host,
+   no whitespace / control characters anywhere in our url *)
+let is_safe_browser_url url =
+  let has_prefix p =
+    String.length url >= String.length p
+    && String.lowercase_ascii (String.sub url 0 (String.length p)) = p in
+  let rest =
+    if has_prefix "https://" then Some (String.sub url 8 (String.length url - 8))
+    else if has_prefix "http://" then Some (String.sub url 7 (String.length url - 7))
+    else None in
+  let clean = ref true in
+  String.iter (fun c -> let n = Char.code c in if n <= 0x20 || n >= 0x7f then clean := false) url;
+  match rest with
+  | None -> false
+  | Some r ->
+    let host_len =
+      let i = ref 0 in
+      while !i < String.length r && not (List.mem r.[!i] ['/'; '?'; '#']) do incr i done;
+      !i in
+    !clean && host_len > 0
+
+(* Run one opener as a direct argv (never through a shell); true on exit 0 *)
+let run_opener prog args =
+  try
+    let pid = Unix.create_process prog (Array.append [| prog |] args)
+                Unix.stdin Unix.stdout Unix.stderr in
+    match snd (Unix.waitpid [] pid) with
+    | Unix.WEXITED 0 -> true
+    | _ -> false
+  with _ -> false
+
+(* Open browser: validated url, argv-only launch (Windows: rundll32, never cmd /c start) *)
 let open_browser url =
-  Printf.printf "%sOpening browser: %s%s\n" blue url reset;
-  (* Our url is shell-quoted: it carries a public key from files / env / flags *)
-  let q = Filename.quote url in
-  let _ = match Sys.os_type with
-    | "Unix" | "Cygwin" ->
-      let rc = (try Sys.command (Printf.sprintf "xdg-open %s 2>/dev/null" q) with _ -> 1) in
-      if rc = 0 then 0
-      else (try Sys.command (Printf.sprintf "open %s 2>/dev/null" q) with _ -> 1)
-    | "Win32" ->
-      Sys.command (Printf.sprintf "start \"\" %s" q)
-    | _ -> 1
-  in ()
+  if not (is_safe_browser_url url) then
+    Printf.fprintf stderr "%sError: refusing to open unexpected URL%s\n%!" red reset
+  else begin
+    Printf.printf "%sOpening browser: %s%s\n%!" blue url reset;
+    let ok = match Sys.os_type with
+      | "Win32" -> run_opener "rundll32" [| "url.dll,FileProtocolHandler"; url |]
+      | _ ->
+        if Sys.file_exists "/System/Library/CoreServices" then run_opener "open" [| url |]
+        else run_opener "xdg-open" [| url |]
+    in
+    if not ok then
+      Printf.fprintf stderr "%sError: could not launch a browser%s\n%!" red reset
+  end
 
 (* Parse JSON response for stdout/stderr/exit_code *)
 let extract_field field json =
@@ -2040,7 +2083,7 @@ let display_key_result code response public_key =
 let key_command buy_credit =
   let (public_key, secret_key) = get_api_keys () in
   if buy_credit then begin
-    let url = Printf.sprintf "%s/buy-credit?key=%s" portal_base public_key in
+    let url = Printf.sprintf "%s/buy-credit?key=%s" portal_base (percent_encode public_key) in
     Printf.printf "Opening buy credit page in browser...\n";
     Printf.printf "If browser doesn't open, visit: %s\n%!" url;
     open_browser url

@@ -804,7 +804,9 @@ snapshotClone snapshotId cloneType name ports shell = do
 imageList :: Maybe String -> IO String
 imageList filter' = do
   apiKey <- getApiKey
-  let endpoint = maybe "/images" (\f -> "/images?filter=" ++ f) filter'
+  let endpoint = case filter' of
+        Just f | not (null f) -> "/images/" ++ logsUrlEncode f
+        _ -> "/images"
   (_, stdout, _) <- curlGet apiKey (apiBase ++ endpoint)
   return stdout
 
@@ -860,23 +862,23 @@ imageSetVisibility imageId visibility = do
 imageGrantAccess :: String -> String -> IO Bool
 imageGrantAccess imageId trustedApiKey = do
   apiKey <- getApiKey
-  let json = "{\"api_key\":\"" ++ trustedApiKey ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/access/grant") json
+  let json = "{\"trusted_api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/grant") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Revoke access to an image
 imageRevokeAccess :: String -> String -> IO Bool
 imageRevokeAccess imageId trustedApiKey = do
   apiKey <- getApiKey
-  let json = "{\"api_key\":\"" ++ trustedApiKey ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/access/revoke") json
+  let json = "{\"trusted_api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/revoke") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | List trusted API keys for an image
 imageListTrusted :: String -> IO String
 imageListTrusted imageId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ imageId ++ "/access")
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ imageId ++ "/trusted")
   return stdout
 
 -- | Transfer image ownership
