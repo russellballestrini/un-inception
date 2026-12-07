@@ -201,12 +201,34 @@ fn getTimestamp(allocator: std.mem.Allocator) ![]const u8 {
     return try std.fmt.allocPrint(allocator, "{d}", .{timestamp});
 }
 
-// Append "-H <header>" auth pairs to a curl argv. Strings are allocated with
-// `allocator` (an arena owned by our caller). No shell is ever involved, so
-// key material cannot break out into shell syntax.
-fn appendAuthArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !void {
-    try argv.append("-H");
-    try argv.append(try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{public_key}));
+// Append `value` to a curl -K config buffer as a double-quoted string.
+// Control bytes (< 0x20, 0x7F) are dropped so a value can never end the
+// line and inject another config option; `\\` and `"` are escaped per
+// curl's config-file quoting rules.
+fn curlConfigQuote(cfg: *std.ArrayList(u8), value: []const u8) !void {
+    try cfg.append('"');
+    for (value) |c| {
+        if (c < 0x20 or c == 0x7F) continue;
+        if (c == '\\' or c == '"') try cfg.append('\\');
+        try cfg.append(c);
+    }
+    try cfg.append('"');
+}
+
+// Append one `header = "Name: value"` line to a curl -K config buffer.
+fn appendCfgHeader(cfg: *std.ArrayList(u8), header: []const u8) !void {
+    try cfg.appendSlice("header = ");
+    try curlConfigQuote(cfg, header);
+    try cfg.append('\n');
+}
+
+// Append auth headers to a curl -K config buffer. The bearer, timestamp and
+// signature never touch curl's argv (visible via ps / /proc); the caller
+// writes `cfg` to a private 0600 temp file and passes it with -K.
+fn appendAuthConfig(allocator: std.mem.Allocator, cfg: *std.ArrayList(u8), method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) !void {
+    const auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{public_key});
+    defer allocator.free(auth_hdr);
+    try appendCfgHeader(cfg, auth_hdr);
     if (secret_key.len == 0) {
         // Legacy mode: public_key alone is our bearer token
         return;
@@ -225,10 +247,12 @@ fn appendAuthArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8)
     const signature = try computeHmac(allocator, secret_key, message);
     defer allocator.free(signature);
 
-    try argv.append("-H");
-    try argv.append(try std.fmt.allocPrint(allocator, "X-Timestamp: {s}", .{timestamp_str}));
-    try argv.append("-H");
-    try argv.append(try std.fmt.allocPrint(allocator, "X-Signature: {s}", .{signature}));
+    const ts_hdr = try std.fmt.allocPrint(allocator, "X-Timestamp: {s}", .{timestamp_str});
+    defer allocator.free(ts_hdr);
+    try appendCfgHeader(cfg, ts_hdr);
+    const sig_hdr = try std.fmt.allocPrint(allocator, "X-Signature: {s}", .{signature});
+    defer allocator.free(sig_hdr);
+    try appendCfgHeader(cfg, sig_hdr);
 }
 
 // Base64-encode a file in-process (no shell, no base64 subprocess).
@@ -430,8 +454,8 @@ fn retryAfterFromHeaders(allocator: std.mem.Allocator, header_path: []const u8) 
     return found;
 }
 
-// extra_headers: complete header lines ("Name: value"), each passed to curl
-// as its own argv element after -H.
+// extra_headers: complete header lines ("Name: value"), written with the
+// auth headers into a private 0600 curl -K config (never argv).
 fn execCurlWithStatus(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, extra_headers: []const []const u8) !CurlResult {
     return execCurlWithStatusCt(allocator, method, endpoint, body, public_key, secret_key, extra_headers, "application/json");
 }
@@ -460,11 +484,14 @@ fn execCurlWithStatusCt(allocator: std.mem.Allocator, method: []const u8, endpoi
         try argv.append("-H");
         try argv.append(try std.fmt.allocPrint(arena, "Content-Type: {s}", .{content_type}));
     }
-    try appendAuthArgs(arena, &argv, method, endpoint, body, public_key, secret_key);
-    for (extra_headers) |h| {
-        try argv.append("-H");
-        try argv.append(h);
-    }
+    // Auth + extra (sudo) headers go through a private 0600 -K config file,
+    // never argv: ps / /proc would expose the bearer, signature and OTP.
+    var cfg = std.ArrayList(u8).init(arena);
+    try appendAuthConfig(arena, &cfg, method, endpoint, body, public_key, secret_key);
+    for (extra_headers) |h| try appendCfgHeader(&cfg, h);
+    const cfg_file = try createPrivateTemp(allocator, "cfg", cfg.items);
+    defer cfg_file.deinit(allocator);
+    try argv.appendSlice(&[_][]const u8{ "-K", cfg_file.path });
     if (body_file) |bf| {
         try argv.append("--data-binary");
         try argv.append(try std.fmt.allocPrint(arena, "@{s}", .{bf.path}));
@@ -529,6 +556,13 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
         return false;
     };
 
+    // Never read an OTP from piped / redirected stdin: a non-interactive
+    // caller cannot see the emailed code, and stdin may be request data.
+    if (!std.posix.isatty(std.io.getStdIn().handle)) {
+        std.debug.print("{s}Error: Confirmation required (HTTP 428) but stdin is not a TTY; re-run interactively to enter the one-time code{s}\n", .{ RED, RESET });
+        return false;
+    }
+
     // Prompt for OTP
     std.debug.print("{s}Confirmation required. Check your email for a one-time code.{s}\n", .{ YELLOW, RESET });
     std.debug.print("Enter OTP: ", .{});
@@ -542,8 +576,12 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
         return false;
     }
     const otp = mem.trim(u8, otp_line.?, &std.ascii.whitespace);
+    if (otp.len == 0) {
+        std.debug.print("{s}Error: No OTP provided{s}\n", .{ RED, RESET });
+        return false;
+    }
 
-    // Build sudo headers (each a single argv element; no shell quoting needed)
+    // Build sudo headers (written to a private 0600 curl -K config, never argv)
     const otp_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-OTP: {s}", .{otp});
     defer allocator.free(otp_hdr);
     const challenge_hdr = try std.fmt.allocPrint(allocator, "X-Sudo-Challenge: {s}", .{challenge_id});
@@ -1081,7 +1119,8 @@ const PortalAuth = struct {
     }
 };
 
-// Headers for curl argv (no shell). Secret key stays in-process; only the signature leaves.
+// Auth header lines for a private curl -K config (see portalAuthConfig).
+// Secret key stays in-process; only the signature leaves.
 fn portalAuth(allocator: std.mem.Allocator, path: []const u8, public_key: []const u8, secret_key: []const u8) !PortalAuth {
     const ts = try getTimestamp(allocator);
     defer allocator.free(ts);
@@ -1096,6 +1135,18 @@ fn portalAuth(allocator: std.mem.Allocator, path: []const u8, public_key: []cons
     };
 }
 
+/// Write portal auth headers (plus `extra`) to a private 0600 curl -K config.
+/// Caller deinits the returned TempFile after curl exits.
+fn portalAuthConfig(allocator: std.mem.Allocator, h: PortalAuth, extra: []const []const u8) !TempFile {
+    var cfg = std.ArrayList(u8).init(allocator);
+    defer cfg.deinit();
+    for (extra) |x| try appendCfgHeader(&cfg, x);
+    try appendCfgHeader(&cfg, h.auth);
+    try appendCfgHeader(&cfg, h.ts);
+    try appendCfgHeader(&cfg, h.sig);
+    return try createPrivateTemp(allocator, "cfg", cfg.items);
+}
+
 /// Raw portal logs fetch. Caller frees .body.
 fn logsFetchRaw(allocator: std.mem.Allocator, source: []const u8, lines: u32, since: ?[]const u8, grep: ?[]const u8, level: ?[]const u8, public_key: []const u8, secret_key: []const u8) !CurlResult {
     const path = try logsPath(allocator, source, false);
@@ -1108,12 +1159,14 @@ fn logsFetchRaw(allocator: std.mem.Allocator, source: []const u8, lines: u32, si
     try addQuery(&url, "level", level);
     const h = try portalAuth(allocator, path, public_key, secret_key);
     defer h.deinit(allocator);
+    const cfg_file = try portalAuthConfig(allocator, h, &.{});
+    defer cfg_file.deinit(allocator);
     // -D dumps response headers to a private temp file for Retry-After.
     const header_file = try createPrivateTemp(allocator, "hdr", "");
     defer header_file.deinit(allocator);
     const run = std.process.Child.run(.{
         .allocator = allocator,
-        .argv = &[_][]const u8{ "curl", "-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url.items, "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n%{http_code}" },
+        .argv = &[_][]const u8{ "curl", "-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url.items, "-K", cfg_file.path, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n%{http_code}" },
         .max_output_bytes = 64 * 1024 * 1024,
     }) catch return CurlResult{ .body = try allocator.dupe(u8, ""), .status = 0 };
     defer allocator.free(run.stdout);
@@ -1464,10 +1517,14 @@ fn streamPaasLogs(allocator: std.mem.Allocator, source: []const u8, grep: ?[]con
         // -D dumps response headers to a private temp file for Retry-After.
         const header_file = try createPrivateTemp(allocator, "hdr", "");
         defer header_file.deinit(allocator);
+        // Auth headers via a private 0600 -K config; deleted at the end of
+        // this iteration, after child.wait().
+        const cfg_file = try portalAuthConfig(allocator, h, &.{});
+        defer cfg_file.deinit(allocator);
         // Bounded capture of non-SSE body bytes (402/429/403 JSON error body).
         var err_body = std.ArrayList(u8).init(allocator);
         defer err_body.deinit();
-        var child = std.process.Child.init(&[_][]const u8{ "curl", "-s", "-N", "--http1.1", "-H", "Accept: text/event-stream", "-H", h.auth, "-H", h.ts, "-H", h.sig, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n" ++ STATUS_MARK ++ "%{http_code}\n", url.items }, allocator);
+        var child = std.process.Child.init(&[_][]const u8{ "curl", "-s", "-N", "--http1.1", "-H", "Accept: text/event-stream", "-K", cfg_file.path, "-A", "un-cli/2.0", "-D", header_file.path, "-w", "\n" ++ STATUS_MARK ++ "%{http_code}\n", url.items }, allocator);
         child.stdout_behavior = .Pipe;
         child.stderr_behavior = .Ignore;
         try child.spawn();

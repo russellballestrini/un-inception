@@ -196,8 +196,11 @@ jobs:
   # =====================================================================
   # SCIENCE / pool-metric / perf jobs — flatten as-is from gitlab side
   # =====================================================================
+  # Waits for the test fan-out (pass or fail) so it never contends with the
+  # 6-parallel test matrix for the shared CI API key's 8 execution slots.
   science-validate-examples:
-    needs: build
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: [self-hosted, build]
     container: python:3.11
     steps:
@@ -212,6 +215,21 @@ jobs:
           PARALLEL_JOBS: "1"
           UNSANDBOX_PUBLIC_KEY: ${{ secrets.UNSANDBOX_PUBLIC_KEY }}
           UNSANDBOX_SECRET_KEY: ${{ secrets.UNSANDBOX_SECRET_KEY }}
+
+  # Mirrors gitlab's science-lint-sdks: local syntax checks of every SDK
+  # (no API calls). Red stays red: no continue-on-error.
+  science-lint-sdks:
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash scripts/science/lint-all-sdks.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: lint-results
+          path: |
+            lint-results.xml
+            lint-results/
 
   # The gitlab job samples alongside the child pipeline; here it runs after
   # the test fan-out (pass or fail) and records a snapshot plus a short

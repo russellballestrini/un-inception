@@ -65,5 +65,34 @@ if [ -n "$body_hits" ]; then
     fail=1
 fi
 
+# Native SDKs that spawn curl from an argv list (Zig, ...) must not append
+# auth / sudo header values to that list either; they belong in a private
+# 0600 -K config.
+ARGV_HDR_PAT='argv\.append.*(Authorization: Bearer|X-Signature:|X-Sudo-(OTP|Challenge))'
+argv_hits=$(grep -nE -- "$ARGV_HDR_PAT" $FILES 2>/dev/null)
+if [ -n "$argv_hits" ]; then
+    echo "FAIL: auth / sudo header appended to a curl argv list; write it to a private 0600 -K config"
+    echo "$argv_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Nim-style shell-quoted bodies (--data-binary {quoteShell($json)}) still put
+# the whole request body on curl's argv; use --data-binary @BODYFILE.
+QS_BODY_PAT='--data(-binary)?[[:space:]]+\{quoteShell'
+qs_hits=$(grep -nE -- "$QS_BODY_PAT" $FILES 2>/dev/null)
+if [ -n "$qs_hits" ]; then
+    echo "FAIL: request body passed via --data/--data-binary {quoteShell(...)} on argv; use --data-binary @BODYFILE (private 0600 file)"
+    echo "$qs_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# The API publishes images with POST /images; /images/publish does not exist.
+pub_hits=$(grep -nE -- '/images/publish' $FILES 2>/dev/null)
+if [ -n "$pub_hits" ]; then
+    echo "FAIL: /images/publish is not an API endpoint; publish with POST /images"
+    echo "$pub_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

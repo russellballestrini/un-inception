@@ -292,10 +292,10 @@ test-ci-locally:
 .PHONY: lint lint-secrets
 lint: lint-secrets
 	@echo "Linting all clients (where applicable)..."
-	@command -v shellcheck >/dev/null 2>&1 && bash -n un.sh && shellcheck un.sh || echo "Skipping shellcheck"
-	@command -v python3 >/dev/null 2>&1 && python3 -m pylint un.py 2>/dev/null || echo "Skipping pylint"
-	@command -v eslint >/dev/null 2>&1 && npx eslint un.js 2>/dev/null || echo "Skipping eslint"
-	@command -v rubocop >/dev/null 2>&1 && rubocop un.rb 2>/dev/null || echo "Skipping rubocop"
+	@if command -v shellcheck >/dev/null 2>&1; then bash -n un.sh && shellcheck un.sh || exit 1; else echo "Skipping shellcheck"; fi
+	@if python3 -m pylint --version >/dev/null 2>&1; then python3 -m pylint un.py || exit 1; else echo "Skipping pylint"; fi
+	@if command -v eslint >/dev/null 2>&1; then npx eslint un.js || exit 1; else echo "Skipping eslint"; fi
+	@if command -v rubocop >/dev/null 2>&1; then rubocop un.rb || exit 1; else echo "Skipping rubocop"; fi
 	@echo "Linting complete"
 
 lint-secrets:

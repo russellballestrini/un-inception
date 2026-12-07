@@ -57,7 +57,7 @@ import System.Exit (exitWith, ExitCode(..), exitFailure)
 import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode, createProcess, proc, CreateProcess(std_out), StdStream(CreatePipe), waitForProcess)
 import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose, Handle, hGetLine, hIsEOF, hSetEncoding, mkTextEncoding)
-import System.Directory (createDirectoryIfMissing, setPermissions, getPermissions, setOwnerExecutable, removeFile, getTemporaryDirectory)
+import System.Directory (createDirectoryIfMissing, removeFile, getTemporaryDirectory)
 import Data.List (isPrefixOf, intercalate, stripPrefix)
 import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
@@ -76,6 +76,7 @@ import Data.Time.Clock (diffUTCTime)
 import Data.Time.Format (formatTime, defaultTimeLocale)
 import qualified Data.Time.Clock
 import qualified System.Posix.Files
+import System.Posix.Types (FileMode)
 import qualified System.Posix.Process
 import System.FilePath (takeDirectory, (</>))
 
@@ -880,7 +881,7 @@ imageSetVisibility imageId visibility = do
 imageGrantAccess :: String -> String -> IO Bool
 imageGrantAccess imageId trustedApiKey = do
   apiKey <- getApiKey
-  let json = "{\"trusted_api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
+  let json = "{\"api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
   (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/grant") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
@@ -888,7 +889,7 @@ imageGrantAccess imageId trustedApiKey = do
 imageRevokeAccess :: String -> String -> IO Bool
 imageRevokeAccess imageId trustedApiKey = do
   apiKey <- getApiKey
-  let json = "{\"trusted_api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
+  let json = "{\"api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
   (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/revoke") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
@@ -1393,9 +1394,8 @@ serviceCommand opts = do
         Just script | not (null script) -> do
           case maybeFile of
             Just file -> do
-              writeFile file script
-              perms <- getPermissions file
-              setPermissions file (setOwnerExecutable True perms)
+              -- Owner-only 0700, atomic and symlink-safe (no world-readable window)
+              writePrivateFileMode file script 0o700
               putStrLn $ "Bootstrap saved to " ++ file
             Nothing -> putStr script
         _ -> do
@@ -2454,14 +2454,19 @@ splitOnChar c str = case break (== c) str of
 -- O_EXCL temp (openTempFile creates it 0600) in our same directory, then
 -- rename it over path. Our temp is removed on any failure.
 writePrivateFile :: FilePath -> String -> IO ()
-writePrivateFile path content = do
+writePrivateFile path content = writePrivateFileMode path content 0o600
+
+-- | writePrivateFile with an explicit owner-only mode (e.g. 0o700 for an
+-- executable bootstrap dump). Same atomic, symlink-refusing temp + rename.
+writePrivateFileMode :: FilePath -> String -> FileMode -> IO ()
+writePrivateFileMode path content mode = do
   st <- try (System.Posix.Files.getSymbolicLinkStatus path) :: IO (Either IOError System.Posix.Files.FileStatus)
   case st of
     Right fs | System.Posix.Files.isSymbolicLink fs ->
       ioError (userError (path ++ ": refusing to write through a symlink"))
     _ -> return ()
   (tmp, h) <- openTempFile (takeDirectory path) ("." ++ takeFileName path ++ ".tmp")
-  (do System.Posix.Files.setFileMode tmp 0o600
+  (do System.Posix.Files.setFileMode tmp mode
       BS.hPut h (utf8Bytes content)
       hClose h
       System.Posix.Files.rename tmp path)
