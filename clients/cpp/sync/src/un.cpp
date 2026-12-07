@@ -235,7 +235,17 @@ string escape_json(const string& s) {
             case '\n': o << "\\n"; break;
             case '\r': o << "\\r"; break;
             case '\t': o << "\\t"; break;
-            default: o << c; break;
+            case '\b': o << "\\b"; break;
+            case '\f': o << "\\f"; break;
+            default:
+                if ((unsigned char)c < 0x20 || c == 0x7f) {
+                    char esc[8];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)(unsigned char)c);
+                    o << esc;
+                } else {
+                    o << c;
+                }
+                break;
         }
     }
     return o.str();
@@ -407,11 +417,12 @@ static string config_arg(const string& config) {
 }
 
 // Quote a value for a curl -K config file: "..." with \\ and \" escaped;
-// CR / LF are dropped so a value can never start a new config line.
+// every control char (< 0x20, 0x7f) is dropped so a value can never start a
+// new config line or smuggle an escape.
 static string curl_config_quote(const string& v) {
     string out = "\"";
     for (char c : v) {
-        if (c == '\r' || c == '\n') continue;
+        if ((unsigned char)c < 0x20 || c == 0x7f) continue;
         if (c == '\\' || c == '"') out += '\\';
         out += c;
     }
@@ -419,13 +430,14 @@ static string curl_config_quote(const string& v) {
     return out;
 }
 
-// " -K <token>" carrying X-Sudo-OTP (and X-Sudo-Challenge when known).
-static string sudo_headers_arg(const string& otp, const string& challenge) {
+// curl config text carrying X-Sudo-OTP (and X-Sudo-Challenge when known).
+// Callers merge it with auth_headers_config() into ONE config_arg() token.
+static string sudo_headers_config(const string& otp, const string& challenge) {
     string cfg = "header = " + curl_config_quote("X-Sudo-OTP: " + otp) + "\n";
     if (!challenge.empty()) {
         cfg += "header = " + curl_config_quote("X-Sudo-Challenge: " + challenge) + "\n";
     }
-    return " " + config_arg(cfg);
+    return cfg;
 }
 
 // RAII guard: unlinks every registered file and removes the private dir.
@@ -607,6 +619,7 @@ string exec_curl(const string& cmd) {
 }
 
 // Defined below; used by the sudo OTP retry helpers.
+static string auth_headers_config(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key);
 string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key);
 
 // Execute curl and get HTTP status code (402/429/credit-403 exit via curl_capture)
@@ -654,9 +667,9 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
     }
 
     // Retry the request with sudo headers
-    string auth_headers = build_auth_headers(method, path, body, public_key, secret_key);
-    // Sudo headers go through a 0600 curl -K config file, never argv.
-    auth_headers += sudo_headers_arg(otp, challenge_id);
+    // Auth + sudo headers go through ONE 0600 curl -K config file, never argv.
+    string auth_headers = config_arg(auth_headers_config(method, path, body, public_key, secret_key) +
+                                     sudo_headers_config(otp, challenge_id));
 
     string cmd;
     if (method == "DELETE") {
@@ -835,10 +848,12 @@ string get_timestamp() {
     return to_string(time(nullptr));
 }
 
-string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key) {
+// curl -K config text with Authorization / X-Timestamp / X-Signature.
+// These are credentials: they must never appear on curl's argv (ps aux).
+static string auth_headers_config(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key) {
     if (secret_key.empty()) {
         // Legacy mode: use public_key as bearer token
-        return "-H " + shell_quote("Authorization: Bearer " + public_key);
+        return "header = " + curl_config_quote("Authorization: Bearer " + public_key) + "\n";
     }
 
     // HMAC mode
@@ -847,10 +862,15 @@ string build_auth_headers(const string& method, const string& path, const string
     string message = timestamp + ":" + method + ":" + path.substr(0, path.find('?')) + ":" + body;
     string signature = compute_hmac(secret_key, message);
 
-    // Every header value is shell-quoted: these land in a sh command line.
-    return "-H " + shell_quote("Authorization: Bearer " + public_key) +
-           " -H " + shell_quote("X-Timestamp: " + timestamp) +
-           " -H " + shell_quote("X-Signature: " + signature);
+    return "header = " + curl_config_quote("Authorization: Bearer " + public_key) + "\n" +
+           "header = " + curl_config_quote("X-Timestamp: " + timestamp) + "\n" +
+           "header = " + curl_config_quote("X-Signature: " + signature) + "\n";
+}
+
+// Opaque config_arg() token (replaced with -K <0600 file> by exec_curl /
+// curl_capture) carrying our auth headers.
+string build_auth_headers(const string& method, const string& path, const string& body, const string& public_key, const string& secret_key) {
+    return config_arg(auth_headers_config(method, path, body, public_key, secret_key));
 }
 
 string build_env_content(const vector<string>& envs, const string& env_file) {
@@ -880,7 +900,7 @@ string get_languages_cache_path() {
     return string(home) + "/.unsandbox/languages.json";
 }
 
-static bool write_private_atomic(const string& path, const string& content);
+static bool write_private_atomic(const string& path, const string& content, mode_t mode = 0600);
 
 vector<string> load_languages_cache() {
     vector<string> empty;
@@ -966,15 +986,11 @@ string service_env_status(const string& service_id, const string& public_key, co
 
 bool service_env_set(const string& service_id, const string& env_content, const string& public_key, const string& secret_key) {
     string path = "/services/" + service_id + "/env";
-    string timestamp = get_timestamp();
-    string message = timestamp + ":PUT:" + path + ":" + env_content;
-    string signature = compute_hmac(secret_key, message);
+    // Auth headers go through a 0600 curl -K config file, never argv.
+    string auth_headers = build_auth_headers("PUT", path, env_content, public_key, secret_key);
 
     string cmd = "curl -s -X PUT " + shell_quote(API_BASE + path) + " "
-                 "-H 'Content-Type: text/plain' "
-                 "-H " + shell_quote("Authorization: Bearer " + public_key) +
-                 " -H " + shell_quote("X-Timestamp: " + timestamp) +
-                 " -H " + shell_quote("X-Signature: " + signature) +
+                 "-H 'Content-Type: text/plain' " + auth_headers +
                  " --data-binary " + body_arg(env_content);
     exec_curl(cmd);
     return true;
@@ -1532,17 +1548,15 @@ static string logs_query(const vector<pair<string, string>>& kv) {
 }
 
 // HMAC covers the path only (the server verifies conn.request_path, no query string).
-// Only the public key, timestamp and signature reach curl's argv; the secret stays here.
+// Auth headers go through a 0600 curl -K config file (config_arg token), never
+// argv; callers must run materialize_bodies() on our result before popen().
 static string portal_curl_cmd(const string& path, const string& query, const string& public_key, const string& secret_key, bool stream) {
-    string ts = get_timestamp();
-    string sig = compute_hmac(secret_key, ts + ":GET:" + path + ":");
     string pk = public_key;
     for (char c : pk) if (!isalnum((unsigned char)c) && c != '-' && c != '_') { pk = "invalid-public-key"; break; }
     string base = PORTAL_BASE;
     for (char c : base) if (c == '\'') { base = "https://unsandbox.com"; break; }
     return string("curl -s ") + (stream ? "-N --http1.1 --connect-timeout 30 -H 'Accept: text/event-stream' " : "--connect-timeout 30 --max-time 120 ") +
-           "-H " + shell_quote("Authorization: Bearer " + pk) + " -H " + shell_quote("X-Timestamp: " + ts) +
-           " -H " + shell_quote("X-Signature: " + sig) + " "
+           build_auth_headers("GET", path, "", pk, secret_key) + " "
            "-H 'User-Agent: un-cpp/2.0' -w '\\n__UN_HTTP__%{http_code}\\n' " + shell_quote(base + path + query) + " 2>/dev/null";
 }
 
@@ -1550,7 +1564,10 @@ static string portal_curl_cmd(const string& path, const string& query, const str
 static pair<string, int> logs_fetch_raw(const string& source, int lines, const string& since, const string& grep, const string& level,
                                         const string& public_key, const string& secret_key) {
     string q = logs_query({{"lines", to_string(lines > 0 ? lines : 100)}, {"since", since}, {"grep", grep}, {"level", level}});
-    FILE* pipe = popen(portal_curl_cmd(logs_path(source, false), q, public_key, secret_key, false).c_str(), "r");
+    TempFileGuard guard;
+    string cmd = portal_curl_cmd(logs_path(source, false), q, public_key, secret_key, false);
+    if (!materialize_bodies(cmd, guard)) return {"", 0};
+    FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) return {"", 0};
     string out; char buf[4096]; size_t n;
     while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
@@ -1665,7 +1682,10 @@ static bool print_logs_body(const string& body) {
 static int logs_stream_once(const string& source, const string& grep, const string& level, const string& since,
                             const string& public_key, const string& secret_key, time_t& last_recv) {
     string q = logs_query({{"grep", grep}, {"level", level}, {"since", since}});
-    FILE* pipe = popen(portal_curl_cmd(logs_path(source, true), q, public_key, secret_key, true).c_str(), "r");
+    TempFileGuard guard;
+    string cmd = portal_curl_cmd(logs_path(source, true), q, public_key, secret_key, true);
+    if (!materialize_bodies(cmd, guard)) return 0;
+    FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) return 0;
     int code = 0;
     string line; char buf[8192];
@@ -1735,8 +1755,9 @@ static string read_log_cursor() {
 // Atomic, symlink-safe, private write. Refuses a symlink at path (lstat, so
 // dangling links too), creates a random 0600 temp file in the same directory
 // with mkstemp (O_CREAT|O_EXCL) before any byte is written, fsyncs, then
-// rename()s it over path. The temp file is removed on any failure.
-static bool write_private_atomic(const string& path, const string& content) {
+// rename()s it over path. The temp file is removed on any failure. mode is
+// applied with fchmod before the rename (0600 by default, 0700 for scripts).
+static bool write_private_atomic(const string& path, const string& content, mode_t mode) {
     struct stat lst;
     if (lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
     string tmpl = path + ".XXXXXX";
@@ -1746,7 +1767,7 @@ static bool write_private_atomic(const string& path, const string& content) {
     int fd = mkstemp(tmp.data());
     umask(old_umask);
     if (fd < 0) return false;
-    bool ok = fchmod(fd, 0600) == 0;
+    bool ok = fchmod(fd, mode & 0700) == 0;
     size_t off = 0;
     while (ok && off < content.size()) {
         ssize_t n = write(fd, content.data() + off, content.size() - off);
@@ -2305,11 +2326,9 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 }
 
                 if (!dump_file.empty()) {
-                    ofstream outfile(dump_file);
-                    if (outfile) {
-                        outfile << bootstrap_script;
-                        outfile.close();
-                        chmod(dump_file.c_str(), 0755);
+                    // Symlink-safe: refuses a symlink at dump_file, writes a
+                    // 0700 O_EXCL temp file in the same dir, then rename()s.
+                    if (write_private_atomic(dump_file, bootstrap_script, 0700)) {
                         cout << "Bootstrap saved to " << dump_file << endl;
                     } else {
                         cerr << RED << "Error: Could not write to " << dump_file << RESET << endl;
@@ -2791,11 +2810,10 @@ static CurlCapture rotate_secret_post(const string& public_key, const string& se
                                             const string& otp, const string& challenge) {
     const string path = "/keys/self/rotate-secret";
     const string body = "{}";
-    string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    if (!otp.empty()) {
-        // Sudo headers go through a 0600 curl -K config file, never argv.
-        auth_headers += sudo_headers_arg(otp, challenge);
-    }
+    // Auth + sudo headers go through ONE 0600 curl -K config file, never argv.
+    string cfg = auth_headers_config("POST", path, body, public_key, secret_key);
+    if (!otp.empty()) cfg += sudo_headers_config(otp, challenge);
+    string auth_headers = config_arg(cfg);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + body_arg(body);
@@ -2878,14 +2896,13 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
 
     CurlCapture resp;
     if (!otp_arg.empty()) {
-        ifstream cf(challenge_file);
-        if (!cf) {
+        // O_NOFOLLOW: never read a challenge through a planted symlink.
+        string cf_content;
+        if (!read_file_nofollow(challenge_file, cf_content)) {
             cerr << "Error: no rotation in progress; run: un key --rotate" << endl;
             return 2;
         }
-        string challenge;
-        getline(cf, challenge);
-        cf.close();
+        string challenge = cf_content.substr(0, cf_content.find('\n'));
         challenge = trim_ws(challenge);
         string otp = trim_ws(otp_arg);
         if (!safe_header_token(otp) || !safe_header_token(challenge)) {

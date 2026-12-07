@@ -473,6 +473,82 @@ def getApiKeys(argsKey, int accountIndex = -1) {
 // ============================================================================
 
 /**
+ * Create a private (0700 on POSIX) temp directory for request scratch files.
+ * Everything a curl call needs on disk (body, -K header config, response,
+ * header dump) lives here so no other local user can read or race it.
+ */
+java.nio.file.Path createPrivateTempDir(String prefix) {
+    try {
+        return java.nio.file.Files.createTempDirectory(prefix,
+            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString('rwx------')))
+    } catch (UnsupportedOperationException e) {
+        // Non-POSIX filesystem (Windows): per-user temp dir, random + exclusive name
+        return java.nio.file.Files.createTempDirectory(prefix)
+    }
+}
+
+/** Create an empty file named name inside dir with mode 0600 (exclusive create, before any write). */
+File createPrivateFile(java.nio.file.Path dir, String name) {
+    def p = dir.resolve(name)
+    try {
+        java.nio.file.Files.createFile(p,
+            java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString('rw-------')))
+    } catch (UnsupportedOperationException e) {
+        java.nio.file.Files.createFile(p)
+    }
+    return p.toFile()
+}
+
+/** Remove a private temp dir created by createPrivateTempDir and its (flat) contents. Never throws. */
+void deletePrivateTempDir(java.nio.file.Path dir) {
+    if (dir == null) return
+    try {
+        dir.toFile().listFiles()?.each { f ->
+            try { java.nio.file.Files.deleteIfExists(f.toPath()) } catch (Exception ignored) { }
+        }
+        java.nio.file.Files.deleteIfExists(dir)
+    } catch (Exception ignored) { }
+}
+
+/**
+ * Quote a value for a curl -K config file: drop CR/LF and every other control
+ * character (< 0x20 and 0x7f) so a value can never start a new config line,
+ * then escape backslash and double quote.
+ */
+String cfgQuote(String v) {
+    def sb = new StringBuilder('"')
+    for (char c : (v ?: '').toCharArray()) {
+        int code = (int) c
+        if (code < 0x20 || code == 0x7f) continue
+        if (code == 0x5c || code == 0x22) sb.append('\\')
+        sb.append(c)
+    }
+    return sb.append('"').toString()
+}
+
+/**
+ * Write auth (and optional extra) headers into a 0600 curl -K config file in dir.
+ * Authorization / X-Timestamp / X-Signature never appear on curl's argv, where
+ * any local user could read them via ps or /proc.
+ */
+File writeCurlAuthConfig(java.nio.file.Path dir, String method, String endpoint, String body,
+                         String publicKey, String secretKey, List<String> extraHeaders = []) {
+    def headers = ["Authorization: Bearer ${publicKey}".toString()]
+    if (secretKey) {
+        def timestamp = (System.currentTimeMillis() / 1000) as long
+        def signature = signRequest(secretKey, timestamp, method, endpoint, body ?: '')
+        headers << "X-Timestamp: ${timestamp}".toString()
+        headers << "X-Signature: ${signature}".toString()
+    }
+    headers.addAll(extraHeaders)
+    def cfg = createPrivateFile(dir, 'curl.cfg')
+    cfg.setText(headers.collect { 'header = ' + cfgQuote(it) }.join('\n') + '\n', 'UTF-8')
+    return cfg
+}
+
+/**
  * Make authenticated API request with HMAC signature.
  *
  * @param endpoint API endpoint path
@@ -487,34 +563,26 @@ def getApiKeys(argsKey, int accountIndex = -1) {
  */
 def apiRequest(String endpoint, String method, data, String publicKey, String secretKey,
                int timeout = DEFAULT_TIMEOUT, String contentType = 'application/json') {
-    def tempFile = File.createTempFile('un_request_', '.json')
-    def bodyFile = File.createTempFile('un_body_', '.txt')
-    def headerFile = File.createTempFile('un_headers_', '.txt')
+    def tmpDir = createPrivateTempDir('un_req_')
     try {
+        def tempFile = createPrivateFile(tmpDir, 'request.json')
+        def bodyFile = createPrivateFile(tmpDir, 'body.txt')
+        def headerFile = createPrivateFile(tmpDir, 'headers.txt')
         def body = ""
         if (data) {
             body = data instanceof Map ? JsonOutput.toJson(data) : data.toString()
             tempFile.setText(body, 'UTF-8')
         }
 
+        def authCfg = writeCurlAuthConfig(tmpDir, method, endpoint, body, publicKey, secretKey)
+
         // No -L: curl never follows redirects, so HMAC headers never leak cross-origin
-        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--connect-timeout', '30', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: ${contentType}",
+                       '-K', authCfg.absolutePath,
                        '-w', '%{http_code}',
                        '-o', bodyFile.absolutePath,
                        '-D', headerFile.absolutePath]
-
-        // Add HMAC authentication headers if secretKey is provided
-        if (secretKey) {
-            def timestamp = (System.currentTimeMillis() / 1000) as long
-            def signature = signRequest(secretKey, timestamp, method, endpoint, body)
-
-            curlCmd += ['-H', "Authorization: Bearer ${publicKey}"]
-            curlCmd += ['-H', "X-Timestamp: ${timestamp}"]
-            curlCmd += ['-H', "X-Signature: ${signature}"]
-        } else {
-            curlCmd += ['-H', "Authorization: Bearer ${publicKey}"]
-        }
 
         if (data) {
             curlCmd += ['--data-binary', "@${tempFile.absolutePath}"]
@@ -554,9 +622,7 @@ def apiRequest(String endpoint, String method, data, String publicKey, String se
             return [raw: output]
         }
     } finally {
-        tempFile.delete()
-        bodyFile.delete()
-        headerFile.delete()
+        deletePrivateTempDir(tmpDir)
     }
 }
 
@@ -596,23 +662,21 @@ class SudoChallengeError extends UnsandboxError {
  * Uses curl with -w to capture HTTP status code.
  */
 def apiRequestDestructive(String endpoint, String method, data, String publicKey, String secretKey) {
-    def tempFile = File.createTempFile('un_request_', '.json')
-    def statusFile = File.createTempFile('un_status_', '.txt')
+    def tmpDir = createPrivateTempDir('un_req_')
     try {
+        def tempFile = createPrivateFile(tmpDir, 'request.json')
+        def statusFile = createPrivateFile(tmpDir, 'status.txt')
         def body = ""
         if (data) {
             body = data instanceof Map ? JsonOutput.toJson(data) : data.toString()
             tempFile.setText(body, 'UTF-8')
         }
 
-        def timestamp = (System.currentTimeMillis() / 1000) as long
-        def signature = signRequest(secretKey, timestamp, method, endpoint, body)
+        def authCfg = writeCurlAuthConfig(tmpDir, method, endpoint, body, publicKey, secretKey)
 
-        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
+        def curlCmd = ['curl', '-s', '--connect-timeout', '30', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: application/json",
-                       '-H', "Authorization: Bearer ${publicKey}",
-                       '-H', "X-Timestamp: ${timestamp}",
-                       '-H', "X-Signature: ${signature}",
+                       '-K', authCfg.absolutePath,
                        '-w', '\\n%{http_code}',
                        '-o', statusFile.absolutePath]
 
@@ -654,8 +718,7 @@ def apiRequestDestructive(String endpoint, String method, data, String publicKey
             return [raw: responseBody]
         }
     } finally {
-        tempFile.delete()
-        statusFile.delete()
+        deletePrivateTempDir(tmpDir)
     }
 }
 
@@ -663,36 +726,27 @@ def apiRequestDestructive(String endpoint, String method, data, String publicKey
  * Make API request with sudo OTP headers.
  */
 def apiRequestWithSudo(String endpoint, String method, data, String publicKey, String secretKey, String otp, String challengeId) {
-    def tempFile = File.createTempFile('un_request_', '.json')
-    def statusFile = File.createTempFile('un_status_', '.txt')
-    // Sudo headers travel in a private (0600 on POSIX) curl -K config file,
-    // never on curl's argv where any local user could read them via ps.
-    def sudoCfg = java.nio.file.Files.createTempFile('un_sudo_', '.cfg').toFile()
+    def tmpDir = createPrivateTempDir('un_req_')
     try {
+        def tempFile = createPrivateFile(tmpDir, 'request.json')
+        def statusFile = createPrivateFile(tmpDir, 'status.txt')
         def body = ""
         if (data) {
             body = data instanceof Map ? JsonOutput.toJson(data) : data.toString()
             tempFile.setText(body, 'UTF-8')
         }
 
-        def timestamp = (System.currentTimeMillis() / 1000) as long
-        def signature = signRequest(secretKey, timestamp, method, endpoint, body)
-
-        def cfgQuote = { String v ->
-            '"' + v.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '') + '"'
-        }
-        def cfgText = 'header = ' + cfgQuote("X-Sudo-OTP: ${otp}".toString()) + '\n'
+        // Auth and sudo headers travel in a private (0600 on POSIX) curl -K
+        // config file, never on curl's argv where any local user could read them via ps.
+        def sudoHeaders = ["X-Sudo-OTP: ${otp}".toString()]
         if (challengeId) {
-            cfgText += 'header = ' + cfgQuote("X-Sudo-Challenge: ${challengeId}".toString()) + '\n'
+            sudoHeaders << "X-Sudo-Challenge: ${challengeId}".toString()
         }
-        sudoCfg.setText(cfgText, 'UTF-8')
+        def authCfg = writeCurlAuthConfig(tmpDir, method, endpoint, body, publicKey, secretKey, sudoHeaders)
 
         def curlCmd = ['curl', '-s', '--connect-timeout', '30', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
                        '-H', "Content-Type: application/json",
-                       '-H', "Authorization: Bearer ${publicKey}",
-                       '-H', "X-Timestamp: ${timestamp}",
-                       '-H', "X-Signature: ${signature}",
-                       '-K', sudoCfg.absolutePath,
+                       '-K', authCfg.absolutePath,
                        '-w', '\\n%{http_code}',
                        '-o', statusFile.absolutePath]
 
@@ -722,9 +776,7 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
             return [raw: responseBody]
         }
     } finally {
-        tempFile.delete()
-        statusFile.delete()
-        sudoCfg.delete()
+        deletePrivateTempDir(tmpDir)
     }
 }
 
@@ -758,25 +810,21 @@ def executeDestructive(String endpoint, String method, data, String publicKey, S
 }
 
 def apiRequestText(endpoint, method, body, publicKey, secretKey) {
-    def tempFile = File.createTempFile('un_env_', '.txt')
+    // .env content is secret: keep it in a 0700 dir, in a file created 0600
+    // before any byte is written; the whole dir is removed in finally.
+    def tmpDir = createPrivateTempDir('un_env_')
     try {
+        def tempFile = createPrivateFile(tmpDir, 'env.txt')
         if (body) {
             tempFile.setText(body, 'UTF-8')
         }
 
-        def curlCmd = ['curl', '-s', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
-                       '-H', 'Content-Type: text/plain']
+        def authCfg = writeCurlAuthConfig(tmpDir, method as String, endpoint as String,
+                                          (body ?: '') as String, publicKey as String, secretKey as String)
 
-        if (secretKey) {
-            def timestamp = (System.currentTimeMillis() / 1000) as long
-            def signature = signRequest(secretKey, timestamp, method, endpoint, body ?: '')
-
-            curlCmd += ['-H', "Authorization: Bearer ${publicKey}"]
-            curlCmd += ['-H', "X-Timestamp: ${timestamp}"]
-            curlCmd += ['-H', "X-Signature: ${signature}"]
-        } else {
-            curlCmd += ['-H', "Authorization: Bearer ${publicKey}"]
-        }
+        def curlCmd = ['curl', '-s', '--connect-timeout', '30', '--max-time', '120', '-X', method, "${API_BASE}${endpoint}",
+                       '-H', 'Content-Type: text/plain',
+                       '-K', authCfg.absolutePath]
 
         if (body) {
             curlCmd += ['--data-binary', "@${tempFile.absolutePath}"]
@@ -788,7 +836,7 @@ def apiRequestText(endpoint, method, body, publicKey, secretKey) {
 
         return proc.exitValue() == 0
     } finally {
-        tempFile.delete()
+        deletePrivateTempDir(tmpDir)
     }
 }
 
@@ -1106,12 +1154,17 @@ def listJobs(Map options = [:]) {
 def languages(Map options = [:]) {
     def cachePath = new File((System.getenv('HOME') ?: System.getProperty('user.home')), '.unsandbox/languages.json')
 
-    // Check cache unless force refresh
-    if (!options.forceRefresh && cachePath.exists()) {
+    def cacheNio = cachePath.toPath()
+
+    // Check cache unless force refresh. Only a regular file is trusted: a
+    // symlink (planted or dangling) is never followed for read.
+    if (!options.forceRefresh && !java.nio.file.Files.isSymbolicLink(cacheNio) &&
+            java.nio.file.Files.isRegularFile(cacheNio, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
         try {
-            def cacheAge = System.currentTimeMillis() - cachePath.lastModified()
+            def cacheAge = System.currentTimeMillis() -
+                java.nio.file.Files.getLastModifiedTime(cacheNio, java.nio.file.LinkOption.NOFOLLOW_LINKS).toMillis()
             if (cacheAge < LANGUAGES_CACHE_MAX_AGE) {
-                return new JsonSlurper().parseText(cachePath.text)
+                return new JsonSlurper().parseText(new String(java.nio.file.Files.readAllBytes(cacheNio), 'UTF-8'))
             }
         } catch (Exception e) {
             // Cache read failed, fetch from API
@@ -1122,10 +1175,11 @@ def languages(Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def result = apiRequest('/languages', 'GET', null, publicKey, secretKey)
 
-    // Save to cache
+    // Save to cache: writePrivateAtomic refuses a symlink target and writes
+    // a 0600 temp file that is atomically renamed into place.
     try {
         cachePath.parentFile.mkdirs()
-        cachePath.text = JsonOutput.toJson(result)
+        writePrivateAtomic(cachePath, JsonOutput.toJson(result))
     } catch (Exception e) {
         // Cache write failed, continue anyway
     }
@@ -3048,8 +3102,19 @@ def cmdService(args) {
         if (output.stdout) {
             if (args.serviceDumpFile) {
                 try {
-                    new File(args.serviceDumpFile).text = output.stdout
-                    ['chmod', '755', '--', args.serviceDumpFile.toString()].execute().waitFor()
+                    // Refuse symlinks; write atomically via a 0600 temp file, then
+                    // mark it owner-executable (0700) since it is a shell script.
+                    def dumpTarget = new File(args.serviceDumpFile.toString())
+                    if (java.nio.file.Files.isSymbolicLink(dumpTarget.absoluteFile.toPath())) {
+                        throw new IOException("refusing to follow symlink at ${dumpTarget}")
+                    }
+                    writePrivateAtomic(dumpTarget, output.stdout.toString())
+                    try {
+                        java.nio.file.Files.setPosixFilePermissions(dumpTarget.absoluteFile.toPath(),
+                            java.nio.file.attribute.PosixFilePermissions.fromString('rwx------'))
+                    } catch (UnsupportedOperationException ignored) {
+                        // Non-POSIX filesystem: no exec bit to set
+                    }
                     println("Bootstrap saved to ${args.serviceDumpFile}")
                 } catch (Exception e) {
                     System.err.println("${RED}Error: Could not write to ${args.serviceDumpFile}: ${e.message}${RESET}")

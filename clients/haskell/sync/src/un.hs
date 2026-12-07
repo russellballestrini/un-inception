@@ -192,7 +192,11 @@ escapeJSON = concatMap escape
     escape '\n' = "\\n"
     escape '\r' = "\\r"
     escape '\t' = "\\t"
-    escape c = [c]
+    escape '\b' = "\\b"
+    escape '\f' = "\\f"
+    escape c
+      | ord c < 0x20 || ord c == 0x7f = printf "\\u%04x" (ord c)
+      | otherwise = [c]
 
 -- Parse command line arguments
 data Command = Execute ExecuteOpts | Session SessionOpts | Service ServiceOpts | Key KeyOpts | Snapshot SnapshotOpts | Image ImageOpts | Languages LanguagesOpts | Paas [String] | Help
@@ -1615,6 +1619,33 @@ checkHttpLimits status body headers =
                        , not (null v'), all isDigit v' ]
     retryHeader = if null retryValues then Nothing else Just (read (last retryValues))
 
+-- | Split curl args into the values of every "-H" pair and everything else.
+splitHeaderArgs :: [String] -> ([String], [String])
+splitHeaderArgs ("-H" : h : rest) = let (hs, others) = splitHeaderArgs rest in (h : hs, others)
+splitHeaderArgs (a : rest) = let (hs, others) = splitHeaderArgs rest in (hs, a : others)
+splitHeaderArgs [] = ([], [])
+
+-- | Render headers as curl config lines (header = "...").
+headerConfig :: [String] -> String
+headerConfig headers = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
+
+-- | Write headers to a private (0600, openTempFile) curl config file and run
+-- our action with ["-K", path]; our file is always removed afterwards. Auth
+-- headers (Authorization, X-Timestamp, X-Signature) and sudo OTP headers thus
+-- never reach curl's argv, where any local user could read them via ps.
+withHeaderConfig :: [String] -> ([String] -> IO a) -> IO a
+withHeaderConfig [] action = action []
+withHeaderConfig headers action = do
+  tmpDir <- getTemporaryDirectory
+  (cfgPath, cfgH) <- openTempFile tmpDir "un_hs_hdr.cfg"  -- created 0600
+  (do
+      hPutStr cfgH (headerConfig headers)
+      hClose cfgH
+      action ["-K", cfgPath])
+    `finally` (do
+      hClose cfgH `catch` (\(_ :: IOError) -> return ())
+      removeFile cfgPath `catch` (\(_ :: IOError) -> return ()))
+
 -- | Run curl with args, capturing the HTTP status (-w) and response headers
 -- (-D into a private temp file, removed afterwards). Throws ApiError on
 -- 402 / credit-403 / 429. Never follows redirects (no -L).
@@ -1625,15 +1656,18 @@ curlRun = curlRunWithInput ""
 -- | Like curlRun, but feeds [input] to curl's stdin. Request bodies travel
 -- this way ("--data-binary @-") so large input_files payloads never hit the
 -- argv size limit (E2BIG).
+-- Every "-H" header (auth, sudo, content type) is moved off curl's argv
+-- into a private -K config file; see withHeaderConfig.
 curlRunWithInput :: String -> [String] -> IO (ExitCode, Int, String, String)
 curlRunWithInput input args = do
+  let (headers, rest) = splitHeaderArgs args
   tmpDir <- getTemporaryDirectory
   (hdrPath, h) <- openTempFile tmpDir "un_hs_resp.hdr"
   hClose h
-  (exitCode, out, err, hdrs) <- (do
+  (exitCode, out, err, hdrs) <- withHeaderConfig headers (\cfgArgs -> do
       (ec', out', err') <- readProcessWithExitCode "curl"
         (["-s", "--connect-timeout", "30", "--max-time", "120",
-          "-D", hdrPath, "-w", "\n%{http_code}"] ++ args) input
+          "-D", hdrPath, "-w", "\n%{http_code}"] ++ cfgArgs ++ rest) input
       hdrs' <- BSC.readFile hdrPath
       return (ec', out', err', hdrs'))
     `finally` (removeFile hdrPath `catch` (\(_ :: IOError) -> return ()))
@@ -1731,13 +1765,14 @@ handleSudoChallenge response method endpoint body = do
       (publicKey, secretKey) <- getApiKeys
       authHeaders <- buildAuthHeaders publicKey secretKey method endpoint body
 
-      -- Sudo headers reach curl through a private (0600) -K config file,
-      -- never its argv where any local user could read them via ps.
+      -- Sudo headers, merged with our auth headers, reach curl through
+      -- curlRunWithInput's private (0600) -K config file, never its argv
+      -- where any local user could read them via ps.
       let sudoHeaders = ["X-Sudo-OTP: " ++ otp] ++
                         case challengeId of
                           Just cid -> ["X-Sudo-Challenge: " ++ cid]
                           Nothing -> []
-          sudoConfig = unlines [ "header = " ++ curlConfigQuote (filter ((>= 0x20) . ord) h) | h <- sudoHeaders ]
+          sudoArgs = concat [ ["-H", h] | h <- sudoHeaders ]
 
       let baseArgs = case method of
             "DELETE" -> ["-X", "DELETE", apiBase ++ endpoint]
@@ -1745,15 +1780,8 @@ handleSudoChallenge response method endpoint body = do
             _ -> [apiBase ++ endpoint]
 
       let stdinBody = if method == "POST" then body else ""
-      tmpDir <- getTemporaryDirectory
-      (cfgPath, cfgH) <- openTempFile tmpDir "un_hs_sudo.cfg"  -- created 0600
-      (exitCode, _, retryStdout, _) <- (do
-          hPutStr cfgH sudoConfig
-          hClose cfgH
-          curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ ["-K", cfgPath]))
-        `finally` (do
-          hClose cfgH `catch` (\(_ :: IOError) -> return ())
-          removeFile cfgPath `catch` (\(_ :: IOError) -> return ()))
+      (exitCode, _, retryStdout, _) <-
+        curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ sudoArgs)
 
       if exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
         then return $ SudoSuccess retryStdout
@@ -1950,6 +1978,8 @@ makeSignature secretKey timestamp method path body =
       message = timestamp ++ ":" ++ method ++ ":" ++ signPath ++ ":" ++ body
   in hmacSha256 secretKey message
 
+-- | Auth headers as "-H" pairs. Callers never hand these to curl's argv:
+-- curlRunWithInput / withHeaderConfig move them into a private -K config.
 buildAuthHeaders :: String -> Maybe String -> String -> String -> String -> IO [String]
 buildAuthHeaders publicKey maybeSecretKey method path body =
   case maybeSecretKey of
@@ -2105,7 +2135,11 @@ loadLanguagesCache = do
 
 loadLanguagesCacheFrom :: FilePath -> IO (Maybe [String])
 loadLanguagesCacheFrom cachePath = do
-  exists <- doesFileExist cachePath
+  -- Refuse a symlinked cache (lstat): never follow it to another file
+  st <- try (System.Posix.Files.getSymbolicLinkStatus cachePath) :: IO (Either IOError System.Posix.Files.FileStatus)
+  exists <- case st of
+    Right fs | System.Posix.Files.isRegularFile fs -> doesFileExist cachePath
+    _ -> return False
   if not exists
     then return Nothing
     else do
@@ -2143,7 +2177,8 @@ saveLanguagesCacheTo languages cachePath = do
   let timestamp = show (floor now :: Integer)
   let langsJson = "[" ++ intercalate "," (map (\l -> "\"" ++ l ++ "\"") languages) ++ "]"
   let content = "{\"languages\":" ++ langsJson ++ ",\"timestamp\":" ++ timestamp ++ "}"
-  writeFile cachePath content
+  -- 0600, atomic, refuses a symlinked target
+  writePrivateFile cachePath content
   `catch` (\(_ :: IOError) -> return ())  -- Cache failures are non-fatal
   where
     takeDirectory path = reverse $ dropWhile (/= '/') $ reverse path
@@ -2241,11 +2276,8 @@ keyValidatePost :: String -> Maybe String -> IO (Int, String)
 keyValidatePost publicKey mSecret = do
   let path = "/keys/validate"
   authHeaders <- buildAuthHeaders publicKey mSecret "POST" path ""
-  let pairs ("-H" : h : rest) = h : pairs rest
-      pairs (_ : rest) = pairs rest
-      pairs [] = []
-      headers = ["Content-Type: application/json"] ++ pairs authHeaders
-      config = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
+  let headers = ["Content-Type: application/json"] ++ fst (splitHeaderArgs authHeaders)
+      config = headerConfig headers
   (ec, code, body) <- curlConfigPost [apiBase ++ path] config
   return (if ec /= ExitSuccess && code == 0 then 0 else code, body)
 
@@ -2465,7 +2497,11 @@ curlConfigQuote v = "\"" ++ concatMap esc v ++ "\""
   where
     esc '"' = "\\\""
     esc '\\' = "\\\\"
-    esc c = [c]
+    -- Drop every control char (\0, \r, \n, DEL, ...): a raw newline would
+    -- end our quoted value and let a header inject its own curl directives.
+    esc c
+      | ord c < 0x20 || ord c == 0x7f = ""
+      | otherwise = [c]
 
 -- | POST /keys/self/rotate-secret with a fresh signature. Headers reach curl
 -- via a config on stdin, never on its command line. Returns (status, body,
@@ -2476,14 +2512,11 @@ rotatePost publicKey secretKey sudo = do
   let path = "/keys/self/rotate-secret"
       body = "{}"
   authHeaders <- buildAuthHeaders publicKey (Just secretKey) "POST" path body
-  let pairs ("-H" : h : rest) = h : pairs rest
-      pairs (_ : rest) = pairs rest
-      pairs [] = []
-      sudoHeaders = case sudo of
+  let sudoHeaders = case sudo of
         Just (otp, challenge) -> ["X-Sudo-OTP: " ++ otp, "X-Sudo-Challenge: " ++ challenge]
         Nothing -> []
-      headers = ["Content-Type: application/json"] ++ pairs authHeaders ++ sudoHeaders
-      config = unlines [ "header = " ++ curlConfigQuote h | h <- headers ]
+      headers = ["Content-Type: application/json"] ++ fst (splitHeaderArgs authHeaders) ++ sudoHeaders
+      config = headerConfig headers
   (_, code, respBody, respHdrs) <- curlConfigPostRaw ["--data-binary", body, apiBase ++ path] config
   return (code, respBody, respHdrs)
 
@@ -2856,16 +2889,19 @@ paasLogsFollow publicKey mSecret cursor source path grep level = do
                       else Nothing
             query = logsQuery [("grep", grep), ("level", level), ("since", since), ("since_id", lastId)]
         authHeaders <- buildAuthHeaders publicKey mSecret "GET" path ""
-        let idHeader = maybe [] (\i -> ["-H", "Last-Event-ID: " ++ i]) lastId
+        -- Headers go through a private -K config file, never curl's argv
+        let idHeader = maybe [] (\i -> ["Last-Event-ID: " ++ i]) lastId
+            headers = fst (splitHeaderArgs authHeaders) ++ ["Accept: text/event-stream"] ++ idHeader
             curlArgs = [ "-sN", "--connect-timeout", "30", "-y", "120", "-Y", "1"
                        , "-w", "\n" ++ sseMarker ++ "%{http_code}\n"
                        , "--url", portalBase ++ path ++ query ]
-                       ++ authHeaders ++ ["-H", "Accept: text/event-stream"] ++ idHeader
-        (_, Just hOut, _, ph) <- createProcess (proc "curl" curlArgs) { std_out = CreatePipe }
-        hSetEncoding hOut enc
-        (status, body, recv, lid) <- sseReadLoop hOut 0 "" lastRecv lastId
-        hClose hOut
-        _ <- waitForProcess ph
+        (status, body, recv, lid) <- withHeaderConfig headers (\cfgArgs -> do
+          (_, Just hOut, _, ph) <- createProcess (proc "curl" (curlArgs ++ cfgArgs)) { std_out = CreatePipe }
+          hSetEncoding hOut enc
+          r <- sseReadLoop hOut 0 "" lastRecv lastId
+          hClose hOut
+          _ <- waitForProcess ph
+          return r)
         when (status `elem` [401, 402, 403] || (status >= 400 && status < 500 && status /= 429)) $ do
           errLines <- paasErrorLines status body ""
           mapM_ (hPutStrLn stderr) errLines

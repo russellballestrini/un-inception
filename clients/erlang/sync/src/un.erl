@@ -629,19 +629,21 @@ logs_query(Pairs) ->
     Parts = [K ++ "=" ++ pct_encode(V) || {K, V} <- Pairs, V =/= undefined, V =/= ""],
     case Parts of [] -> ""; _ -> "?" ++ string:join(Parts, "&") end.
 
-%% curl argv for a signed portal GET. HMAC covers "ts:GET:<path>:" (path only,
-%% no query) — the portal verifies conn.request_path. The secret never leaves
-%% this process: only the derived signature reaches curl.
+%% {CurlArgv, HdrFile} for a signed portal GET. HMAC covers "ts:GET:<path>:"
+%% (path only, no query) — the portal verifies conn.request_path. Auth headers
+%% travel in a 0600 file passed as -H @file, never argv (where `ps` shows
+%% them), matching signed_curl. Caller must file:delete(HdrFile) (try/after).
 portal_curl_args(Path, Url, Extra, Opts) ->
     {PublicKey, SecretKey} = get_api_keys_from_opts(Opts),
-    Auth = case SecretKey of
-        false -> ["-H", "Authorization: Bearer " ++ PublicKey];
-        _ ->
-            Ts = integer_to_list(erlang:system_time(second)),
-            ["-H", "Authorization: Bearer " ++ PublicKey, "-H", "X-Timestamp: " ++ Ts,
-             "-H", "X-Signature: " ++ make_signature(SecretKey, Ts, "GET", Path, "")]
-    end,
-    ["-s" | Extra] ++ ["-H", "User-Agent: un-cli/2.0"] ++ Auth ++ ["-w", "\n__UN_HTTP__%{http_code}\n", Url].
+    HeaderLines = [header_line_clean(L) || L <- ["User-Agent: un-cli/2.0" |
+                       auth_lines(PublicKey, SecretKey, "GET", Path, "")]],
+    HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
+    {["-s" | Extra] ++ ["-H", "@" ++ HdrFile, "-w", "\n__UN_HTTP__%{http_code}\n", Url], HdrFile}.
+
+%% Drop CR/LF and other control characters so a header value can never
+%% inject extra header lines into the -H @file.
+header_line_clean(Line) ->
+    [C || C <- Line, C >= 16#20, C =/= 16#7f].
 
 curl_exe() ->
     case os:find_executable("curl") of
@@ -654,9 +656,14 @@ portal_logs_get(Source, Lines, Since, Grep, Level, Opts) ->
     Path = portal_logs_path(Source),
     Url = ?PORTAL_BASE ++ Path ++ logs_query([{"lines", integer_to_list(Lines)}, {"since", Since},
                                               {"grep", Grep}, {"level", Level}]),
-    Port = open_port({spawn_executable, curl_exe()},
-                     [{args, portal_curl_args(Path, Url, ["--connect-timeout", "30", "--max-time", "120"], Opts)}, binary, exit_status, use_stdio]),
-    Out = binary_to_list(unicode:characters_to_binary(collect_port(Port, []))),
+    Exe = curl_exe(),
+    {Args, HdrFile} = portal_curl_args(Path, Url, ["--connect-timeout", "30", "--max-time", "120"], Opts),
+    Out = try
+        Port = open_port({spawn_executable, Exe}, [{args, Args}, binary, exit_status, use_stdio]),
+        binary_to_list(unicode:characters_to_binary(collect_port(Port, [])))
+    after
+        file:delete(HdrFile)
+    end,
     case string:split(Out, "\n__UN_HTTP__", trailing) of
         [Body, CodeStr] -> {try list_to_integer(string:trim(CodeStr)) catch _:_ -> 0 end, Body};
         _ -> {0, Out}
@@ -672,11 +679,16 @@ collect_port(Port, Acc) ->
 paas_stream_once(Source, Grep, Level, Callback, Opts, SinceArg, LastRecv) ->
     Path = portal_logs_path(Source) ++ "/stream",
     Url = ?PORTAL_BASE ++ Path ++ logs_query([{"grep", Grep}, {"level", Level}, {"since", SinceArg}]),
-    Args = portal_curl_args(Path, Url, ["-N", "--http1.1", "-H", "Accept: text/event-stream",
-                                        "--connect-timeout", "30",
-                                        "--speed-time", "120", "--speed-limit", "1"], Opts),
-    Port = open_port({spawn_executable, curl_exe()}, [{args, Args}, {line, 1048576}, binary, exit_status, use_stdio]),
-    paas_stream_read(Port, Callback, [], 0, LastRecv).
+    Exe = curl_exe(),
+    {Args, HdrFile} = portal_curl_args(Path, Url, ["-N", "--http1.1", "-H", "Accept: text/event-stream",
+                                                   "--connect-timeout", "30",
+                                                   "--speed-time", "120", "--speed-limit", "1"], Opts),
+    try
+        Port = open_port({spawn_executable, Exe}, [{args, Args}, {line, 1048576}, binary, exit_status, use_stdio]),
+        paas_stream_read(Port, Callback, [], 0, LastRecv)
+    after
+        file:delete(HdrFile)
+    end.
 
 paas_stream_read(Port, Callback, Part, Code, LastRecv) ->
     receive
@@ -910,7 +922,7 @@ build_execute_json_full(Language, Code, Opts) ->
     TtlJson = case Ttl of undefined -> ""; T -> ",\"ttl\":" ++ integer_to_list(T) end,
     ArtifactsJson = if ReturnArtifacts -> ",\"return_artifacts\":true"; true -> "" end,
     OsJson = os_json(maps:get(os, Opts, undefined)),
-    "{\"language\":\"" ++ Language ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ NetworkJson ++ VcpuJson ++ TtlJson ++ ArtifactsJson ++ OsJson ++ "}".
+    "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ NetworkJson ++ VcpuJson ++ TtlJson ++ ArtifactsJson ++ OsJson ++ "}".
 
 %% @doc Normalize a target OS ("linux" or "freebsd", any case) to lowercase.
 %% Errors with {invalid_os, Value} for any other value.
@@ -2617,11 +2629,17 @@ escape_json([$\r | Rest], Acc) ->
     escape_json(Rest, [$r, $\\ | Acc]);
 escape_json([$\t | Rest], Acc) ->
     escape_json(Rest, [$t, $\\ | Acc]);
+escape_json([$\b | Rest], Acc) ->
+    escape_json(Rest, [$b, $\\ | Acc]);
+escape_json([$\f | Rest], Acc) ->
+    escape_json(Rest, [$f, $\\ | Acc]);
+escape_json([C | Rest], Acc) when is_integer(C), C < 16#20 ->
+    escape_json(Rest, lists:reverse(lists:flatten(io_lib:format("\\u~4.16.0b", [C]))) ++ Acc);
 escape_json([C | Rest], Acc) ->
     escape_json(Rest, [C | Acc]).
 
 build_json(Language, Code) ->
-    "{\"language\":\"" ++ Language ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ cli_os_json() ++ "}".
+    "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ cli_os_json() ++ "}".
 
 read_and_base64(Filepath) ->
     case file:read_file(Filepath) of

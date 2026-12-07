@@ -986,19 +986,34 @@ defmodule Un do
   end
 
   # curl argv for a signed portal GET. HMAC covers "ts:GET:<path>:" (path only,
-  # no query) — the portal verifies conn.request_path. Only the derived
-  # signature reaches curl; the secret stays in this process.
+  # no query) — the portal verifies conn.request_path. Auth headers travel in a
+  # 0600 file (-H @file), never argv where `ps` shows them. Returns
+  # {args, hdr_file}; our caller MUST File.rm(hdr_file) (use try/after).
   defp portal_curl_args(path, url, extra, opts) do
     {public_key, secret_key} = get_api_keys_from_opts(opts)
     auth =
       if secret_key do
         ts = Integer.to_string(System.os_time(:second))
-        ["-H", "Authorization: Bearer #{public_key}", "-H", "X-Timestamp: #{ts}",
-         "-H", "X-Signature: #{make_signature(secret_key, ts, "GET", path, "")}"]
+        ["Authorization: Bearer #{header_value(public_key)}", "X-Timestamp: #{ts}",
+         "X-Signature: #{make_signature(secret_key, ts, "GET", path, "")}"]
       else
-        ["-H", "Authorization: Bearer #{public_key}"]
+        ["Authorization: Bearer #{header_value(public_key)}"]
       end
-    ["-s" | extra] ++ ["-H", "User-Agent: un-cli/2.0"] ++ auth ++ ["-w", "\n__UN_HTTP__%{http_code}\n", url]
+    hdr_file = private_temp_file("hdr", Enum.join(["User-Agent: un-cli/2.0" | auth], "\n") <> "\n")
+    {["-s" | extra] ++ ["-H", "@#{hdr_file}", "-w", "\n__UN_HTTP__%{http_code}\n", url], hdr_file}
+  end
+
+  # Strip CR/LF and every other control byte from a header value so it can
+  # never split into extra header lines inside our -H @file.
+  defp header_value(nil), do: ""
+  defp header_value(v), do: v |> to_string() |> String.replace(~r/[\x00-\x1f\x7f]/, "")
+
+  # File.read that refuses symlinks (dangling ones too).
+  defp read_no_symlink(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} -> {:error, :symlink}
+      _ -> File.read(path)
+    end
   end
 
   defp curl_exe do
@@ -1011,7 +1026,13 @@ defmodule Un do
     path = "/logs/#{source}"
     url = portal_base() <> path <>
       logs_query([{"lines", to_string(lines)}, {"since", since}, {"grep", grep}, {"level", level}])
-    {out, _} = System.cmd(curl_exe(), portal_curl_args(path, url, [], opts))
+    {args, hdr_file} = portal_curl_args(path, url, [], opts)
+    {out, _} =
+      try do
+        System.cmd(curl_exe(), args)
+      after
+        File.rm(hdr_file)
+      end
     case :binary.split(out, "\n__UN_HTTP__", [:global]) do
       [_ | _] = parts when length(parts) >= 2 ->
         code_str = List.last(parts)
@@ -1025,9 +1046,13 @@ defmodule Un do
   defp paas_stream_once(source, grep, level, callback, opts, since_arg, last_recv) do
     path = "/logs/#{source}/stream"
     url = portal_base() <> path <> logs_query([{"grep", grep}, {"level", level}, {"since", since_arg}])
-    args = portal_curl_args(path, url, ["-N", "--http1.1", "-H", "Accept: text/event-stream", "-Y", "1", "-y", "120"], opts)
-    port = Port.open({:spawn_executable, curl_exe()}, [:binary, :exit_status, :use_stdio, {:line, 1_048_576}, args: args])
-    paas_stream_read(port, callback, [], 0, last_recv)
+    {args, hdr_file} = portal_curl_args(path, url, ["-N", "--http1.1", "-H", "Accept: text/event-stream", "-Y", "1", "-y", "120"], opts)
+    try do
+      port = Port.open({:spawn_executable, curl_exe()}, [:binary, :exit_status, :use_stdio, {:line, 1_048_576}, args: args])
+      paas_stream_read(port, callback, [], 0, last_recv)
+    after
+      File.rm(hdr_file)
+    end
   end
 
   defp paas_stream_read(port, callback, part, code, last_recv) do
@@ -1385,12 +1410,12 @@ defmodule Un do
     network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     ttl_json = if ttl, do: ",\"ttl\":#{ttl}", else: ""
-    env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{k}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
+    env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{escape_json(k)}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
     input_files_json = build_input_files_json(input_files)
     artifacts_json = if return_artifacts, do: ",\"return_artifacts\":true", else: ""
     os_json = os_json(Keyword.get(opts, :os))
 
-    "{\"language\":\"#{language}\",\"code\":\"#{escape_json(code)}\"#{network_json}#{vcpu_json}#{ttl_json}#{env_json}#{input_files_json}#{artifacts_json}#{os_json}}"
+    "{\"language\":\"#{escape_json(language)}\",\"code\":\"#{escape_json(code)}\"#{network_json}#{vcpu_json}#{ttl_json}#{env_json}#{input_files_json}#{artifacts_json}#{os_json}}"
   end
 
   @doc """
@@ -2059,7 +2084,7 @@ defmodule Un do
   defp load_languages_cache do
     cache_path = get_languages_cache_path()
 
-    case File.read(cache_path) do
+    case read_no_symlink(cache_path) do
       {:ok, content} ->
         case jason_decode(content) do
           {:ok, data} ->
@@ -2092,7 +2117,7 @@ defmodule Un do
       # Jason not available, use manual parsing
       cache_path = get_languages_cache_path()
 
-      case File.read(cache_path) do
+      case read_no_symlink(cache_path) do
         {:ok, content} ->
           timestamp = extract_json_number(content, "timestamp")
           now = System.system_time(:second)
@@ -2116,10 +2141,11 @@ defmodule Un do
     File.mkdir_p(cache_dir)
 
     timestamp = System.system_time(:second)
-    languages_json = "[" <> Enum.map_join(languages, ",", &("\"#{&1}\"")) <> "]"
+    languages_json = "[" <> Enum.map_join(languages, ",", &("\"#{escape_json(to_string(&1))}\"")) <> "]"
     json = "{\"languages\":#{languages_json},\"timestamp\":#{timestamp}}"
 
-    File.write(cache_path, json)
+    # Refuses symlinks; random 0600 temp + rename (see write_private_atomic)
+    write_private_atomic(cache_path, json)
   end
 
   defp extract_json_number(json_str, key) do
@@ -2206,7 +2232,7 @@ defmodule Un do
     timestamp = System.system_time(:second) |> Integer.to_string()
 
     header_lines =
-      ["Authorization: Bearer #{public_key}", "Content-Type: application/json"] ++
+      ["Authorization: Bearer #{header_value(public_key)}", "Content-Type: application/json"] ++
         if(secret_key,
           do: ["X-Timestamp: #{timestamp}", "X-Signature: #{make_signature(secret_key, timestamp, "POST", path, "")}"],
           else: []
@@ -2217,10 +2243,15 @@ defmodule Un do
 
     args = ["-s", "--max-time", @curl_max_time, "-X", "POST", "-w", "\n%{http_code}", "-D", dump_file,
             "-H", "@#{hdr_file}", "#{api_base()}#{path}"]
-    {output, exit_code} = System.cmd("curl", args)
-    {_status, resp_headers} = last_response_head(File.read(dump_file))
-    File.rm(hdr_file)
-    File.rm(dump_file)
+    {output, exit_code, resp_headers} =
+      try do
+        {output, exit_code} = System.cmd("curl", args)
+        {_status, resp_headers} = last_response_head(read_no_symlink(dump_file))
+        {output, exit_code, resp_headers}
+      after
+        File.rm(hdr_file)
+        File.rm(dump_file)
+      end
 
     if exit_code != 0 do
       IO.puts(:stderr, "#{@red}Error: request to #{api_base()}#{path} failed#{@reset}")
@@ -2539,11 +2570,11 @@ defmodule Un do
 
     header_lines =
       [
-        "Authorization: Bearer #{public_key}",
+        "Authorization: Bearer #{header_value(public_key)}",
         "X-Timestamp: #{timestamp}",
         "X-Signature: #{signature}",
         "Content-Type: application/json"
-      ] ++ if(otp, do: ["X-Sudo-OTP: #{otp}", "X-Sudo-Challenge: #{challenge || ""}"], else: [])
+      ] ++ if(otp, do: ["X-Sudo-OTP: #{header_value(otp)}", "X-Sudo-Challenge: #{header_value(challenge)}"], else: [])
 
     hdr_file = private_temp_file("hdr", Enum.join(header_lines, "\n") <> "\n")
 
@@ -2551,10 +2582,15 @@ defmodule Un do
 
     args = ["-s", "--max-time", @curl_max_time, "-X", "POST", "-w", "\n%{http_code}", "-D", dump_file,
             "-H", "@#{hdr_file}", "--data-raw", body, "#{api_base()}#{path}"]
-    {output, _exit} = System.cmd("curl", args)
-    {_status, resp_headers} = last_response_head(File.read(dump_file))
-    File.rm(hdr_file)
-    File.rm(dump_file)
+    {output, resp_headers} =
+      try do
+        {output, _exit} = System.cmd("curl", args)
+        {_status, resp_headers} = last_response_head(read_no_symlink(dump_file))
+        {output, resp_headers}
+      after
+        File.rm(hdr_file)
+        File.rm(dump_file)
+      end
 
     {body_lines, [status]} = Enum.split(String.split(output, "\n"), -1)
     code = case Integer.parse(String.trim(status)) do {n, _} -> n; :error -> 0 end
@@ -2600,7 +2636,7 @@ defmodule Un do
 
     {code, resp, resp_headers} =
       if otp_arg do
-        case File.read(challenge_file) do
+        case read_no_symlink(challenge_file) do
           {:ok, challenge} ->
             {c, _, _} = result = rotate_post(public_key, secret_key, otp_arg, String.trim(challenge))
             # Spent on success, gone on 404/410; kept on 0/400/401/403/429/5xx
@@ -2690,11 +2726,17 @@ defmodule Un do
 
   defp escape_json(s) do
     s
+    |> to_string()
     |> String.replace("\\", "\\\\")
     |> String.replace("\"", "\\\"")
     |> String.replace("\n", "\\n")
     |> String.replace("\r", "\\r")
     |> String.replace("\t", "\\t")
+    |> String.replace("\b", "\\b")
+    |> String.replace("\f", "\\f")
+    |> String.replace(~r/[\x00-\x1f]/, fn <<c>> ->
+      "\\u00" <> String.pad_leading(Integer.to_string(c, 16), 2, "0")
+    end)
   end
 
   defp read_and_base64(filepath) do
@@ -2717,7 +2759,7 @@ defmodule Un do
   end
 
   defp build_execute_json(language, code, _opts) do
-    "{\"language\":\"#{language}\",\"code\":\"#{escape_json(code)}\"#{os_json(Process.get(:target_os))}}"
+    "{\"language\":\"#{escape_json(language)}\",\"code\":\"#{escape_json(code)}\"#{os_json(Process.get(:target_os))}}"
   end
 
   defp curl_post(_api_key, endpoint, json) do
@@ -2763,7 +2805,7 @@ defmodule Un do
           ["#{api_base()}#{endpoint}"]
 
       {output, _exit} = System.cmd("curl", args, stderr_to_stdout: true)
-      {status, resp_headers} = last_response_head(File.read(dump_file))
+      {status, resp_headers} = last_response_head(read_no_symlink(dump_file))
       raise_if_limited(status, output, resp_headers)
       output
     after

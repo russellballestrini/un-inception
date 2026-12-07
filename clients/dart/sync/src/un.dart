@@ -227,6 +227,8 @@ class Args {
 
 Map<String, String>? loadAccountsCSV(String path, int index) {
   try {
+    // Refuse symlinks: accounts.csv holds secrets
+    if (FileSystemEntity.isLinkSync(path)) return null;
     final file = File(path);
     if (!file.existsSync()) return null;
     final lines = file.readAsLinesSync().where((l) {
@@ -317,6 +319,7 @@ Future<Map<String, dynamic>?> loadLanguagesCache() async {
   final cachePath = getLanguagesCachePath();
   if (cachePath == null) return null;
 
+  if (FileSystemEntity.isLinkSync(cachePath)) return null;
   final cacheFile = File(cachePath);
   if (!await cacheFile.exists()) return null;
 
@@ -347,10 +350,11 @@ Future<void> saveLanguagesCache(Map<String, dynamic> response) async {
   try {
     final cacheFile = File(cachePath);
 
-    // Ensure directory exists
+    // Ensure directory exists (private 0700)
     final cacheDir = cacheFile.parent;
     if (!await cacheDir.exists()) {
       await cacheDir.create(recursive: true);
+      if (!Platform.isWindows) await Process.run('chmod', ['700', cacheDir.path]);
     }
 
     // Extract languages from response
@@ -364,7 +368,8 @@ Future<void> saveLanguagesCache(Map<String, dynamic> response) async {
       'timestamp': timestamp,
     };
 
-    await cacheFile.writeAsString(jsonEncode(cacheData));
+    // Refuses symlinks; 0600 O_EXCL temp + rename
+    writePrivateAtomic(cacheFile.path, jsonEncode(cacheData));
   } catch (e) {
     // Cache write failed, ignore
   }
@@ -459,25 +464,14 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
     }
 
     // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
-    final args = ['curl', '-s', '--max-time', curlMaxTime, '-w', '\n%{http_code}', '-D', headerFile.path,
+    final args = ['curl', '-s', '--connect-timeout', '30', '--max-time', curlMaxTime, '-w', '\n%{http_code}', '-D', headerFile.path,
                   '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
-    // Add HMAC authentication headers if secretKey is provided
-    if (secretKey != null && secretKey.isNotEmpty) {
-      final timestamp = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
-      // Server verifies HMAC against our path without its query string
-      final message = '$timestamp:$method:${endpoint.split('?').first}:$body';
-
-      final signature = hmacSha256Hex(utf8.encode(secretKey), utf8.encode(message));
-
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-      args.addAll(['-H', 'X-Timestamp: $timestamp']);
-      args.addAll(['-H', 'X-Signature: $signature']);
-    } else {
-      // Legacy API key authentication
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-    }
+    // HMAC (or legacy bearer) auth headers go into a 0600 -K config file
+    // inside our private temp dir, never on curl's argv
+    final authConfig = _writeCurlHeaderConfig(tempDir, _authHeaders(method, endpoint, body, publicKey, secretKey));
+    args.addAll(['-K', authConfig]);
 
     if (jsonData != null) {
       args.addAll(['--data-binary', '@${tempFile.path}']);
@@ -516,17 +510,56 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
   }
 }
 
-/// Quote a value for a curl -K config file: CR/LF/NUL are dropped (so a value
-/// cannot start a new directive) and backslash / double quote are escaped.
+/// Quote a value for a curl -K config file: every control character
+/// (< 0x20, including CR/LF/NUL, and 0x7f) is dropped so a value cannot start
+/// a new directive, and backslash / double quote are escaped.
 String _curlConfigQuote(String v) {
   final sb = StringBuffer('"');
-  for (final c in v.split('')) {
-    if (c == '\r' || c == '\n' || c == '\u0000') continue;
-    if (c == '\\' || c == '"') sb.write('\\');
-    sb.write(c);
+  for (final r in v.runes) {
+    if (r < 0x20 || r == 0x7f) continue;
+    if (r == 0x5c || r == 0x22) sb.write('\\');
+    sb.writeCharCode(r);
   }
   sb.write('"');
   return sb.toString();
+}
+
+/// Authentication (and optional sudo) headers for a curl request. These hold
+/// secrets-derived values and must only ever be written to a -K config file.
+/// X-Sudo-OTP is sent whenever [sudoOtp] is given; X-Sudo-Challenge whenever
+/// [sudoChallenge] is non-empty.
+List<String> _authHeaders(String method, String endpoint, String body, String publicKey, String? secretKey,
+    {String? sudoOtp, String? sudoChallenge}) {
+  final headers = <String>['Authorization: Bearer $publicKey'];
+  if (secretKey != null && secretKey.isNotEmpty) {
+    final timestamp = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
+    // Server verifies HMAC against our path without its query string
+    final message = '$timestamp:$method:${endpoint.split('?').first}:$body';
+    final signature = hmacSha256Hex(utf8.encode(secretKey), utf8.encode(message));
+    headers.add('X-Timestamp: $timestamp');
+    headers.add('X-Signature: $signature');
+  }
+  if (sudoOtp != null) {
+    headers.add('X-Sudo-OTP: $sudoOtp');
+  }
+  if (sudoChallenge != null && sudoChallenge.isNotEmpty) {
+    headers.add('X-Sudo-Challenge: $sudoChallenge');
+  }
+  return headers;
+}
+
+/// Write [headers] into a 0600 curl -K config file inside [privateDir] (a
+/// 0700 mkdtemp directory the caller removes in its finally block, which
+/// guarantees cleanup). Secrets never appear on curl's argv (visible in ps).
+/// Returns our config file path.
+String _writeCurlHeaderConfig(Directory privateDir, List<String> headers) {
+  final path = '${privateDir.path}/headers.cfg';
+  final sb = StringBuffer();
+  for (final h in headers) {
+    sb.write('header = ${_curlConfigQuote(h)}\n');
+  }
+  writePrivateAtomic(path, sb.toString());
+  return path;
 }
 
 /// Make authenticated API request returning status code and body
@@ -544,42 +577,16 @@ Future<(int, String)> apiRequestCurlWithStatus(String endpoint, String method, S
     }
 
     // No -L: redirects are never followed, so HMAC headers cannot leak cross-origin
-    final args = ['curl', '-s', '--max-time', curlMaxTime, '-w', '%{http_code}', '-D', headerFile.path,
+    final args = ['curl', '-s', '--connect-timeout', '30', '--max-time', curlMaxTime, '-w', '%{http_code}', '-D', headerFile.path,
                   '-X', method, '$base$endpoint',
                   '-H', 'Content-Type: application/json'];
 
-    // Add HMAC authentication headers if secretKey is provided
-    if (secretKey != null && secretKey.isNotEmpty) {
-      final timestamp = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
-      // Server verifies HMAC against our path without its query string
-      final message = '$timestamp:$method:${endpoint.split('?').first}:$body';
-
-      final signature = hmacSha256Hex(utf8.encode(secretKey), utf8.encode(message));
-
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-      args.addAll(['-H', 'X-Timestamp: $timestamp']);
-      args.addAll(['-H', 'X-Signature: $signature']);
-    } else {
-      // Legacy API key authentication
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-    }
-
-    // Sudo OTP headers never go on curl's argv (visible in ps): they go into
-    // a 0600 curl config file inside our private 0700 temp dir, read via -K
-    // and removed with that dir in our finally block.
-    if (sudoOtp != null && sudoChallenge != null) {
-      final sudoConfig = File('${tempDir.path}/sudo.cfg');
-      sudoConfig.createSync(exclusive: true);
-      final chmodResult = Process.runSync('chmod', ['600', sudoConfig.path]);
-      if (chmodResult.exitCode != 0) {
-        throw FileSystemException('chmod 600 failed', sudoConfig.path);
-      }
-      sudoConfig.writeAsStringSync(
-          'header = ${_curlConfigQuote('X-Sudo-OTP: $sudoOtp')}\n'
-          'header = ${_curlConfigQuote('X-Sudo-Challenge: $sudoChallenge')}\n',
-          flush: true);
-      args.addAll(['-K', sudoConfig.path]);
-    }
+    // Auth + sudo OTP headers never go on curl's argv (visible in ps): they go
+    // into a 0600 curl config file inside our private 0700 temp dir, read via
+    // -K and removed with that dir in our finally block.
+    final authConfig = _writeCurlHeaderConfig(tempDir, _authHeaders(method, endpoint, body, publicKey, secretKey,
+        sudoOtp: sudoOtp, sudoChallenge: sudoChallenge));
+    args.addAll(['-K', authConfig]);
 
     if (jsonData != null) {
       args.addAll(['--data-binary', '@${tempFile.path}']);
@@ -662,23 +669,13 @@ Future<Map<String, dynamic>?> apiRequestTextCurl(String endpoint, String method,
   try {
     await tempFile.writeAsString(body);
 
-    final args = ['curl', '-s', '--max-time', curlMaxTime, '-D', headerFile.path,
+    final args = ['curl', '-s', '--connect-timeout', '30', '--max-time', curlMaxTime, '-D', headerFile.path,
                   '-X', method, '$apiBase$endpoint',
                   '-H', 'Content-Type: text/plain'];
 
-    if (secretKey != null && secretKey.isNotEmpty) {
-      final timestamp = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
-      // Server verifies HMAC against our path without its query string
-      final message = '$timestamp:$method:${endpoint.split('?').first}:$body';
-
-      final signature = hmacSha256Hex(utf8.encode(secretKey), utf8.encode(message));
-
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-      args.addAll(['-H', 'X-Timestamp: $timestamp']);
-      args.addAll(['-H', 'X-Signature: $signature']);
-    } else {
-      args.addAll(['-H', 'Authorization: Bearer $publicKey']);
-    }
+    // Auth headers go into a 0600 -K config file in our private temp dir
+    final authConfig = _writeCurlHeaderConfig(tempDir, _authHeaders(method, endpoint, body, publicKey, secretKey));
+    args.addAll(['-K', authConfig]);
 
     args.addAll(['--data-binary', '@${tempFile.path}', '-w', '%{http_code}']);
 
@@ -1570,11 +1567,18 @@ String _logsQuery(String base, List<List<String?>> params) {
   return parts.isEmpty ? base : '$base?${parts.join('&')}';
 }
 
-String _logCursorPath() => '${Platform.environment['HOME'] ?? '.'}/.unsandbox/paas_log_cursor';
+/// Our log cursor path, or null when HOME is unset/empty.
+String? _logCursorPath() {
+  final home = Platform.environment['HOME'];
+  if (home == null || home.isEmpty) return null;
+  return '$home/.unsandbox/paas_log_cursor';
+}
 
 String? _readLogCursor() {
   try {
-    final ts = int.parse(File(_logCursorPath()).readAsStringSync().trim());
+    final path = _logCursorPath();
+    if (path == null || FileSystemEntity.isLinkSync(path)) return null;
+    final ts = int.parse(File(path).readAsStringSync().trim());
     if (ts <= 0) return null;
     final ago = _unixNow() - ts;
     return '${ago < 5 ? 5 : ago}s';
@@ -1619,12 +1623,14 @@ void writePrivateAtomic(String path, String content) {
 
 void _writeLogCursor() {
   try {
-    final dir = Directory('${Platform.environment['HOME'] ?? '.'}/.unsandbox');
+    final path = _logCursorPath();
+    if (path == null) return;
+    final dir = File(path).parent;
     if (!dir.existsSync()) {
       dir.createSync(recursive: true);
       Process.runSync('chmod', ['700', dir.path]);
     }
-    writePrivateAtomic(_logCursorPath(), '${_unixNow()}\n');
+    writePrivateAtomic(path, '${_unixNow()}\n');
   } catch (_) {}
 }
 
@@ -1902,6 +1908,7 @@ String? credentialsCsvPath(Args args) {
 /// line, field, comment and the order stay as they are. Refuses symlinks;
 /// random O_EXCL 0600 temp + rename (writePrivateAtomic).
 Future<bool> rewriteAccountsCsv(String path, String publicKey, String newSecret) async {
+  if (FileSystemEntity.isLinkSync(path)) return false;
   final file = File(path);
   final lines = (await file.readAsString()).split('\n');
   final idx = lines.indexWhere((line) {
@@ -1938,7 +1945,9 @@ Future<List<dynamic>> rotatePost(String publicKey, String secretKey, String? otp
     req.headers.contentType = ContentType('application', 'json');
     if (otp != null) {
       req.headers.set('X-Sudo-OTP', otp);
-      req.headers.set('X-Sudo-Challenge', challenge ?? '');
+    }
+    if (challenge != null && challenge.isNotEmpty) {
+      req.headers.set('X-Sudo-Challenge', challenge);
     }
     final bodyBytes = utf8.encode(body);
     req.contentLength = bodyBytes.length;
@@ -1977,13 +1986,22 @@ Future<void> cmdKeyRotate(Args args) async {
     stderr.writeln('Error: authentication failed');
     exit(3);
   }
-  final home = Platform.environment['HOME'] ?? '.';
-  final dir = Directory('$home/.unsandbox');
+  // No HOME: no private challenge file (never fall back to the cwd)
+  final home = Platform.environment['HOME'];
+  final Directory? dir = (home == null || home.isEmpty) ? null : Directory('$home/.unsandbox');
   final hash = _hex(sha256Bytes(utf8.encode(publicKey))).substring(0, 16);
-  final challengeFile = File('${dir.path}/rotate-$hash.challenge');
+  final File? challengeFile = dir == null ? null : File('${dir.path}/rotate-$hash.challenge');
 
   List<dynamic> result;
   if (args.keyOtp != null) {
+    if (challengeFile == null) {
+      stderr.writeln('Error: HOME is not set; cannot locate rotation challenge');
+      exit(2);
+    }
+    if (FileSystemEntity.isLinkSync(challengeFile.path)) {
+      stderr.writeln('Error: refusing to follow symlink ${challengeFile.path}');
+      exit(2);
+    }
     if (!challengeFile.existsSync()) {
       stderr.writeln('Error: no rotation in progress; run: un key --rotate');
       exit(2);
@@ -2011,6 +2029,10 @@ Future<void> cmdKeyRotate(Args args) async {
         }
         result = await rotatePost(publicKey, secretKey, otp, challenge);
       } else {
+        if (dir == null || challengeFile == null) {
+          stderr.writeln('${red}Error: HOME is not set; cannot save rotation challenge (use a terminal to enter the code)$reset');
+          exit(1);
+        }
         await dir.create(recursive: true);
         await Process.run('chmod', ['700', dir.path]);
         try {

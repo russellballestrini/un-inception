@@ -200,6 +200,42 @@ proc computeHmac(secretKey: string, message: string): string =
 proc getTimestamp(): string =
   result = $toUnix(getTime())
 
+proc writePrivateFile(path, content: string, mode = 0o600): bool =
+  ## Atomic, symlink-safe, private write. Refuses a symlink at path (lstat, so
+  ## dangling links too), creates a random 0600 temp file in the same directory
+  ## with mkstemp (O_CREAT|O_EXCL) before any byte is written, fsyncs, then
+  ## renames it over path. The temp file is removed on any failure. mode is
+  ## owner-only (0600 default; 0700 for an executable dump).
+  var st: posix.Stat
+  if posix.lstat(path.cstring, st) == 0 and posix.S_ISLNK(st.st_mode):
+    return false
+  var tmp = path & ".XXXXXX"
+  let oldMask = posix.umask(posix.Mode(0o077))
+  let fd = posix.mkstemp(tmp.cstring)
+  discard posix.umask(oldMask)
+  if fd < 0:
+    return false
+  var ok = posix.fchmod(fd, posix.Mode(mode and 0o700)) == 0
+  var written = 0
+  while ok and written < content.len:
+    let n = posix.write(fd, unsafeAddr content[written], content.len - written)
+    if n <= 0:
+      ok = false
+    else:
+      written += n
+  if ok and posix.fsync(fd) != 0:
+    ok = false
+  if posix.close(fd) != 0:
+    ok = false
+  if ok:
+    try:
+      moveFile(tmp, path)
+    except OSError:
+      ok = false
+  if not ok:
+    discard posix.unlink(tmp.cstring)
+  return ok
+
 proc getLanguagesCachePath(): string =
   let home = getEnv("HOME", "")
   if home == "":
@@ -208,7 +244,8 @@ proc getLanguagesCachePath(): string =
 
 proc loadLanguagesCache(): string =
   let cachePath = getLanguagesCachePath()
-  if cachePath == "" or not fileExists(cachePath):
+  # symlinkExists uses lstat: refuse a (possibly dangling) link at our path.
+  if cachePath == "" or symlinkExists(cachePath) or not fileExists(cachePath):
     return ""
 
   try:
@@ -271,16 +308,34 @@ proc saveLanguagesCache(response: string) =
     # Build cache JSON with timestamp
     let timestamp = toUnix(getTime())
     let cacheJson = fmt"""{{"languages":{languagesArray},"timestamp":{timestamp}}}"""
-    writeFile(cachePath, cacheJson)
+    # Atomic 0600 write; refuses a symlink at cachePath.
+    discard writePrivateFile(cachePath, cacheJson)
   except:
     # Cache write failed, ignore
     discard
 
-proc buildAuthHeaders(meth: string, path: string, body: string, publicKey: string, secretKey: string): string =
-  if secretKey == "":
-    # Legacy mode: use public_key as bearer token
-    return "-H " & quoteShell("Authorization: Bearer " & publicKey)
+proc curlCfgQuote(s: string): string =
+  ## Double-quote a value for a curl -K config file. Every control char
+  ## (< 0x20, incl. CR/LF, and 0x7f) is dropped so a value can never start a
+  ## new directive; backslash and double quote are escaped.
+  result = "\""
+  for c in s:
+    case c
+    of '\\': result.add("\\\\")
+    of '"': result.add("\\\"")
+    of '\x00' .. '\x1f', '\x7f': discard
+    else: result.add(c)
+  result.add('"')
 
+const AUTH_CFG_OPEN = "@@UNSB_AUTHCFG:"
+const AUTH_CFG_CLOSE = ":UNSB_AUTHCFG@@"
+
+proc authCfgLines(meth: string, path: string, body: string, publicKey: string, secretKey: string): string =
+  ## curl -K config lines carrying our auth headers (never placed on argv).
+  result = "header = " & curlCfgQuote("Authorization: Bearer " & publicKey) & "\n"
+  if secretKey == "":
+    # Legacy mode: public_key as bearer token only
+    return
   # HMAC mode
   let timestamp = getTimestamp()
   # The server verifies against the request path without the query string
@@ -288,11 +343,15 @@ proc buildAuthHeaders(meth: string, path: string, body: string, publicKey: strin
   let signPath = path.split('?', 1)[0]
   let message = fmt"{timestamp}:{meth}:{signPath}:{body}"
   let signature = computeHmac(secretKey, message)
+  result.add("header = " & curlCfgQuote("X-Timestamp: " & $timestamp) & "\n")
+  result.add("header = " & curlCfgQuote("X-Signature: " & signature) & "\n")
 
-  # Every header value is shell-quoted: these strings land in a sh command line.
-  return "-H " & quoteShell("Authorization: Bearer " & publicKey) &
-         " -H " & quoteShell("X-Timestamp: " & $timestamp) &
-         " -H " & quoteShell("X-Signature: " & signature)
+proc buildAuthHeaders(meth: string, path: string, body: string, publicKey: string, secretKey: string): string =
+  ## Returns an opaque placeholder (hex-encoded curl config between markers)
+  ## for a curl command string. curlCapture strips it and moves our auth
+  ## headers into its private 0600 -K config file, so the bearer key,
+  ## timestamp and signature never reach curl's argv.
+  return " " & AUTH_CFG_OPEN & toHex(authCfgLines(meth, path, body, publicKey, secretKey)) & AUTH_CFG_CLOSE & " "
 
 proc jsonInt(n: JsonNode): int =
   if n.isNil: 0
@@ -381,41 +440,47 @@ proc parseRetryAfter(headers: string): string =
     if line.toLowerAscii().startsWith("retry-after:"):
       result = line.split(':', 1)[1].strip()
 
-proc curlCfgQuote(s: string): string =
-  ## Double-quote a value for a curl -K config file; CR/LF are dropped so a
-  ## value can never start a new directive.
-  result = "\""
-  for c in s:
-    case c
-    of '\\': result.add("\\\\")
-    of '"': result.add("\\\"")
-    of '\r', '\n': discard
-    else: result.add(c)
-  result.add('"')
-
 proc curlCapture(cmd: string, body = "", bodyFile = false, cfg = ""): CurlResult =
   ## Run one plain curl invocation inside a fresh 0700 temp dir (removed on
   ## return). We append --connect-timeout/--max-time, a header dump (-D, for
   ## Retry-After) and a status trailer (-w). With bodyFile, our request body
   ## goes to a 0600 file there and replaces the @BODYFILE placeholder in cmd.
-  ## A non-empty cfg (e.g. sudo OTP headers) is written to a 0600 file there
-  ## and passed with -K, so secrets never appear on curl's argv.
+  ## Auth headers (buildAuthHeaders placeholder) plus any non-empty cfg (e.g.
+  ## sudo OTP headers) are written to one 0600 file there and passed with -K,
+  ## so secrets never appear on curl's argv.
   let dir = makePrivateDir()
   defer:
     try: removeDir(dir)
     except OSError: discard
   let hdrFile = dir / "headers"
   var full = cmd
+  # Pull our auth placeholder (from buildAuthHeaders) out of the command line
+  # and merge its headers with any caller cfg (e.g. sudo OTP headers).
+  var allCfg = ""
+  let mOpen = full.find(AUTH_CFG_OPEN)
+  if mOpen >= 0:
+    let hexStart = mOpen + AUTH_CFG_OPEN.len
+    let mClose = full.find(AUTH_CFG_CLOSE, hexStart)
+    if mClose < 0:
+      stderr.writeLine(RED & "Error: malformed auth placeholder" & RESET)
+      quit(1)
+    try:
+      allCfg = parseHexStr(full[hexStart ..< mClose])
+    except ValueError:
+      stderr.writeLine(RED & "Error: malformed auth placeholder" & RESET)
+      quit(1)
+    full = full[0 ..< mOpen] & full[mClose + AUTH_CFG_CLOSE.len .. ^1]
+  allCfg.add(cfg)
   if bodyFile:
     let bf = dir / "body"
     writeFile(bf, body)
     setFilePermissions(bf, {fpUserRead, fpUserWrite})
     full = full.replace("@BODYFILE", "@" & quoteShell(bf))
-  if cfg != "":
+  if allCfg != "":
     let cf = dir / "config"
-    writeFile(cf, "")
-    setFilePermissions(cf, {fpUserRead, fpUserWrite})
-    writeFile(cf, cfg)
+    if not writePrivateFile(cf, allCfg):
+      stderr.writeLine(RED & "Error: cannot write private curl config" & RESET)
+      quit(1)
     full = full & " -K " & quoteShell(cf)
   let raw = execProcess(full & CURL_MAX_TIME & " -D " & quoteShell(hdrFile) &
                         " -w '\\n" & CURL_STATUS_MARK & "%{http_code}'")
@@ -991,14 +1056,11 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
         bootstrapScript = bootstrapScript.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
 
         if dumpFile != "":
-          try:
-            writeFile(dumpFile, bootstrapScript)
-            when defined(posix):
-              setFilePermissions(dumpFile, {fpUserExec, fpUserWrite, fpUserRead, fpGroupExec, fpGroupRead, fpOthersExec, fpOthersRead})
-            echo "Bootstrap saved to " & dumpFile
-          except IOError as e:
-            stderr.writeLine(RED & "Error: Could not write to " & dumpFile & ": " & e.msg & RESET)
+          # Atomic, symlink-refusing, owner-only (0700: script stays executable).
+          if symlinkExists(dumpFile) or not writePrivateFile(dumpFile, bootstrapScript, 0o700):
+            stderr.writeLine(RED & "Error: Could not write to " & dumpFile & " (symlink or write failure)" & RESET)
             quit(1)
+          echo "Bootstrap saved to " & dumpFile
         else:
           stdout.write(bootstrapScript)
       else:
@@ -1341,12 +1403,14 @@ proc logsPath(source: string, stream: bool): string =
   result = "/logs/" & src
   if stream: result.add("/stream")
 
-proc portalAuthArgs(path, publicKey, secretKey: string): seq[string] =
-  result = @["-H", "Authorization: Bearer " & publicKey]
-  if secretKey != "":
-    let ts = getTimestamp()
-    let sig = computeHmac(secretKey, ts & ":GET:" & path & ":")
-    result.add(@["-H", "X-Timestamp: " & ts, "-H", "X-Signature: " & sig])
+proc portalAuthArgs(dir, path, publicKey, secretKey: string): seq[string] =
+  ## Writes our auth headers to a 0600 curl config inside private dir and
+  ## returns the -K args, so keys and signatures never reach curl's argv.
+  let cf = dir / "auth.cfg"
+  if not writePrivateFile(cf, authCfgLines("GET", path, "", publicKey, secretKey)):
+    stderr.writeLine("Error: cannot write private curl config")
+    quit(1)
+  result = @["-K", cf]
 
 const STATUS_MARK = "__UNSB_HTTP_STATUS__"
 
@@ -1357,7 +1421,11 @@ proc logsFetchRaw(source: string, lines: int, since, grep, level, publicKey, sec
   url.addQuery("since", since)
   url.addQuery("grep", grep)
   url.addQuery("level", level)
-  let args = @["-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url] & portalAuthArgs(path, publicKey, secretKey) &
+  let dir = makePrivateDir()
+  defer:
+    try: removeDir(dir)
+    except OSError: discard
+  let args = @["-s", "--connect-timeout", "30", "--max-time", "120", "-X", "GET", url] & portalAuthArgs(dir, path, publicKey, secretKey) &
              @["-A", "un-cli/2.0", "-w", "\n" & STATUS_MARK & "%{http_code}"]
   var output = ""
   try:
@@ -1384,41 +1452,6 @@ proc readPaasCursor(): string =
     return $ago & "s"
   except CatchableError:
     return ""
-
-proc writePrivateFile(path, content: string): bool =
-  ## Atomic, symlink-safe, private write. Refuses a symlink at path (lstat, so
-  ## dangling links too), creates a random 0600 temp file in the same directory
-  ## with mkstemp (O_CREAT|O_EXCL) before any byte is written, fsyncs, then
-  ## renames it over path. The temp file is removed on any failure.
-  var st: posix.Stat
-  if posix.lstat(path.cstring, st) == 0 and posix.S_ISLNK(st.st_mode):
-    return false
-  var tmp = path & ".XXXXXX"
-  let oldMask = posix.umask(posix.Mode(0o077))
-  let fd = posix.mkstemp(tmp.cstring)
-  discard posix.umask(oldMask)
-  if fd < 0:
-    return false
-  var ok = posix.fchmod(fd, posix.Mode(0o600)) == 0
-  var written = 0
-  while ok and written < content.len:
-    let n = posix.write(fd, unsafeAddr content[written], content.len - written)
-    if n <= 0:
-      ok = false
-    else:
-      written += n
-  if ok and posix.fsync(fd) != 0:
-    ok = false
-  if posix.close(fd) != 0:
-    ok = false
-  if ok:
-    try:
-      moveFile(tmp, path)
-    except OSError:
-      ok = false
-  if not ok:
-    discard posix.unlink(tmp.cstring)
-  return ok
 
 proc writePaasCursor() =
   let p = paasCursorPath()
@@ -1480,13 +1513,17 @@ proc streamPaasLogs(source, grep, level, publicKey, secretKey: string): int =
   var delay = 2
   var lastRecv: int64 = 0
   var reconnect = false
+  let dir = makePrivateDir()
+  defer:
+    try: removeDir(dir)
+    except OSError: discard
   while true:
     var url = base
     if reconnect and lastRecv > 0:
       let gap = max(epochTime().int64 - lastRecv + 5, 10)
       url.add((if '?' in url: "&" else: "?") & "since=" & $gap & "s")
     let args = @["-s", "-N", "--http1.1", "-H", "Accept: text/event-stream"] &
-               portalAuthArgs(path, publicKey, secretKey) &
+               portalAuthArgs(dir, path, publicKey, secretKey) &
                @["-A", "un-cli/2.0", "-w", "\n" & STATUS_MARK & "%{http_code}\n", url]
     let connectedAt = epochTime().int64
     var status = 0
@@ -1892,6 +1929,9 @@ proc cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv: string) =
   var retryAfter: string
   if otpFlag != "":
     var challenge: string
+    if symlinkExists(challengeFile):
+      stderr.writeLine("Error: refusing symlinked " & challengeFile)
+      quit(2)
     try:
       challenge = readFile(challengeFile).strip()
     except IOError:

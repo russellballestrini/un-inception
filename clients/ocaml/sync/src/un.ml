@@ -204,7 +204,8 @@ let read_file filename =
 
 (** Base64 encode a file using shell command *)
 let base64_encode_file filename =
-  let cmd = Printf.sprintf "base64 -w0 %s" (Filename.quote filename) in
+  (* Portable: no GNU-only -w0; "--" stops option parsing; strip line breaks *)
+  let cmd = Printf.sprintf "base64 -- %s | tr -d '\\r\\n'" (Filename.quote filename) in
   let ic = Unix.open_process_in cmd in
   let result = try input_line ic with End_of_file -> "" in
   let _ = Unix.close_process_in ic in
@@ -238,6 +239,10 @@ let escape_json s =
     | '\n' -> Buffer.add_string buf "\\n"
     | '\r' -> Buffer.add_string buf "\\r"
     | '\t' -> Buffer.add_string buf "\\t"
+    | '\b' -> Buffer.add_string buf "\\b"
+    | '\012' -> Buffer.add_string buf "\\f"
+    | c when Char.code c < 0x20 ->
+      Buffer.add_string buf (Printf.sprintf "\\u%04x" (Char.code c))
     | _ -> Buffer.add_char buf c
   ) s;
   Buffer.contents buf
@@ -545,14 +550,32 @@ let make_signature secret_key timestamp method_ path body =
   let message = Printf.sprintf "%s:%s:%s:%s" timestamp method_ path body in
   hmac_sha256 secret_key message
 
-(** Build authentication headers for HTTP request *)
+(** Quote a value for a curl -K config file: wrap in double quotes, escape
+    backslash and double quote, and drop CR, LF and every other control
+    character so a value can never start a new config directive. *)
+let config_quote v =
+  let b = Buffer.create (String.length v + 2) in
+  Buffer.add_char b '"';
+  String.iter (fun c ->
+      match c with
+      | '"' | '\\' -> Buffer.add_char b '\\'; Buffer.add_char b c
+      | c when Char.code c < 0x20 || Char.code c = 0x7f -> ()
+      | c -> Buffer.add_char b c) v;
+  Buffer.add_char b '"';
+  Buffer.contents b
+
+(** One curl -K config line sending header [h] *)
+let config_header h = "header = " ^ config_quote h ^ "\n"
+
+(** Build authentication headers for an HTTP request as curl -K config text.
+    Credentials never go on the curl command line (visible to every local
+    user via ps); curl_request writes this text to a private 0600 file. *)
 let build_auth_headers public_key secret_key method_ path body =
   let timestamp = string_of_int (int_of_float (Unix.time ())) in
   let signature = make_signature secret_key timestamp method_ path body in
-  (* Each header value is shell-quoted: keys come from files / env / flags *)
-  " -H " ^ Filename.quote ("Authorization: Bearer " ^ public_key)
-  ^ " -H " ^ Filename.quote ("X-Timestamp: " ^ timestamp)
-  ^ " -H " ^ Filename.quote ("X-Signature: " ^ signature)
+  config_header ("Authorization: Bearer " ^ public_key)
+  ^ config_header ("X-Timestamp: " ^ timestamp)
+  ^ config_header ("X-Signature: " ^ signature)
 
 (** Check for clock drift errors in API response *)
 let check_clock_drift response =
@@ -694,25 +717,40 @@ let check_http_limits status body headers =
   end
 
 (** Run curl with [args] (everything after "curl -s"); [data] is sent with
-    --data-binary from a private temp file. Captures the status code via -w
-    and response headers via -D, then raises [Api_error] on 402 / 429.
+    --data-binary from a private temp file and [config] (auth / sudo header
+    lines from build_auth_headers) is read via -K from a private 0600 temp
+    file, so secrets never appear on the command line. Temp files are
+    removed even if curl fails. Captures the status code via -w and response
+    headers via -D, then raises [Api_error] on 402 / 429.
     Never follows redirects (no -L). Returns (status, body). *)
-let curl_request ?data args =
-  let hdr_file = Filename.temp_file "un_ocaml_resp" ".hdr" in
-  let data_file = match data with
-    | Some d -> Some (write_private_temp "un_ocaml_body" ".dat" d)
-    | None -> None in
-  let data_arg = match data_file with
-    | Some p -> " --data-binary @" ^ Filename.quote p
-    | None -> "" in
-  let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}'%s%s"
-    (Filename.quote hdr_file) args data_arg in
-  let ic = Unix.open_process_in cmd in
-  let output = read_channel ic in
-  let _ = Unix.close_process_in ic in
-  let headers = try read_file hdr_file with _ -> "" in
-  (try Sys.remove hdr_file with _ -> ());
-  (match data_file with Some p -> (try Sys.remove p with _ -> ()) | None -> ());
+let curl_request ?data ?config args =
+  let hdr_file = write_private_temp "un_ocaml_resp" ".hdr" "" in
+  let data_file = ref None in
+  let config_file = ref None in
+  let cleanup () =
+    (try Sys.remove hdr_file with _ -> ());
+    (match !data_file with Some p -> (try Sys.remove p with _ -> ()) | None -> ());
+    (match !config_file with Some p -> (try Sys.remove p with _ -> ()) | None -> ()) in
+  let (output, headers) = Fun.protect ~finally:cleanup (fun () ->
+    (match data with
+     | Some d -> data_file := Some (write_private_temp "un_ocaml_body" ".dat" d)
+     | None -> ());
+    (match config with
+     | Some c -> config_file := Some (write_private_temp "un_ocaml_cfg" ".cfg" c)
+     | None -> ());
+    let data_arg = match !data_file with
+      | Some p -> " --data-binary @" ^ Filename.quote p
+      | None -> "" in
+    let config_arg = match !config_file with
+      | Some p -> " -K " ^ Filename.quote p
+      | None -> "" in
+    let cmd = Printf.sprintf "curl -s --connect-timeout 30 --max-time 120 -D %s -w '\\n%%{http_code}'%s%s%s"
+      (Filename.quote hdr_file) config_arg args data_arg in
+    let ic = Unix.open_process_in cmd in
+    let output = (try read_channel ic with e -> ignore (Unix.close_process_in ic); raise e) in
+    let _ = Unix.close_process_in ic in
+    let headers = try read_file hdr_file with _ -> "" in
+    (output, headers)) in
   let (body, status) = match String.rindex_opt output '\n' with
     | Some i ->
       (String.sub output 0 i,
@@ -730,8 +768,8 @@ let curl_request ?data args =
 let api_post ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
-  let (_, output) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, output) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
   output
 
@@ -739,7 +777,7 @@ let api_post ?public_key ?secret_key endpoint json =
 let api_get ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "GET" endpoint "" in
-  let (_, output) = curl_request (Printf.sprintf " %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, output) = curl_request ~config:auth_headers (Printf.sprintf " %s" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
   output
 
@@ -747,7 +785,7 @@ let api_get ?public_key ?secret_key endpoint =
 let api_delete ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let (_, output) = curl_request (Printf.sprintf " -X DELETE %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, output) = curl_request ~config:auth_headers (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
   output
 
@@ -773,43 +811,25 @@ let handle_sudo_challenge response method_ endpoint body =
     let (pk, sk) = get_credentials () in
     let auth_headers = build_auth_headers pk sk method_ endpoint body in
 
-    (* Sudo headers reach curl through a private (0600) -K config file, never
-       its command line where any local user could read them via ps. *)
-    let config_quote v =
-      let b = Buffer.create (String.length v + 2) in
-      Buffer.add_char b '"';
-      String.iter (fun c ->
-          match c with
-          | '"' | '\\' -> Buffer.add_char b '\\'; Buffer.add_char b c
-          | c when Char.code c < 0x20 || Char.code c = 0x7f -> ()
-          | c -> Buffer.add_char b c) v;
-      Buffer.add_char b '"';
-      Buffer.contents b in
-    let sudo_config =
-      "header = " ^ config_quote ("X-Sudo-OTP: " ^ otp) ^ "\n"
+    (* Sudo headers join the auth headers in the private (0600) curl_request
+       -K config file, never its command line where any local user could
+       read them via ps. *)
+    let config =
+      auth_headers
+      ^ config_header ("X-Sudo-OTP: " ^ otp)
       ^ (match challenge_id with
-         | Some cid -> "header = " ^ config_quote ("X-Sudo-Challenge: " ^ cid) ^ "\n"
+         | Some cid -> config_header ("X-Sudo-Challenge: " ^ cid)
          | None -> "") in
-    let sudo_file = write_private_temp "un_ocaml_sudo" ".cfg" sudo_config in
-    let sudo_headers = " -K " ^ Filename.quote sudo_file in
-
-    let remove_sudo_file () = try Sys.remove sudo_file with _ -> () in
     let (_, retry_output) =
-      try
-        let r =
-           match method_ with
-           | "DELETE" ->
-             curl_request (Printf.sprintf " -X DELETE %s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
-           | "POST" ->
-             curl_request ~data:body
-               (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s%s"
-                  (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
-           | _ ->
-             curl_request (Printf.sprintf " %s%s%s" (Filename.quote (api_base ^ endpoint)) auth_headers sudo_headers)
-        in
-        remove_sudo_file ();
-        r
-      with e -> remove_sudo_file (); raise e
+      match method_ with
+      | "DELETE" ->
+        curl_request ~config (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint)))
+      | "POST" ->
+        curl_request ~data:body ~config
+          (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'"
+             (Filename.quote (api_base ^ endpoint)))
+      | _ ->
+        curl_request ~config (Printf.sprintf " %s" (Filename.quote (api_base ^ endpoint)))
     in
 
     let contains_error s =
@@ -827,7 +847,7 @@ let handle_sudo_challenge response method_ endpoint body =
 let api_delete_with_sudo ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let (http_code, body) = curl_request (Printf.sprintf " -X DELETE %s%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (http_code, body) = curl_request ~config:auth_headers (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint))) in
 
   check_clock_drift body;
 
@@ -840,8 +860,8 @@ let api_delete_with_sudo ?public_key ?secret_key endpoint =
 let api_post_with_sudo ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
-  let (http_code, body) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (http_code, body) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
 
   check_clock_drift body;
 
@@ -874,7 +894,7 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
   let os_json = os_json os in
   let env_json = if opts.env = [] then ""
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
-      Printf.sprintf "\"%s\":\"%s\"" k (escape_json v)) opts.env)) ^ "}"
+      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
@@ -915,7 +935,7 @@ let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os langu
   let os_json = os_json os in
   let env_json = if opts.env = [] then ""
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
-      Printf.sprintf "\"%s\":\"%s\"" k (escape_json v)) opts.env)) ^ "}"
+      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
@@ -946,8 +966,8 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
   let endpoint = Printf.sprintf "/run?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let (_, response) = curl_request ~data:code
-    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:code
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift response;
 
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
@@ -970,8 +990,8 @@ let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
   let endpoint = Printf.sprintf "/run/async?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let (_, response) = curl_request ~data:code
-    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:code
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift response;
 
   let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
@@ -1231,8 +1251,8 @@ let session_boost ?public_key ?secret_key session_id vcpu =
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
   let endpoint = Printf.sprintf "/sessions/%s" session_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unboost session *)
@@ -1304,8 +1324,8 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Redeploy a service *)
@@ -1342,8 +1362,8 @@ let service_env_set_lib ?public_key ?secret_key service_id env_content =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let endpoint = Printf.sprintf "/services/%s/env" service_id in
   let auth_headers = build_auth_headers pk sk "PUT" endpoint env_content in
-  let (code, _) = curl_request ~data:env_content
-    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (code, _) = curl_request ~config:auth_headers ~data:env_content
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
   code >= 200 && code < 300
 
 (** Delete service environment vault *)
@@ -1364,8 +1384,8 @@ let service_resize ?public_key ?secret_key service_id vcpu =
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (* ============================================================================
@@ -1697,7 +1717,7 @@ let logs_query params =
 let portal_logs_get ?public_key ?secret_key path query =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "GET" path "" in
-  curl_request (Printf.sprintf " %s%s" (Filename.quote (portal_base ^ path ^ query)) auth_headers)
+  curl_request ~config:auth_headers (Printf.sprintf " %s" (Filename.quote (portal_base ^ path ^ query)))
 
 (**
    Fetch batch platform logs (partner keys with log access).
@@ -1744,8 +1764,8 @@ let curl_delete api_key endpoint =
 let curl_put_text endpoint body =
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "PUT" endpoint body in
-  let (code, _) = curl_request ~data:body
-    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (code, _) = curl_request ~config:auth_headers ~data:body
+    (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
   code >= 200 && code < 300
 
 let max_env_content_size = 65536
@@ -1787,8 +1807,8 @@ let service_env_export service_id =
   let (public_key, secret_key) = get_api_keys () in
   let endpoint = Printf.sprintf "/services/%s/env/export" service_id in
   let auth_headers = build_auth_headers public_key secret_key "POST" endpoint "{}" in
-  let (_, response) = curl_request ~data:"{}"
-    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:"{}"
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   response
 
 let service_env_delete service_id =
@@ -1942,7 +1962,7 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   let code = read_file file in
   let env_json = if env_vars = [] then ""
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
-      Printf.sprintf "\"%s\":\"%s\"" k (escape_json v)) env_vars)) ^ "}"
+      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
   let artifacts_json = if artifacts then ",\"return_artifacts\":true" else "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" n | None -> "" in
@@ -1952,8 +1972,8 @@ let execute_command file env_vars artifacts out_dir network vcpu =
 
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
-  let (_, response) = curl_request ~data:json
-    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ "/execute")) auth_headers) in
+  let (_, response) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ "/execute"))) in
 
   (* Parse response *)
   (match extract_field "stdout" response with
@@ -2186,7 +2206,12 @@ let rotate_post public_key secret_key sudo =
     Printf.sprintf "Authorization: Bearer %s\nX-Timestamp: %s\nX-Signature: %s\nContent-Type: application/json\n"
       public_key timestamp signature
     ^ (match sudo with
-       | Some (otp, challenge) -> Printf.sprintf "X-Sudo-OTP: %s\nX-Sudo-Challenge: %s\n" otp challenge
+       | Some (otp, challenge) ->
+         (* drop CR, LF and other control bytes so user input cannot add headers *)
+         let clean v = String.concat "" (List.map (String.make 1)
+           (List.filter (fun c -> Char.code c >= 0x20 && Char.code c <> 0x7f)
+              (List.init (String.length v) (String.get v)))) in
+         Printf.sprintf "X-Sudo-OTP: %s\nX-Sudo-Challenge: %s\n" (clean otp) (clean challenge)
        | None -> "") in
   let hdr_file = Filename.temp_file "un_ocaml_hdr" ".txt" in
   let body_file = Filename.temp_file "un_ocaml_body" ".json" in
@@ -2339,8 +2364,8 @@ let set_service_unfreeze_on_demand service_id enabled =
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
   let endpoint = Printf.sprintf "/services/%s" service_id in
   let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
-  let (_, body) = curl_request ~data:json
-    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+  let (_, body) = curl_request ~config:auth_headers ~data:json
+    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   print_string body;
   true
 
@@ -2414,8 +2439,8 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        let endpoint = Printf.sprintf "/services/%s" sid in
        let (public_key, secret_key) = get_api_keys () in
        let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
-       let (_, body) = curl_request ~data:json
-         (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'%s" (Filename.quote (api_base ^ endpoint)) auth_headers) in
+       let (_, body) = curl_request ~config:auth_headers ~data:json
+         (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
        print_string body;
        let ram = v * 2 in
        Printf.printf "%sService resized to %d vCPU, %d GB RAM%s\n" green v ram reset
@@ -2765,7 +2790,13 @@ let print_error_lines lines = List.iter (fun l -> Printf.eprintf "%s\n%!" l) lin
 let paas_logs_follow public_key secret_key cursor source grep level =
   let path = logs_path ~stream:true source in
   Printf.eprintf "Streaming %s logs... (Ctrl+C to stop)\n%!" source;
+  (* Private 0600 -K config holding the auth headers of this connection *)
+  let auth_file = ref None in
+  let remove_auth_file () =
+    (match !auth_file with Some p -> (try Sys.remove p with _ -> ()) | None -> ());
+    auth_file := None in
   Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ ->
+    remove_auth_file ();
     write_log_cursor cursor;
     exit 0));
   let marker = "UNSB_HTTP_STATUS:" in
@@ -2782,15 +2813,18 @@ let paas_logs_follow public_key secret_key cursor source grep level =
     let last_id_header = match last_id with
       | Some id -> " -H " ^ Filename.quote ("Last-Event-ID: " ^ id)
       | None -> "" in
-    let cmd = Printf.sprintf "curl -sN --connect-timeout 30 -y 120 -Y 1 -w %s %s%s -H %s%s"
+    let cfg = write_private_temp "un_ocaml_cfg" ".cfg" auth_headers in
+    auth_file := Some cfg;
+    let cmd = Printf.sprintf "curl -sN --connect-timeout 30 -y 120 -Y 1 -w %s %s -K %s -H %s%s"
         (Filename.quote ("\n" ^ marker ^ "%{http_code}\n"))
         (Filename.quote (portal_base ^ path ^ query))
-        auth_headers (Filename.quote "Accept: text/event-stream") last_id_header in
+        (Filename.quote cfg) (Filename.quote "Accept: text/event-stream") last_id_header in
     let connected = Unix.time () in
     let status = ref 0 in
     let body = Buffer.create 256 in
     let last_recv = ref last_recv in
     let last_id = ref last_id in
+    Fun.protect ~finally:remove_auth_file (fun () ->
     let ic = Unix.open_process_in cmd in
     (try
        while true do
@@ -2820,7 +2854,7 @@ let paas_logs_follow public_key secret_key cursor source grep level =
          end
        done
      with End_of_file -> ());
-    let _ = Unix.close_process_in ic in
+    ignore (Unix.close_process_in ic));
     let status = !status in
     let body = Buffer.contents body in
     if status = 401 || status = 403 || status = 402
