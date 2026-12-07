@@ -1166,6 +1166,15 @@ let cmdKey (args: Args) =
 [<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
 extern int chmod(string path, uint32 mode)
 
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern uint32 umask(uint32 mask)
+
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern int rename(string oldpath, string newpath)
+
+[<System.Runtime.InteropServices.DllImport("libc", SetLastError = true)>]
+extern nativeint readlink(string path, byte[] buf, nativeint bufsiz)
+
 // The accounts.csv the CLI's credentials came from, or None (env vars / legacy key).
 // Mirrors getApiKeys' tiers.
 let credentialsCsvPath (args: Args) =
@@ -1191,13 +1200,25 @@ let credentialsCsvPath (args: Args) =
 
 // True when path itself is a symlink (dangling ones included); never follows it.
 let isSymlink (path: string) =
-    let fi = FileInfo(path)
-    // LinkTarget is read with readlink: non-null for any symlink, even a dangling one
-    not (isNull fi.LinkTarget) || (fi.Exists && fi.Attributes.HasFlag(FileAttributes.ReparsePoint))
+    let unixHit =
+        if not (OperatingSystem.IsWindows()) then
+            try
+                let buf = Array.zeroCreate<byte> 1
+                int64 (readlink(path, buf, nativeint 1)) >= 0L
+            with _ -> false
+        else
+            false
+    if unixHit then true
+    else
+        try
+            (File.GetAttributes(path) &&& FileAttributes.ReparsePoint) <> enum<FileAttributes> 0
+        with
+        | :? FileNotFoundException -> false
+        | :? DirectoryNotFoundException -> false
 
 // Write a private (0600) file atomically: refuse a symlinked target, create a
-// random temp name in our target's directory with CreateNew (O_EXCL) and
-// UnixCreateMode 0600, write + flush to disk, then move over our target.
+// random temp name in our target's directory with CreateNew (O_EXCL) under
+// umask 077, write + flush to disk, then rename over our target.
 // Our temp is removed on any failure, so a crash never leaves a partial file.
 let writePrivateFile (path: string) (content: string) =
     let full = Path.GetFullPath(path)
@@ -1205,17 +1226,24 @@ let writePrivateFile (path: string) (content: string) =
     let tmp =
         Path.Combine(Path.GetDirectoryName(full),
                      sprintf ".%s.%s.tmp" (Path.GetFileName(full)) (Path.GetRandomFileName()))
+    let unix = not (OperatingSystem.IsWindows())
     try
-        let opts = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None)
-        if not (OperatingSystem.IsWindows()) then
-            opts.UnixCreateMode <- Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-        let writeTmp () =
-            use fs = new FileStream(tmp, opts)
+        let oldMask = if unix then umask(Convert.ToUInt32("077", 8)) else 0u
+        try
+            use fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
             let bytes = UTF8Encoding(false).GetBytes(content)
             fs.Write(bytes, 0, bytes.Length)
             fs.Flush(true)
-        writeTmp ()
-        File.Move(tmp, full, true)
+        finally
+            if unix then umask(oldMask) |> ignore
+        if unix then
+            chmod(tmp, Convert.ToUInt32("600", 8)) |> ignore
+            if rename(tmp, full) <> 0 then
+                raise (IOException(sprintf "rename failed for %s" full))
+        elif File.Exists(full) then
+            File.Replace(tmp, full, null)
+        else
+            File.Move(tmp, full)
     with _ ->
         (try (if File.Exists(tmp) then File.Delete(tmp)) with _ -> ())
         reraise ()

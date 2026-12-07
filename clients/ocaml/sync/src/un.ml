@@ -1499,7 +1499,7 @@ let validate_keys ?public_key ?secret_key () =
 (* ============================================================================
    Library API - Platform Logs (paas logs, partner keys)
    Logs live on our portal, not our API host:
-   GET {portal_base}/logs/{all|api|portal|pool/NODE}[/stream]?query.
+   GET {portal_base}/logs/<all|api|portal|pool/NODE>[/stream]?query.
    HMAC signs our path only ("ts:GET:path:"), never our query string.
    ============================================================================ *)
 
