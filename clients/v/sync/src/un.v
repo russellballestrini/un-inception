@@ -54,7 +54,6 @@ const api_base = resolve_api_base()
 const portal_base = resolve_portal_base()
 const max_env_content_size = 65536
 const languages_cache_ttl = 3600  // 1 hour in seconds
-const blue = '\x1b[34m'
 const red = '\x1b[31m'
 const green = '\x1b[32m'
 const yellow = '\x1b[33m'
@@ -364,7 +363,7 @@ fn handle_sudo_challenge(response_data string, meth string, endpoint string, bod
 	}
 
 	// Build sudo headers
-	mut otp_header := "-H 'X-Sudo-OTP: ${otp}'"
+	otp_header := "-H 'X-Sudo-OTP: ${otp}'"
 	mut challenge_header := ''
 	if challenge_id != '' {
 		challenge_header = " -H 'X-Sudo-Challenge: ${challenge_id}'"
@@ -496,7 +495,7 @@ fn service_env_set(service_id string, content string, public_key string, secret_
 }
 
 fn cmd_service_env(action string, target string, svc_envs []string, svc_env_file string, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	match action {
@@ -556,7 +555,7 @@ fn extract_json_bare(json string, key string) string {
 // Display per CLI_SPEC.md "`un key` output": the API returns no public key, so
 // we print ours; expiry derives from valid_through (ms since epoch).
 fn cmd_key(buy_credit bool, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	// --buy-credit: open our portal's buy credit page
@@ -724,7 +723,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 	}
 	json += '}'
 
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	sig_prefix := signed_shell_prefix('POST', '/execute', json, secret_key)
 	cmd := "${sig_prefix}curl -s -X POST '${api_base}/execute' -H 'Content-Type: application/json' -H 'Authorization: Bearer ${pub_key}' -H \"X-Timestamp: \$TIMESTAMP\" -H \"X-Signature: \$SIGNATURE\" --data-binary @BODYFILE"
@@ -732,7 +731,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 }
 
 fn cmd_session(list bool, kill string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	if list {
@@ -777,7 +776,7 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 }
 
 fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	if list {
@@ -1009,6 +1008,11 @@ fn get_public_key() string {
 	exit(1)
 }
 
+// -k KEY overrides our resolved public key; empty falls back to get_public_key.
+fn public_key_for(api_key string) string {
+	return if api_key != '' { api_key } else { get_public_key() }
+}
+
 fn get_secret_key() string {
 	sec_key := os.getenv('UNSANDBOX_SECRET_KEY')
 	if sec_key != '' {
@@ -1022,7 +1026,7 @@ fn get_secret_key() string {
 }
 
 fn cmd_snapshot(list bool, info string, session string, service string, restore string, delete string, lock_id string, unlock_id string, clone string, clone_type string, name string, ports string, hot bool, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	if list {
@@ -1508,7 +1512,7 @@ fn cmd_paas_logs(args []string) int {
 
 // Kept for compatibility with older callers: portal /logs/{source}.
 fn cmd_logs(source string, lines int, since string, grep string, follow bool, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	src := if source != '' { source } else { 'all' }
 	rc := if follow {
@@ -1540,7 +1544,7 @@ fn cmd_version() {
 }
 
 fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id string, publish string, source_type string, visibility_id string, visibility_mode string, spawn_id string, clone string, name string, ports string, grant string, revoke string, trusted string, trusted_key string, transfer string, to_key string, api_key string) {
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	if list {
@@ -1811,7 +1815,7 @@ fn cmd_languages(json_output bool, api_key string) {
 	}
 
 	// Fetch from API
-	pub_key := get_public_key()
+	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 
 	sig_prefix := signed_shell_prefix('GET', '/languages', '', secret_key)
