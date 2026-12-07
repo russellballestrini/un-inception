@@ -1146,14 +1146,20 @@ namespace eval Un {
         flush stdout
     }
 
-    proc log_cursor_path {} {
+    # Cursor path: a non-empty custom cursor_file (--cursor-file) is used
+    # as-is, relative to CWD, and never consults HOME; "" falls back to our
+    # default ~/.unsandbox/paas_log_cursor.
+    proc log_cursor_path {{cursor_file ""}} {
+        if {$cursor_file ne ""} { return $cursor_file }
         if {[unsandbox_dir] eq ""} { return "" }
         return [file join [unsandbox_dir] "paas_log_cursor"]
     }
 
-    proc read_log_cursor {} {
-        if {[log_cursor_path] eq ""} { return "" }
-        if {[catch {set fh [open_private_read [log_cursor_path]]}]} { return "" }
+    # open_private_read refuses symlinks before any read.
+    proc read_log_cursor {{cursor_file ""}} {
+        set path [log_cursor_path $cursor_file]
+        if {$path eq ""} { return "" }
+        if {[catch {set fh [open_private_read $path]}]} { return "" }
         set ts [string trim [gets $fh]]
         close $fh
         if {![string is digit -strict $ts] || $ts <= 0} { return "" }
@@ -1162,12 +1168,18 @@ namespace eval Un {
         return "${ago}s"
     }
 
-    proc write_log_cursor {} {
-        set dir [unsandbox_dir]
-        if {$dir eq ""} { return }
+    # Only our default ~/.unsandbox is created (0700); a custom cursor_file
+    # never creates or chmods its parent directory.
+    proc write_log_cursor {{cursor_file ""}} {
+        if {$cursor_file eq ""} {
+            set dir [unsandbox_dir]
+            if {$dir eq ""} { return }
+            catch {
+                if {![file isdirectory $dir]} { file mkdir $dir; file attributes $dir -permissions 0700 }
+            }
+        }
         catch {
-            if {![file isdirectory $dir]} { file mkdir $dir; file attributes $dir -permissions 0700 }
-            write_private_atomic [log_cursor_path] "[clock seconds]\n"
+            write_private_atomic [log_cursor_path $cursor_file] "[clock seconds]\n"
         }
     }
 
@@ -1214,7 +1226,7 @@ namespace eval Un {
 
     # Library + CLI: stream /logs/{source}/stream (SSE), reconnecting on drops
     # (2 s backoff doubling to 30 s, since=<gap>s). Returns 0 on stop, 1 on error.
-    proc logs_stream {{source "all"} {grep ""} {level ""} {public_key ""} {secret_key ""} {callback ::Un::print_log_row}} {
+    proc logs_stream {{source "all"} {grep ""} {level ""} {public_key ""} {secret_key ""} {callback ::Un::print_log_row} {cursor_file ""}} {
         variable PORTAL_BASE
         variable stream_buf
         variable stream_last 0
@@ -1265,7 +1277,7 @@ namespace eval Un {
             }
             break
         }
-        write_log_cursor
+        write_log_cursor $cursor_file
         puts stderr "\nStream stopped."
         return 0
     }
@@ -1292,6 +1304,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1322,7 +1335,7 @@ Requires a partner API key with log access enabled."
         }
         set source all; set lines 100; set since ""; set since_explicit 0
         set grep ""; set level ""; set follow 0; set json 0; set help 0
-        set pk ""; set sk ""
+        set pk ""; set sk ""; set cursor_file ""
         set n [llength $args]
         for {set i 1} {$i < $n} {incr i} {
             set a [lindex $args $i]
@@ -1346,6 +1359,8 @@ Requires a partner API key with log access enabled."
             } elseif {($a eq "--level" || $a eq "-l") && $has} { set level $next; incr i
             } elseif {$a eq "--follow" || $a eq "-f"} { set follow 1
             } elseif {$a eq "--json"} { set json 1
+            } elseif {$a eq "--cursor-file" && $has} { set cursor_file $next; incr i
+            } elseif {[string match "--cursor-file=*" $a]} { set cursor_file [string range $a 14 end]
             } elseif {$a eq "-h" || $a eq "--help"} { set help 1
             }
         }
@@ -1358,10 +1373,10 @@ Requires a partner API key with log access enabled."
             return 1
         }
         if {!$since_explicit} {
-            set since [read_log_cursor]
+            set since [read_log_cursor $cursor_file]
             if {$since eq ""} { set since 5m }
         }
-        if {$follow} { return [logs_stream $source $grep $level $pk $sk] }
+        if {$follow} { return [logs_stream $source $grep $level $pk $sk ::Un::print_log_row $cursor_file] }
 
         if {[catch {logs_fetch_raw $source $lines $since $grep $level $pk $sk} r]} {
             puts stderr "Error: Network error fetching logs: $r"
@@ -1374,7 +1389,7 @@ Requires a partner API key with log access enabled."
             puts stderr "Error: HTTP $ncode[expr {$err ne "" ? " — $err" : ""}]"
             return 1
         }
-        write_log_cursor
+        write_log_cursor $cursor_file
         if {$json} { puts $body; return 0 }
         if {[catch {::json::json2dict $body} data] || ![dict exists $data lines]} {
             puts stderr "Error: Invalid response format"

@@ -3095,11 +3095,26 @@ function logs_query(base::String, params)::String
     return isempty(parts) ? base : base * "?" * join(parts, "&")
 end
 
-logs_cursor_path() = joinpath(homedir(), ".unsandbox", "paas_log_cursor")
+# Cursor path: a non-empty custom cursor_file (--cursor-file) is used as-is,
+# relative to CWD, and never consults HOME; nothing/"" falls back to
+# ~/.unsandbox/paas_log_cursor, or nothing when HOME is unset or empty.
+function logs_cursor_path(cursor_file=nothing)
+    if cursor_file !== nothing && !isempty(cursor_file)
+        return String(cursor_file)
+    end
+    home = get(ENV, "HOME", "")
+    isempty(home) && return nothing
+    return joinpath(home, ".unsandbox", "paas_log_cursor")
+end
 
-function read_log_cursor()
+function read_log_cursor(cursor_file=nothing)
     try
-        ts = parse(Int64, strip(read(logs_cursor_path(), String)))
+        p = logs_cursor_path(cursor_file)
+        p === nothing && return nothing
+        # Refuse symlinks: never read through a link planted at our cursor path
+        islink(p) && return nothing
+        isfile(p) || return nothing
+        ts = parse(Int64, strip(read(p, String)))
         ts > 0 || return nothing
         return "$(max(5, Int64(floor(time())) - ts))s"
     catch
@@ -3107,11 +3122,17 @@ function read_log_cursor()
     end
 end
 
-function write_log_cursor()
+# Only our default ~/.unsandbox is created (0700); a custom cursor_file never
+# creates or chmods its parent directory.
+function write_log_cursor(cursor_file=nothing)
     try
-        d = joinpath(homedir(), ".unsandbox")
-        isdir(d) || mkpath(d; mode=0o700)
-        write_private_atomic(logs_cursor_path(), "$(Int64(floor(time())))\n")
+        p = logs_cursor_path(cursor_file)
+        p === nothing && return
+        if cursor_file === nothing || isempty(cursor_file)
+            d = dirname(p)
+            isdir(d) || mkpath(d; mode=0o700)
+        end
+        write_private_atomic(p, "$(Int64(floor(time())))\n")
     catch
     end
 end
@@ -3145,11 +3166,12 @@ function logs_error_text(body::String)
 end
 
 """
-    paas_logs_fetch(public_key, secret_key, source, lines, since, grep, level, json_output) -> Int
+    paas_logs_fetch(public_key, secret_key, source, lines, since, grep, level, json_output; cursor_file=nothing) -> Int
 
 Batch fetch from the portal; prints lines (or raw JSON). Returns an exit code.
 """
-function paas_logs_fetch(public_key::String, secret_key, source::String, lines::Int, since, grep, level, json_output::Bool)
+function paas_logs_fetch(public_key::String, secret_key, source::String, lines::Int, since, grep, level, json_output::Bool;
+                         cursor_file=nothing)
     path = "/logs/$source"
     url = logs_query(PORTAL_BASE * path, [("lines", string(lines)), ("since", since), ("grep", grep), ("level", level)])
     local resp
@@ -3169,7 +3191,7 @@ function paas_logs_fetch(public_key::String, secret_key, source::String, lines::
         println(stderr, "Error: HTTP $(resp.status)$(logs_error_text(body))")
         return 1
     end
-    write_log_cursor()
+    write_log_cursor(cursor_file)
     if json_output
         println(body)
         return 0
@@ -3192,11 +3214,11 @@ function paas_logs_fetch(public_key::String, secret_key, source::String, lines::
 end
 
 """
-    paas_logs_stream(public_key, secret_key, source, grep, level) -> Int
+    paas_logs_stream(public_key, secret_key, source, grep, level; cursor_file=nothing) -> Int
 
 Follow via SSE; reconnects with backoff (2 s doubling to 30 s), re-signing each time.
 """
-function paas_logs_stream(public_key::String, secret_key, source::String, grep, level)
+function paas_logs_stream(public_key::String, secret_key, source::String, grep, level; cursor_file=nothing)
     path = "/logs/$source/stream"
     println(stderr, "Streaming $source logs... (Ctrl+C to stop)")
     delay = 2
@@ -3236,7 +3258,11 @@ function paas_logs_stream(public_key::String, secret_key, source::String, grep, 
                 end
             end
         catch e
-            e isa InterruptException && return 0
+            if e isa InterruptException
+                write_log_cursor(cursor_file)
+                println(stderr, "\nStream stopped.")
+                return 0
+            end
         end
         if is_credit_or_rate_response(code, err_body)
             print_api_error(api_error_from_response(code, err_body, retry_after_hdr))
@@ -3275,6 +3301,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   --account N        Account index in ~/.unsandbox/accounts.csv
@@ -3293,6 +3320,7 @@ function cmd_paas(argv)::Int
     end
     source = "all"; lines = 100; since = nothing; grep = nothing; level = nothing
     follow = false; json_output = false; pk = nothing; sk = nothing; account = -1
+    cursor_file = nothing
     i = 2
     while i <= length(argv)
         opt = argv[i]
@@ -3305,6 +3333,8 @@ function cmd_paas(argv)::Int
         elseif opt == "--portal"; source = "portal"
         elseif opt in ("--follow", "-f"); follow = true
         elseif opt == "--json"; json_output = true
+        elseif startswith(opt, "--cursor-file=")
+            cursor_file = opt[length("--cursor-file=") + 1:end]
         elseif val === nothing
         elseif opt == "--pool"; source = "pool/$val"; i += 1
         elseif opt == "--source"; source = val; i += 1
@@ -3316,14 +3346,17 @@ function cmd_paas(argv)::Int
         elseif opt == "-p"; pk = val; i += 1
         elseif opt == "-k"; sk = val; i += 1
         elseif opt == "--account"; account = something(tryparse(Int, val), -1); i += 1
+        elseif opt == "--cursor-file"; cursor_file = val; i += 1
         end
         i += 1
     end
+    (cursor_file !== nothing && isempty(cursor_file)) && (cursor_file = nothing)
     (public_key, secret_key) = (pk !== nothing && sk !== nothing) ? (pk, sk) : get_credentials(account_index=account)
     if follow
-        return paas_logs_stream(public_key, secret_key, source, grep, level)
+        return paas_logs_stream(public_key, secret_key, source, grep, level; cursor_file=cursor_file)
     end
-    return paas_logs_fetch(public_key, secret_key, source, lines, something(since, read_log_cursor(), "5m"), grep, level, json_output)
+    return paas_logs_fetch(public_key, secret_key, source, lines, something(since, read_log_cursor(cursor_file), "5m"), grep, level, json_output;
+                           cursor_file=cursor_file)
 end
 
 """

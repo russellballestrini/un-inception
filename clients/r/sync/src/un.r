@@ -1662,14 +1662,21 @@ logs_stream <- function(source = "all", grep = NULL, level = NULL, callback = NU
     }
 }
 
-paas_cursor_path <- function() {
+# Cursor path: a non-empty custom cursor_file (--cursor-file) is used as-is,
+# relative to CWD, and never consults HOME; NULL/"" falls back to our default.
+paas_cursor_custom <- function(cursor_file) {
+    is.character(cursor_file) && length(cursor_file) == 1 && !is.na(cursor_file) && nzchar(cursor_file)
+}
+
+paas_cursor_path <- function(cursor_file = NULL) {
+    if (paas_cursor_custom(cursor_file)) return(cursor_file)
     home_dir <- unsandbox_home_dir()
     if (is.null(home_dir)) return(NULL)
     file.path(home_dir, "paas_log_cursor")
 }
 
-paas_read_cursor <- function() {
-    p <- paas_cursor_path()
+paas_read_cursor <- function(cursor_file = NULL) {
+    p <- paas_cursor_path(cursor_file)
     if (is.null(p) || is_symlink(p) || !file.exists(p)) return(NULL)
     ts <- suppressWarnings(as.numeric(trimws(readLines(p, n = 1, warn = FALSE))))
     if (length(ts) == 0 || is.na(ts) || ts <= 0) return(NULL)
@@ -1719,11 +1726,16 @@ write_private_atomic <- function(path, content, mode = "0600") {
     isTRUE(ok)
 }
 
-paas_write_cursor <- function() {
-    p <- paas_cursor_path()
+# Only our default ~/.unsandbox is created & tightened to 0700; a custom
+# cursor_file never creates or chmods its parent directory.
+paas_write_cursor <- function(cursor_file = NULL) {
+    p <- paas_cursor_path(cursor_file)
     if (is.null(p)) return(invisible(NULL))
-    d <- dirname(p)
-    if (!dir.exists(d)) { dir.create(d, recursive = TRUE, showWarnings = FALSE); Sys.chmod(d, "0700") }
+    if (!paas_cursor_custom(cursor_file)) {
+        d <- dirname(p)
+        if (!dir.exists(d)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+        if (!is_symlink(d)) Sys.chmod(d, "0700", use_umask = FALSE)
+    }
     tryCatch(write_private_atomic(p, paste0(as.integer(Sys.time()), "\n")), error = function(e) NULL)
 }
 
@@ -1753,6 +1765,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1784,6 +1797,8 @@ cmd_paas_logs <- function(args, account_index = -1) {
         else if (a %in% c("--level", "-l") && !is.null(v)) { o$level <- v; used <- TRUE }
         else if (a %in% c("--follow", "-f")) o$follow <- TRUE
         else if (a == "--json") o$json <- TRUE
+        else if (a == "--cursor-file" && !is.null(v)) { o$cursor_file <- v; used <- TRUE }
+        else if (startsWith(a, "--cursor-file=")) o$cursor_file <- substring(a, nchar("--cursor-file=") + 1)
         else if (a %in% c("-h", "--help")) o$help <- TRUE
         i <- i + (if (used) 2 else 1)
     }
@@ -1794,12 +1809,18 @@ cmd_paas_logs <- function(args, account_index = -1) {
         error = function(e) { cat("Error: API credentials required.\n", file = stderr()); quit(status = 1) })
     if (o$follow) {
         cat(sprintf("Streaming %s logs... (Ctrl+C to stop)\n", o$source), file = stderr())
-        st <- logs_stream(o$source, o$grep, o$level, paas_print_tagged, creds$public_key, creds$secret_key)
+        st <- tryCatch(
+            logs_stream(o$source, o$grep, o$level, paas_print_tagged, creds$public_key, creds$secret_key),
+            interrupt = function(e) {
+                paas_write_cursor(o$cursor_file)
+                cat("\nStream stopped.\n", file = stderr())
+                quit(status = 0)
+            })
         if (st %in% c(401L, 403L)) cat(sprintf("Error: HTTP %d (auth failed)\n", st), file = stderr())
         else cat(sprintf("Error: HTTP %d\n", st), file = stderr())
         quit(status = 1)
     }
-    since <- if (!is.null(o$since)) o$since else { cur <- paas_read_cursor(); if (is.null(cur)) "5m" else cur }
+    since <- if (!is.null(o$since)) o$since else { cur <- paas_read_cursor(o$cursor_file); if (is.null(cur)) "5m" else cur }
     r <- portal_logs_get(o$source, o$lines, since, o$grep, o$level, creds$public_key, creds$secret_key)
     if (r$status == 0) { cat(sprintf("Error: Network error fetching logs: %s\n", r$body), file = stderr()); quit(status = 1) }
     if (r$status != 200) {
@@ -1808,7 +1829,7 @@ cmd_paas_logs <- function(args, account_index = -1) {
         cat(sprintf("Error: HTTP %d%s\n", r$status, msg), file = stderr())
         quit(status = 1)
     }
-    paas_write_cursor()
+    paas_write_cursor(o$cursor_file)
     if (o$json) { cat(r$body, "\n", sep = ""); quit(status = 0) }
     obj <- tryCatch(fromJSON(r$body, simplifyVector = FALSE), error = function(e) NULL)
     if (!is.list(obj) || is.null(obj$lines)) { cat("Error: Invalid response format\n", file = stderr()); quit(status = 1) }

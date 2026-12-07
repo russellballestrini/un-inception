@@ -1030,7 +1030,7 @@ sub logs_stream {
         }
         last;
     }
-    write_log_cursor();
+    write_log_cursor($opts{cursor_file});
     print STDERR "\nStream stopped.\n" unless $opts{quiet};
     return 0;
 }
@@ -1043,13 +1043,18 @@ sub print_log_row {
     STDOUT->flush;
 }
 
+# Cursor path: a non-empty custom $cursor_file (--cursor-file) is used as-is,
+# relative to CWD, and never consults HOME; undef/"" falls back to our default.
 sub log_cursor_path {
+    my ($cursor_file) = @_;
+    return $cursor_file if defined $cursor_file && length $cursor_file;
     my $dir = unsandbox_home_dir();
     return defined $dir ? "$dir/paas_log_cursor" : undef;
 }
 
 sub read_log_cursor {
-    my $path = log_cursor_path();
+    my ($cursor_file) = @_;
+    my $path = log_cursor_path($cursor_file);
     return undef unless defined $path;
     # lstat + O_RDONLY|O_NOFOLLOW + dev/ino recheck: never follow a symlink
     # planted at our cursor path
@@ -1059,11 +1064,19 @@ sub read_log_cursor {
     return "${ago}s";
 }
 
+# Only our default ~/.unsandbox is created & tightened to 0700; a custom
+# $cursor_file never creates or chmods its parent directory.
 sub write_log_cursor {
-    my $dir = unsandbox_home_dir();
-    return unless defined $dir;
-    mkdir $dir, 0700 unless -d $dir;
-    write_private_atomic(log_cursor_path(), int(time) . "\n");
+    my ($cursor_file) = @_;
+    unless (defined $cursor_file && length $cursor_file) {
+        my $dir = unsandbox_home_dir();
+        return unless defined $dir;
+        mkdir $dir, 0700 unless -d $dir;
+        chmod 0700, $dir unless -l $dir;
+    }
+    my $path = log_cursor_path($cursor_file);
+    return unless defined $path;
+    eval { write_private_atomic($path, int(time) . "\n") };
 }
 
 # Unpredictable hex suffix for private temp files (/dev/urandom, rand fallback)
@@ -2062,6 +2075,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -2112,9 +2126,12 @@ sub cmd_paas {
         elsif (($a eq '--level' || $a eq '-l') && $has) { $o{level} = $args[++$i] }
         elsif ($a eq '--follow' || $a eq '-f') { $follow = 1 }
         elsif ($a eq '--json') { $json = 1 }
+        elsif ($a eq '--cursor-file' && $has) { $o{cursor_file} = $args[++$i] }
+        elsif ($a =~ /^--cursor-file=(.*)$/s) { $o{cursor_file} = $1 }
         elsif ($a eq '-h' || $a eq '--help') { $help = 1 }
     }
     if ($help) { paas_logs_help(); return 0 }
+    delete $o{cursor_file} if defined $o{cursor_file} && !length $o{cursor_file};
 
     my %cred = map { exists $o{$_} ? ($_ => $o{$_}) : () } qw(public_key secret_key);
     my ($pk) = Un::get_credentials(%cred);
@@ -2125,7 +2142,7 @@ sub cmd_paas {
         print STDERR "  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n";
         return 1;
     }
-    $o{since} = Un::read_log_cursor() // '5m' unless $since_explicit;
+    $o{since} = Un::read_log_cursor($o{cursor_file}) // '5m' unless $since_explicit;
 
     binmode(STDOUT, ':encoding(UTF-8)');
     return Un::logs_stream(%o) if $follow;
@@ -2141,7 +2158,7 @@ sub cmd_paas {
         print STDERR "Error: HTTP " . $res->code . (defined $err && $err ne '' ? " — $err" : '') . "\n";
         return 1;
     }
-    Un::write_log_cursor();
+    Un::write_log_cursor($o{cursor_file});
     if ($json) { print $res->decoded_content(charset => "UTF-8"), "\n"; return 0 }
     my $data = eval { decode_json($res->content) };
     unless (ref $data eq 'HASH' && ref $data->{lines} eq 'ARRAY') {

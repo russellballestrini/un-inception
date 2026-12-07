@@ -1077,14 +1077,22 @@ _http_status() {
     printf '%s' "${code:-000}"
 }
 
+# Cursor path: a non-empty custom PATH (--cursor-file) is used as-is, relative
+# to CWD, and never consults HOME; empty falls back to ~/.unsandbox.
 _log_cursor_path() {
+    if [ -n "${1:-}" ]; then
+        printf '%s' "$1"
+        return 0
+    fi
     [ -n "${HOME:-}" ] || return 1
     printf '%s/.unsandbox/paas_log_cursor' "$HOME"
 }
 
 _read_log_cursor() {
     local ts ago cursor
-    cursor=$(_log_cursor_path) || return 1
+    cursor=$(_log_cursor_path "${1:-}") || return 1
+    # Refuse symlinks: never read through a link planted at our cursor path
+    [ -f "$cursor" ] && [ ! -L "$cursor" ] || return 1
     ts=$(head -n1 "$cursor" 2>/dev/null) || return 1
     [[ "$ts" =~ ^[0-9]+$ ]] && [ "$ts" -gt 0 ] || return 1
     ago=$(( $(date +%s) - ts )); [ "$ago" -lt 5 ] && ago=5
@@ -1110,10 +1118,16 @@ _write_private_atomic() {
     return 1
 }
 
+# Custom --cursor-file never creates or chmods its parent directory; only the
+# default ~/.unsandbox is created & tightened to 0700.
 _write_log_cursor() {
-    [ -n "${HOME:-}" ] || return 0
-    mkdir -p "$HOME/.unsandbox" 2>/dev/null && chmod 700 "$HOME/.unsandbox" 2>/dev/null
-    date +%s | _write_private_atomic "$(_log_cursor_path)" 2>/dev/null || true
+    local custom="${1:-}" cursor
+    if [ -z "$custom" ]; then
+        [ -n "${HOME:-}" ] || return 0
+        mkdir -p "$HOME/.unsandbox" 2>/dev/null && chmod 700 "$HOME/.unsandbox" 2>/dev/null
+    fi
+    cursor=$(_log_cursor_path "$custom") || return 0
+    date +%s | _write_private_atomic "$cursor" 2>/dev/null || true
 }
 
 _logs_source_path() {
@@ -1144,14 +1158,19 @@ _logs_row() {
     printf '\033[36m%-12s\033[0m %s\n' "$1" "$2"
 }
 
-# Library + CLI: stream logs (SSE) until Ctrl+C. logs_stream [source] [grep] [level]
+# Cursor file for our INT trap, held in a global so its value is never
+# spliced into trap source (no quote injection).
+_LOGS_STREAM_CURSOR_FILE=""
+
+# Library + CLI: stream logs (SSE) until Ctrl+C. logs_stream [source] [grep] [level] [cursor_file]
 logs_stream() {
     local source="${1:-all}" grep_pattern="${2:-}" level="${3:-}"
+    _LOGS_STREAM_CURSOR_FILE="${4:-}"
     local path base_q="" query tmp code curl_rc delay=2 reconnect=0 last=0 started line payload
     path="$(_logs_source_path "$source")/stream"
     _logs_q base_q grep "$grep_pattern"; _logs_q base_q level "$level"
     tmp=$(umask 077; mktemp -d) || return 1
-    trap 'rm -rf "$tmp"; _write_log_cursor; echo >&2; echo "Stream stopped." >&2; exit 0' INT
+    trap 'rm -rf "$tmp"; _write_log_cursor "$_LOGS_STREAM_CURSOR_FILE"; echo >&2; echo "Stream stopped." >&2; exit 0' INT
     echo "Streaming $source logs... (Ctrl+C to stop)" >&2
     while :; do
         query="$base_q"
@@ -1207,7 +1226,7 @@ logs_stream() {
         break
     done
     rm -rf "$tmp"; trap - INT
-    _write_log_cursor
+    _write_log_cursor "$_LOGS_STREAM_CURSOR_FILE"
     echo "" >&2; echo "Stream stopped." >&2
     return 0
 }
@@ -1232,6 +1251,7 @@ Options:
   --level LVL, -l    Min log level: debug, info, notice, warning, err, crit
   --follow, -f       Follow logs in real-time (Ctrl+C to stop)
   --json             Output raw JSON response
+  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)
   -p KEY             Public key
   -k KEY             Secret key
   -h                 Show this help
@@ -1280,7 +1300,7 @@ cmd_paas() {
 }
 
 cmd_paas_logs() {
-    local source="all" lines=100 since="" since_explicit=0 grep_pattern="" level="" follow=0 json=0 help=0
+    local source="all" lines=100 since="" since_explicit=0 grep_pattern="" level="" follow=0 json=0 help=0 cursor_file=""
     while [ $# -gt 0 ]; do
         case "$1" in
             -p) [ $# -ge 2 ] && { PUBLIC_KEY="$2"; shift; } ;;
@@ -1297,6 +1317,8 @@ cmd_paas_logs() {
             --level|-l) [ $# -ge 2 ] && { level="$2"; shift; } ;;
             --follow|-f) follow=1 ;;
             --json) json=1 ;;
+            --cursor-file) [ $# -ge 2 ] && { cursor_file="$2"; shift; } ;;
+            --cursor-file=*) cursor_file="${1#--cursor-file=}" ;;
             -h|--help) help=1 ;;
         esac
         shift
@@ -1313,11 +1335,11 @@ cmd_paas_logs() {
         return 1
     fi
     if [ "$since_explicit" -eq 0 ]; then
-        since=$(_read_log_cursor) || since="5m"
+        since=$(_read_log_cursor "$cursor_file") || since="5m"
     fi
 
     if [ "$follow" -eq 1 ]; then
-        logs_stream "$source" "$grep_pattern" "$level"
+        logs_stream "$source" "$grep_pattern" "$level" "$cursor_file"
         return
     fi
 
@@ -1340,7 +1362,7 @@ cmd_paas_logs() {
         echo "Error: HTTP $code${err:+ — $err}" >&2
         rm -rf "$tmp"; return 1
     fi
-    _write_log_cursor
+    _write_log_cursor "$cursor_file"
     if [ "$json" -eq 1 ]; then
         cat "$tmp/body"; echo
         rm -rf "$tmp"; return 0
