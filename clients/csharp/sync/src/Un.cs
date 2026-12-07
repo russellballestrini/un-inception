@@ -427,9 +427,11 @@ class Un
             if (!string.IsNullOrEmpty(acctEnv) && int.TryParse(acctEnv, out int parsedIdx))
                 index = parsedIdx;
         }
-        string home = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-        foreach (string path in new[] { Path.Combine(home, ".unsandbox", "accounts.csv"), "accounts.csv" })
+        string home = GetHomeDir();
+        var paths = new List<string>();
+        if (home != null) paths.Add(Path.Combine(home, ".unsandbox", "accounts.csv"));
+        paths.Add("accounts.csv");
+        foreach (string path in paths)
         {
             var (pk, sk) = LoadAccountsCSV(path, index);
             if (!string.IsNullOrEmpty(pk) && !string.IsNullOrEmpty(sk))
@@ -617,8 +619,12 @@ class Un
             Console.Error.WriteLine($"{RED}Error: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY not set{RESET}");
             Environment.Exit(1);
         }
-        string home = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
+        string home = GetHomeDir();
+        if (home == null)
+        {
+            Console.Error.WriteLine($"{RED}Error: HOME is not set; cannot store our rotation challenge{RESET}");
+            Environment.Exit(2);
+        }
         string unsandboxDir = Path.Combine(home, ".unsandbox");
         string hex;
         using (var sha = SHA256.Create())
@@ -1292,12 +1298,14 @@ class Un
         // Tier 2: --account N → accounts.csv row N (bypasses env vars)
         if (accountIndex >= 0)
         {
-            string home = Environment.GetEnvironmentVariable("HOME")
-                ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-            string homeCsv = Path.Combine(home, ".unsandbox", "accounts.csv");
-            var (pk1, sk1) = LoadAccountsCSV(homeCsv, accountIndex);
-            if (!string.IsNullOrEmpty(pk1) && !string.IsNullOrEmpty(sk1))
-                return (pk1, sk1);
+            string home = GetHomeDir();
+            if (home != null)
+            {
+                string homeCsv = Path.Combine(home, ".unsandbox", "accounts.csv");
+                var (pk1, sk1) = LoadAccountsCSV(homeCsv, accountIndex);
+                if (!string.IsNullOrEmpty(pk1) && !string.IsNullOrEmpty(sk1))
+                    return (pk1, sk1);
+            }
             var (pk2, sk2) = LoadAccountsCSV("accounts.csv", accountIndex);
             if (!string.IsNullOrEmpty(pk2) && !string.IsNullOrEmpty(sk2))
                 return (pk2, sk2);
@@ -1316,12 +1324,14 @@ class Un
         string acctEnv = Environment.GetEnvironmentVariable("UNSANDBOX_ACCOUNT");
         if (!string.IsNullOrEmpty(acctEnv) && int.TryParse(acctEnv, out int parsedIdx))
             defaultIdx = parsedIdx;
-        string home2 = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-        string homeCsv2 = Path.Combine(home2, ".unsandbox", "accounts.csv");
-        var (pk3, sk3) = LoadAccountsCSV(homeCsv2, defaultIdx);
-        if (!string.IsNullOrEmpty(pk3) && !string.IsNullOrEmpty(sk3))
-            return (pk3, sk3);
+        string home2 = GetHomeDir();
+        if (home2 != null)
+        {
+            string homeCsv2 = Path.Combine(home2, ".unsandbox", "accounts.csv");
+            var (pk3, sk3) = LoadAccountsCSV(homeCsv2, defaultIdx);
+            if (!string.IsNullOrEmpty(pk3) && !string.IsNullOrEmpty(sk3))
+                return (pk3, sk3);
+        }
 
         // Tier 5: ./accounts.csv row 0
         var (pk4, sk4) = LoadAccountsCSV("accounts.csv", defaultIdx);
@@ -2159,18 +2169,26 @@ class Un
         return result;
     }
 
+    // HOME (or USERPROFILE), or null when neither is set or both are empty:
+    // never fall back to CWD or "/.unsandbox".
+    internal static string GetHomeDir()
+    {
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (!string.IsNullOrEmpty(home)) return home;
+        home = Environment.GetEnvironmentVariable("USERPROFILE");
+        return string.IsNullOrEmpty(home) ? null : home;
+    }
+
     static string GetLanguagesCachePath()
     {
-        string home = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE")
-            ?? ".";
-        return Path.Combine(home, ".unsandbox", "languages.json");
+        string home = GetHomeDir();
+        return home == null ? null : Path.Combine(home, ".unsandbox", "languages.json");
     }
 
     static List<string> LoadLanguagesCache()
     {
         string cachePath = GetLanguagesCachePath();
-        if (!File.Exists(cachePath)) return null;
+        if (cachePath == null || !File.Exists(cachePath)) return null;
 
         try
         {
@@ -2193,6 +2211,7 @@ class Un
         try
         {
             string cachePath = GetLanguagesCachePath();
+            if (cachePath == null) return;
             string cacheDir = Path.GetDirectoryName(cachePath);
             if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir);
 
@@ -2412,8 +2431,8 @@ Requires a partner API key with log access enabled.";
     static string PaasCursorPath(string overridePath)
     {
         if (!string.IsNullOrEmpty(overridePath)) return overridePath;
-        string home = Environment.GetEnvironmentVariable("HOME") ?? Environment.GetEnvironmentVariable("USERPROFILE");
-        return string.IsNullOrEmpty(home) ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
+        string home = GetHomeDir();
+        return home == null ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
     }
 
     static string PaasCursorRead(string path)
@@ -2818,16 +2837,14 @@ public static class Unsandbox
 
     private static string GetLanguagesCachePath()
     {
-        string home = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE")
-            ?? ".";
-        return Path.Combine(home, ".unsandbox", "languages.json");
+        string home = Un.GetHomeDir();
+        return home == null ? null : Path.Combine(home, ".unsandbox", "languages.json");
     }
 
     private static List<string> LoadLanguagesCache()
     {
         string cachePath = GetLanguagesCachePath();
-        if (!File.Exists(cachePath)) return null;
+        if (cachePath == null || !File.Exists(cachePath)) return null;
 
         try
         {
@@ -2850,6 +2867,7 @@ public static class Unsandbox
         try
         {
             string cachePath = GetLanguagesCachePath();
+            if (cachePath == null) return;
             string cacheDir = Path.GetDirectoryName(cachePath);
             if (!Directory.Exists(cacheDir)) Directory.CreateDirectory(cacheDir);
 

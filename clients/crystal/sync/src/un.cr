@@ -980,7 +980,12 @@ def cmd_key_rotate(args)
   end
   sk = secret_key.not_nil!
 
-  dir = File.join(ENV["HOME"]? || ".", ".unsandbox")
+  home = ENV["HOME"]?
+  if home.nil? || home.empty?
+    STDERR.puts "Error: HOME is not set; cannot store our rotation challenge"
+    exit 2
+  end
+  dir = File.join(home, ".unsandbox")
   digest = OpenSSL::Digest.new("SHA256")
   digest.update(public_key)
   challenge_file = File.join(dir, "rotate-#{digest.final.hexstring[0, 16]}.challenge")

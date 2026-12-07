@@ -103,6 +103,20 @@ portalBase = unsafePerformIO $ do
 languagesCacheTtl :: Int
 languagesCacheTtl = 3600  -- 1 hour in seconds
 
+-- | $HOME, or Nothing when it is unset or empty. Never falls back to "."
+-- (our CWD) or "" (which would resolve to "/.unsandbox").
+getHomeDir :: IO (Maybe FilePath)
+getHomeDir = do
+  v <- lookupEnv "HOME"
+  return $ case v of
+    Just h | not (null h) -> Just h
+    _ -> Nothing
+
+-- | ~/.unsandbox/accounts.csv row idx; Nothing when HOME is unset/empty.
+loadHomeCredentials :: Maybe FilePath -> Int -> IO (Maybe (String, String))
+loadHomeCredentials Nothing _ = return Nothing
+loadHomeCredentials (Just home) idx = loadCredentialsFromCsv (home ++ "/.unsandbox/accounts.csv") idx
+
 -- Global account index set by --account N flag (Nothing = not set)
 {-# NOINLINE cliAccountIndex #-}
 cliAccountIndex :: IORef (Maybe Int)
@@ -1717,11 +1731,13 @@ handleSudoChallenge response method endpoint body = do
       (publicKey, secretKey) <- getApiKeys
       authHeaders <- buildAuthHeaders publicKey secretKey method endpoint body
 
-      -- Build sudo headers
-      let sudoHeaders = ["-H", "X-Sudo-OTP: " ++ otp] ++
+      -- Sudo headers reach curl through a private (0600) -K config file,
+      -- never its argv where any local user could read them via ps.
+      let sudoHeaders = ["X-Sudo-OTP: " ++ otp] ++
                         case challengeId of
-                          Just cid -> ["-H", "X-Sudo-Challenge: " ++ cid]
+                          Just cid -> ["X-Sudo-Challenge: " ++ cid]
                           Nothing -> []
+          sudoConfig = unlines [ "header = " ++ curlConfigQuote (filter ((>= 0x20) . ord) h) | h <- sudoHeaders ]
 
       let baseArgs = case method of
             "DELETE" -> ["-X", "DELETE", apiBase ++ endpoint]
@@ -1729,7 +1745,15 @@ handleSudoChallenge response method endpoint body = do
             _ -> [apiBase ++ endpoint]
 
       let stdinBody = if method == "POST" then body else ""
-      (exitCode, _, retryStdout, _) <- curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ sudoHeaders)
+      tmpDir <- getTemporaryDirectory
+      (cfgPath, cfgH) <- openTempFile tmpDir "un_hs_sudo.cfg"  -- created 0600
+      (exitCode, _, retryStdout, _) <- (do
+          hPutStr cfgH sudoConfig
+          hClose cfgH
+          curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ ["-K", cfgPath]))
+        `finally` (do
+          hClose cfgH `catch` (\(_ :: IOError) -> return ())
+          removeFile cfgPath `catch` (\(_ :: IOError) -> return ()))
 
       if exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
         then return $ SudoSuccess retryStdout
@@ -1853,13 +1877,12 @@ loadCredentialsFromCsv csvPath accountIndex = do
 --   4. ./accounts.csv row 0
 getApiKeys :: IO (String, Maybe String)
 getApiKeys = do
-  home <- maybe "." id <$> lookupEnv "HOME"
-  let homeCsv = home ++ "/.unsandbox/accounts.csv"
+  mHome <- getHomeDir
   -- Priority 1: --account N
   mIdx <- readIORef cliAccountIndex
   case mIdx of
     Just idx -> do
-      creds <- loadCredentialsFromCsv homeCsv idx
+      creds <- loadHomeCredentials mHome idx
       case creds of
         Just (pk, sk) -> return (pk, Just sk)
         Nothing -> do
@@ -1881,7 +1904,7 @@ getApiKeys = do
           -- Priority 3: ~/.unsandbox/accounts.csv (or UNSANDBOX_ACCOUNT index)
           defaultIndexStr <- lookupEnv "UNSANDBOX_ACCOUNT"
           let defaultIndex = maybe 0 (\s -> case reads s of [(n,"")] -> n; _ -> 0) defaultIndexStr
-          creds <- loadCredentialsFromCsv homeCsv defaultIndex
+          creds <- loadHomeCredentials mHome defaultIndex
           case creds of
             Just (pk, sk) -> return (pk, Just sk)
             Nothing -> do
@@ -2069,15 +2092,19 @@ imageCommand opts = do
       putStrLn stdout
 
 -- Languages cache functions
-getLanguagesCachePath :: IO FilePath
-getLanguagesCachePath = do
-  home <- lookupEnv "HOME"
-  let homeDir = maybe "." id home
-  return $ homeDir ++ "/.unsandbox/languages.json"
+-- | Nothing when HOME is unset/empty: we skip caching rather than write to CWD.
+getLanguagesCachePath :: IO (Maybe FilePath)
+getLanguagesCachePath = fmap (++ "/.unsandbox/languages.json") <$> getHomeDir
 
 loadLanguagesCache :: IO (Maybe [String])
 loadLanguagesCache = do
-  cachePath <- getLanguagesCachePath
+  mCachePath <- getLanguagesCachePath
+  case mCachePath of
+    Nothing -> return Nothing
+    Just cachePath -> loadLanguagesCacheFrom cachePath
+
+loadLanguagesCacheFrom :: FilePath -> IO (Maybe [String])
+loadLanguagesCacheFrom cachePath = do
   exists <- doesFileExist cachePath
   if not exists
     then return Nothing
@@ -2104,7 +2131,11 @@ loadLanguagesCache = do
 
 saveLanguagesCache :: [String] -> IO ()
 saveLanguagesCache languages = do
-  cachePath <- getLanguagesCachePath
+  mCachePath <- getLanguagesCachePath
+  maybe (return ()) (saveLanguagesCacheTo languages) mCachePath
+
+saveLanguagesCacheTo :: [String] -> FilePath -> IO ()
+saveLanguagesCacheTo languages cachePath = do
   let cacheDir = takeDirectory cachePath
   -- Create directory if needed
   createDirectoryIfMissing True cacheDir
@@ -2304,7 +2335,10 @@ validateKey _ = do
 buyCreditKey :: String -> IO ()
 buyCreditKey _ = do
   (publicKey, _) <- getApiKeys
-  let buyCreditUrl = portalBase ++ "/buy-credit?key=" ++ publicKey
+  let buyCreditUrl = portalBase ++ "/buy-credit?key=" ++ percentEncode publicKey
+  unless (isSafeBrowserUrl buyCreditUrl) $ do
+    hPutStrLn stderr $ "Error: refusing to open unsafe portal URL: " ++ show buyCreditUrl
+    exitWith (ExitFailure 2)
   putStrLn "Opening buy credit page in browser..."
   putStrLn $ "If browser doesn't open, visit: " ++ buyCreditUrl
   -- No shell: our url (it carries a public key) travels as one argv entry.
@@ -2319,6 +2353,37 @@ buyCreditKey _ = do
     _ <- tryOpen "sensible-browser"
     return ()
 
+-- | RFC 3986 percent-encoding of UTF-8 bytes; keeps only unreserved chars.
+percentEncode :: String -> String
+percentEncode = concatMap enc . BS.unpack . utf8Bytes
+  where
+    enc b
+      | isUnreserved c = [c]
+      | otherwise = '%' : hex2 (fromIntegral b)
+      where c = chr (fromIntegral b)
+    isUnreserved c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                     || (c >= '0' && c <= '9') || c `elem` "-._~"
+    hex2 :: Int -> String
+    hex2 n = [hexDigit (n `div` 16), hexDigit (n `mod` 16)]
+    hexDigit d = "0123456789ABCDEF" !! d
+
+-- | Strict browser URL check: http(s) scheme, a non-empty host that does not
+-- start with '-' (never an opener option), and no control chars, whitespace
+-- or non-ASCII anywhere.
+isSafeBrowserUrl :: String -> Bool
+isSafeBrowserUrl url = all okChar url && case schemeRest of
+    Just rest ->
+      let host = takeWhile (`notElem` "/?#") rest
+      in not (null host) && head host /= '-'
+    Nothing -> False
+  where
+    okChar c = ord c > 0x20 && ord c < 0x7f
+    lower = map toLower url
+    schemeRest
+      | "https://" `isPrefixOf` lower = Just (drop 8 url)
+      | "http://" `isPrefixOf` lower = Just (drop 7 url)
+      | otherwise = Nothing
+
 -- ============================================================================
 -- un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)
 -- ============================================================================
@@ -2327,8 +2392,7 @@ buyCreditKey _ = do
 -- Mirrors getApiKeys' priority order.
 credentialsCsvPath :: IO (Maybe FilePath)
 credentialsCsvPath = do
-  home <- maybe "." id <$> lookupEnv "HOME"
-  let homeCsv = home ++ "/.unsandbox/accounts.csv"
+  mHome <- getHomeDir
   mIdx <- readIORef cliAccountIndex
   publicKey <- lookupEnv "UNSANDBOX_PUBLIC_KEY"
   secretKey <- lookupEnv "UNSANDBOX_SECRET_KEY"
@@ -2336,10 +2400,10 @@ credentialsCsvPath = do
   defaultIndexStr <- lookupEnv "UNSANDBOX_ACCOUNT"
   let defaultIndex = maybe 0 (\s -> case reads s of [(n,"")] -> n; _ -> 0) defaultIndexStr
       fromCsv idx = do
-        c1 <- loadCredentialsFromCsv homeCsv idx
-        case c1 of
-          Just _ -> return (Just homeCsv)
-          Nothing -> do
+        c1 <- loadHomeCredentials mHome idx
+        case (c1, mHome) of
+          (Just _, Just home) -> return (Just (home ++ "/.unsandbox/accounts.csv"))
+          _ -> do
             c2 <- loadCredentialsFromCsv "accounts.csv" idx
             return $ maybe Nothing (const (Just "accounts.csv")) c2
   case (mIdx, publicKey, secretKey, apiKey) of
@@ -2431,7 +2495,12 @@ rotateKeyCommand mOtp = do
     Nothing -> do
       hPutStrLn stderr "Error: rotation needs UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY"
       exitWith (ExitFailure 3)
-  home <- maybe "." id <$> lookupEnv "HOME"
+  mHome <- getHomeDir
+  home <- case mHome of
+    Just h -> return h
+    Nothing -> do
+      hPutStrLn stderr "Error: HOME is not set; cannot store our rotation challenge in ~/.unsandbox"
+      exitWith (ExitFailure 2)
   let unsandboxDir = home ++ "/.unsandbox"
       digest = show (hashWith SHA256 (BSC.pack publicKey))
       challengeFile = unsandboxDir ++ "/rotate-" ++ take 16 digest ++ ".challenge"
@@ -2598,14 +2667,14 @@ parsePaasLogs (a:rest) o
   | otherwise = parsePaasLogs rest o
 
 -- | Shared with every other SDK: ~/.unsandbox/paas_log_cursor
-defaultLogCursorPath :: IO FilePath
-defaultLogCursorPath = do
-  home <- maybe "." id <$> lookupEnv "HOME"
-  return (home ++ "/.unsandbox/paas_log_cursor")
+-- Nothing when HOME is unset/empty: we skip our cursor rather than write to CWD.
+defaultLogCursorPath :: IO (Maybe FilePath)
+defaultLogCursorPath = fmap (++ "/.unsandbox/paas_log_cursor") <$> getHomeDir
 
 -- | "<seconds>s" since our last successful fetch (at least 5s), or Nothing
-readLogCursor :: FilePath -> IO (Maybe String)
-readLogCursor path = do
+readLogCursor :: Maybe FilePath -> IO (Maybe String)
+readLogCursor Nothing = return Nothing
+readLogCursor (Just path) = do
   r <- try (BSC.unpack <$> BS.readFile path) :: IO (Either IOError String)
   now <- getPOSIXTime
   let nowS = floor now :: Integer
@@ -2616,13 +2685,14 @@ readLogCursor path = do
     Left _ -> Nothing
 
 -- | Best effort: unix seconds + "\n", 0600, atomic, never through a symlink
-writeLogCursor :: FilePath -> IO ()
-writeLogCursor path = do
+writeLogCursor :: Maybe FilePath -> IO ()
+writeLogCursor Nothing = return ()
+writeLogCursor (Just path) = do
   _ <- try (do
       let dir = takeDirectory path
       createDirectoryIfMissing True dir
       defPath <- defaultLogCursorPath
-      when (dir == takeDirectory defPath) $ System.Posix.Files.setFileMode dir 0o700
+      when (fmap takeDirectory defPath == Just dir) $ System.Posix.Files.setFileMode dir 0o700
       now <- getPOSIXTime
       writePrivateFile path (show (floor now :: Integer) ++ "\n")) :: IO (Either SomeException ())
   return ()
@@ -2698,7 +2768,7 @@ paasLogsCommand args = do
   (publicKey, mSecret) <- case (plPublicKey o, plSecretKey o) of
     (Just pk, Just sk) -> return (pk, Just sk)
     _ -> getApiKeys
-  cursor <- maybe defaultLogCursorPath return (plCursor o)
+  cursor <- maybe defaultLogCursorPath (return . Just) (plCursor o)
   if plFollow o
     then paasLogsFollow publicKey mSecret cursor (plSource o) path (plGrep o) (plLevel o)
     else do
@@ -2774,7 +2844,7 @@ sseReadLoop h status body recv lid = do
 -- with backoff (2s doubling to 30s, reset after a connection that lived >
 -- 30s). Fresh HMAC per connection. Never an overall max-time: curl
 -- -y 120 -Y 1 aborts a stream idle for 120s instead.
-paasLogsFollow :: String -> Maybe String -> FilePath -> String -> String -> Maybe String -> Maybe String -> IO ()
+paasLogsFollow :: String -> Maybe String -> Maybe FilePath -> String -> String -> Maybe String -> Maybe String -> IO ()
 paasLogsFollow publicKey mSecret cursor source path grep level = do
   hPutStrLn stderr $ "Streaming " ++ source ++ " logs... (Ctrl+C to stop)"
   enc <- mkTextEncoding "UTF-8//TRANSLIT"

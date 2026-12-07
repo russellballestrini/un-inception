@@ -318,9 +318,11 @@ string? CredentialsCsvPath(Args args)
         if (!string.IsNullOrEmpty(acctEnv) && int.TryParse(acctEnv, out var parsedIdx))
             index = parsedIdx;
     }
-    var home = Environment.GetEnvironmentVariable("HOME")
-        ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-    foreach (var path in new[] { Path.Combine(home, ".unsandbox", "accounts.csv"), "accounts.csv" })
+    var home = GetHomeDir();
+    var paths = new List<string>();
+    if (home != null) paths.Add(Path.Combine(home, ".unsandbox", "accounts.csv"));
+    paths.Add("accounts.csv");
+    foreach (var path in paths)
     {
         var (pk, sk) = LoadAccountsCSV(path, index);
         if (!string.IsNullOrEmpty(pk) && !string.IsNullOrEmpty(sk)) return path;
@@ -464,8 +466,13 @@ void CmdKeyRotate(Args args)
         Console.Error.WriteLine($"{RED}Error: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY not set{RESET}");
         Environment.Exit(1);
     }
-    var home = Environment.GetEnvironmentVariable("HOME")
-        ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
+    var home = GetHomeDir();
+    if (home == null)
+    {
+        Console.Error.WriteLine($"{RED}Error: HOME is not set; cannot store our rotation challenge{RESET}");
+        Environment.Exit(2);
+        return;
+    }
     var unsandboxDir = Path.Combine(home, ".unsandbox");
     var hex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(publicKey))).ToLowerInvariant();
     var challengeFile = Path.Combine(unsandboxDir, $"rotate-{hex[..16]}.challenge");
@@ -1242,11 +1249,12 @@ bool ServiceEnvSet(string serviceId, string envContent, string publicKey, string
     // Tier 2: --account N → accounts.csv row N (bypasses env vars)
     if (accountIndex >= 0)
     {
-        var home = Environment.GetEnvironmentVariable("HOME")
-            ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-        var homeCsv = Path.Combine(home, ".unsandbox", "accounts.csv");
-        var (pk1, sk1) = LoadAccountsCSV(homeCsv, accountIndex);
-        if (!string.IsNullOrEmpty(pk1) && !string.IsNullOrEmpty(sk1)) return (pk1, sk1);
+        var home = GetHomeDir();
+        if (home != null)
+        {
+            var (pk1, sk1) = LoadAccountsCSV(Path.Combine(home, ".unsandbox", "accounts.csv"), accountIndex);
+            if (!string.IsNullOrEmpty(pk1) && !string.IsNullOrEmpty(sk1)) return (pk1, sk1);
+        }
         var (pk2, sk2) = LoadAccountsCSV("accounts.csv", accountIndex);
         if (!string.IsNullOrEmpty(pk2) && !string.IsNullOrEmpty(sk2)) return (pk2, sk2);
         Console.Error.WriteLine($"{RED}Error: No account at index {accountIndex} in accounts.csv{RESET}");
@@ -1264,10 +1272,12 @@ bool ServiceEnvSet(string serviceId, string envContent, string publicKey, string
     var acctEnv = Environment.GetEnvironmentVariable("UNSANDBOX_ACCOUNT");
     if (!string.IsNullOrEmpty(acctEnv) && int.TryParse(acctEnv, out var parsedIdx))
         defaultIdx = parsedIdx;
-    var home2 = Environment.GetEnvironmentVariable("HOME")
-        ?? Environment.GetEnvironmentVariable("USERPROFILE") ?? ".";
-    var (pk3, sk3) = LoadAccountsCSV(Path.Combine(home2, ".unsandbox", "accounts.csv"), defaultIdx);
-    if (!string.IsNullOrEmpty(pk3) && !string.IsNullOrEmpty(sk3)) return (pk3, sk3);
+    var home2 = GetHomeDir();
+    if (home2 != null)
+    {
+        var (pk3, sk3) = LoadAccountsCSV(Path.Combine(home2, ".unsandbox", "accounts.csv"), defaultIdx);
+        if (!string.IsNullOrEmpty(pk3) && !string.IsNullOrEmpty(sk3)) return (pk3, sk3);
+    }
 
     // Tier 5: ./accounts.csv row 0
     var (pk4, sk4) = LoadAccountsCSV("accounts.csv", defaultIdx);
@@ -1511,10 +1521,20 @@ int CmdPaas(string[] rest)
 
 void PaasTagged(string src, string line) => Console.WriteLine($"\x1B[36m{src,-12}\x1B[0m {line}");
 
-string? PaasCursorPath()
+// HOME (or USERPROFILE), or null when neither is set or both are empty:
+// never fall back to CWD or "/.unsandbox".
+static string? GetHomeDir()
 {
     var home = Environment.GetEnvironmentVariable("HOME");
-    return string.IsNullOrEmpty(home) ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
+    if (!string.IsNullOrEmpty(home)) return home;
+    home = Environment.GetEnvironmentVariable("USERPROFILE");
+    return string.IsNullOrEmpty(home) ? null : home;
+}
+
+string? PaasCursorPath()
+{
+    var home = GetHomeDir();
+    return home == null ? null : Path.Combine(home, ".unsandbox", "paas_log_cursor");
 }
 
 string? PaasCursorRead()
