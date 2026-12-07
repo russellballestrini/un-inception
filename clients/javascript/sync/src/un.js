@@ -482,6 +482,10 @@ function validatePathSegment(value, label = 'resource ID') {
 }
 
 function writePrivateAtomic(targetPath, content) {
+  // Refuse to replace a symlink (dangling ones included) at our target path
+  let st = null;
+  try { st = fs.lstatSync(targetPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  if (st && st.isSymbolicLink()) throw new Error('Refusing to follow symlink: ' + targetPath);
   const rand = crypto.randomBytes(8).toString('hex');
   const tmp = path.join(path.dirname(targetPath), `.${path.basename(targetPath)}.${rand}.tmp`);
   try {
@@ -4067,7 +4071,7 @@ function readLogCursor() {
 function writeLogCursor() {
   try {
     fs.mkdirSync(path.dirname(logCursorPath()), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(logCursorPath(), `${Math.floor(Date.now() / 1000)}\n`);
+    writePrivateAtomic(logCursorPath(), `${Math.floor(Date.now() / 1000)}\n`);
   } catch (e) { /* best effort */ }
 }
 

@@ -1373,11 +1373,30 @@ function credentials_csv_path(    row, p) {
     return ""
 }
 
+# Atomic private write: refuse symlinks (dangling ones too), create a random
+# O_EXCL 0600 temp (mktemp) in our target's directory before any content is
+# written, then rename over our target; our temp is removed on any error.
+# Content goes to a shell on stdin, never into an argv. Returns 1 on success.
+function write_private_atomic(path, content    , dir, base, cmd, rc) {
+    dir = "."; base = path
+    if (index(path, "/")) { dir = path; sub(/\/[^\/]*$/, "", dir); base = path; sub(/^.*\//, "", base) }
+    if (dir == "") dir = "/"
+    cmd = "umask 077; p=" shq(path) "; " \
+          "if [ -L \"$p\" ]; then echo \"Refusing to follow symlink: $p\" >&2; exit 3; fi; " \
+          "t=$(mktemp " shq(dir "/." base ".XXXXXXXXXX") ") || exit 1; " \
+          "chmod 600 \"$t\"; " \
+          "if cat > \"$t\" && mv -f \"$t\" \"$p\"; then exit 0; fi; " \
+          "rm -f \"$t\"; exit 1"
+    printf "%s", content | cmd
+    rc = close(cmd)
+    return rc == 0
+}
+
 # Replace our secret (2nd field) on the line whose 1st field equals pk. Every
-# other line, field, comment and our order stay as they are. Temp file 0600 in
-# the same directory, then rename. Our new secret goes through awk's own file
-# writes, never an argv.
-function rewrite_accounts_csv(path, pk, new_secret    , n, lines, line, i, pos, pos2, first, rest, changed, dir, base, tmp) {
+# other line, field, comment and our order stay as they are. Written via
+# write_private_atomic (no symlinks, random O_EXCL 0600 temp + rename); our
+# new secret goes over stdin, never an argv.
+function rewrite_accounts_csv(path, pk, new_secret    , n, lines, line, i, pos, pos2, first, rest, changed, out) {
     n = 0
     while ((getline line < path) > 0) lines[++n] = line
     close(path)
@@ -1397,15 +1416,9 @@ function rewrite_accounts_csv(path, pk, new_secret    , n, lines, line, i, pos, 
         changed = 1
     }
     if (!changed) return 0
-    dir = "."; base = path
-    if (index(path, "/")) { dir = path; sub(/\/[^\/]*$/, "", dir); base = path; sub(/^.*\//, "", base) }
-    tmp = dir "/." base "." PROCINFO["pid"] ".tmp"
-    if (system("umask 077 && : > " shq(tmp)) != 0) return 0
-    for (i = 1; i <= n; i++) print lines[i] > tmp
-    close(tmp)
-    system("chmod 600 " shq(tmp))
-    if (system("mv -f " shq(tmp) " " shq(path)) != 0) { system("rm -f " shq(tmp)); return 0 }
-    return 1
+    out = ""
+    for (i = 1; i <= n; i++) out = out lines[i] "\n"
+    return write_private_atomic(path, out)
 }
 
 function json_string_field(s, key    , a) {
@@ -1477,10 +1490,10 @@ function cmd_key_rotate(otp_given, otp    , dir, cf, chal, code, msg, new_secret
                 rotate_secret_request(code, chal)
             } else {
                 system("umask 077 && mkdir -p " shq(dir) " && chmod 700 " shq(dir))
-                system("umask 077 && : > " shq(cf))
-                printf "%s", chal > cf
-                close(cf)
-                system("chmod 600 " shq(cf))
+                if (!write_private_atomic(cf, chal)) {
+                    print RED "Error: cannot write " cf RESET > "/dev/stderr"
+                    exit 1
+                }
                 print "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"
                 exit 0
             }
@@ -2389,8 +2402,7 @@ function write_log_cursor(    d, f) {
     d = ENVIRON["HOME"] "/.unsandbox"
     system("mkdir -p " shq(d) " && chmod 700 " shq(d))
     f = log_cursor_path()
-    print systime() > f
-    close(f)
+    write_private_atomic(f, systime() "\n")
 }
 
 # Library: GET /logs/{source}; prints the JSON body. Returns the HTTP status.

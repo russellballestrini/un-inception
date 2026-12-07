@@ -915,14 +915,26 @@
       (boolean (clojure.lang.Reflector/invokeInstanceMethod console "isTerminal" (object-array 0)))
       (catch Exception _ true))))
 
-(defn- write-owner-only [^java.nio.file.Path path ^String content]
-  "Create (or truncate) path with mode 0600, then write content."
-  (when-not (java.nio.file.Files/exists path (make-array java.nio.file.LinkOption 0))
-    (java.nio.file.Files/createFile path
-      (into-array java.nio.file.attribute.FileAttribute
-                  [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)])))
-  (java.nio.file.Files/setPosixFilePermissions path owner-only-file)
-  (spit (.toFile path) content))
+(defn- write-owner-only
+  "Atomic private write: refuse symlinks (dangling ones too), create a random
+  CREATE_NEW (O_CREAT|O_EXCL) 0600 temp in path's directory BEFORE writing
+  content, then atomically rename over path. Our temp is removed on any error."
+  [^java.nio.file.Path path ^String content]
+  (let [^java.nio.file.Path path (.toAbsolutePath path)]
+    (when (java.nio.file.Files/isSymbolicLink path)
+      (throw (java.io.IOException. (str "Refusing to follow symlink: " path))))
+    (let [tmp (java.nio.file.Files/createTempFile (.getParent path) (str "." (.getFileName path) ".") ".tmp"
+                (into-array java.nio.file.attribute.FileAttribute
+                            [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))]
+      (try
+        (java.nio.file.Files/setPosixFilePermissions tmp owner-only-file)
+        (java.nio.file.Files/write tmp (.getBytes content "UTF-8") (make-array java.nio.file.OpenOption 0))
+        (java.nio.file.Files/move tmp path
+          (into-array java.nio.file.CopyOption
+                      [java.nio.file.StandardCopyOption/ATOMIC_MOVE
+                       java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+        (finally
+          (java.nio.file.Files/deleteIfExists tmp))))))
 
 (defn- credentials-csv-path []
   "The accounts.csv the credentials came from, or nil (env vars). Mirrors get-api-keys."
@@ -940,7 +952,8 @@
 
 (defn- rewrite-accounts-csv [csv-path public-key new-secret]
   "Replace the secret on the line whose first field equals public-key. Every other
-  line, field, comment and the order stay as they are. Temp file (0600) + rename."
+  line, field, comment and the order stay as they are. Refuses symlinks; random
+  O_EXCL 0600 temp + atomic rename (write-owner-only)."
   (let [path (.toAbsolutePath (java.nio.file.Paths/get csv-path (make-array String 0)))
         lines (str/split (slurp (.toFile path)) #"\n" -1)
         idx (first (keep-indexed
@@ -954,20 +967,9 @@
                      lines))]
     (when idx
       (let [fields (str/split (nth lines idx) #"," -1)
-            updated (assoc (vec lines) idx (str/join "," (assoc (vec fields) 1 new-secret)))
-            tmp (java.nio.file.Files/createTempFile (.getParent path) ".accounts.csv." ".tmp"
-                  (into-array java.nio.file.attribute.FileAttribute
-                              [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))]
-        (try
-          (spit (.toFile tmp) (str/join "\n" updated))
-          (java.nio.file.Files/setPosixFilePermissions tmp owner-only-file)
-          (java.nio.file.Files/move tmp path
-            (into-array java.nio.file.CopyOption
-                        [java.nio.file.StandardCopyOption/ATOMIC_MOVE
-                         java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
-          true
-          (finally
-            (java.nio.file.Files/deleteIfExists tmp)))))))
+            updated (assoc (vec lines) idx (str/join "," (assoc (vec fields) 1 new-secret)))]
+        (write-owner-only path (str/join "\n" updated))
+        true))))
 
 (defn- rotate-post
   "POST /keys/self/rotate-secret; returns [http-code body retry-after]. Sudo
@@ -1417,7 +1419,7 @@
         (.setReadable d false false) (.setReadable d true true)
         (.setWritable d false false) (.setWritable d true true)
         (.setExecutable d false false) (.setExecutable d true true))
-      (spit f (str (unix-now) "\n")))
+      (write-owner-only (.toPath f) (str (unix-now) "\n")))
     (catch Exception _ nil)))
 
 (defn- logs-open

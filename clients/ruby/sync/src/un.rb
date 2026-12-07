@@ -2708,7 +2708,8 @@ module Un
 
     def write_log_cursor
       FileUtils.mkdir_p(File.dirname(log_cursor_path), mode: 0o700)
-      File.write(log_cursor_path, "#{Time.now.to_i}\n")
+      # Refuses symlinks; random O_EXCL 0600 temp + atomic rename
+      write_file_atomic_0600(log_cursor_path, "#{Time.now.to_i}\n")
     rescue StandardError
       nil
     end

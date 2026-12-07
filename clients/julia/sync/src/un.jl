@@ -1163,8 +1163,30 @@ function credentials_csv_path(args_key, account_index::Int)
     return nothing
 end
 
+# Atomic private write: refuse symlinks (dangling ones too), create a random
+# temp in our target's directory via mktemp (mkstemp: O_CREAT|O_EXCL, 0600)
+# BEFORE any content is written, flush/close, then rename over our target.
+# Our temp is removed on any error. Throws on failure.
+function write_private_atomic(path::AbstractString, content::AbstractString)
+    islink(path) && error("Refusing to follow symlink: $path")
+    (tmp_path, tmp_io) = mktemp(dirname(abspath(path)); cleanup=false)
+    try
+        chmod(tmp_path, 0o600)
+        write(tmp_io, content)
+        flush(tmp_io)
+        close(tmp_io)
+        mv(tmp_path, path; force=true)
+    catch
+        isopen(tmp_io) && close(tmp_io)
+        rm(tmp_path; force=true)
+        rethrow()
+    end
+    return nothing
+end
+
 # Replace the secret on the line whose first field equals public_key. Every other
-# line, field, comment and the order stay as they are. Temp file (0600) + rename.
+# line, field, comment and the order stay as they are. Refuses symlinks; random
+# O_EXCL 0600 temp + rename (write_private_atomic).
 function rewrite_accounts_csv(path::String, public_key::String, new_secret::String)::Bool
     lines = split(read(path, String), "\n")
     idx = findfirst(lines) do line
@@ -1176,13 +1198,11 @@ function rewrite_accounts_csv(path::String, public_key::String, new_secret::Stri
     fields = split(lines[idx], ",")
     fields[2] = new_secret
     lines[idx] = join(fields, ",")
-    tmp = joinpath(dirname(abspath(path)), ".$(basename(path)).$(getpid()).tmp")
-    open(tmp, "w") do io
-        chmod(tmp, 0o600)
-        write(io, join(lines, "\n"))
+    try
+        write_private_atomic(path, join(lines, "\n"))
+    catch
+        return false
     end
-    chmod(tmp, 0o600)
-    mv(tmp, path; force=true)
     return true
 end
 
@@ -1268,20 +1288,14 @@ function cmd_key_rotate(args)
             else
                 mkpath(unsandbox_dir; mode=0o700)
                 chmod(unsandbox_dir, 0o700)
-                # Private temp file in the same dir, then atomic rename into place
-                (tmp_path, tmp_io) = mktemp(unsandbox_dir; cleanup=false)
+                # Refuses symlinks; random O_EXCL 0600 temp in our same dir,
+                # then atomic rename into place
                 try
-                    chmod(tmp_path, 0o600)
-                    write(tmp_io, challenge)
-                    flush(tmp_io)
-                    close(tmp_io)
-                    mv(tmp_path, challenge_file; force=true)
-                catch
-                    isopen(tmp_io) && close(tmp_io)
-                    rm(tmp_path; force=true)
-                    rethrow()
+                    write_private_atomic(challenge_file, challenge)
+                catch e
+                    println(stderr, "Error: cannot write $challenge_file: $e")
+                    exit(1)
                 end
-                chmod(challenge_file, 0o600)
                 println("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 exit(0)
             end
@@ -1321,6 +1335,14 @@ function cmd_key(args)
             println("Opening buy credit page in browser...")
             println("If browser doesn't open, visit: $buy_credit_url")
 
+            # Only plain http(s) URLs with no whitespace / control characters
+            # reach an opener, and never through a shell (Windows: rundll32,
+            # not cmd /c start).
+            if !occursin(r"^https?://"i, buy_credit_url) || occursin(r"[\s\x00-\x1f\x7f]", buy_credit_url)
+                println(stderr, "$(RED)Error: refusing to open unexpected URL$(RESET)")
+                exit(1)
+            end
+
             # Try to open browser
             if Sys.isapple()
                 run(`open $buy_credit_url`)
@@ -1335,7 +1357,7 @@ function cmd_key(args)
                     end
                 end
             elseif Sys.iswindows()
-                run(`cmd /c start $buy_credit_url`)
+                run(`rundll32 url.dll,FileProtocolHandler $buy_credit_url`)
             end
 
             exit(0)
@@ -3055,7 +3077,7 @@ function write_log_cursor()
     try
         d = joinpath(homedir(), ".unsandbox")
         isdir(d) || mkpath(d; mode=0o700)
-        write(logs_cursor_path(), "$(Int64(floor(time())))\n")
+        write_private_atomic(logs_cursor_path(), "$(Int64(floor(time())))\n")
     catch
     end
 end

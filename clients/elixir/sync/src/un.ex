@@ -1145,7 +1145,43 @@ defmodule Un do
       p ->
         dir = Path.dirname(p)
         unless File.dir?(dir), do: (File.mkdir_p(dir); File.chmod(dir, 0o700))
-        File.write(p, "#{System.os_time(:second)}\n")
+        write_private_atomic(p, "#{System.os_time(:second)}\n")
+    end
+  end
+
+  # Atomic private write: refuse symlinks (dangling ones too), create a random
+  # temp in our target's directory with O_CREAT|O_EXCL (:exclusive) and chmod
+  # it 0600 BEFORE any content is written, then rename over our target. Our
+  # temp is removed on any error. Returns :ok or {:error, reason}.
+  defp write_private_atomic(path, content) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        {:error, :symlink}
+
+      _ ->
+        rand = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+        tmp = Path.join(Path.dirname(path), ".#{Path.basename(path)}.#{rand}.tmp")
+
+        case File.open(tmp, [:write, :exclusive, :binary]) do
+          {:ok, io} ->
+            result =
+              with :ok <- File.chmod(tmp, 0o600),
+                   :ok <- IO.binwrite(io, content),
+                   :ok <- File.close(io),
+                   :ok <- File.rename(tmp, path) do
+                :ok
+              end
+
+            if result != :ok do
+              if Process.alive?(io), do: File.close(io)
+              File.rm(tmp)
+            end
+
+            result
+
+          err ->
+            err
+        end
     end
   end
 
@@ -2301,13 +2337,20 @@ defmodule Un do
   defp open_browser(url) do
     IO.puts("#{@blue}Opening browser: #{url}#{@reset}")
 
-    case :os.type() do
+    # Only plain http(s) URLs with no whitespace / control characters reach an
+    # opener, and never through a shell (Windows: rundll32, not cmd /c start).
+    safe_url? = Regex.match?(~r/\Ahttps?:\/\//i, url) and not Regex.match?(~r/[\s\x00-\x1f\x7f]/, url)
+
+    case if(safe_url?, do: :os.type(), else: :unsafe_url) do
+      :unsafe_url ->
+        IO.puts(:stderr, "#{@yellow}Refusing to open unexpected URL; please open manually: #{inspect(url)}#{@reset}")
+
       {:unix, :linux} ->
         System.cmd("xdg-open", [url], stderr_to_stdout: true)
       {:unix, :darwin} ->
         System.cmd("open", [url], stderr_to_stdout: true)
       {:win32, _} ->
-        System.cmd("cmd", ["/c", "start", url], stderr_to_stdout: true)
+        System.cmd("rundll32", ["url.dll,FileProtocolHandler", url], stderr_to_stdout: true)
       _ ->
         IO.puts("#{@yellow}Please open manually: #{url}#{@reset}")
     end
@@ -2452,7 +2495,8 @@ defmodule Un do
   end
 
   # Replace the secret on the line whose first field equals public_key. Every other
-  # line, field, comment and the order stay as they are. Temp file (0600) + rename.
+  # line, field, comment and the order stay as they are. Refuses symlinks; random
+  # O_EXCL 0600 temp + rename (write_private_atomic).
   defp rewrite_accounts_csv(path, public_key, new_secret) do
     lines = path |> File.read!() |> String.split("\n")
 
@@ -2469,12 +2513,7 @@ defmodule Un do
     else
       [first, _old | rest] = String.split(Enum.at(lines, idx), ",")
       lines = List.replace_at(lines, idx, Enum.join([first, new_secret | rest], ","))
-      tmp = Path.join(Path.dirname(path), ".#{Path.basename(path)}.#{System.pid()}.tmp")
-      File.write!(tmp, "", [:write])
-      File.chmod!(tmp, 0o600)
-      File.write!(tmp, Enum.join(lines, "\n"))
-      File.rename!(tmp, path)
-      true
+      write_private_atomic(path, Enum.join(lines, "\n")) == :ok
     end
   end
 
@@ -2589,9 +2628,15 @@ defmodule Un do
           else
             File.mkdir_p!(unsandbox_dir)
             File.chmod!(unsandbox_dir, 0o700)
-            File.write!(challenge_file, "", [:write])
-            File.chmod!(challenge_file, 0o600)
-            File.write!(challenge_file, challenge)
+            case write_private_atomic(challenge_file, challenge) do
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                IO.puts(:stderr, "Error: cannot write #{challenge_file}: #{inspect(reason)}")
+                System.halt(1)
+            end
+
             IO.puts("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
             System.halt(0)
           end

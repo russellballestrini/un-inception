@@ -942,9 +942,28 @@ _read_log_cursor() {
     printf '%ss' "$ago"
 }
 
+# Atomic private write of stdin to PATH: refuse symlinks (dangling ones too),
+# create a random O_EXCL 0600 temp in PATH's directory before any content is
+# written, then rename over PATH. Content comes on stdin so secrets never land
+# in any argv. Our temp is removed on any error.
+_write_private_atomic() {
+    local path="$1" tmp
+    if [ -L "$path" ]; then
+        echo "Refusing to follow symlink: $path" >&2
+        return 1
+    fi
+    tmp=$(umask 077 && mktemp "$(dirname "$path")/.$(basename "$path").XXXXXXXXXX") || return 1
+    chmod 600 "$tmp" 2>/dev/null
+    if cat > "$tmp" && mv -f "$tmp" "$path"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
 _write_log_cursor() {
     mkdir -p "$HOME/.unsandbox" 2>/dev/null && chmod 700 "$HOME/.unsandbox" 2>/dev/null
-    date +%s > "$(_log_cursor_path)" 2>/dev/null || true
+    date +%s | _write_private_atomic "$(_log_cursor_path)" 2>/dev/null || true
 }
 
 _logs_source_path() {
@@ -1297,13 +1316,17 @@ credentials_csv_path() {
 
 # Replace our secret (2nd field) on the line whose 1st field equals our public
 # key. Every other line, field, comment and our order stay as they are.
-# Temp file 0600 in the same directory, then rename. Builtins only: our new
-# secret never lands in any argv.
+# Refuses symlinks; random O_EXCL temp 0600 in our same directory, then
+# rename. Builtins only: our new secret never lands in any argv.
 rewrite_accounts_csv() {
     local path="$1" pk="$2" new_secret="$3"
     local tmp changed=0 line nl first rest
-    tmp="$(dirname "$path")/.$(basename "$path").$$.tmp"
-    (umask 077 && : > "$tmp") || return 1
+    if [ -L "$path" ]; then
+        echo "Refusing to follow symlink: $path" >&2
+        return 1
+    fi
+    # Random O_EXCL 0600 temp (mktemp) before our new secret is written
+    tmp=$(umask 077 && mktemp "$(dirname "$path")/.$(basename "$path").XXXXXXXXXX") || return 1
     chmod 600 "$tmp"
     while true; do
         nl=$'\n'
@@ -1402,8 +1425,10 @@ cmd_key_rotate() {
             else
                 (umask 077 && mkdir -p "$dir")
                 chmod 700 "$dir"
-                (umask 077 && printf '%s' "$challenge" > "$challenge_file")
-                chmod 600 "$challenge_file"
+                if ! printf '%s' "$challenge" | _write_private_atomic "$challenge_file"; then
+                    echo -e "${RED}Error: cannot write $challenge_file${RESET}" >&2
+                    exit 1
+                fi
                 echo "One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE"
                 return 0
             fi
