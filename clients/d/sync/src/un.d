@@ -1975,9 +1975,9 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
             json ~= format(`,"name":"%s"`, escapeJson(name));
         }
         json ~= "}";
-        string path = "/images/publish";
+        string path = "/images";
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images/publish"), authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/images"), authHeaders, bodyFile(json));
         writefln("%sImage published%s", GREEN, RESET);
         writeln(execCurl(cmd));
         return;

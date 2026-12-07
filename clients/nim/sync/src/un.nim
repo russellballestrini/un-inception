@@ -1726,8 +1726,8 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     var json = fmt"""{{"source_type":"{sourceType}","source_id":"{publishId}"""""
     if name != "": json.add(fmt""","name":"{name}"""")
     json.add("}")
-    let authHeaders = buildAuthHeaders("POST", "/images/publish", json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/publish")} -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($json)}"""
+    let authHeaders = buildAuthHeaders("POST", "/images", json, publicKey, secretKey)
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images")} -H 'Content-Type: application/json' {authHeaders} --data-binary {quoteShell($json)}"""
     let response = execCurl(cmd)
     echo GREEN & "Image published" & RESET
     echo response

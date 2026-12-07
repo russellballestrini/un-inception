@@ -1287,7 +1287,7 @@ def cmd_image(args)
     if name = args[:image_name]?.as?(String)
       payload.as_h["name"] = JSON::Any.new(name)
     end
-    result = api_request("/images/publish", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/images", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Image published#{RESET}"
     puts result.to_pretty_json
     return

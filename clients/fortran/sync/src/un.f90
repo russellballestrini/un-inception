@@ -2289,8 +2289,8 @@ contains
                 '''{source_type: $t, source_id: $i} + (if $n != "" then {name: $n} else {} end)'') ', &
                 '|| exit 1; ', &
                 'TS=$(date +%s); ', &
-                'SIG=$(printf %s "$TS:POST:/images/publish:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/images/publish" ', &
+                'SIG=$(printf %s "$TS:POST:/images:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/images" ', &
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; printf "%s\n" "$R" | jq .; ', &
                 'printf "\033[32m%s\033[0m\n" "Image published"'
@@ -2441,6 +2441,7 @@ contains
         script = &
             'A=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ "${A%/}" != "$A" ]; do A=${A%' // &
             '/}; done' // nl // &
+            '[ -n "${HOME:-}" ] || { echo "Error: HOME is not set; cannot locate ~/.unsandbox" >&2; exit 1; }' // nl // &
             'P=/keys/self/rotate-secret; D="$HOME/.unsandbox"' // nl // &
             'if command -v sha256sum >/dev/null 2>&1; then S=sha256sum; else S="shasum -a 256"; fi' // nl // &
             'CF="$D/rotate-$(printf %s "$UN_PK" | $S | cut -c1-16).challenge"' // nl // &
