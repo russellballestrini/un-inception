@@ -181,7 +181,7 @@
        01  WS-REQ-SH           PIC X(1024)
            VALUE "HF=$(mktemp) && BF=$(mktemp) || exit 1; "
            & "trap 'rm -f ""$HF"" ""$BF""' EXIT; "
-           & "curl -s -D ""$HF"" -w '\n%{http_code}' ""$@"" > ""$BF""; "
+           & "curl -s --max-time 120 -D ""$HF"" -w '\n%{http_code}' ""$@"" > ""$BF""; "
            & "rc=$?; if [ $rc -ne 0 ]; then "
            & "echo ""Error: request failed (curl exit $rc)"" >&2; "
            & "exit 1; fi; "
@@ -316,9 +316,9 @@
                    "SRC=""$CSV""; break 2; fi; "
                    "done < ""$CSV""; done; "
                    "if [ -z ""$PK"" ]; then "
-                   "echo -e '\\x1b[31mError: Account index "
+                   "printf '\033[31m%s\033[0m\n' 'Error: Account index "
                    FUNCTION TRIM(WS-ACCOUNT-STR)
-                   " not found in accounts.csv\\x1b[0m' >&2; exit 1; fi; "
+                   " not found in accounts.csv' >&2; exit 1; fi; "
                    "printf '%s\n%s\n%s\n' ""$PK"" ""$SK"" ""$SRC"" "
                    "> ""$F"""
                    DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -344,7 +344,7 @@
                    "SRC=""$CSV""; break 2; fi; "
                    "done < ""$CSV""; done; fi; "
                    "if [ -z ""$PK"" ]; then "
-                   "echo -e '\\x1b[31mError: No credentials found\\x1b[0m' "
+                   "printf '\033[31m%s\033[0m\n' 'Error: No credentials found' "
                    ">&2; exit 1; fi; "
                    "printf '%s\n%s\n%s\n' ""$PK"" ""$SK"" ""$SRC"" "
                    "> ""$F"""
@@ -669,10 +669,10 @@
                "(echo ""$HTTP_CODE"" | grep -q '401' || "
                "echo ""$BODY"" | grep -qi 'expired' || "
                "echo ""$BODY"" | grep -qi 'invalid'); then "
-               "echo -e '\x1b[31mError: Request timestamp expired "
-               "(must be within 5 minutes of server time)\x1b[0m' >&2; "
-               "echo -e '\x1b[33mYour computer'""'""'s clock may have "
-               "drifted.\x1b[0m' >&2; "
+               "printf '\033[31m%s\033[0m\n' 'Error: Request timestamp expired "
+               "(must be within 5 minutes of server time)' >&2; "
+               "printf '\033[33m%s\033[0m\n' 'Your computer'""'""'s clock may have "
+               "drifted.' >&2; "
                "echo 'Check your system time and sync with NTP if "
                "needed:' >&2; "
                "echo '  Linux:   sudo ntpdate -s time.nist.gov' >&2; "
@@ -713,8 +713,8 @@
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
                "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
                "' >/dev/null && "
-               "echo -e '\x1b[32mSession terminated: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Session terminated: "
+               FUNCTION TRIM(WS-ID) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -756,10 +756,11 @@
 
            IF WS-INPUT-FILES NOT = SPACES
                STRING FUNCTION TRIM(WS-CURL-CMD)
-                   "IFS=',' read -ra FILES <<< '"
+                   "rest='"
                    FUNCTION TRIM(WS-INPUT-FILES)
-                   "'; "
-                   "for f in ""${FILES[@]}""; do "
+                   ",'; "
+                   "while [ -n ""$rest"" ]; do f=${rest%%,*}; "
+                   "rest=${rest#*,}; [ -n ""$f"" ] || continue; "
                    "b64=$(base64 -w0 ""$f"" 2>/dev/null || base64 ""$f""); "
                    "name=$(basename ""$f""); "
                    "if [ -n ""$INPUT_FILES"" ]; then INPUT_FILES=""$INPUT_FILES,""; fi; "
@@ -782,7 +783,7 @@
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
                "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
                "' --data-binary ""$JSON"" && "
-               "echo -e '\x1b[33mSession created (WebSocket required)\x1b[0m'"
+               "printf '\033[33m%s\033[0m\n' 'Session created (WebSocket required)'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -839,8 +840,8 @@
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
                "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
                "' >/dev/null && "
-               "echo -e '\x1b[32mService frozen: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Service frozen: "
+               FUNCTION TRIM(WS-ID) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -855,8 +856,8 @@
                "-H ""X-Timestamp: $TS"" -H ""X-Signature: $SIG"" "
                "-H 'Authorization: Bearer " FUNCTION TRIM(WS-API-KEY)
                "' >/dev/null && "
-               "echo -e '\x1b[32mService unfreezing: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Service unfreezing: "
+               FUNCTION TRIM(WS-ID) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -880,11 +881,11 @@
                "BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
                "CHALLENGE_ID=$(echo ""$BODY"" | jq -r '.challenge_id // empty'); "
-               "echo -e '\x1b[33mConfirmation required. Check your email "
-               "for a one-time code.\x1b[0m' >&2; "
+               "printf '\033[33m%s\033[0m\n' 'Confirmation required. Check your email "
+               "for a one-time code.' >&2; "
                "echo -n 'Enter OTP: ' >&2; read OTP; "
                "if [ -z ""$OTP"" ]; then "
-               "echo -e '\x1b[31mError: Operation cancelled\x1b[0m' >&2; "
+               "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:DELETE:/services/"
@@ -904,16 +905,16 @@
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "echo -e '\x1b[32mService destroyed: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Service destroyed: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "echo -e '\x1b[32mService destroyed: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Service destroyed: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else printf %s ""$BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$BODY"" | jq . 2>/dev/null || "
@@ -966,8 +967,8 @@
            END-IF.
 
            STRING FUNCTION TRIM(WS-CURL-CMD)
-               "else echo -e '\x1b[31mError: Failed to fetch "
-               "bootstrap\x1b[0m' >&2; exit 1; fi"
+               "else printf '\033[31m%s\033[0m\n' 'Error: Failed to fetch "
+               "bootstrap' >&2; exit 1; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1099,8 +1100,8 @@
                "ENV_CONTENT=""$ENV_CONTENT$line""; "
                "done < ""$ENV_FILE""; fi; "
                "if [ -z ""$ENV_CONTENT"" ]; then "
-               "echo -e '\x1b[31mError: No environment variables "
-               "to set\x1b[0m' >&2; exit 1; fi; "
+               "printf '\033[31m%s\033[0m\n' 'Error: No environment variables "
+               "to set' >&2; exit 1; fi; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:PUT:/services/"
                FUNCTION TRIM(WS-ENV-TARGET)
@@ -1151,9 +1152,9 @@
                "' "
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG >/dev/null && "
-               "echo -e '\x1b[32mVault deleted for: "
+               "printf '\033[32m%s\033[0m\n' 'Vault deleted for: "
                FUNCTION TRIM(WS-ENV-TARGET)
-               "\x1b[0m'"
+               "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1227,7 +1228,7 @@
                "-d ""$BODY"") || exit 1; "
                "SVC_ID=$(echo ""$RESP"" | jq -r '.id // empty'); "
                "if [ -n ""$SVC_ID"" ]; then "
-               "echo -e '\x1b[32m'""$SVC_ID""' created\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' ''""$SVC_ID""' created'; "
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1254,7 +1255,7 @@
                "-H 'X-Signature: '$SIG2 "
                "-H 'Content-Type: text/plain' "
                "--data-binary ""$ENV_CONTENT"" >/dev/null && "
-               "echo -e '\x1b[32mVault configured\x1b[0m'; fi; "
+               "printf '\033[32m%s\033[0m\n' 'Vault configured'; fi; "
                "else echo ""$RESP"" | jq .; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1570,8 +1571,8 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" >/dev/null && "
-               "echo -e '\x1b[32mService resized to " WS-VCPU
-               " vCPU, " WS-RAM " GB RAM\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Service resized to " WS-VCPU
+               " vCPU, " WS-RAM " GB RAM'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1612,8 +1613,8 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" >/dev/null && "
-               "echo -e '\x1b[32mService unfreeze_on_demand set to "
-               FUNCTION TRIM(WS-UOD-ENABLED) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Service unfreeze_on_demand set to "
+               FUNCTION TRIM(WS-UOD-ENABLED) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1793,11 +1794,11 @@
                "BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
                "CHALLENGE_ID=$(echo ""$BODY"" | jq -r '.challenge_id // empty'); "
-               "echo -e '\x1b[33mConfirmation required. Check your email "
-               "for a one-time code.\x1b[0m' >&2; "
+               "printf '\033[33m%s\033[0m\n' 'Confirmation required. Check your email "
+               "for a one-time code.' >&2; "
                "echo -n 'Enter OTP: ' >&2; read OTP; "
                "if [ -z ""$OTP"" ]; then "
-               "echo -e '\x1b[31mError: Operation cancelled\x1b[0m' >&2; "
+               "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:DELETE:/images/"
@@ -1817,16 +1818,16 @@
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "echo -e '\x1b[32mImage deleted: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Image deleted: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "echo -e '\x1b[32mImage deleted: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Image deleted: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else printf %s ""$BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$BODY"" | jq . 2>/dev/null || "
@@ -1852,8 +1853,8 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" >/dev/null && "
-               "echo -e '\x1b[32mImage locked: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Image locked: "
+               FUNCTION TRIM(WS-ID) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1880,11 +1881,11 @@
                "RESP_BODY=$(echo ""$RESP"" | sed '$d'); "
                "if [ ""$HTTP_CODE"" = ""428"" ]; then "
                "CHALLENGE_ID=$(echo ""$RESP_BODY"" | jq -r '.challenge_id // empty'); "
-               "echo -e '\x1b[33mConfirmation required. Check your email "
-               "for a one-time code.\x1b[0m' >&2; "
+               "printf '\033[33m%s\033[0m\n' 'Confirmation required. Check your email "
+               "for a one-time code.' >&2; "
                "echo -n 'Enter OTP: ' >&2; read OTP; "
                "if [ -z ""$OTP"" ]; then "
-               "echo -e '\x1b[31mError: Operation cancelled\x1b[0m' >&2; "
+               "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
                "exit 1; fi; "
                "TS2=$(date +%s); "
                "SIG2=$(printf %s ""$TS2:POST:/images/"
@@ -1906,16 +1907,16 @@
                "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
                "if [ ""$HTTP_CODE2"" = ""200"" ] || "
                "[ ""$HTTP_CODE2"" = ""204"" ]; then "
-               "echo -e '\x1b[32mImage unlocked: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Image unlocked: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else echo ""$RESP2"" | sed '$d' | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
                "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
                "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
                "elif [ ""$HTTP_CODE"" = ""200"" ] || "
                "[ ""$HTTP_CODE"" = ""204"" ]; then "
-               "echo -e '\x1b[32mImage unlocked: "
-               FUNCTION TRIM(WS-ID) "\x1b[0m'; "
+               "printf '\033[32m%s\033[0m\n' 'Image unlocked: "
+               FUNCTION TRIM(WS-ID) "'; "
                "else printf %s ""$RESP_BODY"" | "
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$RESP_BODY"" | jq . 2>/dev/null || "
@@ -1976,7 +1977,7 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" && "
-               "echo -e '\x1b[32mImage published\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Image published'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2000,8 +2001,8 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" >/dev/null && "
-               "echo -e '\x1b[32mImage visibility set to: "
-               FUNCTION TRIM(WS-IMAGE-VISIBILITY) "\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Image visibility set to: "
+               FUNCTION TRIM(WS-IMAGE-VISIBILITY) "'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2062,7 +2063,7 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" && "
-               "echo -e '\x1b[32mService spawned from image\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Service spawned from image'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2108,7 +2109,7 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"" && "
-               "echo -e '\x1b[32mImage cloned\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Image cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2225,7 +2226,7 @@
                "-H 'X-Timestamp: '$TS2 "
                "-H 'X-Signature: '$SIG2 "
                "-H 'X-Sudo-OTP: '$OTP) || exit 1; printf '%s\n' ""$R"" | jq .; "
-               "echo -e '\x1b[32mSnapshot deleted\x1b[0m'; fi; "
+               "printf '\033[32m%s\033[0m\n' 'Snapshot deleted'; fi; "
                "else printf %s ""$BODY"" | sh -c ""$UNSB_PAYERR"" _ "
                """$HTTP_CODE"" ""$HF"" || exit 1; echo ""$BODY"" | jq .; "
                "case ""$HTTP_CODE"" in 2??) ;; *) exit 1;; esac; fi"
@@ -2247,7 +2248,7 @@
                "' "
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG) || exit 1; printf '%s\n' ""$R"" | jq . && "
-               "echo -e '\x1b[32mSnapshot locked\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Snapshot locked'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2290,7 +2291,7 @@
                "-H 'X-Signature: '$SIG2 "
                "-H 'X-Sudo-OTP: '$OTP "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq .; "
-               "echo -e '\x1b[32mSnapshot unlocked\x1b[0m'; fi; "
+               "printf '\033[32m%s\033[0m\n' 'Snapshot unlocked'; fi; "
                "else printf %s ""$BODY_RESP"" | sh -c ""$UNSB_PAYERR"" _ "
                """$HTTP_CODE"" ""$HF"" || exit 1; echo ""$BODY_RESP"" | jq .; "
                "case ""$HTTP_CODE"" in 2??) ;; *) exit 1;; esac; fi"
@@ -2315,7 +2316,7 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
-               "echo -e '\x1b[32mSnapshot restored\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Snapshot restored'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2391,7 +2392,7 @@
                "-H 'X-Timestamp: '$TS "
                "-H 'X-Signature: '$SIG "
                "-d ""$BODY"") || exit 1; printf '%s\n' ""$R"" | jq . && "
-               "echo -e '\x1b[32mSnapshot cloned\x1b[0m'"
+               "printf '\033[32m%s\033[0m\n' 'Snapshot cloned'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 

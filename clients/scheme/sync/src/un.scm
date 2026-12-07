@@ -143,10 +143,8 @@
         (format #f ",\"input_files\":[~a]" (string-join entries ",")))))
 
 (define (write-temp-file data)
-  (let ((tmp-file (format #f "/tmp/un_scm_~a.json" (random 999999))))
-    (call-with-output-file tmp-file
-      (lambda (port) (display data port)))
-    tmp-file))
+  "Write DATA to a private 0600 temp file (mkstemp!) and return its path."
+  (make-private-temp-path "req" data))
 
 ;; HTTP 402 (payment / credit required) and 429 (rate limited) are thrown as
 ;; (throw 'unsandbox-api-error status message url retry-after) so library
@@ -154,12 +152,14 @@
 (define (sh-quote str)
   (string-append "'" (regexp-substitute/global #f "'" str 'pre "'\\''" 'post) "'"))
 
-(define (make-private-temp-path kind)
-  "Create an empty 0600 file with an unguessable name (mkstemp, never a planted symlink)."
+(define* (make-private-temp-path kind #:optional data)
+  "Create a 0600 file with an unguessable name (mkstemp, never a planted symlink),
+   writing DATA through our mkstemp port when given."
   (let* ((d (getenv "TMPDIR"))
          (dir (if (and d (> (string-length d) 0)) (string-trim-right d #\/) "/tmp"))
          (port (mkstemp! (string-copy (string-append dir "/un_scm_" kind "_XXXXXX"))))
          (path (port-filename port)))
+    (when data (display data port))
     (close-port port)
     path))
 
@@ -209,7 +209,7 @@
    Response headers land in a private temp file so 402/429 can be detected;
    CLEANUP files are removed before an unsandbox-api-error is thrown."
   (let* ((hdr-file (make-private-temp-path "hdr"))
-         (port (open-input-pipe (string-append cmd " -D " (sh-quote hdr-file))))
+         (port (open-input-pipe (string-append cmd " --max-time 120 -D " (sh-quote hdr-file))))
          (output (let loop ((lines '()))
                    (let ((line (read-line port)))
                      (if (eof-object? line)
@@ -733,7 +733,7 @@
   "POST /keys/validate, empty body, signed. Headers via a 0600 file. Returns (body . http-code)."
   (let* ((path "/keys/validate")
          (timestamp (number->string (current-time)))
-         (hdr-file (format #f "/tmp/un_scm_key_~a_~a" (getpid) (random 999999)))
+         (hdr-file (make-private-temp-path "key"))
          (headers (string-append
                    "Authorization: Bearer " public-key "\n"
                    "Content-Type: application/json\n"
@@ -743,7 +743,7 @@
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))
-           (port (open-pipe* OPEN_READ "curl" "-s" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
+           (port (open-pipe* OPEN_READ "curl" "-s" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
                              (string-append api-base path)
                              "-H" (string-append "@" hdr-file)))
            (output (read-file-port port)))
@@ -1242,7 +1242,7 @@
 (define (logs-curl-args public-key secret-key path url stream?)
   ;; argv for curl (no shell); the secret only signs, it never reaches argv
   (append (list "curl" "-s" "-A" "un-cli/2.0")
-          (if stream? (list "-N" "--http1.1" "-H" "Accept: text/event-stream") '())
+          (if stream? (list "-N" "--http1.1" "-H" "Accept: text/event-stream") (list "--max-time" "120"))
           (list "-w" "\n__UN_HTTP__%{http_code}\n")
           (map (lambda (h) (string-trim-both h #\')) (build-auth-headers public-key secret-key "GET" path ""))
           (list url)))
@@ -1414,7 +1414,7 @@
 
 ;; Utility functions
 (define (health-check)
-  (let* ((cmd (string-append "curl -s " api-base "/health"))
+  (let* ((cmd (string-append "curl -s --max-time 120 " api-base "/health"))
          (port (open-input-pipe cmd))
          (result (let loop ((chars '()))
                    (let ((char (read-char port)))
@@ -1599,7 +1599,7 @@
          (body "{}")
          (timestamp (number->string (current-time)))
          (signature (make-signature secret-key timestamp "POST" path body))
-         (hdr-file (format #f "/tmp/un_scm_hdr_~a_~a" (getpid) (random 999999)))
+         (hdr-file (make-private-temp-path "hdr"))
          (headers (string-append
                    "Authorization: Bearer " public-key "\n"
                    "X-Timestamp: " timestamp "\n"
@@ -1611,7 +1611,7 @@
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))
-           (port (open-pipe* OPEN_READ "curl" "-s" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
+           (port (open-pipe* OPEN_READ "curl" "-s" "--max-time" "120" "-D" resp-hdr-file "-w" "\n%{http_code}" "-X" "POST"
                              (string-append api-base path)
                              "-H" (string-append "@" hdr-file)
                              "--data-binary" body))

@@ -170,7 +170,7 @@ module unsandbox_sdk
     character(len=*), parameter :: CURL_SH = &
         'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ' // &
         'trap ''rm -f "$HF" "$BF"'' EXIT; ' // &
-        'C=$(curl -s -D "$HF" -o "$BF" -w ''%{http_code}'' "$@") || ' // &
+        'C=$(curl -s --max-time 120 -D "$HF" -o "$BF" -w ''%{http_code}'' "$@") || ' // &
         '{ e=$?; echo "Error: request failed (curl exit $e)" >&2; exit 1; }; ' // &
         'sh -c "$UNSB_PAYERR" _ "$C" "$HF" < "$BF" || exit 1; ' // &
         'case "$C" in 2??) cat "$BF";; ' // &
@@ -746,15 +746,13 @@ contains
             trim(os_jq), '}'' < "$TMPFILE"); ', &
             'TS=$(date +%s); ', &
             'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'RESP=$(curl -s -w "\n%{http_code}" -X POST ', trim(api_base_url()), '/execute ', &
+            'rm -f "$TMPFILE"; ', &
+            'RESP=$(sh -c "$UNSB_CURL" _ -X POST ', trim(api_base_url()), '/execute ', &
             '-H "Content-Type: application/json" ', &
             '-H "Authorization: Bearer ', trim(self%public_key), '" ', &
             '-H "X-Timestamp: $TS" ', &
             '-H "X-Signature: $SIG" ', &
-            '--data-binary "$BODY"); ', &
-            'rm -f "$TMPFILE"; CODE=$(printf "%s\n" "$RESP" | tail -n 1); ', &
-            'RESP=$(printf "%s\n" "$RESP" | sed ''$d''); ', &
-            'printf %s "$RESP" | sh -c "$UNSB_PAYERR" _ "$CODE" || exit 1; ', &
+            '--data-binary "$BODY") || exit 1; ', &
             'echo "$RESP" | jq -r ".stdout // empty"; ', &
             'echo "$RESP" | jq -r ".stderr // empty" >&2; ', &
             'echo "$RESP" | jq -r ".exit_code // 0"'
@@ -1386,12 +1384,12 @@ contains
             'RESP=$(cat "$BF"); ', &
             'if echo "$RESP" | grep -q "timestamp" && ', &
             '(echo "$RESP" | grep -Eq "(401|expired|invalid)"); then ', &
-            'echo -e "\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\x1b[0m" >&2; ', &
-            'echo -e "\x1b[33mYour computer''s clock may have drifted.\x1b[0m" >&2; ', &
+            'printf "\033[31m%s\033[0m\n" "Error: Request timestamp expired (must be within 5 minutes of server time)" >&2; ', &
+            'printf "\033[33m%s\033[0m\n" "Your computer''s clock may have drifted." >&2; ', &
             'echo "Check your system time and sync with NTP if needed:" >&2; ', &
             'echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; ', &
             'echo "  macOS:   sudo sntp -sS time.apple.com" >&2; ', &
-            'echo -e "  Windows: w32tm /resync\x1b[0m" >&2; ', &
+            'printf "%s\033[0m\n" "  Windows: w32tm /resync" >&2; ', &
             'exit 1; fi; ', &
             'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ', &
             'jq -r ".stdout // empty" "$BF" | ', &
@@ -1476,14 +1474,15 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG") || exit 1; ', &
-                'echo -e "\x1b[32mSession terminated: ', trim(session_id), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Session terminated: ', trim(session_id), '"'
             call run_cli(full_cmd)
         else
             if (len_trim(input_files) > 0) then
                 write(full_cmd, '(30A)') &
                     'INPUT_FILES=""; ', &
-                    'IFS='','' read -ra FILES <<< "', trim(input_files), '"; ', &
-                    'for f in "${FILES[@]}"; do ', &
+                    'rest="', trim(input_files), ',"; ', &
+                    'while [ -n "$rest" ]; do f=${rest%%,*}; rest=${rest#*,}; ', &
+                    '[ -n "$f" ] || continue; ', &
                     'b64=$(base64 -w0 "$f" 2>/dev/null || base64 "$f"); ', &
                     'name=$(basename "$f"); ', &
                     'if [ -n "$INPUT_FILES" ]; then INPUT_FILES="$INPUT_FILES,"; fi; ', &
@@ -1498,7 +1497,7 @@ contains
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R"; ', &
-                    'echo -e "\x1b[33mSession created (WebSocket required)\x1b[0m"'
+                    'printf "\033[33m%s\033[0m\n" "Session created (WebSocket required)"'
             else
                 write(full_cmd, '(20A)') &
                     'BODY=''{"shell":"bash"', os_json(), '}''; ', &
@@ -1510,7 +1509,7 @@ contains
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R"; ', &
-                    'echo -e "\x1b[33mSession created (WebSocket required)\x1b[0m"'
+                    'printf "\033[33m%s\033[0m\n" "Session created (WebSocket required)"'
             end if
             call run_cli(full_cmd)
         end if
@@ -1687,7 +1686,7 @@ contains
                     'ENV_CONTENT="$ENV_CONTENT$line"; ', &
                     'done < "$ENV_FILE"; fi; ', &
                     'if [ -z "$ENV_CONTENT" ]; then ', &
-                    'echo -e "\x1b[31mError: No environment variables to set\x1b[0m" >&2; exit 1; fi; ', &
+                    'printf "\033[31m%s\033[0m\n" "Error: No environment variables to set" >&2; exit 1; fi; ', &
                     'TS=$(date +%s); ', &
                     'SIG=$(printf %s "$TS:PUT:/services/', trim(env_target), '/env:$ENV_CONTENT" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
@@ -1719,7 +1718,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" ', &
                     '-H "X-Signature: $SIG") || exit 1; ', &
-                    'echo -e "\x1b[32mVault deleted for: ', trim(env_target), '\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Vault deleted for: ', trim(env_target), '"'
                 call run_cli(full_cmd)
                 return
             else
@@ -1769,7 +1768,7 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG") || exit 1; ', &
-                'echo -e "\x1b[32mService frozen: ', trim(service_id), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Service frozen: ', trim(service_id), '"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'wake' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &
@@ -1780,7 +1779,7 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG") || exit 1; ', &
-                'echo -e "\x1b[32mService unfreezing: ', trim(service_id), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Service unfreezing: ', trim(service_id), '"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'destroy' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(50A)') &
@@ -1798,9 +1797,9 @@ contains
                 'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
-                'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
+                'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
                 'echo -n "Enter OTP: " >&2; read OTP; ', &
-                'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
+                'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/services/', trim(service_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/services/', trim(service_id), ' ', &
@@ -1809,10 +1808,10 @@ contains
                 '-H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP" ', &
                 '-H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
-                'echo -e "\x1b[32mService destroyed: ', trim(service_id), '\x1b[0m"; ', &
+                'printf "\033[32m%s\033[0m\n" "Service destroyed: ', trim(service_id), '"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
-                'echo -e "\x1b[32mService destroyed: ', trim(service_id), '\x1b[0m"; ', &
-                'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$BODY" >&2; exit 1; fi'
+                'printf "\033[32m%s\033[0m\n" "Service destroyed: ', trim(service_id), '"; ', &
+                'else printf "\033[31m%s\033[0m\n" "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'resize' .and. len_trim(service_id) > 0) then
             if (resize_vcpu < 1 .or. resize_vcpu > 8) then
@@ -1832,7 +1831,7 @@ contains
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
                 '-d "$BODY") || exit 1; ', &
-                'echo -e "\x1b[32mService resized to ', resize_vcpu, ' vCPU, ', resize_vcpu * 2, ' GB RAM\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Service resized to ', resize_vcpu, ' vCPU, ', resize_vcpu * 2, ' GB RAM"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'set-unfreeze-on-demand' .and. len_trim(service_id) > 0) then
             ! service_type holds the enabled value (true/false/1/0/yes/no/on/off)
@@ -1849,7 +1848,7 @@ contains
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG" ', &
                 '-d "$BODY") || exit 1; ', &
-                'echo -e "\x1b[32mService unfreeze_on_demand set to $ENABLED: ', trim(service_id), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Service unfreeze_on_demand set to $ENABLED: ', trim(service_id), '"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'dump-bootstrap' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(40A)') &
@@ -1870,7 +1869,7 @@ contains
                 'echo "$STDOUT" > "', trim(service_type), '" && chmod 755 "', trim(service_type), '" && ', &
                 'echo "Bootstrap saved to ', trim(service_type), '"; ', &
                 'else echo "$STDOUT"; fi; ', &
-                'else echo -e "\x1b[31mError: Failed to fetch bootstrap\x1b[0m" >&2; exit 1; fi'
+                'else printf "\033[31m%s\033[0m\n" "Error: Failed to fetch bootstrap" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
             write(full_cmd, '(60A)') &
@@ -1885,7 +1884,7 @@ contains
                 '-d "$BODY") || exit 1; ', &
                 'SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); ', &
                 'if [ -n "$SVC_ID" ]; then ', &
-                'echo -e "\x1b[32m$SVC_ID created\x1b[0m"; ', &
+                'printf "\033[32m%s\033[0m\n" "$SVC_ID created"; ', &
                 'ENV_CONTENT=""; ', &
                 'ENV_LINES="', trim(svc_envs), '"; ', &
                 'if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ', &
@@ -1905,7 +1904,7 @@ contains
                 '-H "X-Signature: $SIG2" ', &
                 '-H "Content-Type: text/plain" ', &
                 '--data-binary "$ENV_CONTENT") || exit 1; ', &
-                'echo -e "\x1b[32mVault configured\x1b[0m"; fi; ', &
+                'printf "\033[32m%s\033[0m\n" "Vault configured"; fi; ', &
                 'else echo "$RESP" | jq .; fi'
             call run_cli(full_cmd)
         else
@@ -2034,7 +2033,7 @@ contains
                 '-H "X-Timestamp: $TS2" ', &
                 '-H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                'echo -e "\x1b[32mSnapshot deleted\x1b[0m"; fi; ', &
+                'printf "\033[32m%s\033[0m\n" "Snapshot deleted"; fi; ', &
                 'elif [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "$BODY" | jq .; ', &
                 'else echo "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
             call run_cli(full_cmd)
@@ -2047,7 +2046,7 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" ', &
                 '-H "X-Signature: $SIG") || exit 1; printf "%s\n" "$R" | jq . && ', &
-                'echo -e "\x1b[32mSnapshot locked\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Snapshot locked"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'unlock' .and. len_trim(snapshot_id) > 0) then
             ! Unlock snapshot (with sudo)
@@ -2078,7 +2077,7 @@ contains
                 '-H "X-Sudo-OTP: $OTP" ', &
                 '-H "Content-Type: application/json" ', &
                 '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                'echo -e "\x1b[32mSnapshot unlocked\x1b[0m"; fi; ', &
+                'printf "\033[32m%s\033[0m\n" "Snapshot unlocked"; fi; ', &
                 'elif [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then echo "$BODY_RESP" | jq .; ', &
                 'else echo "Error: HTTP $HTTP_CODE" >&2; echo "$BODY_RESP" >&2; exit 1; fi'
             call run_cli(full_cmd)
@@ -2094,7 +2093,7 @@ contains
                 '-H "X-Signature: $SIG" ', &
                 '-H "Content-Type: application/json" ', &
                 '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq . && ', &
-                'echo -e "\x1b[32mSnapshot restored\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Snapshot restored"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'clone' .and. len_trim(snapshot_id) > 0) then
             ! Clone snapshot
@@ -2122,7 +2121,7 @@ contains
                 '-H "X-Signature: $SIG" ', &
                 '-H "Content-Type: application/json" ', &
                 '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq . && ', &
-                'echo -e "\x1b[32mSnapshot cloned\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Snapshot cloned"'
             call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info, --delete, --lock, --unlock, --restore, or --clone'
@@ -2246,19 +2245,19 @@ contains
                 'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
-                'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
+                'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
                 'echo -n "Enter OTP: " >&2; read OTP; ', &
-                'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
+                'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/images/', trim(image_id), ':" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(sh -c "$UNSB_CURL" _ -X DELETE $UN_API/images/', trim(image_id), ' ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID") || exit 1; ', &
-                'echo -e "\x1b[32mImage deleted: ', trim(image_id), '\x1b[0m"; ', &
+                'printf "\033[32m%s\033[0m\n" "Image deleted: ', trim(image_id), '"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
-                'echo -e "\x1b[32mImage deleted: ', trim(image_id), '\x1b[0m"; ', &
-                'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$BODY" >&2; exit 1; fi'
+                'printf "\033[32m%s\033[0m\n" "Image deleted: ', trim(image_id), '"; ', &
+                'else printf "\033[31m%s\033[0m\n" "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'lock' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(20A)') &
@@ -2267,7 +2266,7 @@ contains
                 'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/lock ', &
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG") || exit 1; ', &
-                'echo -e "\x1b[32mImage locked: ', trim(image_id), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Image locked: ', trim(image_id), '"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'unlock' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(50A)') &
@@ -2284,9 +2283,9 @@ contains
                 'rm -f "$HF"; [ $PE -eq 0 ] || exit 1; ', &
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$RESPBODY" | jq -r ".challenge_id // empty"); ', &
-                'echo -e "\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m" >&2; ', &
+                'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
                 'echo -n "Enter OTP: " >&2; read OTP; ', &
-                'if [ -z "$OTP" ]; then echo -e "\x1b[31mError: Operation cancelled\x1b[0m" >&2; exit 1; fi; ', &
+                'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/images/', trim(image_id), '/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(sh -c "$UNSB_CURL" _ -X POST $UN_API/images/', trim(image_id), '/unlock ', &
@@ -2294,10 +2293,10 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS2" -H "X-Signature: $SIG2" ', &
                 '-H "X-Sudo-OTP: $OTP" -H "X-Sudo-Challenge: $CHALLENGE_ID" -d "$BODY") || exit 1; ', &
-                'echo -e "\x1b[32mImage unlocked: ', trim(image_id), '\x1b[0m"; ', &
+                'printf "\033[32m%s\033[0m\n" "Image unlocked: ', trim(image_id), '"; ', &
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
-                'echo -e "\x1b[32mImage unlocked: ', trim(image_id), '\x1b[0m"; ', &
-                'else echo -e "\x1b[31mError: HTTP $HTTP_CODE\x1b[0m" >&2; echo "$RESPBODY" >&2; exit 1; fi'
+                'printf "\033[32m%s\033[0m\n" "Image unlocked: ', trim(image_id), '"; ', &
+                'else printf "\033[31m%s\033[0m\n" "Error: HTTP $HTTP_CODE" >&2; echo "$RESPBODY" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'publish' .and. len_trim(image_id) > 0) then
             if (len_trim(source_type) == 0) then
@@ -2314,7 +2313,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mImage published\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Image published"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{"source_type":"', trim(source_type), '","source_id":"', trim(image_id), '"}''; ', &
@@ -2325,7 +2324,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mImage published\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Image published"'
             end if
             call run_cli(full_cmd)
         else if (trim(operation) == 'visibility' .and. len_trim(image_id) > 0 .and. len_trim(visibility_mode) > 0) then
@@ -2338,7 +2337,7 @@ contains
                 '-H "Authorization: Bearer ', trim(public_key), '" ', &
                 '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                 '-d "$BODY") || exit 1; ', &
-                'echo -e "\x1b[32mImage visibility set to ', trim(visibility_mode), '\x1b[0m"'
+                'printf "\033[32m%s\033[0m\n" "Image visibility set to ', trim(visibility_mode), '"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'spawn' .and. len_trim(image_id) > 0) then
             if (len_trim(name) > 0 .and. len_trim(ports) > 0) then
@@ -2351,7 +2350,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mService spawned from image\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Service spawned from image"'
             else if (len_trim(name) > 0) then
                 write(full_cmd, '(25A)') &
                     'BODY=''{"name":"', trim(name), '"}''; ', &
@@ -2362,7 +2361,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mService spawned from image\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Service spawned from image"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{}''; ', &
@@ -2373,7 +2372,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mService spawned from image\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Service spawned from image"'
             end if
             call run_cli(full_cmd)
         else if (trim(operation) == 'clone' .and. len_trim(image_id) > 0) then
@@ -2387,7 +2386,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mImage cloned\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Image cloned"'
             else
                 write(full_cmd, '(25A)') &
                     'BODY=''{}''; ', &
@@ -2398,7 +2397,7 @@ contains
                     '-H "Authorization: Bearer ', trim(public_key), '" ', &
                     '-H "X-Timestamp: $TS" -H "X-Signature: $SIG" ', &
                     '-d "$BODY") || exit 1; printf "%s\n" "$R" | jq .; ', &
-                    'echo -e "\x1b[32mImage cloned\x1b[0m"'
+                    'printf "\033[32m%s\033[0m\n" "Image cloned"'
             end if
             call run_cli(full_cmd)
         else
