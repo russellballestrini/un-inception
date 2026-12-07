@@ -1528,14 +1528,14 @@ sub image-set-visibility(Str $image-id, Str $visibility, Str :$public-key, Str :
 
 #| Grant access to an image for another API key
 sub image-grant-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
-    my %payload = trusted_api_key => $trusted-api-key;
+    my %payload = api_key => $trusted-api-key;
     api-request("/images/{$image-id}/grant", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Revoke access to an image from another API key
 sub image-revoke-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
-    my %payload = trusted_api_key => $trusted-api-key;
+    my %payload = api_key => $trusted-api-key;
     api-request("/images/{$image-id}/revoke", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }

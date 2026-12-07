@@ -382,7 +382,7 @@ defmodule Un do
 
     os_json = os_json(Keyword.get(opts, :os))
 
-    json = "{\"shell\":\"#{shell}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
+    json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
     response = api_post("/sessions", json, opts)
 
     %{
@@ -852,7 +852,7 @@ defmodule Un do
   """
   @spec image_set_visibility(String.t(), String.t(), keyword()) :: boolean()
   def image_set_visibility(image_id, visibility, opts \\ []) do
-    json = "{\"visibility\":\"#{visibility}\"}"
+    json = "{\"visibility\":\"#{escape_json(visibility)}\"}"
     response = api_post("/images/#{image_id}/visibility", json, opts)
     not String.contains?(response, "\"error\"")
   end
@@ -862,7 +862,7 @@ defmodule Un do
   """
   @spec image_grant_access(String.t(), String.t(), keyword()) :: boolean()
   def image_grant_access(image_id, trusted_api_key, opts \\ []) do
-    json = "{\"trusted_api_key\":\"#{escape_json(trusted_api_key)}\"}"
+    json = "{\"api_key\":\"#{escape_json(trusted_api_key)}\"}"
     response = api_post("/images/#{image_id}/grant", json, opts)
     not String.contains?(response, "\"error\"")
   end
@@ -872,7 +872,7 @@ defmodule Un do
   """
   @spec image_revoke_access(String.t(), String.t(), keyword()) :: boolean()
   def image_revoke_access(image_id, trusted_api_key, opts \\ []) do
-    json = "{\"trusted_api_key\":\"#{escape_json(trusted_api_key)}\"}"
+    json = "{\"api_key\":\"#{escape_json(trusted_api_key)}\"}"
     response = api_post("/images/#{image_id}/revoke", json, opts)
     not String.contains?(response, "\"error\"")
   end
@@ -891,7 +891,7 @@ defmodule Un do
   """
   @spec image_transfer(String.t(), String.t(), keyword()) :: boolean()
   def image_transfer(image_id, to_api_key, opts \\ []) do
-    json = "{\"to_api_key\":\"#{to_api_key}\"}"
+    json = "{\"to_api_key\":\"#{escape_json(to_api_key)}\"}"
     response = api_post("/images/#{image_id}/transfer", json, opts)
     not String.contains?(response, "\"error\"")
   end
@@ -1658,7 +1658,7 @@ defmodule Un do
 
     os_json = os_json(Process.get(:target_os))
 
-    json = "{\"shell\":\"#{shell}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
+    json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
     response = curl_post(api_key, "/sessions", json)
     IO.puts("#{@yellow}Session created (WebSocket required)#{@reset}")
     IO.puts(response)
@@ -1917,7 +1917,7 @@ defmodule Un do
 
     os_json = os_json(Process.get(:target_os))
 
-    json = "{\"name\":\"#{name}\"#{ports_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{input_files_json}#{os_json}}"
+    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{input_files_json}#{os_json}}"
     response = curl_post(api_key, "/services", json)
     IO.puts("#{@green}Service created#{@reset}")
     IO.puts(response)
@@ -2066,7 +2066,7 @@ defmodule Un do
 
   defp image_command(["--visibility", image_id, mode | _]) do
     api_key = get_api_key()
-    json = "{\"visibility\":\"#{mode}\"}"
+    json = "{\"visibility\":\"#{escape_json(mode)}\"}"
     curl_post(api_key, "/images/#{image_id}/visibility", json)
     IO.puts("#{@green}Image visibility set to #{mode}#{@reset}")
   end

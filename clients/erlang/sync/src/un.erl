@@ -544,14 +544,14 @@ image_set_visibility(ImageId, Visibility, Opts) ->
 %% @doc Grant access to an image.
 image_grant_access(ImageId, TrustedApiKey) -> image_grant_access(ImageId, TrustedApiKey, #{}).
 image_grant_access(ImageId, TrustedApiKey, Opts) ->
-    Json = "{\"trusted_api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
+    Json = "{\"api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
     Response = api_post("/images/" ++ ImageId ++ "/grant", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Revoke access to an image.
 image_revoke_access(ImageId, TrustedApiKey) -> image_revoke_access(ImageId, TrustedApiKey, #{}).
 image_revoke_access(ImageId, TrustedApiKey, Opts) ->
-    Json = "{\"trusted_api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
+    Json = "{\"api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
     Response = api_post("/images/" ++ ImageId ++ "/revoke", Json, Opts),
     not_contains_error(Response).
 

@@ -891,6 +891,11 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
     }
 
     print YELLOW "Confirmation required. Check your email for a one-time code." RESET > "/dev/stderr"
+    # Never consume piped input as an OTP: require an interactive terminal.
+    if (system("test -t 0") != 0) {
+        print RED "Error: sudo OTP required but stdin is not a terminal; re-run interactively" RESET > "/dev/stderr"
+        return 0
+    }
     printf "Enter OTP: " > "/dev/stderr"
 
     # Read OTP from stdin
@@ -2072,7 +2077,7 @@ function image_set_visibility(id, visibility) {
 function image_grant_access(image_id, trusted_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
     endpoint = "/images/" image_id "/grant"
-    json = "{\"trusted_api_key\":\"" escape_json(trusted_key) "\"}"
+    json = "{\"api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
@@ -2092,7 +2097,7 @@ function image_grant_access(image_id, trusted_key    , timestamp, signature, sig
 function image_revoke_access(image_id, trusted_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response, body_tmp) {
     get_api_keys()
     endpoint = "/images/" image_id "/revoke"
-    json = "{\"trusted_api_key\":\"" escape_json(trusted_key) "\"}"
+    json = "{\"api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json

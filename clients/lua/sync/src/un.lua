@@ -1241,11 +1241,11 @@ function Un.image_set_visibility(image_id, visibility, opts)
 end
 
 function Un.image_grant_access(image_id, trusted_api_key, opts)
-    return Un.api_request("POST", "/images/" .. image_id .. "/grant", { trusted_api_key = trusted_api_key }, opts)
+    return Un.api_request("POST", "/images/" .. image_id .. "/grant", { api_key = trusted_api_key }, opts)
 end
 
 function Un.image_revoke_access(image_id, trusted_api_key, opts)
-    return Un.api_request("POST", "/images/" .. image_id .. "/revoke", { trusted_api_key = trusted_api_key }, opts)
+    return Un.api_request("POST", "/images/" .. image_id .. "/revoke", { api_key = trusted_api_key }, opts)
 end
 
 function Un.image_list_trusted(image_id, opts)

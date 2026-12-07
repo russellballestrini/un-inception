@@ -367,6 +367,12 @@ sub api_request_with_sudo {
         my $challenge_id = $response_data->{challenge_id} || '';
 
         print STDERR "${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}\n";
+        # Never consume piped input as an OTP: require an interactive terminal.
+        if (!-t STDIN) {
+            print STDERR "${RED}Error: sudo OTP required but stdin is not a terminal; re-run interactively${RESET}\n";
+            set_error("sudo OTP required but stdin is not a terminal");
+            return undef;
+        }
         print STDERR "Enter OTP: ";
 
         my $otp = <STDIN>;
@@ -863,13 +869,13 @@ sub image_set_visibility {
 sub image_grant_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
     _seg($image_id) or return undef;
-    return api_request('POST', "/images/$image_id/grant", { trusted_api_key => $trusted_api_key }, %opts);
+    return api_request('POST', "/images/$image_id/grant", { api_key => $trusted_api_key }, %opts);
 }
 
 sub image_revoke_access {
     my ($image_id, $trusted_api_key, %opts) = @_;
     _seg($image_id) or return undef;
-    return api_request('POST', "/images/$image_id/revoke", { trusted_api_key => $trusted_api_key }, %opts);
+    return api_request('POST', "/images/$image_id/revoke", { api_key => $trusted_api_key }, %opts);
 }
 
 sub image_list_trusted {
