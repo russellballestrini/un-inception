@@ -942,9 +942,24 @@
         (when fd (ignore-errors (sb-posix:close fd)))
         (unless done (ignore-errors (sb-posix:unlink tmp)))))))
 
+(defun symlink-path-p (path)
+  "True when PATH itself (not its target) is a symlink, dangling ones included.
+   Uses lstat(2), so it never follows the link. Missing PATH is not a symlink."
+  (handler-case
+      (sb-posix:s-islnk (sb-posix:stat-mode (sb-posix:lstat (namestring path))))
+    (sb-posix:syscall-error (c)
+      (if (eql (sb-posix:syscall-errno c) sb-posix:enoent)
+          nil
+          (error c)))))
+
 (defun rewrite-accounts-csv (path public-key new-secret)
   "Replace the secret on the line whose first field is PUBLIC-KEY. Every other line,
-   field, comment and the order stay as they are. Temp file (0600) + rename."
+   field, comment and the order stay as they are. Temp file (0600) + rename.
+   Refuses a symlinked PATH (returns NIL so our caller prints the new secret
+   instead of losing it): never read through or rewrite a link target."
+  (when (symlink-path-p path)
+    (format *error-output* "Warning: ~a is a symlink; not rewriting it~%" path)
+    (return-from rewrite-accounts-csv nil))
   (let* ((lines (uiop:split-string (read-file path) :separator '(#\Newline)))
          (changed nil)
          (new-lines
@@ -961,7 +976,7 @@
                                  line)))))
                    lines)))
     (when changed
-      (write-private-file (namestring (truename path)) (format nil "~{~a~^~%~}" new-lines)))
+      (write-private-file path (format nil "~{~a~^~%~}" new-lines)))
     changed))
 
 (defun stdin-tty-p ()
@@ -1020,7 +1035,11 @@
            (result nil)
            (api-err nil))
       (if otp-arg
-          (let ((challenge (and (probe-file challenge-file)
+          (let ((challenge (and (progn
+                                  (when (symlink-path-p challenge-file)
+                                    (format *error-output* "Error: refusing to read ~a: it is a symlink~%" challenge-file)
+                                    (uiop:quit 2))
+                                  (probe-file challenge-file))
                                 (string-trim '(#\Space #\Tab #\Newline #\Return) (read-file challenge-file)))))
             (unless challenge
               (format *error-output* "Error: no rotation in progress; run: un key --rotate~%")
