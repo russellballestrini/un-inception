@@ -3151,7 +3151,7 @@ public class UnsandboxApiException : Exception
         if (status == 402 || status == 403 || status == 429)
         {
             string url = ExtractUpgradeUrl(json);
-            if (url != null) sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy-credit)");
+            if (url != null) sb.Append("\nTop up credit: ").Append(url).Append(" (or: un key --buy 20 --coin CARD)");
         }
         if (status == 429)
         {
