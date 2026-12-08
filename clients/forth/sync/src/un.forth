@@ -241,6 +241,7 @@ SCR-MAX 4096 + constant CMD-MAX
 \ curl returns, so credentials and OTPs never show in ps / /proc/PID/cmdline.
 : curl-fn ( -- )
     s\" set -o pipefail; trap 'exit 1' USR1\n" cmd+
+    s\" unsb_pid() { case $1 in ''|*..*|*[!A-Za-z0-9._-]*) ;; *) [ ${#1} -le 256 ] && return 0 ;; esac; printf 'Error: invalid %s ID (need 1-256 chars of A-Za-z0-9._- and no ..)\\n' \"${2:-resource}\" >&2; exit 1; }\n" cmd+
     s\" curl() { local h b f a p= rc st ra msg url k v n=() hv=(); h=$(mktemp) || return 1; b=$(mktemp) || { rm -f \"$h\"; return 1; }; k=$(umask 077; mktemp) || { rm -f \"$h\" \"$b\"; return 1; }; " cmd+
     s\" while [ $# -gt 0 ]; do if [ \"$1\" = -H ] && [ $# -gt 1 ]; then hv+=(\"$2\"); shift 2; elif [ \"$1\" = --un-auth ]; then hv+=(\"Authorization: Bearer ${UNSB_PK:-${PUBLIC_KEY:-${PK-}}}\" \"X-Timestamp: ${UNSB_TS:-${TIMESTAMP:-${TS-}}}\" \"X-Signature: ${UNSB_SIG:-${SIGNATURE:-${SIG-}}}\"); shift; elif [ \"$1\" = --un-sudo ] && [ $# -gt 2 ]; then hv+=(\"X-Sudo-OTP: $2\" \"X-Sudo-Challenge: $3\"); shift 3; else n+=(\"$1\"); shift; fi; done; set -- \"${n[@]}\"; " cmd+
     s\" for v in \"${hv[@]}\"; do v=${v//$'\\r'/}; v=${v//$'\\n'/}; v=${v//\\\\/\\\\\\\\}; v=${v//\\\"/\\\\\\\"}; printf 'header = \"%s\"\\n' \"$v\" >>\"$k\"; done; " cmd+
@@ -467,6 +468,7 @@ variable sa-fid
     s\" SESSION_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -507,6 +509,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -527,6 +530,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -547,6 +551,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -568,6 +573,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -589,6 +595,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -632,6 +639,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2over r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" VCPU=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -663,6 +671,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -687,6 +696,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     4 sarg r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     5 r@ write-set-args
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
@@ -720,6 +730,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -740,6 +751,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -761,6 +773,7 @@ variable sa-fid
     s\" SERVICE_ID=" r@ write-file throw
     2over r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -862,6 +875,7 @@ variable sa-fid
     s\" if [ -n \"$ENV_CONTENT\" ]; then" r@ write-line throw
     s\"   SERVICE_ID=$(echo \"$RESP\" | jq -r '.id // empty')" r@ write-line throw
     s\"   if [ -n \"$SERVICE_ID\" ]; then" r@ write-line throw
+    s\"     unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\"     echo -e '\\x1b[33mSetting vault for service...\\x1b[0m'" r@ write-line throw
     s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
     s\"     MESSAGE=\"$TIMESTAMP:PUT:/services/$SERVICE_ID/env:$ENV_CONTENT\"" r@ write-line throw
@@ -1413,6 +1427,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1433,6 +1448,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1476,6 +1492,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1497,6 +1514,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1540,6 +1558,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2over r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" MODE=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1565,6 +1584,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1598,6 +1618,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1660,6 +1681,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2over r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" TRUSTED_KEY=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1685,6 +1707,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2over r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" TRUSTED_KEY=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1710,6 +1733,7 @@ variable rot-len
     s\" IMAGE_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1747,6 +1771,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1767,6 +1792,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1788,6 +1814,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1831,6 +1858,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1852,6 +1880,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
@@ -1895,6 +1924,7 @@ variable rot-len
     s\" SNAPSHOT_ID=" r@ write-file throw
     2dup r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SNAPSHOT_ID\" snapshot" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw

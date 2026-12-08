@@ -346,9 +346,48 @@ sh_quote(Value, Quoted) :-
 % Export Name=Value pairs for our next bash script. Request scripts reference
 % dynamic values only as "$UN_*" variables, never as interpolated text.
 un_env([]).
+un_env(['UN_ID'=Value|Rest]) :- !,
+    set_path_id(Value),
+    un_env(Rest).
 un_env([Name=Value|Rest]) :-
     setenv(Name, Value),
     un_env(Rest).
+
+% Resource IDs land in /jobs/, /sessions/, /services/, /snapshots/ and
+% /images/ URL paths. Reject anything that could change our path: empty,
+% longer than 256 characters, containing "..", or holding a character
+% outside [A-Za-z0-9._-].
+validate_path_id(Id) :-
+    format(atom(A), '~w', [Id]),
+    atom_length(A, Len),
+    (   Len =:= 0
+    ->  path_id_error(A, 'must not be empty')
+    ;   Len > 256
+    ->  path_id_error(A, 'longer than 256 characters')
+    ;   sub_atom(A, _, _, _, '..')
+    ->  path_id_error(A, 'must not contain ".."')
+    ;   atom_chars(A, Chars),
+        \+ forall(member(C, Chars), path_id_char(C))
+    ->  path_id_error(A, 'contains a character outside [A-Za-z0-9._-]')
+    ;   true
+    ).
+
+path_id_char(C) :-
+    char_code(C, X),
+    (   X >= 0'a, X =< 0'z
+    ;   X >= 0'A, X =< 0'Z
+    ;   X >= 0'0, X =< 0'9
+    ;   memberchk(C, ['.', '_', '-'])
+    ), !.
+
+path_id_error(Id, Why) :-
+    format(user_error, '\x1b[31mError: invalid resource ID "~w": ~w\x1b[0m~n', [Id, Why]),
+    halt(1).
+
+% Validate a resource ID, then export it as UN_ID for our request script.
+set_path_id(Id) :-
+    validate_path_id(Id),
+    setenv('UN_ID', Id).
 
 % Run a request command under bash with our hmac helper. Our secret reaches
 % it only through the UN_SK environment variable, never a command line; our
@@ -457,7 +496,7 @@ session_list :-
 % Session kill
 session_kill(SessionId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', SessionId),
+    set_path_id(SessionId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/sessions/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/sessions/$UN_ID" --un-auth >/dev/null && echo -e "\\x1b[32mSession terminated: $UN_ID\\x1b[0m"',
         []),
@@ -503,7 +542,7 @@ service_list :-
 % Service info
 service_info(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID" --un-auth | jq .',
         []),
@@ -512,7 +551,7 @@ service_info(ServiceId) :-
 % Service logs
 service_logs(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" --un-auth | jq -r ".logs"',
         []),
@@ -521,7 +560,7 @@ service_logs(ServiceId) :-
 % Service sleep
 service_sleep(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/freeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/freeze" --un-auth >/dev/null && echo -e "\\x1b[32mService frozen: $UN_ID\\x1b[0m"',
         []),
@@ -530,7 +569,7 @@ service_sleep(ServiceId) :-
 % Service wake
 service_wake(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/unfreeze:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/unfreeze" --un-auth >/dev/null && echo -e "\\x1b[32mService unfreezing: $UN_ID\\x1b[0m"',
         []),
@@ -539,7 +578,7 @@ service_wake(ServiceId) :-
 % Service destroy
 service_destroy(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" --un-auth); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; re-run interactively" >&2; exit 1; fi; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/services/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/services/$UN_ID" --un-auth --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mService destroyed: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
@@ -548,7 +587,7 @@ service_destroy(ServiceId) :-
 % Service resize
 service_resize(ServiceId, Vcpu) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     Ram is Vcpu * 2,
     format(atom(Cmd),
         'BODY=\'{\"vcpu\":~w}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:PATCH:/services/$UN_ID:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X PATCH "$UN_API/services/$UN_ID" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mService resized to ~w vCPU, ~w GB RAM\\x1b[0m"',
@@ -558,7 +597,7 @@ service_resize(ServiceId, Vcpu) :-
 % Service set unfreeze on demand
 service_set_unfreeze_on_demand(ServiceId, Enabled) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     (   Enabled = true
     ->  EnabledStr = 'true', Msg = 'enabled'
     ;   EnabledStr = 'false', Msg = 'disabled'
@@ -571,7 +610,7 @@ service_set_unfreeze_on_demand(ServiceId, Enabled) :-
 % Service env status
 service_env_status(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/env" --un-auth | jq .',
         []),
@@ -589,7 +628,7 @@ service_env_set(ServiceId, Envs, EnvFile) :-
 % Service env export
 service_env_export(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/env/export:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/env/export" --un-auth | jq -r ".content // empty"',
         []),
@@ -598,7 +637,7 @@ service_env_export(ServiceId) :-
 % Service env delete
 service_env_delete(ServiceId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ServiceId),
+    set_path_id(ServiceId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/services/$UN_ID/env:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/services/$UN_ID/env" --un-auth >/dev/null && echo -e "\\x1b[32mVault deleted for: $UN_ID\\x1b[0m"',
         []),
@@ -889,7 +928,7 @@ image_list :-
 % Image info
 image_info(ImageId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ImageId),
+    set_path_id(ImageId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images/$UN_ID" --un-auth | jq .',
         []),
@@ -898,7 +937,7 @@ image_info(ImageId) :-
 % Image delete
 image_delete(ImageId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ImageId),
+    set_path_id(ImageId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/images/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" --un-auth); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; re-run interactively" >&2; exit 1; fi; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:DELETE:/images/$UN_ID:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -w \'\\n%{http_code}\' -X DELETE "$UN_API/images/$UN_ID" --un-auth --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage deleted: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
@@ -907,7 +946,7 @@ image_delete(ImageId) :-
 % Image lock
 image_lock(ImageId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ImageId),
+    set_path_id(ImageId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/lock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/lock" --un-auth >/dev/null && echo -e "\\x1b[32mImage locked: $UN_ID\\x1b[0m"',
         []),
@@ -916,18 +955,19 @@ image_lock(ImageId) :-
 % Image unlock
 image_unlock(ImageId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ImageId),
+    set_path_id(ImageId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/unlock:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" --un-auth); HTTP_CODE=$(echo "$RESP" | tail -n1); BODY=$(echo "$RESP" | sed \'$d\'); if [ "$HTTP_CODE" = "428" ]; then CHALLENGE_ID=$(echo "$BODY" | jq -r \'.challenge_id // empty\'); echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; re-run interactively" >&2; exit 1; fi; echo -n "Enter OTP: " >&2; read OTP; if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; TS2=$(date +%s); MSG2="$TS2:POST:/images/$UN_ID/unlock:"; SIG2=$(hmac "$UN_SK" "$MSG2"); RESP2=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/images/$UN_ID/unlock" --un-auth --un-sudo "$OTP" "$CHALLENGE_ID"); HTTP2=$(echo "$RESP2" | tail -n1); if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then echo -e "\\x1b[32mImage unlocked: $UN_ID\\x1b[0m"; else echo "$BODY" | jq . 2>/dev/null || echo "$BODY"; exit 1; fi',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
 % Image publish
-image_publish(SourceId, SourceType, Name) :-
+image_publish(SourceId, SourceType, Name, Description) :-
     get_secret_key(SecretKey),
-    un_env(['UN_SRC_ID'=SourceId, 'UN_SRC_TYPE'=SourceType, 'UN_NAME'=Name]),
+    un_env(['UN_SRC_ID'=SourceId, 'UN_SRC_TYPE'=SourceType, 'UN_NAME'=Name,
+            'UN_DESCRIPTION'=Description]),
     format(atom(Cmd),
-        'BODY=$(jq -cn \'{source_type: env.UN_SRC_TYPE, source_id: env.UN_SRC_ID} + (if env.UN_NAME != "" then {name: env.UN_NAME} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq . && echo -e "\\x1b[32mImage published\\x1b[0m"',
+        'BODY=$(jq -cn \'{source_type: env.UN_SRC_TYPE, source_id: env.UN_SRC_ID} + (if env.UN_NAME != "" then {name: env.UN_NAME} else {} end) + (if env.UN_DESCRIPTION != "" then {description: env.UN_DESCRIPTION} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq . && echo -e "\\x1b[32mImage published\\x1b[0m"',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -979,7 +1019,7 @@ image_access(Action, ImageId, Key) :-
 % Image trusted keys (trusted_keys, falling back to trusted)
 image_trusted(ImageId) :-
     get_secret_key(SecretKey),
-    setenv('UN_ID', ImageId),
+    set_path_id(ImageId),
     format(atom(Cmd),
         'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/images/$UN_ID/trusted:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/images/$UN_ID/trusted" --un-auth | jq ".trusted_keys // .trusted // []"',
         []),
@@ -1003,7 +1043,8 @@ handle_image(['--lock', ImageId|_]) :- !, image_lock(ImageId).
 handle_image(['--unlock', ImageId|_]) :- !, image_unlock(ImageId).
 handle_image(['--publish', SourceId, '--source-type', SourceType|Rest]) :- !,
     parse_image_name(Rest, '', Name),
-    image_publish(SourceId, SourceType, Name).
+    parse_image_description(Rest, '', Description),
+    image_publish(SourceId, SourceType, Name, Description).
 handle_image(['--publish', _|_]) :- !,
     write(user_error, '\x1b[31mError: --publish requires --source-type (service or snapshot)\x1b[0m\n'),
     halt(1).
@@ -1029,6 +1070,11 @@ handle_image(_) :-
 parse_image_name([], Name, Name).
 parse_image_name(['--name', N|_], _, N) :- !.
 parse_image_name([_|Rest], Name, NameOut) :- parse_image_name(Rest, Name, NameOut).
+
+% Parse --description from arguments
+parse_image_description([], D, D).
+parse_image_description(['--description', D|_], _, D) :- !.
+parse_image_description([_|Rest], D, DOut) :- parse_image_description(Rest, D, DOut).
 
 % Parse --name and --ports for spawn
 parse_spawn_args([], Name, Ports, Name, Ports).
@@ -1287,6 +1333,7 @@ main(Argv) :-
         write(user_error, '  --lock ID           Lock image\n'),
         write(user_error, '  --unlock ID         Unlock image\n'),
         write(user_error, '  --publish ID --source-type TYPE  Publish image\n'),
+        write(user_error, '      [--name NAME] [--description TEXT]  Optional image name/description\n'),
         write(user_error, '  --visibility ID MODE Set visibility\n'),
         write(user_error, '  --spawn ID          Spawn service from image\n'),
         write(user_error, '  --clone ID          Clone an image\n'),
@@ -1564,7 +1611,7 @@ handle_snapshot_cmd(['-l'|_], SecretKey) :- !,
     handle_snapshot_cmd(['--list'], SecretKey).
 
 handle_snapshot_cmd(['--info', Id|_], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'SIG=$(hmac "$UN_SK" "$TS:GET:/snapshots/$UN_ID:"); ',
@@ -1574,7 +1621,7 @@ handle_snapshot_cmd(['--info', Id|_], SecretKey) :- !,
     signed_shell(SecretKey, Cmd).
 
 handle_snapshot_cmd(['--delete', Id|_], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'SIG=$(hmac "$UN_SK" "$TS:DELETE:/snapshots/$UN_ID:"); ',
@@ -1600,7 +1647,7 @@ handle_snapshot_cmd(['--delete', Id|_], SecretKey) :- !,
     signed_shell(SecretKey, Cmd).
 
 handle_snapshot_cmd(['--lock', Id|_], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'SIG=$(hmac "$UN_SK" "$TS:POST:/snapshots/$UN_ID/lock:"); ',
@@ -1611,7 +1658,7 @@ handle_snapshot_cmd(['--lock', Id|_], SecretKey) :- !,
     signed_shell(SecretKey, Cmd).
 
 handle_snapshot_cmd(['--unlock', Id|_], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'BODY="{}"; ',
@@ -1642,7 +1689,7 @@ handle_snapshot_cmd(['--unlock', Id|_], SecretKey) :- !,
     signed_shell(SecretKey, Cmd).
 
 handle_snapshot_cmd(['--restore', Id|_], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     atomic_list_concat([
         'TS=$(date +%s); ',
         'BODY="{}"; ',
@@ -1656,7 +1703,7 @@ handle_snapshot_cmd(['--restore', Id|_], SecretKey) :- !,
     signed_shell(SecretKey, Cmd).
 
 handle_snapshot_cmd(['--clone', Id|Rest], SecretKey) :- !,
-    setenv('UN_ID', Id),
+    set_path_id(Id),
     parse_snapshot_clone_args(Rest, Type, Name, Ports, Shell),
     (   Type = ''
     ->  write(user_error, '\x1b[31mError: --type required for --clone (session or service)\x1b[0m\n'),

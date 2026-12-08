@@ -265,6 +265,54 @@ static NSString* const YELLOW = @"\033[33m";
 static NSString* const RESET = @"\033[0m";
 
 // ============================================================================
+// Path-segment validation
+// ============================================================================
+
+/**
+ * A resource ID is safe to interpolate into /jobs/, /sessions/, /services/,
+ * /snapshots/ or /images/ URLs only when it is 1..256 chars of [A-Za-z0-9._-]
+ * and never contains "..".
+ */
+BOOL UNIsValidPathId(NSString* resourceId) {
+    if (![resourceId isKindOfClass:[NSString class]]) return NO;
+    NSUInteger len = [resourceId length];
+    if (len == 0 || len > 256) return NO;
+    if ([resourceId rangeOfString:@".."].location != NSNotFound) return NO;
+    {
+        NSUInteger i;
+        for (i = 0; i < len; i++) {
+            unichar c = [resourceId characterAtIndex:i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                  || c == '.' || c == '_' || c == '-')) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+/** Library form: error dictionary for an invalid ID (nil when the ID is valid). */
+NSDictionary* UNPathIdError(NSString* resourceId) {
+    if (UNIsValidPathId(resourceId)) return nil;
+    return [NSDictionary dictionaryWithObjectsAndKeys:
+        @"invalid resource id: must be 1-256 chars of [A-Za-z0-9._-] and must not contain '..'", @"error",
+        [NSNumber numberWithBool:NO], @"success", nil];
+}
+
+/** CLI form: print a clean error and exit 1 before any request is made. */
+NSString* UNRequirePathId(NSString* resourceId) {
+    if (!UNIsValidPathId(resourceId)) {
+        NSString* shown = [resourceId isKindOfClass:[NSString class]] ? resourceId : @"";
+        if ([shown length] > 64) shown = [[shown substringToIndex:64] stringByAppendingString:@"..."];
+        fprintf(stderr, "%sError: invalid resource id '%s': must be 1-256 chars of [A-Za-z0-9._-]"
+                " and must not contain '..'%s\n",
+                [RED UTF8String], [shown UTF8String], [RESET UTF8String]);
+        exit(1);
+    }
+    return resourceId;
+}
+
+// ============================================================================
 // Extension to Language Mapping
 // ============================================================================
 
@@ -1506,6 +1554,8 @@ NSString* UNDetectLanguage(NSString* filename) {
 }
 
 - (NSDictionary*)getJob:(NSString*)jobId {
+    NSDictionary* idError = UNPathIdError(jobId);
+    if (idError) return idError;
     NSString* endpoint = [NSString stringWithFormat:@"/jobs/%@", jobId];
     return [self apiRequest:endpoint method:@"GET" data:nil];
 }
@@ -1515,6 +1565,8 @@ NSString* UNDetectLanguage(NSString* filename) {
 }
 
 - (NSDictionary*)wait:(NSString*)jobId maxPolls:(int)maxPolls {
+    NSDictionary* idError = UNPathIdError(jobId);
+    if (idError) return idError;
     NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
 
     int rateLimitHits = 0;
@@ -1549,6 +1601,8 @@ NSString* UNDetectLanguage(NSString* filename) {
 }
 
 - (NSDictionary*)cancelJob:(NSString*)jobId {
+    NSDictionary* idError = UNPathIdError(jobId);
+    if (idError) return idError;
     NSString* endpoint = [NSString stringWithFormat:@"/jobs/%@", jobId];
     return [self apiRequest:endpoint method:@"DELETE" data:nil];
 }
@@ -1931,6 +1985,7 @@ NSString* buildEnvContent(NSArray* envVars, NSString* envFile) {
 
 // Service vault functions
 void serviceEnvStatus(NSString* serviceId, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env", serviceId];
     NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
     NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -1939,6 +1994,7 @@ void serviceEnvStatus(NSString* serviceId, NSString* publicKey, NSString* secret
 }
 
 void serviceEnvSet(NSString* serviceId, NSString* content, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env", serviceId];
     NSDictionary* result = apiRequestPutTextCLI(endpoint, content, publicKey, secretKey);
     NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -1947,6 +2003,7 @@ void serviceEnvSet(NSString* serviceId, NSString* content, NSString* publicKey, 
 }
 
 void serviceEnvExport(NSString* serviceId, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env/export", serviceId];
     NSDictionary* result = apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
     if ([result objectForKey:@"content"]) {
@@ -1955,6 +2012,7 @@ void serviceEnvExport(NSString* serviceId, NSString* publicKey, NSString* secret
 }
 
 void serviceEnvDelete(NSString* serviceId, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env", serviceId];
     apiRequestCLI(endpoint, @"DELETE", nil, publicKey, secretKey);
     printf("%sVault deleted for: %s%s\n", [GREEN UTF8String], [serviceId UTF8String], [RESET UTF8String]);
@@ -2167,6 +2225,7 @@ void cmdSession(NSArray* args) {
     }
 
     if (killId) {
+        UNRequirePathId(killId);
         NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@", killId];
         apiRequestCLI(endpoint, @"DELETE", nil, publicKey, secretKey);
         printf("%sSession terminated: %s%s\n", [GREEN UTF8String], [killId UTF8String], [RESET UTF8String]);
@@ -2214,6 +2273,7 @@ void cmdSession(NSArray* args) {
  * Set unfreeze_on_demand flag for a service.
  */
 void setServiceUnfreezeOnDemand(NSString* serviceId, BOOL enabled, NSString* publicKey, NSString* secretKey) {
+    UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@", serviceId];
     NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithBool:enabled], @"unfreeze_on_demand", nil];
     apiRequestCLI(endpoint, @"PATCH", payload, publicKey, secretKey);
@@ -2366,6 +2426,7 @@ void cmdService(NSArray* args) {
     }
 
     if (infoId) {
+        UNRequirePathId(infoId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -2375,6 +2436,7 @@ void cmdService(NSArray* args) {
     }
 
     if (logsId) {
+        UNRequirePathId(logsId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs", logsId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         printf("%s", [[result objectForKey:@"logs"] UTF8String]);
@@ -2382,6 +2444,7 @@ void cmdService(NSArray* args) {
     }
 
     if (sleepId) {
+        UNRequirePathId(sleepId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/freeze", sleepId];
         apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
         printf("%sService frozen: %s%s\n", [GREEN UTF8String], [sleepId UTF8String], [RESET UTF8String]);
@@ -2389,6 +2452,7 @@ void cmdService(NSArray* args) {
     }
 
     if (wakeId) {
+        UNRequirePathId(wakeId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/unfreeze", wakeId];
         apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
         printf("%sService unfreezing: %s%s\n", [GREEN UTF8String], [wakeId UTF8String], [RESET UTF8String]);
@@ -2396,6 +2460,7 @@ void cmdService(NSArray* args) {
     }
 
     if (destroyId) {
+        UNRequirePathId(destroyId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@", destroyId];
         NSInteger statusCode = 0;
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"DELETE", nil, publicKey, secretKey, &statusCode);
@@ -2983,6 +3048,8 @@ void cmdImage(NSArray* args) {
     UNGetApiKeysCLI(&publicKey, &secretKey);
 
     BOOL listMode = NO;
+    NSString* listFilter = nil;
+    NSString* description = nil;
     NSString* infoId = nil;
     NSString* deleteId = nil;
     NSString* lockId = nil;
@@ -3008,6 +3075,17 @@ void cmdImage(NSArray* args) {
             NSString* arg = [args objectAtIndex:i];
             if ([arg isEqualToString:@"--list"] || [arg isEqualToString:@"-l"]) {
                 listMode = YES;
+            } else if ([arg isEqualToString:@"--owned"]) {
+                listMode = YES;
+                listFilter = @"owned";
+            } else if ([arg isEqualToString:@"--shared"]) {
+                listMode = YES;
+                listFilter = @"shared";
+            } else if ([arg isEqualToString:@"--public"]) {
+                listMode = YES;
+                listFilter = @"public";
+            } else if ([arg isEqualToString:@"--description"] && i + 1 < [args count]) {
+                description = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--info"] && i + 1 < [args count]) {
                 infoId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--delete"] && i + 1 < [args count]) {
@@ -3048,7 +3126,9 @@ void cmdImage(NSArray* args) {
     }
 
     if (listMode) {
-        NSDictionary* result = apiRequestCLI(@"/images", @"GET", nil, publicKey, secretKey);
+        // --owned / --shared / --public map to GET /images/{owned,shared,public}
+        NSString* listEndpoint = listFilter ? [NSString stringWithFormat:@"/images/%@", listFilter] : @"/images";
+        NSDictionary* result = apiRequestCLI(listEndpoint, @"GET", nil, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
         NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
         printf("%s\n", [jsonString UTF8String]);
@@ -3056,6 +3136,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (infoId) {
+        UNRequirePathId(infoId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3065,6 +3146,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (deleteId) {
+        UNRequirePathId(deleteId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@", deleteId];
         NSInteger statusCode = 0;
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"DELETE", nil, publicKey, secretKey, &statusCode);
@@ -3087,6 +3169,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (lockId) {
+        UNRequirePathId(lockId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/lock", lockId];
         apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
         printf("%sImage locked: %s%s\n", [GREEN UTF8String], [lockId UTF8String], [RESET UTF8String]);
@@ -3094,6 +3177,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (unlockId) {
+        UNRequirePathId(unlockId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/unlock", unlockId];
         NSInteger statusCode = 0;
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey, &statusCode);
@@ -3126,6 +3210,7 @@ void cmdImage(NSArray* args) {
             publishId, @"source_id",
             nil]];
         if (name) [payload setObject:name forKey:@"name"];
+        if ([description length] > 0) [payload setObject:description forKey:@"description"];
 
         NSDictionary* result = apiRequestCLI(@"/images", @"POST", payload, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3136,6 +3221,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (visibilityId && visibilityMode) {
+        UNRequirePathId(visibilityId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/visibility", visibilityId];
         NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:visibilityMode, @"visibility", nil];
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
@@ -3144,6 +3230,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (spawnId) {
+        UNRequirePathId(spawnId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/spawn", spawnId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         if (name) [payload setObject:name forKey:@"name"];
@@ -3169,9 +3256,11 @@ void cmdImage(NSArray* args) {
     }
 
     if (cloneId) {
+        UNRequirePathId(cloneId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/clone", cloneId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         if (name) [payload setObject:name forKey:@"name"];
+        if ([description length] > 0) [payload setObject:description forKey:@"description"];
 
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3186,6 +3275,7 @@ void cmdImage(NSArray* args) {
             fprintf(stderr, "%sError: --grant requires --trusted-key%s\n", [RED UTF8String], [RESET UTF8String]);
             exit(1);
         }
+        UNRequirePathId(grantId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/grant", grantId];
         NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"api_key", nil];
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
@@ -3198,6 +3288,7 @@ void cmdImage(NSArray* args) {
             fprintf(stderr, "%sError: --revoke requires --trusted-key%s\n", [RED UTF8String], [RESET UTF8String]);
             exit(1);
         }
+        UNRequirePathId(revokeId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/revoke", revokeId];
         NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:trustedKey, @"api_key", nil];
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
@@ -3206,6 +3297,7 @@ void cmdImage(NSArray* args) {
     }
 
     if (trustedId) {
+        UNRequirePathId(trustedId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/trusted", trustedId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3219,6 +3311,7 @@ void cmdImage(NSArray* args) {
             fprintf(stderr, "%sError: --transfer requires --to-key%s\n", [RED UTF8String], [RESET UTF8String]);
             exit(1);
         }
+        UNRequirePathId(transferId);
         NSString* endpoint = [NSString stringWithFormat:@"/images/%@/transfer", transferId];
         NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:toKey, @"to_api_key", nil];
         NSInteger statusCode = 0;
@@ -3243,7 +3336,7 @@ void cmdImage(NSArray* args) {
         return;
     }
 
-    fprintf(stderr, "%sError: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer%s\n",
+    fprintf(stderr, "%sError: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer%s\n",
             [RED UTF8String], [RESET UTF8String]);
     exit(1);
 }
@@ -3313,6 +3406,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (infoId) {
+        UNRequirePathId(infoId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@", infoId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3322,6 +3416,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (sessionId) {
+        UNRequirePathId(sessionId);
         NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/snapshot", sessionId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         if (name) [payload setObject:name forKey:@"name"];
@@ -3336,6 +3431,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (serviceId) {
+        UNRequirePathId(serviceId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/snapshot", serviceId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         if (name) [payload setObject:name forKey:@"name"];
@@ -3350,6 +3446,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (restoreId) {
+        UNRequirePathId(restoreId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/restore", restoreId];
         NSDictionary* result = apiRequestCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey);
         NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
@@ -3360,6 +3457,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (deleteId) {
+        UNRequirePathId(deleteId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@", deleteId];
         NSInteger statusCode = 0;
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"DELETE", nil, publicKey, secretKey, &statusCode);
@@ -3382,6 +3480,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (lockId) {
+        UNRequirePathId(lockId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/lock", lockId];
         apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
         printf("%sSnapshot locked: %s%s\n", [GREEN UTF8String], [lockId UTF8String], [RESET UTF8String]);
@@ -3389,6 +3488,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (unlockId) {
+        UNRequirePathId(unlockId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/unlock", unlockId];
         NSInteger statusCode = 0;
         NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey, &statusCode);
@@ -3411,6 +3511,7 @@ void cmdSnapshot(NSArray* args) {
     }
 
     if (cloneId) {
+        UNRequirePathId(cloneId);
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/clone", cloneId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
         [payload setObject:(cloneType ?: @"session") forKey:@"type"];
@@ -3853,6 +3954,9 @@ void showHelp(void) {
     printf("  --bootstrap CMD Bootstrap command\n\n");
     printf("Image options:\n");
     printf("  --list, -l          List all images\n");
+    printf("  --owned             List only images you own\n");
+    printf("  --shared            List images shared with you\n");
+    printf("  --public            List public images\n");
     printf("  --info ID           Get image details\n");
     printf("  --delete ID         Delete an image\n");
     printf("  --lock ID           Lock image to prevent deletion\n");
@@ -3863,6 +3967,7 @@ void showHelp(void) {
     printf("  --spawn ID          Spawn new service from image\n");
     printf("  --clone ID          Clone an image\n");
     printf("  --name NAME         Name for spawned service or cloned image\n");
+    printf("  --description TEXT  Description for published or cloned image\n");
     printf("  --ports PORTS       Ports for spawned service\n\n");
     printf("Languages options:\n");
     printf("  --json          Output as JSON array\n\n");

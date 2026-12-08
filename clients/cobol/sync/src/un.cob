@@ -77,7 +77,9 @@
        01  WS-ARG3             PIC X(256).
        01  WS-COMMAND          PIC X(32).
        01  WS-OPERATION        PIC X(32).
-       01  WS-ID               PIC X(256).
+      *> Resource ids are 1024 wide so an over-long id (> 256) is seen
+      *> and rejected by VALIDATE-PATH-ID rather than silently truncated
+       01  WS-ID               PIC X(1024).
        01  WS-NAME             PIC X(256).
        01  WS-PORTS            PIC X(256).
        01  WS-DOMAINS          PIC X(256).
@@ -92,7 +94,7 @@
        01  WS-SVC-ENVS         PIC X(2048).
        01  WS-SVC-ENV-FILE     PIC X(256).
        01  WS-ENV-ACTION       PIC X(32).
-       01  WS-ENV-TARGET       PIC X(256).
+       01  WS-ENV-TARGET       PIC X(1024).
        01  WS-VCPU             PIC 9(2) VALUE 0.
        01  WS-VCPU-STR         PIC X(8).
        01  WS-RAM              PIC 9(4) VALUE 0.
@@ -102,6 +104,13 @@
        01  WS-IMAGE-FILTER     PIC X(16).
        01  WS-IMAGE-ACTION     PIC X(16).
        01  WS-IMAGE-KEY        PIC X(256).
+       01  WS-IMAGE-DESC       PIC X(1024).
+       01  WS-PID-VAL          PIC X(1024).
+       01  WS-PID-LEN          PIC 9(4) VALUE 0.
+       01  WS-PID-I            PIC 9(4) VALUE 0.
+       01  WS-PID-HITS         PIC 9(4) VALUE 0.
+       01  WS-PID-CH           PIC X.
+       01  WS-PID-BAD          PIC X VALUE "N".
        01  WS-ARG4             PIC X(256).
        01  WS-ARG5             PIC X(256).
        01  WS-UNFREEZE-ON-DEMAND PIC X(8).
@@ -1769,6 +1778,8 @@
                DISPLAY "Error: Use --list, --info, --delete, "
                    "--lock, --unlock, --publish, --visibility, "
                    "--spawn, --clone, --owned, --shared, --public, "
+                   "--publish ID --source-type T [--name N] "
+                   "[--description TEXT], "
                    "--grant ID KEY, --revoke ID KEY, --trusted ID, "
                    "or --transfer ID KEY" UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -1907,15 +1918,18 @@
            PERFORM RUN-SYSTEM-CMD.
 
        PARSE-IMAGE-PUBLISH-ARGS.
-      *> Parse --source-type and --name for publish
+      *> Parse --source-type, --name and --description for publish
            MOVE SPACES TO WS-IMAGE-SOURCE-TYPE.
            MOVE SPACES TO WS-NAME.
+           MOVE SPACES TO WS-IMAGE-DESC.
            ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
            PERFORM UNTIL WS-ARG3 = SPACES
                IF WS-ARG3 = "--source-type"
                    ACCEPT WS-IMAGE-SOURCE-TYPE FROM ARGUMENT-VALUE
                ELSE IF WS-ARG3 = "--name"
                    ACCEPT WS-NAME FROM ARGUMENT-VALUE
+               ELSE IF WS-ARG3 = "--description"
+                   ACCEPT WS-IMAGE-DESC FROM ARGUMENT-VALUE
                END-IF
                ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
            END-PERFORM.
@@ -1925,15 +1939,20 @@
            IF WS-IMAGE-SOURCE-TYPE = SPACES
                DISPLAY "Error: --publish requires --source-type "
                    "(service or snapshot)" UPON SYSERR
+               DISPLAY "Usage: un.cob image --publish ID --source-type "
+                   "TYPE [--name NAME] [--description TEXT]" UPON SYSERR
                MOVE 1 TO RETURN-CODE
                STOP RUN
            END-IF.
 
-      *> Build publish request (jq escapes every value)
+      *> Build publish request (jq escapes every value; the description
+      *> is read from env.UN_IMG_DESC, never placed on any argv)
            STRING "TS=$(date +%s); "
                "BODY=$(jq -cn --arg t ""$UN_SRC_TYPE"" --arg i ""$UN_ID"" "
                "--arg n ""$UN_NAME"" '{source_type: $t, source_id: $i} + "
-               "(if $n != """" then {name: $n} else {} end)') || exit 1; "
+               "(if $n != """" then {name: $n} else {} end) + "
+               "(if (env.UN_IMG_DESC // """") != """" then "
+               "{description: env.UN_IMG_DESC} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
                "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
@@ -2713,6 +2732,8 @@
            DISPLAY WS-IMAGE-ACTION UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_IMG_KEY" UPON ENVIRONMENT-NAME.
            DISPLAY WS-IMAGE-KEY UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_IMG_DESC" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-IMAGE-DESC UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_TYPE" UPON ENVIRONMENT-NAME.
            DISPLAY WS-TYPE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_SHELL" UPON ENVIRONMENT-NAME.
@@ -2725,6 +2746,21 @@
        RUN-SYSTEM-CMD.
       *> Run WS-CURL-CMD through /bin/sh and propagate its exit status.
       *> SYSTEM hands back the raw wait status (exit code * 256).
+      *> Any script that splices $UN_ID / $UN_TARGET into a /jobs/,
+      *> /sessions/, /services/, /snapshots/ or /images/ path has that
+      *> id checked first; an invalid id exits 1 with no request sent.
+           MOVE 0 TO WS-PID-HITS.
+           INSPECT WS-CURL-CMD TALLYING WS-PID-HITS FOR ALL "$UN_ID".
+           IF WS-PID-HITS > 0
+               MOVE WS-ID TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+           END-IF.
+           MOVE 0 TO WS-PID-HITS.
+           INSPECT WS-CURL-CMD TALLYING WS-PID-HITS FOR ALL "$UN_TARGET".
+           IF WS-PID-HITS > 0
+               MOVE WS-ENV-TARGET TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+           END-IF.
            PERFORM EXPORT-REQUEST-ENV.
            CALL "SYSTEM" USING WS-CURL-CMD
                RETURNING WS-EXIT-CODE.
@@ -2735,3 +2771,46 @@
       *> STRING never blanks the rest of its target: clear our command so
       *> it cannot trail into the next one built here
            MOVE SPACES TO WS-CURL-CMD.
+
+       VALIDATE-PATH-ID.
+      *> Reject a resource id (in WS-PID-VAL) that is empty, longer than
+      *> 256 chars, contains "..", or has any char outside [A-Za-z0-9._-]
+      *> before it is interpolated into a URL path segment.
+           MOVE "N" TO WS-PID-BAD.
+           IF WS-PID-VAL = SPACES
+               MOVE "Y" TO WS-PID-BAD
+               MOVE 0 TO WS-PID-LEN
+           ELSE
+               MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-PID-VAL TRAILING))
+                   TO WS-PID-LEN
+           END-IF.
+           IF WS-PID-LEN > 256
+               MOVE "Y" TO WS-PID-BAD
+           END-IF.
+           IF WS-PID-BAD = "N"
+               MOVE 0 TO WS-PID-HITS
+               INSPECT WS-PID-VAL(1:WS-PID-LEN)
+                   TALLYING WS-PID-HITS FOR ALL ".."
+               IF WS-PID-HITS > 0
+                   MOVE "Y" TO WS-PID-BAD
+               END-IF
+           END-IF.
+           IF WS-PID-BAD = "N"
+               PERFORM VARYING WS-PID-I FROM 1 BY 1
+                   UNTIL WS-PID-I > WS-PID-LEN OR WS-PID-BAD = "Y"
+                   MOVE WS-PID-VAL(WS-PID-I:1) TO WS-PID-CH
+                   IF NOT ((WS-PID-CH >= "A" AND WS-PID-CH <= "Z")
+                       OR (WS-PID-CH >= "a" AND WS-PID-CH <= "z")
+                       OR (WS-PID-CH >= "0" AND WS-PID-CH <= "9")
+                       OR WS-PID-CH = "." OR WS-PID-CH = "_"
+                       OR WS-PID-CH = "-")
+                       MOVE "Y" TO WS-PID-BAD
+                   END-IF
+               END-PERFORM
+           END-IF.
+           IF WS-PID-BAD = "Y"
+               DISPLAY "Error: invalid resource id (must be 1-256 chars "
+                   "of [A-Za-z0-9._-], no '..')" UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.

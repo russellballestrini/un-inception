@@ -511,7 +511,7 @@ $MAX_ENV_CONTENT_SIZE = 65536
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
-    return Invoke-Api -Endpoint "/services/$ServiceId/env"
+    return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/env"
 }
 
 function Invoke-ServiceEnvSet {
@@ -522,21 +522,21 @@ function Invoke-ServiceEnvSet {
         return $false
     }
 
-    $result = Invoke-ApiText -Endpoint "/services/$ServiceId/env" -Method "PUT" -Body $EnvContent
+    $result = Invoke-ApiText -Endpoint "/services/$(Assert-PathId $ServiceId)/env" -Method "PUT" -Body $EnvContent
     return $result.Success
 }
 
 function Invoke-ServiceEnvExport {
     param($ServiceId)
 
-    return Invoke-Api -Endpoint "/services/$ServiceId/env/export" -Method "POST" -Body "{}"
+    return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/env/export" -Method "POST" -Body "{}"
 }
 
 function Invoke-ServiceEnvDelete {
     param($ServiceId)
 
     try {
-        Invoke-Api -Endpoint "/services/$ServiceId/env" -Method "DELETE"
+        Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/env" -Method "DELETE"
         return $true
     } catch {
         return $false
@@ -673,7 +673,7 @@ function Invoke-Session {
     if ($CmdArgs -contains "--kill") {
         $idx = [array]::IndexOf($CmdArgs, "--kill")
         $sessionId = $CmdArgs[$idx + 1]
-        Invoke-Api -Endpoint "/sessions/$sessionId" -Method "DELETE"
+        Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)" -Method "DELETE"
         Write-Host "`e[32mSession terminated: $sessionId`e[0m"
         return
     }
@@ -1236,10 +1236,11 @@ function ConvertTo-PortList {
     return ,$list
 }
 
-# Reject resource IDs that could change our URL path or query.
+# Reject resource IDs that could change our URL path or query:
+# empty, over 256 chars, containing "..", or any char outside [A-Za-z0-9._-].
 function Assert-PathId {
     param([string]$Id)
-    if ([string]::IsNullOrEmpty($Id) -or $Id.Contains("..") -or $Id -match '[\x00-\x20\x7f/\\?#%]') {
+    if ([string]::IsNullOrEmpty($Id) -or $Id.Length -gt 256 -or $Id.Contains("..") -or $Id -cnotmatch '^[A-Za-z0-9._-]+\z') {
         Write-Host "`e[31mError: invalid resource ID: $Id`e[0m"
         exit 1
     }
@@ -1328,7 +1329,7 @@ function Invoke-Image {
         }
         $action = if ($isGrant) { "grant" } else { "revoke" }
         $body = @{ api_key = $key } | ConvertTo-Json
-        Invoke-Api -Endpoint "/images/$imgId/$action" -Method "POST" -Body $body | Out-Null
+        Invoke-Api -Endpoint "/images/$(Assert-PathId $imgId)/$action" -Method "POST" -Body $body | Out-Null
         if ($isGrant) {
             Write-Host "`e[32mAccess granted to $key for image $imgId`e[0m"
         } else {
@@ -1338,7 +1339,7 @@ function Invoke-Image {
     }
 
     if ($trustedId) {
-        $result = Invoke-Api -Endpoint "/images/$trustedId/trusted"
+        $result = Invoke-Api -Endpoint "/images/$(Assert-PathId $trustedId)/trusted"
         # Prefer trusted_keys, fall back to trusted.
         $keys = $result.trusted_keys
         if ($null -eq $keys) { $keys = $result.trusted }
@@ -1361,7 +1362,7 @@ function Invoke-Image {
         }
         # POST /images/:id/transfer with {"to_api_key": KEY}
         $body = @{ to_api_key = $transferKey } | ConvertTo-Json
-        Invoke-Api -Endpoint "/images/$transferId/transfer" -Method "POST" -Body $body | Out-Null
+        Invoke-Api -Endpoint "/images/$(Assert-PathId $transferId)/transfer" -Method "POST" -Body $body | Out-Null
         Write-Host "`e[32mImage $transferId transferred to $transferKey`e[0m"
         return
     }
@@ -1379,25 +1380,25 @@ function Invoke-Image {
     }
 
     if ($infoId) {
-        $result = Invoke-Api -Endpoint "/images/$infoId"
+        $result = Invoke-Api -Endpoint "/images/$(Assert-PathId $infoId)"
         $result | ConvertTo-Json -Depth 5
         return
     }
 
     if ($deleteId) {
-        Invoke-ApiWithSudo -Endpoint "/images/$deleteId" -Method "DELETE"
+        Invoke-ApiWithSudo -Endpoint "/images/$(Assert-PathId $deleteId)" -Method "DELETE"
         Write-Host "`e[32mImage deleted: $deleteId`e[0m"
         return
     }
 
     if ($lockId) {
-        Invoke-Api -Endpoint "/images/$lockId/lock" -Method "POST" -Body "{}"
+        Invoke-Api -Endpoint "/images/$(Assert-PathId $lockId)/lock" -Method "POST" -Body "{}"
         Write-Host "`e[32mImage locked: $lockId`e[0m"
         return
     }
 
     if ($unlockId) {
-        Invoke-ApiWithSudo -Endpoint "/images/$unlockId/unlock" -Method "POST" -Body "{}"
+        Invoke-ApiWithSudo -Endpoint "/images/$(Assert-PathId $unlockId)/unlock" -Method "POST" -Body "{}"
         Write-Host "`e[32mImage unlocked: $unlockId`e[0m"
         return
     }
@@ -1422,7 +1423,7 @@ function Invoke-Image {
 
     if ($visibilityId -and $visibilityMode) {
         $payload = @{ visibility = $visibilityMode } | ConvertTo-Json
-        Invoke-Api -Endpoint "/images/$visibilityId/visibility" -Method "POST" -Body $payload
+        Invoke-Api -Endpoint "/images/$(Assert-PathId $visibilityId)/visibility" -Method "POST" -Body $payload
         Write-Host "`e[32mImage visibility set to $visibilityMode`: $visibilityId`e[0m"
         return
     }
@@ -1436,7 +1437,7 @@ function Invoke-Image {
             $payload["ports"] = @($portList)
         }
         $body = $payload | ConvertTo-Json
-        $result = Invoke-Api -Endpoint "/images/$spawnId/spawn" -Method "POST" -Body $body
+        $result = Invoke-Api -Endpoint "/images/$(Assert-PathId $spawnId)/spawn" -Method "POST" -Body $body
         Write-Host "`e[32mService spawned from image`e[0m"
         $result | ConvertTo-Json -Depth 5
         return
@@ -1446,7 +1447,7 @@ function Invoke-Image {
         $payload = @{}
         if ($name) { $payload["name"] = $name }
         $body = $payload | ConvertTo-Json
-        $result = Invoke-Api -Endpoint "/images/$cloneId/clone" -Method "POST" -Body $body
+        $result = Invoke-Api -Endpoint "/images/$(Assert-PathId $cloneId)/clone" -Method "POST" -Body $body
         Write-Host "`e[32mImage cloned`e[0m"
         $result | ConvertTo-Json -Depth 5
         return
@@ -1495,31 +1496,31 @@ function Invoke-Snapshot {
     }
 
     if ($infoId) {
-        $result = Invoke-Api -Endpoint "/snapshots/$infoId"
+        $result = Invoke-Api -Endpoint "/snapshots/$(Assert-PathId $infoId)"
         $result | ConvertTo-Json -Depth 5
         return
     }
 
     if ($deleteId) {
-        Invoke-ApiWithSudo -Endpoint "/snapshots/$deleteId" -Method "DELETE"
+        Invoke-ApiWithSudo -Endpoint "/snapshots/$(Assert-PathId $deleteId)" -Method "DELETE"
         Write-Host "`e[32mSnapshot deleted: $deleteId`e[0m"
         return
     }
 
     if ($lockId) {
-        Invoke-Api -Endpoint "/snapshots/$lockId/lock" -Method "POST" -Body "{}"
+        Invoke-Api -Endpoint "/snapshots/$(Assert-PathId $lockId)/lock" -Method "POST" -Body "{}"
         Write-Host "`e[32mSnapshot locked: $lockId`e[0m"
         return
     }
 
     if ($unlockId) {
-        Invoke-ApiWithSudo -Endpoint "/snapshots/$unlockId/unlock" -Method "POST" -Body "{}"
+        Invoke-ApiWithSudo -Endpoint "/snapshots/$(Assert-PathId $unlockId)/unlock" -Method "POST" -Body "{}"
         Write-Host "`e[32mSnapshot unlocked: $unlockId`e[0m"
         return
     }
 
     if ($restoreId) {
-        $result = Invoke-Api -Endpoint "/snapshots/$restoreId/restore" -Method "POST" -Body "{}"
+        $result = Invoke-Api -Endpoint "/snapshots/$(Assert-PathId $restoreId)/restore" -Method "POST" -Body "{}"
         Write-Host "`e[32mRestored from snapshot`e[0m"
         $result | ConvertTo-Json -Depth 5
         return
@@ -1538,7 +1539,7 @@ function Invoke-Snapshot {
             $payload["ports"] = @($portList)
         }
         $body = $payload | ConvertTo-Json
-        $result = Invoke-Api -Endpoint "/snapshots/$cloneId/clone" -Method "POST" -Body $body
+        $result = Invoke-Api -Endpoint "/snapshots/$(Assert-PathId $cloneId)/clone" -Method "POST" -Body $body
         Write-Host "`e[32mCloned to $cloneType`e[0m"
         $result | ConvertTo-Json -Depth 5
         return
@@ -1595,7 +1596,7 @@ function Invoke-Service {
     if ($CmdArgs -contains "--info") {
         $idx = [array]::IndexOf($CmdArgs, "--info")
         $serviceId = $CmdArgs[$idx + 1]
-        $result = Invoke-Api -Endpoint "/services/$serviceId"
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)"
         $result | ConvertTo-Json -Depth 5
         return
     }
@@ -1603,7 +1604,7 @@ function Invoke-Service {
     if ($CmdArgs -contains "--logs") {
         $idx = [array]::IndexOf($CmdArgs, "--logs")
         $serviceId = $CmdArgs[$idx + 1]
-        $result = Invoke-Api -Endpoint "/services/$serviceId/logs"
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs"
         Write-Host $result.logs
         return
     }
@@ -1611,7 +1612,7 @@ function Invoke-Service {
     if ($CmdArgs -contains "--freeze") {
         $idx = [array]::IndexOf($CmdArgs, "--freeze")
         $serviceId = $CmdArgs[$idx + 1]
-        Invoke-Api -Endpoint "/services/$serviceId/freeze" -Method "POST" -Body "{}"
+        Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/freeze" -Method "POST" -Body "{}"
         Write-Host "`e[32mService frozen: $serviceId`e[0m"
         return
     }
@@ -1619,7 +1620,7 @@ function Invoke-Service {
     if ($CmdArgs -contains "--unfreeze") {
         $idx = [array]::IndexOf($CmdArgs, "--unfreeze")
         $serviceId = $CmdArgs[$idx + 1]
-        Invoke-Api -Endpoint "/services/$serviceId/unfreeze" -Method "POST" -Body "{}"
+        Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/unfreeze" -Method "POST" -Body "{}"
         Write-Host "`e[32mService unfreezing: $serviceId`e[0m"
         return
     }
@@ -1627,7 +1628,7 @@ function Invoke-Service {
     if ($CmdArgs -contains "--destroy") {
         $idx = [array]::IndexOf($CmdArgs, "--destroy")
         $serviceId = $CmdArgs[$idx + 1]
-        Invoke-ApiWithSudo -Endpoint "/services/$serviceId" -Method "DELETE"
+        Invoke-ApiWithSudo -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "DELETE"
         Write-Host "`e[32mService destroyed: $serviceId`e[0m"
         return
     }
@@ -1656,7 +1657,7 @@ function Invoke-Service {
         }
 
         $payload = @{ vcpu = $vcpuValue } | ConvertTo-Json
-        Invoke-Api -Endpoint "/services/$serviceId" -Method "PATCH" -Body $payload
+        Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
         $ram = $vcpuValue * 2
         Write-Host "`e[32mService resized to $vcpuValue vCPU, $ram GB RAM`e[0m"
         return
@@ -1669,11 +1670,11 @@ function Invoke-Service {
 
         if ($enabled -eq "true" -or $enabled -eq "1") {
             $payload = @{ unfreeze_on_demand = $true } | ConvertTo-Json
-            Invoke-Api -Endpoint "/services/$serviceId" -Method "PATCH" -Body $payload
+            Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
             Write-Host "`e[32mUnfreeze-on-demand enabled for service: $serviceId`e[0m"
         } elseif ($enabled -eq "false" -or $enabled -eq "0") {
             $payload = @{ unfreeze_on_demand = $false } | ConvertTo-Json
-            Invoke-Api -Endpoint "/services/$serviceId" -Method "PATCH" -Body $payload
+            Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)" -Method "PATCH" -Body $payload
             Write-Host "`e[32mUnfreeze-on-demand disabled for service: $serviceId`e[0m"
         } else {
             Write-Error "Error: --set-unfreeze-on-demand requires true/false or 1/0"
@@ -1688,7 +1689,7 @@ function Invoke-Service {
         Write-Host "Fetching bootstrap script from $serviceId..." -ForegroundColor Yellow
 
         $payload = @{ command = "cat /tmp/bootstrap.sh" } | ConvertTo-Json
-        $result = Invoke-Api -Endpoint "/services/$serviceId/execute" -Method "POST" -Body $payload
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/execute" -Method "POST" -Body $payload
 
         if ($result.stdout -and $result.stdout.Length -gt 0) {
             $bootstrap = $result.stdout

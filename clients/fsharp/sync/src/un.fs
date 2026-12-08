@@ -67,6 +67,18 @@ let green = "\x1B[32m"
 let yellow = "\x1B[33m"
 let reset = "\x1B[0m"
 
+// Reject resource IDs that could escape their URL path segment: empty,
+// longer than 256 chars, containing "..", or any char outside [A-Za-z0-9._-].
+let validatePathId (id: string) : string =
+    let okChar (c: char) =
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c = '.' || c = '_' || c = '-'
+    if String.IsNullOrEmpty(id) || id.Length > 256 || id.Contains("..")
+       || not (Seq.forall okChar id) then
+        eprintfn "%sError: invalid resource ID: %s%s" red (if isNull id then "" else id) reset
+        exit 1
+    id
+
 // Mirrors detect_language_from_extension in clients/c/src/un.c
 let extMap =
     Map.ofList [
@@ -812,7 +824,7 @@ let buildEnvContent (envs: ResizeArray<string>) (envFile: string option) =
     String.Join("\n", lines)
 
 let serviceEnvStatus (serviceId: string) (publicKey: string) (secretKey: string) =
-    apiRequest (sprintf "/services/%s/env" serviceId) "GET" None publicKey secretKey
+    apiRequest (sprintf "/services/%s/env" (validatePathId serviceId)) "GET" None publicKey secretKey
 
 let serviceEnvSet (serviceId: string) (envContent: string) (publicKey: string) (secretKey: string) =
     let maxEnvContentSize = 65536
@@ -821,17 +833,17 @@ let serviceEnvSet (serviceId: string) (envContent: string) (publicKey: string) (
         false
     else
         try
-            apiRequestText (sprintf "/services/%s/env" serviceId) "PUT" envContent publicKey secretKey |> ignore
+            apiRequestText (sprintf "/services/%s/env" (validatePathId serviceId)) "PUT" envContent publicKey secretKey |> ignore
             true
         with _ ->
             false
 
 let serviceEnvExport (serviceId: string) (publicKey: string) (secretKey: string) =
-    apiRequest (sprintf "/services/%s/env/export" serviceId) "POST" None publicKey secretKey
+    apiRequest (sprintf "/services/%s/env/export" (validatePathId serviceId)) "POST" None publicKey secretKey
 
 let serviceEnvDelete (serviceId: string) (publicKey: string) (secretKey: string) =
     try
-        apiRequest (sprintf "/services/%s/env" serviceId) "DELETE" None publicKey secretKey |> ignore
+        apiRequest (sprintf "/services/%s/env" (validatePathId serviceId)) "DELETE" None publicKey secretKey |> ignore
         true
     with _ ->
         false
@@ -1071,12 +1083,12 @@ let cmdSession (args: Args) =
             payload <- payload @ [("name", box args.SessionSnapshotName.Value)]
         if args.SessionHot then
             payload <- payload @ [("hot", box true)]
-        let result = apiRequest (sprintf "/sessions/%s/snapshot" args.SessionSnapshot.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/sessions/%s/snapshot" (validatePathId args.SessionSnapshot.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sSnapshot created%s" green reset
         printfn "%s" (toJson (box result))
     elif args.SessionRestore.IsSome then
         // --restore takes snapshot ID directly, calls /snapshots/:id/restore
-        let result = apiRequest (sprintf "/snapshots/%s/restore" args.SessionRestore.Value) "POST" None publicKey secretKey
+        let result = apiRequest (sprintf "/snapshots/%s/restore" (validatePathId args.SessionRestore.Value)) "POST" None publicKey secretKey
         printfn "%sSession restored from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     elif args.SessionList then
@@ -1090,7 +1102,7 @@ let cmdSession (args: Args) =
                 let f k = defaultArg (jsonTopText s k) "N/A"
                 printfn "%-40s %-10s %-10s %s" (f "id") (f "shell") (f "status") (f "created_at")
     elif args.SessionKill.IsSome then
-        let result = apiRequest (sprintf "/sessions/%s" args.SessionKill.Value) "DELETE" None publicKey secretKey
+        let result = apiRequest (sprintf "/sessions/%s" (validatePathId args.SessionKill.Value)) "DELETE" None publicKey secretKey
         printfn "%sSession terminated: %s%s" green args.SessionKill.Value reset
     else
         let mutable payload = [("shell", box (match args.SessionShell with | Some s -> s | None -> "bash"))]
@@ -1874,16 +1886,16 @@ let cmdImage (args: Args) =
         let result = apiRequest "/images" "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.ImageFilter.IsSome then
-        let raw = apiRequestRaw (sprintf "/images/%s" args.ImageFilter.Value) "GET" None publicKey secretKey
+        let raw = apiRequestRaw (sprintf "/images/%s" (validatePathId args.ImageFilter.Value)) "GET" None publicKey secretKey
         printfn "%s" raw
     elif args.ImageGrant.IsSome || args.ImageRevoke.IsSome then
         let action = if args.ImageGrant.IsSome then "grant" else "revoke"
         let imageId = if args.ImageGrant.IsSome then args.ImageGrant.Value else args.ImageRevoke.Value
         let payload = [("api_key", box args.ImageAccessKey.Value)]
-        apiRequest (sprintf "/images/%s/%s" imageId action) "POST" (Some payload) publicKey secretKey |> ignore
+        apiRequest (sprintf "/images/%s/%s" (validatePathId imageId) action) "POST" (Some payload) publicKey secretKey |> ignore
         printfn "%sAccess %s for image %s%s" green (if action = "grant" then "granted" else "revoked") imageId reset
     elif args.ImageTrusted.IsSome then
-        let raw = apiRequestRaw (sprintf "/images/%s/trusted" args.ImageTrusted.Value) "GET" None publicKey secretKey
+        let raw = apiRequestRaw (sprintf "/images/%s/trusted" (validatePathId args.ImageTrusted.Value)) "GET" None publicKey secretKey
         let keys =
             match jsonTopRaw raw "trusted_keys" with
             | Some k -> k
@@ -1891,19 +1903,19 @@ let cmdImage (args: Args) =
         printfn "%s" keys
     elif args.ImageTransfer.IsSome then
         let payload = [("to_api_key", box args.ImageAccessKey.Value)]
-        apiRequest (sprintf "/images/%s/transfer" args.ImageTransfer.Value) "POST" (Some payload) publicKey secretKey |> ignore
+        apiRequest (sprintf "/images/%s/transfer" (validatePathId args.ImageTransfer.Value)) "POST" (Some payload) publicKey secretKey |> ignore
         printfn "%sImage %s transferred%s" green args.ImageTransfer.Value reset
     elif args.ImageInfo.IsSome then
-        let result = apiRequest (sprintf "/images/%s" args.ImageInfo.Value) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/images/%s" (validatePathId args.ImageInfo.Value)) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.ImageDelete.IsSome then
-        let result = apiRequestWithSudo (sprintf "/images/%s" args.ImageDelete.Value) "DELETE" None publicKey secretKey
+        let result = apiRequestWithSudo (sprintf "/images/%s" (validatePathId args.ImageDelete.Value)) "DELETE" None publicKey secretKey
         printfn "%sImage deleted: %s%s" green args.ImageDelete.Value reset
     elif args.ImageLock.IsSome then
-        let result = apiRequest (sprintf "/images/%s/lock" args.ImageLock.Value) "POST" None publicKey secretKey
+        let result = apiRequest (sprintf "/images/%s/lock" (validatePathId args.ImageLock.Value)) "POST" None publicKey secretKey
         printfn "%sImage locked: %s%s" green args.ImageLock.Value reset
     elif args.ImageUnlock.IsSome then
-        let result = apiRequestWithSudo (sprintf "/images/%s/unlock" args.ImageUnlock.Value) "POST" None publicKey secretKey
+        let result = apiRequestWithSudo (sprintf "/images/%s/unlock" (validatePathId args.ImageUnlock.Value)) "POST" None publicKey secretKey
         printfn "%sImage unlocked: %s%s" green args.ImageUnlock.Value reset
     elif args.ImagePublish.IsSome then
         if args.ImageSourceType.IsNone then
@@ -1922,7 +1934,7 @@ let cmdImage (args: Args) =
             eprintfn "%sError: --visibility requires MODE (private, unlisted, or public)%s" red reset
             exit 1
         let payload = [("visibility", box args.ImageVisibilityMode.Value)]
-        let result = apiRequest (sprintf "/images/%s/visibility" args.ImageVisibility.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/images/%s/visibility" (validatePathId args.ImageVisibility.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sImage visibility set to %s%s" green args.ImageVisibilityMode.Value reset
     elif args.ImageSpawn.IsSome then
         let mutable payload = []
@@ -1931,14 +1943,14 @@ let cmdImage (args: Args) =
         if args.ImagePorts.IsSome then
             let ports = args.ImagePorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
             payload <- payload @ [("ports", box ports)]
-        let result = apiRequest (sprintf "/images/%s/spawn" args.ImageSpawn.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/images/%s/spawn" (validatePathId args.ImageSpawn.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sService spawned from image%s" green reset
         printfn "%s" (toJson (box result))
     elif args.ImageClone.IsSome then
         let mutable payload = []
         if args.ImageName.IsSome then
             payload <- payload @ [("name", box args.ImageName.Value)]
-        let result = apiRequest (sprintf "/images/%s/clone" args.ImageClone.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/images/%s/clone" (validatePathId args.ImageClone.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sImage cloned%s" green reset
         printfn "%s" (toJson (box result))
     else
@@ -1952,10 +1964,10 @@ let cmdSnapshot (args: Args) =
         let result = apiRequest "/snapshots" "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.SnapshotInfo.IsSome then
-        let result = apiRequest (sprintf "/snapshots/%s" args.SnapshotInfo.Value) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/snapshots/%s" (validatePathId args.SnapshotInfo.Value)) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.SnapshotDelete.IsSome then
-        let result = apiRequestWithSudo (sprintf "/snapshots/%s" args.SnapshotDelete.Value) "DELETE" None publicKey secretKey
+        let result = apiRequestWithSudo (sprintf "/snapshots/%s" (validatePathId args.SnapshotDelete.Value)) "DELETE" None publicKey secretKey
         printfn "%sSnapshot deleted: %s%s" green args.SnapshotDelete.Value reset
     elif args.SnapshotClone.IsSome then
         if args.SnapshotType.IsNone then
@@ -1969,7 +1981,7 @@ let cmdSnapshot (args: Args) =
         if args.SnapshotPorts.IsSome then
             let ports = args.SnapshotPorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
             payload <- payload @ [("ports", box ports)]
-        let result = apiRequest (sprintf "/snapshots/%s/clone" args.SnapshotClone.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/snapshots/%s/clone" (validatePathId args.SnapshotClone.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sCreated from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     else
@@ -1988,12 +2000,12 @@ let cmdService (args: Args) =
             payload <- payload @ [("name", box args.ServiceSnapshotName.Value)]
         if args.ServiceHot then
             payload <- payload @ [("hot", box true)]
-        let result = apiRequest (sprintf "/services/%s/snapshot" args.ServiceSnapshot.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/snapshot" (validatePathId args.ServiceSnapshot.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sSnapshot created%s" green reset
         printfn "%s" (toJson (box result))
     elif args.ServiceRestore.IsSome then
         // --restore takes snapshot ID directly, calls /snapshots/:id/restore
-        let result = apiRequest (sprintf "/snapshots/%s/restore" args.ServiceRestore.Value) "POST" None publicKey secretKey
+        let result = apiRequest (sprintf "/snapshots/%s/restore" (validatePathId args.ServiceRestore.Value)) "POST" None publicKey secretKey
         printfn "%sService restored from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     elif args.ServiceList then
@@ -2012,44 +2024,44 @@ let cmdService (args: Args) =
                 let status = defaultArg (jsonTopText s "status" |> Option.orElse (jsonTopText s "state")) "N/A"
                 printfn "%-20s %-15s %-10s %-15s %s" (f "id") (f "name") status (joined "ports") (joined "domains")
     elif args.ServiceInfo.IsSome then
-        let result = apiRequest (sprintf "/services/%s" args.ServiceInfo.Value) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s" (validatePathId args.ServiceInfo.Value)) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.ServiceLogs.IsSome then
-        let result = apiRequest (sprintf "/services/%s/logs" args.ServiceLogs.Value) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/logs" (validatePathId args.ServiceLogs.Value)) "GET" None publicKey secretKey
         match result.TryFind "logs" with
         | Some logs -> printfn "%s" (logs.ToString())
         | None -> ()
     elif args.ServiceTail.IsSome then
-        let result = apiRequest (sprintf "/services/%s/logs?lines=9000" args.ServiceTail.Value) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/logs?lines=9000" (validatePathId args.ServiceTail.Value)) "GET" None publicKey secretKey
         match result.TryFind "logs" with
         | Some logs -> printfn "%s" (logs.ToString())
         | None -> ()
     elif args.ServiceSleep.IsSome then
-        let result = apiRequest (sprintf "/services/%s/freeze" args.ServiceSleep.Value) "POST" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/freeze" (validatePathId args.ServiceSleep.Value)) "POST" None publicKey secretKey
         printfn "%sService frozen: %s%s" green args.ServiceSleep.Value reset
     elif args.ServiceWake.IsSome then
-        let result = apiRequest (sprintf "/services/%s/unfreeze" args.ServiceWake.Value) "POST" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/unfreeze" (validatePathId args.ServiceWake.Value)) "POST" None publicKey secretKey
         printfn "%sService unfreezing: %s%s" green args.ServiceWake.Value reset
     elif args.ServiceDestroy.IsSome then
-        let result = apiRequestWithSudo (sprintf "/services/%s" args.ServiceDestroy.Value) "DELETE" None publicKey secretKey
+        let result = apiRequestWithSudo (sprintf "/services/%s" (validatePathId args.ServiceDestroy.Value)) "DELETE" None publicKey secretKey
         printfn "%sService destroyed: %s%s" green args.ServiceDestroy.Value reset
     elif args.ServiceResize.IsSome then
         if args.Vcpu <= 0 then
             eprintfn "%sError: --resize requires --vcpu N (1-8)%s" red reset
             exit 1
         let payload = [("vcpu", box args.Vcpu)]
-        let result = apiRequestPatch (sprintf "/services/%s" args.ServiceResize.Value) payload publicKey secretKey
+        let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceResize.Value)) payload publicKey secretKey
         let ram = args.Vcpu * 2
         printfn "%sService resized to %d vCPU, %d GB RAM%s" green args.Vcpu ram reset
     elif args.ServiceSetUnfreezeOnDemand.IsSome then
         let enabledStr = args.ServiceUnfreezeOnDemandValue.Value.ToLower()
         let enabled = enabledStr = "true" || enabledStr = "1" || enabledStr = "yes" || enabledStr = "on"
         let payload = [("unfreeze_on_demand", box enabled)]
-        let result = apiRequestPatch (sprintf "/services/%s" args.ServiceSetUnfreezeOnDemand.Value) payload publicKey secretKey
+        let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceSetUnfreezeOnDemand.Value)) payload publicKey secretKey
         printfn "%sService unfreeze_on_demand set to %b: %s%s" green enabled args.ServiceSetUnfreezeOnDemand.Value reset
     elif args.ServiceExecute.IsSome then
         let payload = [("command", box args.ServiceCommand.Value)]
-        let result = apiRequest (sprintf "/services/%s/execute" args.ServiceExecute.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/execute" (validatePathId args.ServiceExecute.Value)) "POST" (Some payload) publicKey secretKey
         match result.TryFind "stdout" with
         | Some stdout when not (String.IsNullOrEmpty(stdout.ToString())) ->
             printf "%s%s%s" blue (stdout.ToString()) reset
@@ -2061,7 +2073,7 @@ let cmdService (args: Args) =
     elif args.ServiceDumpBootstrap.IsSome then
         eprintfn "Fetching bootstrap script from %s..." args.ServiceDumpBootstrap.Value
         let payload = [("command", box "cat /tmp/bootstrap.sh")]
-        let result = apiRequest (sprintf "/services/%s/execute" args.ServiceDumpBootstrap.Value) "POST" (Some payload) publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/execute" (validatePathId args.ServiceDumpBootstrap.Value)) "POST" (Some payload) publicKey secretKey
 
         match result.TryFind "stdout" with
         | Some bootstrap when not (String.IsNullOrEmpty(bootstrap.ToString())) ->
