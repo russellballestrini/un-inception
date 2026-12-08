@@ -2427,18 +2427,20 @@ fun snapshotGet(snapshotId: String, publicKey: String? = null, secretKey: String
 
 fun snapshotSession(sessionId: String, name: String? = null, hot: Boolean = false, publicKey: String? = null, secretKey: String? = null): String? {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val payload = mutableMapOf<String, Any>("session_id" to sessionId, "hot" to hot)
+    val path = "/sessions/${pathSeg(sessionId)}/snapshot"
+    val payload = mutableMapOf<String, Any>("hot" to hot)
     if (name != null) payload["name"] = name
-    val result = apiRequest("/snapshots", "POST", payload, pk, sk)
-    return result["snapshot_id"]?.toString()
+    val result = apiRequest(path, "POST", payload, pk, sk)
+    return (result["id"] ?: result["snapshot_id"])?.toString()
 }
 
 fun snapshotService(serviceId: String, name: String? = null, hot: Boolean = false, publicKey: String? = null, secretKey: String? = null): String? {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    val payload = mutableMapOf<String, Any>("service_id" to serviceId, "hot" to hot)
+    val path = "/services/${pathSeg(serviceId)}/snapshot"
+    val payload = mutableMapOf<String, Any>("hot" to hot)
     if (name != null) payload["name"] = name
-    val result = apiRequest("/snapshots", "POST", payload, pk, sk)
-    return result["snapshot_id"]?.toString()
+    val result = apiRequest(path, "POST", payload, pk, sk)
+    return (result["id"] ?: result["snapshot_id"])?.toString()
 }
 
 fun snapshotRestore(snapshotId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {

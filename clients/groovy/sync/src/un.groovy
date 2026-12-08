@@ -1516,10 +1516,11 @@ def snapshotGet(String snapshotId, Map options = [:]) {
  */
 def snapshotSession(String sessionId, String name = null, boolean hot = false, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    def payload = [session_id: sessionId, hot: hot]
+    def path = "/sessions/${pathId(sessionId, 'session ID')}/snapshot"
+    def payload = [hot: hot]
     if (name) payload.name = name
-    def result = apiRequest('/snapshots', 'POST', payload, publicKey, secretKey)
-    return result.snapshot_id
+    def result = apiRequest(path, 'POST', payload, publicKey, secretKey)
+    return result.id ?: result.snapshot_id
 }
 
 /**
@@ -1527,10 +1528,11 @@ def snapshotSession(String sessionId, String name = null, boolean hot = false, M
  */
 def snapshotService(String serviceId, String name = null, boolean hot = false, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    def payload = [service_id: serviceId, hot: hot]
+    def path = "/services/${pathId(serviceId, 'service ID')}/snapshot"
+    def payload = [hot: hot]
     if (name) payload.name = name
-    def result = apiRequest('/snapshots', 'POST', payload, publicKey, secretKey)
-    return result.snapshot_id
+    def result = apiRequest(path, 'POST', payload, publicKey, secretKey)
+    return result.id ?: result.snapshot_id
 }
 
 /**

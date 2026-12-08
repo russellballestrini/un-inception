@@ -1446,18 +1446,20 @@ sub snapshot-get(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns H
 
 #| Create snapshot from a session
 sub snapshot-session(Str $session-id, Str :$name, Bool :$hot = False, Str :$public-key, Str :$secret-key) returns Str is export {
-    my %payload = session_id => $session-id, hot => $hot;
+    my $path = "/sessions/{path-id($session-id, 'session ID')}/snapshot";
+    my %payload = hot => $hot;
     %payload<name> = $name if $name;
-    my %result = api-request('/snapshots', 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    my %result = api-request($path, 'POST', %payload, :$public-key, :$secret-key);
+    return %result<id> // %result<snapshot_id> // '';
 }
 
 #| Create snapshot from a service
 sub snapshot-service(Str $service-id, Str :$name, Bool :$hot = False, Str :$public-key, Str :$secret-key) returns Str is export {
-    my %payload = service_id => $service-id, hot => $hot;
+    my $path = "/services/{path-id($service-id, 'service ID')}/snapshot";
+    my %payload = hot => $hot;
     %payload<name> = $name if $name;
-    my %result = api-request('/snapshots', 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    my %result = api-request($path, 'POST', %payload, :$public-key, :$secret-key);
+    return %result<id> // %result<snapshot_id> // '';
 }
 
 #| Restore a snapshot

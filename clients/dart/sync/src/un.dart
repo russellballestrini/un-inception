@@ -1478,32 +1478,28 @@ Future<void> cmdSnapshot(Args args) async {
   }
 
   if (args.snapshotSession != null) {
+    final sessionId = validatePathSegment(args.snapshotSession);
     final payload = <String, dynamic>{
-      'session_id': args.snapshotSession,
+      'hot': args.snapshotHot,
     };
     if (args.snapshotName != null) {
       payload['name'] = args.snapshotName;
     }
-    if (args.snapshotHot) {
-      payload['hot'] = true;
-    }
-    final result = await apiRequestCurl('/snapshots', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/sessions/$sessionId/snapshot', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Snapshot created$reset');
     print(jsonEncode(result));
     return;
   }
 
   if (args.snapshotService != null) {
+    final serviceId = validatePathSegment(args.snapshotService);
     final payload = <String, dynamic>{
-      'service_id': args.snapshotService,
+      'hot': args.snapshotHot,
     };
     if (args.snapshotName != null) {
       payload['name'] = args.snapshotName;
     }
-    if (args.snapshotHot) {
-      payload['hot'] = true;
-    }
-    final result = await apiRequestCurl('/snapshots', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/services/$serviceId/snapshot', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Snapshot created$reset');
     print(jsonEncode(result));
     return;

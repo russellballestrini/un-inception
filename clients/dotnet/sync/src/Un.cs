@@ -2022,7 +2022,7 @@ public static class Unsandbox
         try
         {
             if (os != null) payload["os"] = NormalizeOs(os);
-            var result = ApiCall("/execute", HttpMethod.Post, payload, pk, sk);
+            var result = ApiCall("/execute/async", HttpMethod.Post, payload, pk, sk);
             return GetString(result, "job_id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }

@@ -773,7 +773,7 @@ pub fn executeAsyncWithOs(allocator: std.mem.Allocator, language: []const u8, co
     try body.appendSlice(",\"async\":true");
     try body.appendSlice(os_field);
     try body.append('}');
-    return try makeApiRequest(allocator, "POST", "/execute", body.items, public_key, secret_key);
+    return try makeApiRequest(allocator, "POST", "/execute/async", body.items, public_key, secret_key);
 }
 
 // Get job status
