@@ -2857,14 +2857,27 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/jobs/{Un.Seg(jobId)}/wait", "GET", null, pk, sk);
+            // There is no GET /jobs/:id/wait route: poll GET /jobs/:id with
+            // backoff until our job reaches a terminal status.
+            int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+            int pollCount = 0;
+            Dictionary<string, object> result;
+            while (true)
+            {
+                System.Threading.Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
+                pollCount++;
+                result = ApiCall($"/jobs/{Un.Seg(jobId)}", "GET", null, pk, sk);
+                string status = GetString(result, "status");
+                if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+                    break;
+            }
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
                 ExitCode = GetInt(result, "exit_code"),
                 ExecutionTime = GetDouble(result, "execution_time"),
-                Success = true
+                Success = GetString(result, "status") == "completed"
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -2891,7 +2904,8 @@ public static class Unsandbox
     public static bool CancelJob(string jobId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/jobs/{Un.Seg(jobId)}/cancel", "POST", null, pk, sk); return true; }
+        // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+        try { ApiCall($"/jobs/{Un.Seg(jobId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3274,7 +3288,8 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
-        try { ApiCall($"/services/{Un.Seg(serviceId)}/resize", "POST", payload, pk, sk); return true; }
+        // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+        try { ApiCall($"/services/{Un.Seg(serviceId)}", "PATCH", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 

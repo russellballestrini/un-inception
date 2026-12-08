@@ -758,9 +758,14 @@ void CmdService(Args args)
 
     if (args.ServiceResize != null)
     {
-        var payload = new Dictionary<string, object>();
-        if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
-        ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceResize)}/resize", HttpMethod.Post, payload, publicKey, secretKey);
+        if (args.Vcpu <= 0)
+        {
+            Console.Error.WriteLine($"{RED}Error: --resize requires --vcpu N{RESET}");
+            Environment.Exit(1);
+        }
+        var payload = new Dictionary<string, object> { ["vcpu"] = args.Vcpu };
+        // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+        ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceResize)}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service resized: {args.ServiceResize}{RESET}");
         return;
     }
@@ -1947,14 +1952,29 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var result = ApiCall($"/jobs/{Unsandbox.ValidatePathSegment(jobId)}/wait", HttpMethod.Get, null, pk, sk);
+            // There is no GET /jobs/:id/wait route: poll GET /jobs/:id with
+            // backoff until our job reaches a terminal status.
+            int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+            int pollCount = 0;
+            string path = $"/jobs/{Unsandbox.ValidatePathSegment(jobId)}";
+            Dictionary<string, object> result;
+            string? status;
+            while (true)
+            {
+                Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
+                pollCount++;
+                result = ApiCall(path, HttpMethod.Get, null, pk, sk);
+                status = GetString(result, "status");
+                if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+                    break;
+            }
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
                 ExitCode = GetInt(result, "exit_code"),
                 ExecutionTime = GetDouble(result, "execution_time"),
-                Success = true
+                Success = status == "completed"
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -1983,7 +2003,8 @@ public static class Unsandbox
     public static bool CancelJob(string jobId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/jobs/{Unsandbox.ValidatePathSegment(jobId)}/cancel", HttpMethod.Post, null, pk, sk); return true; }
+        // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+        try { ApiCall($"/jobs/{Unsandbox.ValidatePathSegment(jobId)}", HttpMethod.Delete, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2341,7 +2362,8 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
-        try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/resize", HttpMethod.Post, payload, pk, sk); return true; }
+        // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+        try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 

@@ -251,6 +251,48 @@ string escape_json(const string& s) {
     return o.str();
 }
 
+// Reject resource IDs that could change our URL path or query: '/', '\\', "..",
+// whitespace, control chars, '?', '#', '%'. IDs are spliced into signed paths.
+static bool safe_path_id(const string& id) {
+    if (id.empty() || id.size() > 256) return false;
+    if (id.find("..") != string::npos) return false;
+    for (unsigned char c : id) {
+        if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%') return false;
+    }
+    return true;
+}
+
+static string invalid_arg_json(const string& msg) {
+    return "{\"error\":\"" + escape_json(msg) + "\"}";
+}
+
+// Parse a comma-separated port list ("80,443") into a JSON int array
+// ("[80,443]"). Every token must be all digits within 1..65535.
+static bool ports_json_array(const string& ports, string& out, string& err) {
+    string arr = "[";
+    size_t start = 0;
+    bool first = true;
+    while (true) {
+        size_t comma = ports.find(',', start);
+        string tok = ports.substr(start, comma == string::npos ? string::npos : comma - start);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(0, 1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+        if (tok.empty() || tok.size() > 5) { err = "invalid port: '" + tok + "'"; return false; }
+        for (unsigned char c : tok) {
+            if (!isdigit(c)) { err = "invalid port: '" + tok + "'"; return false; }
+        }
+        long v = strtol(tok.c_str(), nullptr, 10);
+        if (v < 1 || v > 65535) { err = "port out of range (1-65535): " + tok; return false; }
+        if (!first) arr += ",";
+        arr += to_string(v);
+        first = false;
+        if (comma == string::npos) break;
+        start = comma + 1;
+    }
+    out = arr + "]";
+    return true;
+}
+
 // Base64 encoding
 static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -644,6 +686,12 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
     // Extract challenge_id from response
     string challenge_id = extract_challenge_id(response);
 
+    // Never block on (or consume) piped stdin for an OTP: fail cleanly.
+    if (!isatty(STDIN_FILENO)) {
+        cerr << RED << "Error: Confirmation required but stdin is not a terminal; re-run interactively to enter the OTP" << RESET << endl;
+        return false;
+    }
+
     cerr << YELLOW << "Confirmation required. Check your email for a one-time code." << RESET << endl;
     cerr << "Enter OTP: ";
 
@@ -978,6 +1026,7 @@ void save_languages_cache(const vector<string>& languages) {
 }
 
 string service_env_status(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/env";
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -985,6 +1034,7 @@ string service_env_status(const string& service_id, const string& public_key, co
 }
 
 bool service_env_set(const string& service_id, const string& env_content, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) { cerr << RED << "Error: invalid service_id" << RESET << endl; return false; }
     string path = "/services/" + service_id + "/env";
     // Auth headers go through a 0600 curl -K config file, never argv.
     string auth_headers = build_auth_headers("PUT", path, env_content, public_key, secret_key);
@@ -997,6 +1047,7 @@ bool service_env_set(const string& service_id, const string& env_content, const 
 }
 
 string service_env_export(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/env/export";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1004,6 +1055,7 @@ string service_env_export(const string& service_id, const string& public_key, co
 }
 
 bool service_env_delete(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) { cerr << RED << "Error: invalid service_id" << RESET << endl; return false; }
     string path = "/services/" + service_id + "/env";
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
     string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1012,6 +1064,7 @@ bool service_env_delete(const string& service_id, const string& public_key, cons
 }
 
 void set_unfreeze_on_demand(const string& service_id, bool enabled, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) { cerr << RED << "Error: invalid service_id" << RESET << endl; return; }
     string path = "/services/" + service_id;
     string enabled_str = enabled ? "true" : "false";
     string body = "{\"unfreeze_on_demand\":" + enabled_str + "}";
@@ -1059,6 +1112,7 @@ string execute_async(const string& language, const string& code, const string& p
 
 // Get job status
 string get_job(const string& job_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(job_id)) return invalid_arg_json("invalid job_id");
     string path = "/jobs/" + job_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1067,6 +1121,7 @@ string get_job(const string& job_id, const string& public_key, const string& sec
 
 // Wait for job completion
 string wait_for_job(const string& job_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(job_id)) return invalid_arg_json("invalid job_id");
     const int poll_delays[] = {300, 450, 700, 900, 650, 1600, 2000};
     const int poll_count = 7;
     int delay_idx = 0;
@@ -1087,9 +1142,11 @@ string wait_for_job(const string& job_id, const string& public_key, const string
 
 // Cancel a job
 string cancel_job(const string& job_id, const string& public_key, const string& secret_key) {
-    string path = "/jobs/" + job_id + "/cancel";
-    string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
+    if (!safe_path_id(job_id)) return invalid_arg_json("invalid job_id");
+    // DELETE /jobs/:id cancels a job (there is no POST /jobs/:id/cancel route).
+    string path = "/jobs/" + job_id;
+    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
+    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
 
@@ -1115,6 +1172,7 @@ string session_list(const string& public_key, const string& secret_key) {
 }
 
 string session_get(const string& session_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1136,6 +1194,7 @@ string session_create(const string& shell, const string& network, const string& 
 }
 
 string session_destroy(const string& session_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
     string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1143,6 +1202,7 @@ string session_destroy(const string& session_id, const string& public_key, const
 }
 
 string session_freeze(const string& session_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/freeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1150,6 +1210,7 @@ string session_freeze(const string& session_id, const string& public_key, const 
 }
 
 string session_unfreeze(const string& session_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/unfreeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1157,6 +1218,7 @@ string session_unfreeze(const string& session_id, const string& public_key, cons
 }
 
 string session_boost(const string& session_id, int vcpu, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/boost";
     string body = vcpu > 0 ? "{\"vcpu\":" + to_string(vcpu) + "}" : "{}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1167,6 +1229,7 @@ string session_boost(const string& session_id, int vcpu, const string& public_ke
 }
 
 string session_unboost(const string& session_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/unboost";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1174,6 +1237,7 @@ string session_unboost(const string& session_id, const string& public_key, const
 }
 
 string session_execute(const string& session_id, const string& command, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/shell";
     string body = "{\"command\":\"" + escape_json(command) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1191,6 +1255,7 @@ string service_list(const string& public_key, const string& secret_key) {
 }
 
 string service_get(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1201,7 +1266,11 @@ string service_create(const string& name, const string& ports, const string& boo
     string os_field, os_err;
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
     string body = "{\"name\":\"" + escape_json(name) + "\"";
-    if (!ports.empty()) body += ",\"ports\":\"" + ports + "\"";
+    if (!ports.empty()) {
+        string ports_arr, ports_err;
+        if (!ports_json_array(ports, ports_arr, ports_err)) return invalid_arg_json(ports_err);
+        body += ",\"ports\":" + ports_arr;
+    }
     if (!bootstrap.empty()) body += ",\"bootstrap\":\"" + escape_json(bootstrap) + "\"";
     if (!network.empty()) body += ",\"network\":\"" + escape_json(network) + "\"";
     body += os_field;
@@ -1214,6 +1283,7 @@ string service_create(const string& name, const string& ports, const string& boo
 }
 
 string service_destroy(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
     string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1221,6 +1291,7 @@ string service_destroy(const string& service_id, const string& public_key, const
 }
 
 string service_freeze(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/freeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1228,6 +1299,7 @@ string service_freeze(const string& service_id, const string& public_key, const 
 }
 
 string service_unfreeze(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/unfreeze";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1235,6 +1307,7 @@ string service_unfreeze(const string& service_id, const string& public_key, cons
 }
 
 string service_lock(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1242,6 +1315,7 @@ string service_lock(const string& service_id, const string& public_key, const st
 }
 
 string service_unlock(const string& service_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1249,6 +1323,7 @@ string service_unlock(const string& service_id, const string& public_key, const 
 }
 
 string service_redeploy(const string& service_id, const string& bootstrap, const vector<string>& input_files, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/redeploy";
     ostringstream json;
     json << "{";
@@ -1282,6 +1357,7 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
 }
 
 string service_logs(const string& service_id, bool all, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/logs" + (all ? "?all=true" : "");
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1289,6 +1365,7 @@ string service_logs(const string& service_id, bool all, const string& public_key
 }
 
 string service_execute(const string& service_id, const string& command, int timeout_ms, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/execute";
     string body = "{\"command\":\"" + escape_json(command) + "\"";
     if (timeout_ms > 0) body += ",\"timeout\":" + to_string(timeout_ms);
@@ -1301,10 +1378,12 @@ string service_execute(const string& service_id, const string& command, int time
 }
 
 string service_resize(const string& service_id, int vcpu, const string& public_key, const string& secret_key) {
-    string path = "/services/" + service_id + "/resize";
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
+    // PATCH /services/:id with {"vcpu": N} resizes (there is no /resize route).
+    string path = "/services/" + service_id;
     string body = "{\"vcpu\":" + to_string(vcpu) + "}";
-    string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
+    string auth_headers = build_auth_headers("PATCH", path, body, public_key, secret_key);
+    string cmd = "curl -s -X PATCH " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + body_arg(body);
     return exec_curl(cmd);
@@ -1318,6 +1397,7 @@ string snapshot_list(const string& public_key, const string& secret_key) {
 }
 
 string snapshot_get(const string& snapshot_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1325,6 +1405,7 @@ string snapshot_get(const string& snapshot_id, const string& public_key, const s
 }
 
 string snapshot_session(const string& session_id, const string& name, bool hot, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/snapshot";
     string body = "{";
     if (!name.empty()) body += "\"name\":\"" + escape_json(name) + "\",";
@@ -1337,6 +1418,7 @@ string snapshot_session(const string& session_id, const string& name, bool hot, 
 }
 
 string snapshot_service(const string& service_id, const string& name, bool hot, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/snapshot";
     string body = "{";
     if (!name.empty()) body += "\"name\":\"" + escape_json(name) + "\",";
@@ -1349,6 +1431,7 @@ string snapshot_service(const string& service_id, const string& name, bool hot, 
 }
 
 string snapshot_restore(const string& snapshot_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id + "/restore";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1356,6 +1439,7 @@ string snapshot_restore(const string& snapshot_id, const string& public_key, con
 }
 
 string snapshot_delete(const string& snapshot_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
     string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1363,6 +1447,7 @@ string snapshot_delete(const string& snapshot_id, const string& public_key, cons
 }
 
 string snapshot_lock(const string& snapshot_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1370,6 +1455,7 @@ string snapshot_lock(const string& snapshot_id, const string& public_key, const 
 }
 
 string snapshot_unlock(const string& snapshot_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1377,10 +1463,15 @@ string snapshot_unlock(const string& snapshot_id, const string& public_key, cons
 }
 
 string snapshot_clone(const string& snapshot_id, const string& clone_type, const string& name, const string& ports, const string& shell, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id + "/clone";
-    string body = "{\"type\":\"" + clone_type + "\"";
+    string body = "{\"type\":\"" + escape_json(clone_type) + "\"";
     if (!name.empty()) body += ",\"name\":\"" + escape_json(name) + "\"";
-    if (!ports.empty()) body += ",\"ports\":\"" + ports + "\"";
+    if (!ports.empty()) {
+        string ports_arr, ports_err;
+        if (!ports_json_array(ports, ports_arr, ports_err)) return invalid_arg_json(ports_err);
+        body += ",\"ports\":" + ports_arr;
+    }
     if (!shell.empty()) body += ",\"shell\":\"" + escape_json(shell) + "\"";
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1402,6 +1493,7 @@ string image_list(const string& filter, const string& public_key, const string& 
 }
 
 string image_get(const string& image_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id;
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1409,6 +1501,7 @@ string image_get(const string& image_id, const string& public_key, const string&
 }
 
 string image_publish(const string& source_type, const string& source_id, const string& name, const string& description, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(source_id)) return invalid_arg_json("invalid source_id");
     string body = "{\"source_type\":\"" + escape_json(source_type) + "\",\"source_id\":\"" + escape_json(source_id) + "\"";
     if (!name.empty()) body += ",\"name\":\"" + escape_json(name) + "\"";
     if (!description.empty()) body += ",\"description\":\"" + escape_json(description) + "\"";
@@ -1421,6 +1514,7 @@ string image_publish(const string& source_type, const string& source_id, const s
 }
 
 string image_delete(const string& image_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id;
     string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
     string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1428,6 +1522,7 @@ string image_delete(const string& image_id, const string& public_key, const stri
 }
 
 string image_lock(const string& image_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/lock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1435,6 +1530,7 @@ string image_lock(const string& image_id, const string& public_key, const string
 }
 
 string image_unlock(const string& image_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/unlock";
     string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1442,6 +1538,7 @@ string image_unlock(const string& image_id, const string& public_key, const stri
 }
 
 string image_set_visibility(const string& image_id, const string& visibility, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/visibility";
     string body = "{\"visibility\":\"" + escape_json(visibility) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1452,6 +1549,7 @@ string image_set_visibility(const string& image_id, const string& visibility, co
 }
 
 string image_grant_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/grant";
     string body = "{\"api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1462,6 +1560,7 @@ string image_grant_access(const string& image_id, const string& trusted_key, con
 }
 
 string image_revoke_access(const string& image_id, const string& trusted_key, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/revoke";
     string body = "{\"api_key\":\"" + escape_json(trusted_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -1472,6 +1571,7 @@ string image_revoke_access(const string& image_id, const string& trusted_key, co
 }
 
 string image_list_trusted(const string& image_id, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/trusted";
     string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -1479,8 +1579,9 @@ string image_list_trusted(const string& image_id, const string& public_key, cons
 }
 
 string image_transfer(const string& image_id, const string& to_api_key, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/transfer";
-    string body = "{\"to_api_key\":\"" + to_api_key + "\"}";
+    string body = "{\"to_api_key\":\"" + escape_json(to_api_key) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -1489,11 +1590,16 @@ string image_transfer(const string& image_id, const string& to_api_key, const st
 }
 
 string image_spawn(const string& image_id, const string& name, const string& ports, const string& bootstrap, const string& network, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/spawn";
     string body = "{";
     bool has_field = false;
     if (!name.empty()) { body += "\"name\":\"" + escape_json(name) + "\""; has_field = true; }
-    if (!ports.empty()) { body += string(has_field ? "," : "") + "\"ports\":\"" + ports + "\""; has_field = true; }
+    if (!ports.empty()) {
+        string ports_arr, ports_err;
+        if (!ports_json_array(ports, ports_arr, ports_err)) return invalid_arg_json(ports_err);
+        body += string(has_field ? "," : "") + "\"ports\":" + ports_arr; has_field = true;
+    }
     if (!bootstrap.empty()) { body += string(has_field ? "," : "") + "\"bootstrap\":\"" + escape_json(bootstrap) + "\""; has_field = true; }
     if (!network.empty()) { body += string(has_field ? "," : "") + "\"network\":\"" + escape_json(network) + "\""; }
     body += "}";
@@ -1505,6 +1611,7 @@ string image_spawn(const string& image_id, const string& name, const string& por
 }
 
 string image_clone(const string& image_id, const string& name, const string& description, const string& public_key, const string& secret_key) {
+    if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/clone";
     string body = "{";
     bool has_field = false;
@@ -2368,7 +2475,14 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     if (!name.empty()) {
         ostringstream json;
         json << "{\"name\":\"" << escape_json(name) << "\"";
-        if (!ports.empty()) json << ",\"ports\":[" << ports << "]";
+        if (!ports.empty()) {
+            string ports_arr, ports_err;
+            if (!ports_json_array(ports, ports_arr, ports_err)) {
+                cerr << RED << "Error: " << ports_err << RESET << endl;
+                exit(1);
+            }
+            json << ",\"ports\":" << ports_arr;
+        }
         if (!type.empty()) json << ",\"service_type\":\"" << escape_json(type) << "\"";
         if (!bootstrap.empty()) {
             json << ",\"bootstrap\":\"" << escape_json(bootstrap) << "\"";
@@ -2573,8 +2687,13 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
             has_field = true;
         }
         if (!ports.empty()) {
+            string ports_arr, ports_err;
+            if (!ports_json_array(ports, ports_arr, ports_err)) {
+                cerr << RED << "Error: " << ports_err << RESET << endl;
+                exit(1);
+            }
             if (has_field) json << ",";
-            json << "\"ports\":[" << ports << "]";
+            json << "\"ports\":" << ports_arr;
         }
         json << "}";
         string path = "/images/" + spawn + "/spawn";
