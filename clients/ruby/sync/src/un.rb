@@ -3950,7 +3950,7 @@ module Un
           description: image_opts[:description],
           **creds
         )
-        image_id = result['image_id'] || result['id']
+        image_id = result['job_id'] || result['id'] || result['image_id']
         puts "Image published: #{image_id}"
       elsif image_opts[:visibility] && image_opts[:visibility_mode]
         unless %w[private unlisted public].include?(image_opts[:visibility_mode])

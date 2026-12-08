@@ -3893,7 +3893,7 @@ HELP;
                 $imageOpts['name'],
                 $imageOpts['description']
             )->wait();
-            $imageId = $result['image_id'] ?? $result['id'] ?? '';
+            $imageId = $result['job_id'] ?? $result['id'] ?? $result['image_id'] ?? '';
             echo "Image published: {$imageId}\n";
             return;
         }

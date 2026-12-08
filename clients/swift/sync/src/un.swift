@@ -2755,7 +2755,7 @@ func handleImageCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             publicKey: pk,
             secretKey: sk
         )
-        let imageId = result["image_id"] as? String ?? result["id"] as? String ?? ""
+        let imageId = result["job_id"] as? String ?? result["id"] as? String ?? result["image_id"] as? String ?? ""
         print("Image published: \(imageId)")
     } else if let visId = args.visibility, let mode = args.visibilityMode {
         if mode != "private" && mode != "unlisted" && mode != "public" {

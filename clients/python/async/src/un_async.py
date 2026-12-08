@@ -4586,7 +4586,7 @@ async def _handle_image_command(args, public_key: str, secret_key: str):
             public_key=public_key,
             secret_key=secret_key,
         )
-        image_id = result.get("image_id", result.get("id", ""))
+        image_id = result.get("job_id") or result.get("id") or result.get("image_id") or ""
         print(f"Image published: {image_id}")
     elif args.visibility:
         image_id, mode = args.visibility

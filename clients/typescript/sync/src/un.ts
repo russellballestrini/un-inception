@@ -1154,7 +1154,7 @@ async function cmdSession(args: Args): Promise<void> {
 
   console.log(`${YELLOW}Creating session...${RESET}`);
   const result = await apiRequest("/sessions", "POST", payload, keys);
-  console.log(`${GREEN}Session created: ${result.id || 'N/A'}${RESET}`);
+  console.log(`${GREEN}Session created: ${result.session_id || result.id || 'N/A'}${RESET}`);
   console.log(`${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}`);
 }
 
@@ -1281,7 +1281,11 @@ async function cmdService(args: Args): Promise<void> {
 
   if (args.execute) {
     const payload = { command: args.command_arg };
-    const result = await apiRequest(`/services/${validatePathSegment(args.execute)}/execute`, "POST", payload, keys);
+    let result = await apiRequest(`/services/${validatePathSegment(args.execute)}/execute`, "POST", payload, keys);
+    // POST /services/:id/execute returns 202 {"job_id": ...}; poll until terminal
+    if (result && typeof result === 'object' && result.stdout === undefined && result.job_id !== undefined) {
+      result = await waitServiceExecuteJob(result.job_id, keys);
+    }
     if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
     if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
     return;
@@ -1355,7 +1359,7 @@ async function cmdService(args: Args): Promise<void> {
     if (args.os) payload.os = args.os;
 
     const result = await apiRequest("/services", "POST", payload, keys);
-    const serviceId = result.id;
+    const serviceId = result.service_id || result.id;
     console.log(`${GREEN}Service created: ${serviceId || 'N/A'}${RESET}`);
     console.log(`Name: ${result.name || 'N/A'}`);
     if (result.url) console.log(`URL: ${result.url}`);
@@ -1619,7 +1623,7 @@ async function cmdImage(args: Args): Promise<void> {
     if (args.imageDescription) payload.description = args.imageDescription;
     const result = await apiRequest("/images", "POST", payload, keys);
     console.log(`${GREEN}Image published successfully${RESET}`);
-    console.log(`Image ID: ${result.id || 'N/A'}`);
+    console.log(`Image ID: ${result.job_id || result.id || result.image_id || 'N/A'}`);
     return;
   }
 
@@ -1675,7 +1679,7 @@ async function cmdImage(args: Args): Promise<void> {
     if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim()));
     const result = await apiRequest(`/images/${validatePathSegment(args.imageSpawn)}/spawn`, "POST", payload, keys);
     console.log(`${GREEN}Service spawned from image${RESET}`);
-    console.log(`Service ID: ${result.id || 'N/A'}`);
+    console.log(`Service ID: ${result.service_id || result.id || 'N/A'}`);
     return;
   }
 
