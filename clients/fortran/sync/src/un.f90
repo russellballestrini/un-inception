@@ -1829,7 +1829,7 @@ contains
                     'SIG=$(printf %s "$TS:POST:/services/$UN_TARGET/env/export:" | ', &
                     'sh -c "$UNSB_HMAC"); ', &
                     'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_TARGET/env/export" ', &
-                    ') || exit 1; printf "%s\n" "$R" | jq -r ".content // empty"'
+                    ') || exit 1; printf "%s\n" "$R" | jq -r ".env // .content // empty"'
                 call run_cli(full_cmd)
                 return
             else if (trim(env_action) == 'delete') then

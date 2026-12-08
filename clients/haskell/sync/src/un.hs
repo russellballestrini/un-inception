@@ -888,7 +888,7 @@ snapshotClone snapshotId cloneType name ports shell = do
   let shellJson = maybe "" (\s -> ",\"shell\":\"" ++ escapeJSON s ++ "\"") shell
   let json = "{" ++ typeJson ++ nameJson ++ portsJson ++ shellJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/clone") json
-  return $ extractJsonString stdout "id"
+  return $ maybe (maybe (extractJsonString stdout "id") Just (extractJsonString stdout "session_id")) Just (extractJsonString stdout "service_id")
 
 -- | List images
 imageList :: Maybe String -> IO String
@@ -918,7 +918,7 @@ imagePublish sourceType sourceId name description = do
   let descJson = maybe "" (\d -> ",\"description\":\"" ++ escapeJSON d ++ "\"") description
   let json = "{\"source_type\":\"" ++ escapeJSON sourceType ++ "\",\"source_id\":\"" ++ escapeJSON sourceId ++ "\"" ++ nameJson ++ descJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
-  return $ extractJsonString stdout "id"
+  return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "job_id")
 
 -- | Delete an image
 imageDelete :: String -> IO Bool
@@ -992,7 +992,7 @@ imageSpawn imageId name ports bootstrap network = do
   let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{" ++ nameJson ++ portsJson ++ bootstrapJson ++ networkJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/spawn") json
-  return $ extractJsonString stdout "id"
+  return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "service_id")
 
 -- | Clone an image
 imageClone :: String -> Maybe String -> Maybe String -> IO (Maybe String)

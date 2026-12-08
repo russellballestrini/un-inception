@@ -77,7 +77,10 @@ _valid_vcpu() {
 detect_language() {
     local file="$1"
     # A dot in a directory name ("pkg.d/run") is not an extension
-    case "${file##*/}" in
+    local base="${file##*/}"
+    # Extensions match case-insensitively (".PY", ".Deno.TS"); tr keeps bash 3.2 happy
+    base=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+    case "$base" in
         # Compound suffixes first; "?*" needs a stem ("x.deno.ts", not ".deno.ts")
         ?*.deno.ts) echo "deno" ;;
         ?*.dotnet.cs) echo "dotnet" ;;
@@ -832,7 +835,17 @@ service_execute() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
     local command="$2"
-    api_request "POST" "/services/$service_id/execute" "{\"command\":$(echo "$command" | jq -Rs .)}"
+    local body result job_id
+    body=$(jq -cn --arg cmd "$command" '{command: $cmd}')
+    result=$(api_request "POST" "/services/$service_id/execute" "$body") || return 1
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    job_id=$(printf '%s' "$result" | jq -r 'if (.job_id // "") != "" and .stdout == null then .job_id else "" end' 2>/dev/null)
+    if [ -n "$job_id" ]; then
+        _valid_id "$job_id" || return 1
+        wait_job "$job_id"
+        return $?
+    fi
+    printf '%s' "$result"
 }
 
 service_env_get() {
@@ -1915,7 +1928,7 @@ cmd_service() {
             local fname
             fname=$(basename "$fpath")
             [ "$first" -eq 0 ] && input_files_json="$input_files_json,"
-            input_files_json="$input_files_json{\"filename\":$(echo "$fname" | jq -Rs .),\"content\":$(echo "$encoded" | jq -Rs .)}"
+            input_files_json="$input_files_json$(jq -cn --arg f "$fname" --arg c "$encoded" '{filename: $f, content: $c}')"
             first=0
         done
         input_files_json="$input_files_json]"
@@ -1974,7 +1987,7 @@ cmd_service() {
                 local result
                 result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json")
                 echo -e "${GREEN}Service created${RESET}"
-                echo "$result" | jq -r '"ID: \(.id)\nName: \(.name)"'
+                echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
                 echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--redeploy ID|--name NAME" >&2
                 exit 1
@@ -2099,7 +2112,7 @@ cmd_image() {
             local result
             result=$(image_publish "$source_type" "$target" "$name" "$description") || exit 1
             echo -e "${GREEN}Image published${RESET}"
-            echo "$result" | jq -r '"Image ID: \(.id)"'
+            echo "$result" | jq -r '"Image ID: \(.job_id // .id)"'
             ;;
         visibility)
             image_set_visibility "$target" "$visibility_mode"
@@ -2109,7 +2122,7 @@ cmd_image() {
             local result
             result=$(image_spawn "$target" "$name" "$ports")
             echo -e "${GREEN}Service spawned from image${RESET}"
-            echo "$result" | jq -r '"Service ID: \(.id)"'
+            echo "$result" | jq -r '"Service ID: \(.service_id // .id)"'
             ;;
         clone)
             local result

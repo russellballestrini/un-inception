@@ -4276,7 +4276,7 @@ HELP;
                 exit(2);
             }
             $result = $this->imagePublish($imageOpts['sourceType'], $imageOpts['publish'], $imageOpts['name'], $imageOpts['description']);
-            $imageId = $result['image_id'] ?? $result['id'] ?? '';
+            $imageId = $result['job_id'] ?? $result['id'] ?? $result['image_id'] ?? '';
             echo "Image published: {$imageId}\n";
             return;
         }

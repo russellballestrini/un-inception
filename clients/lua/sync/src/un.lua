@@ -1188,7 +1188,13 @@ function Un.service_execute(service_id, command, opts)
     local body = { command = command }
     if opts.timeout then body.timeout = opts.timeout end
     if not Un.path_id(service_id, "service id") then return nil end
-    return Un.api_request("POST", "/services/" .. service_id .. "/execute", body, opts)
+    local res = Un.api_request("POST", "/services/" .. service_id .. "/execute", body, opts)
+    -- 202 Accepted: our command runs as a job; poll until it finishes
+    if type(res) == "table" and type(res.job_id) == "string" and res.job_id ~= "" and res.stdout == nil then
+        if not Un.path_id(res.job_id, "job id") then return nil end
+        return Un.wait_job(res.job_id, opts)
+    end
+    return res
 end
 
 function Un.service_env_get(service_id, opts)

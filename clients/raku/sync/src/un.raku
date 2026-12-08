@@ -806,6 +806,17 @@ sub api-request(
         );
     }
 
+    # Any other non-2xx (400, 401, 404, 409, 5xx) is an error, never a result.
+    # Sudo (428) flows go through api-request-with-status, not here.
+    if $status-code != 0 && ($status-code < 200 || $status-code >= 300) {
+        my $text = describe-http-error($status-code, $resp-body, $retry-after);
+        if $CLI-MODE {
+            note "{$RED}Error: $text{$RESET}";
+            exit 1;
+        }
+        die APIError.bless(:message($text), :$status-code, :response($resp-body));
+    }
+
     my $parsed = from-json($resp-body);
     return $parsed ~~ Positional ?? { items => $parsed.Array } !! $parsed;
 }
@@ -1418,7 +1429,13 @@ sub service-logs(Str $service-id, Bool :$all = False, Str :$public-key, Str :$se
 sub service-execute(Str $service-id, Str $command, Int :$timeout-ms, Str :$public-key, Str :$secret-key) returns Hash is export {
     my %payload = command => $command;
     %payload<timeout> = $timeout-ms if $timeout-ms;
-    return api-request("/services/{path-id($service-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request("/services/{path-id($service-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    if %result<job_id>.defined && %result<job_id> ne '' && !%result<stdout>.defined {
+        my $job-id = path-id(%result<job_id>, 'job id');
+        return wait($job-id, :$public-key, :$secret-key);
+    }
+    return %result;
 }
 
 #| Get service environment vault
@@ -1468,7 +1485,7 @@ sub service-env-delete(Str $service-id, Str :$public-key, Str :$secret-key) retu
 #| Export service environment vault
 sub service-env-export(Str $service-id, Str :$public-key, Str :$secret-key) returns Str is export {
     my %result = api-request("/services/{path-id($service-id)}/env/export", 'POST', :$public-key, :$secret-key);
-    return %result<content> // '';
+    return %result<env> // %result<content> // '';
 }
 
 #| Resize service (change vCPU count)

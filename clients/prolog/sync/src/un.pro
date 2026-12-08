@@ -670,7 +670,7 @@ service_env_export(ServiceId) :-
     get_secret_key(SecretKey),
     set_path_id(ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/env/export:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/env/export" --un-auth | jq -r ".content // empty"',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/env/export:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/env/export" --un-auth | jq -r ".env // .content // empty"',
         []),
     signed_shell(SecretKey, Cmd, 0).
 

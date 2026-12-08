@@ -2841,18 +2841,14 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
         // Auto-set vault if env vars provided
         if (!envs.empty() || !env_file.empty()) {
-            // Extract service ID from result
-            size_t id_pos = result.find("\"id\":\"");
-            if (id_pos != string::npos) {
-                id_pos += 6;
-                size_t id_end = result.find("\"", id_pos);
-                if (id_end != string::npos) {
-                    string service_id = result.substr(id_pos, id_end - id_pos);
-                    string env_content = build_env_content(envs, env_file);
-                    if (!env_content.empty() && env_content.length() <= 65536) {
-                        service_env_set(service_id, env_content, public_key, secret_key);
+            // POST /services returns "service_id"; "id" is a legacy fallback.
+            string service_id = json_string_field(result, "service_id");
+            if (service_id.empty()) service_id = json_string_field(result, "id");
+            if (!service_id.empty()) {
+                string env_content = build_env_content(envs, env_file);
+                if (!env_content.empty() && env_content.length() <= 65536) {
+                    if (service_env_set(service_id, env_content, public_key, secret_key))
                         cout << GREEN << "Vault configured with environment variables" << RESET << endl;
-                    }
                 }
             }
         }

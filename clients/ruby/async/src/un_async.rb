@@ -3812,7 +3812,7 @@ module UnAsync
         end
         result = image_publish(image_opts[:source_type], image_opts[:publish],
                                name: image_opts[:name], description: image_opts[:description], **creds).value
-        puts "Image published: #{result['image_id'] || result['id']}"
+        puts "Image published: #{result['job_id'] || result['id'] || result['image_id']}"
       elsif image_opts[:delete]
         delete_image(image_opts[:delete], **creds).value
         puts "Image #{image_opts[:delete]} deleted"

@@ -976,7 +976,15 @@ namespace eval Un {
 
     proc service_execute {service_id command {public_key ""} {secret_key ""}} {
         set body [::json::write object command [::json::write string $command]]
-        return [api_request_json "/services/[path_id $service_id]/execute" "POST" $body $public_key $secret_key]
+        set result [api_request_json "/services/[path_id $service_id]/execute" "POST" $body $public_key $secret_key]
+        # 202 Accepted: our command runs as a job; poll until it finishes
+        if {![catch {dict size $result}] && [dict exists $result job_id]} {
+            set job_id [dict get $result job_id]
+            if {$job_id ne "" && $job_id ne "null" && ![dict exists $result stdout]} {
+                return [wait_job [path_id $job_id "job id"] $public_key $secret_key]
+            }
+        }
+        return $result
     }
 
     proc service_env_get {service_id {public_key ""} {secret_key ""}} {

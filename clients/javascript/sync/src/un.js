@@ -3479,8 +3479,9 @@ async function handleService(opts) {
       }
       case 'export': {
         const exported = await exportServiceEnv(serviceId, pk, sk);
-        if (exported.content) {
-          console.log(exported.content);
+        const text = exported.env ?? exported.content;
+        if (typeof text === 'string') {
+          process.stdout.write(text);
         } else {
           console.log(JSON.stringify(exported, null, 2));
         }

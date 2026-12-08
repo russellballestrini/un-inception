@@ -1203,7 +1203,7 @@
                "SIG=$(printf %s ""$TS:POST:/services/$UN_TARGET/env/export:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_TARGET/env/export"" "
-               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.content // empty'"
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.env // .content // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
