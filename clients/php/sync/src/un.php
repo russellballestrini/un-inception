@@ -751,6 +751,45 @@ class Unsandbox {
     }
 
     /**
+     * List images owned by this API key (GET /images/owned).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return array List of images
+     * @throws CredentialsException Missing credentials
+     * @throws ApiException API request failed
+     */
+    public function listOwnedImages(?string $publicKey = null, ?string $secretKey = null): array {
+        return $this->listImages('owned', $publicKey, $secretKey);
+    }
+
+    /**
+     * List images shared with this API key (GET /images/shared).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return array List of images
+     * @throws CredentialsException Missing credentials
+     * @throws ApiException API request failed
+     */
+    public function listSharedImages(?string $publicKey = null, ?string $secretKey = null): array {
+        return $this->listImages('shared', $publicKey, $secretKey);
+    }
+
+    /**
+     * List images marked public (GET /images/public).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return array List of images
+     * @throws CredentialsException Missing credentials
+     * @throws ApiException API request failed
+     */
+    public function listPublicImages(?string $publicKey = null, ?string $secretKey = null): array {
+        return $this->listImages('public', $publicKey, $secretKey);
+    }
+
+    /**
      * Get details of a specific image.
      *
      * @param string $imageId Image ID
@@ -1708,7 +1747,7 @@ class Unsandbox {
             $body['vcpu'] = (int)$opts['vcpu'];
         }
         if (isset($opts['network']) && $opts['network'] !== '') {
-            $body['network'] = (string)$opts['network'];
+            $body['network_mode'] = (string)$opts['network'];
         }
         if (array_key_exists('start', $opts) && $opts['start'] !== null) {
             $body['start'] = (bool)$opts['start'];
@@ -1989,7 +2028,7 @@ class Unsandbox {
         $timestamp = time();
         $signature = $this->signRequest($secretKey, $timestamp, 'GET', $path);
         $headers = [
-            "Authorization: Bearer {$publicKey}",
+            'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
             "X-Timestamp: {$timestamp}",
             "X-Signature: {$signature}",
         ];
@@ -2632,6 +2671,14 @@ HELP;
      * @param string|null $body Request body (optional)
      * @return string 64-character hex signature
      */
+    /**
+     * Strip control characters (CR, LF, NUL, etc.) from a header value so
+     * user-supplied keys/OTPs cannot inject extra HTTP headers.
+     */
+    private static function stripHeaderCtl(string $v): string {
+        return (string)preg_replace('/[\x00-\x1f\x7f]/', '', $v);
+    }
+
     private function signRequest(string $secretKey, int $timestamp, string $method, string $path, ?string $body = null): string {
         $bodyStr = $body ?? '';
         // The server verifies against the request path without the query string
@@ -2720,7 +2767,7 @@ HELP;
         $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $data !== null ? $body : null);
 
         $headers = [
-            'Authorization: Bearer ' . $publicKey,
+            'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
             'X-Timestamp: ' . $timestamp,
             'X-Signature: ' . $signature,
             'Content-Type: application/json',
@@ -2793,7 +2840,7 @@ HELP;
         $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $data !== null ? $body : null);
 
         $headers = [
-            'Authorization: Bearer ' . $publicKey,
+            'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
             'X-Timestamp: ' . $timestamp,
             'X-Signature: ' . $signature,
             'Content-Type: application/json',
@@ -2862,12 +2909,12 @@ HELP;
             $retrySignature = $this->signRequest($secretKey, $retryTimestamp, $method, $path, $data !== null ? $body : null);
 
             $retryHeaders = [
-                'Authorization: Bearer ' . $publicKey,
+                'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
                 'X-Timestamp: ' . $retryTimestamp,
                 'X-Signature: ' . $retrySignature,
                 'Content-Type: application/json',
-                'X-Sudo-OTP: ' . $otp,
-                'X-Sudo-Challenge: ' . $challengeId,
+                'X-Sudo-OTP: ' . self::stripHeaderCtl((string)$otp),
+                'X-Sudo-Challenge: ' . self::stripHeaderCtl((string)$challengeId),
             ];
 
             $ch = curl_init();
@@ -2929,10 +2976,10 @@ HELP;
         $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $body);
 
         $headers = [
-            'Authorization: Bearer ' . $publicKey,
+            'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
             'X-Timestamp: ' . $timestamp,
             'X-Signature: ' . $signature,
-            'Content-Type: ' . $contentType,
+            'Content-Type: ' . self::stripHeaderCtl($contentType),
         ];
 
         $ch = curl_init();
@@ -4034,8 +4081,11 @@ HELP;
     private function cliHandleImage(array $args, array $opts): void {
         $imageOpts = $this->cliParseImageOptions($args);
 
-        if ($imageOpts['list']) {
-            $images = $this->listImages();
+        $otherAction = $imageOpts['info'] || $imageOpts['delete'] || $imageOpts['lock'] || $imageOpts['unlock']
+            || $imageOpts['publish'] || $imageOpts['visibility'] || $imageOpts['spawn'] || $imageOpts['clone']
+            || $imageOpts['grant'] || $imageOpts['revoke'] || $imageOpts['trusted'] || $imageOpts['transfer'];
+        if ($imageOpts['list'] || ($imageOpts['filter'] !== null && !$otherAction)) {
+            $images = $this->listImages($imageOpts['filter']);
             $this->cliPrintImageList($images);
             return;
         }
@@ -4073,7 +4123,7 @@ HELP;
                 $this->cliError("--source-type required for --publish");
                 exit(2);
             }
-            $result = $this->imagePublish($imageOpts['sourceType'], $imageOpts['publish'], $imageOpts['name']);
+            $result = $this->imagePublish($imageOpts['sourceType'], $imageOpts['publish'], $imageOpts['name'], $imageOpts['description']);
             $imageId = $result['image_id'] ?? $result['id'] ?? '';
             echo "Image published: {$imageId}\n";
             return;
@@ -4105,13 +4155,58 @@ HELP;
         }
 
         if ($imageOpts['clone']) {
-            $result = $this->cloneImage($imageOpts['clone'], $imageOpts['name']);
+            $result = $this->cloneImage($imageOpts['clone'], $imageOpts['name'], $imageOpts['description']);
             $imageId = $result['image_id'] ?? $result['id'] ?? '';
             echo "Image cloned: {$imageId}\n";
             return;
         }
 
-        $this->cliError("No action specified for image command. Use --list, --info, --delete, --publish, --spawn, --clone, etc.");
+        if ($imageOpts['grant']) {
+            if (empty($imageOpts['trustedKey'])) {
+                $this->cliError("--grant ID KEY: trusted API key required");
+                exit(2);
+            }
+            $this->grantImageAccess($imageOpts['grant'], $imageOpts['trustedKey']);
+            echo "Image {$imageOpts['grant']} access granted to {$imageOpts['trustedKey']}\n";
+            return;
+        }
+
+        if ($imageOpts['revoke']) {
+            if (empty($imageOpts['trustedKey'])) {
+                $this->cliError("--revoke ID KEY: trusted API key required");
+                exit(2);
+            }
+            $this->revokeImageAccess($imageOpts['revoke'], $imageOpts['trustedKey']);
+            echo "Image {$imageOpts['revoke']} access revoked from {$imageOpts['trustedKey']}\n";
+            return;
+        }
+
+        if ($imageOpts['trusted']) {
+            $keys = $this->listImageTrusted($imageOpts['trusted']);
+            if (empty($keys)) {
+                echo "No trusted API keys.\n";
+            }
+            foreach ($keys as $k) {
+                if (is_array($k)) {
+                    echo ($k['api_key'] ?? $k['trusted_api_key'] ?? json_encode($k)) . "\n";
+                } else {
+                    echo $k . "\n";
+                }
+            }
+            return;
+        }
+
+        if ($imageOpts['transfer']) {
+            if (empty($imageOpts['trustedKey'])) {
+                $this->cliError("--transfer ID KEY: destination API key required");
+                exit(2);
+            }
+            $this->transferImage($imageOpts['transfer'], $imageOpts['trustedKey']);
+            echo "Image {$imageOpts['transfer']} transferred to {$imageOpts['trustedKey']}\n";
+            return;
+        }
+
+        $this->cliError("No action specified for image command. Use --list [--owned|--shared|--public], --info, --delete, --publish, --visibility, --grant, --revoke, --trusted, --transfer, --spawn, or --clone.");
         exit(2);
     }
 
@@ -4136,6 +4231,13 @@ HELP;
             'clone' => null,
             'name' => null,
             'ports' => null,
+            'filter' => null,
+            'description' => null,
+            'grant' => null,
+            'revoke' => null,
+            'trusted' => null,
+            'transfer' => null,
+            'trustedKey' => null,
         ];
 
         $i = 0;
@@ -4182,6 +4284,22 @@ HELP;
             } elseif ($arg === '--ports') {
                 $i++;
                 $opts['ports'] = $args[$i] ?? null;
+            } elseif ($arg === '--owned' || $arg === '--shared' || $arg === '--public') {
+                $opts['filter'] = substr($arg, 2);
+            } elseif ($arg === '--description') {
+                $i++;
+                $opts['description'] = $args[$i] ?? null;
+            } elseif ($arg === '--grant' || $arg === '--revoke' || $arg === '--transfer') {
+                $i++;
+                $opts[substr($arg, 2)] = $args[$i] ?? null;
+                // Next arg is the API key (not a flag)
+                if (isset($args[$i + 1]) && strpos($args[$i + 1], '-') !== 0) {
+                    $i++;
+                    $opts['trustedKey'] = $args[$i];
+                }
+            } elseif ($arg === '--trusted') {
+                $i++;
+                $opts['trusted'] = $args[$i] ?? null;
             }
 
             $i++;
@@ -4465,14 +4583,14 @@ HELP;
         $body = '{}';
         $timestamp = time();
         $headers = [
-            'Authorization: Bearer ' . $publicKey,
+            'Authorization: Bearer ' . self::stripHeaderCtl($publicKey),
             'X-Timestamp: ' . $timestamp,
             'X-Signature: ' . $this->signRequest($secretKey, $timestamp, 'POST', $path, $body),
             'Content-Type: application/json',
         ];
         if ($otp !== null) {
-            $headers[] = 'X-Sudo-OTP: ' . $otp;
-            $headers[] = 'X-Sudo-Challenge: ' . ($challenge ?? '');
+            $headers[] = 'X-Sudo-OTP: ' . self::stripHeaderCtl($otp);
+            $headers[] = 'X-Sudo-Challenge: ' . self::stripHeaderCtl($challenge ?? '');
         }
         $ch = curl_init();
         curl_setopt($ch, CURLOPT_URL, self::apiBase() . $path);
@@ -4720,6 +4838,7 @@ USAGE:
     php un.php session [options]
     php un.php service [options]
     php un.php snapshot [options]
+    php un.php image [options]
     php un.php key
     php un.php key --buy-credit            Buy credit in browser
     php un.php key --rotate [--otp CODE]   Rotate key secret (sudo OTP)
@@ -4746,6 +4865,7 @@ COMMANDS:
     session                 Manage interactive sessions
     service                 Manage persistent services
     snapshot                Manage snapshots
+    image                   Manage images
     key                     Validate API key
     languages [--json]      List available languages
 
@@ -4804,6 +4924,27 @@ SNAPSHOT OPTIONS:
     --shell SHELL           Shell for cloned session
     --ports PORTS           Ports for cloned service
 
+IMAGE OPTIONS:
+    --list, -l              List all accessible images
+    --owned                 List images owned by this key
+    --shared                List images shared with this key
+    --public                List public images
+    --info ID               Get image details
+    --publish ID --source-type TYPE [--name N] [--description D]
+                            Publish image from service or snapshot
+    --delete ID             Delete image (requires -y)
+    --lock ID               Prevent image deletion
+    --unlock ID             Allow image deletion
+    --visibility ID MODE    Set visibility (private, unlisted, public)
+    --grant ID KEY          Grant image access to another API key
+    --revoke ID KEY         Revoke image access from an API key
+    --trusted ID            List API keys with access to the image
+    --transfer ID KEY       Transfer image ownership to another API key
+    --spawn ID --name N [--ports P]
+                            Spawn service from image
+    --clone ID [--name N] [--description D]
+                            Clone image
+
 EXAMPLES:
     php un.php script.py
     php un.php -s bash 'echo hello'
@@ -4813,6 +4954,8 @@ EXAMPLES:
     php un.php service --name myapp --ports 80 --bootstrap 'python -m http.server 80'
     php un.php service --execute <id> 'ls -la'
     php un.php snapshot --list
+    php un.php image --owned
+    php un.php image --grant <id> unsb-pk-xxxx-xxxx-xxxx-xxxx
     php un.php key
 
 HELP;

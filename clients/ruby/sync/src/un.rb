@@ -670,7 +670,7 @@ module Un
     #     images.each { |img| puts "#{img['image_id']}: #{img['name']}" }
     #
     # @example List only owned images
-    #     owned = Un.list_images(filter_type: "own")
+    #     owned = Un.list_images(filter_type: "owned")
     #
     # @example List shared images
     #     shared = Un.list_images(filter_type: "shared")
@@ -680,6 +680,33 @@ module Un
       path = ft ? "/images/#{ft}" : '/images'
       response = make_request('GET', path, pk, sk)
       response['images'] || []
+    end
+
+    # List images owned by this API key (GET /images/owned)
+    #
+    # @param public_key [String, nil] Optional API key
+    # @param secret_key [String, nil] Optional API secret
+    # @return [Array<Hash>] List of image hashes
+    def list_owned_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'owned', public_key: public_key, secret_key: secret_key)
+    end
+
+    # List images shared with this API key (GET /images/shared)
+    #
+    # @param public_key [String, nil] Optional API key
+    # @param secret_key [String, nil] Optional API secret
+    # @return [Array<Hash>] List of image hashes
+    def list_shared_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'shared', public_key: public_key, secret_key: secret_key)
+    end
+
+    # List images marked public (GET /images/public)
+    #
+    # @param public_key [String, nil] Optional API key
+    # @param secret_key [String, nil] Optional API secret
+    # @return [Array<Hash>] List of image hashes
+    def list_public_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'public', public_key: public_key, secret_key: secret_key)
     end
 
     # Get image details by ID
@@ -1551,7 +1578,7 @@ module Un
         body['ports'] = parse_fork_ports(ports)
       end
       body['vcpu'] = vcpu.to_i if vcpu && vcpu.to_i > 0
-      body['network'] = network if network && !network.to_s.empty?
+      body['network_mode'] = network if network && !network.to_s.empty?
       body['start'] = start ? true : false unless start.nil?
       body
     end
@@ -3698,8 +3725,36 @@ module Un
         spawn: nil,
         clone: nil,
         name: nil,
-        ports: nil
+        ports: nil,
+        filter: nil,
+        description: nil,
+        grant: nil,
+        revoke: nil,
+        trusted: nil,
+        transfer: nil
       }
+
+      # Pull two-argument flags (--grant ID KEY, --revoke ID KEY, --transfer ID KEY)
+      # out of ARGV before OptionParser sees them.
+      rest = []
+      i = 0
+      while i < ARGV.length
+        arg = ARGV[i]
+        if %w[--grant --revoke --transfer].include?(arg)
+          id = ARGV[i + 1]
+          key = ARGV[i + 2]
+          if id.nil? || key.nil? || id.start_with?('-') || key.start_with?('-')
+            $stderr.puts "Error: #{arg} requires ID and KEY"
+            exit(EXIT_INVALID_ARGS)
+          end
+          image_opts[arg.delete_prefix('--').to_sym] = [id, key]
+          i += 3
+        else
+          rest << arg
+          i += 1
+        end
+      end
+      ARGV.replace(rest)
 
       parser = parse_global_options(options) do
         cli_image_help
@@ -3741,6 +3796,21 @@ module Un
       parser.on('--ports PORTS', 'Ports for spawned service') do |v|
         image_opts[:ports] = v.split(',').map(&:to_i)
       end
+      parser.on('--owned', 'List images owned by this key') do
+        image_opts[:filter] = 'owned'
+      end
+      parser.on('--shared', 'List images shared with this key') do
+        image_opts[:filter] = 'shared'
+      end
+      parser.on('--public', 'List public images') do
+        image_opts[:filter] = 'public'
+      end
+      parser.on('--description DESC', 'Description for published or cloned image') do |v|
+        image_opts[:description] = v
+      end
+      parser.on('--trusted ID', 'List API keys with access to an image') do |v|
+        image_opts[:trusted] = v
+      end
 
       parser.parse!(ARGV)
 
@@ -3751,8 +3821,11 @@ module Un
 
       creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
 
-      if image_opts[:list]
-        images = list_images(**creds)
+      other_action = %i[info delete lock unlock publish visibility spawn clone
+                        grant revoke trusted transfer].any? { |k| image_opts[k] }
+
+      if image_opts[:list] || (image_opts[:filter] && !other_action)
+        images = list_images(filter_type: image_opts[:filter], **creds)
         cli_print_images_table(images)
       elsif image_opts[:info]
         image = get_image(image_opts[:info], **creds)
@@ -3775,6 +3848,7 @@ module Un
           image_opts[:source_type],
           image_opts[:publish],
           name: image_opts[:name],
+          description: image_opts[:description],
           **creds
         )
         image_id = result['image_id'] || result['id']
@@ -3803,10 +3877,29 @@ module Un
         result = clone_image(
           image_opts[:clone],
           name: image_opts[:name],
+          description: image_opts[:description],
           **creds
         )
         image_id = result['image_id'] || result['id']
         puts "Image cloned: #{image_id}"
+      elsif image_opts[:grant]
+        image_id, key = image_opts[:grant]
+        grant_image_access(image_id, key, **creds)
+        puts "Image #{image_id} access granted to #{key}"
+      elsif image_opts[:revoke]
+        image_id, key = image_opts[:revoke]
+        revoke_image_access(image_id, key, **creds)
+        puts "Image #{image_id} access revoked from #{key}"
+      elsif image_opts[:trusted]
+        keys = list_image_trusted(image_opts[:trusted], **creds)
+        puts 'No trusted API keys.' if keys.empty?
+        keys.each do |k|
+          puts(k.is_a?(Hash) ? (k['api_key'] || k['trusted_api_key'] || k.to_json) : k)
+        end
+      elsif image_opts[:transfer]
+        image_id, key = image_opts[:transfer]
+        transfer_image(image_id, key, **creds)
+        puts "Image #{image_id} transferred to #{key}"
       else
         cli_image_help
         exit(EXIT_INVALID_ARGS)
@@ -3853,6 +3946,9 @@ module Un
 
         Options:
           -l, --list             List all images
+          --owned                List images owned by this key
+          --shared               List images shared with this key
+          --public               List public images
           --info ID              Get image details
           --delete ID            Delete image
           --lock ID              Prevent deletion
@@ -3862,11 +3958,18 @@ module Un
           --visibility ID MODE   Set visibility (private, unlisted, public)
           --spawn ID             Spawn new service from image
           --clone ID             Clone an image
+          --grant ID KEY         Grant an API key access to an image
+          --revoke ID KEY        Revoke an API key's access to an image
+          --trusted ID           List API keys with access to an image
+          --transfer ID KEY      Transfer image ownership to another API key
           --name NAME            Name for spawned service or cloned image
+          --description DESC     Description for published or cloned image
           --ports PORTS          Ports for spawned service
 
         Examples:
           ruby un.rb image --list
+          ruby un.rb image --owned
+          ruby un.rb image --grant img123 unsb-pk-xxxx-xxxx-xxxx-xxxx
           ruby un.rb image --publish svc123 --source-type service --name myimage
           ruby un.rb image --spawn img123 --name myservice --ports 80,443
           ruby un.rb image --visibility img123 public

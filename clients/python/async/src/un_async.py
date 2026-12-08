@@ -2348,7 +2348,7 @@ def _fork_body(name=None, ports=None, vcpu=None, network=None, start=None) -> Di
     if vcpu is not None and int(vcpu) > 0:
         body["vcpu"] = int(vcpu)
     if network:
-        body["network"] = network
+        body["network_mode"] = network
     if start is not None:
         body["start"] = bool(start)
     return body
@@ -2705,6 +2705,45 @@ async def list_images(
     if filter_type:
         endpoint = f"/images/{_validate_path_segment(filter_type, 'filter_type')}"
     return await _make_request("GET", endpoint, public_key, secret_key)
+
+
+async def list_owned_images(
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    List images owned by this API key (GET /images/owned).
+
+    Returns:
+        Response dict containing an "images" list
+    """
+    return await list_images("owned", public_key=public_key, secret_key=secret_key)
+
+
+async def list_shared_images(
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    List images shared with this API key (GET /images/shared).
+
+    Returns:
+        Response dict containing an "images" list
+    """
+    return await list_images("shared", public_key=public_key, secret_key=secret_key)
+
+
+async def list_public_images(
+    public_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    List images marked public (GET /images/public).
+
+    Returns:
+        Response dict containing an "images" list
+    """
+    return await list_images("public", public_key=public_key, secret_key=secret_key)
 
 
 async def get_image(
@@ -3662,6 +3701,8 @@ Examples:
   python un_async.py session --list               List active sessions
   python un_async.py service --list               List all services
   python un_async.py snapshot --list              List all snapshots
+  python un_async.py image --owned          List images we own
+  python un_async.py image --grant ID KEY   Grant an API key image access
   python un_async.py key                          Check API key
   python un_async.py paas logs --api -n 500       Platform logs (partner keys)
   python un_async.py languages                    List available languages
@@ -3858,11 +3899,28 @@ Examples:
                              help="Spawn new service from image")
     image_group.add_argument("--clone", metavar="ID",
                              help="Clone an image")
+    image_group.add_argument("--grant", nargs=2, metavar=("ID", "KEY"),
+                             help="Grant an API key access to an image")
+    image_group.add_argument("--revoke", nargs=2, metavar=("ID", "KEY"),
+                             help="Revoke an API key's access to an image")
+    image_group.add_argument("--trusted", metavar="ID",
+                             help="List API keys with access to an image")
+    image_group.add_argument("--transfer", nargs=2, metavar=("ID", "KEY"),
+                             help="Transfer image ownership to another API key")
+    image_filter = image_parser.add_mutually_exclusive_group()
+    image_filter.add_argument("--owned", dest="image_filter", action="store_const", const="owned",
+                              help="List images owned by this key")
+    image_filter.add_argument("--shared", dest="image_filter", action="store_const", const="shared",
+                              help="List images shared with this key")
+    image_filter.add_argument("--public", dest="image_filter", action="store_const", const="public",
+                              help="List public images")
     image_parser.add_argument("--source-type", metavar="TYPE",
                               choices=["service", "snapshot"],
                               help="Source type for publish (service or snapshot)")
     image_parser.add_argument("--name", metavar="NAME",
                               help="Name for spawned service or cloned image")
+    image_parser.add_argument("--description", metavar="DESC",
+                              help="Description for published or cloned image")
     image_parser.add_argument("--ports", metavar="PORTS",
                               help="Ports for spawned service (comma-separated)")
 
@@ -4380,8 +4438,12 @@ async def _handle_snapshot_command(args, public_key: str, secret_key: str):
 
 async def _handle_image_command(args, public_key: str, secret_key: str):
     """Handle image subcommand."""
-    if args.list:
-        images = await list_images(public_key=public_key, secret_key=secret_key)
+    image_filter = getattr(args, "image_filter", None)
+    if args.list or (image_filter and not any((
+            args.info, args.delete, args.lock, args.unlock, args.publish, args.visibility,
+            args.spawn, args.clone, args.grant, args.revoke, args.trusted, args.transfer))):
+        result = await list_images(image_filter, public_key=public_key, secret_key=secret_key)
+        images = result.get("images", []) if isinstance(result, dict) else (result or [])
         print(_format_list_output(images, "image"))
     elif args.info:
         image = await get_image(args.info, public_key=public_key, secret_key=secret_key)
@@ -4403,6 +4465,7 @@ async def _handle_image_command(args, public_key: str, secret_key: str):
             source_type=args.source_type,
             source_id=args.publish,
             name=args.name,
+            description=args.description,
             public_key=public_key,
             secret_key=secret_key,
         )
@@ -4435,11 +4498,38 @@ async def _handle_image_command(args, public_key: str, secret_key: str):
         result = await clone_image(
             args.clone,
             name=args.name,
+            description=args.description,
             public_key=public_key,
             secret_key=secret_key,
         )
         image_id = result.get("image_id", result.get("id", ""))
         print(f"Image cloned: {image_id}")
+    elif args.grant:
+        image_id, key = args.grant
+        await grant_image_access(image_id, key, public_key=public_key, secret_key=secret_key)
+        print(f"Image {image_id} access granted to {key}")
+    elif args.revoke:
+        image_id, key = args.revoke
+        await revoke_image_access(image_id, key, public_key=public_key, secret_key=secret_key)
+        print(f"Image {image_id} access revoked from {key}")
+    elif args.trusted:
+        result = await list_image_trusted(args.trusted, public_key=public_key, secret_key=secret_key)
+        keys = []
+        if isinstance(result, dict):
+            keys = result.get("trusted_keys") or result.get("trusted") or []
+        elif isinstance(result, list):
+            keys = result
+        if not keys:
+            print("No trusted API keys.")
+        for k in keys:
+            if isinstance(k, dict):
+                print(k.get("api_key") or k.get("trusted_api_key") or json.dumps(k))
+            else:
+                print(k)
+    elif args.transfer:
+        image_id, key = args.transfer
+        await transfer_image(image_id, key, public_key=public_key, secret_key=secret_key)
+        print(f"Image {image_id} transferred to {key}")
     else:
         print("Error: No action specified for image command", file=sys.stderr)
         sys.exit(2)
