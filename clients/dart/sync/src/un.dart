@@ -567,7 +567,23 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
       exit(1);
     }
 
-    return jsonDecode(response) as Map<String, dynamic>;
+    // Any other non-2xx (400, 401, 404, 409, 5xx) is an error, never a result
+    if (statusCode < 200 || statusCode >= 300) {
+      String detail = response;
+      try {
+        final j = jsonDecode(response);
+        if (j is Map) {
+          final e = j['error'] ?? j['message'];
+          if (e is String && e.isNotEmpty) detail = e;
+        }
+      } catch (_) {}
+      throw Exception('HTTP $statusCode - $detail');
+    }
+
+    final decoded = jsonDecode(response);
+    // Bare JSON arrays (e.g. GET /jobs) are wrapped rather than crashing a Map cast
+    if (decoded is List) return <String, dynamic>{'items': decoded};
+    return decoded as Map<String, dynamic>;
   } finally {
     try { tempDir.deleteSync(recursive: true); } catch (_) {}
   }

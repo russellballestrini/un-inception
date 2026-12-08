@@ -852,29 +852,47 @@ let curl_request ?data ?config args =
    HTTP Client
    ============================================================================ *)
 
+(** Raise [Api_error] on any non-2xx status (402 / 429 already raised by
+    curl_request); the API's error / message text becomes our message. *)
+let check_http_status status body =
+  if status < 200 || status >= 300 then begin
+    let detail = match extract_json_value body "error" with
+      | Some e when String.trim e <> "" -> unescape_json e
+      | _ ->
+        (match extract_json_value body "message" with
+         | Some m when String.trim m <> "" -> unescape_json m
+         | _ -> String.trim body) in
+    let message = if detail = "" then Printf.sprintf "HTTP %d" status
+      else Printf.sprintf "HTTP %d - %s" status detail in
+    raise (Api_error { status; message; url = None; retry_after = None })
+  end
+
 (** Make authenticated POST request to API *)
 let api_post ?public_key ?secret_key endpoint json =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "POST" endpoint json in
-  let (_, output) = curl_request ~config:auth_headers ~data:json
+  let (status, output) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
+  check_http_status status output;
   output
 
 (** Make authenticated GET request to API *)
 let api_get ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "GET" endpoint "" in
-  let (_, output) = curl_request ~config:auth_headers (Printf.sprintf " %s" (Filename.quote (api_base ^ endpoint))) in
+  let (status, output) = curl_request ~config:auth_headers (Printf.sprintf " %s" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
+  check_http_status status output;
   output
 
 (** Make authenticated DELETE request to API *)
 let api_delete ?public_key ?secret_key endpoint =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let auth_headers = build_auth_headers pk sk "DELETE" endpoint "" in
-  let (_, output) = curl_request ~config:auth_headers (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint))) in
+  let (status, output) = curl_request ~config:auth_headers (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift output;
+  check_http_status status output;
   output
 
 (** Result type for sudo challenge operations *)
@@ -915,7 +933,7 @@ let handle_sudo_challenge response method_ endpoint body =
       ^ (match challenge_id with
          | Some cid -> config_header ("X-Sudo-Challenge: " ^ cid)
          | None -> "") in
-    let (_, retry_output) =
+    let (retry_status, retry_output) =
       match method_ with
       | "DELETE" ->
         curl_request ~config (Printf.sprintf " -X DELETE %s" (Filename.quote (api_base ^ endpoint)))
@@ -927,12 +945,7 @@ let handle_sudo_challenge response method_ endpoint body =
         curl_request ~config (Printf.sprintf " %s" (Filename.quote (api_base ^ endpoint)))
     in
 
-    let contains_error s =
-      try let _ = Str.search_forward (Str.regexp_string "\"error\"") s 0 in true
-      with Not_found -> false
-    in
-
-    if not (contains_error retry_output) then
+    if retry_status >= 200 && retry_status < 300 then
       SudoSuccess retry_output
     else
       SudoError retry_output
@@ -949,8 +962,10 @@ let api_delete_with_sudo ?public_key ?secret_key endpoint =
 
   if http_code = 428 then
     handle_sudo_challenge body "DELETE" endpoint ""
-  else
+  else if http_code >= 200 && http_code < 300 then
     SudoSuccess body
+  else
+    SudoError body
 
 (** Make authenticated POST request with 428 handling *)
 let api_post_with_sudo ?public_key ?secret_key endpoint json =
@@ -963,8 +978,10 @@ let api_post_with_sudo ?public_key ?secret_key endpoint json =
 
   if http_code = 428 then
     handle_sudo_challenge body "POST" endpoint json
-  else
+  else if http_code >= 200 && http_code < 300 then
     SudoSuccess body
+  else
+    SudoError body
 
 (* ============================================================================
    Library API - Core Execution Functions
@@ -1431,8 +1448,9 @@ let service_lock ?public_key ?secret_key service_id =
 
 (** Unlock a service *)
 let service_unlock ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/unlock" (validate_resource_id service_id)) "{}" in
-  not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
+  match api_post_with_sudo ?public_key ?secret_key (Printf.sprintf "/services/%s/unlock" (validate_resource_id service_id)) "{}" with
+  | SudoSuccess _ -> true
+  | _ -> false
 
 (** Set unfreeze-on-demand for a service *)
 let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
@@ -1588,8 +1606,9 @@ let snapshot_lock ?public_key ?secret_key snapshot_id =
 
 (** Unlock a snapshot *)
 let snapshot_unlock ?public_key ?secret_key snapshot_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/unlock" (validate_resource_id snapshot_id)) "{}" in
-  not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
+  match api_post_with_sudo ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/unlock" (validate_resource_id snapshot_id)) "{}" with
+  | SudoSuccess _ -> true
+  | _ -> false
 
 (** Clone a snapshot to create a new session or service *)
 let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports ?shell () =
@@ -1599,7 +1618,12 @@ let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports 
   let shell_json = match shell with Some s -> Printf.sprintf ",\"shell\":\"%s\"" (escape_json s) | None -> "" in
   let json = "{" ^ type_json ^ name_json ^ ports_json ^ shell_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/clone" (validate_resource_id snapshot_id)) json in
-  extract_json_value response "id"
+  match extract_json_value response "service_id" with
+  | Some _ as id -> id
+  | None ->
+    (match extract_json_value response "session_id" with
+     | Some _ as id -> id
+     | None -> extract_json_value response "id")
 
 (* ============================================================================
    Library API - Images (13)

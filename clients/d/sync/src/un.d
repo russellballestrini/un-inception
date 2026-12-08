@@ -2062,31 +2062,41 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ dumpBootstrap ~ "/execute"), authHeaders, bodyFile(json));
         string result = execCurl(cmd);
 
-        import std.algorithm : findSplitAfter;
-        auto stdoutSearch = result.findSplitAfter(`"stdout":"`);
-        if (stdoutSearch[0].length > 0 && stdoutSearch[1].length > 0) {
-            auto stdoutEnd = stdoutSearch[1].findSplitAfter(`"`);
-            if (stdoutEnd[0].length > 1) {
-                string bootstrapScript = stdoutEnd[0][0..$-1];
-                bootstrapScript = bootstrapScript.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\");
+        JSONValue root;
+        try { root = parseJSON(result); } catch (Exception) {}
+        // HTTP 202: our command runs as a job ({"job_id":...} with no stdout).
+        if (root.type == JSONType.object && !jStr(root, "job_id").empty &&
+            ("stdout" in root.object) is null) {
+            root = pollServiceJob(jStr(root, "job_id"), publicKey, secretKey);
+            string status = jStr(root, "status");
+            if (status != "completed") {
+                string err = jStr(root, "error");
+                stderr.writefln("%sError: bootstrap fetch job %s%s%s", RED, status,
+                                err.empty ? "" : ": " ~ err, RESET);
+                exit(1);
+            }
+        }
+        // Job responses may nest output under "result".
+        JSONValue out_ = root;
+        if (root.type == JSONType.object && ("stdout" in root.object) is null &&
+            ("result" in root.object) !is null &&
+            root.object["result"].type == JSONType.object) out_ = root.object["result"];
 
-                if (!dumpFile.empty) {
-                    try {
-                        // 0700 (owner-only executable), via mkstemp + rename; never
-                        // writes through a symlink at dumpFile.
-                        if (!writePrivateFile(dumpFile, bootstrapScript, octal!"700"))
-                            throw new Exception("write failed");
-                        writefln("Bootstrap saved to %s", dumpFile);
-                    } catch (Exception e) {
-                        stderr.writefln("%sError: Could not write to %s: %s%s", RED, dumpFile, e.msg, RESET);
-                        exit(1);
-                    }
-                } else {
-                    write(bootstrapScript);
+        string bootstrapScript = jStr(out_, "stdout");
+        if (!bootstrapScript.empty) {
+            if (!dumpFile.empty) {
+                try {
+                    // 0700 (owner-only executable), via mkstemp + rename; never
+                    // writes through a symlink at dumpFile.
+                    if (!writePrivateFile(dumpFile, bootstrapScript, octal!"700"))
+                        throw new Exception("write failed");
+                    writefln("Bootstrap saved to %s", dumpFile);
+                } catch (Exception e) {
+                    stderr.writefln("%sError: Could not write to %s: %s%s", RED, dumpFile, e.msg, RESET);
+                    exit(1);
                 }
             } else {
-                stderr.writefln("%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s", RED, RESET);
-                exit(1);
+                write(bootstrapScript);
             }
         } else {
             stderr.writefln("%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s", RED, RESET);

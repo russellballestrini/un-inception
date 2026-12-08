@@ -1588,9 +1588,24 @@ serviceCommand opts = do
     ServiceDumpBootstrap sid maybeFile -> do
       hPutStrLn stderr $ "Fetching bootstrap script from " ++ sid ++ "..."
       let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
-      -- Extract stdout from JSON response
-      let bootstrapScript = extractJsonString stdout "stdout"
+      (_, resp, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
+      let parsed = parseLogJson resp
+      bootstrapScript <- case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+        -- HTTP 202: accepted as a background job, so poll it until terminal
+        (Just jid, Nothing) -> do
+          polled <- pollServiceJob apiKey jid
+          case polled of
+            Left err -> do
+              hPutStrLn stderr $ red ++ "Error: " ++ err ++ reset
+              exitFailure
+            Right job -> do
+              let jobStatus = maybe "" id (jsonObjStr "status" job)
+              when (jobStatus /= "completed") $ do
+                hPutStrLn stderr $ red ++ "Error: bootstrap fetch job " ++ jid
+                  ++ " ended with status " ++ jobStatus ++ reset
+                exitFailure
+              return (jsonObjStr "stdout" job)
+        _ -> return (extractJsonString resp "stdout")
       case bootstrapScript of
         Just script | not (null script) -> do
           case maybeFile of

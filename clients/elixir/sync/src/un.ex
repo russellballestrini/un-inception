@@ -541,8 +541,7 @@ defmodule Un do
   """
   @spec service_destroy(String.t(), keyword()) :: boolean()
   def service_destroy(service_id, opts \\ []) do
-    response = api_delete("/services/#{validate_resource_id!(service_id)}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_delete_with_sudo("/services/#{validate_resource_id!(service_id)}", opts))
   end
 
   @doc """
@@ -577,8 +576,7 @@ defmodule Un do
   """
   @spec service_unlock(String.t(), keyword()) :: boolean()
   def service_unlock(service_id, opts \\ []) do
-    response = api_post("/services/#{validate_resource_id!(service_id)}/unlock", "{}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_post_with_sudo("/services/#{validate_resource_id!(service_id)}/unlock", "{}", opts))
   end
 
   @doc """
@@ -781,8 +779,7 @@ defmodule Un do
   """
   @spec snapshot_delete(String.t(), keyword()) :: boolean()
   def snapshot_delete(snapshot_id, opts \\ []) do
-    response = api_delete("/snapshots/#{validate_resource_id!(snapshot_id)}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_delete_with_sudo("/snapshots/#{validate_resource_id!(snapshot_id)}", opts))
   end
 
   @doc """
@@ -799,8 +796,7 @@ defmodule Un do
   """
   @spec snapshot_unlock(String.t(), keyword()) :: boolean()
   def snapshot_unlock(snapshot_id, opts \\ []) do
-    response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/unlock", "{}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_post_with_sudo("/snapshots/#{validate_resource_id!(snapshot_id)}/unlock", "{}", opts))
   end
 
   @doc """
@@ -825,7 +821,8 @@ defmodule Un do
     shell_json = if shell, do: ",\"shell\":\"#{escape_json(shell)}\"", else: ""
     json = "{#{type_json}#{name_json}#{ports_json}#{shell_json}}"
     response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/clone", json, opts)
-    extract_json_value(response, "id")
+    extract_json_value(response, "service_id") || extract_json_value(response, "session_id") ||
+      extract_json_value(response, "id")
   end
 
   # ============================================================================
@@ -892,8 +889,7 @@ defmodule Un do
   """
   @spec image_delete(String.t(), keyword()) :: boolean()
   def image_delete(image_id, opts \\ []) do
-    response = api_delete("/images/#{validate_resource_id!(image_id)}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_delete_with_sudo("/images/#{validate_resource_id!(image_id)}", opts))
   end
 
   @doc """
@@ -910,8 +906,7 @@ defmodule Un do
   """
   @spec image_unlock(String.t(), keyword()) :: boolean()
   def image_unlock(image_id, opts \\ []) do
-    response = api_post("/images/#{validate_resource_id!(image_id)}/unlock", "{}", opts)
-    not String.contains?(response, "\"error\"")
+    sudo_ok?(api_post_with_sudo("/images/#{validate_resource_id!(image_id)}/unlock", "{}", opts))
   end
 
   @doc """
@@ -3354,7 +3349,7 @@ defmodule Un do
   end
 
   # Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
-  defp handle_sudo_challenge(response, method, endpoint, body) do
+  defp handle_sudo_challenge(response, method, endpoint, body, keys \\ nil) do
     challenge_id = extract_json_value(response, "challenge_id")
 
     if not stdin_is_tty?() do
@@ -3377,12 +3372,18 @@ defmodule Un do
       # Retry the same request: same body, fresh signature, sudo headers.
       sudo_lines = ["X-Sudo-OTP: #{header_value(otp)}"] ++ if(challenge_id, do: ["X-Sudo-Challenge: #{header_value(challenge_id)}"], else: [])
       retry_body = if body in [nil, ""], do: nil, else: body
-      output = signed_curl(get_api_keys(), method, endpoint, retry_body, headers: sudo_lines)
+      output =
+        signed_curl(keys || get_api_keys(), method, endpoint, retry_body,
+          headers: sudo_lines,
+          curl_args: ["-w", "\n%{http_code}"]
+        )
 
-      if not String.contains?(output, "\"error\"") do
-        {:ok, output}
+      {retry_body_out, retry_status} = split_status(output)
+
+      if retry_status in 200..299 do
+        {:ok, retry_body_out}
       else
-        {:error, output}
+        {:error, retry_body_out}
       end
     end
   end
@@ -3398,16 +3399,44 @@ defmodule Un do
     |> sudo_response("POST", endpoint, json)
   end
 
-  # Split the trailing status line off; a 428 asks for the emailed OTP and retries.
-  defp sudo_response(output, method, endpoint, json) do
+  # Library destructive calls: 428 asks for the emailed OTP and retries
+  # with the caller's own keys.
+  defp api_delete_with_sudo(endpoint, opts) do
+    keys = get_api_keys_from_opts(opts)
+    signed_curl(keys, "DELETE", endpoint, nil, curl_args: ["-w", "\n%{http_code}"])
+    |> sudo_response("DELETE", endpoint, nil, keys)
+  end
+
+  defp api_post_with_sudo(endpoint, json, opts) do
+    keys = get_api_keys_from_opts(opts)
+    signed_curl(keys, "POST", endpoint, json, curl_args: ["-w", "\n%{http_code}"])
+    |> sudo_response("POST", endpoint, json, keys)
+  end
+
+  defp sudo_ok?({:ok, _body, code}) when code in 200..299, do: true
+  defp sudo_ok?({:ok, _body}), do: true
+  defp sudo_ok?(_), do: false
+
+  # Split curl's trailing -w status line off: {body, status} (status 0 if unparseable)
+  defp split_status(output) do
     {body_lines, [status_code]} = Enum.split(String.split(output, "\n"), -1)
     body = Enum.join(body_lines, "\n")
-    check_clock_drift(body)
 
     case Integer.parse(String.trim(status_code)) do
-      {428, _} -> handle_sudo_challenge(body, method, endpoint, json)
-      {http_code, _} -> {:ok, body, http_code}
-      :error -> {:ok, output, 0}
+      {code, _} -> {body, code}
+      :error -> {output, 0}
+    end
+  end
+
+  # A 428 asks for the emailed OTP and retries; any other non-2xx is an error.
+  defp sudo_response(output, method, endpoint, json, keys \\ nil) do
+    {body, http_code} = split_status(output)
+    check_clock_drift(body)
+
+    cond do
+      http_code == 428 -> handle_sudo_challenge(body, method, endpoint, json, keys)
+      http_code in 200..299 -> {:ok, body, http_code}
+      true -> {:error, "HTTP #{http_code}: #{String.trim(body)}"}
     end
   end
 end

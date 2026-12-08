@@ -324,9 +324,11 @@ const CurlResult = struct {
     status: i32,
 };
 
-/// Errors surfaced by library calls for HTTP 402 / 429 / credit-required 403
-/// (details go to stderr).
-pub const ApiError = error{ PaymentRequired, RateLimited };
+/// Errors surfaced by library calls (details go to stderr; lastError() holds
+/// a summary): HTTP 402 / credit-required 403 (PaymentRequired), 429
+/// (RateLimited), any other non-2xx or no HTTP response (HttpError), and an
+/// HTTP 428 sudo challenge whose one-time code was not supplied (SudoRequired).
+pub const ApiError = error{ PaymentRequired, RateLimited, HttpError, SudoRequired };
 
 /// API error codes that mark an HTTP 403 as "credit required" (not auth).
 const credit_required_errors = [_][]const u8{ "credit_required", "out_of_credit", "payment_required", "insufficient_credit" };
@@ -549,18 +551,22 @@ fn cliCall(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u
     return true;
 }
 
-fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, challenge_response: []const u8) !bool {
+/// Answer an HTTP 428 sudo challenge: prompt for our emailed one-time code
+/// (TTY only) and retry once with X-Sudo-OTP / X-Sudo-Challenge. Returns our
+/// retried CurlResult (caller frees .body), or null when no challenge_id or
+/// OTP was available (reason already printed to stderr).
+fn sudoRetry(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, challenge_response: []const u8) !?CurlResult {
     // Extract challenge_id from response
     const challenge_id = extractJsonField(challenge_response, "challenge_id") orelse {
         std.debug.print("{s}Error: No challenge_id in 428 response{s}\n", .{ RED, RESET });
-        return false;
+        return null;
     };
 
     // Never read an OTP from piped / redirected stdin: a non-interactive
     // caller cannot see the emailed code, and stdin may be request data.
     if (!std.posix.isatty(std.io.getStdIn().handle)) {
         std.debug.print("{s}Error: Confirmation required (HTTP 428) but stdin is not a TTY; re-run interactively to enter the one-time code{s}\n", .{ RED, RESET });
-        return false;
+        return null;
     }
 
     // Prompt for OTP
@@ -573,12 +579,12 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
     const otp_line = stdin.readUntilDelimiterOrEof(&otp_buf, '\n') catch null;
     if (otp_line == null or otp_line.?.len == 0) {
         std.debug.print("{s}Error: No OTP provided{s}\n", .{ RED, RESET });
-        return false;
+        return null;
     }
     const otp = mem.trim(u8, otp_line.?, &std.ascii.whitespace);
     if (otp.len == 0) {
         std.debug.print("{s}Error: No OTP provided{s}\n", .{ RED, RESET });
-        return false;
+        return null;
     }
 
     // Build sudo headers (written to a private 0600 curl -K config, never argv)
@@ -588,7 +594,11 @@ fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoin
     defer allocator.free(challenge_hdr);
 
     // Retry with sudo headers
-    const result = try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, &[_][]const u8{ otp_hdr, challenge_hdr });
+    return try execCurlWithStatus(allocator, method, endpoint, body, public_key, secret_key, &[_][]const u8{ otp_hdr, challenge_hdr });
+}
+
+fn handleSudoChallenge(allocator: std.mem.Allocator, method: []const u8, endpoint: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8, challenge_response: []const u8) !bool {
+    const result = (try sudoRetry(allocator, method, endpoint, body, public_key, secret_key, challenge_response)) orelse return false;
     defer allocator.free(result.body);
 
     if (result.status >= 200 and result.status < 300) {
@@ -643,15 +653,53 @@ fn execCurlPut(allocator: std.mem.Allocator, endpoint: []const u8, body: []const
 
 pub const SDK_VERSION = "4.4.0";
 
-// Generic API request helper
-fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, &.{});
+/// Library response check: returns our owned body on 2xx. Any other status
+/// frees our body and returns an ApiError (never an error body dressed up as
+/// success), reporting details to stderr and lastError().
+fn checkApiResult(allocator: std.mem.Allocator, method: []const u8, path: []const u8, result: CurlResult) ![]const u8 {
     // 402 / 429 / credit-403 details were already printed to stderr by execCurlWithStatus.
     if (isPaymentRateError(result.status, result.body)) {
         allocator.free(result.body);
         return if (result.status == 429) ApiError.RateLimited else ApiError.PaymentRequired;
     }
+    if (result.status < 200 or result.status >= 300) {
+        defer allocator.free(result.body);
+        if (result.status == 0) {
+            std.debug.print("{s}Error: {s} {s} failed (no HTTP response){s}\n", .{ RED, method, path, RESET });
+            setLastError("request failed (no HTTP response)");
+        } else {
+            std.debug.print("{s}Error: {s} {s} returned HTTP {d}{s}\n", .{ RED, method, path, result.status, RESET });
+            if (result.body.len > 0) std.debug.print("{s}\n", .{result.body});
+            setLastError(if (result.status == 428) "sudo confirmation required (HTTP 428)" else "HTTP error (non-2xx response)");
+        }
+        return ApiError.HttpError;
+    }
     return result.body;
+}
+
+// Generic API request helper: owned body on 2xx, ApiError otherwise.
+fn makeApiRequest(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    const result = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, &.{});
+    return checkApiResult(allocator, method, path, result);
+}
+
+/// makeApiRequest for destructive / unlock calls: an HTTP 428 sudo challenge
+/// prompts for our emailed one-time code (TTY only) and retries once with
+/// X-Sudo-OTP / X-Sudo-Challenge. Returns ApiError.SudoRequired when no code
+/// could be collected; our retried response goes through checkApiResult.
+fn makeApiRequestWithSudo(allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    const first = try execCurlWithStatus(allocator, method, path, body, public_key, secret_key, &.{});
+    if (first.status != 428) return checkApiResult(allocator, method, path, first);
+
+    const retried = blk: {
+        defer allocator.free(first.body);
+        break :blk try sudoRetry(allocator, method, path, body, public_key, secret_key, first.body);
+    };
+    const result = retried orelse {
+        setLastError("sudo confirmation (HTTP 428) not completed");
+        return ApiError.SudoRequired;
+    };
+    return checkApiResult(allocator, method, path, result);
 }
 
 /// Write `v` as a JSON string body (no surrounding quotes), escaping quotes,
@@ -1009,7 +1057,7 @@ pub fn serviceDestroy(allocator: std.mem.Allocator, service_id: []const u8, publ
     if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{service_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn serviceFreeze(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -1037,7 +1085,7 @@ pub fn serviceUnlock(allocator: std.mem.Allocator, service_id: []const u8, publi
     if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/unlock", .{service_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, bootstrap: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -1108,7 +1156,7 @@ pub fn snapshotDelete(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
     if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}", .{snapshot_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn snapshotLock(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -1122,7 +1170,7 @@ pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
     if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/unlock", .{snapshot_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "POST", path, "", public_key, secret_key);
 }
 
 // Image functions
@@ -1149,7 +1197,7 @@ pub fn imageDelete(allocator: std.mem.Allocator, image_id: []const u8, public_ke
     if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{image_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn imageLock(allocator: std.mem.Allocator, image_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
@@ -1163,7 +1211,7 @@ pub fn imageUnlock(allocator: std.mem.Allocator, image_id: []const u8, public_ke
     if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}/unlock", .{image_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
+    return try makeApiRequestWithSudo(allocator, "POST", path, "", public_key, secret_key);
 }
 
 // PaaS Logs (CLI_SPEC.md "PaaS Logs Command"): GET {portal}/logs/{source}[/stream],
@@ -1912,8 +1960,11 @@ const SERVICE_JOB_MAX_WAIT_S: i64 = 600;
 /// reaches a terminal status (completed/failed/timeout/cancelled), then print
 /// stdout/stderr. Transient errors (no response, 429, 5xx) are retried until
 /// our cap; exceeding it fails loudly. Returns our process exit code.
-fn cliWaitServiceJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) !u8 {
-    if (!cliRequirePathId(job_id)) return 1;
+/// Poll GET /jobs/:id (1s growing to 5s, capped at SERVICE_JOB_MAX_WAIT_S)
+/// until our job reaches a terminal status. Returns our owned terminal job
+/// body (caller frees), or null after reporting an error to stderr.
+fn cliPollServiceJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) !?[]const u8 {
+    if (!cliRequirePathId(job_id)) return null;
     const path = try std.fmt.allocPrint(allocator, "/jobs/{s}", .{job_id});
     defer allocator.free(path);
     std.debug.print("{s}Command running as job {s}, waiting...{s}\n", .{ YELLOW, job_id, RESET });
@@ -1923,57 +1974,76 @@ fn cliWaitServiceJob(allocator: std.mem.Allocator, job_id: []const u8, public_ke
     while (true) {
         if (std.time.timestamp() - start >= SERVICE_JOB_MAX_WAIT_S) {
             std.debug.print("{s}Error: job {s} did not finish within {d}s (it may still be running){s}\n", .{ RED, job_id, SERVICE_JOB_MAX_WAIT_S, RESET });
-            return 1;
+            return null;
         }
         std.time.sleep(delay_s * std.time.ns_per_s);
         if (delay_s < 5) delay_s += 1;
 
         const r = try execCurlWithStatus(allocator, "GET", path, "", public_key, secret_key, &.{});
-        defer allocator.free(r.body);
+        var keep_body = false;
+        defer if (!keep_body) allocator.free(r.body);
         if (r.status == 0 or r.status == 429 or r.status >= 500) continue; // transient: retry
         if (r.status < 200 or r.status >= 300) {
             if (!isPaymentRateError(r.status, r.body)) {
                 std.debug.print("{s}Error: HTTP {d} polling job {s}{s}\n", .{ RED, r.status, job_id, RESET });
                 if (r.body.len > 0) std.debug.print("{s}\n", .{r.body});
             }
-            return 1;
+            return null;
         }
 
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, r.body, .{}) catch {
             std.debug.print("{s}Error: cannot parse job response{s}\n{s}\n", .{ RED, RESET, r.body });
-            return 1;
+            return null;
         };
         defer parsed.deinit();
         const status = jsonStr(parsed.value, "status") orelse "";
         const terminal = mem.eql(u8, status, "completed") or mem.eql(u8, status, "failed") or
             mem.eql(u8, status, "timeout") or mem.eql(u8, status, "cancelled");
         if (!terminal) continue;
-
-        // Output lives at top level; fall back to a nested "result" object.
-        var res = parsed.value;
-        if (jsonStr(res, "stdout") == null and jsonStr(res, "stderr") == null and res == .object) {
-            if (res.object.get("result")) |inner| {
-                if (inner == .object) res = inner;
-            }
-        }
-        if (jsonStr(res, "stdout")) |so| std.io.getStdOut().writer().writeAll(so) catch {};
-        if (jsonStr(res, "stderr")) |se| std.io.getStdErr().writer().writeAll(se) catch {};
-
-        var code: i64 = 0;
-        if (res == .object) {
-            if (res.object.get("exit_code")) |ec| {
-                if (ec == .integer) code = ec.integer;
-            }
-        }
-        if (!mem.eql(u8, status, "completed")) {
-            std.debug.print("{s}Job {s} ended with status: {s}{s}\n", .{ RED, job_id, status, RESET });
-            if (code == 0) code = 1;
-        }
-        if (code == 0) return 0;
-        if (code < 0 or code > 255) return 1;
-        const code_u8: u8 = @intCast(code);
-        return code_u8;
+        keep_body = true;
+        return r.body;
     }
+}
+
+/// Job output nests under "result" on some responses; prefer top level.
+fn jobOutputObject(v: std.json.Value) std.json.Value {
+    if (jsonStr(v, "stdout") == null and jsonStr(v, "stderr") == null and v == .object) {
+        if (v.object.get("result")) |inner| {
+            if (inner == .object) return inner;
+        }
+    }
+    return v;
+}
+
+fn cliWaitServiceJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) !u8 {
+    const body = (try cliPollServiceJob(allocator, job_id, public_key, secret_key)) orelse return 1;
+    defer allocator.free(body);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        std.debug.print("{s}Error: cannot parse job response{s}\n{s}\n", .{ RED, RESET, body });
+        return 1;
+    };
+    defer parsed.deinit();
+    const status = jsonStr(parsed.value, "status") orelse "";
+
+    // Output lives at top level; fall back to a nested "result" object.
+    const res = jobOutputObject(parsed.value);
+    if (jsonStr(res, "stdout")) |so| std.io.getStdOut().writer().writeAll(so) catch {};
+    if (jsonStr(res, "stderr")) |se| std.io.getStdErr().writer().writeAll(se) catch {};
+
+    var code: i64 = 0;
+    if (res == .object) {
+        if (res.object.get("exit_code")) |ec| {
+            if (ec == .integer) code = ec.integer;
+        }
+    }
+    if (!mem.eql(u8, status, "completed")) {
+        std.debug.print("{s}Job {s} ended with status: {s}{s}\n", .{ RED, job_id, status, RESET });
+        if (code == 0) code = 1;
+    }
+    if (code == 0) return 0;
+    if (code < 0 or code > 255) return 1;
+    const code_u8: u8 = @intCast(code);
+    return code_u8;
 }
 
 /// Load credentials from a CSV file at the given 0-based row index,
@@ -2705,8 +2775,28 @@ pub fn main() !u8 {
             if (!cliRequirePathId(bootstrap_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{bootstrap_id});
             defer allocator.free(path);
-            const json_content = (try cliFetch(allocator, "POST", path, json, public_key, secret_key)) orelse return 1;
+            var json_content = (try cliFetch(allocator, "POST", path, json, public_key, secret_key)) orelse return 1;
             defer allocator.free(json_content);
+
+            // HTTP 202: our command was handed off to a job (job_id, no
+            // stdout yet), so poll GET /jobs/:id to a terminal status.
+            var polled = false;
+            {
+                const first = std.json.parseFromSlice(std.json.Value, allocator, json_content, .{}) catch null;
+                defer if (first) |f| f.deinit();
+                var pending_job: ?[]const u8 = null;
+                if (first) |f| {
+                    if (f.value == .object and f.value.object.get("stdout") == null) {
+                        pending_job = jsonStr(f.value, "job_id");
+                    }
+                }
+                if (pending_job) |jid| {
+                    const job_body = (try cliPollServiceJob(allocator, jid, public_key, secret_key)) orelse return 1;
+                    allocator.free(json_content);
+                    json_content = job_body;
+                    polled = true;
+                }
+            }
 
             // Parse our response with std.json so escapes (\" \\ \n \uXXXX ...)
             // are decoded and an embedded quote never truncates our script.
@@ -2715,7 +2805,14 @@ pub fn main() !u8 {
                 return 1;
             };
             defer parsed.deinit();
-            if (jsonStr(parsed.value, "stdout")) |bootstrap_content| {
+            if (polled) {
+                const job_status = jsonStr(parsed.value, "status") orelse "";
+                if (!mem.eql(u8, job_status, "completed")) {
+                    std.debug.print("{s}Error: bootstrap fetch job ended with status: {s}{s}\n", .{ RED, job_status, RESET });
+                    return 1;
+                }
+            }
+            if (jsonStr(jobOutputObject(parsed.value), "stdout")) |bootstrap_content| {
                 if (dump_file) |file_path| {
                     // Symlink-refusing, O_EXCL temp + atomic rename, owner-only 0700
                     if (!writePrivateAtomicMode(allocator, file_path, bootstrap_content, 0o700)) {

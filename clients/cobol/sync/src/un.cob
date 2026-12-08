@@ -918,7 +918,7 @@
                "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
                """$UN_API/services/$UN_ID/logs"" "
-               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.logs'"
+               ") || exit 1; printf '%s\n' ""$R"" | jq -r '.log // .logs // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 

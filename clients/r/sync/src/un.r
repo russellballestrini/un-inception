@@ -151,6 +151,18 @@ is_payment_rate <- function(status, response_text) {
     nz(data$buy_credit_url) || (is.list(data$fund) && nz(data$fund$card_url)) || nz(data$topup_url)
 }
 
+# API error message from a JSON body (error / message), else the raw text.
+api_error_message <- function(response_text) {
+    data <- tryCatch(fromJSON(response_text, simplifyVector = FALSE), error = function(e) NULL)
+    if (is.list(data)) {
+        for (k in c("error", "message")) {
+            v <- data[[k]]
+            if (!is.null(v) && !is.list(v) && length(v) == 1 && !is.na(v) && nzchar(as.character(v))) return(as.character(v))
+        }
+    }
+    if (is.null(response_text) || is.na(response_text)) "" else response_text
+}
+
 # Print a 402 / 403 / 429 error and exit; no-op for any other status.
 stop_on_http_error <- function(status, response_text, response = NULL, exit_status = 1) {
     lines <- format_http_error(status, response_text, response)
@@ -420,8 +432,12 @@ api_request <- function(endpoint, public_key, secret_key, method = "GET", data =
         }
 
         response_text <- content(response, "text", encoding = "UTF-8")
-        stop_on_http_error(status_code(response), response_text, response)
+        status <- status_code(response)
+        stop_on_http_error(status, response_text, response)
         check_clock_drift(response_text)
+        if (status < 200L || status >= 300L) {
+            stop(sprintf("HTTP %d - %s", status, api_error_message(response_text)))
+        }
         result <- fromJSON(response_text)
         return(result)
     }, error = function(e) {
@@ -493,11 +509,11 @@ api_request_with_sudo <- function(endpoint, public_key, secret_key, method = "DE
             return(handle_sudo_challenge(endpoint, public_key, secret_key, method, data, response_text))
         }
 
-        # Handle other errors
-        if (status >= 400) {
+        # Handle any other non-2xx status
+        if (status < 200L || status >= 300L) {
             stop_on_http_error(status, response_text, response)
             check_clock_drift(response_text)
-            cat(sprintf("%sError: HTTP %d - %s%s\n", RED, status, response_text, RESET), file = stderr())
+            cat(sprintf("%sError: HTTP %d - %s%s\n", RED, status, api_error_message(response_text), RESET), file = stderr())
             quit(status = 1)
         }
 
@@ -1245,7 +1261,8 @@ service_env_delete <- function(service_id, public_key = NULL, secret_key = NULL)
 #' @export
 service_env_export <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/env/export"), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/env/export"), creds$public_key, creds$secret_key,
+                          method = "POST", data = list())
     return(result$env %||% result$content %||% result$export %||% "")
 }
 

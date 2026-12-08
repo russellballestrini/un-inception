@@ -1193,13 +1193,13 @@ async function cmdService(args: Args): Promise<void> {
 
   if (args.logs) {
     const result = await apiRequest(`/services/${validatePathSegment(args.logs)}/logs`, "GET", null, keys);
-    console.log(result.logs || "");
+    console.log(result.log || result.logs || "");
     return;
   }
 
   if (args.tail) {
     const result = await apiRequest(`/services/${validatePathSegment(args.tail)}/logs?lines=9000`, "GET", null, keys);
-    console.log(result.logs || "");
+    console.log(result.log || result.logs || "");
     return;
   }
 

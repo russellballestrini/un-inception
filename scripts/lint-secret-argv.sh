@@ -414,5 +414,85 @@ if [ -n "$objc_hits" ]; then
     fail=1
 fi
 
+# ---------------------------------------------------------------------------
+# Wave 33 regression gates (SDK sources under clients/ only, comment lines skipped).
+# ---------------------------------------------------------------------------
+
+# GET /services/:id/logs answers {"log": ...}; reading only .logs prints
+# nothing. A jq '.logs' filter, or result.logs with no .log fallback on that
+# line, within 4 lines after a /services/.../logs route is rejected.
+logs_hits=$([ -n "$CLIENT_FILES" ] && awk '
+    FNR == 1 { last = -100 }
+    $0 ~ /\/services\/.*\/logs/ { last = FNR }
+    FNR - last <= 4 && ($0 ~ /jq[[:space:]]+-r[[:space:]]+["\047]\.logs["\047]/ ||
+        ($0 ~ /result\.logs([^A-Za-z0-9_]|$)/ && $0 !~ /\.log([^A-Za-z0-9_]|$)/)) {
+        print FILENAME ":" FNR ":" $0
+    }' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$logs_hits" ]; then
+    echo "FAIL: service logs read from .logs only; our API answers {\"log\": ...} (use .log // .logs)"
+    echo "$logs_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# POST /services reads "custom_domains"; a "domains" payload key is silently
+# ignored, so --domains never takes effect. No comment filter: Raku's
+# %payload would match its "%" (Erlang comment) prefix.
+dom_hits=$([ -n "$CLIENT_FILES" ] && grep -nHE -- '%payload<domains>[[:space:]]*=|payload\.as_h\["domains"\][[:space:]]*=[^=]|payload\["domains"\][[:space:]]*=[^=]' $CLIENT_FILES 2>/dev/null | sort -u)
+if [ -n "$dom_hits" ]; then
+    echo "FAIL: service payload sets \"domains\"; our API reads \"custom_domains\""
+    echo "$dom_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Service execute may answer HTTP 202 {"job_id": ...}; --dump-bootstrap's
+# "cat /tmp/bootstrap.sh" must poll that job (job_id, or a poll / wait /
+# await / resolve / capture / execute_result helper within 20 lines), not
+# read stdout straight off our first response.
+boot_hits=$([ -n "$CLIENT_FILES" ] && awk '
+    function flush(   i, j, ok) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /cat \/tmp\/bootstrap\.sh/) continue
+            ok = 0
+            for (j = i; j <= i + 20 && j <= n; j++)
+                if (L[j] ~ /job_id|[Pp]oll|[Ww]ait|[Aa]wait|[Rr]esolve|[Cc]apture|[Ee]xecute[_-]?[Rr]esult/) ok = 1
+            if (!ok) print F ":" i ":" L[i]
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$boot_hits" ]; then
+    echo "FAIL: --dump-bootstrap reads stdout without polling a 202 job_id; resolve the job first"
+    echo "$boot_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# POST /snapshots/:id/clone answers {"service_id"} or {"session_id"}; reading
+# only "id" returns nothing. Any "id" / <id> extraction within 6 lines after a
+# clone route needs service_id or session_id within 6 lines of that route.
+clone_hits=$([ -n "$CLIENT_FILES" ] && awk '
+    function flush(   i, j, ok, ex) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /\/snapshots\/.*\/clone/) continue
+            ex = 0; ok = 0
+            for (j = i - 6; j <= i + 6; j++) {
+                if (j < 1 || j > n) continue
+                if (L[j] ~ /service_id|session_id/) ok = 1
+                if (j >= i && !ex && (L[j] ~ /\\?["\047]id\\?["\047]/ || L[j] ~ /<id>/)) ex = j
+            }
+            if (ex && !ok) print F ":" ex ":" L[ex]
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$clone_hits" ]; then
+    echo "FAIL: snapshot clone reads only \"id\"; our API answers service_id / session_id"
+    echo "$clone_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

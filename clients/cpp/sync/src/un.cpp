@@ -2523,6 +2523,41 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
     cout << exec_curl(cmd) << endl;
 }
 
+// POST /services/:id/execute may answer HTTP 202 {"job_id": ...}. When our
+// response carries no "stdout" but a "job_id", validate that id and poll
+// GET /jobs/:id until terminal, returning our terminal job body. status is
+// set to our terminal job status ("" when no polling happened).
+static string resolve_service_exec_job(const string& initial, const string& public_key,
+                                       const string& secret_key, string& job_id, string& status) {
+    string result = initial;
+    string out;
+    status.clear();
+    job_id.clear();
+    if (json_object_string(result, "stdout", out) || !json_object_string(result, "job_id", job_id)) {
+        return result;
+    }
+    if (!safe_path_id(job_id) || job_id.size() > 128) {
+        cerr << RED << "Error: server returned an invalid job_id" << RESET << endl;
+        exit(1);
+    }
+    const time_t deadline = time(nullptr) + 600;  // cap total wait at 10 minutes
+    int delay = 1;
+    while (true) {
+        result = get_job(job_id, public_key, secret_key);
+        json_object_string(result, "status", status);
+        if (status == "completed" || status == "failed" ||
+            status == "timeout" || status == "cancelled") break;
+        if (time(nullptr) + delay > deadline) {
+            cerr << RED << "Error: job " << job_id << " did not finish within 10 minutes (last status: "
+                 << (status.empty() ? string("unknown") : status) << ")" << RESET << endl;
+            exit(1);
+        }
+        ::sleep(delay);
+        if (delay < 5) delay++;
+    }
+    return result;
+}
+
 void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key) {
     // Handle service env subcommand
     if (!env_action.empty()) {
@@ -2629,32 +2664,11 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         string result = exec_curl(cmd);
 
         // HTTP 202: our command runs as a job; poll GET /jobs/:id until terminal.
-        string out, err, job_id;
+        string out, err, job_id, status;
+        result = resolve_service_exec_job(result, public_key, secret_key, job_id, status);
         bool has_stdout = json_object_string(result, "stdout", out);
         bool has_stderr = json_object_string(result, "stderr", err);
-        if (!has_stdout && json_object_string(result, "job_id", job_id)) {
-            if (!safe_path_id(job_id) || job_id.size() > 128) {
-                cerr << RED << "Error: server returned an invalid job_id" << RESET << endl;
-                exit(1);
-            }
-            const time_t deadline = time(nullptr) + 600;  // cap total wait at 10 minutes
-            int delay = 1;
-            string status;
-            while (true) {
-                result = get_job(job_id, public_key, secret_key);
-                json_object_string(result, "status", status);
-                if (status == "completed" || status == "failed" ||
-                    status == "timeout" || status == "cancelled") break;
-                if (time(nullptr) + delay > deadline) {
-                    cerr << RED << "Error: job " << job_id << " did not finish within 10 minutes (last status: "
-                         << (status.empty() ? string("unknown") : status) << ")" << RESET << endl;
-                    exit(1);
-                }
-                ::sleep(delay);  // our "sleep" parameter shadows sleep()
-                if (delay < 5) delay++;
-            }
-            has_stdout = json_object_string(result, "stdout", out);
-            has_stderr = json_object_string(result, "stderr", err);
+        if (!status.empty()) {
             if (status != "completed") {
                 if (has_stdout) cout << BLUE << out << RESET;
                 if (has_stderr) cerr << RED << err << RESET;
@@ -2746,33 +2760,30 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                      "--data-binary " + body_arg(json_body);
         string result = exec_curl(cmd);
 
-        size_t stdout_pos = result.find("\"stdout\":\"");
-        if (stdout_pos != string::npos) {
-            stdout_pos += 10;
-            size_t end = result.find("\"", stdout_pos);
-            while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-            if (end != string::npos) {
-                string bootstrap_script = result.substr(stdout_pos, end - stdout_pos);
-                size_t pos = 0;
-                while ((pos = bootstrap_script.find("\\n", pos)) != string::npos) {
-                    bootstrap_script.replace(pos, 2, "\n");
-                }
+        // HTTP 202: our command runs as a job; poll GET /jobs/:id until terminal.
+        string job_id, status;
+        result = resolve_service_exec_job(result, public_key, secret_key, job_id, status);
+        if (!status.empty() && status != "completed") {
+            string jerr;
+            json_object_string(result, "error", jerr);
+            cerr << RED << "Error: bootstrap fetch job " << job_id << " " << status
+                 << (jerr.empty() ? string("") : ": " + jerr) << RESET << endl;
+            exit(1);
+        }
 
-                if (!dump_file.empty()) {
-                    // Symlink-safe: refuses a symlink at dump_file, writes a
-                    // 0700 O_EXCL temp file in the same dir, then rename()s.
-                    if (write_private_atomic(dump_file, bootstrap_script, 0700)) {
-                        cout << "Bootstrap saved to " << dump_file << endl;
-                    } else {
-                        cerr << RED << "Error: Could not write to " << dump_file << RESET << endl;
-                        exit(1);
-                    }
+        string bootstrap_script;
+        if (json_object_string(result, "stdout", bootstrap_script)) {
+            if (!dump_file.empty()) {
+                // Symlink-safe: refuses a symlink at dump_file, writes a
+                // 0700 O_EXCL temp file in the same dir, then rename()s.
+                if (write_private_atomic(dump_file, bootstrap_script, 0700)) {
+                    cout << "Bootstrap saved to " << dump_file << endl;
                 } else {
-                    cout << bootstrap_script;
+                    cerr << RED << "Error: Could not write to " << dump_file << RESET << endl;
+                    exit(1);
                 }
             } else {
-                cerr << RED << "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" << RESET << endl;
-                exit(1);
+                cout << bootstrap_script;
             }
         } else {
             cerr << RED << "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" << RESET << endl;

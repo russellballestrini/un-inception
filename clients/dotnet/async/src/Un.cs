@@ -788,6 +788,15 @@ async Task CmdServiceAsync(Args args)
         return;
     }
 
+    if (args.ServiceShowFreezePage != null)
+    {
+        var payload = new Dictionary<string, object> { ["show_freeze_page"] = args.ServiceShowFreezePageEnabled };
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceShowFreezePage)}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
+        string status = args.ServiceShowFreezePageEnabled ? "enabled" : "disabled";
+        Console.WriteLine($"{GREEN}Show-freeze-page {status} for service: {args.ServiceShowFreezePage}{RESET}");
+        return;
+    }
+
     if (args.ServiceDestroy != null)
     {
         await ApiRequestWithSudoAsync($"/services/{ValidatePathSegment(args.ServiceDestroy)}", HttpMethod.Delete, null, publicKey, secretKey);
@@ -891,6 +900,8 @@ async Task CmdServiceAsync(Args args)
         var payload = new Dictionary<string, object> { ["name"] = args.ServiceName };
         if (args.ServicePorts != null)
             payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (args.ServiceDomains != null)
+            payload["custom_domains"] = args.ServiceDomains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
         if (args.ServiceType != null) payload["service_type"] = args.ServiceType;
         if (args.ServiceBootstrap != null) payload["bootstrap"] = args.ServiceBootstrap;
         else if (args.ServiceBootstrapFile != null) payload["bootstrap"] = File.ReadAllText(args.ServiceBootstrapFile);
@@ -1013,6 +1024,14 @@ async Task CmdSnapshotAsync(Args args)
         return;
     }
 
+    if (args.SnapshotRestore != null)
+    {
+        var result = await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotRestore)}/restore", HttpMethod.Post, null, publicKey, secretKey);
+        var id = FirstString(result, "service_id", "session_id", "id") ?? "unknown";
+        Console.WriteLine($"{GREEN}Restored from snapshot: {id}{RESET}");
+        return;
+    }
+
     if (args.SnapshotClone != null)
     {
         var payload = new Dictionary<string, object> { ["type"] = args.SnapshotCloneType ?? "session" };
@@ -1022,12 +1041,12 @@ async Task CmdSnapshotAsync(Args args)
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = FirstString(result, "service_id", "session_id", "id") ?? "unknown";
         Console.WriteLine($"{GREEN}Cloned to {args.SnapshotCloneType ?? "session"}: {id}{RESET}");
         return;
     }
 
-    Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, or --clone{RESET}");
+    Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --restore, or --clone{RESET}");
     Environment.Exit(1);
 }
 
@@ -1506,6 +1525,7 @@ Args ParseArgs(string[] args)
         else if (arg == "--snapshot-name") result.SnapshotName = args[++i];
         else if (arg == "--hot") result.SnapshotHot = true;
         else if (arg == "--ports") result.ServicePorts = args[++i];
+        else if (arg == "--domains") result.ServiceDomains = args[++i];
         else if (arg == "--type") result.ServiceType = args[++i];
         else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
         else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
@@ -1562,6 +1582,8 @@ Args ParseArgs(string[] args)
         else if (arg == "--unfreeze-on-demand") result.ServiceUnfreezeOnDemand = args[++i];
         else if (arg == "--unfreeze-on-demand-enabled") result.ServiceUnfreezeOnDemandEnabled = args[++i].ToLower() == "true";
         else if (arg == "--with-unfreeze-on-demand") result.ServiceCreateUnfreezeOnDemand = true;
+        else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = args[++i];
+        else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = args[++i].ToLower() == "true";
         else if (arg == "--buy-credit") result.KeyBuyCredit = true;
         else if (arg == "--rotate") result.KeyRotate = true;
         else if (arg == "--otp") result.KeyOtp = args[++i];
@@ -1580,6 +1602,7 @@ Args ParseArgs(string[] args)
             else if (result.Command == "image") result.ImageClone = val;
         }
         else if (arg == "--clone-type") result.SnapshotCloneType = args[++i];
+        else if (arg == "--restore" && result.Command == "snapshot") result.SnapshotRestore = args[++i];
         // Image options
         else if (arg == "--publish") result.ImagePublish = args[++i];
         else if (arg == "--source-type") result.ImageSourceType = args[++i];
@@ -1958,6 +1981,7 @@ Service options:
   --list            List services
   --name NAME       Create service with name
   --ports PORTS     Comma-separated ports
+  --domains LIST    Comma-separated custom domains
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
   --bootstrap-file FILE   Bootstrap from file
@@ -1974,6 +1998,8 @@ Service options:
   --unfreeze-on-demand ID   Set unfreeze-on-demand for service
   --unfreeze-on-demand-enabled BOOL   Enable/disable (default: true)
   --with-unfreeze-on-demand   Enable unfreeze-on-demand when creating service
+  --show-freeze-page ID   Set show-freeze-page for service
+  --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)
@@ -1994,6 +2020,7 @@ Snapshot options:
   --delete ID       Delete snapshot
   --lock ID         Prevent deletion
   --unlock ID       Allow deletion
+  --restore ID      Restore from snapshot
   --clone ID        Clone snapshot to session/service
   --clone-type TYPE Clone type: session or service
   --name NAME       Name for cloned resource
@@ -2051,6 +2078,9 @@ class Args
     public string? ServiceUnfreezeOnDemand;
     public bool ServiceUnfreezeOnDemandEnabled = true;
     public bool ServiceCreateUnfreezeOnDemand;
+    public string? ServiceShowFreezePage;
+    public bool ServiceShowFreezePageEnabled = true;
+    public string? ServiceDomains;
     public string? EnvFile, EnvAction, EnvTarget;
     public bool KeyBuyCredit, KeyRotate;
     public string? KeyOtp;
@@ -2058,7 +2088,7 @@ class Args
     // Snapshot command
     public bool SnapshotList;
     public string? SnapshotInfo, SnapshotDelete, SnapshotLock, SnapshotUnlock, SnapshotClone;
-    public string? SnapshotCloneType, SnapshotName;
+    public string? SnapshotCloneType, SnapshotName, SnapshotRestore;
     public bool SnapshotHot;
     // Image command
     public bool ImageList;
@@ -2188,4 +2218,158 @@ public class UnsandboxApiException : Exception
             sb.Append($"\nRetry after {retry}s");
         return sb.ToString();
     }
+}
+
+// --- Async Library API ---
+//
+// Embeddable async counterparts of our dotnet/sync Unsandbox library methods.
+// Same argument order and defaults as sync; each returns a Task and records
+// failures in LastError() instead of throwing, matching sync conventions.
+
+public class JobInfo
+{
+    public string? Id { get; set; }
+    public string? Language { get; set; }
+    public string? Status { get; set; }
+    public long CreatedAt { get; set; }
+    public long CompletedAt { get; set; }
+    public string? ErrorMessage { get; set; }
+}
+
+public static class UnsandboxAsync
+{
+    private static readonly HttpClient _httpClient = new(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri((Environment.GetEnvironmentVariable("UNSANDBOX_API_URL") is { Length: > 0 } u ? u : "https://api.unsandbox.com").TrimEnd('/')), Timeout = TimeSpan.FromMinutes(5) };
+    private static readonly JsonSerializerOptions _jsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        PropertyNameCaseInsensitive = true
+    };
+    private static string? _lastError;
+
+    /// <summary>Last error message recorded by a library call, or null.</summary>
+    public static string? LastError() => _lastError;
+
+    /// <summary>
+    /// Validate one resource ID before it is interpolated into an API path. Rejects
+    /// empty, "." / "..", separators, "?" / "#" / "%" and control/whitespace.
+    /// </summary>
+    public static string ValidatePathSegment(string? id)
+    {
+        if (string.IsNullOrEmpty(id) || id == "." || id == "..")
+            throw new ArgumentException($"Invalid resource ID: '{id}'");
+        foreach (var c in id)
+        {
+            if (c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || char.IsControl(c) || char.IsWhiteSpace(c))
+                throw new ArgumentException($"Invalid resource ID: '{id}'");
+        }
+        return id;
+    }
+
+    /// <summary>Validate and lowercase an OS name: "linux" or "freebsd".</summary>
+    public static string NormalizeOs(string? os)
+    {
+        var lower = (os ?? "").ToLowerInvariant();
+        if (lower == "linux" || lower == "freebsd") return lower;
+        if (string.IsNullOrEmpty(os)) throw new ArgumentException("--os requires a value: linux or freebsd");
+        throw new ArgumentException($"invalid --os '{os}' (expected linux or freebsd)");
+    }
+
+    /// <summary>Submit code for asynchronous execution, returns job ID (null on failure)</summary>
+    /// <param name="os">Optional target OS: "linux" or "freebsd" (null = API default linux)</param>
+    public static async Task<string?> ExecuteAsync(string language, string code, string? publicKey = null, string? secretKey = null, string? os = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["language"] = language, ["code"] = code, ["async"] = true };
+        try
+        {
+            if (os != null) payload["os"] = NormalizeOs(os);
+            var result = await ApiCallAsync("/execute/async", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return GetString(result, "job_id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    /// <summary>List all jobs</summary>
+    public static async Task<List<JobInfo>> ListJobsAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/jobs", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            var jobs = new List<JobInfo>();
+            if ((result.TryGetValue("jobs", out var obj) || result.TryGetValue("items", out obj)) && obj is JsonElement el && el.ValueKind == JsonValueKind.Array)
+                foreach (var j in el.EnumerateArray())
+                {
+                    var jobId = GetStr(j, "job_id");
+                    jobs.Add(new JobInfo { Id = jobId.Length > 0 ? jobId : GetStr(j, "id"), Status = GetStr(j, "status"), Language = GetStr(j, "language") });
+                }
+            return jobs;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<JobInfo>(); }
+    }
+
+    /// <summary>Show or hide our freeze page when a frozen service is visited</summary>
+    public static async Task<bool> SetShowFreezePageAsync(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["show_freeze_page"] = enabled };
+        try
+        {
+            await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    // --- Internal Helpers ---
+
+    private static (string, string) ResolveKeys(string? publicKey, string? secretKey)
+    {
+        var pk = publicKey ?? Environment.GetEnvironmentVariable("UNSANDBOX_PUBLIC_KEY") ?? "";
+        var sk = secretKey ?? Environment.GetEnvironmentVariable("UNSANDBOX_SECRET_KEY") ?? "";
+        return (pk, sk);
+    }
+
+    private static async Task<Dictionary<string, object>> ApiCallAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+    {
+        var body = data != null ? JsonSerializer.Serialize(data, _jsonOptions) : "";
+        using var request = new HttpRequestMessage(method, endpoint);
+        if (data != null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        if (!string.IsNullOrEmpty(secretKey))
+        {
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            // Server verifies HMAC against our path without its query string
+            var message = $"{timestamp}:{method.Method}:{endpoint.Split('?')[0]}:{body}";
+            using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey));
+            var signature = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(message))).ToLowerInvariant();
+            request.Headers.Add("Authorization", $"Bearer {publicKey}");
+            request.Headers.Add("X-Timestamp", timestamp.ToString());
+            request.Headers.Add("X-Signature", signature);
+        }
+        else
+        {
+            request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        }
+
+        using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+        var responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+            throw UnsandboxApiException.FromResponse(response, responseBody);
+
+        if (string.IsNullOrWhiteSpace(responseBody)) return new Dictionary<string, object>();
+        using var doc = JsonDocument.Parse(responseBody);
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            return new Dictionary<string, object> { ["items"] = doc.RootElement.Clone() };
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            return new Dictionary<string, object>();
+        return doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (object)p.Value.Clone());
+    }
+
+    private static string? GetString(Dictionary<string, object> result, string key)
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+    private static string GetStr(JsonElement el, string prop)
+        => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
 }

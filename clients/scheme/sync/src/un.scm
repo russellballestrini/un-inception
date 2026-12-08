@@ -1124,8 +1124,20 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
          (format (current-error-port) "Fetching bootstrap script from ~a...\n" id)
          (let* ((json "{\"command\":\"cat /tmp/bootstrap.sh\"}")
                 (response (curl-post api-key (format #f "/services/~a/execute" (validate-resource-id id)) json))
-                (stdout-val (json-extract-string response "stdout")))
-           (if stdout-val
+                (parsed (json-parse response))
+                (job-id (json-get parsed "job_id"))
+                (stdout-val
+                 (if (and (string? job-id) (not (json-get parsed "stdout")))
+                     ;; HTTP 202: only a job_id came back, so poll our job to completion
+                     (let* ((job (wait-for-job api-key job-id))
+                            (status (json-get job "status")))
+                       (unless (equal? status "completed")
+                         (format (current-error-port) "~aError: bootstrap fetch job ~a ended with status ~a~a\n"
+                                 red job-id status reset)
+                         (exit 1))
+                       (job-result-field job "stdout"))
+                     (json-extract-string response "stdout"))))
+           (if (and (string? stdout-val) (> (string-length stdout-val) 0))
                (if type
                    (begin
                      (catch #t

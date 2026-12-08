@@ -3237,7 +3237,7 @@ public static class Unsandbox
     public static bool SessionDestroy(string sessionId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{Un.Seg(sessionId)}", "DELETE", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/sessions/{Un.Seg(sessionId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3351,7 +3351,7 @@ public static class Unsandbox
     public static bool ServiceDestroy(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{Un.Seg(serviceId)}", "DELETE", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/services/{Un.Seg(serviceId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3379,7 +3379,7 @@ public static class Unsandbox
     public static bool ServiceUnlock(string serviceId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{Un.Seg(serviceId)}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/services/{Un.Seg(serviceId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3551,7 +3551,7 @@ public static class Unsandbox
     public static bool SnapshotDelete(string snapshotId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{Un.Seg(snapshotId)}", "DELETE", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/snapshots/{Un.Seg(snapshotId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3565,7 +3565,7 @@ public static class Unsandbox
     public static bool SnapshotUnlock(string snapshotId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{Un.Seg(snapshotId)}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/snapshots/{Un.Seg(snapshotId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3584,7 +3584,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/snapshots/{Un.Seg(snapshotId)}/clone", "POST", payload, pk, sk);
-            return GetString(result, "id");
+            return GetString(result, "service_id") ?? GetString(result, "session_id") ?? GetString(result, "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3640,7 +3640,7 @@ public static class Unsandbox
     public static bool ImageDelete(string imageId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{Un.Seg(imageId)}", "DELETE", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Un.Seg(imageId)}", "DELETE", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3654,7 +3654,7 @@ public static class Unsandbox
     public static bool ImageUnlock(string imageId, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{Un.Seg(imageId)}/unlock", "POST", null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Un.Seg(imageId)}/unlock", "POST", null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -3956,7 +3956,35 @@ public static class Unsandbox
         return (pk, sk);
     }
 
-    private static Dictionary<string, object> ApiCall(string endpoint, string method, Dictionary<string, object> data, string publicKey, string secretKey)
+    // Destructive/unlock operations may answer HTTP 428 with a sudo OTP
+    // challenge. Interactive callers are prompted for our emailed one-time
+    // code and our request is retried with X-Sudo-OTP / X-Sudo-Challenge;
+    // non-interactive callers get a clear error instead of a hang.
+    private static Dictionary<string, object> ApiCallWithSudo(string endpoint, string method, Dictionary<string, object> data, string publicKey, string secretKey)
+    {
+        try
+        {
+            return ApiCall(endpoint, method, data, publicKey, secretKey);
+        }
+        catch (UnsandboxApiException ex) when (ex.StatusCode == 428)
+        {
+            var challenge = ParseErrorBody(ex.ResponseBody);
+            string challengeId = challenge != null && challenge.ContainsKey("challenge_id") ? challenge["challenge_id"] as string : null;
+
+            if (Console.IsInputRedirected)
+                throw new Exception("Sudo confirmation required (HTTP 428) but no interactive terminal is available to enter our one-time code");
+
+            Console.Error.WriteLine("Confirmation required. Check your email for a one-time code.");
+            Console.Error.Write("Enter OTP: ");
+            string otp = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(otp))
+                throw new Exception("Sudo confirmation cancelled (no OTP entered)");
+
+            return ApiCall(endpoint, method, data, publicKey, secretKey, otp.Trim(), challengeId);
+        }
+    }
+
+    private static Dictionary<string, object> ApiCall(string endpoint, string method, Dictionary<string, object> data, string publicKey, string secretKey, string sudoOtp = null, string sudoChallengeId = null)
     {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
 
@@ -3985,6 +4013,13 @@ public static class Unsandbox
         else
         {
             request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        }
+
+        if (!string.IsNullOrEmpty(sudoOtp))
+        {
+            request.Headers.Add("X-Sudo-OTP", sudoOtp);
+            if (!string.IsNullOrEmpty(sudoChallengeId))
+                request.Headers.Add("X-Sudo-Challenge", sudoChallengeId);
         }
 
         if (data != null)
