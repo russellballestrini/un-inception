@@ -2950,7 +2950,7 @@ function snapshot_clone(snapshot_id::String, clone_type::String;
     end
 
     result = api_request("/snapshots/$(validate_resource_id(snapshot_id))/clone", pk, sk, method="POST", data=payload)
-    return get(result, "id", "")
+    return get(result, "service_id", get(result, "session_id", get(result, "id", "")))
 end
 
 """

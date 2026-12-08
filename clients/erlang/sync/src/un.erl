@@ -307,8 +307,7 @@ service_create(Name, Opts) ->
 %% @doc Destroy a service.
 service_destroy(ServiceId) -> service_destroy(ServiceId, #{}).
 service_destroy(ServiceId, Opts) ->
-    Response = api_delete("/services/" ++ rid(ServiceId), Opts),
-    not_contains_error(Response).
+    sudo_ok(api_delete_with_sudo("/services/" ++ rid(ServiceId), Opts)).
 
 %% @doc Freeze a service.
 service_freeze(ServiceId) -> service_freeze(ServiceId, #{}).
@@ -331,8 +330,7 @@ service_lock(ServiceId, Opts) ->
 %% @doc Unlock a service.
 service_unlock(ServiceId) -> service_unlock(ServiceId, #{}).
 service_unlock(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ rid(ServiceId) ++ "/unlock", "{}", Opts),
-    not_contains_error(Response).
+    sudo_ok(api_post_with_sudo("/services/" ++ rid(ServiceId) ++ "/unlock", "{}", Opts)).
 
 %% @doc Set unfreeze-on-demand for a service.
 service_set_unfreeze_on_demand(ServiceId, Enabled) -> service_set_unfreeze_on_demand(ServiceId, Enabled, #{}).
@@ -490,8 +488,7 @@ snapshot_restore(SnapshotId, Opts) ->
 %% @doc Delete a snapshot.
 snapshot_delete(SnapshotId) -> snapshot_delete(SnapshotId, #{}).
 snapshot_delete(SnapshotId, Opts) ->
-    Response = api_delete("/snapshots/" ++ rid(SnapshotId), Opts),
-    not_contains_error(Response).
+    sudo_ok(api_delete_with_sudo("/snapshots/" ++ rid(SnapshotId), Opts)).
 
 %% @doc Lock a snapshot.
 snapshot_lock(SnapshotId) -> snapshot_lock(SnapshotId, #{}).
@@ -502,8 +499,7 @@ snapshot_lock(SnapshotId, Opts) ->
 %% @doc Unlock a snapshot.
 snapshot_unlock(SnapshotId) -> snapshot_unlock(SnapshotId, #{}).
 snapshot_unlock(SnapshotId, Opts) ->
-    Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/unlock", "{}", Opts),
-    not_contains_error(Response).
+    sudo_ok(api_post_with_sudo("/snapshots/" ++ rid(SnapshotId) ++ "/unlock", "{}", Opts)).
 
 %% @doc Clone a snapshot to create a new session or service.
 snapshot_clone(SnapshotId, Opts) ->
@@ -517,7 +513,10 @@ snapshot_clone(SnapshotId, Opts) ->
     ShellJson = case Shell of undefined -> ""; S -> ",\"shell\":\"" ++ escape_json(S) ++ "\"" end,
     Json = "{" ++ TypeJson ++ NameJson ++ PortsJson ++ ShellJson ++ "}",
     Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/clone", Json, Opts),
-    extract_json_field(Response, "id").
+    case extract_json_field(Response, "service_id") of
+        "" -> json_id_field(Response, "session_id");
+        ServiceCloneId -> ServiceCloneId
+    end.
 
 %% ============================================================================
 %% Image Functions (13)
@@ -566,8 +565,7 @@ image_publish(SourceType, SourceId, Opts) ->
 %% @doc Delete an image.
 image_delete(ImageId) -> image_delete(ImageId, #{}).
 image_delete(ImageId, Opts) ->
-    Response = api_delete("/images/" ++ rid(ImageId), Opts),
-    not_contains_error(Response).
+    sudo_ok(api_delete_with_sudo("/images/" ++ rid(ImageId), Opts)).
 
 %% @doc Lock an image.
 image_lock(ImageId) -> image_lock(ImageId, #{}).
@@ -578,8 +576,7 @@ image_lock(ImageId, Opts) ->
 %% @doc Unlock an image.
 image_unlock(ImageId) -> image_unlock(ImageId, #{}).
 image_unlock(ImageId, Opts) ->
-    Response = api_post("/images/" ++ rid(ImageId) ++ "/unlock", "{}", Opts),
-    not_contains_error(Response).
+    sudo_ok(api_post_with_sudo("/images/" ++ rid(ImageId) ++ "/unlock", "{}", Opts)).
 
 %% @doc Set image visibility.
 image_set_visibility(ImageId, Visibility) -> image_set_visibility(ImageId, Visibility, #{}).
@@ -3012,6 +3009,9 @@ curl_delete(ApiKey, Endpoint) ->
 
 %% Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 handle_sudo_challenge(Response, Method, Endpoint, Body) ->
+    handle_sudo_challenge(Response, Method, Endpoint, Body, get_api_keys()).
+
+handle_sudo_challenge(Response, Method, Endpoint, Body, Keys) ->
     ChallengeId = extract_json_field(Response, "challenge_id"),
     case stdin_is_tty() of
         true -> ok;
@@ -3038,11 +3038,14 @@ handle_sudo_challenge(Response, Method, Endpoint, Body) ->
                         _ -> ["X-Sudo-Challenge: " ++ ChallengeId]
                     end,
                     RetryBody = case Body of "" -> undefined; _ -> Body end,
-                    RetryResult = signed_curl(get_api_keys(), Method, Endpoint, RetryBody,
-                                              #{headers => ["X-Sudo-OTP: " ++ Otp] ++ ChallengeLines}),
-                    case string:str(RetryResult, "\"error\"") of
-                        0 -> {ok, RetryResult};
-                        _ -> {error, RetryResult}
+                    RetryResult = signed_curl(Keys, Method, Endpoint, RetryBody,
+                                              #{headers => ["X-Sudo-OTP: " ++ Otp] ++ ChallengeLines,
+                                                curl_args => " -w '\\n%{http_code}'"}),
+                    case split_status(RetryResult) of
+                        {RetryBodyOut, RetryStatus} when RetryStatus >= 200, RetryStatus < 300 ->
+                            {ok, RetryBodyOut};
+                        {RetryBodyOut, _} ->
+                            {error, RetryBodyOut}
                     end
             end
     end.
@@ -3060,19 +3063,48 @@ curl_post_with_sudo(ApiKey, Endpoint, Json) ->
                          #{curl_args => " -w '\\n%{http_code}'"}),
     sudo_response(Result, "POST", Endpoint, Json).
 
-%% Split the trailing status line off; a 428 asks for the emailed OTP and retries.
-sudo_response(Result, Method, Endpoint, Json) ->
+%% Library destructive calls: a 428 asks for the emailed OTP and retries
+%% with the caller's own keys.
+api_delete_with_sudo(Endpoint, Opts) ->
+    Keys = get_api_keys_from_opts(Opts),
+    Result = signed_curl(Keys, "DELETE", Endpoint, undefined,
+                         #{curl_args => " -w '\\n%{http_code}'"}),
+    sudo_response(Result, "DELETE", Endpoint, "", Keys).
+
+api_post_with_sudo(Endpoint, Json, Opts) ->
+    Keys = get_api_keys_from_opts(Opts),
+    Result = signed_curl(Keys, "POST", Endpoint, Json,
+                         #{curl_args => " -w '\\n%{http_code}'"}),
+    sudo_response(Result, "POST", Endpoint, Json, Keys).
+
+sudo_ok({ok, _Body, StatusCode}) when StatusCode >= 200, StatusCode < 300 -> true;
+sudo_ok({ok, _Body}) -> true;
+sudo_ok(_) -> false.
+
+%% Split curl's trailing -w status line off: {Body, Status} (0 if unparseable).
+split_status(Result) ->
     case lists:reverse(string:split(Result, "\n", all)) of
         [StatusCodeStr | BodyLinesRev] ->
             Body = string:join(lists:reverse(BodyLinesRev), "\n"),
-            check_clock_drift_error(Body),
             case string:to_integer(string:trim(StatusCodeStr)) of
-                {428, _} -> handle_sudo_challenge(Body, Method, Endpoint, Json);
-                {StatusCode, _} when is_integer(StatusCode) -> {ok, Body, StatusCode};
-                _ -> {ok, Result, 0}
+                {StatusCode, _} when is_integer(StatusCode) -> {Body, StatusCode};
+                _ -> {Result, 0}
             end;
         _ ->
-            {ok, Result, 0}
+            {Result, 0}
+    end.
+
+%% A 428 asks for the emailed OTP and retries; any other non-2xx is an error.
+sudo_response(Result, Method, Endpoint, Json) ->
+    sudo_response(Result, Method, Endpoint, Json, get_api_keys()).
+
+sudo_response(Result, Method, Endpoint, Json, Keys) ->
+    {Body, StatusCode} = split_status(Result),
+    check_clock_drift_error(Body),
+    if
+        StatusCode =:= 428 -> handle_sudo_challenge(Body, Method, Endpoint, Json, Keys);
+        StatusCode >= 200, StatusCode < 300 -> {ok, Body, StatusCode};
+        true -> {error, "HTTP " ++ integer_to_list(StatusCode) ++ ": " ++ string:trim(Body)}
     end.
 
 curl_patch(ApiKey, Endpoint, TmpFile) ->

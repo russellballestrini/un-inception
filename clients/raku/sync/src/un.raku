@@ -949,6 +949,24 @@ sub handle-sudo-challenge(
     }
 }
 
+#| Destructive request that answers a 428 sudo challenge (OTP prompt + retry).
+#| Returns True on 2xx; dies with APIError on any other outcome.
+sub api-request-with-sudo(
+    Str $endpoint,
+    Str $method = 'DELETE',
+    %data?,
+    Str :$public-key,
+    Str :$secret-key
+) returns Bool is export {
+    my ($status, $body) = api-request-with-status($endpoint, $method, %data, :$public-key, :$secret-key);
+    return True if $status >= 200 && $status < 300;
+    if $status == 428 {
+        return True if handle-sudo-challenge($body, $endpoint, $method, %data, :$public-key, :$secret-key);
+        die APIError.bless(:message("Sudo OTP challenge failed for $method $endpoint"), :status-code(428), :response($body));
+    }
+    die APIError.bless(:message(describe-http-error($status, $body, '')), :status-code($status), :response($body));
+}
+
 # ============================================================================
 # Core Execution Functions
 # ============================================================================
@@ -1365,7 +1383,7 @@ sub service-create(
     my %payload = name => $name;
     with-os(%payload, $os);
     %payload<ports> = $ports.split(',')>>.Int if $ports;
-    %payload<domains> = $domains.split(',') if $domains;
+    %payload<custom_domains> = $domains.split(',') if $domains;
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
     my %result = api-request('/services', 'POST', %payload, :$public-key, :$secret-key);
@@ -1374,8 +1392,7 @@ sub service-create(
 
 #| Destroy a service
 sub service-destroy(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{path-id($service-id)}", 'DELETE', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/services/{path-id($service-id)}", 'DELETE', :$public-key, :$secret-key);
 }
 
 #| Freeze a service
@@ -1398,8 +1415,7 @@ sub service-lock(Str $service-id, Str :$public-key, Str :$secret-key) returns Bo
 
 #| Unlock a service
 sub service-unlock(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{path-id($service-id)}/unlock", 'POST', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/services/{path-id($service-id)}/unlock", 'POST', :$public-key, :$secret-key);
 }
 
 #| Set unfreeze-on-demand for a service
@@ -1536,8 +1552,7 @@ sub snapshot-restore(Str $snapshot-id, Str :$public-key, Str :$secret-key) retur
 
 #| Delete a snapshot
 sub snapshot-delete(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{path-id($snapshot-id)}", 'DELETE', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/snapshots/{path-id($snapshot-id)}", 'DELETE', :$public-key, :$secret-key);
 }
 
 #| Lock a snapshot (prevent deletion)
@@ -1548,8 +1563,7 @@ sub snapshot-lock(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns 
 
 #| Unlock a snapshot
 sub snapshot-unlock(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{path-id($snapshot-id)}/unlock", 'POST', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/snapshots/{path-id($snapshot-id)}/unlock", 'POST', :$public-key, :$secret-key);
 }
 
 #| Clone a snapshot to create a new session or service
@@ -1567,7 +1581,7 @@ sub snapshot-clone(
     %payload<ports> = $ports.split(',')>>.Int if $ports;
     %payload<shell> = $shell if $shell;
     my %result = api-request("/snapshots/{path-id($snapshot-id)}/clone", 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    return %result<service_id> // %result<session_id> // %result<id> // '';
 }
 
 # ============================================================================
@@ -1605,8 +1619,7 @@ sub image-publish(
 
 #| Delete an image
 sub image-delete(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/images/{path-id($image-id)}", 'DELETE', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/images/{path-id($image-id)}", 'DELETE', :$public-key, :$secret-key);
 }
 
 #| Lock an image (prevent deletion)
@@ -1617,8 +1630,7 @@ sub image-lock(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool i
 
 #| Unlock an image
 sub image-unlock(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/images/{path-id($image-id)}/unlock", 'POST', :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/images/{path-id($image-id)}/unlock", 'POST', :$public-key, :$secret-key);
 }
 
 #| Set image visibility (private, unlisted, public)

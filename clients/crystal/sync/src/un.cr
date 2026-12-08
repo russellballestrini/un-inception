@@ -329,6 +329,22 @@ def check_http_response(response : HTTP::Client::Response)
   exit 1 if print_payment_rate_error(code, response.body, response.headers["Retry-After"]?)
 end
 
+# Any non-2xx status (other than a 428 sudo challenge when allowed) is an
+# error, never a result: print status + API error message and exit 1.
+def exit_on_non_2xx(response : HTTP::Client::Response, allow_428 = false)
+  code = response.status_code
+  return if code >= 200 && code < 300
+  return if allow_428 && code == 428
+  detail = begin
+    j = JSON.parse(response.body)
+    j["error"]?.try(&.as_s?) || j["message"]?.try(&.as_s?) || response.body
+  rescue
+    response.body
+  end
+  STDERR.puts "#{RED}Error: HTTP #{code} - #{detail}#{RESET}"
+  exit 1
+end
+
 def handle_sudo_challenge(response_body : String, public_key : String, secret_key : String?, method : String, endpoint : String, body : String?) : JSON::Any
   challenge_id = extract_challenge_id(response_body)
 
@@ -466,6 +482,7 @@ def api_request_with_sudo(endpoint : String, public_key : String, secret_key : S
     end
 
     check_http_response(response)
+    exit_on_non_2xx(response, allow_428: true)
     {response.status_code, JSON.parse(response.body)}
   rescue ex
     error_msg = ex.message || ""
@@ -523,6 +540,7 @@ def api_request(endpoint : String, public_key : String, secret_key : String?, me
     end
 
     check_http_response(response)
+    exit_on_non_2xx(response)
     JSON.parse(response.body)
   rescue ex
     error_msg = ex.message || ""
@@ -2055,7 +2073,7 @@ def cmd_service(args)
     # Add domains
     if domains_str = args[:domains]?.as?(String)
       domains = domains_str.split(',')
-      payload.as_h["domains"] = JSON.parse(domains.to_json)
+      payload.as_h["custom_domains"] = JSON.parse(domains.to_json)
     end
 
     # Add service_type
