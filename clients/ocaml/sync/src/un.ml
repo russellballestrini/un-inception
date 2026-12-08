@@ -962,7 +962,7 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
   let input_files_json = build_input_files_json opts.input_files in
-  let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
+  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
   let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
@@ -1003,7 +1003,7 @@ let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os langu
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
   in
   let input_files_json = build_input_files_json opts.input_files in
-  let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
+  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
   let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
@@ -1429,7 +1429,10 @@ let service_logs ?public_key ?secret_key ?(all_logs=false) service_id =
 
 (** Execute a command in a service *)
 let service_execute ?public_key ?secret_key ?timeout_ms service_id command =
-  let timeout_json = match timeout_ms with Some t -> Printf.sprintf ",\"timeout_ms\":%d" t | None -> "" in
+  let timeout_json = match timeout_ms with
+    | Some t when t <= 0 -> invalid_arg (Printf.sprintf "timeout must be a positive integer (got %d)" t)
+    | Some t -> Printf.sprintf ",\"timeout\":%d" t
+    | None -> "" in
   let json = Printf.sprintf "{\"command\":\"%s\"%s}" (escape_json command) timeout_json in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/execute" (validate_resource_id service_id)) json in
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
@@ -1458,9 +1461,12 @@ let service_env_delete_lib ?public_key ?secret_key service_id =
 (** Export service environment vault *)
 let service_env_export_lib ?public_key ?secret_key service_id =
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/env/export" (validate_resource_id service_id)) "{}" in
-  match extract_json_value response "content" with
-  | Some content -> unescape_json content
-  | None -> ""
+  match extract_json_value response "env" with
+  | Some env -> unescape_json env
+  | None ->
+    (match extract_json_value response "content" with
+     | Some content -> unescape_json content
+     | None -> "")
 
 (** Resize a service *)
 let service_resize ?public_key ?secret_key service_id vcpu =
@@ -1537,7 +1543,10 @@ let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports 
 
 (** List images *)
 let image_list ?public_key ?secret_key ?filter () =
-  let endpoint = match filter with Some f when f <> "" -> "/images/" ^ percent_encode f | _ -> "/images" in
+  let endpoint = match filter with
+    | Some ("owned" | "shared" | "public" as f) -> "/images/" ^ f
+    | Some f when f <> "" -> invalid_arg ("Invalid image filter: " ^ String.escaped f ^ " (expected owned, shared, or public)")
+    | _ -> "/images" in
   api_get ?public_key ?secret_key endpoint
 
 (** Get image details *)
@@ -1948,9 +1957,12 @@ let service_env_command action target envs env_file =
     (match target with
      | Some sid ->
        let response = service_env_export sid in
-       (match extract_json_value response "content" with
-        | Some content -> Printf.printf "%s" (unescape_json content)
-        | None -> ())
+       (match extract_json_value response "env" with
+        | Some env -> Printf.printf "%s" (unescape_json env)
+        | None ->
+          (match extract_json_value response "content" with
+           | Some content -> Printf.printf "%s" (unescape_json content)
+           | None -> ()))
      | None ->
        Printf.fprintf stderr "%sError: service env export requires service ID%s\n" red reset;
        exit 1)
@@ -2048,7 +2060,7 @@ let execute_command file env_vars artifacts out_dir network vcpu =
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
-  let artifacts_json = if artifacts then ",\"return_artifacts\":true" else "" in
+  let artifacts_json = if artifacts then ",\"return_artifact\":true" else "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s}"
@@ -2647,10 +2659,30 @@ let languages_command json_output =
 (* Image command *)
 let image_command args =
   let api_key = get_api_key () in
+  let list_filter = ref "" in
+  let description = ref "" in
+  let grant = ref None in
+  let revoke = ref None in
+  let trusted_id = ref "" in
+  let transfer = ref None in
+  let usage_error msg =
+    Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
+    exit 1
+  in
+  let fail_on_error response =
+    let has_error =
+      try ignore (Str.search_forward (Str.regexp "\"error\"[ \t\r\n]*:") response 0); true
+      with Not_found -> false in
+    if has_error then begin
+      Printf.fprintf stderr "%sError: %s%s\n" red response reset;
+      exit 1
+    end
+  in
   let rec parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports = function
     | [] ->
       if list_mode then begin
-        let response = curl_get api_key "/images" in
+        let endpoint = if !list_filter = "" then "/images" else "/images/" ^ !list_filter in
+        let response = curl_get api_key endpoint in
         Printf.printf "%s\n" response
       end
       else if info_id <> "" then begin
@@ -2683,7 +2715,8 @@ let image_command args =
           exit 1
         end;
         let name_json = if name <> "" then Printf.sprintf ",\"name\":\"%s\"" (escape_json name) else "" in
-        let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s}" (escape_json source_type) (escape_json publish_id) name_json in
+        let desc_json = if !description <> "" then Printf.sprintf ",\"description\":\"%s\"" (escape_json !description) else "" in
+        let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s%s}" (escape_json source_type) (escape_json publish_id) name_json desc_json in
         let response = curl_post api_key "/images" json in
         Printf.printf "%sImage published%s\n" green reset;
         Printf.printf "%s\n" response
@@ -2702,13 +2735,64 @@ let image_command args =
         Printf.printf "%s\n" response
       end
       else if clone_id <> "" then begin
-        let name_json = if name <> "" then Printf.sprintf "{\"name\":\"%s\"}" (escape_json name) else "{}" in
-        let response = curl_post api_key (Printf.sprintf "/images/%s/clone" (cli_resource_id clone_id)) name_json in
+        let fields =
+          (if name <> "" then [Printf.sprintf "\"name\":\"%s\"" (escape_json name)] else [])
+          @ (if !description <> "" then [Printf.sprintf "\"description\":\"%s\"" (escape_json !description)] else []) in
+        let json = "{" ^ String.concat "," fields ^ "}" in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/clone" (cli_resource_id clone_id)) json in
         Printf.printf "%sImage cloned%s\n" green reset;
         Printf.printf "%s\n" response
       end
+      else if !grant <> None then begin
+        let (gid, key) = Option.get !grant in
+        let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json key) in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/grant" (cli_resource_id gid)) json in
+        fail_on_error response;
+        Printf.printf "%sImage %s access granted to %s%s\n" green gid key reset
+      end
+      else if !revoke <> None then begin
+        let (rid, key) = Option.get !revoke in
+        let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json key) in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/revoke" (cli_resource_id rid)) json in
+        fail_on_error response;
+        Printf.printf "%sImage %s access revoked from %s%s\n" green rid key reset
+      end
+      else if !trusted_id <> "" then begin
+        let response = curl_get api_key (Printf.sprintf "/images/%s/trusted" (cli_resource_id !trusted_id)) in
+        fail_on_error response;
+        let keys =
+          match (try json_parse response with Json_error -> JNull) with
+          | JObj fields ->
+            let non_empty k = match List.assoc_opt k fields with Some (JArr (_ :: _) as a) -> Some a | _ -> None in
+            (match non_empty "trusted_keys" with
+             | Some (JArr l) -> l
+             | _ -> (match non_empty "trusted" with Some (JArr l) -> l | _ -> []))
+          | JArr l -> l
+          | _ ->
+            Printf.fprintf stderr "%sError: unexpected response: %s%s\n" red response reset;
+            exit 1
+        in
+        if keys = [] then Printf.printf "No trusted API keys.\n";
+        List.iter (fun k ->
+          match k with
+          | JStr v -> Printf.printf "%s\n" v
+          | JObj f ->
+            (match List.assoc_opt "api_key" f, List.assoc_opt "trusted_api_key" f with
+             | Some (JStr v), _ -> Printf.printf "%s\n" v
+             | _, Some (JStr v) -> Printf.printf "%s\n" v
+             | _ -> Printf.printf "%s\n" (String.concat ", " (List.map fst f)))
+          | JNum v -> Printf.printf "%s\n" v
+          | _ -> ()) keys
+      end
+      else if !transfer <> None then begin
+        let (tid, key) = Option.get !transfer in
+        let json = Printf.sprintf "{\"to_api_key\":\"%s\"}" (escape_json key) in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/transfer" (cli_resource_id tid)) json in
+        fail_on_error response;
+        Printf.printf "%sImage %s transferred to %s%s\n" green tid key reset
+      end
       else begin
-        Printf.fprintf stderr "%sError: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone%s\n" red reset;
+        Printf.fprintf stderr "%sError: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer%s\n" red reset;
         exit 1
       end
     | "--list" :: rest -> parse_args true info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
@@ -2724,6 +2808,19 @@ let image_command args =
     | "--clone" :: id :: rest -> parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id id name ports rest
     | "--name" :: n :: rest -> parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id n ports rest
     | "--ports" :: p :: rest -> parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name p rest
+    | ("--owned" | "--shared" | "--public" as f) :: rest ->
+      list_filter := String.sub f 2 (String.length f - 2);
+      parse_args true info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | "--description" :: d :: rest -> description := d; parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | "--grant" :: id :: key :: rest -> grant := Some (id, key); parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | "--revoke" :: id :: key :: rest -> revoke := Some (id, key); parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | "--trusted" :: id :: rest -> trusted_id := id; parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | "--transfer" :: id :: key :: rest -> transfer := Some (id, key); parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
+    | ["--description"] -> usage_error "--description requires TEXT"
+    | ["--trusted"] -> usage_error "--trusted requires image ID"
+    | ["--grant"] | ["--grant"; _] -> usage_error "--grant requires image ID and API key"
+    | ["--revoke"] | ["--revoke"; _] -> usage_error "--revoke requires image ID and API key"
+    | ["--transfer"] | ["--transfer"; _] -> usage_error "--transfer requires image ID and API key"
     | _ :: rest -> parse_args list_mode info_id delete_id lock_id unlock_id publish_id source_type visibility_id visibility_mode spawn_id clone_id name ports rest
   in
   parse_args false "" "" "" "" "" "" "" "" "" "" "" "" args
@@ -3101,9 +3198,11 @@ let main () =
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
     Printf.printf "Service options: --name, --ports, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
-    Printf.printf "Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,\n";
-    Printf.printf "               --publish ID --source-type TYPE, --visibility ID MODE,\n";
-    Printf.printf "               --spawn ID, --clone ID, --name NAME, --ports PORTS\n";
+    Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
+    Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
+    Printf.printf "               --description TEXT (with --publish/--clone), --visibility ID MODE,\n";
+    Printf.printf "               --spawn ID, --clone ID, --name NAME, --ports PORTS,\n";
+    Printf.printf "               --grant ID KEY, --revoke ID KEY, --trusted ID, --transfer ID KEY\n";
     Printf.printf "Languages options: --json (output as JSON array)\n";
     exit 1
   | "languages" :: rest ->

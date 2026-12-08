@@ -305,11 +305,15 @@ data ImageOpts = ImageOpts
   , imgPorts :: Maybe String
   , imgSourceType :: Maybe String
   , imgVisibilityMode :: Maybe String
+  , imgDescription :: Maybe String
   }
 
-data ImageAction = ImageList | ImageInfo String | ImageDelete String
+data ImageAction = ImageList | ImageListFiltered String | ImageInfo String | ImageDelete String
                  | ImageLock String | ImageUnlock String | ImagePublish String
                  | ImageVisibility String | ImageSpawn String | ImageClone String
+                 | ImageGrant String String | ImageRevoke String String
+                 | ImageTrusted String | ImageTransfer String String
+                 | ImageUsageError String
 
 data KeyOpts = KeyOpts
   { keyBuyCredit :: Bool
@@ -364,10 +368,23 @@ parseSnapshot args = return $ parseSnapshotArgs args defaultSnapshotOpts
 parseImage :: [String] -> IO ImageOpts
 parseImage args = return $ parseImageArgs args defaultImageOpts
   where
-    defaultImageOpts = ImageOpts ImageList Nothing Nothing Nothing Nothing
+    defaultImageOpts = ImageOpts ImageList Nothing Nothing Nothing Nothing Nothing
     parseImageArgs [] opts = opts
     parseImageArgs ("--list":rest) opts = parseImageArgs rest opts { imgAction = ImageList }
     parseImageArgs ("-l":rest) opts = parseImageArgs rest opts { imgAction = ImageList }
+    parseImageArgs ("--owned":rest) opts = parseImageArgs rest opts { imgAction = ImageListFiltered "owned" }
+    parseImageArgs ("--shared":rest) opts = parseImageArgs rest opts { imgAction = ImageListFiltered "shared" }
+    parseImageArgs ("--public":rest) opts = parseImageArgs rest opts { imgAction = ImageListFiltered "public" }
+    parseImageArgs ("--grant":id:key:rest) opts = parseImageArgs rest opts { imgAction = ImageGrant id key }
+    parseImageArgs ("--grant":_) opts = opts { imgAction = ImageUsageError "--grant requires ID KEY" }
+    parseImageArgs ("--revoke":id:key:rest) opts = parseImageArgs rest opts { imgAction = ImageRevoke id key }
+    parseImageArgs ("--revoke":_) opts = opts { imgAction = ImageUsageError "--revoke requires ID KEY" }
+    parseImageArgs ("--trusted":id:rest) opts = parseImageArgs rest opts { imgAction = ImageTrusted id }
+    parseImageArgs ("--trusted":_) opts = opts { imgAction = ImageUsageError "--trusted requires ID" }
+    parseImageArgs ("--transfer":id:key:rest) opts = parseImageArgs rest opts { imgAction = ImageTransfer id key }
+    parseImageArgs ("--transfer":_) opts = opts { imgAction = ImageUsageError "--transfer requires ID KEY" }
+    parseImageArgs ("--description":d:rest) opts = parseImageArgs rest opts { imgDescription = Just d }
+    parseImageArgs ("--description":_) opts = opts { imgAction = ImageUsageError "--description requires TEXT" }
     parseImageArgs ("--info":id:rest) opts = parseImageArgs rest opts { imgAction = ImageInfo id }
     parseImageArgs ("--delete":id:rest) opts = parseImageArgs rest opts { imgAction = ImageDelete id }
     parseImageArgs ("--lock":id:rest) opts = parseImageArgs rest opts { imgAction = ImageLock id }
@@ -861,9 +878,12 @@ snapshotClone snapshotId cloneType name ports shell = do
 imageList :: Maybe String -> IO String
 imageList filter' = do
   apiKey <- getApiKey
-  let endpoint = case filter' of
-        Just f | not (null f) -> "/images/" ++ logsUrlEncode f
-        _ -> "/images"
+  endpoint <- case filter' of
+    Just f | not (null f) ->
+      if f `elem` ["owned", "shared", "public"]
+        then return ("/images/" ++ f)
+        else throwIO (userError ("invalid image filter " ++ show f ++ ": must be one of owned, shared, public"))
+    _ -> return "/images"
   (_, stdout, _) <- curlGet apiKey (apiBase ++ endpoint)
   return stdout
 
@@ -1274,15 +1294,23 @@ printHelp = do
   putStrLn ""
   putStrLn "Image options:"
   putStrLn "  -l, --list           List all images"
+  putStrLn "  --owned              List images we own"
+  putStrLn "  --shared             List images shared with us"
+  putStrLn "  --public             List public images"
   putStrLn "  --info ID            Get image details"
   putStrLn "  --delete ID          Delete an image"
   putStrLn "  --lock ID            Lock image to prevent deletion"
   putStrLn "  --unlock ID          Unlock image"
   putStrLn "  --publish ID         Publish image from service/snapshot (requires --source-type)"
   putStrLn "  --source-type TYPE   Source type: service or snapshot"
+  putStrLn "  --description TEXT   Description for --publish or --clone"
   putStrLn "  --visibility ID MODE Set visibility: private, unlisted, or public"
   putStrLn "  --spawn ID           Spawn new service from image"
   putStrLn "  --clone ID           Clone an image"
+  putStrLn "  --grant ID KEY       Grant API key access to an image"
+  putStrLn "  --revoke ID KEY      Revoke API key access to an image"
+  putStrLn "  --trusted ID         List API keys trusted for an image"
+  putStrLn "  --transfer ID KEY    Transfer image ownership to API key"
   putStrLn "  --name NAME          Name for spawned service or cloned image"
   putStrLn "  --ports PORTS        Ports for spawned service"
   putStrLn ""
@@ -1309,13 +1337,20 @@ executeCommand opts = do
 
   -- Build JSON payload
   let envJSON = if null (exEnv opts) then ""
-                else ",\"env\":{" ++ intercalate "," (map (\(k,v) -> printf "\"%s\":\"%s\"" k (escapeJSON v)) (exEnv opts)) ++ "}"
+                else ",\"env\":{" ++ intercalate "," (map (\(k,v) -> printf "\"%s\":\"%s\"" (escapeJSON k) (escapeJSON v)) (exEnv opts)) ++ "}"
 
-  let filesJSON = if null (exFiles opts) then ""
-                  else ",\"input_files\":[" ++ intercalate "," (map fileToJSON (exFiles opts)) ++ "]"
-                  where fileToJSON _ = "" -- simplified for now
+  filesJSON <- if null (exFiles opts)
+    then return ""
+    else do
+      fileEntries <- mapM (\f -> do
+        content <- BS.readFile f
+        let b64 = BSC.unpack $ B64.encode content
+        let fname = takeFileName f
+        return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
+        ) (exFiles opts)
+      return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
 
-  let artifactsJSON = if exArtifacts opts then ",\"return_artifacts\":true" else ""
+  let artifactsJSON = if exArtifacts opts then ",\"return_artifact\":true" else ""
   let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (exNetwork opts)
   let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (exVcpu opts)
 
@@ -1371,7 +1406,7 @@ sessionCommand opts = do
             content <- BS.readFile f
             let b64 = BSC.unpack $ B64.encode content
             let fname = takeFileName f
-            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
+            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
             ) (sessFiles opts)
           return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
       osJSON <- cliOsJson
@@ -1496,7 +1531,7 @@ serviceCommand opts = do
         "export" -> case maybeTarget of
           Just target -> do
             result <- serviceEnvExport target
-            case extractJsonString result "content" of
+            case maybe (extractJsonString result "content") Just (extractJsonString result "env") of
               Just content -> putStr content
               Nothing -> return ()
           Nothing -> do
@@ -1541,7 +1576,7 @@ serviceCommand opts = do
                 content <- BS.readFile f
                 let b64 = BSC.unpack $ B64.encode content
                 let fname = takeFileName f
-                return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
+                return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content\":\"" ++ b64 ++ "\"}"
                 ) (svcFiles opts)
               return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
           osJSON <- cliOsJson
@@ -2109,6 +2144,59 @@ imageCommand opts = do
     ImageList -> do
       (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images")
       putStrLn stdout
+    ImageListFiltered f -> do
+      if f `elem` ["owned", "shared", "public"]
+        then do
+          stdout <- imageList (Just f)
+          putStrLn stdout
+        else do
+          hPutStrLn stderr $ red ++ "Error: invalid image filter: " ++ f ++ " (must be owned, shared, or public)" ++ reset
+          exitFailure
+    ImageUsageError msg -> do
+      hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
+      hPutStrLn stderr "Usage: un.hs image [--list|--owned|--shared|--public|--grant ID KEY|--revoke ID KEY|--trusted ID|--transfer ID KEY|--publish ID --source-type TYPE [--description TEXT]]"
+      exitFailure
+    ImageGrant iid key -> do
+      success <- imageGrantAccess iid key
+      if success
+        then putStrLn $ green ++ "Image " ++ iid ++ " access granted to " ++ key ++ reset
+        else do
+          hPutStrLn stderr $ red ++ "Error: Failed to grant access" ++ reset
+          exitFailure
+    ImageRevoke iid key -> do
+      success <- imageRevokeAccess iid key
+      if success
+        then putStrLn $ green ++ "Image " ++ iid ++ " access revoked from " ++ key ++ reset
+        else do
+          hPutStrLn stderr $ red ++ "Error: Failed to revoke access" ++ reset
+          exitFailure
+    ImageTrusted iid -> do
+      body <- imageListTrusted iid
+      let keyList fields = case lookup "trusted_keys" fields of
+            Just (LJArr xs) -> Just xs
+            _ -> case lookup "trusted" fields of
+              Just (LJArr xs) -> Just xs
+              _ -> Nothing
+      let keys = case parseLogJson body of
+            Just (LJObj fields) -> keyList fields
+            _ -> Nothing
+      case keys of
+        Nothing -> do
+          hPutStrLn stderr $ red ++ "Error: Invalid response format" ++ reset
+          hPutStrLn stderr body
+          exitFailure
+        Just [] -> putStrLn "No trusted API keys."
+        Just xs -> forM_ xs $ \k -> case k of
+          LJStr s -> putStrLn s
+          LJObj fs | Just (LJStr s) <- lookup "api_key" fs -> putStrLn s
+          _ -> return ()
+    ImageTransfer iid key -> do
+      success <- imageTransfer iid key
+      if success
+        then putStrLn $ green ++ "Image " ++ iid ++ " transferred to " ++ key ++ reset
+        else do
+          hPutStrLn stderr $ red ++ "Error: Failed to transfer image" ++ reset
+          exitFailure
     ImageInfo iid -> do
       (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/images/") ++ validateResourceId iid)
       putStrLn stdout
@@ -2138,7 +2226,8 @@ imageCommand opts = do
           exitFailure
         Just sourceType -> do
           let nameJSON = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
-          let json = "{\"source_type\":\"" ++ escapeJSON sourceType ++ "\",\"source_id\":\"" ++ escapeJSON sourceId ++ "\"" ++ nameJSON ++ "}"
+          let descJSON = maybe "" (\d -> ",\"description\":\"" ++ escapeJSON d ++ "\"") (imgDescription opts)
+          let json = "{\"source_type\":\"" ++ escapeJSON sourceType ++ "\",\"source_id\":\"" ++ escapeJSON sourceId ++ "\"" ++ nameJSON ++ descJSON ++ "}"
           (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
           putStrLn $ green ++ "Image published" ++ reset
           putStrLn stdout
@@ -2161,7 +2250,8 @@ imageCommand opts = do
       putStrLn stdout
     ImageClone iid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
-      let json = "{" ++ nameJSON ++ "}"
+      let descJSON = maybe "" (\d -> (if null nameJSON then "" else ",") ++ "\"description\":\"" ++ escapeJSON d ++ "\"") (imgDescription opts)
+      let json = "{" ++ nameJSON ++ descJSON ++ "}"
       (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/clone") json
       putStrLn $ green ++ "Image cloned" ++ reset
       putStrLn stdout

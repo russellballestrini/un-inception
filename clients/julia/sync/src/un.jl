@@ -628,7 +628,7 @@ function cmd_service_env(args)
             exit(1)
         end
         result = service_env_export(target, public_key, secret_key)
-        content = get(result, "content", nothing)
+        content = get(result, "env", get(result, "content", nothing))
         if content !== nothing
             print(content)
         end
@@ -701,7 +701,7 @@ function cmd_execute(args)
             content = base64encode(read(filepath))
             push!(input_files, Dict(
                 "filename" => basename(filepath),
-                "content_base64" => content
+                "content" => content
             ))
         end
         if !isempty(input_files)
@@ -711,7 +711,7 @@ function cmd_execute(args)
 
     # Add options
     if args["artifacts"]
-        payload["return_artifacts"] = true
+        payload["return_artifact"] = true
     end
     if args["network"] !== nothing
         payload["network_mode"] = args["network"]
@@ -801,7 +801,7 @@ function cmd_session(args)
             content = base64encode(read(filepath))
             push!(input_files, Dict(
                 "filename" => basename(filepath),
-                "content_base64" => content
+                "content" => content
             ))
         end
         if !isempty(input_files)
@@ -833,7 +833,7 @@ function cmd_service(args)
             @printf("%-20s %-15s %-10s %-15s %s\n", "ID", "Name", "Status", "Ports", "Domains")
             for s in services
                 ports = join(get(s, "ports", []), ',')
-                domains = join(get(s, "domains", []), ',')
+                domains = join(get(s, "custom_domains", get(s, "domains", [])), ',')
                 @printf("%-20s %-15s %-10s %-15s %s\n",
                     get(s, "id", "N/A"),
                     get(s, "name", "N/A"),
@@ -852,7 +852,7 @@ function cmd_service(args)
 
     if args["logs"] !== nothing
         result = api_request("/services/$(validate_resource_id(args["logs"]))/logs", public_key, secret_key)
-        println(get(result, "logs", ""))
+        println(get(result, "log", get(result, "logs", "")))
         return
     end
 
@@ -936,7 +936,7 @@ function cmd_service(args)
 
         if args["domains"] !== nothing
             domains = [strip(d) for d in split(args["domains"], ',')]
-            payload["domains"] = domains
+            payload["custom_domains"] = domains
         end
 
         if args["type"] !== nothing
@@ -976,7 +976,7 @@ function cmd_service(args)
                 content = base64encode(read(filepath))
                 push!(input_files, Dict(
                     "filename" => basename(filepath),
-                    "content_base64" => content
+                    "content" => content
                 ))
             end
             if !isempty(input_files)
@@ -1702,6 +1702,28 @@ function main()
         "--list", "-l"
             help = "List all images"
             action = :store_true
+        "--owned"
+            help = "List only images you own"
+            action = :store_true
+        "--shared"
+            help = "List only images shared with you"
+            action = :store_true
+        "--public"
+            help = "List only public images"
+            action = :store_true
+        "--grant"
+            help = "Grant API key access to image (ID KEY)"
+            nargs = 2
+        "--revoke"
+            help = "Revoke API key access from image (ID KEY)"
+            nargs = 2
+        "--trusted"
+            help = "List trusted API keys for image"
+        "--transfer"
+            help = "Transfer image ownership to API key (ID KEY)"
+            nargs = 2
+        "--description"
+            help = "Description for published or cloned image"
         "--info"
             help = "Get image details"
         "--delete"
@@ -1774,9 +1796,66 @@ end
 function cmd_image(args)
     (public_key, secret_key) = get_api_keys(args["api-key"]; account_index=something(get(args, "account", nothing), -1))
 
-    if args["list"]
-        result = api_request("/images", public_key, secret_key)
+    list_filter = args["owned"] ? "owned" : args["shared"] ? "shared" : args["public"] ? "public" : nothing
+    if args["list"] || list_filter !== nothing
+        endpoint = "/images"
+        if list_filter !== nothing
+            if !(list_filter in ("owned", "shared", "public"))
+                println(stderr, "$(RED)Error: invalid image filter '$(list_filter)' (expected owned, shared, or public)$(RESET)")
+                exit(1)
+            end
+            endpoint = "/images/$(list_filter)"
+        end
+        result = api_request(endpoint, public_key, secret_key)
         println(JSON.json(result, 2))
+        return
+    end
+
+    # Two-argument flags (ID KEY): nothing or empty when not given
+    two_args(name) = begin
+        v = get(args, name, nothing)
+        (v === nothing || isempty(v)) && return nothing
+        if length(v) != 2
+            println(stderr, "$(RED)Error: --$(name) requires ID and KEY$(RESET)")
+            exit(1)
+        end
+        (String(v[1]), String(v[2]))
+    end
+
+    grant = two_args("grant")
+    if grant !== nothing
+        (image_id, key) = grant
+        api_request("/images/$(validate_resource_id(image_id))/grant", public_key, secret_key, method="POST", data=Dict("api_key" => key))
+        println("$(GREEN)Image $(image_id) access granted to $(key)$(RESET)")
+        return
+    end
+
+    revoke = two_args("revoke")
+    if revoke !== nothing
+        (image_id, key) = revoke
+        api_request("/images/$(validate_resource_id(image_id))/revoke", public_key, secret_key, method="POST", data=Dict("api_key" => key))
+        println("$(GREEN)Image $(image_id) access revoked from $(key)$(RESET)")
+        return
+    end
+
+    transfer = two_args("transfer")
+    if transfer !== nothing
+        (image_id, key) = transfer
+        api_request("/images/$(validate_resource_id(image_id))/transfer", public_key, secret_key, method="POST", data=Dict("to_api_key" => key))
+        println("$(GREEN)Image $(image_id) transferred to $(key)$(RESET)")
+        return
+    end
+
+    if args["trusted"] !== nothing
+        result = api_request("/images/$(validate_resource_id(args["trusted"]))/trusted", public_key, secret_key)
+        keys_list = get(result, "trusted_keys", get(result, "trusted", []))
+        if keys_list === nothing || isempty(keys_list)
+            println("No trusted API keys.")
+        else
+            for k in keys_list
+                println(k isa AbstractDict ? get(k, "api_key", "") : k)
+            end
+        end
         return
     end
 
@@ -1813,6 +1892,9 @@ function cmd_image(args)
         payload = Dict("source_type" => source_type, "source_id" => args["publish"])
         if args["name"] !== nothing
             payload["name"] = args["name"]
+        end
+        if args["description"] !== nothing
+            payload["description"] = args["description"]
         end
         result = api_request("/images", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Image published$(RESET)")
@@ -1852,13 +1934,16 @@ function cmd_image(args)
         if args["name"] !== nothing
             payload["name"] = args["name"]
         end
+        if args["description"] !== nothing
+            payload["description"] = args["description"]
+        end
         result = api_request("/images/$(validate_resource_id(args["clone"]))/clone", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Image cloned$(RESET)")
         println(JSON.json(result, 2))
         return
     end
 
-    println(stderr, "$(RED)Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID, --spawn ID, or --clone ID$(RESET)")
+    println(stderr, "$(RED)Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID [--description TEXT], --visibility ID, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY$(RESET)")
     exit(1)
 end
 
@@ -2356,7 +2441,7 @@ function service_create(name::String;
         payload["ports"] = ports
     end
     if domains !== nothing
-        payload["domains"] = domains
+        payload["custom_domains"] = domains
     end
     if bootstrap !== nothing
         payload["bootstrap"] = bootstrap
@@ -2513,7 +2598,7 @@ function service_logs(service_id::String;
 
     endpoint = all_logs ? "/services/$(validate_resource_id(service_id))/logs?all=true" : "/services/$(validate_resource_id(service_id))/logs"
     result = api_request(endpoint, pk, sk)
-    return get(result, "logs", "")
+    return get(result, "log", get(result, "logs", ""))
 end
 
 """
@@ -2522,7 +2607,8 @@ end
 Execute a command in a service.
 """
 function service_execute(service_id::String, command::String;
-                         timeout_ms::Int=30000,
+                         timeout::Int=30000,
+                         timeout_ms::Union{Int,Nothing}=nothing,
                          public_key::Union{String,Nothing}=nothing,
                          secret_key::Union{String,Nothing}=nothing)
     (pk, sk) = if public_key !== nothing && secret_key !== nothing
@@ -2531,8 +2617,13 @@ function service_execute(service_id::String, command::String;
         get_api_keys(nothing)
     end
 
+    # timeout_ms is the pre-W29 keyword name; keep accepting it.
+    if timeout_ms !== nothing
+        timeout = timeout_ms
+    end
+    timeout > 0 || throw(ArgumentError("invalid timeout $timeout (expected a positive integer)"))
     return api_request("/services/$(validate_resource_id(service_id))/execute", pk, sk, method="POST",
-                       data=Dict("command" => command, "timeout_ms" => timeout_ms))
+                       data=Dict("command" => command, "timeout" => timeout))
 end
 
 """
@@ -2621,8 +2712,8 @@ function service_env_export(service_id::String;
         get_api_keys(nothing)
     end
 
-    result = api_request("/services/$(validate_resource_id(service_id))/env/export", pk, sk)
-    return get(result, "export", "")
+    result = api_request("/services/$(validate_resource_id(service_id))/env/export", pk, sk, method="POST", data=Dict())
+    return get(result, "env", get(result, "export", ""))
 end
 
 """
@@ -2835,7 +2926,10 @@ function image_list(;
         get_api_keys(nothing)
     end
 
-    endpoint = (filter === nothing || isempty(filter)) ? "/images" : "/images/$(HTTP.URIs.escapeuri(filter))"
+    if filter !== nothing && !isempty(filter) && !(filter in ("owned", "shared", "public"))
+        throw(ArgumentError("invalid image filter '$(escape_string(filter))' (expected owned, shared, or public)"))
+    end
+    endpoint = (filter === nothing || isempty(filter)) ? "/images" : "/images/$(filter)"
     result = api_request(endpoint, pk, sk)
     return get(result, "images", [])
 end
@@ -3008,7 +3102,7 @@ function image_list_trusted(image_id::String;
     end
 
     result = api_request("/images/$(validate_resource_id(image_id))/trusted", pk, sk)
-    return get(result, "trusted_keys", [])
+    return get(result, "trusted_keys", get(result, "trusted", []))
 end
 
 """
