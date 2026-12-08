@@ -367,7 +367,17 @@ module Un
         rate_limited = 0
         status = response['status']
 
-        return response if %w[completed failed timeout cancelled].include?(status)
+        if %w[completed failed timeout cancelled].include?(status)
+          # Some API versions nest stdout/stderr/exit_code/artifacts under
+          # 'result'; flatten them, keeping status & job_id.
+          if !response.key?('stdout') && response['result'].is_a?(Hash)
+            response = response.merge(response['result']).merge(
+              'status' => response['status'],
+              'job_id' => response['job_id'] || job_id
+            )
+          end
+          return response
+        end
 
         # Still running, continue polling
       end
@@ -3123,12 +3133,7 @@ module Un
                  pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
                  data = with_os({ language: language, code: code, return_artifact: true }, options[:os])
                  apply_execute_extras(data, **extras)
-                 response = make_request('POST', '/execute', pk, sk, data)
-                 if response['job_id'] && %w[pending running].include?(response['status'])
-                   wait_for_job(response['job_id'], public_key: pk, secret_key: sk)
-                 else
-                   response
-                 end
+                 make_request('POST', '/execute', pk, sk, data)
                else
                  execute_code(
                    language,
@@ -3140,6 +3145,13 @@ module Un
                  )
                end
 
+      # HTTP 202 / queued job: poll until terminal (bounded) before reporting.
+      if !result['job_id'].to_s.empty? &&
+         (!result.key?('stdout') || %w[pending running queued].include?(result['status']))
+        pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
+        result = wait_for_job(result['job_id'], public_key: pk, secret_key: sk, timeout: 600)
+      end
+
       # Output results
       cli_print_execute_result(result)
 
@@ -3149,6 +3161,7 @@ module Un
       # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
       # wraps to a false success).
       rc = result['exit_code'].to_i
+      rc = 1 if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
       exit(rc.between?(1, 255) ? rc : 1) if rc != 0
     end
 

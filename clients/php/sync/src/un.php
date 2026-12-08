@@ -410,6 +410,15 @@ class Unsandbox {
             $status = $response['status'] ?? null;
 
             if (in_array($status, ['completed', 'failed', 'timeout', 'cancelled'], true)) {
+                // Some API versions nest stdout/stderr/exit_code/artifacts under
+                // 'result'; flatten them, keeping status & job_id.
+                if (!array_key_exists('stdout', $response) && isset($response['result']) && is_array($response['result'])) {
+                    $savedStatus = $response['status'] ?? null;
+                    $savedJobId = $response['job_id'] ?? $jobId;
+                    $response = array_merge($response, $response['result']);
+                    $response['status'] = $savedStatus;
+                    $response['job_id'] = $savedJobId;
+                }
                 return $response;
             }
 
@@ -3422,6 +3431,22 @@ HELP;
      * @param array $args Positional arguments
      * @param array $opts Options
      */
+    /**
+     * Map an execution result to a process exit code: failed/timeout/cancelled
+     * with exit_code 0 => 1; non-zero codes are clamped to 1..255.
+     */
+    private static function clampExitCode(array $result): int {
+        $code = $result['exit_code'] ?? 0;
+        $code = is_numeric($code) ? (int)$code : 1;
+        if ($code === 0 && in_array($result['status'] ?? null, ['failed', 'timeout', 'cancelled'], true)) {
+            return 1;
+        }
+        if ($code === 0) {
+            return 0;
+        }
+        return ($code >= 1 && $code <= 255) ? $code : 1;
+    }
+
     private function cliHandleExecute(array $args, array $opts): void {
         $code = null;
         $language = null;
@@ -3532,7 +3557,7 @@ HELP;
             }
         }
 
-        exit($result['exit_code'] ?? 0);
+        exit(self::clampExitCode($result));
     }
 
     /**
@@ -3781,7 +3806,7 @@ HELP;
             if (isset($result['stderr']) && !empty($result['stderr'])) {
                 fwrite(STDERR, $result['stderr']);
             }
-            exit($result['exit_code'] ?? 0);
+            exit(self::clampExitCode($result));
         }
 
         if ($serviceOpts['redeploy']) {

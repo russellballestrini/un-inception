@@ -2359,8 +2359,21 @@ cmd_execute <- function(args) {
         }
     }
 
-    exit_code <- if (!is.null(result$exit_code)) result$exit_code else 0
-    quit(status = exit_code)
+    raw_code <- result$exit_code
+    exit_code <- if (is.null(raw_code) || length(raw_code) != 1) {
+        0L
+    } else {
+        parsed <- suppressWarnings(as.numeric(raw_code))
+        if (is.na(parsed) || parsed != floor(parsed)) 1L
+        else if (parsed < 0 || parsed > 255) 1L
+        else as.integer(parsed)
+    }
+    if (exit_code == 0L && !is.null(result$status) && length(result$status) == 1 &&
+        result$status %in% c("failed", "timeout", "cancelled")) {
+        exit_code <- 1L
+    }
+    final_code <- if (exit_code == 0L) 0L else if (exit_code >= 1L && exit_code <= 255L) as.integer(exit_code) else 1L
+    quit(status = final_code)
 }
 
 cmd_session <- function(args) {
@@ -3526,7 +3539,7 @@ parse_args <- function() {
         } else if (arg %in% c("-a", "--artifacts")) {
             result$artifacts <- TRUE
             i <- i + 1
-        } else if (arg %in% c("-o", "--output-dir")) {
+        } else if (arg %in% c("-o", "--output", "--output-dir")) {
             i <- i + 1
             result$output_dir <- args[i]
             i <- i + 1

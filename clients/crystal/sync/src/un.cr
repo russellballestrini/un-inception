@@ -583,13 +583,34 @@ def await_service_exec_job(result : JSON::Any, public_key : String, secret_key :
   path = "/jobs/#{path_id(job_id, "job ID")}"
   delays = [0.3, 0.45, 0.7, 0.9, 0.65, 1.6, 2.0]
   polls = 0
+  deadline = Time.monotonic + 600.seconds
   loop do
+    if Time.monotonic >= deadline
+      STDERR.puts "#{RED}Error: timed out waiting for job #{job_id} after 600s#{RESET}"
+      exit 1
+    end
     delay = delays[Math.min(polls, delays.size - 1)]
     sleep delay.seconds
     polls += 1
     job = api_request(path, public_key, secret_key)
     status = first_id(job, "status")
-    return job if status && JOB_TERMINAL_STATUSES.includes?(status)
+    if status && JOB_TERMINAL_STATUSES.includes?(status)
+      # Some job payloads nest stdout/stderr/exit_code under "result";
+      # flatten them to top level, keeping our job's status & job_id.
+      if (job_h = job.as_h?) && !job_h.has_key?("stdout") && (nested = job_h["result"]?.try(&.as_h?))
+        merged = {} of String => JSON::Any
+        job_h.each { |k, v| merged[k] = v }
+        nested.each { |k, v| merged[k] = v }
+        if st = job_h["status"]?
+          merged["status"] = st
+        end
+        if jid = job_h["job_id"]?
+          merged["job_id"] = jid
+        end
+        return JSON::Any.new(merged)
+      end
+      return job
+    end
   end
 end
 
@@ -811,8 +832,24 @@ def cmd_execute(args)
     end
   end
 
-  exit_code = result["exit_code"]?.try(&.as_i?) || 0
-  exit exit_code
+  raw_code = result["exit_code"]?
+  exit_code = if raw_code.nil? || raw_code.raw.nil?
+                0
+              elsif (i = raw_code.as_i64?)
+                (i >= 0 && i <= 255) ? i.to_i32 : 1
+              elsif (f = raw_code.as_f?)
+                (f == f.floor && f >= 0 && f <= 255) ? f.to_i32 : 1
+              elsif (str = raw_code.as_s?)
+                (n = str.to_i32?) ? n : 1
+              else
+                1
+              end
+  status = result["status"]?.try(&.as_s?)
+  if exit_code == 0 && status && ["failed", "timeout", "cancelled"].includes?(status)
+    exit_code = 1
+  end
+  final_code = exit_code == 0 ? 0 : ((1..255).includes?(exit_code) ? exit_code : 1)
+  exit final_code
 end
 
 def cmd_session(args)
@@ -1934,7 +1971,7 @@ def cmd_service(args)
   end
 
   if logs_id = args[:logs]?.as?(String)
-    result = api_request("/services/#{path_id(logs_id)}/logs", public_key, secret_key)
+    result = api_request("/services/#{path_id(logs_id)}/logs?all=true", public_key, secret_key)
     puts result["log"]?.try(&.as_s?) || ""
     return
   end
@@ -2320,6 +2357,7 @@ def main
     opts.on("-f FILE", "--files=FILE", "Input file") { |f| args[:files].as(Array(String)) << f }
     opts.on("-a", "--artifacts", "Return artifacts") { args[:artifacts] = true }
     opts.on("-o DIR", "--output-dir=DIR", "Output directory") { |d| args[:output_dir] = d }
+    opts.on("--output=DIR", "Output directory (alias of --output-dir)") { |d| args[:output_dir] = d }
     opts.on("-l", "--list", "List items") { args[:list] = true }
     opts.on("--kill=ID", "Kill session") { |id| args[:kill] = id }
     opts.on("--info=ID", "Get service/session info") { |id| args[:info] = id }

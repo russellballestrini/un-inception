@@ -334,6 +334,18 @@ module unsandbox_sdk
             integer(c_int), value :: overwrite
             integer(c_int) :: rc
         end function c_setenv
+
+        function c_mkstemp(tmpl) bind(C, name='mkstemp') result(fd)
+            import :: c_char, c_int
+            character(kind=c_char), dimension(*), intent(inout) :: tmpl
+            integer(c_int) :: fd
+        end function c_mkstemp
+
+        function c_close(fd) bind(C, name='close') result(rc)
+            import :: c_int
+            integer(c_int), value :: fd
+            integer(c_int) :: rc
+        end function c_close
     end interface
 
 contains
@@ -671,16 +683,82 @@ contains
     subroutine sign_request(secret_key, timestamp, method, path, body, signature)
         character(len=*), intent(in) :: secret_key, timestamp, method, path, body
         character(len=*), intent(out) :: signature
-        character(len=4096) :: cmd
-        integer :: ios
+        character(len=22), parameter :: MSG_PAT = '/tmp/un-f90-msg-XXXXXX'
+        character(len=22), parameter :: SIG_PAT = '/tmp/un-f90-sig-XXXXXX'
+        character(kind=c_char) :: msg_buf(23), sig_buf(23)
+        character(len=512) :: sign_path
+        character(len=22) :: msg_file, sig_file
+        integer(c_int) :: fd1, fd2, crc
+        integer :: qpos, i, unit_num, ios, rc
 
-        ! Use shell to compute HMAC (Fortran lacks native crypto)
-        write(cmd, '(10A)') &
-            'printf %s "', trim(timestamp), ':', trim(method), ':', trim(path), ':', trim(body), &
-            '" | sh -c "$UNSB_HMAC"'
-
-        ! This would need to capture output - simplified for module use
         signature = ''
+        qpos = index(path, '?')
+        if (qpos > 0) then
+            sign_path = path(1:qpos - 1)
+        else
+            sign_path = path
+        end if
+
+        do i = 1, 22
+            msg_buf(i) = MSG_PAT(i:i)
+            sig_buf(i) = SIG_PAT(i:i)
+        end do
+        msg_buf(23) = c_null_char
+        sig_buf(23) = c_null_char
+
+        fd1 = c_mkstemp(msg_buf)
+        if (fd1 < 0_c_int) return
+        crc = c_close(fd1)
+
+        do i = 1, 22
+            msg_file(i:i) = msg_buf(i)
+        end do
+
+        fd2 = c_mkstemp(sig_buf)
+        if (fd2 < 0_c_int) then
+            open(newunit=unit_num, file=msg_file, status='old', iostat=ios)
+            if (ios == 0) close(unit_num, status='delete', iostat=ios)
+            return
+        end if
+        crc = c_close(fd2)
+
+        do i = 1, 22
+            sig_file(i:i) = sig_buf(i)
+        end do
+
+        ! Write signing payload directly to owner-only mkstemp file (never argv)
+        open(newunit=unit_num, file=msg_file, status='old', action='write', &
+             access='stream', form='unformatted', iostat=ios)
+        if (ios == 0) then
+            write(unit_num, iostat=ios) trim(timestamp) // ':' // trim(method) // &
+                ':' // trim(sign_path) // ':' // trim(body)
+            close(unit_num, iostat=ios)
+        end if
+
+        if (ios == 0) then
+            call export_signing_env(secret_key)
+            call set_env('UN_MSG_FILE', msg_file)
+            call set_env('UN_SIG_FILE', sig_file)
+            call execute_command_line( &
+                'sh -c "$UNSB_HMAC" < "$UN_MSG_FILE" > "$UN_SIG_FILE"', &
+                wait=.true., exitstat=rc)
+            if (rc == 0) then
+                open(newunit=unit_num, file=sig_file, status='old', action='read', iostat=ios)
+                if (ios == 0) then
+                    read(unit_num, '(A)', iostat=ios) signature
+                    close(unit_num, status='delete', iostat=ios)
+                end if
+            else
+                open(newunit=unit_num, file=sig_file, status='old', iostat=ios)
+                if (ios == 0) close(unit_num, status='delete', iostat=ios)
+            end if
+        else
+            open(newunit=unit_num, file=sig_file, status='old', iostat=ios)
+            if (ios == 0) close(unit_num, status='delete', iostat=ios)
+        end if
+
+        open(newunit=unit_num, file=msg_file, status='old', iostat=ios)
+        if (ios == 0) close(unit_num, status='delete', iostat=ios)
     end subroutine sign_request
 
     !--------------------------------------------------------------------------

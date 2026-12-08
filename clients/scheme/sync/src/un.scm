@@ -1222,10 +1222,11 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
 ;; HTTP 202 with a job_id is polled via GET /jobs/:id until terminal.
 (define* (execute-code api-key language code #:optional want-artifacts out-dir)
   (let* ((want (or want-artifacts (and out-dir #t)))
-         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a}"
+         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a}"
                        (escape-json language) (escape-json code)
                        (if want ",\"return_artifact\":true" "")
-                       (os-json)))
+                       (os-json)
+                       (network-json)))
          (response (curl-post api-key "/execute" json))
          (parsed (json-parse response))
          (job-id (json-get parsed "job_id"))
@@ -1312,7 +1313,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
       (else
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
-               (json (format #f "{\"shell\":\"~a\"~a~a}" (escape-json sh) input-files-json (os-json)))
+               (json (format #f "{\"shell\":\"~a\"~a~a~a}" (escape-json sh) input-files-json (os-json) (network-json)))
                (response (curl-post api-key "/sessions" json))
                (session-id (or (json-extract-string response "session_id")
                                (json-extract-string response "id"))))
@@ -1436,7 +1437,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
               (type-json (if type (format #f ",\"service_type\":\"~a\"" (escape-json type)) ""))
               (unfreeze-on-demand-json (if unfreeze-on-demand ",\"unfreeze_on_demand\":true" ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json)))
+              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json) (network-json)))
               (response (curl-post api-key "/services" json))
               (service-id (or (json-extract-string response "service_id")
                               (json-extract-string response "id"))))
@@ -2378,6 +2379,7 @@ Any other filter is rejected with an error."
         (display "  -o, --output DIR    Output directory for artifacts (implies -a)\n")
         (display "\nGlobal options:\n")
         (display "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n")
+        (display "  -n, --network MODE  Network mode: zerotrust or semitrusted (execute, session, service)\n")
         (display "\nLanguages options:\n")
         (display "  --json              Output as JSON array\n")
         (display "\nImage options:\n")
@@ -2708,8 +2710,42 @@ Any other filter is rejected with an error."
        (loop (cdr in) out))
       (else (loop (cdr in) (cons (car in) out))))))
 
+;; Global -n / --network MODE / --network=MODE: zerotrust | semitrusted
+(define *network-mode* #f)
+
+(define (network-json)
+  (if *network-mode* (format #f ",\"network_mode\":\"~a\"" (escape-json *network-mode*)) ""))
+
+(define (normalize-network value)
+  (if (member value '("zerotrust" "semitrusted"))
+      value
+      (begin
+        (format (current-error-port) "Error: invalid network mode '~a' (expected zerotrust or semitrusted)\n" value)
+        (exit 1))))
+
+(define (strip-network-flag args)
+  "Remove -n/--network MODE / --network=MODE, preserving paas subcommand args and -s LANG CODE."
+  (let loop ((in args) (out '()))
+    (cond
+      ((null? in) (reverse out))
+      ((equal? (car in) "paas")
+       (append (reverse out) in))
+      ((and (or (equal? (car in) "-s") (equal? (car in) "--shell"))
+            (pair? (cdr in)) (pair? (cddr in)))
+       (loop (cdddr in) (cons (caddr in) (cons (cadr in) (cons (car in) out)))))
+      ((or (equal? (car in) "-n") (equal? (car in) "--network"))
+       (when (null? (cdr in))
+         (display "Error: -n/--network requires a value: zerotrust or semitrusted\n" (current-error-port))
+         (exit 1))
+       (set! *network-mode* (normalize-network (cadr in)))
+       (loop (cddr in) out))
+      ((string-prefix? "--network=" (car in))
+       (set! *network-mode* (normalize-network (substring (car in) 10)))
+       (loop (cdr in) out))
+      (else (loop (cdr in) (cons (car in) out))))))
+
 (catch 'unsandbox-api-error
-  (lambda () (main (strip-os-flag (strip-account-flag (cdr (command-line))))))
+  (lambda () (main (strip-network-flag (strip-os-flag (strip-account-flag (cdr (command-line)))))))
   (lambda (key status msg url retry)
     (print-api-error status msg url retry)
     (exit 1)))

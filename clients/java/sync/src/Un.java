@@ -1492,6 +1492,18 @@ public class Un {
                 String status = statusObj.toString();
                 if ("completed".equals(status) || "failed".equals(status) ||
                     "timeout".equals(status) || "cancelled".equals(status)) {
+                    // Some API versions nest stdout/stderr/exit_code/artifacts under
+                    // "result"; flatten them, keeping status & job_id.
+                    Object nested = response.get("result");
+                    if (!response.containsKey("stdout") && nested instanceof Map) {
+                        Map<String, Object> merged = new LinkedHashMap<>(response);
+                        for (Map.Entry<?, ?> entry : ((Map<?, ?>) nested).entrySet()) {
+                            merged.put(String.valueOf(entry.getKey()), entry.getValue());
+                        }
+                        merged.put("status", response.get("status"));
+                        merged.put("job_id", response.containsKey("job_id") ? response.get("job_id") : jobId);
+                        return merged;
+                    }
                     return response;
                 }
             }
@@ -4454,12 +4466,18 @@ public class Un {
             artifactFailures = saveArtifacts(result.get("artifacts"), artifactDir);
         }
 
-        // Exit with the code's exit code
-        if (exitCode != null && exitCode instanceof Number) {
-            int code_exit = ((Number) exitCode).intValue();
-            if (code_exit != 0) {
-                System.exit(code_exit);
+        // Exit with the code's exit code (failed/timeout/cancelled => 1, clamp to 1..255)
+        int code_exit = (exitCode instanceof Number) ? ((Number) exitCode).intValue() : 0;
+        Object termStatus = result.get("status");
+        if (code_exit == 0 && termStatus != null) {
+            String st = termStatus.toString();
+            if ("failed".equals(st) || "timeout".equals(st) || "cancelled".equals(st)) {
+                code_exit = 1;
             }
+        }
+        if (code_exit != 0) {
+            int finalExit = (code_exit == 0) ? 0 : ((code_exit >= 1 && code_exit <= 255) ? code_exit : 1);
+            System.exit(finalExit);
         }
         if (artifactFailures > 0) {
             System.exit(1);

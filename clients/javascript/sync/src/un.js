@@ -1104,14 +1104,23 @@ async function getJob(jobId, publicKey, secretKey) {
  * Polling delays (ms): [300, 450, 700, 900, 650, 1600, 2000, ...]
  * Cumulative: 300, 750, 1450, 2350, 3000, 4600, 6600ms+
  *
+ * timeout: maximum wait in seconds (default 600) so polling never hangs forever.
+ *
  * Returns: Promise<Object> (final job result when status is terminal)
  */
-async function waitForJob(jobId, publicKey, secretKey) {
+async function waitForJob(jobId, publicKey, secretKey, timeout = 600) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  if (!Number.isFinite(timeout) || timeout <= 0) timeout = 600;
+  const deadline = Date.now() + timeout * 1000;
   let pollCount = 0;
   let rateLimited = 0; // consecutive HTTP 429 responses
 
   while (true) {
+    if (Date.now() >= deadline) {
+      const err = new Error(`Timeout waiting for job ${jobId} after ${timeout} seconds`);
+      err.jobId = jobId;
+      throw err;
+    }
     // Sleep before polling
     const delayIdx = Math.min(pollCount, POLL_DELAYS_MS.length - 1);
     await new Promise((resolve) => setTimeout(resolve, POLL_DELAYS_MS[delayIdx]));
@@ -1139,7 +1148,12 @@ async function waitForJob(jobId, publicKey, secretKey) {
     if (['completed', 'failed', 'timeout', 'cancelled'].includes(status)) {
       // Merge a nested "result" object up to top level when "stdout" is absent
       if (response.stdout === undefined && response.result && typeof response.result === 'object') {
-        return { ...response, ...response.result };
+        return {
+          ...response,
+          ...response.result,
+          status: response.status,
+          job_id: response.job_id !== undefined ? response.job_id : jobId,
+        };
       }
       return response;
     }
@@ -3638,7 +3652,8 @@ async function handleService(opts) {
     const svcCode = Number(result.exit_code);
     let svcExit = 0;
     if (Number.isFinite(svcCode) && svcCode !== 0) {
-      svcExit = Math.min(255, Math.max(1, Math.trunc(svcCode)));
+      const truncated = Math.trunc(svcCode);
+      svcExit = (truncated >= 1 && truncated <= 255) ? truncated : 1;
     } else if (['failed', 'timeout', 'cancelled'].includes(result.status)) {
       svcExit = 1;
     }

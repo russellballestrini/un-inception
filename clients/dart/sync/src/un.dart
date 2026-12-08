@@ -1017,8 +1017,24 @@ Future<void> cmdExecute(Args args) async {
     }
   }
 
-  final exitCode = result['exit_code'] as int? ?? 0;
-  exit(exitCode);
+  final rawCode = result['exit_code'];
+  int exitCode;
+  if (rawCode == null) {
+    exitCode = 0;
+  } else if (rawCode is int) {
+    exitCode = rawCode;
+  } else if (rawCode is num) {
+    exitCode = rawCode == rawCode.truncateToDouble() ? rawCode.toInt() : 1;
+  } else {
+    exitCode = int.tryParse(rawCode.toString().trim()) ?? 1;
+  }
+  final jobStatus = result['status'];
+  if (exitCode == 0 &&
+      (jobStatus == 'failed' || jobStatus == 'timeout' || jobStatus == 'cancelled')) {
+    exitCode = 1;
+  }
+  final finalExit = exitCode == 0 ? 0 : (exitCode >= 1 && exitCode <= 255 ? exitCode : 1);
+  exit(finalExit);
 }
 
 Future<void> cmdSession(Args args) async {

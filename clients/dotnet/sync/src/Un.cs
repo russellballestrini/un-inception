@@ -108,7 +108,9 @@ void CmdExecute(Args args)
         payload["input_files"] = inputFiles;
     }
 
-    if (args.Artifacts) payload["return_artifact"] = true;
+    // -a requests artifacts; -o DIR implies -a (used for both requesting & saving)
+    bool wantArtifacts = args.Artifacts || args.OutputDir != null;
+    if (wantArtifacts) payload["return_artifact"] = true;
     if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
@@ -123,7 +125,7 @@ void CmdExecute(Args args)
     if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl)
         Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
 
-    if (args.Artifacts && result.TryGetValue("artifacts", out var artifacts) && artifacts is JsonElement artifactsEl)
+    if (wantArtifacts && result.TryGetValue("artifacts", out var artifacts) && artifacts is JsonElement artifactsEl)
     {
         var outDir = args.OutputDir ?? ".";
         Directory.CreateDirectory(outDir);
@@ -147,9 +149,21 @@ void CmdExecute(Args args)
         }
     }
 
-    var exitCode = result.TryGetValue("exit_code", out var ec) && ec is JsonElement ecEl ? ecEl.GetInt32() : 0;
+    long rawExit = 0;
+    if (result.TryGetValue("exit_code", out var ec) && ec is JsonElement ecEl)
+    {
+        if (ecEl.ValueKind == JsonValueKind.Number)
+            rawExit = ecEl.TryGetInt64(out var ecLong) ? ecLong : 1;
+        else if (ecEl.ValueKind != JsonValueKind.Null)
+            rawExit = 1;
+    }
+    var termStatus = result.TryGetValue("status", out var stObj) && stObj is JsonElement stEl && stEl.ValueKind == JsonValueKind.String
+        ? stEl.GetString() : null;
+    if (rawExit == 0 && (termStatus == "failed" || termStatus == "timeout" || termStatus == "cancelled")) rawExit = 1;
+    int exitCode = (rawExit >= 1 && rawExit <= 255) ? (int)rawExit : (rawExit == 0 ? 0 : 1);
     if (artifactErrors > 0 && exitCode == 0) exitCode = 1;
-    Environment.Exit(exitCode);
+    int finalExit = (exitCode == 0) ? 0 : ((exitCode >= 1 && exitCode <= 255) ? exitCode : 1);
+    Environment.Exit(finalExit);
 }
 
 void CmdSession(Args args)

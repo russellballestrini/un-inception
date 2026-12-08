@@ -198,6 +198,28 @@ variable target-os-len
     then
 ;
 
+\ Network mode for -n / --network MODE (empty = not given, our API default)
+create network-mode 16 allot
+variable network-mode-len
+0 network-mode-len !
+
+: network-missing ( -- )
+    s\" Error: -n/--network requires a value: zerotrust or semitrusted" stderr write-line drop
+    1 (bye)
+;
+
+\ Validate and store a -n / --network value; exits before any request
+: set-network-mode ( addr len -- )
+    2dup s\" zerotrust" compare 0= >r 2dup s\" semitrusted" compare 0= r> or 0= if
+        s\" Error: invalid network mode '" stderr write-file drop
+        stderr write-file drop
+        s\" ' (expected zerotrust or semitrusted)" stderr write-line drop
+        1 (bye)
+    then
+    dup network-mode-len !
+    network-mode swap move
+;
+
 \ Buffer for the public key loaded from CSV
 256 constant MAX-KEY-LEN
 create csv-pk-buf MAX-KEY-LEN allot
@@ -306,6 +328,37 @@ variable last-rc
     s\" \" | jq -c '. + {os: \"" r@ write-file throw
     target-os target-os-len @ r@ write-file throw
     s\" \"}')" r@ write-line throw
+    r> drop
+;
+
+\ Request scripts: export UN_NETWORK (our validated -n value, or empty) so
+\ jq reads it as env.UN_NETWORK; session / service scripts may still set it
+\ from their own -n / --network arguments
+: write-network-init ( fid -- )
+    >r
+    s\" export UN_NETWORK=" r@ write-file throw
+    network-mode-len @ if
+        network-mode network-mode-len @ r@ write-file throw
+    then
+    s\" \n" r@ write-file throw
+    r> drop
+;
+
+\ Request scripts: add "network_mode" to JSON body variable VAR only when
+\ UN_NETWORK is non-empty
+: write-network ( var-addr var-len fid -- )
+    >r
+    2dup r@ write-file throw
+    s\" =$(printf '%s' \"$" r@ write-file throw
+    r@ write-file throw
+    s\" \" | jq -c '. + (if (env.UN_NETWORK // \"\") != \"\" then {network_mode: env.UN_NETWORK} else {} end)') || exit 1" r@ write-line throw
+    r> drop
+;
+
+\ Bash case arm for -n / --network inside session / service scripts
+: write-network-case ( fid -- )
+    >r
+    s\"     -n|--network) shift; UN_NETWORK=${1-}; case $UN_NETWORK in zerotrust|semitrusted) ;; '') echo 'Error: -n/--network requires a value: zerotrust or semitrusted' >&2; exit 1 ;; *) echo \"Error: invalid network mode '$UN_NETWORK' (expected zerotrust or semitrusted)\" >&2; exit 1 ;; esac ;;" r@ write-line throw
     r> drop
 ;
 
@@ -420,13 +473,17 @@ variable pa-i
                 1 (bye)
             then
             1 pa-i +!  pa-i @ arg set-out-dir
+        else 2dup s\" -n" compare 0= >r 2dup s\" --network" compare 0= r> or if
+            2drop
+            pa-i @ 1+ argc @ < 0= if network-missing then
+            1 pa-i +!  pa-i @ arg set-network-mode
         else 2dup 9 min s\" --output=" compare 0= if
             9 /string set-out-dir
         else src-len @ 0= if
             src-len ! src-addr !
         else
             2drop
-        then then then then
+        then then then then then
         1 pa-i +!
     repeat
     src-len @ 0= if
@@ -477,8 +534,10 @@ variable pa-i
     s\" OUT_DIR=" r@ write-file throw
     out-dir-len @ if out-dir-addr @ out-dir-len @ else s\" ." then r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    r@ write-network-init
     s\" BODY=$(jq -Rs --arg l \"$EXEC_LANG\" '{language: $l, code: .}' < \"$FILE\")" r@ write-line throw
     s\" BODY" r@ write-os
+    s\" BODY" r@ write-network
     s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then BODY=$(printf '%s' \"$BODY\" | jq -c '. + {return_artifact: true}') || exit 1; fi" r@ write-line throw
     s\" RESP_FILE=$(mktemp) || exit 1; trap 'rm -f \"$RESP_FILE\"' EXIT" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
@@ -950,10 +1009,12 @@ variable pa-i
     r@ write-sk
     s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''" r@ write-line throw
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
+    r@ write-network-init
     2 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
     s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
+    r@ write-network-case
     s\"     --ports) shift; PORTS=${1-} ;;" r@ write-line throw
     s\"     --domains) shift; DOMAINS=${1-} ;;" r@ write-line throw
     s\"     --type) shift; TYPE=${1-} ;;" r@ write-line throw
@@ -995,6 +1056,7 @@ variable pa-i
     s\"   PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}')" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" PAYLOAD" r@ write-os
+    s\" PAYLOAD" r@ write-network
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services:$PAYLOAD\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -1189,10 +1251,12 @@ variable rot-len
     r@ write-sk
     s\" UN_SHELL='bash'" r@ write-line throw
     s\" INPUT_FILES=''" r@ write-line throw
+    r@ write-network-init
     2 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
     s\"     --shell|-s) shift; UN_SHELL=${1-} ;;" r@ write-line throw
+    r@ write-network-case
     s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
     s\"         BASENAME=$(basename -- \"$FILE\")" r@ write-line throw
@@ -1210,6 +1274,7 @@ variable rot-len
     s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" BODY" r@ write-os
+    s\" BODY" r@ write-network
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/sessions:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -1262,6 +1327,11 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" -n" compare 0= >r 2dup s\" --network" compare 0= r> or if
+        2drop session-create
+        last-rc @ (bye)
+    then
+
     \ Check if argument starts with '-'
     2dup drop c@ [char] - = if
         s\" Unknown option: " type type cr
@@ -1293,6 +1363,11 @@ variable rot-len
     then
 
     2dup s\" --name" compare 0= if
+        2drop service-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" -n" compare 0= >r 2dup s\" --network" compare 0= r> or if
         2drop service-create
         last-rc @ (bye)
     then
@@ -2562,6 +2637,7 @@ variable rot-len
     s\" Commands:" type cr
     s\"   paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)" type cr
     s\" Global: --os OS   Target OS: linux (default) or freebsd (execute, session, service)" type cr
+    s\"         -n MODE   Network: zerotrust or semitrusted (execute, session, service)" type cr
 ;
 
 \ Main program
@@ -2606,9 +2682,14 @@ variable rot-len
         else 2dup 5 min s\" --os=" compare 0= if
             5 /string set-target-os
             shift-args true
+        else 2dup s\" -n" compare 0= >r 2dup s\" --network" compare 0= r> or if
+            2drop
+            argc @ 3 < if network-missing then
+            2 arg set-network-mode
+            shift-args shift-args true
         else
             2drop false
-        then then then then
+        then then then then then
     0= until
 
     argc @ 2 < if

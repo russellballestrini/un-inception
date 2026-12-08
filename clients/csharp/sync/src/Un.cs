@@ -270,8 +270,26 @@ class Un
             }
         }
 
-        int exitCode = result.ContainsKey("exit_code") ? Convert.ToInt32(result["exit_code"]) : 0;
-        Environment.Exit(exitCode);
+        int exitCode = 0;
+        if (result.ContainsKey("exit_code") && result["exit_code"] != null)
+        {
+            try
+            {
+                double raw = Convert.ToDouble(result["exit_code"], System.Globalization.CultureInfo.InvariantCulture);
+                exitCode = (raw == Math.Floor(raw) && raw >= int.MinValue && raw <= int.MaxValue) ? (int)raw : 1;
+            }
+            catch (Exception)
+            {
+                exitCode = 1;
+            }
+        }
+        string jobStatus = result.ContainsKey("status") ? result["status"] as string : null;
+        if (exitCode == 0 && (jobStatus == "failed" || jobStatus == "timeout" || jobStatus == "cancelled"))
+        {
+            exitCode = 1;
+        }
+        int finalExit = (exitCode == 0) ? 0 : ((exitCode >= 1 && exitCode <= 255) ? exitCode : 1);
+        Environment.Exit(finalExit);
     }
 
     static void CmdSession(Args args)

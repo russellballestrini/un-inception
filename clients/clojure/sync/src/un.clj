@@ -839,7 +839,12 @@
             (println (str red "Error: unparseable job response for " jid ": " body reset)))
           (System/exit 1))
         (cond
-          (contains? job-terminal-statuses (get job "status")) job
+          (contains? job-terminal-statuses (get job "status"))
+          ;; Some job payloads nest stdout/stderr/exit_code under "result";
+          ;; flatten them to top level, keeping our job's status & job_id.
+          (if (and (not (contains? job "stdout")) (map? (get job "result")))
+            (merge job (get job "result") (select-keys job ["status" "job_id"]))
+            job)
           (>= (System/currentTimeMillis) deadline)
           (do
             (binding [*out* *err*]
@@ -1056,13 +1061,16 @@
                   (println (str "Session ID: " session-id))
                   (println response))))))
 
+;; --domains a.com,b.com on service create, sent as "custom_domains"
+(def ^:private service-custom-domains (atom nil))
+
 (defn service-command [action sid name ports bootstrap bootstrap-file service-type network vcpu input-files envs env-file unfreeze-on-demand]
   (let [api-key (get-api-key)]
     (case action
       :env (service-env-command sid name envs env-file)
       :list (println (curl-get api-key "/services"))
       :info (println (curl-get api-key (str "/services/" (validate-resource-id! sid))))
-      :logs (println (curl-get api-key (str "/services/" (validate-resource-id! sid) "/logs")))
+      :logs (println (curl-get api-key (str "/services/" (validate-resource-id! sid) "/logs?all=true")))
       :sleep (do
                (curl-post api-key (str "/services/" (validate-resource-id! sid) "/freeze") "{}")
                (println (str green "Service frozen: " sid reset)))
@@ -1136,7 +1144,13 @@
                       vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
                       unfreeze-on-demand-json (if (some? unfreeze-on-demand) (str ",\"unfreeze_on_demand\":" (if unfreeze-on-demand "true" "false")) "")
                       input-files-json (build-input-files-json input-files)
-                      json (str "{\"name\":\"" (escape-json name) "\"" ports-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
+                      domains-json (if-let [d @service-custom-domains]
+                                     (str ",\"custom_domains\":["
+                                          (str/join "," (map #(str "\"" (escape-json %) "\"")
+                                                             (remove str/blank? (map str/trim (str/split d #",")))))
+                                          "]")
+                                     "")
+                      json (str "{\"name\":\"" (escape-json name) "\"" ports-json domains-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
                       response (curl-post api-key "/services" json)
                       service-id (require-response-id! response "service create" "service_id" "id")]
                   (println (str green "Service created" reset))
@@ -2380,6 +2394,12 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              :create service-id (second args) service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
+      (and (= mode :service) (= (first args) "--domains"))
+      (do
+        (reset! service-custom-domains (second args))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
       (and (= mode :service) (= (first args) "--ports"))
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name (second args) service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
@@ -2429,7 +2449,7 @@
       (recur (rest args) file env-vars true out-dir network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
-      (= (first args) "-o")
+      (#{"-o" "--output" "--output-dir"} (first args))
       (recur (rest (rest args)) file env-vars artifacts (second args) network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
