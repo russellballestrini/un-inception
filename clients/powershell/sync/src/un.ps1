@@ -698,7 +698,7 @@ function Invoke-Session {
             $b64Content = [Convert]::ToBase64String($content)
             $inputFiles += @{
                 filename = [System.IO.Path]::GetFileName($filepath)
-                content_base64 = $b64Content
+                content = $b64Content
             }
             $i++
         }
@@ -1772,7 +1772,7 @@ function Invoke-Service {
                 $b64Content = [Convert]::ToBase64String($content)
                 $inputFiles += @{
                     filename = [System.IO.Path]::GetFileName($filepath)
-                    content_base64 = $b64Content
+                    content = $b64Content
                 }
                 $i++
             }

@@ -887,7 +887,7 @@ let cmdServiceEnv (args: Args) (publicKey: string) (secretKey: string) =
         match args.EnvTarget with
         | Some target ->
             let result = serviceEnvExport target publicKey secretKey
-            match result.TryFind "content" with
+            match result.TryFind "env" with
             | Some content -> printf "%s" (content.ToString())
             | None -> ()
         | None ->
@@ -1020,12 +1020,12 @@ let cmdExecute (args: Args) =
             args.Files
             |> Seq.map (fun filepath ->
                 let content = File.ReadAllBytes(filepath)
-                [("filename", box (Path.GetFileName(filepath))); ("content_base64", box (Convert.ToBase64String(content)))])
+                [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
             |> Seq.toList
         payload <- payload @ [("input_files", box inputFiles)]
 
     if args.Artifacts then
-        payload <- payload @ [("return_artifacts", box true)]
+        payload <- payload @ [("return_artifact", box true)]
     if args.Network.IsSome then
         payload <- payload @ [("network_mode", box args.Network.Value)]
     if args.Os.IsSome then
@@ -1118,7 +1118,7 @@ let cmdSession (args: Args) =
                 args.Files
                 |> Seq.map (fun filepath ->
                     let content = File.ReadAllBytes(filepath)
-                    [("filename", box (Path.GetFileName(filepath))); ("content_base64", box (Convert.ToBase64String(content)))])
+                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
                 |> Seq.toList
             payload <- payload @ [("input_files", box inputFiles)]
 
@@ -2028,12 +2028,12 @@ let cmdService (args: Args) =
         printfn "%s" (toJson (box result))
     elif args.ServiceLogs.IsSome then
         let result = apiRequest (sprintf "/services/%s/logs" (validatePathId args.ServiceLogs.Value)) "GET" None publicKey secretKey
-        match result.TryFind "logs" with
+        match result.TryFind "log" with
         | Some logs -> printfn "%s" (logs.ToString())
         | None -> ()
     elif args.ServiceTail.IsSome then
         let result = apiRequest (sprintf "/services/%s/logs?lines=9000" (validatePathId args.ServiceTail.Value)) "GET" None publicKey secretKey
-        match result.TryFind "logs" with
+        match result.TryFind "log" with
         | Some logs -> printfn "%s" (logs.ToString())
         | None -> ()
     elif args.ServiceSleep.IsSome then
@@ -2113,7 +2113,7 @@ let cmdService (args: Args) =
                 args.Files
                 |> Seq.map (fun filepath ->
                     let content = File.ReadAllBytes(filepath)
-                    [("filename", box (Path.GetFileName(filepath))); ("content_base64", box (Convert.ToBase64String(content)))])
+                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
                 |> Seq.toList
             payload <- payload @ [("input_files", box inputFiles)]
         if args.Network.IsSome then

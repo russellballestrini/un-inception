@@ -1905,6 +1905,7 @@ contains
             ! resize_vcpu is a validated integer (1-8), written with I0
             write(full_cmd, '(A,I0,40A)') &
                 'VCPU=', resize_vcpu, '; ', &
+                'case "$VCPU" in ""|*[!0-9]*|0*) echo "Error: vcpu must be a positive integer" >&2; exit 1;; esac; ', &
                 'RAM=$((VCPU * 2)); ', &
                 'BODY="{\"vcpu\":$VCPU}"; ', &
                 'TS=$(date +%s); ', &
@@ -1919,6 +1920,7 @@ contains
             write(full_cmd, '(30A)') &
                 'ENABLED_STR=$(printf %s "$UN_ARG" | tr "[:upper:]" "[:lower:]"); ', &
                 'case "$ENABLED_STR" in true|1|yes|on) ENABLED=true;; *) ENABLED=false;; esac; ', &
+                'case "$ENABLED" in true|false) ;; *) echo "Error: enabled must be true or false" >&2; exit 1;; esac; ', &
                 'BODY="{\"unfreeze_on_demand\":$ENABLED}"; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:PATCH:/services/$UN_ID:$BODY" | sh -c "$UNSB_HMAC"); ', &

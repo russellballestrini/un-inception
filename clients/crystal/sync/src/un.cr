@@ -638,7 +638,7 @@ def cmd_service_env(args)
       exit 1
     end
     result = api_request("/services/#{path_id(target)}/env/export", public_key, secret_key, method: "POST", data: JSON.parse("{}"))
-    if content = result["content"]?.try(&.as_s?)
+    if content = result["env"]?.try(&.as_s?)
       print content
     end
   when "delete"
@@ -700,7 +700,7 @@ def cmd_execute(args)
       content = Base64.strict_encode(File.read(filepath))
       input_files << JSON.parse({
         filename: File.basename(filepath),
-        content_base64: content
+        content: content
       }.to_json)
     end
     unless input_files.empty?
@@ -710,7 +710,7 @@ def cmd_execute(args)
 
   # Add options
   if args[:artifacts]?.as?(Bool)
-    payload.as_h["return_artifacts"] = JSON::Any.new(true)
+    payload.as_h["return_artifact"] = JSON::Any.new(true)
   end
   if network = args[:network]?.as?(String)
     payload.as_h["network_mode"] = JSON::Any.new(network)
@@ -852,7 +852,7 @@ def cmd_session(args)
       content = Base64.strict_encode(File.read(filepath))
       input_files << JSON.parse({
         filename: File.basename(filepath),
-        content_base64: content
+        content: content
       }.to_json)
     end
     unless input_files.empty?
@@ -1871,7 +1871,7 @@ def cmd_service(args)
 
   if logs_id = args[:logs]?.as?(String)
     result = api_request("/services/#{path_id(logs_id)}/logs", public_key, secret_key)
-    puts result["logs"]?.try(&.as_s?) || ""
+    puts result["log"]?.try(&.as_s?) || ""
     return
   end
 
@@ -2063,7 +2063,7 @@ def cmd_service(args)
         content = Base64.strict_encode(File.read(filepath))
         input_files << JSON.parse({
           filename: File.basename(filepath),
-          content_base64: content
+          content: content
         }.to_json)
       end
       unless input_files.empty?

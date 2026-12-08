@@ -2006,8 +2006,8 @@ void serviceEnvExport(NSString* serviceId, NSString* publicKey, NSString* secret
     UNRequirePathId(serviceId);
     NSString* endpoint = [NSString stringWithFormat:@"/services/%@/env/export", serviceId];
     NSDictionary* result = apiRequestCLI(endpoint, @"POST", nil, publicKey, secretKey);
-    if ([result objectForKey:@"content"]) {
-        printf("%s", [[result objectForKey:@"content"] UTF8String]);
+    if ([result objectForKey:@"env"]) {
+        printf("%s", [[result objectForKey:@"env"] UTF8String]);
     }
 }
 
@@ -2109,14 +2109,14 @@ void cmdExecute(NSArray* args) {
                 NSString* b64Content = [content base64EncodedStringWithOptions:0];
                 [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
                     [filepath lastPathComponent], @"filename",
-                    b64Content, @"content_base64",
+                    b64Content, @"content",
                     nil]];
             }
         }
         [payload setObject:files forKey:@"input_files"];
     }
 
-    if (artifacts) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"return_artifacts"];
+    if (artifacts) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"return_artifact"];
     if (network) [payload setObject:network forKey:@"network_mode"];
     if (g_targetOS) [payload setObject:g_targetOS forKey:@"os"];
     if (vcpu > 0) [payload setObject:[NSNumber numberWithInt:vcpu] forKey:@"vcpu"];
@@ -2255,7 +2255,7 @@ void cmdSession(NSArray* args) {
                 NSString* b64Content = [content base64EncodedStringWithOptions:0];
                 [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
                     [filepath lastPathComponent], @"filename",
-                    b64Content, @"content_base64",
+                    b64Content, @"content",
                     nil]];
             }
         }
@@ -2439,7 +2439,7 @@ void cmdService(NSArray* args) {
         UNRequirePathId(logsId);
         NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs", logsId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        printf("%s", [[result objectForKey:@"logs"] UTF8String]);
+        printf("%s", [[result objectForKey:@"log"] UTF8String]);
         return;
     }
 
@@ -2529,7 +2529,7 @@ void cmdService(NSArray* args) {
                     NSString* b64Content = [content base64EncodedStringWithOptions:0];
                     [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
                         [filepath lastPathComponent], @"filename",
-                        b64Content, @"content_base64",
+                        b64Content, @"content",
                         nil]];
                 }
             }

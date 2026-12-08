@@ -1020,7 +1020,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 	}
 
 	if artifacts {
-		json += ',"return_artifacts":true'
+		json += ',"return_artifact":true'
 	}
 	if network != '' {
 		json += ',"network_mode":"${escape_json(network)}"'
