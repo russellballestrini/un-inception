@@ -1143,7 +1143,7 @@ let cmdSession (args: Args) =
                 let f k = defaultArg (jsonTopText s k) "N/A"
                 printfn "%-40s %-10s %-10s %s" (f "id") (f "shell") (f "status") (f "created_at")
     elif args.SessionKill.IsSome then
-        let result = apiRequest (sprintf "/sessions/%s" (validatePathId args.SessionKill.Value)) "DELETE" None publicKey secretKey
+        let result = apiRequestWithSudo (sprintf "/sessions/%s" (validatePathId args.SessionKill.Value)) "DELETE" None publicKey secretKey
         printfn "%sSession terminated: %s%s" green args.SessionKill.Value reset
     else
         let mutable payload = [("shell", box (match args.SessionShell with | Some s -> s | None -> "bash"))]
@@ -1944,7 +1944,7 @@ let cmdImage (args: Args) =
         printfn "%s" keys
     elif args.ImageTransfer.IsSome then
         let payload = [("to_api_key", box args.ImageAccessKey.Value)]
-        apiRequest (sprintf "/images/%s/transfer" (validatePathId args.ImageTransfer.Value)) "POST" (Some payload) publicKey secretKey |> ignore
+        apiRequestWithSudo (sprintf "/images/%s/transfer" (validatePathId args.ImageTransfer.Value)) "POST" (Some payload) publicKey secretKey |> ignore
         printfn "%sImage %s transferred%s" green args.ImageTransfer.Value reset
     elif args.ImageInfo.IsSome then
         let result = apiRequest (sprintf "/images/%s" (validatePathId args.ImageInfo.Value)) "GET" None publicKey secretKey
@@ -2068,15 +2068,21 @@ let cmdService (args: Args) =
         let result = apiRequest (sprintf "/services/%s" (validatePathId args.ServiceInfo.Value)) "GET" None publicKey secretKey
         printfn "%s" (toJson (box result))
     elif args.ServiceLogs.IsSome then
-        let result = apiRequest (sprintf "/services/%s/logs" (validatePathId args.ServiceLogs.Value)) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/logs?all=true" (validatePathId args.ServiceLogs.Value)) "GET" None publicKey secretKey
         match result.TryFind "log" with
         | Some logs -> printfn "%s" (logs.ToString())
-        | None -> ()
+        | None ->
+            match result.TryFind "logs" with
+            | Some logs -> printfn "%s" (logs.ToString())
+            | None -> ()
     elif args.ServiceTail.IsSome then
-        let result = apiRequest (sprintf "/services/%s/logs?lines=9000" (validatePathId args.ServiceTail.Value)) "GET" None publicKey secretKey
+        let result = apiRequest (sprintf "/services/%s/logs" (validatePathId args.ServiceTail.Value)) "GET" None publicKey secretKey
         match result.TryFind "log" with
         | Some logs -> printfn "%s" (logs.ToString())
-        | None -> ()
+        | None ->
+            match result.TryFind "logs" with
+            | Some logs -> printfn "%s" (logs.ToString())
+            | None -> ()
     elif args.ServiceSleep.IsSome then
         let result = apiRequest (sprintf "/services/%s/freeze" (validatePathId args.ServiceSleep.Value)) "POST" None publicKey secretKey
         printfn "%sService frozen: %s%s" green args.ServiceSleep.Value reset
@@ -2101,6 +2107,9 @@ let cmdService (args: Args) =
         let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceSetUnfreezeOnDemand.Value)) payload publicKey secretKey
         printfn "%sService unfreeze_on_demand set to %b: %s%s" green enabled args.ServiceSetUnfreezeOnDemand.Value reset
     elif args.ServiceExecute.IsSome then
+        if args.ServiceCommand.IsNone then
+            eprintfn "%sError: --execute requires --command CMD%s" red reset
+            exit 1
         let payload = [("command", box args.ServiceCommand.Value)]
         let result = apiRequest (sprintf "/services/%s/execute" (validatePathId args.ServiceExecute.Value)) "POST" (Some payload) publicKey secretKey
         let result = awaitServiceExecJob result publicKey secretKey
@@ -2112,6 +2121,15 @@ let cmdService (args: Args) =
         | Some stderr when not (String.IsNullOrEmpty(stderr.ToString())) ->
             eprintf "%s%s%s" red (stderr.ToString()) reset
         | _ -> ()
+        let svcExitCode =
+            match result.TryFind "exit_code" with
+            | Some ec when not (isNull ec) ->
+                match Double.TryParse(ec.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                | true, v -> int v
+                | _ -> 0
+            | _ -> 0
+        if svcExitCode <> 0 then
+            exit svcExitCode
     elif args.ServiceDumpBootstrap.IsSome then
         eprintfn "Fetching bootstrap script from %s..." args.ServiceDumpBootstrap.Value
         let payload = [("command", box "cat /tmp/bootstrap.sh")]

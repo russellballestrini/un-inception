@@ -2244,8 +2244,9 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service unfreezing: " .. target .. RESET)
         elseif action == "logs" then
             local result = Un.service_logs(target)
-            if result and result.logs then
-                print(result.logs)
+            local log_out = result and (result.log or result.logs)
+            if log_out then
+                print(log_out)
             end
         else
             print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID")

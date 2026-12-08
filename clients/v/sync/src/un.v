@@ -574,7 +574,28 @@ fn exit_on_payment_rate_error(r CurlResponse) {
 fn exec_curl(cmd string) string {
 	r := curl_capture(cmd, '')
 	exit_on_payment_rate_error(r)
-	return check_curl_output(r.body)
+	out := check_curl_output(r.body)
+	exit_on_http_failure(r)
+	return out
+}
+
+// Fail loudly on any non-2xx response, including status 0 (no HTTP response:
+// DNS / connect / TLS failure or curl timeout). Callers that must inspect a
+// non-2xx status (428 sudo, /keys/validate) use curl_capture directly.
+fn exit_on_http_failure(r CurlResponse) {
+	if r.status >= 200 && r.status < 300 {
+		return
+	}
+	if r.status == 0 {
+		eprintln('${red}Error: request failed (no HTTP response, curl exit ${r.exit_code})${reset}')
+	} else {
+		eprintln('${red}Error: HTTP ${r.status}${reset}')
+	}
+	b := r.body.trim_space()
+	if b != '' {
+		eprintln(b)
+	}
+	exit(1)
 }
 
 fn check_curl_output(output string) string {
@@ -597,30 +618,139 @@ fn check_curl_output(output string) string {
 fn exec_curl_body(cmd string, body string) string {
 	r := curl_capture(cmd, body)
 	exit_on_payment_rate_error(r)
-	return check_curl_output(r.body)
+	out := check_curl_output(r.body)
+	exit_on_http_failure(r)
+	return out
 }
 
-fn extract_json_string(json string, key string) string {
-	search := '"${key}":"'
-	start_idx := json.index(search) or { return '' }
-	start := start_idx + search.len
+fn is_json_ws(c u8) bool {
+	return c == ` ` || c == `\t` || c == `\n` || c == `\r`
+}
 
-	mut end := start
-	for end < json.len {
-		if json[end] == `"` && (end == 0 || json[end - 1] != `\\`) {
-			break
-		}
-		end++
+fn hex_nibble(c u8) int {
+	if c >= u8(48) && c <= u8(57) { // 0-9
+		return int(c) - 48
 	}
+	if c >= u8(97) && c <= u8(102) { // a-f
+		return int(c) - 87
+	}
+	if c >= u8(65) && c <= u8(70) { // A-F
+		return int(c) - 55
+	}
+	return -1
+}
 
-	if end > start {
-		raw := json[start..end]
-		// Unescape JSON string
-		return raw.replace('\\n', '\n')
-			.replace('\\r', '\r')
-			.replace('\\t', '\t')
-			.replace('\\"', '"')
-			.replace('\\\\', '\\')
+// Parse four hex digits at s[pos..pos+4]; -1 when absent or malformed.
+fn parse_hex4(s string, pos int) int {
+	if pos < 0 || pos + 4 > s.len {
+		return -1
+	}
+	mut v := 0
+	for k in 0 .. 4 {
+		n := hex_nibble(s[pos + k])
+		if n < 0 {
+			return -1
+		}
+		v = v * 16 + n
+	}
+	return v
+}
+
+// Decode one JSON string whose body starts at s[start] (just past our opening
+// quote). Single pass: escape state is tracked byte by byte, so a value ending
+// in an escaped backslash (\\") terminates correctly, and every escape is
+// unescaped exactly once (\\n stays a literal backslash + n). \uXXXX (with
+// surrogate pairs) becomes UTF-8; lone surrogates become U+FFFD. Returns
+// (value, true), or ('', false) when our string is unterminated or malformed.
+fn decode_json_string_at(s string, start int) (string, bool) {
+	mut out := []u8{cap: 64}
+	mut i := start
+	for i < s.len {
+		c := s[i]
+		if c == `"` {
+			return out.bytestr(), true
+		}
+		if c != `\\` {
+			out << c
+			i++
+			continue
+		}
+		if i + 1 >= s.len {
+			return '', false
+		}
+		e := s[i + 1]
+		i += 2
+		if e == `"` {
+			out << u8(34)
+		} else if e == `\\` {
+			out << u8(92)
+		} else if e == `/` {
+			out << u8(47)
+		} else if e == `b` {
+			out << u8(8)
+		} else if e == `f` {
+			out << u8(12)
+		} else if e == `n` {
+			out << u8(10)
+		} else if e == `r` {
+			out << u8(13)
+		} else if e == `t` {
+			out << u8(9)
+		} else if e == `u` {
+			mut cp := parse_hex4(s, i)
+			if cp < 0 {
+				return '', false
+			}
+			i += 4
+			if cp >= 0xD800 && cp <= 0xDBFF {
+				// High surrogate: combine with a following \uDC00-\uDFFF.
+				lo := if i + 6 <= s.len && s[i] == `\\` && s[i + 1] == `u` {
+					parse_hex4(s, i + 2)
+				} else {
+					-1
+				}
+				if lo >= 0xDC00 && lo <= 0xDFFF {
+					cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+					i += 6
+				} else {
+					cp = 0xFFFD
+				}
+			} else if cp >= 0xDC00 && cp <= 0xDFFF {
+				cp = 0xFFFD
+			}
+			out << utf32_to_str(u32(cp)).bytes()
+		} else {
+			// Invalid escape: keep it verbatim rather than guess.
+			out << u8(92)
+			out << e
+		}
+	}
+	return '', false
+}
+
+// Return our string value of the first "key" : "value" pair in json
+// (arbitrary whitespace around the colon). Occurrences of "key" that are not
+// followed by a colon and a string value are skipped. '' when absent.
+fn extract_json_string(json string, key string) string {
+	needle := '"${key}"'
+	mut from := 0
+	for from < json.len {
+		idx := json.index_after(needle, from) or { return '' }
+		mut i := idx + needle.len
+		for i < json.len && is_json_ws(json[i]) {
+			i++
+		}
+		if i < json.len && json[i] == `:` {
+			i++
+			for i < json.len && is_json_ws(json[i]) {
+				i++
+			}
+			if i < json.len && json[i] == `"` {
+				val, ok := decode_json_string_at(json, i + 1)
+				return if ok { val } else { '' }
+			}
+		}
+		from = idx + 1
 	}
 	return ''
 }
@@ -1320,14 +1450,14 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 	if logs != '' {
 		sig_prefix := signed_shell_prefix('GET', '/services/${logs}/logs', '', secret_key)
-		cmd := sig_prefix + curl_base('GET', '/services/' + logs + '/logs', pub_key)
+		cmd := sig_prefix + curl_base('GET', '/services/' + logs + '/logs?all=true', pub_key)
 		print(exec_curl(cmd))
 		return
 	}
 
 	if tail != '' {
 		sig_prefix := signed_shell_prefix('GET', '/services/${tail}/logs', '', secret_key)
-		cmd := sig_prefix + curl_base('GET', '/services/' + tail + '/logs?lines=9000', pub_key)
+		cmd := sig_prefix + curl_base('GET', '/services/' + tail + '/logs', pub_key)
 		print(exec_curl(cmd))
 		return
 	}

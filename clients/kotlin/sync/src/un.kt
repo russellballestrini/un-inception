@@ -455,7 +455,7 @@ fun cmdSession(args: Args) {
     }
 
     if (args.sessionKill != null) {
-        apiRequest("/sessions/${pathSeg(args.sessionKill)}", "DELETE", null, publicKey, secretKey)
+        apiRequestDestructive("/sessions/${pathSeg(args.sessionKill)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
         return
     }
@@ -515,7 +515,7 @@ fun cmdService(args: Args) {
                 @Suppress("UNCHECKED_CAST")
                 val ports = (s["ports"] as? List<Int>)?.joinToString(",") ?: ""
                 @Suppress("UNCHECKED_CAST")
-                val domains = (s["domains"] as? List<String>)?.joinToString(",") ?: ""
+                val domains = ((s["custom_domains"] as? List<String>) ?: (s["domains"] as? List<String>))?.joinToString(",") ?: ""
                 println("%-20s %-15s %-10s %-15s %s".format(
                     s["id"] ?: "N/A",
                     s["name"] ?: "N/A",
@@ -598,6 +598,10 @@ fun cmdService(args: Args) {
     }
 
     if (args.serviceExecute != null) {
+        if (args.serviceCommand == null) {
+            System.err.println("${RED}Error: --execute requires --command CMD${RESET}")
+            exitProcess(1)
+        }
         val payload = mutableMapOf<String, Any>("command" to args.serviceCommand!!)
         val result = awaitServiceExecJob(
             apiRequest("/services/${pathSeg(args.serviceExecute)}/execute", "POST", payload, publicKey, secretKey),
@@ -614,6 +618,12 @@ fun cmdService(args: Args) {
                 System.err.print("$RED$stderr$RESET")
             }
         }
+        val svcExitCode = when (val ec = result["exit_code"]) {
+            is Number -> ec.toInt()
+            is String -> ec.toDoubleOrNull()?.toInt() ?: 0
+            else -> 0
+        }
+        if (svcExitCode != 0) exitProcess(svcExitCode)
         return
     }
 
@@ -2319,7 +2329,7 @@ fun sessionCreate(networkMode: String? = null, shell: String? = null, publicKey:
 
 fun sessionDestroy(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/${pathSeg(sessionId)}", "DELETE", null, pk, sk)
+    return apiRequestDestructive("/sessions/${pathSeg(sessionId)}", "DELETE", null, pk, sk)
 }
 
 fun sessionFreeze(sessionId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {

@@ -303,10 +303,48 @@
   (when url (format (current-error-port) "Top up credit: ~a\n" url))
   (when retry (format (current-error-port) "Retry after ~as\n" retry)))
 
+(define (clock-drift-body? body)
+  "True when an HTTP error BODY reports an expired / invalid request timestamp."
+  (and (string? body)
+       (string-contains body "timestamp")
+       (or (string-contains body "401")
+           (string-contains body "expired")
+           (string-contains body "invalid"))
+       #t))
+
+(define (check-api-http-status status body)
+  "Throw 'unsandbox-api-error on any non-2xx HTTP status, including status 0
+   (network failure / no response). A clock-drift 401 keeps its NTP hint."
+  (unless (and (integer? status) (>= status 200) (< status 300))
+    (when (and (eqv? status 401) (clock-drift-body? body))
+      (format (current-error-port) "~aError: Request timestamp expired (must be within 5 minutes of server time)~a\n" red reset)
+      (format (current-error-port) "~aYour computer's clock may have drifted.~a\n" yellow reset)
+      (format (current-error-port) "~aCheck your system time and sync with NTP if needed:~a\n" yellow reset)
+      (format (current-error-port) "~a  Linux:   sudo ntpdate -s time.nist.gov~a\n" yellow reset)
+      (format (current-error-port) "~a  macOS:   sudo sntp -sS time.apple.com~a\n" yellow reset)
+      (format (current-error-port) "~a  Windows: w32tm /resync~a\n" yellow reset)
+      (exit 1))
+    (let* ((json (catch #t (lambda () (json-parse (or body ""))) (lambda args #f)))
+           (nonempty (lambda (v) (and (string? v) (> (string-length v) 0) v)))
+           (trimmed (string-trim-both (or body "")))
+           (detail (or (and json (nonempty (json-get json "message")))
+                       (and json (nonempty (json-get json "error")))
+                       (and (> (string-length trimmed) 0)
+                            (substring trimmed 0 (min 500 (string-length trimmed))))))
+           (code (if (integer? status) status 0))
+           (msg (cond
+                  ((= code 0) "HTTP 0: no response from server (network error or timeout)")
+                  (detail (format #f "HTTP ~a: ~a" code detail))
+                  (else (format #f "HTTP ~a" code)))))
+      (throw 'unsandbox-api-error code msg #f #f))))
+
 (define (run-curl-cmd cmd . cleanup)
   "Run a curl shell command (never following redirects) and return its stdout.
    Response headers land in a private temp file so 402/429 can be detected;
-   CLEANUP files are removed before an unsandbox-api-error is thrown."
+   CLEANUP files are removed before an unsandbox-api-error is thrown.
+   Any other non-2xx status (including 0 for a network failure) also throws,
+   unless CMD writes out %{http_code} itself: those status-inspecting callers
+   (428 sudo helpers) parse and act on our status code directly."
   (let* ((hdr-file (make-private-temp-path "hdr"))
          (port (open-input-pipe (string-append cmd " --connect-timeout 30 --max-time 120 -D " (sh-quote hdr-file))))
          (output (let loop ((lines '()))
@@ -317,9 +355,16 @@
     (close-pipe port)
     (let ((hdr (parse-curl-headers (catch #t (lambda () (read-file hdr-file)) (lambda args "")))))
       (catch #t (lambda () (delete-file hdr-file)) (lambda args #f))
-      (when (payment-rate? (car hdr) output)
-        (for-each (lambda (f) (catch #t (lambda () (delete-file f)) (lambda args #f))) cleanup))
-      (check-api-http-error (car hdr) (cdr hdr) output)
+      (let* ((status (car hdr))
+             (check-status? (not (string-contains cmd "%{http_code}")))
+             (failing? (or (payment-rate? status output)
+                           (and check-status?
+                                (not (and (integer? status) (>= status 200) (< status 300)))))))
+        (when failing?
+          (for-each (lambda (f) (catch #t (lambda () (delete-file f)) (lambda args #f))) cleanup))
+        (check-api-http-error status (cdr hdr) output)
+        (when check-status?
+          (check-api-http-status status output)))
       output)))
 
 (define (run-curl-secure cmd headers . cleanup)
@@ -1482,8 +1527,9 @@ Any other filter is rejected with an error."
                                   yellow (+ bad 1) job-poll-max-bad-responses response reset)
                           (cons #f pause)))))
                 (lambda (key status msg url retry)
-                  ;; 429 is transient: back off and retry; anything else is fatal
-                  (if (eqv? status 429)
+                  ;; 429 / 0 / 5xx gateway errors are transient: back off and retry;
+                  ;; anything else is fatal
+                  (if (memv status '(0 429 500 502 503 504))
                       (cons #f (if (and (real? retry) (> retry pause))
                                    (min 60 (inexact->exact (ceiling retry)))
                                    pause))

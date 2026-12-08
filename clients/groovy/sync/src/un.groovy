@@ -1318,7 +1318,7 @@ def sessionCreate(Map options = [:]) {
  */
 def sessionDestroy(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}", 'DELETE', null, publicKey, secretKey)
+    return executeDestructive("/sessions/${pathId(sessionId, 'session ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1706,7 +1706,7 @@ def imageListTrusted(String imageId, Map options = [:]) {
  */
 def imageTransfer(String imageId, String toApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${pathId(imageId, 'image ID')}/transfer", 'POST', [to_api_key: toApiKey], publicKey, secretKey)
+    return executeDestructive("/images/${pathId(imageId, 'image ID')}/transfer", 'POST', [to_api_key: toApiKey], publicKey, secretKey)
 }
 
 /**
@@ -2620,7 +2620,7 @@ def cmdSession(args) {
     }
 
     if (args.sessionKill) {
-        apiRequest("/sessions/${pathId(args.sessionKill, 'session ID')}", 'DELETE', null, publicKey, secretKey)
+        executeDestructive("/sessions/${pathId(args.sessionKill, 'session ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
         return
     }

@@ -1557,7 +1557,7 @@ sub cmd_service {
 
     if ($options->{logs}) {
         my $result = Un::service_logs($options->{logs}, lines => $options->{lines});
-        print $result->{logs} // '';
+        print $result->{log} // $result->{logs} // '';
         return;
     }
 

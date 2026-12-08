@@ -551,10 +551,14 @@ execute() {
     local code="$2"
     local network_mode="${3:-zerotrust}"
     local target_os="${4:-$TARGET_OS}"
+    local return_artifact="${5:-${RETURN_ARTIFACTS:-0}}"
 
     local body
     body=$(jq -n --arg lang "$language" --arg code "$code" --arg net "$network_mode" \
         '{language: $lang, code: $code, network_mode: $net, ttl: 60}')
+    if [ "$return_artifact" = "1" ] || [ "$return_artifact" = "true" ]; then
+        body=$(echo "$body" | jq '. + {return_artifact: true}')
+    fi
     body=$(_with_os "$body" "$target_os") || return 1
 
     api_request "POST" "/execute" "$body"
@@ -1476,6 +1480,78 @@ health_check() {
 # CLI Implementation
 # ============================================================================
 
+_is_safe_artifact_name() {
+    local name="$1"
+    [ -n "$name" ] || return 1
+    [ "$name" != "." ] && [ "$name" != ".." ] || return 1
+    [[ "$name" != -* ]] || return 1
+    [[ "$name" != */* ]] && [[ "$name" != *\\* ]] || return 1
+    if LC_ALL=C printf '%s' "$name" | grep -q '[[:cntrl:]]'; then
+        return 1
+    fi
+    local blen
+    blen=$(LC_ALL=C printf '%s' "$name" | wc -c | tr -d ' ')
+    [ "$blen" -le 255 ] || return 1
+    return 0
+}
+
+save_artifacts() {
+    local result="$1"
+    local out_dir="${2:-.}"
+    local count
+    count=$(echo "$result" | jq -r '(.artifacts // []) | length' 2>/dev/null || echo 0)
+    [ "$count" -gt 0 ] || return 0
+
+    if [ ! -e "$out_dir" ]; then
+        if ! mkdir -p "$out_dir"; then
+            echo -e "${RED}Error: cannot create artifact directory: $out_dir${RESET}" >&2
+            return 1
+        fi
+    elif [ ! -d "$out_dir" ]; then
+        echo -e "${RED}Error: artifact output path is not a directory: $out_dir${RESET}" >&2
+        return 1
+    fi
+
+    local failures=0 idx=0 fname b64 target tmp
+    while [ "$idx" -lt "$count" ]; do
+        fname=$(echo "$result" | jq -r --argjson i "$idx" '.artifacts[$i].filename // empty')
+        b64=$(echo "$result" | jq -r --argjson i "$idx" '.artifacts[$i].content_base64 // .artifacts[$i].content // empty')
+        idx=$((idx + 1))
+
+        if ! _is_safe_artifact_name "$fname"; then
+            echo -e "${YELLOW}Warning: skipping artifact with unsafe filename: $fname${RESET}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+        if [ -z "$b64" ]; then
+            echo -e "${YELLOW}Warning: skipping artifact $fname with no content${RESET}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+
+        target="$out_dir/$fname"
+        if [ -L "$target" ]; then
+            echo -e "${RED}Error: refusing to write artifact through symlink: $target${RESET}" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+        tmp=$(mktemp "$out_dir/.un-artifact.XXXXXX") || {
+            failures=$((failures + 1))
+            continue
+        }
+        if printf '%s' "$b64" | base64 -d > "$tmp" 2>/dev/null && mv -f "$tmp" "$target"; then
+            chmod u+x "$target" 2>/dev/null || true
+            echo "Saved: $target" >&2
+        else
+            rm -f "$tmp"
+            echo -e "${RED}Error: could not write artifact: $target${RESET}" >&2
+            failures=$((failures + 1))
+        fi
+    done
+
+    [ "$failures" -eq 0 ]
+}
+
 run_file() {
     local file="$1"
     if [ ! -f "$file" ]; then
@@ -1492,7 +1568,7 @@ run_file() {
     }
 
     local result
-    result=$(execute "$lang" "$code")
+    result=$(execute "$lang" "$code" "zerotrust" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}")
 
     if ! echo "$result" | jq -e . >/dev/null 2>&1; then
         echo -e "${RED}Error: Failed to execute${RESET}" >&2
@@ -1501,9 +1577,16 @@ run_file() {
 
     echo "$result" | jq -r '.stdout // empty'
     echo "$result" | jq -r '.stderr // empty' >&2
+    local artifact_rc=0
+    if [ "${RETURN_ARTIFACTS:-0}" -eq 1 ]; then
+        save_artifacts "$result" "${OUTPUT_DIR:-.}" || artifact_rc=1
+    fi
     local exit_code
     exit_code=$(echo "$result" | jq -r '.exit_code // 0')
-    exit "${exit_code:-0}"
+    if [ "${exit_code:-0}" -ne 0 ]; then
+        exit "${exit_code}"
+    fi
+    exit "$artifact_rc"
 }
 
 cmd_languages() {
@@ -1975,7 +2058,7 @@ cmd_service() {
         logs)
             local result
             result=$(service_logs "$target")
-            echo "$result" | jq -r '.logs // empty'
+            echo "$result" | jq -r '.log // .logs // empty'
             ;;
         redeploy)
             local result
@@ -2268,11 +2351,19 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         exit 1
     fi
 
-    # Pre-scan for --account N before dispatching
+    # Pre-scan for --account N, --os OS, and execute -a/-o before dispatching
+    RETURN_ARTIFACTS=0
+    OUTPUT_DIR="."
     _args=("$@")
     _new_args=()
     _i=0
+    _in_subcmd=0
     while [ $_i -lt ${#_args[@]} ]; do
+        if [ "$_in_subcmd" -eq 0 ] && [ "${#_new_args[@]}" -gt 0 ]; then
+            case "${_new_args[0]}" in
+                languages|key|session|service|snapshot|image|paas) _in_subcmd=1 ;;
+            esac
+        fi
         if [ "${_args[$_i]}" = "--account" ]; then
             _i=$((_i + 1))
             ACCOUNT_INDEX="${_args[$_i]}"
@@ -2291,6 +2382,15 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
                 echo -e "${RED}Error: invalid --os '$_os_val' (expected linux or freebsd)${RESET}" >&2
                 exit 1
             }
+        elif [ "$_in_subcmd" -eq 0 ] && { [ "${_args[$_i]}" = "-a" ] || [ "${_args[$_i]}" = "--artifacts" ]; }; then
+            RETURN_ARTIFACTS=1
+        elif [ "$_in_subcmd" -eq 0 ] && { [ "${_args[$_i]}" = "-o" ] || [ "${_args[$_i]}" = "--output" ]; }; then
+            if [ $((_i + 1)) -ge ${#_args[@]} ]; then
+                echo -e "${RED}Error: ${_args[$_i]} requires a directory${RESET}" >&2
+                exit 1
+            fi
+            _i=$((_i + 1))
+            OUTPUT_DIR="${_args[$_i]}"
         else
             _new_args+=("${_args[$_i]}")
         fi
@@ -2334,11 +2434,18 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
                 echo -e "${RED}Error: -s requires language and code${RESET}" >&2
                 exit 1
             fi
-            result=$(execute "$lang" "$code")
+            result=$(execute "$lang" "$code" "zerotrust" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}")
             echo "$result" | jq -r '.stdout // empty'
             echo "$result" | jq -r '.stderr // empty' >&2
+            artifact_rc=0
+            if [ "${RETURN_ARTIFACTS:-0}" -eq 1 ]; then
+                save_artifacts "$result" "${OUTPUT_DIR:-.}" || artifact_rc=1
+            fi
             exit_code=$(echo "$result" | jq -r '.exit_code // 0')
-            exit "${exit_code:-0}"
+            if [ "${exit_code:-0}" -ne 0 ]; then
+                exit "${exit_code}"
+            fi
+            exit "$artifact_rc"
             ;;
         --help|-h)
             show_help

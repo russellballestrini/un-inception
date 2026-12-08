@@ -568,6 +568,11 @@ proc execCurl(cmd: string, body = "", bodyFile = false): string =
     stderr.writeLine("  Windows: w32tm /resync")
     quit(1)
 
+  # Fail loudly on any non-2xx (including status 0 = no HTTP response).
+  if not r.isOk:
+    reportHttpFailure(r)
+    quit(1)
+
 proc execCurlBody(cmd, body: string): string =
   ## POST/PATCH helper: cmd carries `--data-binary @BODYFILE`; our body is
   ## written to a private 0600 file (never curl's argv, never a shell arg).
@@ -1103,14 +1108,14 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
   if logs != "":
     let path = fmt"/services/{pathId(logs)}/logs"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(logs) & "/logs")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(logs) & "/logs?all=true")} {authHeaders}"""
     stdout.write(execCurl(cmd))
     return
 
   if tail != "":
     let path = fmt"/services/{pathId(tail)}/logs"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(tail) & "/logs?lines=9000")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(tail) & "/logs")} {authHeaders}"""
     stdout.write(execCurl(cmd))
     return
 

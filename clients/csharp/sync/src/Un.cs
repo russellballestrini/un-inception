@@ -1215,7 +1215,8 @@ class Un
                 foreach (Dictionary<string, object> s in services)
                 {
                     var ports = s.ContainsKey("ports") ? s["ports"] as List<object> : null;
-                    var domains = s.ContainsKey("domains") ? s["domains"] as List<object> : null;
+                    var domains = s.ContainsKey("custom_domains") ? s["custom_domains"] as List<object> : null;
+                    if (domains == null && s.ContainsKey("domains")) domains = s["domains"] as List<object>;
                     string portsStr = ports != null ? string.Join(",", ports) : "";
                     string domainsStr = domains != null ? string.Join(",", domains) : "";
                     Console.WriteLine("{0,-20} {1,-15} {2,-10} {3,-15} {4}",
@@ -1237,14 +1238,14 @@ class Un
 
         if (args.ServiceLogs != null)
         {
-            var result = ApiRequest($"/services/{Un.Seg(args.ServiceLogs)}/logs", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceLogs)}/logs?all=true", "GET", null, publicKey, secretKey);
             Console.WriteLine(result.ContainsKey("log") ? result["log"] : (result.ContainsKey("logs") ? result["logs"] : ""));
             return;
         }
 
         if (args.ServiceTail != null)
         {
-            var result = ApiRequest($"/services/{Un.Seg(args.ServiceTail)}/logs?all=true", "GET", null, publicKey, secretKey);
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceTail)}/logs", "GET", null, publicKey, secretKey);
             Console.WriteLine(result.ContainsKey("log") ? result["log"] : (result.ContainsKey("logs") ? result["logs"] : ""));
             return;
         }
@@ -1336,6 +1337,12 @@ class Un
             {
                 Console.Error.Write($"{RED}{result["stderr"]}{RESET}");
             }
+            int svcExit = 0;
+            if (result.ContainsKey("exit_code") && result["exit_code"] != null)
+            {
+                try { svcExit = Convert.ToInt32(result["exit_code"]); } catch (Exception) { svcExit = 0; }
+            }
+            if (svcExit != 0) Environment.Exit(svcExit);
             return;
         }
 

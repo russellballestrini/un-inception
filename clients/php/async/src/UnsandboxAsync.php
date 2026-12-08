@@ -609,6 +609,20 @@ class UnsandboxAsync {
     }
 
     /**
+     * Get details of a specific snapshot.
+     *
+     * @param string $snapshotId Snapshot ID
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to snapshot details
+     */
+    public function getSnapshot(string $snapshotId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($snapshotId, 'snapshotId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('GET', "/snapshots/{$sid}", $publicKey, $secretKey);
+    }
+
+    /**
      * Restore a snapshot.
      *
      * @param string $snapshotId Snapshot ID to restore
@@ -756,6 +770,39 @@ class UnsandboxAsync {
         return $this->makeRequest('GET', $path, $publicKey, $secretKey)->then(function (array $response) {
             return $response['images'] ?? [];
         });
+    }
+
+    /**
+     * List images owned by this API key (GET /images/owned).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to list of image arrays
+     */
+    public function listOwnedImages(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        return $this->listImages('owned', $publicKey, $secretKey);
+    }
+
+    /**
+     * List images shared with this API key (GET /images/shared).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to list of image arrays
+     */
+    public function listSharedImages(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        return $this->listImages('shared', $publicKey, $secretKey);
+    }
+
+    /**
+     * List images marked public (GET /images/public).
+     *
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to list of image arrays
+     */
+    public function listPublicImages(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        return $this->listImages('public', $publicKey, $secretKey);
     }
 
     /**
@@ -1282,6 +1329,21 @@ class UnsandboxAsync {
     }
 
     /**
+     * Resize a service's vCPU allocation.
+     *
+     * @param string $serviceId Service ID to resize
+     * @param int $vcpu Number of vCPUs (1-8 typically)
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @return PromiseInterface Resolves to updated service details
+     */
+    public function resizeService(string $serviceId, int $vcpu, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
+        [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+        return $this->makeRequest('PATCH', "/services/{$sid}", $publicKey, $secretKey, ['vcpu' => $vcpu]);
+    }
+
+    /**
      * Delete (destroy) a service.
      *
      * @param string $serviceId Service ID to delete
@@ -1684,6 +1746,71 @@ class UnsandboxAsync {
             $body['max_unattended'] = $maxUnattended;
         }
         return $body;
+    }
+
+    // =========================================================================
+    // Utility Functions
+    // =========================================================================
+
+    public const SDK_VERSION = '4.4.0';
+
+    /** Last error message recorded by utility functions */
+    private static ?string $lastError = null;
+
+    /**
+     * Get the SDK version string.
+     *
+     * @return string Version string (e.g., "4.4.0")
+     */
+    public static function version(): string {
+        return self::SDK_VERSION;
+    }
+
+    /**
+     * Check if the API is healthy and responding (GET /health).
+     *
+     * @return PromiseInterface Resolves to true if API is healthy, false otherwise
+     */
+    public function healthCheck(): PromiseInterface {
+        return $this->httpClient->requestAsync('GET', self::apiBase() . '/health', [
+            'timeout' => 10,
+            'http_errors' => false,
+            'allow_redirects' => false,
+        ])->then(
+            function ($response) {
+                $code = $response->getStatusCode();
+                if ($code !== 200) {
+                    self::$lastError = "Health check failed: HTTP {$code}";
+                    return false;
+                }
+                return true;
+            },
+            function ($reason) {
+                $msg = $reason instanceof \Throwable ? $reason->getMessage() : (string)$reason;
+                self::$lastError = "Health check failed: {$msg}";
+                return false;
+            }
+        );
+    }
+
+    /**
+     * Get the last error message.
+     *
+     * @return string|null Last error message or null
+     */
+    public static function lastError(): ?string {
+        return self::$lastError;
+    }
+
+    /**
+     * Sign a message using HMAC-SHA256.
+     *
+     * @param string $secretKey The secret key for signing
+     * @param string $message The message to sign
+     * @return string 64-character lowercase hex string
+     */
+    public static function hmacSign(string $secretKey, string $message): string {
+        return hash_hmac('sha256', $message, $secretKey);
     }
 
     // =========================================================================
@@ -3158,7 +3285,7 @@ HELP;
             if (file_exists($filepath)) {
                 $content = file_get_contents($filepath);
                 $inputFiles[] = [
-                    'name' => basename($filepath),
+                    'filename' => basename($filepath),
                     'content' => base64_encode($content),
                 ];
             }
@@ -3167,7 +3294,7 @@ HELP;
             if (file_exists($filepath)) {
                 $content = file_get_contents($filepath);
                 $inputFiles[] = [
-                    'name' => $filepath,
+                    'filename' => $filepath,
                     'content' => base64_encode($content),
                     'preserve_path' => true,
                 ];
@@ -3177,6 +3304,14 @@ HELP;
         // -o DIR implies -a: ask the API to return artifacts
         $wantArtifacts = !empty($opts['artifacts']) || $opts['output'] !== null;
         $extra = $wantArtifacts ? ['return_artifact' => true] : [];
+        // Merge CLI execute flags into the /execute payload
+        $extra = $extra + $requestOpts;
+        if (!empty($envVars)) {
+            $extra['env'] = $envVars;
+        }
+        if (!empty($inputFiles)) {
+            $extra['input_files'] = $inputFiles;
+        }
         $result = $this->executeCode($language, $code, null, null, $opts['os'], $extra)->wait();
 
         // Output result
@@ -3398,13 +3533,13 @@ HELP;
 
         if ($serviceOpts['logs']) {
             $logs = $this->getServiceLogs($serviceOpts['logs'], true)->wait();
-            echo $logs['logs'] ?? '';
+            echo $logs['log'] ?? $logs['logs'] ?? '';
             return;
         }
 
         if ($serviceOpts['tail']) {
             $logs = $this->getServiceLogs($serviceOpts['tail'], false)->wait();
-            echo $logs['logs'] ?? '';
+            echo $logs['log'] ?? $logs['logs'] ?? '';
             return;
         }
 

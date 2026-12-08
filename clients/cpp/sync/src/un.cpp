@@ -878,8 +878,11 @@ string exec_curl(const string& cmd) {
     // Capture status + headers for API curl calls that don't already set -w.
     bool track_status = cmd.rfind("curl ", 0) == 0 && cmd.find(" -w ") == string::npos;
     string result;
+    int status = 200;
     if (track_status) {
-        result = curl_capture(cmd).body;
+        CurlCapture r = curl_capture(cmd);
+        result = r.body;
+        status = r.status;
     } else {
         TempFileGuard guard;
         string run_cmd = cmd;
@@ -914,6 +917,17 @@ string exec_curl(const string& cmd) {
         exit(1);
     }
 
+    // Fail loudly on any non-2xx (status 0 = no HTTP response at all).
+    if (status < 200 || status >= 300) {
+        if (status == 0) {
+            cerr << RED << "Error: request failed (no HTTP response from server)" << RESET << endl;
+        } else {
+            cerr << RED << "Error: HTTP " << status << RESET << endl;
+        }
+        if (!result.empty()) cerr << result << endl;
+        exit(1);
+    }
+
     return result;
 }
 
@@ -939,7 +953,8 @@ string extract_challenge_id(const string& response) {
 
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries request
 bool handle_sudo_challenge(const string& method, const string& path, const string& body,
-                           const string& public_key, const string& secret_key, const string& response) {
+                           const string& public_key, const string& secret_key, const string& response,
+                           string* out_response = nullptr) {
     // Extract challenge_id from response
     string challenge_id = extract_challenge_id(response);
 
@@ -989,6 +1004,7 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
     }
 
     auto [retry_response, status] = exec_curl_with_status(cmd);
+    if (out_response) *out_response = retry_response;
 
     if (status >= 200 && status < 300) {
         cout << GREEN << "Operation completed successfully" << RESET << endl;
@@ -1014,7 +1030,8 @@ bool handle_sudo_challenge(const string& method, const string& path, const strin
 
 // Execute a destructive operation that may require sudo OTP confirmation
 bool exec_destructive_curl(const string& method, const string& path, const string& body,
-                           const string& public_key, const string& secret_key, const string& success_msg) {
+                           const string& public_key, const string& secret_key, const string& success_msg,
+                           string* out_response = nullptr) {
     string auth_headers = build_auth_headers(method, path, body, public_key, secret_key);
 
     string cmd;
@@ -1032,10 +1049,16 @@ bool exec_destructive_curl(const string& method, const string& path, const strin
     }
 
     auto [response, status] = exec_curl_with_status(cmd);
+    if (out_response) *out_response = response;
 
     // Handle 428 sudo challenge
     if (status == 428) {
-        return handle_sudo_challenge(method, path, body, public_key, secret_key, response);
+        return handle_sudo_challenge(method, path, body, public_key, secret_key, response, out_response);
+    }
+
+    if (status == 0) {
+        cerr << RED << "Error: request failed (no HTTP response from server)" << RESET << endl;
+        return false;
     }
 
     if (status >= 200 && status < 300) {
@@ -1052,6 +1075,16 @@ bool exec_destructive_curl(const string& method, const string& path, const strin
         if (!response.empty()) cerr << response << endl;
     }
     return false;
+}
+
+// Library form of exec_destructive_curl: handles 428 sudo OTP, returns our
+// final response body on 2xx, and exits non-zero (error already on stderr)
+// on any other status.
+static string lib_destructive_curl(const string& method, const string& path, const string& body,
+                                   const string& public_key, const string& secret_key) {
+    string response;
+    if (!exec_destructive_curl(method, path, body, public_key, secret_key, "", &response)) exit(1);
+    return response;
 }
 
 // Self-contained SHA-256 (FIPS 180-4) for in-process HMAC. No external
@@ -1453,9 +1486,7 @@ string session_create(const string& shell, const string& network, const string& 
 string session_destroy(const string& session_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id;
-    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("DELETE", path, "", public_key, secret_key);
 }
 
 string session_freeze(const string& session_id, const string& public_key, const string& secret_key) {
@@ -1542,9 +1573,7 @@ string service_create(const string& name, const string& ports, const string& boo
 string service_destroy(const string& service_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id;
-    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("DELETE", path, "", public_key, secret_key);
 }
 
 string service_freeze(const string& service_id, const string& public_key, const string& secret_key) {
@@ -1574,9 +1603,7 @@ string service_lock(const string& service_id, const string& public_key, const st
 string service_unlock(const string& service_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/unlock";
-    string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("POST", path, "", public_key, secret_key);
 }
 
 string service_redeploy(const string& service_id, const string& bootstrap, const vector<string>& input_files, const string& public_key, const string& secret_key) {
@@ -1621,6 +1648,9 @@ string service_logs(const string& service_id, bool all, const string& public_key
     return exec_curl(cmd);
 }
 
+static string resolve_service_exec_job(const string& initial, const string& public_key,
+                                       const string& secret_key, string& job_id, string& status);
+
 string service_execute(const string& service_id, const string& command, int timeout_ms, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");
     string path = "/services/" + service_id + "/execute";
@@ -1631,7 +1661,9 @@ string service_execute(const string& service_id, const string& command, int time
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + body_arg(body);
-    return exec_curl(cmd);
+    // HTTP 202 {"job_id": ...} without stdout: poll GET /jobs/:id until terminal.
+    string job_id, status;
+    return resolve_service_exec_job(exec_curl(cmd), public_key, secret_key, job_id, status);
 }
 
 string service_resize(const string& service_id, int vcpu, const string& public_key, const string& secret_key) {
@@ -1698,9 +1730,7 @@ string snapshot_restore(const string& snapshot_id, const string& public_key, con
 string snapshot_delete(const string& snapshot_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id;
-    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("DELETE", path, "", public_key, secret_key);
 }
 
 string snapshot_lock(const string& snapshot_id, const string& public_key, const string& secret_key) {
@@ -1714,9 +1744,7 @@ string snapshot_lock(const string& snapshot_id, const string& public_key, const 
 string snapshot_unlock(const string& snapshot_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(snapshot_id)) return invalid_arg_json("invalid snapshot_id");
     string path = "/snapshots/" + snapshot_id + "/unlock";
-    string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("POST", path, "", public_key, secret_key);
 }
 
 string snapshot_clone(const string& snapshot_id, const string& clone_type, const string& name, const string& ports, const string& shell, const string& public_key, const string& secret_key) {
@@ -1773,9 +1801,7 @@ string image_publish(const string& source_type, const string& source_id, const s
 string image_delete(const string& image_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id;
-    string auth_headers = build_auth_headers("DELETE", path, "", public_key, secret_key);
-    string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("DELETE", path, "", public_key, secret_key);
 }
 
 string image_lock(const string& image_id, const string& public_key, const string& secret_key) {
@@ -1789,9 +1815,7 @@ string image_lock(const string& image_id, const string& public_key, const string
 string image_unlock(const string& image_id, const string& public_key, const string& secret_key) {
     if (!safe_path_id(image_id)) return invalid_arg_json("invalid image_id");
     string path = "/images/" + image_id + "/unlock";
-    string auth_headers = build_auth_headers("POST", path, "", public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " " + auth_headers;
-    return exec_curl(cmd);
+    return lib_destructive_curl("POST", path, "", public_key, secret_key);
 }
 
 string image_set_visibility(const string& image_id, const string& visibility, const string& public_key, const string& secret_key) {
@@ -2264,7 +2288,9 @@ static int cmd_paas(int argc, char* argv[], string public_key, string secret_key
 string validate_keys(const string& public_key, const string& secret_key) {
     string auth_headers = build_auth_headers("POST", "/keys/validate", "", public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/keys/validate") + " " + auth_headers;
-    return exec_curl(cmd);
+    // Status-inspecting caller: return our body for any status (401/403 mean
+    // invalid keys); 402 / 429 / credit-403 still exit via curl_capture.
+    return curl_capture(cmd).body;
 }
 
 // Utility functions
@@ -2478,10 +2504,8 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
 
     if (!kill.empty()) {
         require_path_id(kill);
-        string auth_headers = build_auth_headers("DELETE", "/sessions/" + kill, "", public_key, secret_key);
-        string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + "/sessions/" + kill) + " " + auth_headers;
-        exec_curl(cmd);
-        cout << GREEN << "Session terminated: " << kill << RESET << endl;
+        if (!exec_destructive_curl("DELETE", "/sessions/" + kill, "", public_key, secret_key,
+                                   "Session terminated: " + kill)) exit(1);
         return;
     }
 

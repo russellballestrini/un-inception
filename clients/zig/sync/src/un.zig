@@ -1120,7 +1120,33 @@ pub fn serviceExecute(allocator: std.mem.Allocator, service_id: []const u8, comm
     try appendJsonField(&body, false, "command", command);
     if (timeout_ms) |t| try body.writer().print(",\"timeout\":{d}", .{t});
     try body.append('}');
-    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
+    const resp = try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
+
+    // HTTP 202: our command was handed off to a job (job_id, no stdout yet),
+    // so poll GET /jobs/:id until a terminal status and return that job body.
+    var job_id_copy: ?[]u8 = null;
+    {
+        const first = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch null;
+        defer if (first) |f| f.deinit();
+        if (first) |f| {
+            if (f.value == .object and f.value.object.get("stdout") == null) {
+                if (jsonStr(f.value, "job_id")) |pending| {
+                    job_id_copy = allocator.dupe(u8, pending) catch |err| {
+                        allocator.free(resp);
+                        return err;
+                    };
+                }
+            }
+        }
+    }
+    const jid = job_id_copy orelse return resp;
+    defer allocator.free(jid);
+    allocator.free(resp);
+    const job_body = (try cliPollServiceJob(allocator, jid, public_key, secret_key)) orelse {
+        setLastError("service execute job did not reach a terminal status");
+        return ApiError.HttpError;
+    };
+    return job_body;
 }
 
 pub fn serviceResize(allocator: std.mem.Allocator, service_id: []const u8, vcpu: u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {

@@ -494,5 +494,68 @@ if [ -n "$clone_hits" ]; then
     fail=1
 fi
 
+# Wave 34: service_logs / getServiceLogs / get_service_logs callers must read
+# singular "log" (our API answers {"log": ...}), not only plural "logs".
+svc_log_helper_hits=$([ -n "$CLIENT_FILES" ] && awk '
+    function flush(   i, j, has_plural, has_singular) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /(service_logs|getServiceLogs|get_service_logs)[[:space:]\(]/) continue
+            has_plural = 0; has_singular = 0
+            for (j = i; j <= i + 6 && j <= n; j++) {
+                if (L[j] ~ /\.log([^s_a-zA-Z0-9]|$)|->\{log\}|dict[[:space:]]+(exists|get)[[:space:]]+\$result[[:space:]]+log([[:space:]\]]|$)|\$logs\[.log.\]|logs\.get\("log"\)/) has_singular = 1
+                if (!has_plural && L[j] ~ /\.logs([^_a-zA-Z0-9]|$)|->\{logs\}|dict[[:space:]]+(exists|get)[[:space:]]+\$result[[:space:]]+logs([[:space:]\]]|$)|\$logs\[.logs.\]|logs\.get\("logs"\)/) has_plural = j
+            }
+            if (has_plural && !has_singular) print F ":" has_plural ":" L[has_plural]
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$svc_log_helper_hits" ]; then
+    echo "FAIL: service_logs caller reads only plural \"logs\"; our API answers {\"log\": ...}"
+    echo "$svc_log_helper_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 34: /logs?lines=9000 is not a supported query param (use /logs or /logs?all=true).
+dead_logs_hits=$([ -n "$CLIENT_FILES" ] && grep -nE '/logs\?lines=9000' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$dead_logs_hits" ]; then
+    echo "FAIL: dead /logs?lines=9000 query parameter (use /logs for tail, /logs?all=true for full logs)"
+    echo "$dead_logs_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 34: Crystal bool default bug (false || true always evaluates to true).
+crystal_bool_hits=$(grep -rnE '\.as\?\(Bool\)[[:space:]]*\|\|[[:space:]]*true' clients/crystal/ 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$crystal_bool_hits" ]; then
+    echo "FAIL: Crystal .as?(Bool) || true makes false impossible; use .nil? ? true : val"
+    echo "$crystal_bool_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 34: Java env/export answers {"env": "KEY=VAL\n..."} (String), not only Map.
+java_env_hits=$(awk '
+    function flush(   i, j, map_line, has_str) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /exportServiceEnv\(/) continue
+            map_line = 0; has_str = 0
+            for (j = i; j <= i + 12 && j <= n; j++) {
+                if (L[j] ~ /instanceof[[:space:]]+String/) has_str = 1
+                if (!map_line && L[j] ~ /instanceof[[:space:]]+Map/) map_line = j
+            }
+            if (map_line && !has_str) print F ":" map_line ":" L[map_line]
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java 2>/dev/null | sort -u)
+if [ -n "$java_env_hits" ]; then
+    echo "FAIL: Java exportServiceEnv handles only instanceof Map; API returns String"
+    echo "$java_env_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"
