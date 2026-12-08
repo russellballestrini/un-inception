@@ -109,7 +109,7 @@ void CmdExecute(Args args)
     }
 
     if (args.Artifacts) payload["return_artifacts"] = true;
-    if (args.Network != null) payload["network"] = args.Network;
+    if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
@@ -216,7 +216,7 @@ void CmdSession(Args args)
     }
 
     var createPayload = new Dictionary<string, object> { ["shell"] = args.SessionShell ?? "bash" };
-    if (args.Network != null) createPayload["network"] = args.Network;
+    if (args.Network != null) createPayload["network_mode"] = args.Network;
     if (args.Os != null) createPayload["os"] = args.Os;
     if (args.Vcpu > 0) createPayload["vcpu"] = args.Vcpu;
 
@@ -854,7 +854,7 @@ void CmdService(Args args)
         if (args.ServiceType != null) payload["service_type"] = args.ServiceType;
         if (args.ServiceBootstrap != null) payload["bootstrap"] = args.ServiceBootstrap;
         else if (args.ServiceBootstrapFile != null) payload["bootstrap"] = File.ReadAllText(args.ServiceBootstrapFile);
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
         if (args.Os != null) payload["os"] = args.Os;
         if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
         if (args.ServiceCreateUnfreezeOnDemand) payload["unfreeze_on_demand"] = true;
@@ -997,7 +997,7 @@ void CmdSnapshot(Args args)
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.SessionShell != null) payload["shell"] = args.SessionShell;
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/snapshots/{Unsandbox.ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1080,7 +1080,7 @@ void CmdImage(Args args)
         var payload = new Dictionary<string, object>();
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -2125,7 +2125,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["shell"] = shell ?? "bash" };
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
             if (os != null) payload["os"] = NormalizeOs(os);
@@ -2224,7 +2224,7 @@ public static class Unsandbox
         if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (domains != null) payload["domains"] = domains;
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         try
         {
@@ -2586,7 +2586,7 @@ public static class Unsandbox
         if (name != null) payload["name"] = name;
         if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
             var result = ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/spawn", HttpMethod.Post, payload, pk, sk);

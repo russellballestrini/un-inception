@@ -645,7 +645,7 @@ function Invoke-Execute {
         $payload["env"] = $EnvVars
     }
     if ($Network) {
-        $payload["network"] = $Network
+        $payload["network_mode"] = $Network
     }
 
     $body = $payload | ConvertTo-Json -Depth 10

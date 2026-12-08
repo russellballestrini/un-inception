@@ -918,7 +918,7 @@ pub fn sessionCreateWithOs(allocator: std.mem.Allocator, shell: ?[]const u8, net
     defer body.deinit();
     try body.append('{');
     try appendJsonField(&body, false, "shell", shell orelse "bash");
-    if (network) |n| try appendJsonField(&body, true, "network", n);
+    if (network) |n| try appendJsonField(&body, true, "network_mode", n);
     try body.appendSlice(os_field);
     try body.append('}');
     return try makeApiRequest(allocator, "POST", "/sessions", body.items, public_key, secret_key);

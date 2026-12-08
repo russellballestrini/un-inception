@@ -2014,7 +2014,7 @@ func serviceForkBody(opts *ServiceForkOptions) map[string]interface{} {
 		data["vcpu"] = opts.Vcpu
 	}
 	if opts.Network != "" {
-		data["network"] = opts.Network
+		data["network_mode"] = opts.Network
 	}
 	if opts.Start != nil {
 		data["start"] = *opts.Start

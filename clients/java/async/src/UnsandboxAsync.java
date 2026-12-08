@@ -2365,7 +2365,7 @@ public class UnsandboxAsync {
         if (name != null && !name.isEmpty()) data.put("name", name);
         if (ports != null && !ports.isEmpty()) data.put("ports", new ArrayList<Object>(ports));
         if (vcpu != null && vcpu > 0) data.put("vcpu", vcpu);
-        if (network != null && !network.isEmpty()) data.put("network", network);
+        if (network != null && !network.isEmpty()) data.put("network_mode", network);
         if (start != null) data.put("start", start);
         return data;
     }

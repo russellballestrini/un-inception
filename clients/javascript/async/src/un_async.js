@@ -1746,7 +1746,7 @@ function buildForkBody(opts = {}) {
     body.ports = forkPorts(opts.ports);
   }
   if (opts.vcpu !== undefined && opts.vcpu !== null && parseInt(opts.vcpu, 10) > 0) body.vcpu = parseInt(opts.vcpu, 10);
-  if (opts.network) body.network = opts.network;
+  if (opts.network) body.network_mode = opts.network;
   if (opts.start !== undefined && opts.start !== null) body.start = Boolean(opts.start);
   return body;
 }

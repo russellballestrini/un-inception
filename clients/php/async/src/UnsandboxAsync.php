@@ -1605,7 +1605,7 @@ class UnsandboxAsync {
             $body['vcpu'] = (int)$opts['vcpu'];
         }
         if (isset($opts['network']) && $opts['network'] !== '') {
-            $body['network'] = (string)$opts['network'];
+            $body['network_mode'] = (string)$opts['network'];
         }
         if (array_key_exists('start', $opts) && $opts['start'] !== null) {
             $body['start'] = (bool)$opts['start'];
@@ -2142,6 +2142,15 @@ class UnsandboxAsync {
     }
 
     /**
+     * Strip control characters (CR, LF, NUL, ...) from a value placed in an
+     * HTTP header, so a key, OTP or challenge read from a file or terminal can
+     * never inject or split request headers.
+     */
+    private static function headerValue(string $value): string {
+        return (string)preg_replace('/[\x00-\x1f\x7f]/', '', $value);
+    }
+
+    /**
      * Make an authenticated HTTP request to the API asynchronously.
      *
      * @param string $method HTTP method (GET, POST, DELETE)
@@ -2159,7 +2168,7 @@ class UnsandboxAsync {
         $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $data !== null ? $body : null);
 
         $headers = [
-            'Authorization' => 'Bearer ' . $publicKey,
+            'Authorization' => 'Bearer ' . self::headerValue($publicKey),
             'X-Timestamp' => (string)$timestamp,
             'X-Signature' => $signature,
             'Content-Type' => 'application/json',
@@ -2210,14 +2219,14 @@ class UnsandboxAsync {
         $send = function (?string $otp, ?string $challenge) use ($method, $path, $publicKey, $secretKey, $data, $body, $signBody): PromiseInterface {
             $timestamp = time();
             $headers = [
-                'Authorization' => 'Bearer ' . $publicKey,
+                'Authorization' => 'Bearer ' . self::headerValue($publicKey),
                 'X-Timestamp' => (string)$timestamp,
                 'X-Signature' => $this->signRequest($secretKey, $timestamp, $method, $path, $signBody),
                 'Content-Type' => 'application/json',
             ];
             if ($otp !== null) {
-                $headers['X-Sudo-OTP'] = $otp;
-                $headers['X-Sudo-Challenge'] = $challenge ?? '';
+                $headers['X-Sudo-OTP'] = self::headerValue($otp);
+                $headers['X-Sudo-Challenge'] = self::headerValue($challenge ?? '');
             }
             $options = [
                 'headers' => $headers,
@@ -2287,10 +2296,10 @@ class UnsandboxAsync {
         $signature = $this->signRequest($secretKey, $timestamp, $method, $path, $body);
 
         $headers = [
-            'Authorization' => 'Bearer ' . $publicKey,
+            'Authorization' => 'Bearer ' . self::headerValue($publicKey),
             'X-Timestamp' => (string)$timestamp,
             'X-Signature' => $signature,
-            'Content-Type' => $contentType,
+            'Content-Type' => self::headerValue($contentType),
         ];
 
         $options = [
@@ -2407,7 +2416,7 @@ class UnsandboxAsync {
         $timestamp = time();
         $signature = $this->signRequest($secretKey, $timestamp, 'GET', $path);
         $headers = [
-            "Authorization: Bearer {$publicKey}",
+            'Authorization: Bearer ' . self::headerValue($publicKey),
             "X-Timestamp: {$timestamp}",
             "X-Signature: {$signature}",
         ];
@@ -4188,14 +4197,14 @@ HELP;
         $body = '{}';
         $timestamp = time();
         $headers = [
-            'Authorization' => 'Bearer ' . $publicKey,
+            'Authorization' => 'Bearer ' . self::headerValue($publicKey),
             'X-Timestamp' => (string)$timestamp,
             'X-Signature' => $this->signRequest($secretKey, $timestamp, 'POST', $path, $body),
             'Content-Type' => 'application/json',
         ];
         if ($otp !== null) {
-            $headers['X-Sudo-OTP'] = $otp;
-            $headers['X-Sudo-Challenge'] = $challenge ?? '';
+            $headers['X-Sudo-OTP'] = self::headerValue($otp);
+            $headers['X-Sudo-Challenge'] = self::headerValue($challenge ?? '');
         }
         try {
             $response = $this->httpClient->request('POST', $path, [

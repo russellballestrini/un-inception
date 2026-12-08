@@ -2226,6 +2226,33 @@ int count_jobs_in_response(const char *json) {
     return count;
 }
 
+// Pointer to the opening '[' of the list stored under key in a GET list body
+// (e.g. {"services": [ ... ]}, any whitespace around the colon). Prefers the
+// top-level field so a nested key of the same name never shadows it; NULL
+// when the body carries no such array.
+__attribute__((unused))
+static const char* json_list_array(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v) v = json_key_value_ptr(json, key);
+    return (v && *v == '[') ? v : NULL;
+}
+
+// Number of object elements in the JSON array starting at arr ('[').
+__attribute__((unused))
+static int json_array_count_objects(const char *arr) {
+    if (!arr) return 0;
+    const char *cursor = arr;
+    int count = 0;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        if (elem[0] == '{') count++;
+        free(elem);
+    }
+    return count;
+}
+
 // Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
 // days_from_civil), so ISO timestamps convert without timegm().
 static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
@@ -2721,8 +2748,10 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
 
     char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/jobs/%s", job_id);
-    snprintf(url, sizeof(url), "%s%s", API_BASE, path);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id) != 0) {
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     int poll_count = 0;
     int consecutive_errors = 0;
@@ -4156,12 +4185,20 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
 
     char url[1024];
     char path[256];
-    snprintf(path, sizeof(path), "/sessions/%s", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id) != 0) {
+        free(response.data);
+        curl_easy_cleanup(curl);
+        return;
+    }
     if (audit_history) {
         // Request audit - server will copy bash history to /tmp/artifacts before termination
-        snprintf(url, sizeof(url), "%s%s?audit=1", API_BASE, path);
-    } else {
-        snprintf(url, sizeof(url), "%s%s", API_BASE, path);
+        int n = snprintf(url, sizeof(url), "%s%s?audit=1", API_BASE, path);
+        if (n < 0 || (size_t)n >= sizeof(url)) {
+            fprintf(stderr, "Error: request URL too long\n");
+            free(response.data);
+            curl_easy_cleanup(curl);
+            return;
+        }
     }
 
     struct curl_slist *headers = NULL;
@@ -6601,7 +6638,7 @@ static char* build_fork_body(const char *name, const char *ports, int vcpu,
     if (name && *name) jb_append_kv_str(&jb, &first, "name", name);
     if (ports && *ports) jb_append_ports_array(&jb, &first, "ports", ports);
     if (vcpu > 0) jb_append_kv_int(&jb, &first, "vcpu", vcpu);
-    if (network && *network) jb_append_kv_str(&jb, &first, "network", network);
+    if (network && *network) jb_append_kv_str(&jb, &first, "network_mode", network);
     if (start >= 0) jb_append_kv_bool(&jb, &first, "start", start);
     jb_append_char(&jb, '}');
     return jb_finish(&jb);
@@ -6669,7 +6706,12 @@ static int fork_service(const UnsandboxCredentials *creds, const char *service_i
         return 1;
     }
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/fork", service_id);
+    int pn = snprintf(path, sizeof(path), "/services/%s/fork", service_id);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "Error: request URL too long\n");
+        free(body);
+        return 1;
+    }
 
     if (!json_output) fprintf(stderr, "Forking service %s...\n", service_id);
     char *resp = NULL;
@@ -6803,7 +6845,11 @@ static int cron_show(const UnsandboxCredentials *creds, const char *service_id, 
         return 2;
     }
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    int pn = snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "Error: request URL too long\n");
+        return 1;
+    }
     char *resp = NULL;
     long code = api_signed_json(creds, "GET", path, NULL, &resp);
     if (code != 200) {
@@ -6830,7 +6876,11 @@ static int cron_put(const UnsandboxCredentials *creds, const char *service_id,
         return 1;
     }
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    int pn = snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "Error: request URL too long\n");
+        return 1;
+    }
     char *resp = NULL;
     long code = api_signed_json(creds, "PUT", path, body, &resp);
     if (code < 200 || code >= 300) {
@@ -6857,7 +6907,11 @@ static int cron_clear(const UnsandboxCredentials *creds, const char *service_id,
         return 2;
     }
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    int pn = snprintf(path, sizeof(path), "/services/%s/cron", service_id);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        fprintf(stderr, "Error: request URL too long\n");
+        return 1;
+    }
     char *resp = NULL;
     long code = api_signed_json(creds, "DELETE", path, NULL, &resp);
     if (code < 200 || code >= 300) {
@@ -7516,8 +7570,11 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
 
     char path[256];
     char url[1024];
-    snprintf(path, sizeof(path), "/services/%s/execute", service_id);
-    snprintf(url, sizeof(url), "%s%s", API_BASE, path);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id) != 0) {
+        free(response.data);
+        curl_easy_cleanup(curl);
+        return NULL;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -7575,8 +7632,10 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
 
     char job_path[256];
     char job_url[1024];
-    snprintf(job_path, sizeof(job_path), "/jobs/%s", job_id);
-    snprintf(job_url, sizeof(job_url), "%s%s", API_BASE, job_path);
+    if (un_api_url_path(job_url, sizeof(job_url), job_path, sizeof(job_path), "/jobs/%s", job_id) != 0) {
+        free(job_id);
+        return NULL;
+    }
 
     int poll_count = 0;
     int max_polls = (timeout_ms / 1000) + 10;
@@ -11226,7 +11285,12 @@ static char *lib_signed_json(const char *public_key, const char *secret_key,
         return NULL;
     }
     char path[256];
-    snprintf(path, sizeof(path), "/services/%s%s", service_id, suffix);
+    int pn = snprintf(path, sizeof(path), "/services/%s%s", service_id, suffix ? suffix : "");
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        set_last_error("Request path too long");
+        free_credentials(creds);
+        return NULL;
+    }
     char *resp = NULL;
     long code = api_signed_json(creds, method, path, body, &resp);
     free_credentials(creds);
@@ -12249,7 +12313,8 @@ unsandbox_session_list_t *unsandbox_session_list(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "sessions");
+    const char *arr = json_list_array(response.data, "sessions");
+    int count = json_array_count_objects(arr);
     unsandbox_session_list_t *list = calloc(1, sizeof(unsandbox_session_list_t));
     if (!list) {
         set_last_error("Out of memory");
@@ -12258,32 +12323,30 @@ unsandbox_session_list_t *unsandbox_session_list(
     }
 
     if (count > 0) {
-        list->sessions = calloc(count, sizeof(unsandbox_session_t));
+        list->sessions = calloc((size_t)count, sizeof(unsandbox_session_t));
         if (!list->sessions) {
             set_last_error("Out of memory");
             free(list);
             free(response.data);
             return NULL;
         }
-        list->count = count;
 
-        const char *sessions_start = strstr(response.data, "\"sessions\":[");
-        if (sessions_start) {
-            const char *pos = sessions_start + 12;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->sessions[i].id = extract_json_string(pos, "id");
-                list->sessions[i].container_name = extract_json_string(pos, "container_name");
-                list->sessions[i].status = extract_json_string(pos, "status");
-                list->sessions[i].network_mode = extract_json_string(pos, "network_mode");
-                list->sessions[i].vcpu = (int)extract_json_number(pos, "vcpu");
-                list->sessions[i].created_at = extract_json_number(pos, "created_at");
-                list->sessions[i].last_activity = extract_json_number(pos, "last_activity");
-
-                pos = skip_json_object(pos);
+        // Each element is copied out on its own, so every field comes from
+        // this item only and never bleeds in from a later one.
+        const char *cursor = arr;
+        char *elem;
+        while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+            if (elem[0] == '{') {
+                unsandbox_session_t *ss = &list->sessions[list->count++];
+                ss->id = extract_json_string(elem, "id");
+                ss->container_name = extract_json_string(elem, "container_name");
+                ss->status = extract_json_string(elem, "status");
+                ss->network_mode = extract_json_string(elem, "network_mode");
+                ss->vcpu = (int)extract_json_number(elem, "vcpu");
+                ss->created_at = extract_json_number(elem, "created_at");
+                ss->last_activity = extract_json_number(elem, "last_activity");
             }
+            free(elem);
         }
     }
 
@@ -12632,7 +12695,8 @@ unsandbox_service_list_t *unsandbox_service_list(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "services");
+    const char *arr = json_list_array(response.data, "services");
+    int count = json_array_count_objects(arr);
     unsandbox_service_list_t *list = calloc(1, sizeof(unsandbox_service_list_t));
     if (!list) {
         set_last_error("Out of memory");
@@ -12641,37 +12705,35 @@ unsandbox_service_list_t *unsandbox_service_list(
     }
 
     if (count > 0) {
-        list->services = calloc(count, sizeof(unsandbox_service_t));
+        list->services = calloc((size_t)count, sizeof(unsandbox_service_t));
         if (!list->services) {
             set_last_error("Out of memory");
             free(list);
             free(response.data);
             return NULL;
         }
-        list->count = count;
 
-        const char *services_start = strstr(response.data, "\"services\":[");
-        if (services_start) {
-            const char *pos = services_start + 12;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->services[i].id = extract_json_string(pos, "id");
-                list->services[i].name = extract_json_string(pos, "name");
-                list->services[i].status = extract_json_string(pos, "status");
-                list->services[i].container_name = extract_json_string(pos, "container_name");
-                list->services[i].network_mode = extract_json_string(pos, "network_mode");
-                list->services[i].ports = extract_json_string(pos, "ports");
-                list->services[i].domains = extract_json_string(pos, "domains");
-                list->services[i].vcpu = (int)extract_json_number(pos, "vcpu");
-                list->services[i].locked = extract_json_bool(pos, "locked") == 1;
-                list->services[i].unfreeze_on_demand = extract_json_bool(pos, "unfreeze_on_demand") == 1;
-                list->services[i].created_at = extract_json_number(pos, "created_at");
-                list->services[i].last_activity = extract_json_number(pos, "last_activity");
-
-                pos = skip_json_object(pos);
+        // Each element is copied out on its own, so every field comes from
+        // this item only and never bleeds in from a later one.
+        const char *cursor = arr;
+        char *elem;
+        while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+            if (elem[0] == '{') {
+                unsandbox_service_t *sv = &list->services[list->count++];
+                sv->id = extract_json_string(elem, "id");
+                sv->name = extract_json_string(elem, "name");
+                sv->status = extract_json_string(elem, "status");
+                sv->container_name = extract_json_string(elem, "container_name");
+                sv->network_mode = extract_json_string(elem, "network_mode");
+                sv->ports = extract_json_string(elem, "ports");
+                sv->domains = extract_json_string(elem, "domains");
+                sv->vcpu = (int)extract_json_number(elem, "vcpu");
+                sv->locked = extract_json_bool(elem, "locked") == 1;
+                sv->unfreeze_on_demand = extract_json_bool(elem, "unfreeze_on_demand") == 1;
+                sv->created_at = extract_json_number(elem, "created_at");
+                sv->last_activity = extract_json_number(elem, "last_activity");
             }
+            free(elem);
         }
     }
 
@@ -13090,7 +13152,8 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "snapshots");
+    const char *arr = json_list_array(response.data, "snapshots");
+    int count = json_array_count_objects(arr);
     unsandbox_snapshot_list_t *list = calloc(1, sizeof(unsandbox_snapshot_list_t));
     if (!list) {
         set_last_error("Out of memory");
@@ -13099,33 +13162,31 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
     }
 
     if (count > 0) {
-        list->snapshots = calloc(count, sizeof(unsandbox_snapshot_t));
+        list->snapshots = calloc((size_t)count, sizeof(unsandbox_snapshot_t));
         if (!list->snapshots) {
             set_last_error("Out of memory");
             free(list);
             free(response.data);
             return NULL;
         }
-        list->count = count;
 
-        const char *snapshots_start = strstr(response.data, "\"snapshots\":[");
-        if (snapshots_start) {
-            const char *pos = snapshots_start + 13;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->snapshots[i].id = extract_json_string(pos, "id");
-                list->snapshots[i].name = extract_json_string(pos, "name");
-                list->snapshots[i].type = extract_json_string(pos, "type");
-                list->snapshots[i].source_id = extract_json_string(pos, "source_id");
-                list->snapshots[i].hot = extract_json_bool(pos, "hot") == 1;
-                list->snapshots[i].locked = extract_json_bool(pos, "locked") == 1;
-                list->snapshots[i].created_at = extract_json_number(pos, "created_at");
-                list->snapshots[i].size_bytes = extract_json_number(pos, "size_bytes");
-
-                pos = skip_json_object(pos);
+        // Each element is copied out on its own, so every field comes from
+        // this item only and never bleeds in from a later one.
+        const char *cursor = arr;
+        char *elem;
+        while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+            if (elem[0] == '{') {
+                unsandbox_snapshot_t *sn = &list->snapshots[list->count++];
+                sn->id = extract_json_string(elem, "id");
+                sn->name = extract_json_string(elem, "name");
+                sn->type = extract_json_string(elem, "type");
+                sn->source_id = extract_json_string(elem, "source_id");
+                sn->hot = extract_json_bool(elem, "hot") == 1;
+                sn->locked = extract_json_bool(elem, "locked") == 1;
+                sn->created_at = extract_json_number(elem, "created_at");
+                sn->size_bytes = extract_json_number(elem, "size_bytes");
             }
+            free(elem);
         }
     }
 
@@ -13585,7 +13646,8 @@ unsandbox_image_list_t *unsandbox_image_list(
         return NULL;
     }
 
-    int count = count_json_array_objects(response.data, "images");
+    const char *arr = json_list_array(response.data, "images");
+    int count = json_array_count_objects(arr);
     unsandbox_image_list_t *list = calloc(1, sizeof(unsandbox_image_list_t));
     if (!list) {
         set_last_error("Out of memory");
@@ -13594,35 +13656,33 @@ unsandbox_image_list_t *unsandbox_image_list(
     }
 
     if (count > 0) {
-        list->images = calloc(count, sizeof(unsandbox_image_t));
+        list->images = calloc((size_t)count, sizeof(unsandbox_image_t));
         if (!list->images) {
             set_last_error("Out of memory");
             free(list);
             free(response.data);
             return NULL;
         }
-        list->count = count;
 
-        const char *images_start = strstr(response.data, "\"images\":[");
-        if (images_start) {
-            const char *pos = images_start + 10;
-            for (size_t i = 0; i < list->count && pos; i++) {
-                pos = strchr(pos, '{');
-                if (!pos) break;
-
-                list->images[i].id = extract_json_string(pos, "id");
-                list->images[i].name = extract_json_string(pos, "name");
-                list->images[i].description = extract_json_string(pos, "description");
-                list->images[i].visibility = extract_json_string(pos, "visibility");
-                list->images[i].source_type = extract_json_string(pos, "source_type");
-                list->images[i].source_id = extract_json_string(pos, "source_id");
-                list->images[i].owner_api_key = extract_json_string(pos, "owner_api_key");
-                list->images[i].locked = extract_json_bool(pos, "locked") == 1;
-                list->images[i].created_at = extract_json_number(pos, "created_at");
-                list->images[i].size_bytes = extract_json_number(pos, "size_bytes");
-
-                pos = skip_json_object(pos);
+        // Each element is copied out on its own, so every field comes from
+        // this item only and never bleeds in from a later one.
+        const char *cursor = arr;
+        char *elem;
+        while (list->count < (size_t)count && (elem = json_array_next(&cursor)) != NULL) {
+            if (elem[0] == '{') {
+                unsandbox_image_t *im = &list->images[list->count++];
+                im->id = extract_json_string(elem, "id");
+                im->name = extract_json_string(elem, "name");
+                im->description = extract_json_string(elem, "description");
+                im->visibility = extract_json_string(elem, "visibility");
+                im->source_type = extract_json_string(elem, "source_type");
+                im->source_id = extract_json_string(elem, "source_id");
+                im->owner_api_key = extract_json_string(elem, "owner_api_key");
+                im->locked = extract_json_bool(elem, "locked") == 1;
+                im->created_at = extract_json_number(elem, "created_at");
+                im->size_bytes = extract_json_number(elem, "size_bytes");
             }
+            free(elem);
         }
     }
 
@@ -15551,8 +15611,10 @@ int main(int argc, char *argv[]) {
         if (cancel_id) {
             // un jobs --cancel ID — DELETE /jobs/:id
             char path[256], url[1024];
-            snprintf(path, sizeof(path), "/jobs/%s", cancel_id);
-            snprintf(url, sizeof(url), "%s%s", API_BASE, path);
+            if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", cancel_id) != 0) {
+                ret = 1;
+                goto jobs_cleanup;
+            }
 
             CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
             if (!curl) { ret = 1; goto jobs_cleanup; }
@@ -15594,8 +15656,10 @@ int main(int argc, char *argv[]) {
         } else if (get_id) {
             // un jobs --get ID — GET /jobs/:id
             char path[256], url[1024];
-            snprintf(path, sizeof(path), "/jobs/%s", get_id);
-            snprintf(url, sizeof(url), "%s%s", API_BASE, path);
+            if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", get_id) != 0) {
+                ret = 1;
+                goto jobs_cleanup;
+            }
 
             CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
             if (!curl) { ret = 1; goto jobs_cleanup; }

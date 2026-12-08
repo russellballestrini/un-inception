@@ -2684,7 +2684,7 @@ fn service_fork_body(opts: &ServiceForkOptions) -> serde_json::Value {
         body.insert("vcpu".into(), serde_json::json!(vcpu));
     }
     if let Some(network) = opts.network.as_deref().filter(|s| !s.is_empty()) {
-        body.insert("network".into(), serde_json::json!(network));
+        body.insert("network_mode".into(), serde_json::json!(network));
     }
     if let Some(start) = opts.start {
         body.insert("start".into(), serde_json::json!(start));

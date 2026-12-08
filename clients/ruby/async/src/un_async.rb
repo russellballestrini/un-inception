@@ -1561,7 +1561,7 @@ module UnAsync
         body['ports'] = parse_fork_ports(ports)
       end
       body['vcpu'] = vcpu.to_i if vcpu && vcpu.to_i > 0
-      body['network'] = network if network && !network.to_s.empty?
+      body['network_mode'] = network if network && !network.to_s.empty?
       body['start'] = start ? true : false unless start.nil?
       body
     end

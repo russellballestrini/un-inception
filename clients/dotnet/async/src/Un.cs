@@ -153,7 +153,7 @@ async Task CmdExecuteAsync(Args args)
     }
 
     if (args.Artifacts) payload["return_artifacts"] = true;
-    if (args.Network != null) payload["network"] = args.Network;
+    if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
@@ -262,7 +262,7 @@ async Task CmdSessionAsync(Args args)
     }
 
     var payload = new Dictionary<string, object> { ["shell"] = args.SessionShell ?? "bash" };
-    if (args.Network != null) payload["network"] = args.Network;
+    if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
@@ -846,7 +846,7 @@ async Task CmdServiceAsync(Args args)
         if (args.ServiceType != null) payload["service_type"] = args.ServiceType;
         if (args.ServiceBootstrap != null) payload["bootstrap"] = args.ServiceBootstrap;
         else if (args.ServiceBootstrapFile != null) payload["bootstrap"] = File.ReadAllText(args.ServiceBootstrapFile);
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
         if (args.Os != null) payload["os"] = args.Os;
         if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
         if (args.ServiceCreateUnfreezeOnDemand) payload["unfreeze_on_demand"] = true;
@@ -969,7 +969,7 @@ async Task CmdSnapshotAsync(Args args)
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.SessionShell != null) payload["shell"] = args.SessionShell;
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = await ApiRequestAsync($"/snapshots/{ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1035,6 +1035,7 @@ async Task CmdImageAsync(Args args)
         var payload = new Dictionary<string, object> { ["source_id"] = args.ImagePublish };
         if (args.ImageSourceType != null) payload["source_type"] = args.ImageSourceType;
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
+        if (!string.IsNullOrEmpty(args.ImageDescription)) payload["description"] = args.ImageDescription;
 
         var result = await ApiRequestAsync("/images", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1093,7 +1094,7 @@ async Task CmdImageAsync(Args args)
         var payload = new Dictionary<string, object>();
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
         if (args.ServicePorts != null) payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
-        if (args.Network != null) payload["network"] = args.Network;
+        if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1524,6 +1525,7 @@ Args ParseArgs(string[] args)
         // Image options
         else if (arg == "--publish") result.ImagePublish = args[++i];
         else if (arg == "--source-type") result.ImageSourceType = args[++i];
+        else if (arg == "--description") result.ImageDescription = args[++i];
         else if (arg == "--visibility")
         {
             result.ImageVisibility = args[++i];
@@ -1947,6 +1949,7 @@ Image options:
   --unlock ID       Allow deletion
   --publish ID      Publish from service/snapshot
   --source-type TYPE   Source type: service or snapshot
+  --description TEXT   Description for published image (with --publish)
   --visibility ID MODE   Set visibility (private/unlisted/public)
   --spawn ID        Spawn new service from image
   --clone ID        Clone image
@@ -2003,6 +2006,7 @@ class Args
     public bool ImageList;
     public string? ImageInfo, ImageDelete, ImageLock, ImageUnlock;
     public string? ImagePublish, ImageSourceType, ImageVisibility, ImageVisibilityMode;
+    public string? ImageDescription;
     public string? ImageSpawn, ImageClone;
     public string? ImageFilter, ImageGrant, ImageRevoke, ImageAccessKey, ImageTrusted, ImageTransfer;
     // Languages command

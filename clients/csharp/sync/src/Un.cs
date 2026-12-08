@@ -216,7 +216,7 @@ class Un
         }
         if (args.Network != null)
         {
-            payload["network"] = args.Network;
+            payload["network_mode"] = args.Network;
         }
         if (args.Os != null)
         {
@@ -312,7 +312,7 @@ class Un
         };
         if (args.Network != null)
         {
-            payload["network"] = args.Network;
+            payload["network_mode"] = args.Network;
         }
         if (args.Os != null)
         {
@@ -947,7 +947,7 @@ class Un
             if (args.ServiceName != null) payload["name"] = args.ServiceName;
             if (args.SessionShell != null) payload["shell"] = args.SessionShell;
             if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
-            if (args.Network != null) payload["network"] = args.Network;
+            if (args.Network != null) payload["network_mode"] = args.Network;
 
             var result = ApiRequest($"/snapshots/{Un.Seg(args.SnapshotClone)}/clone", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Cloned to {cloneType}: {IdFrom(result)}{RESET}");
@@ -1047,7 +1047,7 @@ class Un
             var payload = new Dictionary<string, object>();
             if (args.ServiceName != null) payload["name"] = args.ServiceName;
             if (args.ServicePorts != null) payload["ports"] = ParsePorts(args.ServicePorts);
-            if (args.Network != null) payload["network"] = args.Network;
+            if (args.Network != null) payload["network_mode"] = args.Network;
 
             var result = ApiRequest($"/images/{Un.Seg(args.ImageSpawn)}/spawn", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service spawned: {IdFrom(result)}{RESET}");
@@ -1281,7 +1281,7 @@ class Un
             }
             if (args.Network != null)
             {
-                payload["network"] = args.Network;
+                payload["network_mode"] = args.Network;
             }
             if (args.Os != null)
             {
@@ -3046,7 +3046,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["shell"] = shell ?? "bash" };
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
             if (os != null) payload["os"] = NormalizeOs(os);
@@ -3150,7 +3150,7 @@ public static class Unsandbox
         }
         if (domains != null) payload["domains"] = domains;
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         try
         {
@@ -3522,7 +3522,7 @@ public static class Unsandbox
             payload["ports"] = portList;
         }
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
-        if (networkMode != null) payload["network"] = networkMode;
+        if (networkMode != null) payload["network_mode"] = networkMode;
         try
         {
             var result = ApiCall($"/images/{Un.Seg(imageId)}/spawn", "POST", payload, pk, sk);
