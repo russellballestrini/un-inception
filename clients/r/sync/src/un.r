@@ -3267,7 +3267,9 @@ cmd_service <- function(args) {
             cat(sprintf("%sError: Bootstrap fetch failed (status %s, exit code %s)%s\n", RED,
                         if (is.null(result$status)) "n/a" else result$status,
                         if (length(exit_code) == 1 && !is.na(exit_code)) exit_code else "n/a", RESET), file = stderr())
-            quit(status = if (length(exit_code) == 1 && !is.na(exit_code) && exit_code != 0) exit_code else 1)
+            # clamp into 1..255: a negative / >255 code must never wrap to 0
+            final_code <- if (length(exit_code) == 1 && !is.na(exit_code) && exit_code >= 1 && exit_code <= 255) as.integer(exit_code) else 1L
+            quit(status = final_code)
         }
 
         if (!is.null(result$stdout) && result$stdout != "") {

@@ -1508,6 +1508,7 @@ contains
         write(*, '(A)') 'Session options:'
         write(*, '(A)') '  -l, --list      List active sessions'
         write(*, '(A)') '  --kill ID       Terminate session'
+        write(*, '(A)') '  --snapshot ID   Snapshot session (--snapshot-name N, --hot = live)'
         write(*, '(A)') ''
         write(*, '(A)') 'Service options:'
         write(*, '(A)') '  -l, --list      List services'
@@ -1518,6 +1519,8 @@ contains
         write(*, '(A)') '  --unfreeze ID   Unfreeze service'
         write(*, '(A)') '  --destroy ID    Destroy service'
         write(*, '(A)') '  --resize ID     Resize service (with -v N)'
+        write(*, '(A)') '  --domains D1,D2 Custom domains (with --name)'
+        write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
         write(*, '(A)') ''
         write(*, '(A)') 'Vault commands:'
         write(*, '(A)') '  service env status <id>   Check vault status'
@@ -1537,6 +1540,7 @@ contains
         write(*, '(A)') '  --name NAME         Name for cloned resource'
         write(*, '(A)') '  --shell SHELL       Shell for cloned session'
         write(*, '(A)') '  --ports PORTS       Ports for cloned service'
+        write(*, '(A)') '  --domains D1,D2     Custom domains for cloned service'
         write(*, '(A)') ''
         write(*, '(A)') 'Image options:'
         write(*, '(A)') '  -l, --list          List all images'
@@ -1723,13 +1727,17 @@ contains
         character(len=256) :: arg
         character(len=1024) :: session_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: public_key, secret_key, input_files
+        character(len=256) :: snap_name
         integer :: i, stat
-        logical :: list_mode, kill_mode
+        logical :: list_mode, kill_mode, snap_mode, hot_mode
 
         list_mode = .false.
         kill_mode = .false.
+        snap_mode = .false.
+        hot_mode = .false.
         session_id = ''
         input_files = ''
+        snap_name = ''
 
         ! Parse session arguments
         do i = 2, arg_count()
@@ -1741,6 +1749,17 @@ contains
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, session_id)
                 end if
+            else if (trim(arg) == '--snapshot') then
+                snap_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                end if
+            else if (trim(arg) == '--snapshot-name') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, snap_name)
+                end if
+            else if (trim(arg) == '--hot') then
+                hot_mode = .true.
             else if (trim(arg) == '-f') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
@@ -1775,6 +1794,12 @@ contains
         call set_env('UN_ID', trim(session_id))
         call set_env('UN_FILES', trim(input_files))
         call set_env('UN_OS', trim(target_os))
+        call set_env('UN_SNAP_NAME', trim(snap_name))
+        if (hot_mode) then
+            call set_env('UN_HOT', 'true')
+        else
+            call set_env('UN_HOT', 'false')
+        end if
 
         if (list_mode) then
             write(full_cmd, '(20A)') &
@@ -1792,6 +1817,19 @@ contains
                 'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/sessions/$UN_ID" ', &
                 ') || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Session terminated: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (snap_mode .and. len_trim(session_id) > 0) then
+            ! Live snapshot: --hot sends "hot": true (no freeze)
+            write(full_cmd, '(20A)') &
+                'BODY=$(jq -cn --arg n "$UN_SNAP_NAME" --argjson h "$UN_HOT" ', &
+                '''{"hot": $h} + (if $n != "" then {name: $n} else {} end)'') || exit 1; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/snapshot:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/snapshot" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; printf "%s\n" "$R" | jq .; ', &
+                'printf "\033[32m%s\033[0m\n" "Snapshot created"'
             call run_cli(full_cmd)
         else
             ! jq builds every JSON string (file names, contents, os)
@@ -1821,10 +1859,15 @@ contains
         character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: input_files, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
+        character(len=2048) :: svc_domains
+        character(len=256) :: snap_name
         integer :: i, stat, resize_vcpu
-        logical :: list_mode
+        logical :: list_mode, hot_mode
 
         list_mode = .false.
+        hot_mode = .false.
+        svc_domains = ''
+        snap_name = ''
         operation = ''
         service_id = ''
         service_type = ''
@@ -1859,6 +1902,24 @@ contains
                     call get_arg(i+1, service_type)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--domains') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, svc_domains)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--snapshot') then
+                operation = 'snapshot'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--snapshot-name') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, snap_name)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--hot') then
+                hot_mode = .true.
             else if (trim(arg) == '-e') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
@@ -1970,6 +2031,13 @@ contains
         call set_env('UN_NAME', trim(service_name))
         call set_env('UN_ARG', trim(service_type))   ! dump file or unfreeze value
         call set_env('UN_OS', trim(target_os))
+        call set_env('UN_DOMAINS', trim(svc_domains))
+        call set_env('UN_SNAP_NAME', trim(snap_name))
+        if (hot_mode) then
+            call set_env('UN_HOT', 'true')
+        else
+            call set_env('UN_HOT', 'false')
+        end if
 
         ! Handle env subcommand
         if (len_trim(env_action) > 0) then
@@ -2053,7 +2121,7 @@ contains
             write(full_cmd, '(20A)') &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services/$UN_ID/logs:" | sh -c "$UNSB_HMAC"); ', &
-                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/logs" ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/logs?all=true" ', &
                 ') || exit 1; printf "%s\n" "$R" | jq -r ".log // .logs // empty"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'sleep' .and. len_trim(service_id) > 0) then
@@ -2071,6 +2139,19 @@ contains
                 'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/unfreeze" ', &
                 ') || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Service unfreezing: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'snapshot' .and. len_trim(service_id) > 0) then
+            ! Live snapshot: --hot sends "hot": true (no freeze)
+            write(full_cmd, '(20A)') &
+                'BODY=$(jq -cn --arg n "$UN_SNAP_NAME" --argjson h "$UN_HOT" ', &
+                '''{"hot": $h} + (if $n != "" then {name: $n} else {} end)'') || exit 1; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/services/$UN_ID/snapshot:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/snapshot" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; printf "%s\n" "$R" | jq .; ', &
+                'printf "\033[32m%s\033[0m\n" "Snapshot created"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'destroy' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(50A)') &
@@ -2175,8 +2256,10 @@ contains
             call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
             write(full_cmd, '(60A)') &
-                'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" ''{name: $n} + ', &
-                '(if $os != "" then {os: $os} else {} end)'') || exit 1; ', &
+                'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ''{name: $n} + ', &
+                '(if $os != "" then {os: $os} else {} end) + ', &
+                '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
+                '| map(select(. != "")))} else {} end)'') || exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services" ', &
@@ -2207,7 +2290,7 @@ contains
                 'else echo "$RESP" | jq .; fi'
             call run_cli(full_cmd)
         else
-            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
+            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --snapshot, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
         end if
     end subroutine handle_service
@@ -2216,11 +2299,12 @@ contains
         character(len=8192) :: full_cmd
         character(len=256) :: arg, operation, clone_type, name, ports, shell
         character(len=1024) :: snapshot_id   ! wide enough to catch > 256-char IDs
-        character(len=1024) :: public_key, secret_key
+        character(len=1024) :: public_key, secret_key, domains
         integer :: i, stat
         logical :: list_mode
 
         snapshot_id = ''
+        domains = ''
         operation = ''
         clone_type = ''
         name = ''
@@ -2275,6 +2359,10 @@ contains
                 if (i < arg_count()) then
                     call get_arg(i + 1, ports)
                 end if
+            else if (trim(arg) == '--domains') then
+                if (i < arg_count()) then
+                    call get_arg(i + 1, domains)
+                end if
             else if (trim(arg) == '--shell') then
                 if (i < arg_count()) then
                     call get_arg(i + 1, shell)
@@ -2296,6 +2384,7 @@ contains
         call set_env('UN_NAME', trim(name))
         call set_env('UN_PORTS', trim(ports))
         call set_env('UN_SHELL', trim(shell))
+        call set_env('UN_DOMAINS', trim(domains))
 
         if (list_mode) then
             ! List snapshots
@@ -2397,9 +2486,11 @@ contains
             ! jq builds our body; optional fields are left out when empty
             write(full_cmd, '(30A)') &
                 'TS=$(date +%s); ', &
-                'BODY=$(jq -cn --arg t "$UN_TYPE" --arg n "$UN_NAME" --arg p "$UN_PORTS" ', &
+                'BODY=$(jq -cn --arg t "$UN_TYPE" --arg n "$UN_NAME" --arg p "$UN_PORTS" --arg d "$UN_DOMAINS" ', &
                 '--arg sh "$UN_SHELL" ''{type: $t} + (if $n != "" then {name: $n} else {} end) + ', &
                 '(if $p != "" then {ports: ($p | split(",") | map(tonumber))} else {} end) + ', &
+                '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
+                '| map(select(. != "")))} else {} end) + ', &
                 '(if $sh != "" then {shell: $sh} else {} end)'') || exit 1; ', &
                 'SIG=$(printf %s "$TS:POST:/snapshots/$UN_ID/clone:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
@@ -2418,6 +2509,7 @@ contains
         character(len=8192) :: full_cmd
         character(len=256) :: arg, operation, source_type, name, ports, visibility_mode
         character(len=1024) :: image_id   ! wide enough to catch > 256-char IDs
+        character(len=1024) :: domains
         character(len=2048) :: description
         character(len=256) :: image_filter, access_key
         character(len=1024) :: public_key, secret_key
@@ -2430,6 +2522,7 @@ contains
         source_type = ''
         name = ''
         ports = ''
+        domains = ''
         visibility_mode = ''
         image_filter = ''
         access_key = ''
@@ -2523,6 +2616,10 @@ contains
                 if (i < arg_count()) then
                     call get_arg(i+1, ports)
                 end if
+            else if (trim(arg) == '--domains') then
+                if (i < arg_count()) then
+                    call get_arg(i+1, domains)
+                end if
             end if
         end do
 
@@ -2533,6 +2630,7 @@ contains
         call set_env('UN_SRC_TYPE', trim(source_type))
         call set_env('UN_NAME', trim(name))
         call set_env('UN_PORTS', trim(ports))
+        call set_env('UN_DOMAINS', trim(domains))
         call set_env('UN_VIS', trim(visibility_mode))
         call set_env('UN_IMG_FILTER', trim(image_filter))
         call set_env('UN_IMG_ACT', trim(operation))
@@ -2648,9 +2746,11 @@ contains
             call run_cli(full_cmd)
         else if (trim(operation) == 'spawn' .and. len_trim(image_id) > 0) then
             write(full_cmd, '(25A)') &
-                'BODY=$(jq -cn --arg n "$UN_NAME" --arg p "$UN_PORTS" ', &
+                'BODY=$(jq -cn --arg n "$UN_NAME" --arg p "$UN_PORTS" --arg d "$UN_DOMAINS" ', &
                 '''(if $n != "" then {name: $n} else {} end) + ', &
-                '(if $p != "" then {ports: ($p | split(",") | map(tonumber))} else {} end)'') ', &
+                '(if $p != "" then {ports: ($p | split(",") | map(tonumber))} else {} end) + ', &
+                '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
+                '| map(select(. != "")))} else {} end)'') ', &
                 '|| exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/images/$UN_ID/spawn:$BODY" | sh -c "$UNSB_HMAC"); ', &

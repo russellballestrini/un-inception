@@ -152,7 +152,7 @@ type exec_result = {
 (** Job status *)
 type job_status = {
   job_id: string;
-  status: string;  (** "pending", "running", "completed", "failed", "timeout", "cancelled" *)
+  status: string;  (** "pending", "running", "queued", "completed", "failed", "timeout", "cancelled" *)
   result: exec_result option;
 }
 
@@ -410,6 +410,12 @@ let cli_os : string option ref = ref None
 
 (** --domains a.com,b.com for `service` create -> "custom_domains":[...] *)
 let cli_service_domains : string option ref = ref None
+
+(** `session|service --snapshot ID [--snapshot-name N] [--hot]`: live
+    snapshot creation; --hot sends "hot": true (no freeze while snapshotting) *)
+let cli_snapshot_id : string option ref = ref None
+let cli_snapshot_name : string option ref = ref None
+let cli_snapshot_hot : bool ref = ref false
 
 (** Validate a target OS: "linux" or "freebsd", case-insensitive.
     Returns the lowercase value, or Error with a message naming the value. *)
@@ -1090,9 +1096,9 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
   let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
   let job_id = extract_json_value response "job_id" in
   let pending = match extract_json_value response "status" with
-    | Some ("pending" | "running") -> true | _ -> false in
+    | Some ("pending" | "running" | "queued") -> true | _ -> false in
 
-  (* HTTP 202: a job_id without stdout (or a pending/running status) means our
+  (* HTTP 202: a job_id without stdout (or a pending/running/queued status) means our
      job is still running - poll it to a terminal state rather than return a
      fake empty success *)
   match job_id with
@@ -1162,9 +1168,9 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
   let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
   let job_id = extract_json_value response "job_id" in
   let pending = match extract_json_value response "status" with
-    | Some ("pending" | "running") -> true | _ -> false in
+    | Some ("pending" | "running" | "queued") -> true | _ -> false in
 
-  (* HTTP 202: a job_id without stdout (or a pending/running status) means our
+  (* HTTP 202: a job_id without stdout (or a pending/running/queued status) means our
      job is still running - poll it to a terminal state rather than return a
      fake empty success *)
   match job_id with
@@ -2351,7 +2357,10 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   in
   let artifact_failures = if artifacts then save_artifacts response out_dir else 0 in
   flush stdout;
-  if exit_code <> 0 then exit exit_code;
+  if exit_code <> 0 then begin
+    let final_code = if exit_code > 0 && exit_code < 256 then exit_code else 1 in
+    exit final_code
+  end;
   exit (if artifact_failures > 0 then 1 else 0)
 
 (* Drop CR, LF and every other control byte (< 0x20, 0x7f) so a header value
@@ -3460,6 +3469,20 @@ let strip_os_arg args =
   in
   aux args
 
+(* Live snapshot of a session or service; --hot -> "hot": true *)
+let cli_snapshot_create kind id =
+  let name = !cli_snapshot_name in
+  let hot = !cli_snapshot_hot in
+  let snap_id =
+    if kind = "session" then snapshot_session ?name ~hot id
+    else snapshot_service ?name ~hot id
+  in
+  match snap_id with
+  | Some sid -> Printf.printf "%sSnapshot created: %s%s\n" green sid reset
+  | None ->
+    Printf.fprintf stderr "%sError: snapshot response had no id%s\n" red reset;
+    exit 1
+
 let main () =
   Random.self_init ();
   let raw_args = Array.to_list Sys.argv in
@@ -3508,7 +3531,13 @@ let main () =
   | "session" :: rest ->
     let input_files = parse_input_files [] rest in
     let rec parse_session action shell network vcpu = function
-      | [] -> session_command action shell network vcpu input_files
+      | [] ->
+        (match !cli_snapshot_id with
+         | Some id -> cli_snapshot_create "session" id
+         | None -> session_command action shell network vcpu input_files)
+      | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_session action shell network vcpu rest
+      | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_session action shell network vcpu rest
+      | "--hot" :: rest -> cli_snapshot_hot := true; parse_session action shell network vcpu rest
       | "--list" :: rest -> parse_session "list" shell network vcpu rest
       | "--kill" :: id :: rest -> parse_session "kill" (Some id) network vcpu rest
       | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu rest
@@ -3533,7 +3562,13 @@ let main () =
     in
     let envs = parse_envs [] rest in
     let rec parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file = function
-      | [] -> service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file
+      | [] ->
+        (match !cli_snapshot_id with
+         | Some id -> cli_snapshot_create "service" id
+         | None -> service_command action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand input_files envs env_file)
+      | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--hot" :: rest -> cli_snapshot_hot := true; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "env" :: env_action :: target :: rest when not (String.length target > 0 && target.[0] = '-') ->
         parse_service "env_cmd" (Some env_action) (Some target) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "env" :: env_action :: rest ->

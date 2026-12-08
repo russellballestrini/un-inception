@@ -1059,6 +1059,8 @@ function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, e
     endpoint = "/services/" path_id(id) "/logs"
     if (lines != "") {
         endpoint = endpoint "?lines=" lines
+    } else {
+        endpoint = endpoint "?all=true"
     }
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -1133,23 +1135,27 @@ function service_exec_result(response    , job_id, endpoint, timestamp, signatur
 }
 
 # Print an execute / job result's stdout and stderr and return its exit code:
-# exit_code when present, else 1 for a failed / timeout / cancelled job or a
-# response with neither stdout nor exit_code (nothing was verified), else 0.
-function print_exec_output(response    , out, err, code, status) {
+# a non-zero exit_code clamped into 1..255 (POSIX wraps 256 to 0), else 1 for
+# a failed / timeout / cancelled job (even when exit_code is 0) or a response
+# with neither stdout nor exit_code (nothing was verified), else 0.
+function print_exec_output(response    , out, err, code, status, c) {
     out = json_str_field(response, "stdout")
     err = json_str_field(response, "stderr")
     code = json_num_field(response, "exit_code")
     status = json_str_field(response, "status")
     if (out != "") printf "%s", out
     if (err != "") printf "%s", err > "/dev/stderr"
-    if (code != "") return code + 0
+    c = (code != "") ? code + 0 : 0
+    if (c != 0) return (c >= 1 && c <= 255) ? c : 1
     if (status == "failed" || status == "timeout" || status == "cancelled") {
         print RED "Error: job " status RESET > "/dev/stderr"
         return 1
     }
     if (response !~ /"stdout"[ \t\r\n]*:/) {
-        print RED "Error: unexpected response: " response RESET > "/dev/stderr"
-        return 1
+        if (code == "") {
+            print RED "Error: unexpected response: " response RESET > "/dev/stderr"
+            return 1
+        }
     }
     return 0
 }

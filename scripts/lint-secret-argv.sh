@@ -898,5 +898,190 @@ if [ -n "$w37_exit_hits" ]; then
     fail=1
 fi
 
+# Wave 38-1: all 51 primary SDKs must fetch full service logs (GET .../logs?all=true).
+w38_all_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    if ! grep -q 'all=true' "$f"; then
+        w38_all_hits="$w38_all_hits$f
+"
+    fi
+done
+if [ -n "$w38_all_hits" ]; then
+    echo "FAIL: SDK(s) missing service logs all=true (full log fetch)"
+    printf '%s' "$w38_all_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 38-2: all 51 primary SDKs must send custom_domains (--domains) on service create.
+w38_dom_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    if ! grep -q 'custom_domains' "$f"; then
+        w38_dom_hits="$w38_dom_hits$f
+"
+    fi
+done
+if [ -n "$w38_dom_hits" ]; then
+    echo "FAIL: SDK(s) missing custom_domains (--domains) on service create"
+    printf '%s' "$w38_dom_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 38-3: all 51 primary SDKs must support unfreeze_on_demand (--auto-unfreeze)
+# and live snapshots (--hot -> "hot": true).
+w38_uod_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    grep -Eq '(unfreeze_on_demand|auto-unfreeze)' "$f" || miss="unfreeze_on_demand"
+    grep -Eq -- '(--hot|"hot"|'\''hot'\'')' "$f" || miss="${miss:+$miss, }--hot live snapshot"
+    if [ -n "$miss" ]; then
+        w38_uod_hits="$w38_uod_hits$f: $miss
+"
+    fi
+done
+if [ -n "$w38_uod_hits" ]; then
+    echo "FAIL: SDK(s) missing unfreeze_on_demand and/or --hot live snapshot support"
+    printf '%s' "$w38_uod_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 38-4: bounded library job-polling loops (brace-scoped) in C/C++/D/Zig/C#/.NET.
+# A while (1) / while (true) poll loop must carry a deadline or max-poll guard.
+w38_poll_hits=""
+for spec in \
+    'clients/c/src/un.c:poll_job_status' \
+    'clients/cpp/sync/src/un.cpp:wait_for_job' \
+    'clients/d/sync/src/un.d:waitForJob' \
+    'clients/zig/sync/src/un.zig:waitForJob' \
+    'clients/csharp/sync/src/Un.cs:WaitJob' \
+    'clients/dotnet/sync/src/Un.cs:WaitJob' \
+    'clients/dotnet/async/src/Un.cs:WaitJobAsync'; do
+    f="${spec%%:*}"
+    fn="${spec#*:}"
+    [ -f "$f" ] || continue
+    res=$(awk -v fn="$fn" '
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*|\/\*|#)/) continue
+                if (L[i] !~ "(^|[^A-Za-z0-9_])" fn "[[:space:]]*\\(") continue
+                if (L[i] ~ /;[[:space:]]*$/) continue
+                if (L[i] !~ /\{[[:space:]]*$/ && (i == NR || L[i + 1] !~ /^[[:space:]]*\{/)) continue
+                found = 1
+                depth = 0; started = 0; has_bound = 0; loop_line = 0
+                for (j = i; j <= NR; j++) {
+                    t = L[j]
+                    gsub(/"([^"\\]|\\.)*"/, "", t)
+                    gsub(/\047([^\047\\]|\\.)\047/, "", t)
+                    sub(/\/\/.*/, "", t)
+                    if (L[j] ~ /while[[:space:]]*\([[:space:]]*(1|true)[[:space:]]*\)/ && !loop_line) loop_line = j
+                    if (L[j] ~ /([Dd]eadline|[Mm]ax_?[Pp]oll|MAX_POLL|MAX_WAIT|max_wait|Stopwatch|clock_gettime|monotonic|steady_clock|MonoTime|milliTimestamp|nanoTimestamp|DateTime\.UtcNow|poll_?count[[:space:]]*>=|pollCount[[:space:]]*>=|polls[[:space:]]*>=|elapsed)/) has_bound = 1
+                    o = gsub(/\{/, "{", t); c = gsub(/\}/, "}", t)
+                    depth += o - c
+                    if (o > 0) started = 1
+                    if (started && depth <= 0) break
+                }
+                if (loop_line && !has_bound) print FILENAME ":" loop_line ":" L[loop_line]
+                break
+            }
+            if (!found) print FILENAME ": " fn " definition not found"
+        }' "$f")
+    [ -n "$res" ] && w38_poll_hits="$w38_poll_hits$res
+"
+done
+if [ -n "$w38_poll_hits" ]; then
+    echo "FAIL: unbounded library job-polling loop (missing deadline/max-poll guard)"
+    printf '%s' "$w38_poll_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 38-5: POST /execute answers 2xx (202 + job_id for async runs) and jobs
+# start "queued": the C SDK must not reject non-200 after /execute, and no core
+# SDK may poll only on pending/running (missing queued) for a job status.
+w38_exec_hits=$(awk '
+    /^[[:space:]]*(\/\/|\*|\/\*)/ { next }
+    /"\/execute"/ { last = NR }
+    /if[[:space:]]*\([[:space:]]*http_code[[:space:]]*!=[[:space:]]*200[[:space:]]*\)/ {
+        if (last && NR - last <= 50) print FILENAME ":" NR ":" $0
+    }' clients/c/src/un.c 2>/dev/null || true)
+w38_queued_hits=""
+for f in \
+    clients/c/src/un.c \
+    clients/go/sync/src/un.go \
+    clients/go/sync/src/client.go \
+    clients/go/async/src/un_async.go \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/javascript/sync/src/un.js \
+    clients/javascript/async/src/un_async.js \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/ruby/sync/src/un.rb \
+    clients/ruby/async/src/un_async.rb \
+    clients/rust/sync/src/lib.rs \
+    clients/rust/async/src/lib.rs \
+    clients/swift/sync/src/un.swift \
+    clients/typescript/sync/src/un.ts \
+    clients/ocaml/sync/src/un.ml \
+    clients/clojure/sync/src/un.clj; do
+    [ -f "$f" ] || continue
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|#|;|\*|\/\*|--|\(\*|"""|\x27\x27\x27)/) continue
+                pair = L[i] " " (i < NR ? L[i + 1] : "")
+                if (!((L[i] ~ /["\x27]pending["\x27]/ && pair ~ /["\x27]running["\x27]/) || L[i] ~ /%w\[pending[[:space:]]+running/)) continue
+                if (pair ~ /queued/ || pair ~ /completed/) continue
+                print FILENAME ":" i ":" L[i]
+            }
+        }' "$f")
+    [ -n "$res" ] && w38_queued_hits="$w38_queued_hits$res
+"
+done
+if [ -n "$w38_exec_hits" ]; then
+    echo "FAIL: C SDK rejects non-200 POST /execute (202 + job_id is a valid async answer)"
+    echo "$w38_exec_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+if [ -n "$w38_queued_hits" ]; then
+    echo "FAIL: job polling checks pending/running but not queued"
+    printf '%s' "$w38_queued_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 38-6: remaining unclamped POSIX exit codes (256 wraps to 0) and the
+# Elixir/Erlang validate_keys contract (valid_through + {:ok,...}/expired, not
+# status == "valid" / expires_at).
+w38_exit_hits=$(grep -nHE \
+    'exit\(cast\(int\) code\)|exit\(code != 0 \? cast\(int\) code : 1\)|exit_code != 0 -> System\.halt\(exit_code\)|^[[:space:]]*exit (exitCode|svcExitCode)[[:space:]]*$|System\.exit\(result\.exit_code \?: 0\)|exitProcess\(svcExitCode\)|then exit exit_code;|exit_code != 0\) exit_code else 1\)|return code \+ 0' \
+    clients/d/sync/src/un.d \
+    clients/elixir/sync/src/un.ex \
+    clients/fsharp/sync/src/un.fs \
+    clients/groovy/sync/src/un.groovy \
+    clients/kotlin/sync/src/un.kt \
+    clients/ocaml/sync/src/un.ml \
+    clients/r/sync/src/un.r \
+    clients/awk/sync/src/un.awk 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w38_exit_hits" ]; then
+    echo "FAIL: unclamped remote exit code (256 wraps to 0 on POSIX); clamp to 1..255"
+    echo "$w38_exit_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+w38_vk_hits=$(grep -nHE \
+    'extract_json_(int|number)\([Rr]esponse,[[:space:]]*"expires_at"\)|extract_json_(value|field)\([Rr]esponse,[[:space:]]*"status"\)[[:space:]]*==[[:space:]]*"valid"' \
+    clients/elixir/sync/src/un.ex \
+    clients/erlang/sync/src/un.erl 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w38_vk_hits" ]; then
+    echo "FAIL: validate_keys must follow CLI_SPEC (valid_through / expired), not status == \"valid\" / expires_at"
+    echo "$w38_vk_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

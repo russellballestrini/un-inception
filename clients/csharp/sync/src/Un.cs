@@ -3103,15 +3103,36 @@ public static class Unsandbox
             // backoff until our job reaches a terminal status.
             int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
             int pollCount = 0;
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var maxWait = TimeSpan.FromSeconds(600);
             Dictionary<string, object> result;
             while (true)
             {
+                if (stopwatch.Elapsed >= maxWait)
+                    throw new TimeoutException($"Timed out waiting for job {jobId} after 600 seconds");
                 System.Threading.Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
                 pollCount++;
                 result = ApiCall($"/jobs/{Un.Seg(jobId)}", "GET", null, pk, sk);
                 string status = GetString(result, "status");
                 if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
                     break;
+            }
+            // GET /jobs/:id nests program output under "result": lift its keys
+            // to the top level when the top level carries no stdout.
+            if (!result.ContainsKey("stdout"))
+            {
+                object nestedObj;
+                var nested = result.TryGetValue("result", out nestedObj) ? nestedObj as Dictionary<string, object> : null;
+                if (nested != null)
+                {
+                    var flat = new Dictionary<string, object>(result);
+                    foreach (var kv in nested)
+                    {
+                        if (kv.Key == "status" && flat.ContainsKey("status")) continue;
+                        flat[kv.Key] = kv.Value;
+                    }
+                    result = flat;
+                }
             }
             return new ExecuteResult
             {
@@ -3122,6 +3143,7 @@ public static class Unsandbox
                 Success = GetString(result, "status") == "completed"
             };
         }
+        catch (TimeoutException ex) { _lastError = ex.Message; throw; }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
 

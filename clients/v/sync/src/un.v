@@ -266,6 +266,20 @@ fn json_ports(ports string) string {
 	return out.join(',')
 }
 
+// Comma-separated custom domains ("a.com, b.com") as JSON string array
+// elements ("a.com","b.com"), each escaped; empty tokens are skipped.
+fn json_domains(domains string) string {
+	mut out := []string{}
+	for raw in domains.split(',') {
+		d := raw.trim_space()
+		if d == '' {
+			continue
+		}
+		out << '"${escape_json(d)}"'
+	}
+	return out.join(',')
+}
+
 // Base64-encode a file in-process (no shell, no base64 subprocess).
 fn base64_encode_file(filename string) string {
 	data := os.read_bytes(filename) or {
@@ -1502,7 +1516,7 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 	println(exec_curl_body(cmd, json))
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string) {
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
 	require_path_ids([info, logs, tail, sleep, wake, destroy, resize, execute, dump_bootstrap,
@@ -1667,6 +1681,9 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		}
 		if network != '' {
 			json += ',"network_mode":"${escape_json(network)}"'
+		}
+		if domains != '' {
+			json += ',"custom_domains":[${json_domains(domains)}]'
 		}
 		if vcpu > 0 {
 			json += ',"vcpu":${vcpu}'
@@ -3179,10 +3196,15 @@ fn main() {
 		mut unfreeze_on_demand := false
 		mut set_unfreeze_on_demand_id := ''
 		mut set_unfreeze_on_demand_enabled := ''
+		mut domains := ''
 
 		mut i := 2
 		for i < args.len {
 			match args[i] {
+				'--domains' {
+					i++
+					domains = args[i]
+				}
 				'env' {
 					// service env <action> <service_id>
 					if i + 2 < args.len {
@@ -3311,7 +3333,7 @@ fn main() {
 		}
 
 		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, network,
-			vcpu, target_os, input_files, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key)
+			vcpu, target_os, input_files, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
 		return
 	}
 

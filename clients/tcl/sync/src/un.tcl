@@ -948,7 +948,7 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""}} {
+    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""}} {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
@@ -958,6 +958,16 @@ namespace eval Un {
         if {$bootstrap ne ""} {
             set body [string trimright $body "\}"]
             append body ",\"bootstrap\":[::json::write string $bootstrap]\}"
+        }
+        # --domains a.com,b.com -> "custom_domains": ["a.com","b.com"]
+        set domain_items {}
+        foreach d [split $domains ","] {
+            set d [string trim $d]
+            if {$d ne ""} { lappend domain_items [::json::write string $d] }
+        }
+        if {[llength $domain_items] > 0} {
+            set body [string trimright $body "\}"]
+            append body ",\"custom_domains\":\[[join $domain_items ,]\]\}"
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -1004,6 +1014,8 @@ namespace eval Un {
         set endpoint "/services/[path_id $service_id]/logs"
         if {$lines ne ""} {
             append endpoint "?lines=$lines"
+        } else {
+            append endpoint "?all=true"
         }
         return [api_request_json $endpoint "GET" "" $public_key $secret_key]
     }
@@ -1715,11 +1727,16 @@ Requires a partner API key with log access enabled."
         variable GREEN; variable RESET
         set action ""
         set target ""
+        set snap_name ""
+        set hot false
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
+                --snapshot { set action "snapshot"; incr i; set target [lindex $args $i] }
+                --snapshot-name { incr i; set snap_name [lindex $args $i] }
+                --hot { set hot true }
                 --info { set action "info"; incr i; set target [lindex $args $i] }
                 --kill { set action "kill"; incr i; set target [lindex $args $i] }
                 --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
@@ -1749,8 +1766,13 @@ Requires a partner API key with log access enabled."
                 session_unfreeze $target
                 puts "${GREEN}Session unfreezing: $target${RESET}"
             }
+            snapshot {
+                set result [snapshot_session $target $snap_name $hot]
+                puts "${GREEN}Snapshot created${RESET}"
+                puts $result
+            }
             default {
-                puts stderr "Usage: un.tcl session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID"
+                puts stderr "Usage: un.tcl session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
                 exit 1
             }
         }
@@ -1762,11 +1784,17 @@ Requires a partner API key with log access enabled."
         set target ""
         set name ""
         set ports ""
+        set domains ""
+        set snap_name ""
+        set hot false
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
+                --snapshot { set action "snapshot"; incr i; set target [lindex $args $i] }
+                --snapshot-name { incr i; set snap_name [lindex $args $i] }
+                --hot { set hot true }
                 --info { set action "info"; incr i; set target [lindex $args $i] }
                 --destroy { set action "destroy"; incr i; set target [lindex $args $i] }
                 --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
@@ -1776,6 +1804,7 @@ Requires a partner API key with log access enabled."
                 --logs { set action "logs"; incr i; set target [lindex $args $i] }
                 --name { incr i; set name [lindex $args $i] }
                 --ports { incr i; set ports [lindex $args $i] }
+                --domains { incr i; set domains [lindex $args $i] }
             }
         }
 
@@ -1817,13 +1846,18 @@ Requires a partner API key with log access enabled."
                     puts [dict get $result logs]
                 }
             }
+            snapshot {
+                set result [snapshot_service $target $snap_name $hot]
+                puts "${GREEN}Snapshot created${RESET}"
+                puts $result
+            }
             default {
                 if {$name ne ""} {
-                    set result [service_create $name $ports ""]
+                    set result [service_create $name $ports "" "" "" "" $domains]
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--name NAME"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\]"
                     exit 1
                 }
             }
@@ -2119,20 +2153,23 @@ Requires a partner API key with log access enabled."
     }
 
     # Exit code for an execute / job result: exit_code clamped into 1..255
-    # when non-zero; 1 for a failed / timeout / cancelled job or a response
-    # with neither stdout nor exit_code (nothing verified); else 0.
+    # when non-zero; 1 for a failed / timeout / cancelled job (even with
+    # exit_code 0) or a response with neither stdout nor exit_code (nothing
+    # verified); else 0.
     proc exec_exit_code {result} {
         if {[dict exists $result exit_code]} {
             set ec [dict get $result exit_code]
             if {![string is integer -strict $ec]} { return 1 }
-            if {$ec == 0} { return 0 }
-            if {$ec < 1 || $ec > 255} { return 1 }
-            return $ec
+            if {$ec != 0} {
+                if {$ec < 1 || $ec > 255} { return 1 }
+                return $ec
+            }
+            # exit_code 0 falls through: a failed / timeout / cancelled job is never success
         }
         if {[dict exists $result status] && [dict get $result status] in {failed timeout cancelled}} {
             return 1
         }
-        if {![dict exists $result stdout]} { return 1 }
+        if {![dict exists $result stdout] && ![dict exists $result exit_code]} { return 1 }
         return 0
     }
 

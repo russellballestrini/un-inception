@@ -154,6 +154,7 @@ type Args = {
     mutable ServiceType: string option
     mutable ServiceBootstrap: string option
     mutable ServiceBootstrapFile: string option
+    mutable ServiceDomains: string option
     mutable ServiceInfo: string option
     mutable ServiceLogs: string option
     mutable ServiceTail: string option
@@ -1165,7 +1166,11 @@ let cmdExecute (args: Args) =
         match firstOf result ["status"] with
         | Some st when exitCode = 0 && (st = "failed" || st = "timeout" || st = "cancelled") -> 1
         | _ -> exitCode
-    exit exitCode
+    if exitCode <> 0 then
+        // clamp into 1..255: a negative / >255 code must never wrap to 0
+        let finalExit = if exitCode >= 1 && exitCode <= 255 then exitCode else 1
+        exit finalExit
+    exit 0
 
 let cmdSession (args: Args) =
     let (publicKey, secretKey) = getApiKeys args.ApiKey args.AccountIndex
@@ -2180,8 +2185,15 @@ let cmdService (args: Args) =
                 | true, v -> int v
                 | _ -> 0
             | _ -> 0
+        // failed / timeout / cancelled is never a success, whatever exit_code says
+        let svcExitCode =
+            match firstOf result ["status"] with
+            | Some st when svcExitCode = 0 && (st = "failed" || st = "timeout" || st = "cancelled") -> 1
+            | _ -> svcExitCode
         if svcExitCode <> 0 then
-            exit svcExitCode
+            // clamp into 1..255: a negative / >255 code must never wrap to 0
+            let finalExit = if svcExitCode >= 1 && svcExitCode <= 255 then svcExitCode else 1
+            exit finalExit
     elif args.ServiceDumpBootstrap.IsSome then
         eprintfn "Fetching bootstrap script from %s..." args.ServiceDumpBootstrap.Value
         let payload = [("command", box "cat /tmp/bootstrap.sh")]
@@ -2209,7 +2221,16 @@ let cmdService (args: Args) =
         let mutable payload = [("name", box args.ServiceName.Value)]
         if args.ServicePorts.IsSome then
             let ports = args.ServicePorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
-            payload <- payload @ [("ports", box ports)]
+            payload <- payload @ [("ports", box (ResizeArray<obj>(ports)))]
+        if args.ServiceDomains.IsSome then
+            // --domains a.com,b.com -> "custom_domains": ["a.com", "b.com"]
+            let domains =
+                args.ServiceDomains.Value.Split(',')
+                |> Array.map (fun d -> d.Trim())
+                |> Array.filter (fun d -> d <> "")
+                |> Array.map box
+            if domains.Length > 0 then
+                payload <- payload @ [("custom_domains", box (ResizeArray<obj>(domains)))]
         if args.ServiceType.IsSome then
             payload <- payload @ [("service_type", box args.ServiceType.Value)]
         if args.ServiceBootstrap.IsSome then
@@ -2299,6 +2320,7 @@ let parseArgs (argv: string[]) =
         ServiceType = None
         ServiceBootstrap = None
         ServiceBootstrapFile = None
+        ServiceDomains = None
         ServiceInfo = None
         ServiceLogs = None
         ServiceTail = None
@@ -2462,6 +2484,7 @@ let parseArgs (argv: string[]) =
             | _ -> args.ServicePorts <- Some argv.[i]
         | "--bootstrap" -> i <- i + 1; args.ServiceBootstrap <- Some argv.[i]
         | "--bootstrap-file" -> i <- i + 1; args.ServiceBootstrapFile <- Some argv.[i]
+        | "--domains" -> i <- i + 1; args.ServiceDomains <- Some argv.[i]
         | "--logs" -> i <- i + 1; args.ServiceLogs <- Some argv.[i]
         | "--tail" -> i <- i + 1; args.ServiceTail <- Some argv.[i]
         | "--freeze" -> i <- i + 1; args.ServiceSleep <- Some argv.[i]

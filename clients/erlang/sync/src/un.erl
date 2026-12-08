@@ -308,8 +308,9 @@ service_create(Name, Opts) ->
     BootstrapJson = case Bootstrap of undefined -> ""; B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
     NetworkJson = case Network of undefined -> ""; N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
+    DomainsJson = domains_json(maps:get(domains, Opts, undefined)),
     OsJson = os_json(maps:get(os, Opts, undefined)),
-    Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
+    Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ VcpuJson ++ DomainsJson ++ OsJson ++ "}",
     Response = api_post("/services", Json, Opts),
     json_id_field(Response, "service_id").
 
@@ -991,17 +992,20 @@ write_private_atomic(Path, Data, Mode) ->
 validate_keys() -> validate_keys(#{}).
 validate_keys(Opts) ->
     %% Rejected keys answer 401/403: report valid => false, never raise.
-    Raw = signed_curl(get_api_keys_from_opts(Opts), "POST", "/keys/validate", "{}",
+    %% POST /keys/validate takes an empty body; an active key answers
+    %% "valid": true and/or "status": "active", with "valid_through" (ms).
+    Raw = signed_curl(get_api_keys_from_opts(Opts), "POST", "/keys/validate", "",
                       #{check_status => false, curl_args => " -w '\\n%{http_code}'"}),
     {Response, StatusCode} = split_status(Raw),
     check_clock_drift_error(Response),
+    ValidFlag = re:run(Response, "\"valid\"\\s*:\\s*true", [{capture, none}]) =:= match,
     #{
         valid => StatusCode >= 200 andalso StatusCode < 300
-                 andalso extract_json_field(Response, "status") == "valid",
+                 andalso (ValidFlag orelse extract_json_field(Response, "status") == "active"),
         tier => extract_json_field(Response, "tier"),
         rate_limit_per_minute => extract_json_number(Response, "rate_per_minute"),
         concurrency_limit => extract_json_number(Response, "concurrency"),
-        expires_at => extract_json_number(Response, "expires_at")
+        expires_at => extract_json_number(Response, "valid_through")
     }.
 
 %% ============================================================================
@@ -1755,7 +1759,8 @@ service_command(Args) ->
                 T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
             end,
             InputFilesJson = build_input_files_json(InputFiles),
-            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ TypeJson ++ InputFilesJson ++ cli_os_json() ++ "}",
+            DomainsJson = domains_json(get_service_domains(Args)),
+            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ TypeJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
             TmpFile = write_temp_file(Json),
             Response = curl_post(ApiKey, "/services", TmpFile),
             file:delete(TmpFile),
@@ -3555,6 +3560,20 @@ get_service_bootstrap([_ | Rest]) -> get_service_bootstrap(Rest).
 get_service_bootstrap_file([]) -> undefined;
 get_service_bootstrap_file(["--bootstrap-file", BootstrapFile | _]) -> BootstrapFile;
 get_service_bootstrap_file([_ | Rest]) -> get_service_bootstrap_file(Rest).
+
+get_service_domains([]) -> undefined;
+get_service_domains(["--domains", Domains | _]) -> Domains;
+get_service_domains([_ | Rest]) -> get_service_domains(Rest).
+
+%% --domains a.com,b.com -> ,"custom_domains":["a.com","b.com"]
+domains_json(undefined) -> "";
+domains_json(Domains) when is_binary(Domains) -> domains_json(binary_to_list(Domains));
+domains_json(Domains) ->
+    Tokens = [string:trim(T) || T <- string:split(Domains, ",", all)],
+    case [T || T <- Tokens, T =/= ""] of
+        [] -> "";
+        Ds -> ",\"custom_domains\":[" ++ string:join(["\"" ++ escape_json(D) ++ "\"" || D <- Ds], ",") ++ "]"
+    end.
 
 get_service_type([]) -> undefined;
 get_service_type(["--type", Type | _]) -> Type;

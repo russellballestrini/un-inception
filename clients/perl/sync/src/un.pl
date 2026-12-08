@@ -745,7 +745,7 @@ sub service_logs {
     my ($service_id, %opts) = @_;
     _seg($service_id) or return undef;
     my $endpoint = "/services/$service_id/logs";
-    $endpoint .= "?lines=$opts{lines}" if $opts{lines};
+    $endpoint .= $opts{lines} ? "?lines=$opts{lines}" : "?all=true";
     return api_request('GET', $endpoint, undef, %opts);
 }
 

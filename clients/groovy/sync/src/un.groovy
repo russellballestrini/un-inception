@@ -2556,7 +2556,9 @@ def cmdExecute(args) {
         }
     }
 
-    if (args.artifacts) {
+    // -o/--output/--output-dir imply -a
+    def wantArtifacts = args.artifacts || args.outputDir != null
+    if (wantArtifacts) {
         options.returnArtifact = true
     }
 
@@ -2569,7 +2571,7 @@ def cmdExecute(args) {
         System.err.print("${RED}${result.stderr}${RESET}")
     }
 
-    if (args.artifacts && result.artifacts) {
+    if (wantArtifacts && result.artifacts) {
         def outDir = args.outputDir ?: '.'
         new File(outDir).mkdirs()
         result.artifacts.each { artifact ->
@@ -2591,7 +2593,21 @@ def cmdExecute(args) {
         }
     }
 
-    System.exit(result.exit_code ?: 0)
+    int exitCode = 0
+    def ec = result.exit_code
+    if (ec instanceof Number) {
+        exitCode = ((Number) ec).intValue()
+    } else if (ec != null) {
+        try { exitCode = (ec.toString() as BigDecimal).intValue() } catch (Exception ignored) { exitCode = 1 }
+    }
+    def jobStatus = result.status?.toString() ?: ''
+    if (exitCode == 0 && jobStatus in ['failed', 'timeout', 'cancelled']) {
+        def err = result.error ? ": ${result.error}" : ''
+        System.err.println("${RED}Error: execute job ${jobStatus}${err}${RESET}")
+        exitCode = 1
+    }
+    int finalCode = exitCode == 0 ? 0 : ((exitCode >= 1 && exitCode <= 255) ? exitCode : 1)
+    System.exit(finalCode)
 }
 
 def cmdSession(args) {
@@ -3467,6 +3483,7 @@ def parseArgs(argv) {
                 args.artifacts = true
                 break
             case '-o':
+            case '--output':
             case '--output-dir':
                 args.outputDir = argv[++i]
                 break
@@ -3674,7 +3691,7 @@ Execute options:
   -e KEY=VALUE        Set environment variable
   -f FILE             Add input file
   -a                  Return artifacts
-  -o DIR              Output directory for artifacts
+  -o, --output DIR    Output directory for artifacts (implies -a)
   -n MODE             Network mode (zerotrust/semitrusted)
   -v N                vCPU count (1-8)
   --os OS             Target OS: linux (default) or freebsd (execute, session, service)

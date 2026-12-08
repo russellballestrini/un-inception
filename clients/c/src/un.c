@@ -2643,18 +2643,43 @@ char* get_basename_no_ext(const char *path) {
 // whatever the program did, so scripts and CI could not see failures.
 int parse_and_print_response(const char *json_response, int save_artifacts, const char *artifact_dir, const char *source_file) {
     int rc = 0;
-    long long code = extract_json_number(json_response, "exit_code");
-    if (code > 0) rc = code < 256 ? (int)code : 1;
-
-    // Print stdout in blue
-    char *out = extract_json_string(json_response, "stdout");
-    if (out && strlen(out) > 0) {
-        printf("\033[34m%s\033[0m", out);
-        free(out);
+    // GET /jobs/:id nests the program's output under "result"; fall back to
+    // it when the top level carries no stdout/stderr/exit_code.
+    const char *src = json_response;
+    char *nested = NULL;
+    {
+        size_t tn = 0;
+        if (!json_top_value(json_response, "stdout", &tn) &&
+            !json_top_value(json_response, "stderr", &tn) &&
+            !json_top_value(json_response, "exit_code", &tn)) {
+            nested = json_top_raw(json_response, "result");
+            if (nested && nested[0] == '{') src = nested;
+        }
     }
 
+    long long code = 0;
+    if (json_number_field(src, "exit_code", &code) && code != 0) {
+        rc = (code > 0 && code < 256) ? (int)code : 1;
+    }
+    if (rc == 0) {
+        char *st = json_top_text(json_response, "status");
+        if (!st && src != json_response) st = json_top_text(src, "status");
+        if (st && (strcmp(st, "failed") == 0 || strcmp(st, "timeout") == 0 ||
+                   strcmp(st, "cancelled") == 0)) {
+            rc = 1;
+        }
+        free(st);
+    }
+
+    // Print stdout in blue
+    char *out = extract_json_string(src, "stdout");
+    if (out && strlen(out) > 0) {
+        printf("\033[34m%s\033[0m", out);
+    }
+    free(out);
+
     // Print stderr in red
-    char *err = extract_json_string(json_response, "stderr");
+    char *err = extract_json_string(src, "stderr");
     if (err && strlen(err) > 0) {
         fprintf(stderr, "\033[31m%s\033[0m", err);
         free(err);
@@ -2845,6 +2870,7 @@ int parse_and_print_response(const char *json_response, int save_artifacts, cons
             }
         }
     }
+    free(nested);
     return rc;
 }
 
@@ -2905,8 +2931,21 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
     int saw_server_errors = 0;
     long custom_backoff_ms = -1;
     char *final_response = NULL;
+    struct timespec poll_start;
+    clock_gettime(CLOCK_MONOTONIC, &poll_start);
+    const time_t poll_deadline_sec = 600;
+    const int poll_max_count = 300;
 
     while (1) {
+        // Bounded wait: a stuck job must not hang un forever
+        struct timespec poll_now;
+        clock_gettime(CLOCK_MONOTONIC, &poll_now);
+        if (poll_now.tv_sec - poll_start.tv_sec >= poll_deadline_sec || poll_count >= poll_max_count) {
+            fprintf(stderr, "Error: timed out waiting for job %s after %ld seconds (%d polls)\n",
+                    job_id, (long)(poll_now.tv_sec - poll_start.tv_sec), poll_count);
+            fprintf(stderr, "Job ID: %s — check later with: un jobs --get %s\n", job_id, job_id);
+            break;
+        }
         // Sleep before polling — honor Retry-After when provided, else backoff schedule
         if (custom_backoff_ms >= 0) {
             usleep((useconds_t)custom_backoff_ms * 1000);
@@ -11925,10 +11964,26 @@ unsandbox_result_t *parse_execute_response(const char *json) {
         return NULL;
     }
 
-    result->stdout_str = json_top_text(json, "stdout");
-    result->stderr_str = json_top_text(json, "stderr");
+    // GET /jobs/:id nests the program's output under "result"; read it there
+    // when the top level carries no stdout/stderr/exit_code.
+    const char *src = json;
+    char *nested = NULL;
+    {
+        size_t tn = 0;
+        if (!json_top_value(json, "stdout", &tn) &&
+            !json_top_value(json, "stderr", &tn) &&
+            !json_top_value(json, "exit_code", &tn)) {
+            nested = json_top_raw(json, "result");
+            if (nested && nested[0] == '{') src = nested;
+        }
+    }
+
+    result->stdout_str = json_top_text(src, "stdout");
+    result->stderr_str = json_top_text(src, "stderr");
     result->error_message = json_top_text(json, "error");
+    if (!result->error_message && src != json) result->error_message = json_top_text(src, "error");
     result->language = json_top_text(json, "language");
+    if (!result->language && src != json) result->language = json_top_text(src, "language");
 
     int success_flag = json_top_bool(json, "success");
     // A job body with a failed terminal status but no exit_code is a failure.
@@ -11937,7 +11992,7 @@ unsandbox_result_t *parse_execute_response(const char *json) {
                                    strcmp(status, "timeout") == 0 || strcmp(status, "cancelled") == 0);
     free(status);
     double code = 0.0;
-    if (json_top_double(json, "exit_code", &code)) {
+    if (json_top_double(src, "exit_code", &code)) {
         result->exit_code = (code > INT_MAX || code < INT_MIN) ? -1 : (int)code;
     } else if (success_flag == 0 || result->error_message || failed_status) {
         result->exit_code = -1;
@@ -11946,17 +12001,24 @@ unsandbox_result_t *parse_execute_response(const char *json) {
     }
 
     double t = 0.0;
-    if (json_top_double(json, "execution_time_ms", &t) && t >= 0) {
+    if (json_top_double(src, "execution_time_ms", &t) && t >= 0) {
+        result->execution_time = t / 1000.0;
+    } else if (json_top_double(src, "execution_time", &t) && t >= 0) {
+        result->execution_time = t;
+    } else if (json_top_double(json, "execution_time_ms", &t) && t >= 0) {
         result->execution_time = t / 1000.0;
     } else if (json_top_double(json, "execution_time", &t) && t >= 0) {
         result->execution_time = t;
     } else {
         result->execution_time = 0.0;
     }
+    free(nested);
 
     /* Non-zero exit_code or top-level error always means execution failed,
-       even when the API envelope carries "success": true (HTTP/request ok). */
-    result->success = (result->exit_code == 0 && !result->error_message && success_flag != 0);
+       even when the API envelope carries "success": true (HTTP/request ok).
+       A failed/timeout/cancelled job status is never success. */
+    result->success = (result->exit_code == 0 && !result->error_message && success_flag != 0 &&
+                       !failed_status);
 
     return result;
 }
@@ -12037,21 +12099,30 @@ unsandbox_result_t *unsandbox_execute(
         return NULL;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         set_last_error("HTTP %ld: %s", http_code, response.data ? response.data : "Unknown error");
         free(response.data);
         free_credentials(creds);
         return NULL;
     }
 
-    // Check if we need to poll for job completion
+    // Check if we need to poll for job completion (202 Accepted, a
+    // non-terminal status, or a stdout-less body carrying a job_id)
     char *job_id = extract_json_string(response.data, "job_id");
     char *status = extract_json_string(response.data, "status");
 
     unsandbox_result_t *result = NULL;
-    if (job_id && status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0)) {
+    size_t stdout_len = 0;
+    int has_stdout = json_top_value(response.data, "stdout", &stdout_len) != NULL;
+    int status_terminal = status && (strcmp(status, "completed") == 0 || strcmp(status, "failed") == 0 ||
+                                     strcmp(status, "timeout") == 0 || strcmp(status, "cancelled") == 0);
+    if (job_id && (http_code == 202 ||
+                   (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0 ||
+                               strcmp(status, "queued") == 0)) ||
+                   (!has_stdout && !status_terminal))) {
         // Need to poll
         char *final_response = poll_job_status(creds, job_id);
+        if (!final_response) set_last_error("Job %s did not complete (poll failed or timed out)", job_id);
         result = parse_execute_response(final_response);
         free(final_response);
     } else {
@@ -12934,7 +13005,7 @@ unsandbox_result_t *unsandbox_session_execute(
     unsandbox_result_t *result = NULL;
     char *job_id = extract_json_string(response.data, "job_id");
     char *status = extract_json_string(response.data, "status");
-    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0)))) {
+    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0 || strcmp(status, "queued") == 0)))) {
         char *final_response = poll_job_status(creds, job_id);
         if (final_response) {
             result = parse_execute_response(final_response);
@@ -13246,7 +13317,7 @@ unsandbox_result_t *unsandbox_service_execute(
     unsandbox_result_t *result = NULL;
     char *job_id = extract_json_string(response.data, "job_id");
     char *status = extract_json_string(response.data, "status");
-    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0)))) {
+    if (job_id && (http_code == 202 || (status && (strcmp(status, "pending") == 0 || strcmp(status, "running") == 0 || strcmp(status, "queued") == 0)))) {
         char *final_response = poll_job_status(creds, job_id);
         if (final_response) {
             result = parse_execute_response(final_response);
@@ -16899,7 +16970,7 @@ jobs_cleanup:
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error_ex(http_code, response.data, exec_retry_after);
         curl_easy_cleanup(curl);
         curl_slist_free_all(headers);
@@ -16920,10 +16991,20 @@ jobs_cleanup:
         status = extract_json_string(response.data, "status");
     }
 
-    // If we got a job_id and status isn't terminal, we need to poll
-    if (job_id && status) {
-        int need_poll = (strcmp(status, "pending") == 0 ||
-                        strcmp(status, "running") == 0);
+    // If we got a job_id and the job isn't finished yet, we need to poll:
+    // 202 Accepted, a non-terminal status, or a body with no stdout.
+    if (job_id) {
+        size_t stdout_len = 0;
+        int has_stdout = response.data && json_top_value(response.data, "stdout", &stdout_len) != NULL;
+        int status_terminal = status && (strcmp(status, "completed") == 0 ||
+                                         strcmp(status, "failed") == 0 ||
+                                         strcmp(status, "timeout") == 0 ||
+                                         strcmp(status, "cancelled") == 0);
+        int need_poll = (http_code == 202 ||
+                         (status && (strcmp(status, "pending") == 0 ||
+                                     strcmp(status, "running") == 0 ||
+                                     strcmp(status, "queued") == 0)) ||
+                         (!has_stdout && !status_terminal));
 
         if (need_poll) {
             fprintf(stderr, "job %s\n", job_id);

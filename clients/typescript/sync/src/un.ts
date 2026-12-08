@@ -1080,7 +1080,7 @@ async function cmdExecute(args: Args): Promise<void> {
   let result = await apiRequest("/execute", "POST", payload, keys);
   // POST /execute may return 202 {"job_id", "status": "pending"|"running"}; poll until terminal
   if (result && typeof result === 'object' && result.stdout === undefined && result.job_id !== undefined &&
-      (result.status === undefined || result.status === 'pending' || result.status === 'running')) {
+      (result.status === undefined || result.status === 'pending' || result.status === 'running' || result.status === 'queued')) {
     result = await waitServiceExecuteJob(result.job_id, keys);
   }
 

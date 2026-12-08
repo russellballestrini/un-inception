@@ -635,12 +635,20 @@ fun cmdService(args: Args) {
                 System.err.print("$RED$stderr$RESET")
             }
         }
-        val svcExitCode = when (val ec = result["exit_code"]) {
+        var svcExitCode = when (val ec = result["exit_code"]) {
             is Number -> ec.toInt()
             is String -> ec.toDoubleOrNull()?.toInt() ?: 0
             else -> 0
         }
-        if (svcExitCode != 0) exitProcess(svcExitCode)
+        val svcStatus = result["status"]?.toString() ?: ""
+        if (svcExitCode == 0 && svcStatus in setOf("failed", "timeout", "cancelled")) {
+            System.err.println("${RED}Error: service execute job $svcStatus${RESET}")
+            svcExitCode = 1
+        }
+        if (svcExitCode != 0) {
+            val finalExit = if (svcExitCode in 1..255) svcExitCode else 1
+            exitProcess(finalExit)
+        }
         return
     }
 
@@ -2188,14 +2196,24 @@ fun execute(language: String, code: String, publicKey: String? = null, secretKey
     }
     val payload = mutableMapOf<String, Any>("language" to language, "code" to code)
     if (targetOs != null) payload["os"] = targetOs
-    return apiRequest("/execute", "POST", payload, pk, sk)
+    // POST /execute may answer 202 with only a job_id: poll GET /jobs/:id
+    // (bounded to 600s) and lift any nested "result" to the top level.
+    return awaitServiceExecJob(apiRequest("/execute", "POST", payload, pk, sk), pk, sk)
 }
 
 /**
  * Execute code asynchronously, returns job ID.
  */
 fun executeAsync(language: String, code: String, publicKey: String? = null, secretKey: String? = null, os: String? = null): String? {
-    val result = execute(language, code, publicKey, secretKey, os)
+    val targetOs = normalizeOs(os)
+    val (pk, sk) = if (publicKey != null && secretKey != null) {
+        Pair(publicKey, secretKey)
+    } else {
+        getApiKeys(null)
+    }
+    val payload = mutableMapOf<String, Any>("language" to language, "code" to code)
+    if (targetOs != null) payload["os"] = targetOs
+    val result = apiRequest("/execute/async", "POST", payload, pk, sk)
     return result["job_id"]?.toString()
 }
 

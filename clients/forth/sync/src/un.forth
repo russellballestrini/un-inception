@@ -576,6 +576,8 @@ variable pa-i
     s\" jq -r '.stdout // .result.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
     s\" jq -r '.stderr // .result.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
     s\" EC=$(jq -r '(.exit_code // .result.exit_code) as $c | if ($c | type) == \"number\" then $c elif .error then 1 else 0 end' \"$RESP_FILE\" 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
+    \ A failed / timeout / cancelled job is never a success, even with exit_code 0
+    s\" if [ \"$EC\" = 0 ]; then case $(jq -r '.status // .result.status // empty' \"$RESP_FILE\" 2>/dev/null) in failed|timeout|cancelled) echo 'Error: job did not complete' >&2; EC=1 ;; esac; fi" r@ write-line throw
     s\" AF=0" r@ write-line throw
     s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then" r@ write-line throw
     s\"   N=$(jq -r '(.artifacts // .result.artifacts // []) | length' \"$RESP_FILE\" 2>/dev/null); case $N in ''|*[!0-9]*) N=0 ;; esac" r@ write-line throw
@@ -600,7 +602,7 @@ variable pa-i
     s\"   done" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" rm -f \"$RESP_FILE\"" r@ write-line throw
-    s\" if [ \"$EC\" != 0 ]; then exit $((EC > 255 ? 255 : EC)); fi" r@ write-line throw
+    s\" if [ \"$EC\" != 0 ]; then exit $((EC >= 1 && EC <= 255 ? EC : 1)); fi" r@ write-line throw
     s\" if [ \"$AF\" -gt 0 ]; then exit 1; fi" r@ write-line throw
     s\" exit 0" r@ write-line throw
     r> close-file throw
@@ -611,7 +613,7 @@ variable pa-i
 
 \ Session list
 : session-list ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -630,7 +632,7 @@ variable pa-i
 
 \ Session kill
 : session-kill ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SESSION_ID=" r@ write-file throw
@@ -652,7 +654,7 @@ variable pa-i
 
 \ Service list
 : service-list ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -671,7 +673,7 @@ variable pa-i
 
 \ Service info
 : service-info ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -692,7 +694,7 @@ variable pa-i
 
 \ Service logs
 : service-logs ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -706,14 +708,14 @@ variable pa-i
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/services/$SERVICE_ID/logs:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/logs\" --un-auth | jq -r '.log // .logs // empty'" r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/services/$SERVICE_ID/logs?all=true\" --un-auth | jq -r '.log // .logs // empty'" r@ write-line throw
     r> close-file throw
     script-run
 ;
 
 \ Service sleep
 : service-sleep ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -735,7 +737,7 @@ variable pa-i
 
 \ Service wake
 : service-wake ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -757,7 +759,7 @@ variable pa-i
 
 \ Service destroy
 : service-destroy ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -801,7 +803,7 @@ variable pa-i
 
 \ Service resize
 : service-resize ( service-id-addr service-id-len vcpu-addr vcpu-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -833,7 +835,7 @@ variable pa-i
 
 \ Service env status
 : service-env-status ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -854,7 +856,7 @@ variable pa-i
 
 \ Service env set (with -e and --env-file support via shell script)
 : service-env-set ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -892,7 +894,7 @@ variable pa-i
 
 \ Service env export
 : service-env-export ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -913,7 +915,7 @@ variable pa-i
 
 \ Service env delete
 : service-env-delete ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -935,7 +937,7 @@ variable pa-i
 
 \ Service dump bootstrap
 : service-dump-bootstrap ( service-id-addr service-id-len file-addr file-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SERVICE_ID=" r@ write-file throw
@@ -970,7 +972,8 @@ variable pa-i
     s\"   done" r@ write-line throw
     s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // .result.exit_code // 0' 2>/dev/null)" r@ write-line throw
+    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // .result.exit_code // 0' 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
+    s\" if [ \"$EC\" = 0 ]; then case $(printf '%s\\n' \"$RESP\" | jq -r '.status // .result.status // empty' 2>/dev/null) in failed|timeout|cancelled) EC=1 ;; esac; fi" r@ write-line throw
     s\" if [ \"$EC\" != 0 ]; then echo \"Error: Failed to fetch bootstrap (exit $EC)\" >&2; exit 1; fi" r@ write-line throw
     s\" STDOUT=$(echo \"$RESP\" | jq -r '.stdout // .result.stdout // empty')" r@ write-line throw
     s\" if [ -n \"$STDOUT\" ]; then" r@ write-line throw
@@ -996,6 +999,71 @@ variable pa-i
     script-run
 ;
 
+\ Service auto-unfreeze: PATCH /services/ID {"unfreeze_on_demand": true|false}
+\ (--auto-unfreeze ID / --no-auto-unfreeze ID); flag is our literal true/false
+: service-set-uod ( id-addr id-len flag-addr flag-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" UOD=" r@ write-file throw
+    r@ write-file throw
+    s\" \n" r@ write-file throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY=$(jq -cn --argjson u \"$UOD\" '{unfreeze_on_demand: $u}') || exit 1" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:PATCH:/services/$SERVICE_ID:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X PATCH \"$UN_API/services/$SERVICE_ID\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null || exit $?" r@ write-line throw
+    s\" printf '\\033[32mService unfreeze_on_demand set to %s: %s\\033[0m\\n' \"$UOD\" \"$SERVICE_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
+\ (--hot sends "hot": true for a live snapshot without freezing). kind is
+\ our literal sessions / services; options reach bash only as $1 $2 ...
+: snapshot-create ( kind-addr kind-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" KIND=" r@ write-file throw
+    r@ write-file throw
+    s\" \n" r@ write-file throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" SNAP_ID=''; SNAP_NAME=''; HOT=false" r@ write-line throw
+    2 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --snapshot) shift; SNAP_ID=${1-} ;;" r@ write-line throw
+    s\"     --snapshot-name) shift; SNAP_NAME=${1-} ;;" r@ write-line throw
+    s\"     --hot) HOT=true ;;" r@ write-line throw
+    s\"   esac" r@ write-line throw
+    s\"   shift" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" unsb_pid \"$SNAP_ID\" \"${KIND%s}\"" r@ write-line throw
+    s\" BODY=$(jq -cn --arg n \"$SNAP_NAME\" --argjson h \"$HOT\" '{\"hot\": $h} + (if $n != \"\" then {name: $n} else {} end)') || exit 1" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/$KIND/$SNAP_ID/snapshot:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/$KIND/$SNAP_ID/snapshot\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $?" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq . || exit 1" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq -e '.snapshot_id // .id' >/dev/null || exit 1" r@ write-line throw
+    s\" printf '\\033[32mSnapshot created\\033[0m\\n'" r@ write-line throw
+    r> close-file throw
+    script-run
+;
+
 \ Service create (requires --name, optional --ports, --domains, --type, --bootstrap, -f, -e, --env-file)
 : service-create ( -- )
     get-api-key
@@ -1007,7 +1075,7 @@ variable pa-i
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''" r@ write-line throw
+    s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''; UOD=''" r@ write-line throw
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
     r@ write-network-init
     2 r@ write-set-args
@@ -1017,6 +1085,7 @@ variable pa-i
     r@ write-network-case
     s\"     --ports) shift; PORTS=${1-} ;;" r@ write-line throw
     s\"     --domains) shift; DOMAINS=${1-} ;;" r@ write-line throw
+    s\"     --unfreeze-on-demand|--auto-unfreeze) UOD=true ;;" r@ write-line throw
     s\"     --type) shift; TYPE=${1-} ;;" r@ write-line throw
     s\"     --bootstrap) shift; BOOTSTRAP=${1-} ;;" r@ write-line throw
     s\"     --bootstrap-file) shift; BOOTSTRAP_FILE=${1-} ;;" r@ write-line throw
@@ -1047,6 +1116,7 @@ variable pa-i
     s\" [ -n \"$PORTS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
     s\" [ -n \"$DOMAINS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg d \"$DOMAINS\" '. + {custom_domains: ($d | split(\",\"))}')" r@ write-line throw
     s\" [ -n \"$TYPE\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg t \"$TYPE\" '. + {service_type: $t}')" r@ write-line throw
+    s\" [ -n \"$UOD\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq '. + {unfreeze_on_demand: true}')" r@ write-line throw
     s\" [ -n \"$BOOTSTRAP\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg b \"$BOOTSTRAP\" '. + {bootstrap: $b}')" r@ write-line throw
     s\" if [ -n \"$BOOTSTRAP_FILE\" ]; then" r@ write-line throw
     s\"   [ ! -f \"$BOOTSTRAP_FILE\" ] && printf '\\033[31mError: Bootstrap file not found: %s\\033[0m\\n' \"$BOOTSTRAP_FILE\" >&2 && exit 1" r@ write-line throw
@@ -1242,7 +1312,7 @@ variable rot-len
 
 \ Session create with input_files support
 : session-create ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -1308,6 +1378,16 @@ variable rot-len
             1 (bye)
         then
         3 sarg session-kill
+        last-rc @ (bye)
+    then
+
+    2dup s\" --snapshot" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --snapshot requires session ID" type cr
+            1 (bye)
+        then
+        s\" sessions" snapshot-create
         last-rc @ (bye)
     then
 
@@ -1422,6 +1502,36 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" --snapshot" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --snapshot requires service ID" type cr
+            1 (bye)
+        then
+        s\" services" snapshot-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" --auto-unfreeze" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --auto-unfreeze requires service ID" type cr
+            1 (bye)
+        then
+        3 sarg s\" true" service-set-uod
+        last-rc @ (bye)
+    then
+
+    2dup s\" --no-auto-unfreeze" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --no-auto-unfreeze requires service ID" type cr
+            1 (bye)
+        then
+        3 sarg s\" false" service-set-uod
+        last-rc @ (bye)
+    then
+
     2dup s\" --resize" compare 0= if
         2drop
         argc @ 4 < if
@@ -1531,13 +1641,13 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 
 \ Languages list with caching
 : languages-list ( json-flag -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" CACHE_TTL=3600" r@ write-line throw
@@ -1609,7 +1719,7 @@ variable rot-len
 \ Image list with filter: "" (all), owned, shared or public.
 \ GET /images or /images/{filter}; any other filter is refused.
 : image-list-filter ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" FILTER=" r@ write-file throw
@@ -1636,7 +1746,7 @@ variable rot-len
 
 \ Image info
 : image-info ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1657,7 +1767,7 @@ variable rot-len
 
 \ Image delete
 : image-delete ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1701,7 +1811,7 @@ variable rot-len
 
 \ Image lock
 : image-lock ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1723,7 +1833,7 @@ variable rot-len
 
 \ Image unlock
 : image-unlock ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1767,7 +1877,7 @@ variable rot-len
 
 \ Image visibility
 : image-visibility ( image-id-addr image-id-len mode-addr mode-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1793,7 +1903,7 @@ variable rot-len
 
 \ Image spawn
 : image-spawn ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1827,7 +1937,7 @@ variable rot-len
 
 \ Image clone
 : image-clone ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1859,7 +1969,7 @@ variable rot-len
 
 \ Image publish
 : image-publish ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -1893,7 +2003,7 @@ variable rot-len
 
 \ Image grant access
 : image-grant-access ( image-id-addr image-id-len key-addr key-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1919,7 +2029,7 @@ variable rot-len
 
 \ Image revoke access
 : image-revoke-access ( image-id-addr image-id-len key-addr key-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1945,7 +2055,7 @@ variable rot-len
 
 \ Image list trusted
 : image-list-trusted ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1967,7 +2077,7 @@ variable rot-len
 \ Image transfer: POST /images/{id}/transfer {"to_api_key": KEY}. Our body
 \ reaches curl on stdin and our auth via --un-auth, never on argv.
 : image-transfer ( image-id-addr image-id-len key-addr key-len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" IMAGE_ID=" r@ write-file throw
@@ -1993,7 +2103,7 @@ variable rot-len
 
 \ Snapshot list
 : snapshot-list ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
@@ -2010,7 +2120,7 @@ variable rot-len
 
 \ Snapshot info
 : snapshot-info ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw
@@ -2031,7 +2141,7 @@ variable rot-len
 
 \ Snapshot restore
 : snapshot-restore ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw
@@ -2053,7 +2163,7 @@ variable rot-len
 
 \ Snapshot delete
 : snapshot-delete ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw
@@ -2097,7 +2207,7 @@ variable rot-len
 
 \ Snapshot lock
 : snapshot-lock ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw
@@ -2119,7 +2229,7 @@ variable rot-len
 
 \ Snapshot unlock
 : snapshot-unlock ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw
@@ -2163,7 +2273,7 @@ variable rot-len
 
 \ Snapshot clone
 : snapshot-clone ( addr len -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
     s\" SNAPSHOT_ID=" r@ write-file throw

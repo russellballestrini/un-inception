@@ -670,7 +670,7 @@ service_logs(ServiceId) :-
     get_secret_key(SecretKey),
     set_path_id(ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" --un-auth | jq -r ".log // .logs // empty"',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs?all=true" --un-auth | jq -r ".log // .logs // empty"',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -795,6 +795,7 @@ service_body_cmd(Cmd) :-
     ' + (if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end)',
     ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
     ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
+    ' + (if (env.UN_DOMAINS // "") != "" then {custom_domains: (env.UN_DOMAINS | split(",") | map(gsub(" "; "")) | map(select(. != "")))} else {} end)',
     ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\') || exit 1;',
     ' if [ -n "$UN_BOOTSTRAP_FILE" ]; then BODY=$(printf %s "$BODY" | jq -c --rawfile b "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $b}\') || exit 1; fi;'
     ], Cmd).
@@ -1212,6 +1213,9 @@ handle_session(['-l'|_]) :- !, session_list.
 handle_session(['--kill', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
 handle_session(['--destroy', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
 handle_session(Args) :-
+    append(_, ['--snapshot', SessionId|_], Args), !,
+    or_halt(snapshot_create(sessions, SessionId, Args)).
+handle_session(Args) :-
     parse_session_args(Args, '', [], Shell, InputFiles),
     session_create(Shell, InputFiles).
 
@@ -1241,6 +1245,9 @@ handle_service(['env', Action, ServiceId|Rest]) :-
     !,
     parse_env_args(Rest, '', '', Envs, EnvFile),
     handle_env_action(Action, ServiceId, Envs, EnvFile).
+handle_service(Args) :-
+    append(_, ['--snapshot', ServiceId|_], Args), !,
+    or_halt(snapshot_create(services, ServiceId, Args)).
 handle_service(Args) :-
     parse_service_args(Args, '', '', '', '', '', [], '', '', Action, InputFiles),
     execute_service_action(Action, InputFiles).
@@ -1327,6 +1334,10 @@ parse_service_args(['--name', Name|Rest], _, Ports, Bootstrap, BootstrapFile, Se
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, create, InputFilesOut).
 parse_service_args(['--ports', PortsList|Rest], Name, _, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, PortsList, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
+% --domains a.com,b.com -> "custom_domains": ["a.com","b.com"] (read by service_body_cmd via UN_DOMAINS)
+parse_service_args(['--domains', Domains|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    setenv('UN_DOMAINS', Domains),
+    parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--bootstrap', BootstrapVal|Rest], Name, Ports, _, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, BootstrapVal, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--bootstrap-file', BootstrapFileVal|Rest], Name, Ports, Bootstrap, _, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
@@ -1353,6 +1364,21 @@ parse_service_args([_|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType,
 
 % Execute service action (not used, but kept for structure)
 execute_service_action(_, _).
+
+% Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot].
+% --hot takes a live snapshot without freezing ("hot": true). Kind is
+% sessions or services; every value reaches bash through UN_* env vars.
+snapshot_create(Kind, Id, Opts) :-
+    get_secret_key(SecretKey),
+    set_path_id(Id),
+    (   memberchk('--hot', Opts) -> Hot = 'true' ; Hot = 'false' ),
+    (   append(_, ['--snapshot-name', SnapName|_], Opts) -> true ; SnapName = '' ),
+    un_env(['UN_KIND'=Kind, 'UN_HOT'=Hot, 'UN_SNAP_NAME'=SnapName]),
+    format(atom(Cmd),
+        'BODY=$(jq -cn \'{"hot": (env.UN_HOT == "true")} + (if env.UN_SNAP_NAME != "" then {name: env.UN_SNAP_NAME} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/$UN_KIND/$UN_ID/snapshot:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); R=$(curl -s -X POST "$UN_API/$UN_KIND/$UN_ID/snapshot" -H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1; printf "%s\\n" "$R" | jq . || exit 1; printf "%s\\n" "$R" | jq -e ".snapshot_id // .id" >/dev/null || exit 1; echo -e "\\x1b[32mSnapshot created\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, Status),
+    Status =:= 0.
 
 % Service create with auto-vault
 service_create_with_vault(Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile) :-

@@ -1010,7 +1010,9 @@
             parsed (json-parse response)
             result (if (and (map? parsed)
                             (non-empty-str (get parsed "job_id"))
-                            (#{"pending" "running"} (get parsed "status")))
+                            (not (#{"completed" "failed" "timeout" "cancelled"} (get parsed "status")))
+                            (or (not (contains? parsed "stdout"))
+                                (#{"pending" "running" "queued"} (get parsed "status"))))
                      (wait-for-job api-key (get parsed "job_id"))
                      parsed)
             [stdout-val stderr-val exit-code]
@@ -2224,14 +2226,17 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key :image)
 
       (= (first args) "snapshot")
-      (let [rest-args (rest args)]
+      (let [rest-args (rest args)
+            ;; --hot -> "hot": true (live snapshot, no freeze); --name NAME
+            snap-hot (boolean (some #{"--hot"} rest-args))
+            snap-name (second (drop-while #(not= % "--name") rest-args))]
         (cond
           (empty? rest-args) (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "--list") (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "-l") (do (snapshot-list) (System/exit 0))
           (= (first rest-args) "--info") (do (snapshot-info (second rest-args)) (System/exit 0))
-          (= (first rest-args) "--session") (do (snapshot-session (second rest-args) nil false) (System/exit 0))
-          (= (first rest-args) "--service") (do (snapshot-service (second rest-args) nil false) (System/exit 0))
+          (= (first rest-args) "--session") (do (snapshot-session (second rest-args) snap-name snap-hot) (System/exit 0))
+          (= (first rest-args) "--service") (do (snapshot-service (second rest-args) snap-name snap-hot) (System/exit 0))
           (= (first rest-args) "--restore") (do (snapshot-restore (second rest-args)) (System/exit 0))
           (= (first rest-args) "--delete") (do (snapshot-delete (second rest-args)) (System/exit 0))
           (= (first rest-args) "--lock") (do (snapshot-lock (second rest-args)) (System/exit 0))

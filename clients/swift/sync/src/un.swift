@@ -894,6 +894,17 @@ func normalizeOS(_ value: String) throws -> String {
 
 // MARK: - Execution Functions
 
+/// True when a POST /execute body carries a job that is not finished yet:
+/// a pending/running/queued status, or no stdout and no terminal status.
+private func executeNeedsPoll(_ response: [String: Any]) -> Bool {
+    let status = response["status"] as? String
+    if let s = status, s == "pending" || s == "running" || s == "queued" {
+        return true
+    }
+    let terminal = status.map { ["completed", "failed", "timeout", "cancelled"].contains($0) } ?? false
+    return response["stdout"] == nil && !terminal
+}
+
 /// Execute code synchronously (blocks until completion)
 func executeCode(language: String, code: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
@@ -903,9 +914,7 @@ func executeCode(language: String, code: String, publicKey: String? = nil, secre
     ])
 
     // If we got a job_id, poll until completion
-    if let jobId = response["job_id"] as? String,
-       let status = response["status"] as? String,
-       status == "pending" || status == "running" {
+    if let jobId = response["job_id"] as? String, executeNeedsPoll(response) {
         return try waitForJob(jobId, publicKey: pk, secretKey: sk)
     }
 
@@ -953,9 +962,7 @@ func executeCodeWithOptions(
 
     let response = try makeRequest(method: "POST", path: "/execute", publicKey: pk, secretKey: sk, data: data)
 
-    if let jobId = response["job_id"] as? String,
-       let status = response["status"] as? String,
-       status == "pending" || status == "running" {
+    if let jobId = response["job_id"] as? String, executeNeedsPoll(response) {
         return try waitForJob(jobId, publicKey: pk, secretKey: sk)
     }
 

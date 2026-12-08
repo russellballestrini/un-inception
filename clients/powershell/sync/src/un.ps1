@@ -799,15 +799,18 @@ function Invoke-Execute {
     # cancelled job or a response with no stdout (nothing was verified).
     $names = @($result.PSObject.Properties.Name)
     $rc = 0
-    if ($names -contains "exit_code" -and $null -ne $result.exit_code) {
+    $hasExit = ($names -contains "exit_code" -and $null -ne $result.exit_code)
+    if ($hasExit) {
         try { $rc = [long]$result.exit_code } catch { $rc = 1 }
         # Clamp a non-zero remote exit code into 1..255 so it never wraps to 0
         if ($rc -ne 0 -and ($rc -lt 1 -or $rc -gt 255)) { $rc = 1 }
         $rc = [int]$rc
-    } elseif (@("failed", "timeout", "cancelled") -contains "$($result.status)") {
+    }
+    # A failed / timeout / cancelled job is never a success, even with exit_code 0
+    if ($rc -eq 0 -and @("failed", "timeout", "cancelled") -contains "$($result.status)") {
         [Console]::Error.WriteLine("Error: job $($result.status)")
         $rc = 1
-    } elseif (-not ($names -contains "stdout")) {
+    } elseif ($rc -eq 0 -and -not $hasExit -and -not ($names -contains "stdout")) {
         [Console]::Error.WriteLine("Error: unexpected execute response")
         $rc = 1
     }
@@ -824,6 +827,23 @@ function Invoke-Execute {
     exit 0
 }
 
+# Create a snapshot of a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
+# --hot takes a live snapshot without freezing ("hot": true).
+function Invoke-LiveSnapshot {
+    param($CmdArgs, [string]$Kind)
+    $idx = [array]::IndexOf($CmdArgs, "--snapshot")
+    $targetId = $CmdArgs[$idx + 1]
+    $payload = @{ "hot" = [bool]($CmdArgs -contains "--hot") }
+    if ($CmdArgs -contains "--snapshot-name") {
+        $nIdx = [array]::IndexOf($CmdArgs, "--snapshot-name")
+        $payload["name"] = $CmdArgs[$nIdx + 1]
+    }
+    $body = $payload | ConvertTo-Json -Compress
+    $result = Invoke-Api -Endpoint "/$Kind/$(Assert-PathId $targetId)/snapshot" -Method "POST" -Body $body
+    Write-Host "`e[32mSnapshot created`e[0m"
+    $result | ConvertTo-Json -Depth 5
+}
+
 function Invoke-Session {
     param($CmdArgs)
 
@@ -838,6 +858,11 @@ function Invoke-Session {
         $sessionId = $CmdArgs[$idx + 1]
         Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)" -Method "DELETE"
         Write-Host "`e[32mSession terminated: $sessionId`e[0m"
+        return
+    }
+
+    if ($CmdArgs -contains "--snapshot") {
+        Invoke-LiveSnapshot -CmdArgs $CmdArgs -Kind "sessions"
         return
     }
 
@@ -1834,8 +1859,13 @@ function Invoke-Service {
     if ($CmdArgs -contains "--logs") {
         $idx = [array]::IndexOf($CmdArgs, "--logs")
         $serviceId = $CmdArgs[$idx + 1]
-        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs"
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs?all=true"
         Write-Host $(if ($null -ne $result.log) { $result.log } else { $result.logs })
+        return
+    }
+
+    if ($CmdArgs -contains "--snapshot") {
+        Invoke-LiveSnapshot -CmdArgs $CmdArgs -Kind "services"
         return
     }
 
@@ -2555,6 +2585,7 @@ Service env commands:
   env delete ID        Delete vault
 
 Snapshot options:
+  (create: session|service --snapshot ID [--snapshot-name NAME] [--hot])
   --list, -l          List all snapshots
   --info ID           Get snapshot details
   --delete ID         Delete snapshot

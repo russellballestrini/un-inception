@@ -77,6 +77,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 
 using namespace std;
 
@@ -310,6 +311,28 @@ static bool ports_json_array(const string& ports, string& out, string& err) {
     }
     out = arr + "]";
     return true;
+}
+
+// Comma-separated custom domains ("a.com, b.com") as a JSON string array
+// (["a.com","b.com"]); empty tokens are skipped.
+static string domains_json_array(const string& domains) {
+    string arr = "[";
+    size_t start = 0;
+    bool first = true;
+    while (start <= domains.size()) {
+        size_t comma = domains.find(',', start);
+        string tok = domains.substr(start, comma == string::npos ? string::npos : comma - start);
+        while (!tok.empty() && isspace((unsigned char)tok.front())) tok.erase(0, 1);
+        while (!tok.empty() && isspace((unsigned char)tok.back())) tok.pop_back();
+        if (!tok.empty()) {
+            if (!first) arr += ",";
+            arr += "\"" + escape_json(tok) + "\"";
+            first = false;
+        }
+        if (comma == string::npos) break;
+        start = comma + 1;
+    }
+    return arr + "]";
 }
 
 // Base64 encoding
@@ -1415,13 +1438,18 @@ string wait_for_job(const string& job_id, const string& public_key, const string
     const int poll_delays[] = {300, 450, 700, 900, 650, 1600, 2000};
     const int poll_count = 7;
     int delay_idx = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(600);
 
     while (true) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            cerr << "Error: timed out waiting for job " << job_id << " after 600 seconds" << endl;
+            return "{\"error\":\"timed out waiting for job " + escape_json(job_id) + " after 600 seconds\",\"job_id\":\""
+                   + escape_json(job_id) + "\",\"status\":\"timeout\"}";
+        }
         string result = get_job(job_id, public_key, secret_key);
-        if (result.find("\"status\":\"completed\"") != string::npos ||
-            result.find("\"status\":\"failed\"") != string::npos ||
-            result.find("\"status\":\"timeout\"") != string::npos ||
-            result.find("\"status\":\"cancelled\"") != string::npos) {
+        string st;
+        if (json_object_string(result, "status", st) &&
+            (st == "completed" || st == "failed" || st == "timeout" || st == "cancelled")) {
             return result;
         }
 
@@ -1550,7 +1578,7 @@ string service_get(const string& service_id, const string& public_key, const str
     return exec_curl(cmd);
 }
 
-string service_create(const string& name, const string& ports, const string& bootstrap, const string& network, const string& public_key, const string& secret_key, const string& os = "") {
+string service_create(const string& name, const string& ports, const string& bootstrap, const string& network, const string& public_key, const string& secret_key, const string& os = "", const string& domains = "") {
     string os_field, os_err;
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
     string body = "{\"name\":\"" + escape_json(name) + "\"";
@@ -1561,6 +1589,7 @@ string service_create(const string& name, const string& ports, const string& boo
     }
     if (!bootstrap.empty()) body += ",\"bootstrap\":\"" + escape_json(bootstrap) + "\"";
     if (!network.empty()) body += ",\"network_mode\":\"" + escape_json(network) + "\"";
+    if (!domains.empty()) body += ",\"custom_domains\":" + domains_json_array(domains);
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/services", body, public_key, secret_key);
@@ -2644,7 +2673,7 @@ static string resolve_service_exec_job(const string& initial, const string& publ
     return result;
 }
 
-void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key) {
+void cmd_service(const string& name, const string& ports, const string& type, const string& bootstrap, const string& bootstrap_file, const vector<string>& files, bool list, const string& info, const string& logs, const string& tail, const string& sleep, const string& wake, const string& destroy, const string& resize, const string& execute, const string& command, const string& dump_bootstrap, const string& dump_file, const string& redeploy, const string& network, int vcpu, const vector<string>& envs, const string& env_file, const string& env_action, const string& env_target, const string& set_unfreeze_on_demand_id, int set_unfreeze_on_demand_enabled, int unfreeze_on_demand, const string& public_key, const string& secret_key, const string& domains = "") {
     // Handle service env subcommand
     if (!env_action.empty()) {
         cmd_service_env(env_action, env_target, envs, env_file, public_key, secret_key);
@@ -2923,6 +2952,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
             json << "]";
         }
         if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
+        if (!domains.empty()) json << ",\"custom_domains\":" << domains_json_array(domains);
         if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
         if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
         if (unfreeze_on_demand >= 0) json << ",\"unfreeze_on_demand\":" << (unfreeze_on_demand ? "true" : "false");
@@ -3829,10 +3859,15 @@ int main(int argc, char* argv[]) {
         int vcpu = 0;
         bool tmux = false, screen = false;
         vector<string> files;
+        string snapshot_id, snapshot_name;
+        bool snapshot_hot = false;
 
         for (int i = 2; i < argc; i++) {
             string arg = argv[i];
             if (arg == "--list") list = true;
+            else if (arg == "--snapshot" && i+1 < argc) snapshot_id = argv[++i];
+            else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
+            else if (arg == "--hot") snapshot_hot = true;
             else if (arg == "--kill" && i+1 < argc) kill = argv[++i];
             else if (arg == "--shell" && i+1 < argc) shell = argv[++i];
             else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
@@ -3842,6 +3877,14 @@ int main(int argc, char* argv[]) {
             else if (arg == "--screen") screen = true;
             else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
+        }
+
+        if (!snapshot_id.empty()) {
+            // --hot takes a live snapshot without freezing the session
+            string result = snapshot_session(snapshot_id, snapshot_name, snapshot_hot, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
         }
 
         cmd_session(list, kill, shell, network, vcpu, tmux, screen, files, public_key, secret_key);
@@ -3859,10 +3902,16 @@ int main(int argc, char* argv[]) {
         string set_unfreeze_on_demand_id;
         int set_unfreeze_on_demand_enabled = -1;  // -1 = not specified, 0 = false, 1 = true
         int unfreeze_on_demand = -1;  // For service creation
+        string domains, snapshot_id, snapshot_name;
+        bool snapshot_hot = false;
 
         for (int i = 2; i < argc; i++) {
             string arg = argv[i];
             if (arg == "--name" && i+1 < argc) name = argv[++i];
+            else if (arg == "--domains" && i+1 < argc) domains = argv[++i];
+            else if (arg == "--snapshot" && i+1 < argc) snapshot_id = argv[++i];
+            else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
+            else if (arg == "--hot") snapshot_hot = true;
             else if (arg == "--ports" && i+1 < argc) ports = argv[++i];
             else if (arg == "--type" && i+1 < argc) type = argv[++i];
             else if (arg == "--bootstrap" && i+1 < argc) bootstrap = argv[++i];
@@ -3907,7 +3956,15 @@ int main(int argc, char* argv[]) {
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
-        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key);
+        if (!snapshot_id.empty()) {
+            // --hot takes a live snapshot without freezing the service
+            string result = snapshot_service(snapshot_id, snapshot_name, snapshot_hot, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        cmd_service(name, ports, type, bootstrap, bootstrap_file, files, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, redeploy, network, vcpu, envs, env_file, env_action, env_target, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, unfreeze_on_demand, public_key, secret_key, domains);
         return 0;
     }
 

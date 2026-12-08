@@ -289,6 +289,7 @@ data ServiceOpts = ServiceOpts
   , svcHot :: Bool
   , svcEnvs :: [(String, String)]
   , svcEnvFile :: Maybe String
+  , svcDomains :: Maybe String
   }
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String
@@ -429,7 +430,7 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
 parseService :: [String] -> IO ServiceOpts
 parseService args = return $ parseServiceArgs args defaultServiceOpts
   where
-    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing
+    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing
     parseServiceArgs [] opts = opts
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
     parseServiceArgs ("--info":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceInfo id }
@@ -450,6 +451,7 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("--name":n:rest) opts = parseServiceArgs rest opts { svcName = Just n }
     parseServiceArgs ("--ports":p:rest) opts = parseServiceArgs rest opts { svcPorts = Just p }
     parseServiceArgs ("--type":t:rest) opts = parseServiceArgs rest opts { svcType = Just t }
+    parseServiceArgs ("--domains":d:rest) opts = parseServiceArgs rest opts { svcDomains = Just d }
     parseServiceArgs ("--bootstrap":b:rest) opts = parseServiceArgs rest opts { svcBootstrap = Just b }
     parseServiceArgs ("--bootstrap-file":f:rest) opts = parseServiceArgs rest opts { svcBootstrapFile = Just f }
     parseServiceArgs ("--snapshot-name":n:rest) opts = parseServiceArgs rest opts { svcSnapshotName = Just n }
@@ -1796,6 +1798,7 @@ serviceCommand opts = do
             Nothing -> return ""
           let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (svcNetwork opts)
           let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (svcVcpu opts)
+          let domainsJSON = maybe "" customDomainsJson (svcDomains opts)
           -- Input files
           filesJSON <- if null (svcFiles opts)
             then return ""
@@ -1808,7 +1811,7 @@ serviceCommand opts = do
                 ) (svcFiles opts)
               return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
           osJSON <- cliOsJson
-          let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
+          let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ domainsJSON ++ filesJSON ++ osJSON ++ "}"
           (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
           putStrLn $ green ++ "Service created" ++ reset
           putStrLn stdout
@@ -2904,6 +2907,15 @@ credentialsCsvPath = do
     (Nothing, Just _, Just _, _) -> return Nothing
     (Nothing, _, _, Just _) -> return Nothing
     _ -> fromCsv defaultIndex
+
+-- | --domains a.com,b.com -> ,"custom_domains":["a.com","b.com"] (blank pieces dropped)
+customDomainsJson :: String -> String
+customDomainsJson raw =
+  case filter (not . null) (map trimDomain (splitOnChar ',' raw)) of
+    [] -> ""
+    ds -> ",\"custom_domains\":[" ++ intercalate "," (map (\d -> "\"" ++ escapeJSON d ++ "\"") ds) ++ "]"
+  where
+    trimDomain = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
 
 -- | Split on a separator, keeping empty pieces (so join restores the input exactly)
 splitOnChar :: Char -> String -> [String]
