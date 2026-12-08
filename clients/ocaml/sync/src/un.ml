@@ -275,22 +275,157 @@ let percent_encode s =
   ) s;
   Buffer.contents buf
 
-(** Unescape JSON string *)
+(** Unescape a JSON string body in one pass: \\ \" \/ \n \r \t \b \f and
+    \uXXXX (surrogate pairs combined) to UTF-8; a malformed \u stays literal. *)
 let unescape_json s =
-  let s = Str.global_replace (Str.regexp "\\\\n") "\n" s in
-  let s = Str.global_replace (Str.regexp "\\\\t") "\t" s in
-  let s = Str.global_replace (Str.regexp "\\\\\"") "\"" s in
-  let s = Str.global_replace (Str.regexp "\\\\\\\\") "\\" s in
-  s
+  let n = String.length s in
+  let buf = Buffer.create n in
+  let hex4 i =
+    if i + 4 > n then None
+    else begin
+      let v = ref 0 and ok = ref true in
+      for k = i to i + 3 do
+        let d = match s.[k] with
+          | '0' .. '9' as c -> Char.code c - 48
+          | 'a' .. 'f' as c -> Char.code c - 87
+          | 'A' .. 'F' as c -> Char.code c - 55
+          | _ -> ok := false; 0 in
+        v := !v * 16 + d
+      done;
+      if !ok then Some !v else None
+    end in
+  let add_cp cp =
+    Buffer.add_utf_8_uchar buf (if Uchar.is_valid cp then Uchar.of_int cp else Uchar.rep) in
+  let rec go i =
+    if i >= n then ()
+    else if s.[i] <> '\\' || i + 1 >= n then begin
+      Buffer.add_char buf s.[i]; go (i + 1)
+    end else
+      match s.[i + 1] with
+      | 'n' -> Buffer.add_char buf '\n'; go (i + 2)
+      | 'r' -> Buffer.add_char buf '\r'; go (i + 2)
+      | 't' -> Buffer.add_char buf '\t'; go (i + 2)
+      | 'b' -> Buffer.add_char buf '\b'; go (i + 2)
+      | 'f' -> Buffer.add_char buf '\012'; go (i + 2)
+      | 'u' ->
+        (match hex4 (i + 2) with
+         | Some hi when hi >= 0xD800 && hi <= 0xDBFF
+                        && i + 7 < n && s.[i + 6] = '\\' && s.[i + 7] = 'u' ->
+           (match hex4 (i + 8) with
+            | Some lo when lo >= 0xDC00 && lo <= 0xDFFF ->
+              add_cp (0x10000 + ((hi - 0xD800) lsl 10) + (lo - 0xDC00)); go (i + 12)
+            | _ -> add_cp hi; go (i + 6))
+         | Some cp -> add_cp cp; go (i + 6)
+         | None -> Buffer.add_string buf "\\u"; go (i + 2))
+      | c -> Buffer.add_char buf c; go (i + 2)   (* \\ \" \/ and others *)
+  in
+  go 0;
+  Buffer.contents buf
 
-(** Extract JSON value - simple regex-based parser *)
+(** First index at or after [i] that is not JSON whitespace *)
+let json_skip_ws s i =
+  let n = String.length s in
+  let j = ref i in
+  while !j < n && (match s.[!j] with ' ' | '\t' | '\r' | '\n' -> true | _ -> false) do incr j done;
+  !j
+
+(** Index just past our closing quote of a JSON string opening at [i];
+    escape-aware. Raises Not_found when unterminated. *)
+let json_string_end s i =
+  let n = String.length s in
+  let rec go j =
+    if j >= n then raise Not_found
+    else match s.[j] with
+      | '\\' -> go (j + 2)
+      | '"' -> j + 1
+      | _ -> go (j + 1) in
+  go (i + 1)
+
+(** Index just past our JSON value starting at [i] (string, object, array
+    or literal). Raises Not_found when truncated. *)
+let json_value_end s i =
+  let n = String.length s in
+  if i >= n then raise Not_found
+  else match s.[i] with
+    | '"' -> json_string_end s i
+    | '{' | '[' ->
+      let rec go j depth =
+        if j >= n then raise Not_found
+        else match s.[j] with
+          | '"' -> go (json_string_end s j) depth
+          | '{' | '[' -> go (j + 1) (depth + 1)
+          | '}' | ']' -> if depth = 1 then j + 1 else go (j + 1) (depth - 1)
+          | _ -> go (j + 1) depth in
+      go i 0
+    | _ ->
+      let rec go j =
+        if j >= n then j
+        else match s.[j] with
+          | ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n' -> j
+          | _ -> go (j + 1) in
+      let j = go i in
+      if j = i then raise Not_found else j
+
+(** Raw (start, stop) span of top-level [key]'s value in a JSON object:
+    None when our object lacks it; Not_found when our text is not an object. *)
+let json_top_span s key =
+  let n = String.length s in
+  let rec members i =
+    let i = json_skip_ws s i in
+    if i >= n then raise Not_found
+    else match s.[i] with
+      | '}' -> None
+      | ',' -> members (i + 1)
+      | '"' ->
+        let kend = json_string_end s i in
+        let k = unescape_json (String.sub s (i + 1) (kend - i - 2)) in
+        let c = json_skip_ws s kend in
+        if c >= n || s.[c] <> ':' then raise Not_found;
+        let v = json_skip_ws s (c + 1) in
+        let vend = json_value_end s v in
+        if k = key then Some (v, vend) else members vend
+      | _ -> raise Not_found in
+  let i = json_skip_ws s 0 in
+  if i < n && s.[i] = '{' then members (i + 1) else raise Not_found
+
+(** Fallback for partial / non-object text: first "key" <ws> : <ws> value *)
+let json_scan_span s key =
+  let pat = "\"" ^ key ^ "\"" in
+  let re = Str.regexp_string pat in
+  let n = String.length s in
+  let rec from i =
+    match (try Some (Str.search_forward re s i) with Not_found | Invalid_argument _ -> None) with
+    | None -> None
+    | Some p ->
+      let after = p + String.length pat in
+      let c = json_skip_ws s after in
+      if c < n && s.[c] = ':' then begin
+        let v = json_skip_ws s (c + 1) in
+        match (try Some (v, json_value_end s v) with Not_found -> None) with
+        | Some _ as r -> r
+        | None -> from after
+      end else from after in
+  from 0
+
+(** Top-level key first; otherwise (absent there, or text that is not a
+    complete object) our first "key": value anywhere, as before. *)
+let json_span s key =
+  match (try json_top_span s key with Not_found -> None) with
+  | Some _ as r -> r
+  | None -> json_scan_span s key
+
+(** Raw (still escaped) body of top-level string [key]; escaped quotes never
+    truncate it. Pass through unescape_json to decode. *)
 let extract_json_value json_str key =
-  let pattern = "\"" ^ key ^ "\"[ \t\r\n]*:[ \t\r\n]*\"\\([^\"]*\\)\"" in
-  let regex = Str.regexp pattern in
-  try
-    let _ = Str.search_forward regex json_str 0 in
-    Some (Str.matched_group 1 json_str)
-  with Not_found -> None
+  match json_span json_str key with
+  | Some (a, b) when b - a >= 2 && json_str.[a] = '"' -> Some (String.sub json_str (a + 1) (b - a - 2))
+  | _ -> None
+
+(** Raw text of top-level object [key] *)
+let extract_json_object json_str key =
+  match json_span json_str key with
+  | Some (a, b) when json_str.[a] = '{' -> Some (String.sub json_str a (b - a))
+  | _ -> None
 
 (** ID from a create response: our primary field (session_id, service_id,
     job_id), falling back to "id" *)
@@ -306,14 +441,34 @@ let has_json_key json_str key =
     true
   with Not_found -> false
 
-(** Extract JSON integer value *)
+(** Extract JSON integer value (optional leading "-") *)
 let extract_json_int json_str key =
-  let pattern = "\"" ^ key ^ "\"[ \t\r\n]*:[ \t\r\n]*\\([0-9]+\\)" in
-  let regex = Str.regexp pattern in
-  try
-    let _ = Str.search_forward regex json_str 0 in
-    Some (int_of_string (Str.matched_group 1 json_str))
-  with Not_found -> None
+  match json_span json_str key with
+  | Some (a, b) ->
+    let raw = String.sub json_str a (b - a) in
+    let n = String.length raw in
+    let j = ref (if n > 0 && raw.[0] = '-' then 1 else 0) in
+    while !j < n && raw.[!j] >= '0' && raw.[!j] <= '9' do incr j done;
+    int_of_string_opt (String.sub raw 0 !j)
+  | None -> None
+
+(** Job payloads may nest stdout/stderr/exit_code/artifacts under "result":
+    look at our top level first, then inside a nested "result" object. *)
+let extract_result_value json_str key =
+  match extract_json_value json_str key with
+  | Some _ as v -> v
+  | None ->
+    (match extract_json_object json_str "result" with
+     | Some r -> extract_json_value r key
+     | None -> None)
+
+let extract_result_int json_str key =
+  match extract_json_int json_str key with
+  | Some _ as v -> v
+  | None ->
+    (match extract_json_object json_str "result" with
+     | Some r -> extract_json_int r key
+     | None -> None)
 
 (** HOME, or None when it is unset or empty. Never falls back to "." (our
     CWD) or "" (which would resolve to "/.unsandbox"). *)
@@ -1017,9 +1172,9 @@ let get_job ?public_key ?secret_key job_id =
   let status = match extract_json_value response "status" with Some s -> s | None -> "unknown" in
   let terminal = List.mem status ["completed"; "failed"; "timeout"; "cancelled"] in
   let result = if terminal then
-    let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-    let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-    let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+    let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+    let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+    let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
     (* failed / timeout / cancelled is never a success, whatever exit_code says *)
     let exit_code = if status <> "completed" && exit_code = 0 then 1 else exit_code in
     Some { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = Some job_id }
@@ -1091,9 +1246,9 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
 
   let response = api_post ?public_key ?secret_key "/execute" json in
 
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+  let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
   let job_id = extract_json_value response "job_id" in
   let pending = match extract_json_value response "status" with
     | Some ("pending" | "running" | "queued") -> true | _ -> false in
@@ -1102,7 +1257,7 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
      job is still running - poll it to a terminal state rather than return a
      fake empty success *)
   match job_id with
-  | Some jid when jid <> "" && (pending || extract_json_value response "stdout" = None) ->
+  | Some jid when jid <> "" && (pending || extract_result_value response "stdout" = None) ->
     wait ?public_key ?secret_key jid
   | _ ->
     { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
@@ -1163,9 +1318,9 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
     (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
   check_clock_drift response;
 
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+  let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
   let job_id = extract_json_value response "job_id" in
   let pending = match extract_json_value response "status" with
     | Some ("pending" | "running" | "queued") -> true | _ -> false in
@@ -1174,7 +1329,7 @@ let run ?public_key ?secret_key ?(opts=default_exec_options) code =
      job is still running - poll it to a terminal state rather than return a
      fake empty success *)
   match job_id with
-  | Some jid when jid <> "" && (pending || extract_json_value response "stdout" = None) ->
+  | Some jid when jid <> "" && (pending || extract_result_value response "stdout" = None) ->
     wait ?public_key ?secret_key jid
   | _ ->
     { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
@@ -1213,9 +1368,9 @@ let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
 let cancel_job ?public_key ?secret_key job_id =
   let response = api_delete ?public_key ?secret_key (Printf.sprintf "/jobs/%s" (validate_resource_id job_id)) in
 
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 137 in
+  let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 137 in
 
   { success = false; stdout = stdout_val; stderr = stderr_val; exit_code; job_id = Some job_id }
 
@@ -1404,9 +1559,9 @@ let session_unboost ?public_key ?secret_key session_id =
 let session_execute ?public_key ?secret_key session_id command =
   let json = Printf.sprintf "{\"language\":\"bash\",\"code\":\"%s\"}" (escape_json command) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/execute" (validate_resource_id session_id)) json in
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+  let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
   { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
 
 (* ============================================================================
@@ -1534,9 +1689,9 @@ let service_execute_result ?public_key ?secret_key response =
       invalid_arg ("Invalid job_id in service execute response: " ^ String.escaped job_id);
     wait ?public_key ?secret_key job_id
   | _ ->
-    let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-    let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-    let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+    let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+    let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+    let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
     { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
 
 (** CLI form of [service_execute_result]: a bad job_id or a poll that gives up
@@ -2153,20 +2308,16 @@ let open_browser url =
       Printf.fprintf stderr "%sError: could not launch a browser%s\n%!" red reset
   end
 
-(* Parse JSON response for stdout/stderr/exit_code *)
+(* Parse JSON response for stdout/stderr/exit_code: raw string body (decode
+   with unescape_json) or integer text, at our top level or inside a nested
+   "result" object. *)
 let extract_field field json =
-  try
-    let pattern = "\"" ^ field ^ "\":\"\\([^\"]*\\)\"" in
-    let regex = Str.regexp pattern in
-    let _ = Str.search_forward regex json 0 in
-    Some (Str.matched_group 1 json)
-  with Not_found ->
-    try
-      let pattern = "\"" ^ field ^ "\":\\([0-9]+\\)" in
-      let regex = Str.regexp pattern in
-      let _ = Str.search_forward regex json 0 in
-      Some (Str.matched_group 1 json)
-    with Not_found -> None
+  match extract_result_value json field with
+  | Some _ as v -> v
+  | None ->
+    (match extract_result_int json field with
+     | Some i -> Some (string_of_int i)
+     | None -> None)
 
 (* Decode standard base64 (whitespace ignored, "=" padding optional);
    None on any other byte or a dangling 6-bit group. *)
@@ -2220,7 +2371,14 @@ let save_artifacts response out_dir =
   let artifacts =
     match (try json_parse response with Json_error -> JNull) with
     | JObj fields ->
-      (match List.assoc_opt "artifacts" fields with Some (JArr l) -> l | _ -> [])
+      (match List.assoc_opt "artifacts" fields with
+       | Some (JArr l) -> l
+       | _ ->
+         (* GET /jobs may nest artifacts under "result" *)
+         (match List.assoc_opt "result" fields with
+          | Some (JObj rf) ->
+            (match List.assoc_opt "artifacts" rf with Some (JArr l) -> l | _ -> [])
+          | _ -> []))
     | _ -> [] in
   if artifacts = [] then 0
   else begin

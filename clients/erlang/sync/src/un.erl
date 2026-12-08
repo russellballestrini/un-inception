@@ -1113,15 +1113,33 @@ valid_id_char(_) -> false.
 %% Short alias used at URL-path interpolation sites.
 rid(Id) -> validate_resource_id(Id).
 
+%% Decode with our JSON parser and flatten a nested "result" (GET /jobs), so
+%% escaped quotes / newlines and nested stdout/stderr/exit_code survive; each
+%% string falls back to extract_json_field/2 when absent from our decoded map.
 parse_result(Response) ->
-    ExitCode = case extract_json_number(Response, "exit_code") of 0 -> 0; N when is_integer(N) -> N; _ -> 0 end,
+    Data = unwrap_job_result(json_map(Response)),
+    ExitCode = case maps:get("exit_code", Data, undefined) of
+        N when is_integer(N) -> N;
+        F when is_float(F) -> trunc(F);
+        _ ->
+            case extract_json_number(Response, "exit_code") of
+                M when is_integer(M) -> M;
+                _ -> 0
+            end
+    end,
+    Str = fun(K) ->
+        case maps:get(K, Data, undefined) of
+            V when is_list(V) -> json_str_bytes(V);
+            _ -> extract_json_field(Response, K)
+        end
+    end,
     #{
         success => ExitCode == 0,
-        stdout => case extract_json_field(Response, "stdout") of "" -> ""; S -> S end,
-        stderr => case extract_json_field(Response, "stderr") of "" -> ""; S -> S end,
+        stdout => Str("stdout"),
+        stderr => Str("stderr"),
         exit_code => ExitCode,
-        job_id => extract_json_field(Response, "job_id"),
-        language => extract_json_field(Response, "language"),
+        job_id => Str("job_id"),
+        language => Str("language"),
         execution_time => undefined
     }.
 
@@ -3607,28 +3625,141 @@ json_id_field(Json, Primary) ->
         Id -> Id
     end.
 
-%% Simple JSON field extraction (works for simple string fields)
-extract_json_field(Json, Field) ->
-    Pattern = "\"" ++ Field ++ "\":\"",
-    case string:str(Json, Pattern) of
-        0 -> "";
-        Pos ->
-            Start = Pos + length(Pattern),
-            Rest = lists:nthtail(Start - 1, Json),
-            extract_until_quote(Rest)
+%% String value of Field: walked with our JSON parser (jstr/jval) so escapes
+%% decode and only real string values match, checking our top level first and
+%% then a nested "result" object; falls back to an escape-aware scan when our
+%% body is not a complete JSON object. Returns UTF-8 bytes, or "" when absent.
+extract_json_field(Json, Field) when is_binary(Json) ->
+    extract_json_field(binary_to_list(Json), Field);
+extract_json_field(Json, Field) when is_list(Json) ->
+    case catch jfields(jws(Json)) of
+        {Fields, _} when is_list(Fields) ->
+            case jfield_lookup(Field, Fields) of
+                {str, S} -> json_str_bytes(S);
+                _ ->
+                    Nested = case jfield_lookup("result", Fields) of
+                        {obj, RF} ->
+                            case jfield_lookup(Field, RF) of
+                                {str, S2} -> json_str_bytes(S2);
+                                _ -> ""
+                            end;
+                        _ -> ""
+                    end,
+                    %% Deeper nesting: first string match anywhere, as before
+                    case Nested of
+                        "" -> scan_json_string_field(Json, "\"" ++ Field ++ "\"");
+                        _ -> Nested
+                    end
+            end;
+        _ ->
+            scan_json_string_field(Json, "\"" ++ Field ++ "\"")
+    end;
+extract_json_field(_, _) ->
+    "".
+
+%% Ordered [{Key, Tagged}] for a JSON object, Tagged = {str, S} | {obj, Fields}
+%% | {other, V}; crashes (caught by our caller) on malformed input.
+jfields([${ | R]) -> jfields_body(jws(R), []).
+jfields_body([$} | R], Acc) -> {lists:reverse(Acc), R};
+jfields_body([$, | R], Acc) -> jfields_body(jws(R), Acc);
+jfields_body([$" | R], Acc) ->
+    {K, R1} = jstr(R, []),
+    [$: | R2] = jws(R1),
+    {V, R3} = jtagged(jws(R2)),
+    jfields_body(jws(R3), [{K, V} | Acc]).
+jtagged([$" | R]) -> {S, R1} = jstr(R, []), {{str, S}, R1};
+jtagged([${ | _] = S) -> {F, R} = jfields(S), {{obj, F}, R};
+jtagged(S) -> {V, R} = jval(S), {{other, V}, R}.
+
+jfield_lookup(Field, Fields) ->
+    case lists:keyfind(Field, 1, Fields) of
+        {_, V} -> V;
+        false -> undefined
     end.
 
-extract_until_quote(Str) ->
-    extract_until_quote(Str, []).
+%% Decoded codepoint list -> UTF-8 byte list (what io:format ~s and file
+%% writes expect); left as-is if not valid unicode.
+json_str_bytes(S) when is_list(S) ->
+    case catch unicode:characters_to_binary(S) of
+        B when is_binary(B) -> binary_to_list(B);
+        _ -> S
+    end;
+json_str_bytes(_) ->
+    "".
 
-extract_until_quote([], Acc) ->
-    lists:reverse(Acc);
-extract_until_quote([$\" | _], Acc) ->
-    lists:reverse(Acc);
-extract_until_quote([$\\, $\" | Rest], Acc) ->
-    extract_until_quote(Rest, [$\" | Acc]);
-extract_until_quote([C | Rest], Acc) ->
-    extract_until_quote(Rest, [C | Acc]).
+%% Fallback: find "Field" <ws> : <ws> " and decode our string value.
+scan_json_string_field(Json, Pat) ->
+    case string:str(Json, Pat) of
+        0 -> "";
+        Pos ->
+            After = lists:nthtail(Pos - 1 + length(Pat), Json),
+            case jws(After) of
+                [$: | R1] ->
+                    case jws(R1) of
+                        [$" | R2] -> extract_until_quote(R2);
+                        _ -> scan_json_string_field(After, Pat)
+                    end;
+                _ -> scan_json_string_field(After, Pat)
+            end
+    end.
+
+%% Decode a JSON string body up to its closing quote: \\ \" \/ \n \r \t \b \f
+%% and \uXXXX (surrogate pairs combined) -> UTF-8 bytes.
+extract_until_quote(Str) ->
+    {Value, _Rest} = json_unescape_until_quote(Str, []),
+    Value.
+
+json_unescape_until_quote([], Acc) ->
+    {lists:reverse(Acc), []};
+json_unescape_until_quote([$\" | Rest], Acc) ->
+    {lists:reverse(Acc), Rest};
+json_unescape_until_quote([$\\, $u, H1, H2, H3, H4, $\\, $u, L1, L2, L3, L4 | Rest] = All, Acc) ->
+    case {hex4([H1, H2, H3, H4]), hex4([L1, L2, L3, L4])} of
+        {Hi, Lo} when is_integer(Hi), is_integer(Lo), Hi >= 16#D800, Hi =< 16#DBFF,
+                      Lo >= 16#DC00, Lo =< 16#DFFF ->
+            Cp = 16#10000 + ((Hi - 16#D800) bsl 10) + (Lo - 16#DC00),
+            json_unescape_until_quote(Rest, lists:reverse(utf8_bytes(Cp)) ++ Acc);
+        _ ->
+            json_unescape_u(lists:nthtail(2, All), Acc)
+    end;
+json_unescape_until_quote([$\\, $u | Rest], Acc) ->
+    json_unescape_u(Rest, Acc);
+json_unescape_until_quote([$\\, C | Rest], Acc) ->
+    Ch = case C of
+        $n -> $\n;
+        $r -> $\r;
+        $t -> $\t;
+        $b -> $\b;
+        $f -> $\f;
+        _ -> C   %% \\ \" \/ and anything else: our literal character
+    end,
+    json_unescape_until_quote(Rest, [Ch | Acc]);
+json_unescape_until_quote([C | Rest], Acc) ->
+    json_unescape_until_quote(Rest, [C | Acc]).
+
+%% Single \uXXXX (Rest starts after "\u"); a malformed escape is kept literally.
+json_unescape_u([H1, H2, H3, H4 | Rest] = All, Acc) ->
+    case hex4([H1, H2, H3, H4]) of
+        Cp when is_integer(Cp) ->
+            json_unescape_until_quote(Rest, lists:reverse(utf8_bytes(Cp)) ++ Acc);
+        _ ->
+            json_unescape_until_quote(All, [$u, $\\ | Acc])
+    end;
+json_unescape_u(Rest, Acc) ->
+    json_unescape_until_quote(Rest, [$u, $\\ | Acc]).
+
+hex4(Hex) ->
+    case catch list_to_integer(Hex, 16) of
+        N when is_integer(N) -> N;
+        _ -> undefined
+    end.
+
+%% UTF-8 bytes for a codepoint; a lone surrogate becomes U+FFFD.
+utf8_bytes(Cp) ->
+    case catch unicode:characters_to_binary([Cp]) of
+        B when is_binary(B) -> binary_to_list(B);
+        _ -> [16#EF, 16#BF, 16#BD]
+    end.
 
 %% Extract JSON array of strings from a field like "languages":["python","javascript",...]
 extract_json_array(Json, Field) ->
@@ -3652,13 +3783,4 @@ extract_array_elements([_ | Rest], Acc) ->
     extract_array_elements(Rest, Acc).
 
 extract_until_quote_with_rest(Str) ->
-    extract_until_quote_with_rest(Str, []).
-
-extract_until_quote_with_rest([], Acc) ->
-    {lists:reverse(Acc), []};
-extract_until_quote_with_rest([$\" | Rest], Acc) ->
-    {lists:reverse(Acc), Rest};
-extract_until_quote_with_rest([$\\, $\" | Rest], Acc) ->
-    extract_until_quote_with_rest(Rest, [$\" | Acc]);
-extract_until_quote_with_rest([C | Rest], Acc) ->
-    extract_until_quote_with_rest(Rest, [C | Acc]).
+    json_unescape_until_quote(Str, []).

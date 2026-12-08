@@ -1105,7 +1105,10 @@ function service_execute(id, command    , timestamp, signature, sig_input, sig_c
 # invalid job id or a job still running after SERVICE_JOB_MAX_WAIT seconds
 # exits 1: never a fake success.
 function service_exec_result(response    , job_id, endpoint, timestamp, signature, sig_input, cmd, line, job, status, delay, waited) {
-    if (response ~ /"stdout"[ \t\r\n]*:/) return response
+    # A queued / pending / running job is incomplete even with a (partial)
+    # stdout: only short-circuit on stdout once our job is not in flight.
+    status = json_str_field(response, "status")
+    if (response ~ /"stdout"[ \t\r\n]*:/ && status != "queued" && status != "pending" && status != "running") return response
     job_id = json_str_field(response, "job_id")
     if (job_id == "") return response
     if (length(job_id) > 128 || job_id !~ /^[A-Za-z0-9_-]+$/) {
@@ -1752,9 +1755,10 @@ function rewrite_accounts_csv(path, pk, new_secret    , n, lines, line, i, pos, 
     return write_private_atomic(path, out)
 }
 
-function json_string_field(s, key    , a) {
-    if (match(s, "\"" key "\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"", a)) return a[1]
-    return ""
+# Decoded JSON string value of key: escaped quotes never truncate it and
+# \n \t \" \\ \uXXXX are unescaped (delegates to json_str_field).
+function json_string_field(s, key) {
+    return json_str_field(s, key)
 }
 
 # POST /keys/self/rotate-secret, body {}, signed. Sets ROT_STATUS / ROT_BODY.
@@ -2803,7 +2807,7 @@ function paas_logs_fetch(source, lines, since, grep_pattern, level, json_output,
         return 1
     }
     if (code != "200") {
-        err = json_unescape(json_string_field(body, "error"))
+        err = json_string_field(body, "error")
         printf "Error: HTTP %s%s\n", code, (err != "" ? " — " err : "") > "/dev/stderr"
         return 1
     }
@@ -3186,7 +3190,7 @@ function service_env_set(id, content    , endpoint, tmp, timestamp, signature, s
     print response
 }
 
-function service_env_export(id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
+function service_env_export(id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response, cmd) {
     get_api_keys()
     endpoint = "/services/" path_id(id) "/env/export"
     json = "{}"
@@ -3211,11 +3215,12 @@ function service_env_export(id    , endpoint, json, tmp, timestamp, signature, s
     close(cmd); http_check()
     body_rm(tmp)
 
-    # Extract content field from response
-    if (match(response, /"content":"([^"]*)"/, arr)) {
-        content = arr[1]
-        gsub(/\\n/, "\n", content)
-        printf "%s", content
+    # Live API answers {"env": "..."}; older servers used "content". Print our
+    # decoded vault text, and raw JSON only when neither key is present.
+    if (response ~ /"env"[ \t\r\n]*:[ \t\r\n]*"/) {
+        printf "%s", json_str_field(response, "env")
+    } else if (response ~ /"content"[ \t\r\n]*:[ \t\r\n]*"/) {
+        printf "%s", json_str_field(response, "content")
     } else {
         print response
     }
