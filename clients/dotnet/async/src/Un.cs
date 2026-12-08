@@ -146,13 +146,13 @@ async Task CmdExecuteAsync(Args args)
             inputFiles.Add(new Dictionary<string, string>
             {
                 ["filename"] = Path.GetFileName(filepath),
-                ["content_base64"] = Convert.ToBase64String(content)
+                ["content"] = Convert.ToBase64String(content)
             });
         }
         payload["input_files"] = inputFiles;
     }
 
-    if (args.Artifacts) payload["return_artifacts"] = true;
+    if (args.Artifacts) payload["return_artifact"] = true;
     if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
@@ -708,14 +708,14 @@ async Task CmdServiceAsync(Args args)
     if (args.ServiceLogs != null)
     {
         var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceLogs)}/logs", HttpMethod.Get, null, publicKey, secretKey);
-        if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
+        if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
     if (args.ServiceTail != null)
     {
-        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceTail)}/logs?lines=9000", HttpMethod.Get, null, publicKey, secretKey);
-        if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
+        var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceTail)}/logs?all=true", HttpMethod.Get, null, publicKey, secretKey);
+        if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
@@ -905,7 +905,7 @@ async Task CmdServiceEnvAsync(Args args, string publicKey, string secretKey)
     {
         if (string.IsNullOrEmpty(target)) { Console.Error.WriteLine($"{RED}Error: service env export requires service ID{RESET}"); Environment.Exit(1); }
         var result = await ApiRequestAsync($"/services/{ValidatePathSegment(target)}/env/export", HttpMethod.Post, null, publicKey, secretKey);
-        if (result.TryGetValue("content", out var content) && content is JsonElement contentEl) Console.Write(contentEl.GetString());
+        if ((result.TryGetValue("env", out var content) || result.TryGetValue("content", out content)) && content is JsonElement contentEl) Console.Write(contentEl.GetString());
     }
     else if (action == "delete")
     {
@@ -987,6 +987,11 @@ async Task CmdImageAsync(Args args)
 
     if (args.ImageList || args.ImageFilter != null)
     {
+        if (args.ImageFilter != null && args.ImageFilter != "owned" && args.ImageFilter != "shared" && args.ImageFilter != "public")
+        {
+            Console.Error.WriteLine($"{RED}Error: invalid image filter '{args.ImageFilter}' (use owned, shared, or public){RESET}");
+            Environment.Exit(1);
+        }
         var listPath = args.ImageFilter != null ? $"/images/{args.ImageFilter}" : "/images";
         var result = await ApiRequestAsync(listPath, HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("images", out var images) && images is JsonElement imagesEl)

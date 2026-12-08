@@ -1353,7 +1353,7 @@ string service_redeploy(const string& service_id, const string& bootstrap, const
             content << file.rdbuf();
             string b64 = base64_encode(content.str());
             string filename = input_files[i].substr(input_files[i].find_last_of("/\\") + 1);
-            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
+            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
         }
         json << "]";
     }
@@ -2091,21 +2091,12 @@ void cmd_service_env(const string& action, const string& target, const vector<st
             exit(1);
         }
         string result = service_env_export(target, public_key, secret_key);
-        size_t content_pos = result.find("\"content\":\"");
-        if (content_pos != string::npos) {
-            content_pos += 11;
-            size_t end = result.find("\"", content_pos);
-            while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-            if (end != string::npos) {
-                string content = result.substr(content_pos, end - content_pos);
-                // Unescape
-                size_t pos = 0;
-                while ((pos = content.find("\\n", pos)) != string::npos) {
-                    content.replace(pos, 2, "\n");
-                }
-                cout << content;
-                if (!content.empty() && content.back() != '\n') cout << endl;
-            }
+        // API returns "env"; older servers used "content".
+        string content = json_scan_string(result, "env");
+        if (content.empty()) content = json_scan_string(result, "content");
+        if (!content.empty()) {
+            cout << content;
+            if (content.back() != '\n') cout << endl;
         } else {
             cerr << YELLOW << "Vault is empty" << RESET << endl;
         }
@@ -2146,7 +2137,7 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
         json << "}";
     }
 
-    if (artifacts) json << ",\"return_artifacts\":true";
+    if (artifacts) json << ",\"return_artifact\":true";
     if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
     if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
@@ -2240,7 +2231,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
             content << file.rdbuf();
             string b64 = base64_encode(content.str());
             string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
+            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
         }
         json << "]";
     }
@@ -2280,17 +2271,21 @@ void cmd_service(const string& name, const string& ports, const string& type, co
 
     if (!logs.empty()) {
         require_path_id(logs);
-        string auth_headers = build_auth_headers("GET", "/services/" + logs + "/logs", "", public_key, secret_key);
-        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + logs + "/logs") + " " + auth_headers;
-        exec_curl(cmd);
+        string result = service_logs(logs, true, public_key, secret_key);
+        string log_text = json_scan_string(result, "log");
+        if (log_text.empty()) log_text = json_scan_string(result, "logs");
+        cout << log_text;
+        if (!log_text.empty() && log_text.back() != '\n') cout << endl;
         return;
     }
 
     if (!tail.empty()) {
         require_path_id(tail);
-        string auth_headers = build_auth_headers("GET", "/services/" + tail + "/logs?lines=9000", "", public_key, secret_key);
-        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + tail + "/logs?lines=9000") + " " + auth_headers;
-        exec_curl(cmd);
+        string result = service_logs(tail, false, public_key, secret_key);
+        string log_text = json_scan_string(result, "log");
+        if (log_text.empty()) log_text = json_scan_string(result, "logs");
+        cout << log_text;
+        if (!log_text.empty() && log_text.back() != '\n') cout << endl;
         return;
     }
 
@@ -2431,7 +2426,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 content << file.rdbuf();
                 string b64 = base64_encode(content.str());
                 string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
+                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
             }
             json << "]";
         }
@@ -2532,7 +2527,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 content << file.rdbuf();
                 string b64 = base64_encode(content.str());
                 string filename = files[i].substr(files[i].find_last_of("/\\") + 1);
-                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content_base64\":\"" << b64 << "\"}";
+                json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\"" << b64 << "\"}";
             }
             json << "]";
         }
@@ -2618,13 +2613,104 @@ void cmd_languages(bool json_output, const string& public_key, const string& sec
     }
 }
 
-void cmd_image(bool list, const string& info, const string& del, const string& lock, const string& unlock,
+static void print_image_help(const char* prog) {
+    cout << "Usage: " << prog << " image [options]" << endl << endl;
+    cout << "Image options:" << endl;
+    cout << "  -l, --list               List all images" << endl;
+    cout << "  --owned                  List images we own (filter; implies --list)" << endl;
+    cout << "  --shared                 List images shared with us (filter; implies --list)" << endl;
+    cout << "  --public                 List public images (filter; implies --list)" << endl;
+    cout << "  --info ID                Get image details" << endl;
+    cout << "  --delete ID              Delete an image" << endl;
+    cout << "  --lock ID                Lock image to prevent deletion" << endl;
+    cout << "  --unlock ID              Unlock image" << endl;
+    cout << "  --publish ID             Publish image from service/snapshot (requires --source-type)" << endl;
+    cout << "  --source-type TYPE       Source type: service or snapshot" << endl;
+    cout << "  --description TEXT       Image description (for --publish / --clone)" << endl;
+    cout << "  --visibility ID MODE     Set visibility: private, unlisted, public" << endl;
+    cout << "  --spawn ID               Spawn new service from image" << endl;
+    cout << "  --clone ID               Clone an image" << endl;
+    cout << "  --grant ID KEY           Grant API key access to image" << endl;
+    cout << "  --revoke ID KEY          Revoke API key access to image" << endl;
+    cout << "  --trusted ID             List API keys trusted for image" << endl;
+    cout << "  --transfer ID KEY        Transfer image ownership to API key" << endl;
+    cout << "  --name NAME              Name for spawned service, published or cloned image" << endl;
+    cout << "  --ports PORTS            Ports for spawned service" << endl;
+}
+
+// Collect API keys from "trusted_keys" (fallback "trusted"): entries may be
+// strings or objects carrying "api_key" / "trusted_api_key".
+static vector<string> parse_trusted_keys(const string& body) {
+    vector<string> keys;
+    size_t pos = string::npos;
+    for (const char* field : {"trusted_keys", "trusted"}) {
+        string needle = string("\"") + field + "\"";
+        for (size_t p = body.find(needle); p != string::npos; p = body.find(needle, p + 1)) {
+            size_t i = p + needle.size();
+            while (i < body.size() && isspace((unsigned char)body[i])) i++;
+            if (i >= body.size() || body[i] != ':') continue;
+            i++;
+            while (i < body.size() && isspace((unsigned char)body[i])) i++;
+            if (i < body.size() && body[i] == '[') { pos = i + 1; break; }
+        }
+        if (pos != string::npos) break;
+    }
+    if (pos == string::npos) return keys;
+    size_t i = pos;
+    while (i < body.size()) {
+        while (i < body.size() && (isspace((unsigned char)body[i]) || body[i] == ',')) i++;
+        if (i >= body.size() || body[i] == ']') break;
+        if (body[i] == '"') {
+            string out;
+            for (i++; i < body.size() && body[i] != '"'; i++) {
+                if (body[i] == '\\' && i + 1 < body.size()) out += body[++i];
+                else out += body[i];
+            }
+            i++;
+            keys.push_back(out);
+        } else if (body[i] == '{') {
+            size_t start = i;
+            int depth = 0;
+            bool in_str = false;
+            for (; i < body.size(); i++) {
+                char c = body[i];
+                if (in_str) {
+                    if (c == '\\') i++;
+                    else if (c == '"') in_str = false;
+                } else if (c == '"') in_str = true;
+                else if (c == '{') depth++;
+                else if (c == '}') { if (--depth == 0) { i++; break; } }
+            }
+            string obj = body.substr(start, i - start);
+            string k = json_scan_string(obj, "api_key");
+            if (k.empty()) k = json_scan_string(obj, "trusted_api_key");
+            keys.push_back(k.empty() ? obj : k);
+        } else {
+            // Unexpected scalar; skip to next separator
+            while (i < body.size() && body[i] != ',' && body[i] != ']') i++;
+        }
+    }
+    return keys;
+}
+
+void cmd_image(bool list, const string& filter, const string& info, const string& del, const string& lock, const string& unlock,
                const string& publish, const string& source_type, const string& visibility_id, const string& visibility,
                const string& spawn, const string& clone, const string& name, const string& ports,
+               const string& description,
+               const string& grant_id, const string& grant_key,
+               const string& revoke_id, const string& revoke_key,
+               const string& trusted,
+               const string& transfer_id, const string& transfer_key,
                const string& public_key, const string& secret_key) {
+    if (!filter.empty() && filter != "owned" && filter != "shared" && filter != "public") {
+        cerr << RED << "Error: image list filter must be owned, shared, or public" << RESET << endl;
+        exit(1);
+    }
+
     if (list) {
-        string auth_headers = build_auth_headers("GET", "/images", "", public_key, secret_key);
-        string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/images") + " " + auth_headers;
+        string path = filter.empty() ? string("/images") : "/images/" + filter;
+        string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
         return;
     }
@@ -2670,10 +2756,14 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
             cerr << RED << "Error: --publish requires --source-type (service or snapshot)" << RESET << endl;
             exit(1);
         }
+        require_path_id(publish);
         ostringstream json;
         json << "{\"source_type\":\"" << escape_json(source_type) << "\",\"source_id\":\"" << escape_json(publish) << "\"";
         if (!name.empty()) {
             json << ",\"name\":\"" << escape_json(name) << "\"";
+        }
+        if (!description.empty()) {
+            json << ",\"description\":\"" << escape_json(description) << "\"";
         }
         json << "}";
         string path = "/images";
@@ -2740,6 +2830,10 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         if (!name.empty()) {
             json << "\"name\":\"" << escape_json(name) << "\"";
         }
+        if (!description.empty()) {
+            if (!name.empty()) json << ",";
+            json << "\"description\":\"" << escape_json(description) << "\"";
+        }
         json << "}";
         string path = "/images/" + clone + "/clone";
         string auth_headers = build_auth_headers("POST", path, json.str(), public_key, secret_key);
@@ -2751,9 +2845,54 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
         return;
     }
 
-    // Default: list images
-    string auth_headers = build_auth_headers("GET", "/images", "", public_key, secret_key);
-    string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/images") + " " + auth_headers;
+    if (!grant_id.empty()) {
+        require_path_id(grant_id);
+        string body = "{\"api_key\":\"" + escape_json(grant_key) + "\"}";
+        if (!exec_destructive_curl("POST", "/images/" + grant_id + "/grant", body, public_key, secret_key,
+                                   "Image " + grant_id + " access granted to " + grant_key)) exit(1);
+        return;
+    }
+
+    if (!revoke_id.empty()) {
+        require_path_id(revoke_id);
+        string body = "{\"api_key\":\"" + escape_json(revoke_key) + "\"}";
+        if (!exec_destructive_curl("POST", "/images/" + revoke_id + "/revoke", body, public_key, secret_key,
+                                   "Image " + revoke_id + " access revoked from " + revoke_key)) exit(1);
+        return;
+    }
+
+    if (!trusted.empty()) {
+        require_path_id(trusted);
+        string path = "/images/" + trusted + "/trusted";
+        string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
+        string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
+        auto [response, status] = exec_curl_with_status(cmd);
+        if (status < 200 || status >= 300) {
+            cerr << RED << "Error: HTTP " << status << RESET << endl;
+            if (!response.empty()) cerr << response << endl;
+            exit(1);
+        }
+        vector<string> keys = parse_trusted_keys(response);
+        if (keys.empty()) {
+            cout << "No trusted API keys." << endl;
+        } else {
+            for (const auto& k : keys) cout << k << endl;
+        }
+        return;
+    }
+
+    if (!transfer_id.empty()) {
+        require_path_id(transfer_id);
+        string body = "{\"to_api_key\":\"" + escape_json(transfer_key) + "\"}";
+        if (!exec_destructive_curl("POST", "/images/" + transfer_id + "/transfer", body, public_key, secret_key,
+                                   "Image " + transfer_id + " transferred to " + transfer_key)) exit(1);
+        return;
+    }
+
+    // Default: list images (honoring --owned / --shared / --public)
+    string path = filter.empty() ? string("/images") : "/images/" + filter;
+    string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
+    string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     cout << exec_curl(cmd) << endl;
 }
 
@@ -3248,12 +3387,31 @@ int main(int argc, char* argv[]) {
 
     if (cmd_type == "image") {
         bool list = false;
-        string info, del, lock, unlock, publish, source_type, visibility_id, visibility;
-        string spawn, clone, name, ports;
+        string filter, info, del, lock, unlock, publish, source_type, visibility_id, visibility;
+        string spawn, clone, name, ports, description;
+        string grant_id, grant_key, revoke_id, revoke_key, trusted, transfer_id, transfer_key;
 
         for (int i = 2; i < argc; i++) {
             string arg = argv[i];
-            if (arg == "--list" || arg == "-l") list = true;
+            if (arg == "--help" || arg == "-h") { print_image_help(argv[0]); return 0; }
+            else if (arg == "--list" || arg == "-l") list = true;
+            else if (arg == "--owned") filter = "owned";
+            else if (arg == "--shared") filter = "shared";
+            else if (arg == "--public") filter = "public";
+            else if (arg == "--description" && i+1 < argc) description = argv[++i];
+            else if (arg == "--grant" && i+2 < argc) {
+                grant_id = argv[++i];
+                grant_key = argv[++i];
+            }
+            else if (arg == "--revoke" && i+2 < argc) {
+                revoke_id = argv[++i];
+                revoke_key = argv[++i];
+            }
+            else if (arg == "--trusted" && i+1 < argc) trusted = argv[++i];
+            else if (arg == "--transfer" && i+2 < argc) {
+                transfer_id = argv[++i];
+                transfer_key = argv[++i];
+            }
             else if (arg == "--info" && i+1 < argc) info = argv[++i];
             else if (arg == "--delete" && i+1 < argc) del = argv[++i];
             else if (arg == "--lock" && i+1 < argc) lock = argv[++i];
@@ -3272,7 +3430,9 @@ int main(int argc, char* argv[]) {
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
-        cmd_image(list, info, del, lock, unlock, publish, source_type, visibility_id, visibility, spawn, clone, name, ports, public_key, secret_key);
+        cmd_image(list, filter, info, del, lock, unlock, publish, source_type, visibility_id, visibility, spawn, clone, name, ports,
+                  description, grant_id, grant_key, revoke_id, revoke_key, trusted, transfer_id, transfer_key,
+                  public_key, secret_key);
         return 0;
     }
 

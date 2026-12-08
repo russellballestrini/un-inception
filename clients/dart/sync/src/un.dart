@@ -208,6 +208,15 @@ class Args {
   String? imageClone;
   String? imageName;
   String? imagePorts;
+  String? imageFilter; // owned | shared | public
+  String? imageGrant;
+  String? imageGrantKey;
+  String? imageRevoke;
+  String? imageRevokeKey;
+  String? imageTrusted;
+  String? imageTransfer;
+  String? imageTransferKey;
+  String? imageDescription;
   // Snapshot command options
   bool snapshotList = false;
   String? snapshotInfo;
@@ -294,6 +303,24 @@ List<String?> getApiKeys(String? argsKey, {String? argsPublicKey, int? account})
 
   stderr.writeln('${red}Error: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY not set$reset');
   exit(1);
+}
+
+final RegExp _pathSegmentRe = RegExp(r'^[A-Za-z0-9._-]+$');
+
+/// Validate an ID before interpolating it into a URL path. Rejects null/empty,
+/// length > 256, any '..' sequence, and any char outside [A-Za-z0-9._-].
+/// Throws an Exception (caught by main) so no request is ever sent.
+String validatePathSegment(String? id) {
+  if (id == null || id.isEmpty) {
+    throw Exception('Invalid ID: must not be empty');
+  }
+  if (id.length > 256) {
+    throw Exception('Invalid ID: exceeds 256 characters');
+  }
+  if (id.contains('..') || !_pathSegmentRe.hasMatch(id)) {
+    throw Exception("Invalid ID: '$id' (allowed: A-Z a-z 0-9 . _ -)");
+  }
+  return id;
 }
 
 String detectLanguage(String filename) {
@@ -740,7 +767,7 @@ Future<String> buildEnvContent(List<String> envs, String? envFile) async {
 }
 
 Future<Map<String, dynamic>> serviceEnvStatus(String serviceId, String publicKey, String? secretKey) async {
-  return await apiRequestCurl('/services/$serviceId/env', 'GET', null, publicKey, secretKey);
+  return await apiRequestCurl('/services/${validatePathSegment(serviceId)}/env', 'GET', null, publicKey, secretKey);
 }
 
 Future<bool> serviceEnvSet(String serviceId, String envContent, String publicKey, String? secretKey) async {
@@ -748,17 +775,17 @@ Future<bool> serviceEnvSet(String serviceId, String envContent, String publicKey
     stderr.writeln('${red}Error: Env content exceeds maximum size of 64KB$reset');
     return false;
   }
-  final result = await apiRequestTextCurl('/services/$serviceId/env', 'PUT', envContent, publicKey, secretKey);
+  final result = await apiRequestTextCurl('/services/${validatePathSegment(serviceId)}/env', 'PUT', envContent, publicKey, secretKey);
   return result != null;
 }
 
 Future<Map<String, dynamic>> serviceEnvExport(String serviceId, String publicKey, String? secretKey) async {
-  return await apiRequestCurl('/services/$serviceId/env/export', 'POST', '{}', publicKey, secretKey);
+  return await apiRequestCurl('/services/${validatePathSegment(serviceId)}/env/export', 'POST', '{}', publicKey, secretKey);
 }
 
 Future<bool> serviceEnvDelete(String serviceId, String publicKey, String? secretKey) async {
   try {
-    await apiRequestCurl('/services/$serviceId/env', 'DELETE', null, publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(serviceId)}/env', 'DELETE', null, publicKey, secretKey);
     return true;
   } catch (e) {
     return false;
@@ -813,7 +840,7 @@ Future<void> cmdServiceEnv(Args args) async {
         exit(1);
       }
       final result = await serviceEnvExport(target, publicKey, secretKey);
-      final content = result['content'] as String?;
+      final content = (result['env'] ?? result['content']) as String?;
       if (content != null) stdout.write(content);
       break;
     case 'delete':
@@ -866,14 +893,14 @@ Future<void> cmdExecute(Args args) async {
       final content = await File(filepath).readAsBytes();
       inputFiles.add({
         'filename': filepath.split('/').last,
-        'content_base64': base64Encode(content),
+        'content': base64Encode(content),
       });
     }
     payload['input_files'] = inputFiles;
   }
 
   if (args.artifacts) {
-    payload['return_artifacts'] = true;
+    payload['return_artifact'] = true;
   }
   if (args.network != null) {
     payload['network_mode'] = args.network;
@@ -947,7 +974,7 @@ Future<void> cmdSession(Args args) async {
   }
 
   if (args.sessionKill != null) {
-    await apiRequestCurl('/sessions/${args.sessionKill}', 'DELETE', null, publicKey, secretKey);
+    await apiRequestCurl('/sessions/${validatePathSegment(args.sessionKill)}', 'DELETE', null, publicKey, secretKey);
     print('${green}Session terminated: ${args.sessionKill}$reset');
     return;
   }
@@ -977,7 +1004,7 @@ Future<void> cmdSession(Args args) async {
       final content = await file.readAsBytes();
       inputFiles.add({
         'filename': filepath.split('/').last,
-        'content_base64': base64Encode(content),
+        'content': base64Encode(content),
       });
     }
     payload['input_files'] = inputFiles;
@@ -1018,38 +1045,38 @@ Future<void> cmdService(Args args) async {
   }
 
   if (args.serviceInfo != null) {
-    final result = await apiRequestCurl('/services/${args.serviceInfo}', 'GET', null, publicKey, secretKey);
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceInfo)}', 'GET', null, publicKey, secretKey);
     print(jsonEncode(result));
     return;
   }
 
   if (args.serviceLogs != null) {
-    final result = await apiRequestCurl('/services/${args.serviceLogs}/logs', 'GET', null, publicKey, secretKey);
-    print(result['logs'] ?? '');
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceLogs)}/logs', 'GET', null, publicKey, secretKey);
+    print(result['log'] ?? result['logs'] ?? '');
     return;
   }
 
   if (args.serviceTail != null) {
-    final result = await apiRequestCurl('/services/${args.serviceTail}/logs?lines=9000', 'GET', null, publicKey, secretKey);
-    print(result['logs'] ?? '');
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceTail)}/logs?all=true', 'GET', null, publicKey, secretKey);
+    print(result['log'] ?? result['logs'] ?? '');
     return;
   }
 
   if (args.serviceSleep != null) {
-    await apiRequestCurl('/services/${args.serviceSleep}/freeze', 'POST', null, publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceSleep)}/freeze', 'POST', null, publicKey, secretKey);
     print('${green}Service frozen: ${args.serviceSleep}$reset');
     return;
   }
 
   if (args.serviceWake != null) {
-    await apiRequestCurl('/services/${args.serviceWake}/unfreeze', 'POST', null, publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceWake)}/unfreeze', 'POST', null, publicKey, secretKey);
     print('${green}Service unfreezing: ${args.serviceWake}$reset');
     return;
   }
 
   if (args.serviceUnfreezeOnDemand != null) {
     final payload = {'unfreeze_on_demand': args.serviceUnfreezeOnDemandEnabled};
-    await apiRequestCurl('/services/${args.serviceUnfreezeOnDemand}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceUnfreezeOnDemand)}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
     final status = args.serviceUnfreezeOnDemandEnabled ? 'enabled' : 'disabled';
     print('${green}Unfreeze-on-demand $status for service: ${args.serviceUnfreezeOnDemand}$reset');
     return;
@@ -1057,16 +1084,16 @@ Future<void> cmdService(Args args) async {
 
   if (args.serviceShowFreezePage != null) {
     final payload = {'show_freeze_page': args.serviceShowFreezePageEnabled};
-    await apiRequestCurl('/services/${args.serviceShowFreezePage}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceShowFreezePage)}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
     final status = args.serviceShowFreezePageEnabled ? 'enabled' : 'disabled';
     print('${green}Show-freeze-page $status for service: ${args.serviceShowFreezePage}$reset');
     return;
   }
 
   if (args.serviceDestroy != null) {
-    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/services/${args.serviceDestroy}', 'DELETE', null, publicKey, secretKey);
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/services/${validatePathSegment(args.serviceDestroy)}', 'DELETE', null, publicKey, secretKey);
     if (statusCode == 428) {
-      if (await handleSudoChallenge(responseBody, '/services/${args.serviceDestroy}', 'DELETE', null, publicKey, secretKey)) {
+      if (await handleSudoChallenge(responseBody, '/services/${validatePathSegment(args.serviceDestroy)}', 'DELETE', null, publicKey, secretKey)) {
         print('${green}Service destroyed: ${args.serviceDestroy}$reset');
       } else {
         stderr.writeln('${red}Error: Failed to destroy service (OTP verification failed)$reset');
@@ -1087,7 +1114,7 @@ Future<void> cmdService(Args args) async {
       exit(1);
     }
     final payload = {'vcpu': args.serviceResizeVcpu};
-    await apiRequestCurl('/services/${args.serviceResize}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
+    await apiRequestCurl('/services/${validatePathSegment(args.serviceResize)}', 'PATCH', jsonEncode(payload), publicKey, secretKey);
     final ram = args.serviceResizeVcpu * 2;
     print('${green}Service resized to ${args.serviceResizeVcpu} vCPU, $ram GB RAM$reset');
     return;
@@ -1097,7 +1124,7 @@ Future<void> cmdService(Args args) async {
     final payload = <String, dynamic>{
       'command': args.serviceCommand,
     };
-    final result = await apiRequestCurl('/services/${args.serviceExecute}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceExecute)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
     final stdoutText = result['stdout'] as String?;
     final stderrText = result['stderr'] as String?;
     if (stdoutText != null && stdoutText.isNotEmpty) {
@@ -1114,7 +1141,7 @@ Future<void> cmdService(Args args) async {
     final payload = <String, dynamic>{
       'command': 'cat /tmp/bootstrap.sh',
     };
-    final result = await apiRequestCurl('/services/${args.serviceDumpBootstrap}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceDumpBootstrap)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
 
     final bootstrap = result['stdout'] as String?;
     if (bootstrap != null && bootstrap.isNotEmpty) {
@@ -1184,7 +1211,7 @@ Future<void> cmdService(Args args) async {
         final content = await file.readAsBytes();
         inputFiles.add({
           'filename': filepath.split('/').last,
-          'content_base64': base64Encode(content),
+          'content': base64Encode(content),
         });
       }
       payload['input_files'] = inputFiles;
@@ -1253,22 +1280,48 @@ Future<void> cmdImage(Args args) async {
   final publicKey = keys[0]!;
   final secretKey = keys[1];
 
-  if (args.imageList) {
-    final result = await apiRequestCurl('/images', 'GET', null, publicKey, secretKey);
+  if (args.imageGrant != null) {
+    await imageGrantAccess(args.imageGrant!, args.imageGrantKey!, publicKey, secretKey);
+    return;
+  }
+
+  if (args.imageRevoke != null) {
+    await imageRevokeAccess(args.imageRevoke!, args.imageRevokeKey!, publicKey, secretKey);
+    return;
+  }
+
+  if (args.imageTrusted != null) {
+    await imageListTrusted(args.imageTrusted!, publicKey, secretKey);
+    return;
+  }
+
+  if (args.imageTransfer != null) {
+    await imageTransfer(args.imageTransfer!, args.imageTransferKey!, publicKey, secretKey);
+    return;
+  }
+
+  if (args.imageList || args.imageFilter != null) {
+    final filter = args.imageFilter;
+    if (filter != null && filter != 'owned' && filter != 'shared' && filter != 'public') {
+      stderr.writeln('${red}Error: invalid image filter: $filter$reset');
+      exit(1);
+    }
+    final endpoint = filter == null ? '/images' : '/images/$filter';
+    final result = await apiRequestCurl(endpoint, 'GET', null, publicKey, secretKey);
     print(jsonEncode(result));
     return;
   }
 
   if (args.imageInfo != null) {
-    final result = await apiRequestCurl('/images/${args.imageInfo}', 'GET', null, publicKey, secretKey);
+    final result = await apiRequestCurl('/images/${validatePathSegment(args.imageInfo)}', 'GET', null, publicKey, secretKey);
     print(jsonEncode(result));
     return;
   }
 
   if (args.imageDelete != null) {
-    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/images/${args.imageDelete}', 'DELETE', null, publicKey, secretKey);
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/images/${validatePathSegment(args.imageDelete)}', 'DELETE', null, publicKey, secretKey);
     if (statusCode == 428) {
-      if (await handleSudoChallenge(responseBody, '/images/${args.imageDelete}', 'DELETE', null, publicKey, secretKey)) {
+      if (await handleSudoChallenge(responseBody, '/images/${validatePathSegment(args.imageDelete)}', 'DELETE', null, publicKey, secretKey)) {
         print('${green}Image deleted: ${args.imageDelete}$reset');
       } else {
         stderr.writeln('${red}Error: Failed to delete image (OTP verification failed)$reset');
@@ -1284,15 +1337,15 @@ Future<void> cmdImage(Args args) async {
   }
 
   if (args.imageLock != null) {
-    await apiRequestCurl('/images/${args.imageLock}/lock', 'POST', null, publicKey, secretKey);
+    await apiRequestCurl('/images/${validatePathSegment(args.imageLock)}/lock', 'POST', null, publicKey, secretKey);
     print('${green}Image locked: ${args.imageLock}$reset');
     return;
   }
 
   if (args.imageUnlock != null) {
-    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/images/${args.imageUnlock}/unlock', 'POST', null, publicKey, secretKey);
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/images/${validatePathSegment(args.imageUnlock)}/unlock', 'POST', null, publicKey, secretKey);
     if (statusCode == 428) {
-      if (await handleSudoChallenge(responseBody, '/images/${args.imageUnlock}/unlock', 'POST', null, publicKey, secretKey)) {
+      if (await handleSudoChallenge(responseBody, '/images/${validatePathSegment(args.imageUnlock)}/unlock', 'POST', null, publicKey, secretKey)) {
         print('${green}Image unlocked: ${args.imageUnlock}$reset');
       } else {
         stderr.writeln('${red}Error: Failed to unlock image (OTP verification failed)$reset');
@@ -1319,6 +1372,9 @@ Future<void> cmdImage(Args args) async {
     if (args.imageName != null) {
       payload['name'] = args.imageName;
     }
+    if (args.imageDescription != null) {
+      payload['description'] = args.imageDescription;
+    }
     final result = await apiRequestCurl('/images', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Image published$reset');
     print(jsonEncode(result));
@@ -1331,7 +1387,7 @@ Future<void> cmdImage(Args args) async {
       exit(1);
     }
     final payload = {'visibility': args.imageVisibilityMode};
-    await apiRequestCurl('/images/${args.imageVisibility}/visibility', 'POST', jsonEncode(payload), publicKey, secretKey);
+    await apiRequestCurl('/images/${validatePathSegment(args.imageVisibility)}/visibility', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Image visibility set to ${args.imageVisibilityMode}$reset');
     return;
   }
@@ -1344,7 +1400,7 @@ Future<void> cmdImage(Args args) async {
     if (args.imagePorts != null) {
       payload['ports'] = args.imagePorts!.split(',').map((p) => int.parse(p.trim())).toList();
     }
-    final result = await apiRequestCurl('/images/${args.imageSpawn}/spawn', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/images/${validatePathSegment(args.imageSpawn)}/spawn', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Service spawned from image$reset');
     print(jsonEncode(result));
     return;
@@ -1355,38 +1411,52 @@ Future<void> cmdImage(Args args) async {
     if (args.imageName != null) {
       payload['name'] = args.imageName;
     }
-    final result = await apiRequestCurl('/images/${args.imageClone}/clone', 'POST', jsonEncode(payload), publicKey, secretKey);
+    if (args.imageDescription != null) {
+      payload['description'] = args.imageDescription;
+    }
+    final result = await apiRequestCurl('/images/${validatePathSegment(args.imageClone)}/clone', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Image cloned$reset');
     print(jsonEncode(result));
     return;
   }
 
-  stderr.writeln('${red}Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID$reset');
+  stderr.writeln('${red}Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --owned, --shared, --public, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY$reset');
   exit(1);
 }
 
 // Image access management functions
 Future<void> imageGrantAccess(String id, String trustedKey, String publicKey, String? secretKey) async {
   final payload = {'api_key': trustedKey};
-  await apiRequestCurl('/images/$id/grant', 'POST', jsonEncode(payload), publicKey, secretKey);
-  print('${green}Access granted to: $trustedKey$reset');
+  await apiRequestCurl('/images/${validatePathSegment(id)}/grant', 'POST', jsonEncode(payload), publicKey, secretKey);
+  print('${green}Image $id access granted to $trustedKey$reset');
 }
 
 Future<void> imageRevokeAccess(String id, String trustedKey, String publicKey, String? secretKey) async {
   final payload = {'api_key': trustedKey};
-  await apiRequestCurl('/images/$id/revoke', 'POST', jsonEncode(payload), publicKey, secretKey);
-  print('${green}Access revoked from: $trustedKey$reset');
+  await apiRequestCurl('/images/${validatePathSegment(id)}/revoke', 'POST', jsonEncode(payload), publicKey, secretKey);
+  print('${green}Image $id access revoked from $trustedKey$reset');
 }
 
 Future<void> imageListTrusted(String id, String publicKey, String? secretKey) async {
-  final result = await apiRequestCurl('/images/$id/trusted', 'GET', null, publicKey, secretKey);
-  print(jsonEncode(result));
+  final result = await apiRequestCurl('/images/${validatePathSegment(id)}/trusted', 'GET', null, publicKey, secretKey);
+  final keys = (result['trusted_keys'] ?? result['trusted']) as List? ?? [];
+  if (keys.isEmpty) {
+    print('No trusted API keys.');
+    return;
+  }
+  for (final k in keys) {
+    if (k is Map) {
+      print((k['api_key'] ?? k['trusted_api_key'] ?? '').toString());
+    } else {
+      print(k.toString());
+    }
+  }
 }
 
 Future<void> imageTransfer(String id, String toKey, String publicKey, String? secretKey) async {
   final payload = {'to_api_key': toKey};
-  await apiRequestCurl('/images/$id/transfer', 'POST', jsonEncode(payload), publicKey, secretKey);
-  print('${green}Image transferred to: $toKey$reset');
+  await apiRequestCurl('/images/${validatePathSegment(id)}/transfer', 'POST', jsonEncode(payload), publicKey, secretKey);
+  print('${green}Image $id transferred to $toKey$reset');
 }
 
 // Snapshot functions
@@ -1402,7 +1472,7 @@ Future<void> cmdSnapshot(Args args) async {
   }
 
   if (args.snapshotInfo != null) {
-    final result = await apiRequestCurl('/snapshots/${args.snapshotInfo}', 'GET', null, publicKey, secretKey);
+    final result = await apiRequestCurl('/snapshots/${validatePathSegment(args.snapshotInfo)}', 'GET', null, publicKey, secretKey);
     print(jsonEncode(result));
     return;
   }
@@ -1440,15 +1510,15 @@ Future<void> cmdSnapshot(Args args) async {
   }
 
   if (args.snapshotRestore != null) {
-    await apiRequestCurl('/snapshots/${args.snapshotRestore}/restore', 'POST', '{}', publicKey, secretKey);
+    await apiRequestCurl('/snapshots/${validatePathSegment(args.snapshotRestore)}/restore', 'POST', '{}', publicKey, secretKey);
     print('${green}Snapshot restored: ${args.snapshotRestore}$reset');
     return;
   }
 
   if (args.snapshotDelete != null) {
-    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/snapshots/${args.snapshotDelete}', 'DELETE', null, publicKey, secretKey);
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/snapshots/${validatePathSegment(args.snapshotDelete)}', 'DELETE', null, publicKey, secretKey);
     if (statusCode == 428) {
-      if (await handleSudoChallenge(responseBody, '/snapshots/${args.snapshotDelete}', 'DELETE', null, publicKey, secretKey)) {
+      if (await handleSudoChallenge(responseBody, '/snapshots/${validatePathSegment(args.snapshotDelete)}', 'DELETE', null, publicKey, secretKey)) {
         print('${green}Snapshot deleted: ${args.snapshotDelete}$reset');
       } else {
         stderr.writeln('${red}Error: Failed to delete snapshot (OTP verification failed)$reset');
@@ -1464,15 +1534,15 @@ Future<void> cmdSnapshot(Args args) async {
   }
 
   if (args.snapshotLock != null) {
-    await apiRequestCurl('/snapshots/${args.snapshotLock}/lock', 'POST', '{}', publicKey, secretKey);
+    await apiRequestCurl('/snapshots/${validatePathSegment(args.snapshotLock)}/lock', 'POST', '{}', publicKey, secretKey);
     print('${green}Snapshot locked: ${args.snapshotLock}$reset');
     return;
   }
 
   if (args.snapshotUnlock != null) {
-    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/snapshots/${args.snapshotUnlock}/unlock', 'POST', '{}', publicKey, secretKey);
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus('/snapshots/${validatePathSegment(args.snapshotUnlock)}/unlock', 'POST', '{}', publicKey, secretKey);
     if (statusCode == 428) {
-      if (await handleSudoChallenge(responseBody, '/snapshots/${args.snapshotUnlock}/unlock', 'POST', '{}', publicKey, secretKey)) {
+      if (await handleSudoChallenge(responseBody, '/snapshots/${validatePathSegment(args.snapshotUnlock)}/unlock', 'POST', '{}', publicKey, secretKey)) {
         print('${green}Snapshot unlocked: ${args.snapshotUnlock}$reset');
       } else {
         stderr.writeln('${red}Error: Failed to unlock snapshot (OTP verification failed)$reset');
@@ -1500,7 +1570,7 @@ Future<void> cmdSnapshot(Args args) async {
     if (args.snapshotShell != null) {
       payload['shell'] = args.snapshotShell;
     }
-    final result = await apiRequestCurl('/snapshots/${args.snapshotClone}/clone', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await apiRequestCurl('/snapshots/${validatePathSegment(args.snapshotClone)}/clone', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Snapshot cloned$reset');
     print(jsonEncode(result));
     return;
@@ -1512,24 +1582,24 @@ Future<void> cmdSnapshot(Args args) async {
 
 // Session additional functions
 Future<void> sessionInfo(String id, String publicKey, String? secretKey) async {
-  final result = await apiRequestCurl('/sessions/$id', 'GET', null, publicKey, secretKey);
+  final result = await apiRequestCurl('/sessions/${validatePathSegment(id)}', 'GET', null, publicKey, secretKey);
   print(jsonEncode(result));
 }
 
 Future<void> sessionBoost(String id, int vcpu, String publicKey, String? secretKey) async {
   final payload = {'vcpu': vcpu};
-  await apiRequestCurl('/sessions/$id/boost', 'POST', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/sessions/${validatePathSegment(id)}/boost', 'POST', jsonEncode(payload), publicKey, secretKey);
   print('${green}Session boosted to $vcpu vCPU$reset');
 }
 
 Future<void> sessionUnboost(String id, String publicKey, String? secretKey) async {
-  await apiRequestCurl('/sessions/$id/unboost', 'POST', '{}', publicKey, secretKey);
+  await apiRequestCurl('/sessions/${validatePathSegment(id)}/unboost', 'POST', '{}', publicKey, secretKey);
   print('${green}Session unboosted to 1 vCPU$reset');
 }
 
 Future<void> sessionExecuteCmd(String id, String command, String publicKey, String? secretKey) async {
   final payload = {'language': 'bash', 'code': command};
-  final result = await apiRequestCurl('/sessions/$id/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+  final result = await apiRequestCurl('/sessions/${validatePathSegment(id)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
   final stdoutText = result['stdout'] as String?;
   final stderrText = result['stderr'] as String?;
   if (stdoutText != null && stdoutText.isNotEmpty) {
@@ -1542,14 +1612,14 @@ Future<void> sessionExecuteCmd(String id, String command, String publicKey, Stri
 
 // Service additional functions
 Future<void> serviceLock(String id, String publicKey, String? secretKey) async {
-  await apiRequestCurl('/services/$id/lock', 'POST', '{}', publicKey, secretKey);
+  await apiRequestCurl('/services/${validatePathSegment(id)}/lock', 'POST', '{}', publicKey, secretKey);
   print('${green}Service locked: $id$reset');
 }
 
 Future<void> serviceUnlock(String id, String publicKey, String? secretKey) async {
-  final (statusCode, responseBody) = await apiRequestCurlWithStatus('/services/$id/unlock', 'POST', '{}', publicKey, secretKey);
+  final (statusCode, responseBody) = await apiRequestCurlWithStatus('/services/${validatePathSegment(id)}/unlock', 'POST', '{}', publicKey, secretKey);
   if (statusCode == 428) {
-    if (await handleSudoChallenge(responseBody, '/services/$id/unlock', 'POST', '{}', publicKey, secretKey)) {
+    if (await handleSudoChallenge(responseBody, '/services/${validatePathSegment(id)}/unlock', 'POST', '{}', publicKey, secretKey)) {
       print('${green}Service unlocked: $id$reset');
     } else {
       stderr.writeln('${red}Error: Failed to unlock service (OTP verification failed)$reset');
@@ -1565,7 +1635,7 @@ Future<void> serviceUnlock(String id, String publicKey, String? secretKey) async
 
 Future<void> serviceRedeploy(String id, String? bootstrap, String publicKey, String? secretKey) async {
   final payload = bootstrap != null ? {'bootstrap': bootstrap} : <String, dynamic>{};
-  await apiRequestCurl('/services/$id/redeploy', 'POST', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/services/${validatePathSegment(id)}/redeploy', 'POST', jsonEncode(payload), publicKey, secretKey);
   print('${green}Service redeploying: $id$reset');
 }
 
@@ -2472,6 +2542,45 @@ Args parseArgs(List<String> argv) {
       case '--source-type':
         args.imageSourceType = argv[++i];
         break;
+      case '--owned':
+        args.imageFilter = 'owned';
+        break;
+      case '--shared':
+        args.imageFilter = 'shared';
+        break;
+      case '--public':
+        args.imageFilter = 'public';
+        break;
+      case '--grant':
+        if (i + 2 >= argv.length) {
+          stderr.writeln('${red}Error: --grant requires ID and KEY$reset');
+          exit(1);
+        }
+        args.imageGrant = argv[++i];
+        args.imageGrantKey = argv[++i];
+        break;
+      case '--revoke':
+        if (i + 2 >= argv.length) {
+          stderr.writeln('${red}Error: --revoke requires ID and KEY$reset');
+          exit(1);
+        }
+        args.imageRevoke = argv[++i];
+        args.imageRevokeKey = argv[++i];
+        break;
+      case '--trusted':
+        args.imageTrusted = argv[++i];
+        break;
+      case '--transfer':
+        if (i + 2 >= argv.length) {
+          stderr.writeln('${red}Error: --transfer requires ID and KEY$reset');
+          exit(1);
+        }
+        args.imageTransfer = argv[++i];
+        args.imageTransferKey = argv[++i];
+        break;
+      case '--description':
+        args.imageDescription = argv[++i];
+        break;
       case '--visibility':
         if (args.command == 'image') {
           args.imageVisibility = argv[++i];
@@ -2584,7 +2693,7 @@ Service options:
   --env-file FILE   Load vault variables from file
   --info ID         Get service details
   --logs ID         Get all logs
-  --tail ID         Get last 9000 lines
+  --tail ID         Get full log history
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
   --unfreeze-on-demand ID   Set unfreeze-on-demand for service
@@ -2610,13 +2719,21 @@ Image options:
   --delete ID       Delete an image
   --lock ID         Lock image to prevent deletion
   --unlock ID       Unlock image
+  --owned           List images you own
+  --shared          List images shared with you
+  --public          List public images
   --publish ID      Publish image from service/snapshot (requires --source-type)
+  --description TEXT    Description for published image (with --publish)
   --source-type TYPE    Source type: service or snapshot
   --visibility ID MODE  Set visibility: private, unlisted, or public
   --spawn ID        Spawn new service from image
   --clone ID        Clone an image
   --name NAME       Name for spawned service or cloned image
   --ports PORTS     Ports for spawned service
+  --grant ID KEY    Grant API key access to image
+  --revoke ID KEY   Revoke API key access to image
+  --trusted ID      List API keys trusted for image
+  --transfer ID KEY Transfer image ownership to API key
 
 Snapshot options:
   -l, --list        List all snapshots

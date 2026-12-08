@@ -204,7 +204,7 @@ class Un
                 inputFiles.Add(new Dictionary<string, string>
                 {
                     ["filename"] = Path.GetFileName(filepath),
-                    ["content_base64"] = Convert.ToBase64String(content)
+                    ["content"] = Convert.ToBase64String(content)
                 });
             }
             payload["input_files"] = inputFiles;
@@ -212,7 +212,7 @@ class Un
 
         if (args.Artifacts)
         {
-            payload["return_artifacts"] = true;
+            payload["return_artifact"] = true;
         }
         if (args.Network != null)
         {
@@ -962,9 +962,23 @@ class Un
     {
         var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
 
-        if (args.ImageList)
+        bool imageOtherAction = args.ImageInfo != null || args.ImageDelete != null || args.ImageLock != null
+            || args.ImageUnlock != null || args.ImagePublish != null || args.ImageVisibility != null
+            || args.ImageSpawn != null || args.ImageClone != null || args.ImageGrant != null
+            || args.ImageRevoke != null || args.ImageTrusted != null || args.ImageTransfer != null;
+        if (args.ImageList || (args.ImageFilter != null && !imageOtherAction))
         {
-            var result = ApiRequest("/images", "GET", null, publicKey, secretKey);
+            string listPath = "/images";
+            if (args.ImageFilter != null)
+            {
+                if (args.ImageFilter != "owned" && args.ImageFilter != "shared" && args.ImageFilter != "public")
+                {
+                    Console.Error.WriteLine($"{RED}Error: image list filter must be owned, shared, or public{RESET}");
+                    Environment.Exit(1);
+                }
+                listPath = "/images/" + args.ImageFilter;
+            }
+            var result = ApiRequest(listPath, "GET", null, publicKey, secretKey);
             var images = result.ContainsKey("images") ? result["images"] as List<object> : null;
             if (images == null || images.Count == 0)
             {
@@ -1023,6 +1037,7 @@ class Un
                 ["source_id"] = args.ImagePublish
             };
             if (args.ServiceName != null) payload["name"] = args.ServiceName;
+            if (args.ImageDescription != null) payload["description"] = args.ImageDescription;
 
             var result = ApiRequest("/images", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image published: {IdFrom(result)}{RESET}");
@@ -1060,13 +1075,80 @@ class Un
         {
             var payload = new Dictionary<string, object>();
             if (args.ServiceName != null) payload["name"] = args.ServiceName;
+            if (args.ImageDescription != null) payload["description"] = args.ImageDescription;
 
             var result = ApiRequest($"/images/{Un.Seg(args.ImageClone)}/clone", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image cloned: {IdFrom(result)}{RESET}");
             return;
         }
 
-        Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone{RESET}");
+        if (args.ImageGrant != null)
+        {
+            if (args.ImageGrantKey == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --grant requires ID and KEY{RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { ["api_key"] = args.ImageGrantKey };
+            ApiRequest($"/images/{Un.Seg(args.ImageGrant)}/grant", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image {args.ImageGrant} access granted to {args.ImageGrantKey}{RESET}");
+            return;
+        }
+
+        if (args.ImageRevoke != null)
+        {
+            if (args.ImageRevokeKey == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --revoke requires ID and KEY{RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { ["api_key"] = args.ImageRevokeKey };
+            ApiRequest($"/images/{Un.Seg(args.ImageRevoke)}/revoke", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image {args.ImageRevoke} access revoked from {args.ImageRevokeKey}{RESET}");
+            return;
+        }
+
+        if (args.ImageTrusted != null)
+        {
+            var result = ApiRequest($"/images/{Un.Seg(args.ImageTrusted)}/trusted", "GET", null, publicKey, secretKey);
+            List<object> keys = null;
+            if (result.ContainsKey("trusted_keys")) keys = result["trusted_keys"] as List<object>;
+            if (keys == null && result.ContainsKey("trusted")) keys = result["trusted"] as List<object>;
+            if (keys == null || keys.Count == 0)
+            {
+                Console.WriteLine("No trusted API keys.");
+                return;
+            }
+            foreach (var k in keys)
+            {
+                if (k is Dictionary<string, object> kd)
+                {
+                    string key = FieldOf(kd, "api_key");
+                    if (key.Length == 0) key = FieldOf(kd, "trusted_api_key");
+                    Console.WriteLine(key);
+                }
+                else if (k != null)
+                {
+                    Console.WriteLine(k.ToString());
+                }
+            }
+            return;
+        }
+
+        if (args.ImageTransfer != null)
+        {
+            if (args.ImageTransferKey == null)
+            {
+                Console.Error.WriteLine($"{RED}Error: --transfer requires ID and KEY{RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { ["to_api_key"] = args.ImageTransferKey };
+            ApiRequest($"/images/{Un.Seg(args.ImageTransfer)}/transfer", "POST", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Image {args.ImageTransfer} transferred to {args.ImageTransferKey}{RESET}");
+            return;
+        }
+
+        Console.Error.WriteLine($"{RED}Error: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer{RESET}");
         Environment.Exit(1);
     }
 
@@ -1118,14 +1200,14 @@ class Un
         if (args.ServiceLogs != null)
         {
             var result = ApiRequest($"/services/{Un.Seg(args.ServiceLogs)}/logs", "GET", null, publicKey, secretKey);
-            Console.WriteLine(result.ContainsKey("logs") ? result["logs"] : "");
+            Console.WriteLine(result.ContainsKey("log") ? result["log"] : (result.ContainsKey("logs") ? result["logs"] : ""));
             return;
         }
 
         if (args.ServiceTail != null)
         {
-            var result = ApiRequest($"/services/{Un.Seg(args.ServiceTail)}/logs?lines=9000", "GET", null, publicKey, secretKey);
-            Console.WriteLine(result.ContainsKey("logs") ? result["logs"] : "");
+            var result = ApiRequest($"/services/{Un.Seg(args.ServiceTail)}/logs?all=true", "GET", null, publicKey, secretKey);
+            Console.WriteLine(result.ContainsKey("log") ? result["log"] : (result.ContainsKey("logs") ? result["logs"] : ""));
             return;
         }
 
@@ -1790,7 +1872,11 @@ class Un
                 Environment.Exit(1);
             }
             var result = ServiceEnvExport(target, publicKey, secretKey);
-            if (result.ContainsKey("content"))
+            if (result.ContainsKey("env"))
+            {
+                Console.Write(result["env"]);
+            }
+            else if (result.ContainsKey("content"))
             {
                 Console.Write(result["content"]);
             }
@@ -2125,6 +2211,15 @@ class Un
         public string ImageVisibilityMode = null;
         public string ImageSpawn = null;
         public string ImageClone = null;
+        public string ImageFilter = null;
+        public string ImageGrant = null;
+        public string ImageGrantKey = null;
+        public string ImageRevoke = null;
+        public string ImageRevokeKey = null;
+        public string ImageTrusted = null;
+        public string ImageTransfer = null;
+        public string ImageTransferKey = null;
+        public string ImageDescription = null;
         public bool KeyBuyCredit = false;
         public bool KeyRotate = false;
         public string KeyOtp = null;
@@ -2220,6 +2315,26 @@ class Un
                 if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageVisibilityMode = args[++i];
             }
             else if (arg == "--spawn") result.ImageSpawn = args[++i];
+            else if (arg == "--owned" && result.Command == "image") result.ImageFilter = "owned";
+            else if (arg == "--shared" && result.Command == "image") result.ImageFilter = "shared";
+            else if (arg == "--public" && result.Command == "image") result.ImageFilter = "public";
+            else if (arg == "--description") result.ImageDescription = args[++i];
+            else if (arg == "--trusted") result.ImageTrusted = args[++i];
+            else if (arg == "--grant")
+            {
+                result.ImageGrant = args[++i];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageGrantKey = args[++i];
+            }
+            else if (arg == "--revoke")
+            {
+                result.ImageRevoke = args[++i];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageRevokeKey = args[++i];
+            }
+            else if (arg == "--transfer")
+            {
+                result.ImageTransfer = args[++i];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageTransferKey = args[++i];
+            }
             else if (arg == "--logs") result.ServiceLogs = args[++i];
             else if (arg == "--tail") result.ServiceTail = args[++i];
             else if (arg == "--freeze") result.ServiceSleep = args[++i];
@@ -2718,16 +2833,24 @@ Snapshot options:
 
 Image options:
   --list            List all images
+  --owned           List only images you own
+  --shared          List only images shared with you
+  --public          List only public images
   --info ID         Get image details
   --delete ID       Delete image
   --lock ID         Prevent deletion
   --unlock ID       Allow deletion
   --publish ID      Publish from service/snapshot (requires --source-type)
   --source-type TYPE   Source type: service or snapshot
+  --description TEXT   Description for published / cloned image
   --name NAME       Name for published image / spawned service / clone
   --visibility ID MODE   Set visibility (private/unlisted/public)
   --spawn ID        Spawn new service from image
   --clone ID        Clone image
+  --grant ID KEY    Grant an API key access to an image
+  --revoke ID KEY   Revoke an API key's access to an image
+  --trusted ID      List API keys trusted for an image
+  --transfer ID KEY Transfer image ownership to another API key
 
 Key options:
   --buy-credit      Open browser to buy credit
@@ -3148,7 +3271,16 @@ public static class Unsandbox
             foreach (var p in ports.Split(',')) portList.Add(int.Parse(p.Trim()));
             payload["ports"] = portList;
         }
-        if (domains != null) payload["domains"] = domains;
+        if (domains != null)
+        {
+            var domainList = new List<string>();
+            foreach (var d in domains.Split(','))
+            {
+                var t = d.Trim();
+                if (t.Length > 0) domainList.Add(t);
+            }
+            if (domainList.Count > 0) payload["custom_domains"] = domainList;
+        }
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
         if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
@@ -3223,9 +3355,9 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var endpoint = allLogs ? $"/services/{Un.Seg(serviceId)}/logs?lines=9000" : $"/services/{Un.Seg(serviceId)}/logs";
+            var endpoint = allLogs ? $"/services/{Un.Seg(serviceId)}/logs?all=true" : $"/services/{Un.Seg(serviceId)}/logs";
             var result = ApiCall(endpoint, "GET", null, pk, sk);
-            return GetString(result, "logs");
+            return GetString(result, "log") ?? GetString(result, "logs");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3279,7 +3411,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/services/{Un.Seg(serviceId)}/env/export", "POST", null, pk, sk);
-            return GetString(result, "content");
+            return GetString(result, "env") ?? GetString(result, "content");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3406,7 +3538,12 @@ public static class Unsandbox
     public static List<ImageInfo> ImageList(string filter = null, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var endpoint = !string.IsNullOrEmpty(filter) ? "/images/" + Uri.EscapeDataString(filter) : "/images";
+        if (!string.IsNullOrEmpty(filter) && filter != "owned" && filter != "shared" && filter != "public")
+        {
+            _lastError = $"Invalid image filter: '{filter}' (must be owned, shared, or public)";
+            return new List<ImageInfo>();
+        }
+        var endpoint = !string.IsNullOrEmpty(filter) ? "/images/" + filter : "/images";
         try
         {
             var result = ApiCall(endpoint, "GET", null, pk, sk);
@@ -3495,9 +3632,21 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/images/{Un.Seg(imageId)}/trusted", "GET", null, pk, sk);
-            if (result.ContainsKey("trusted_keys") && result["trusted_keys"] is List<object> keys)
-                return keys.ConvertAll(x => x.ToString());
-            return new List<string>();
+            List<object> keys = null;
+            if (result.ContainsKey("trusted_keys")) keys = result["trusted_keys"] as List<object>;
+            if (keys == null && result.ContainsKey("trusted")) keys = result["trusted"] as List<object>;
+            var trusted = new List<string>();
+            if (keys == null) return trusted;
+            foreach (var k in keys)
+            {
+                if (k is Dictionary<string, object> kd)
+                {
+                    var key = GetString(kd, "api_key") ?? GetString(kd, "trusted_api_key");
+                    if (key != null) trusted.Add(key);
+                }
+                else if (k != null) trusted.Add(k.ToString());
+            }
+            return trusted;
         }
         catch (Exception ex) { _lastError = ex.Message; return new List<string>(); }
     }

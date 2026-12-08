@@ -933,9 +933,9 @@ def execute(String language, String code, Map options = [:]) {
     if (options.inputFiles) {
         payload.input_files = options.inputFiles.collect { f ->
             if (f.contentBase64 || f.content_base64) {
-                return [filename: f.filename, content_base64: f.contentBase64 ?: f.content_base64]
+                return [filename: f.filename, content: f.contentBase64 ?: f.content_base64]
             } else if (f.content) {
-                return [filename: f.filename, content_base64: f.content.bytes.encodeBase64().toString()]
+                return [filename: f.filename, content: f.content.bytes.encodeBase64().toString()]
             }
             return f
         }
@@ -982,9 +982,9 @@ def executeAsync(String language, String code, Map options = [:]) {
     if (options.inputFiles) {
         payload.input_files = options.inputFiles.collect { f ->
             if (f.contentBase64 || f.content_base64) {
-                return [filename: f.filename, content_base64: f.contentBase64 ?: f.content_base64]
+                return [filename: f.filename, content: f.contentBase64 ?: f.content_base64]
             } else if (f.content) {
-                return [filename: f.filename, content_base64: f.content.bytes.encodeBase64().toString()]
+                return [filename: f.filename, content: f.content.bytes.encodeBase64().toString()]
             }
             return f
         }
@@ -1362,7 +1362,11 @@ def serviceCreate(String name, Map options = [:]) {
     def payload = [name: name]
     if (targetOs) payload.os = targetOs
     if (options.ports) payload.ports = options.ports.split(',').collect { it.trim().toInteger() }
-    if (options.domains) payload.domains = options.domains
+    if (options.domains) {
+        def domainList = (options.domains instanceof Collection ? options.domains : options.domains.toString().split(','))
+            .collect { it.toString().trim() }.findAll { it }
+        if (domainList) payload.custom_domains = domainList
+    }
     if (options.bootstrap) payload.bootstrap = options.bootstrap
     if (options.networkMode) payload.network_mode = options.networkMode
     def result = apiRequest('/services', 'POST', payload, publicKey, secretKey)
@@ -1433,7 +1437,7 @@ def serviceLogs(String serviceId, boolean allLogs = false, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def path = allLogs ? "/services/${pathId(serviceId, 'service ID')}/logs?all=true" : "/services/${pathId(serviceId, 'service ID')}/logs"
     def result = apiRequest(path, 'GET', null, publicKey, secretKey)
-    return result.logs
+    return result.log ?: result.logs
 }
 
 /**
@@ -2368,6 +2372,15 @@ class Args {
     String imageClone = null
     String imageName = null
     String imagePorts = null
+    String imageFilter = null
+    String imageDescription = null
+    String imageGrant = null
+    String imageGrantKey = null
+    String imageRevoke = null
+    String imageRevokeKey = null
+    String imageTrusted = null
+    String imageTransfer = null
+    String imageTransferKey = null
     List<String> svcEnvs = []
     String svcEnvFile = null
     String envAction = null
@@ -2588,7 +2601,7 @@ def cmdSession(args) {
                 System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
                 System.exit(1)
             }
-            return [filename: f.name, content_base64: f.bytes.encodeBase64().toString()]
+            return [filename: f.name, content: f.bytes.encodeBase64().toString()]
         }
     }
 
@@ -2671,8 +2684,12 @@ def cmdSnapshot(args) {
 def cmdImage(args) {
     def (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex ?: -1)
 
-    if (args.imageList) {
-        def output = apiRequest('/images', 'GET', null, publicKey, secretKey)
+    def hasImageAction = args.imageInfo || args.imageDelete || args.imageLock || args.imageUnlock ||
+        args.imagePublish || args.imageVisibility || args.imageSpawn || args.imageClone ||
+        args.imageGrant || args.imageRevoke || args.imageTrusted || args.imageTransfer
+    if (args.imageList || (args.imageFilter && !hasImageAction)) {
+        def path = args.imageFilter ? "/images/${pathId(args.imageFilter, 'image filter')}" : '/images'
+        def output = apiRequest(path, 'GET', null, publicKey, secretKey)
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
@@ -2708,6 +2725,7 @@ def cmdImage(args) {
         }
         def payload = [source_type: args.imageSourceType, source_id: args.imagePublish]
         if (args.imageName) payload.name = args.imageName
+        if (args.imageDescription) payload.description = args.imageDescription
         def output = apiRequest("/images", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Image published${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
@@ -2738,13 +2756,49 @@ def cmdImage(args) {
     if (args.imageClone) {
         def payload = [:]
         if (args.imageName) payload.name = args.imageName
+        if (args.imageDescription) payload.description = args.imageDescription
         def output = apiRequest("/images/${pathId(args.imageClone, 'image ID')}/clone", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Image cloned${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
-    System.err.println("${RED}Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID${RESET}")
+    def creds = [publicKey: publicKey, secretKey: secretKey]
+
+    if (args.imageGrant) {
+        imageGrantAccess(pathId(args.imageGrant, 'image ID'), args.imageGrantKey, creds)
+        println("${GREEN}Image ${args.imageGrant} access granted to ${args.imageGrantKey}${RESET}")
+        return
+    }
+
+    if (args.imageRevoke) {
+        imageRevokeAccess(pathId(args.imageRevoke, 'image ID'), args.imageRevokeKey, creds)
+        println("${GREEN}Image ${args.imageRevoke} access revoked from ${args.imageRevokeKey}${RESET}")
+        return
+    }
+
+    if (args.imageTrusted) {
+        def keys = imageListTrusted(pathId(args.imageTrusted, 'image ID'), creds)
+        if (!keys) {
+            println('No trusted API keys.')
+        }
+        keys.each { k ->
+            if (k instanceof Map) {
+                println(k.api_key ?: k.trusted_api_key ?: JsonOutput.toJson(k))
+            } else {
+                println(k)
+            }
+        }
+        return
+    }
+
+    if (args.imageTransfer) {
+        imageTransfer(pathId(args.imageTransfer, 'image ID'), args.imageTransferKey, creds)
+        println("${GREEN}Image ${args.imageTransfer} transferred to ${args.imageTransferKey}${RESET}")
+        return
+    }
+
+    System.err.println("${RED}Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY${RESET}")
     System.exit(1)
 }
 
@@ -3137,14 +3191,14 @@ def cmdService(args) {
     }
 
     if (args.serviceLogs) {
-        def output = apiRequest("/services/${pathId(args.serviceLogs, 'service ID')}/logs", 'GET', null, publicKey, secretKey)
-        println(output.logs ?: '')
+        def output = apiRequest("/services/${pathId(args.serviceLogs, 'service ID')}/logs?all=true", 'GET', null, publicKey, secretKey)
+        println(output.log ?: output.logs ?: '')
         return
     }
 
     if (args.serviceTail) {
-        def output = apiRequest("/services/${pathId(args.serviceTail, 'service ID')}/logs?lines=9000", 'GET', null, publicKey, secretKey)
-        println(output.logs ?: '')
+        def output = apiRequest("/services/${pathId(args.serviceTail, 'service ID')}/logs", 'GET', null, publicKey, secretKey)
+        println(output.log ?: output.logs ?: '')
         return
     }
 
@@ -3248,7 +3302,7 @@ def cmdService(args) {
                     System.err.println("${RED}Error: Input file not found: ${filepath}${RESET}")
                     System.exit(1)
                 }
-                return [filename: f.name, content_base64: f.bytes.encodeBase64().toString()]
+                return [filename: f.name, content: f.bytes.encodeBase64().toString()]
             }
         }
 
@@ -3432,6 +3486,33 @@ def parseArgs(argv) {
             case '--spawn':
                 if (args.command == 'image') args.imageSpawn = argv[++i]
                 break
+            case '--owned':
+            case '--shared':
+            case '--public':
+                if (args.command == 'image') args.imageFilter = argv[i].substring(2)
+                break
+            case '--description':
+                args.imageDescription = argv[++i]
+                break
+            case '--grant':
+            case '--revoke':
+            case '--transfer':
+                def flag = argv[i]
+                if (i + 2 >= argv.size()) {
+                    System.err.println("${RED}Error: ${flag} requires ID and API key${RESET}")
+                    System.exit(1)
+                }
+                def imgId = argv[++i]
+                def imgKey = argv[++i]
+                if (args.command == 'image') {
+                    if (flag == '--grant') { args.imageGrant = imgId; args.imageGrantKey = imgKey }
+                    else if (flag == '--revoke') { args.imageRevoke = imgId; args.imageRevokeKey = imgKey }
+                    else { args.imageTransfer = imgId; args.imageTransferKey = imgKey }
+                }
+                break
+            case '--trusted':
+                if (args.command == 'image') args.imageTrusted = argv[++i]
+                break
             case '--type':
                 if (args.command == 'snapshot') args.snapshotType = argv[++i]
                 else args.serviceType = argv[++i]
@@ -3560,7 +3641,7 @@ Service options:
   --env-file FILE     Load env vars from file
   --info ID           Get service details
   --logs ID           Get all logs
-  --tail ID           Get last 9000 lines
+  --tail ID           Get recent logs
   --freeze ID         Freeze service
   --unfreeze ID       Unfreeze service
   --destroy ID        Destroy service
@@ -3585,15 +3666,23 @@ Key options:
 
 Image options:
   --list              List images
+  --owned             List images you own
+  --shared            List images shared with you
+  --public            List public images
   --info ID           Get image details
   --delete ID         Delete an image
   --lock ID           Lock image to prevent deletion
   --unlock ID         Unlock image
   --publish ID        Publish image from service/snapshot (requires --source-type)
   --source-type TYPE  Source type: service or snapshot
+  --description TEXT  Image description (with --publish or --clone)
   --visibility ID MODE  Set visibility: private, unlisted, or public
   --spawn ID          Spawn new service from image
   --clone ID          Clone an image
+  --grant ID KEY      Grant API key access to an image
+  --revoke ID KEY     Revoke API key access to an image
+  --trusted ID        List API keys trusted for an image
+  --transfer ID KEY   Transfer image ownership to API key
   --name NAME         Name for spawned service or cloned image
   --ports PORTS       Ports for spawned service
 

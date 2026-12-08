@@ -102,13 +102,13 @@ void CmdExecute(Args args)
             inputFiles.Add(new Dictionary<string, string>
             {
                 ["filename"] = Path.GetFileName(filepath),
-                ["content_base64"] = Convert.ToBase64String(content)
+                ["content"] = Convert.ToBase64String(content)
             });
         }
         payload["input_files"] = inputFiles;
     }
 
-    if (args.Artifacts) payload["return_artifacts"] = true;
+    if (args.Artifacts) payload["return_artifact"] = true;
     if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
@@ -692,14 +692,14 @@ void CmdService(Args args)
     if (args.ServiceLogs != null)
     {
         var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceLogs)}/logs", HttpMethod.Get, null, publicKey, secretKey);
-        if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
+        if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
     if (args.ServiceTail != null)
     {
-        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceTail)}/logs?lines=9000", HttpMethod.Get, null, publicKey, secretKey);
-        if (result.TryGetValue("logs", out var logs) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
+        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceTail)}/logs?all=true", HttpMethod.Get, null, publicKey, secretKey);
+        if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
@@ -927,7 +927,7 @@ void CmdServiceEnv(Args args, string publicKey, string secretKey)
     {
         if (string.IsNullOrEmpty(target)) { Console.Error.WriteLine($"{RED}Error: service env export requires service ID{RESET}"); Environment.Exit(1); }
         var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(target)}/env/export", HttpMethod.Post, null, publicKey, secretKey);
-        if (result.TryGetValue("content", out var content) && content is JsonElement contentEl) Console.Write(contentEl.GetString());
+        if ((result.TryGetValue("env", out var content) || result.TryGetValue("content", out content)) && content is JsonElement contentEl) Console.Write(contentEl.GetString());
     }
     else if (action == "delete")
     {
@@ -1013,9 +1013,15 @@ void CmdImage(Args args)
 {
     var (publicKey, secretKey) = GetApiKeys(args.ApiKey, args.Account);
 
-    if (args.ImageList)
+    if (args.ImageList || args.ImageFilter != null)
     {
-        var result = ApiRequest("/images", HttpMethod.Get, null, publicKey, secretKey);
+        if (args.ImageFilter != null && args.ImageFilter != "owned" && args.ImageFilter != "shared" && args.ImageFilter != "public")
+        {
+            Console.Error.WriteLine($"{RED}Error: invalid image filter '{args.ImageFilter}' (use owned, shared, or public){RESET}");
+            Environment.Exit(1);
+        }
+        var listPath = args.ImageFilter != null ? $"/images/{args.ImageFilter}" : "/images";
+        var result = ApiRequest(listPath, HttpMethod.Get, null, publicKey, secretKey);
         if (result.TryGetValue("images", out var images) && images is JsonElement imagesEl)
         {
             var imageList = imagesEl.EnumerateArray().ToList();
@@ -1060,6 +1066,7 @@ void CmdImage(Args args)
         var payload = new Dictionary<string, object> { ["source_id"] = args.ImagePublish };
         if (args.ImageSourceType != null) payload["source_type"] = args.ImageSourceType;
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
+        if (!string.IsNullOrEmpty(args.ImageDescription)) payload["description"] = args.ImageDescription;
 
         var result = ApiRequest("/images", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1072,6 +1079,55 @@ void CmdImage(Args args)
         var payload = new Dictionary<string, object> { ["visibility"] = args.ImageVisibilityMode ?? "private" };
         ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageVisibility)}/visibility", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image visibility set to {args.ImageVisibilityMode}: {args.ImageVisibility}{RESET}");
+        return;
+    }
+
+    if (args.ImageGrant != null)
+    {
+        var payload = new Dictionary<string, object> { ["api_key"] = args.ImageAccessKey! };
+        ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageGrant)}/grant", HttpMethod.Post, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Image {args.ImageGrant} access granted to {args.ImageAccessKey}{RESET}");
+        return;
+    }
+
+    if (args.ImageRevoke != null)
+    {
+        var payload = new Dictionary<string, object> { ["api_key"] = args.ImageAccessKey! };
+        ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageRevoke)}/revoke", HttpMethod.Post, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Image {args.ImageRevoke} access revoked from {args.ImageAccessKey}{RESET}");
+        return;
+    }
+
+    if (args.ImageTrusted != null)
+    {
+        var result = ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageTrusted)}/trusted", HttpMethod.Get, null, publicKey, secretKey);
+        object? keysObj = null;
+        if (!result.TryGetValue("trusted_keys", out keysObj)) result.TryGetValue("trusted", out keysObj);
+        var count = 0;
+        if (keysObj is JsonElement keysEl && keysEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var k in keysEl.EnumerateArray())
+            {
+                string? key = null;
+                if (k.ValueKind == JsonValueKind.String) key = k.GetString();
+                else if (k.ValueKind == JsonValueKind.Object)
+                {
+                    if (k.TryGetProperty("api_key", out var ak) && ak.ValueKind == JsonValueKind.String) key = ak.GetString();
+                }
+                if (string.IsNullOrEmpty(key)) continue;
+                Console.WriteLine(key);
+                count++;
+            }
+        }
+        if (count == 0) Console.WriteLine("No trusted API keys.");
+        return;
+    }
+
+    if (args.ImageTransfer != null)
+    {
+        var payload = new Dictionary<string, object> { ["to_api_key"] = args.ImageAccessKey! };
+        ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageTransfer)}/transfer", HttpMethod.Post, payload, publicKey, secretKey);
+        Console.WriteLine($"{GREEN}Image {args.ImageTransfer} transferred to {args.ImageAccessKey}{RESET}");
         return;
     }
 
@@ -1093,6 +1149,7 @@ void CmdImage(Args args)
     {
         var payload = new Dictionary<string, object>();
         if (args.ServiceName != null) payload["name"] = args.ServiceName;
+        if (!string.IsNullOrEmpty(args.ImageDescription)) payload["description"] = args.ImageDescription;
 
         var result = ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
         var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
@@ -1100,7 +1157,7 @@ void CmdImage(Args args)
         return;
     }
 
-    Console.Error.WriteLine($"{RED}Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone{RESET}");
+    Console.Error.WriteLine($"{RED}Error: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --grant, --revoke, --trusted, --transfer, --spawn, or --clone{RESET}");
     Environment.Exit(1);
 }
 
@@ -1504,6 +1561,23 @@ Args ParseArgs(string[] args)
             if (i + 1 < args.Length && !args[i + 1].StartsWith("-")) result.ImageVisibilityMode = args[++i];
         }
         else if (arg == "--spawn") result.ImageSpawn = args[++i];
+        else if (arg == "--description") result.ImageDescription = args[++i];
+        else if (result.Command == "image" && (arg == "--owned" || arg == "--shared" || arg == "--public"))
+            result.ImageFilter = arg.Substring(2);
+        else if (result.Command == "image" && (arg == "--grant" || arg == "--revoke" || arg == "--transfer"))
+        {
+            if (i + 2 >= args.Length)
+            {
+                Console.Error.WriteLine($"{RED}Error: {arg} requires ID and KEY{RESET}");
+                Environment.Exit(1);
+            }
+            var imgId = args[++i];
+            result.ImageAccessKey = args[++i];
+            if (arg == "--grant") result.ImageGrant = imgId;
+            else if (arg == "--revoke") result.ImageRevoke = imgId;
+            else result.ImageTransfer = imgId;
+        }
+        else if (result.Command == "image" && arg == "--trusted") result.ImageTrusted = args[++i];
         else if (arg == "--json") result.LanguagesJson = true;
         else if (!arg.StartsWith("-")) result.SourceFile = arg;
     }
@@ -1818,9 +1892,17 @@ Image options:
   --unlock ID       Allow deletion
   --publish ID      Publish from service/snapshot
   --source-type TYPE   Source type: service or snapshot
+  --description TEXT   Description for published image (with --publish/--clone)
   --visibility ID MODE   Set visibility (private/unlisted/public)
   --spawn ID        Spawn new service from image
   --clone ID        Clone image
+  --owned           List images you own
+  --shared          List images shared with you
+  --public          List public images
+  --grant ID KEY    Grant API key access to image
+  --revoke ID KEY   Revoke API key access to image
+  --trusted ID      List API keys trusted on image
+  --transfer ID KEY Transfer image ownership to API key
 
 Languages options:
   --json            Output as JSON array
@@ -2222,7 +2304,7 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["name"] = name };
         if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
-        if (domains != null) payload["domains"] = domains;
+        if (domains != null) payload["custom_domains"] = domains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
         if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
@@ -2297,9 +2379,9 @@ public static class Unsandbox
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         try
         {
-            var endpoint = allLogs ? $"/services/{ValidatePathSegment(serviceId)}/logs?lines=9000" : $"/services/{ValidatePathSegment(serviceId)}/logs";
+            var endpoint = allLogs ? $"/services/{ValidatePathSegment(serviceId)}/logs?all=true" : $"/services/{ValidatePathSegment(serviceId)}/logs";
             var result = ApiCall(endpoint, HttpMethod.Get, null, pk, sk);
-            return GetString(result, "logs");
+            return result.ContainsKey("log") ? GetString(result, "log") : GetString(result, "logs");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2307,7 +2389,7 @@ public static class Unsandbox
     public static ExecuteResult? ServiceExecute(string serviceId, string command, int timeoutMs = 30000, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["command"] = command, ["timeout_ms"] = timeoutMs };
+        var payload = new Dictionary<string, object> { ["command"] = command, ["timeout"] = timeoutMs };
         try
         {
             var result = ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/execute", HttpMethod.Post, payload, pk, sk);
@@ -2353,7 +2435,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/env/export", HttpMethod.Post, null, pk, sk);
-            return GetString(result, "content");
+            return result.ContainsKey("env") ? GetString(result, "env") : GetString(result, "content");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2564,8 +2646,11 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/trusted", HttpMethod.Get, null, pk, sk);
-            if (result.TryGetValue("trusted_keys", out var obj) && obj is JsonElement el)
-                return el.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList();
+            if ((result.TryGetValue("trusted_keys", out var obj) || result.TryGetValue("trusted", out obj)) && obj is JsonElement el && el.ValueKind == JsonValueKind.Array)
+                return el.EnumerateArray().Select(x =>
+                    x.ValueKind == JsonValueKind.String ? x.GetString() ?? ""
+                    : x.ValueKind == JsonValueKind.Object && x.TryGetProperty("api_key", out var ak) && ak.ValueKind == JsonValueKind.String ? ak.GetString() ?? ""
+                    : "").Where(x => !string.IsNullOrEmpty(x)).ToList();
             return new List<string>();
         }
         catch (Exception ex) { _lastError = ex.Message; return new List<string>(); }
@@ -2922,7 +3007,7 @@ class Args
     public string? ImageInfo, ImageDelete, ImageLock, ImageUnlock;
     public string? ImagePublish, ImageSourceType, ImageVisibility, ImageVisibilityMode;
     public string? ImageSpawn, ImageClone;
-    public string? ImageGrantAccess, ImageRevokeAccess, ImageTransfer;
+    public string? ImageFilter, ImageGrant, ImageRevoke, ImageAccessKey, ImageTrusted, ImageTransfer, ImageDescription;
     public bool LanguagesJson;
 }
 

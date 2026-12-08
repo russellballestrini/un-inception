@@ -1650,10 +1650,16 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
         string authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey);
         string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s -d '{}'`, shellQuote(API_BASE ~ "/services/" ~ target ~ "/env/export"), authHeaders);
         string response = execCurl(cmd);
-        string content = extractJsonField(response, "content");
+        // API returns "env"; older servers used "content".
+        JSONValue root;
+        try { root = parseJSON(response); } catch (Exception) {}
+        string content = jStr(root, "env");
+        if (content.empty) content = jStr(root, "content");
         if (!content.empty) {
-            content = content.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\");
             write(content);
+            if (!content.endsWith("\n")) writeln();
+        } else {
+            stderr.writefln("%sVault is empty%s", YELLOW, RESET);
         }
         return;
     }
@@ -1704,7 +1710,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
         json ~= "}";
     }
 
-    if (artifacts) json ~= `,"return_artifacts":true`;
+    if (artifacts) json ~= `,"return_artifact":true`;
     if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
@@ -1771,19 +1777,16 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         return;
     }
 
-    if (!logs.empty) {
-        string path = format("/services/%s/logs", pathId(logs));
-        string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ logs ~ "/logs"), authHeaders);
-        write(execCurl(cmd));
-        return;
-    }
-
-    if (!tail.empty) {
-        string path = format("/services/%s/logs", pathId(tail));
-        string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/services/" ~ tail ~ "/logs?lines=9000"), authHeaders);
-        write(execCurl(cmd));
+    if (!logs.empty || !tail.empty) {
+        // --logs: full history (?all=true); --tail: API default recent lines.
+        bool allLogs = !logs.empty;
+        string response = serviceLogs(allLogs ? logs : tail, allLogs, publicKey, secretKey);
+        JSONValue root;
+        try { root = parseJSON(response); } catch (Exception) {}
+        string logText = jStr(root, "log");
+        if (logText.empty) logText = jStr(root, "logs");
+        write(logText);
+        if (!logText.empty && !logText.endsWith("\n")) writeln();
         return;
     }
 
@@ -1958,12 +1961,47 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     exit(1);
 }
 
-void cmdImage(bool list, string info, string del, string lock, string unlock,
+void printImageHelp(string prog) {
+    writefln("Usage: %s image [options]", prog);
+    writeln();
+    writeln("Image options:");
+    writeln("  -l, --list               List all images");
+    writeln("  --owned                  List images we own (filter; implies --list)");
+    writeln("  --shared                 List images shared with us (filter; implies --list)");
+    writeln("  --public                 List public images (filter; implies --list)");
+    writeln("  --info ID                Get image details");
+    writeln("  --delete ID              Delete an image");
+    writeln("  --lock ID                Lock image to prevent deletion");
+    writeln("  --unlock ID              Unlock image");
+    writeln("  --publish ID             Publish image from service/snapshot (requires --source-type)");
+    writeln("  --source-type TYPE       Source type: service or snapshot");
+    writeln("  --description TEXT       Image description (for --publish / --clone)");
+    writeln("  --visibility ID MODE     Set visibility: private, unlisted, public");
+    writeln("  --spawn ID               Spawn new service from image");
+    writeln("  --clone ID               Clone an image");
+    writeln("  --grant ID KEY           Grant API key access to image");
+    writeln("  --revoke ID KEY          Revoke API key access to image");
+    writeln("  --trusted ID             List API keys trusted for image");
+    writeln("  --transfer ID KEY        Transfer image ownership to API key");
+    writeln("  --name NAME              Name for spawned service, published or cloned image");
+    writeln("  --ports PORTS            Ports for spawned service");
+}
+
+void cmdImage(bool list, string filter, string info, string del, string lock, string unlock,
               string publish, string sourceType, string visibilityId, string visibility,
-              string spawn, string clone, string name, string ports, string publicKey, string secretKey) {
+              string spawn, string clone, string name, string ports, string description,
+              string grantId, string grantKey, string revokeId, string revokeKey,
+              string trusted, string transferId, string transferKey,
+              string publicKey, string secretKey) {
+    if (!filter.empty && filter != "owned" && filter != "shared" && filter != "public") {
+        stderr.writefln("%sError: image list filter must be owned, shared, or public%s", RED, RESET);
+        exit(1);
+    }
+    string listPath = filter.empty ? "/images" : "/images/" ~ filter;
+
     if (list) {
-        string authHeaders = buildAuthHeaders("GET", "/images", "", publicKey, secretKey);
-        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/images"), authHeaders);
+        string authHeaders = buildAuthHeaders("GET", listPath, "", publicKey, secretKey);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ listPath), authHeaders);
         writeln(execCurl(cmd));
         return;
     }
@@ -2003,9 +2041,12 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
             stderr.writefln("%sError: --publish requires --source-type (service or snapshot)%s", RED, RESET);
             exit(1);
         }
-        string json = format(`{"source_type":"%s","source_id":"%s"`, escapeJson(sourceType), escapeJson(publish));
+        string json = format(`{"source_type":"%s","source_id":"%s"`, escapeJson(sourceType), escapeJson(pathId(publish)));
         if (!name.empty) {
             json ~= format(`,"name":"%s"`, escapeJson(name));
+        }
+        if (!description.empty) {
+            json ~= format(`,"description":"%s"`, escapeJson(description));
         }
         json ~= "}";
         string path = "/images";
@@ -2055,6 +2096,10 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         if (!name.empty) {
             json ~= format(`"name":"%s"`, escapeJson(name));
         }
+        if (!description.empty) {
+            if (!name.empty) json ~= ",";
+            json ~= format(`"description":"%s"`, escapeJson(description));
+        }
         json ~= "}";
         string path = format("/images/%s/clone", pathId(clone));
         string authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey);
@@ -2064,9 +2109,71 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         return;
     }
 
-    // Default: list images
-    string authHeaders = buildAuthHeaders("GET", "/images", "", publicKey, secretKey);
-    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/images"), authHeaders);
+    if (!grantId.empty) {
+        string path = format("/images/%s/grant", pathId(grantId));
+        string json = format(`{"api_key":"%s"}`, escapeJson(grantKey));
+        if (!execDestructiveCurl("POST", path, json, publicKey, secretKey,
+                                 format("Image %s access granted to %s", grantId, grantKey))) exit(1);
+        return;
+    }
+
+    if (!revokeId.empty) {
+        string path = format("/images/%s/revoke", pathId(revokeId));
+        string json = format(`{"api_key":"%s"}`, escapeJson(revokeKey));
+        if (!execDestructiveCurl("POST", path, json, publicKey, secretKey,
+                                 format("Image %s access revoked from %s", revokeId, revokeKey))) exit(1);
+        return;
+    }
+
+    if (!trusted.empty) {
+        string path = format("/images/%s/trusted", pathId(trusted));
+        string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+        auto result = execCurlWithStatus(cmd);
+        if (result.status < 200 || result.status >= 300) {
+            stderr.writefln("%sError: HTTP %d%s", RED, result.status, RESET);
+            if (!result.body.empty) stderr.writeln(result.body);
+            exit(1);
+        }
+        JSONValue root;
+        try { root = parseJSON(result.body); } catch (Exception) {}
+        JSONValue[] entries;
+        if (root.type == JSONType.object) {
+            foreach (field; ["trusted_keys", "trusted"]) {
+                auto p = field in root.object;
+                if (p !is null && p.type == JSONType.array && p.array.length > 0) {
+                    entries = p.array;
+                    break;
+                }
+            }
+        }
+        if (entries.length == 0) {
+            writeln("No trusted API keys.");
+            return;
+        }
+        foreach (e; entries) {
+            if (e.type == JSONType.string) {
+                writeln(e.str);
+            } else {
+                string k = jStr(e, "api_key");
+                if (k.empty) k = jStr(e, "trusted_api_key");
+                writeln(k.empty ? e.toString() : k);
+            }
+        }
+        return;
+    }
+
+    if (!transferId.empty) {
+        string path = format("/images/%s/transfer", pathId(transferId));
+        string json = format(`{"to_api_key":"%s"}`, escapeJson(transferKey));
+        if (!execDestructiveCurl("POST", path, json, publicKey, secretKey,
+                                 format("Image %s transferred to %s", transferId, transferKey))) exit(1);
+        return;
+    }
+
+    // Default: list images (honoring --owned / --shared / --public)
+    string authHeaders = buildAuthHeaders("GET", listPath, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ listPath), authHeaders);
     writeln(execCurl(cmd));
 }
 
@@ -2742,11 +2849,30 @@ int main(string[] args) {
 
     if (args[1] == "image") {
         bool list = false;
-        string info, del, lock, unlock, publish, sourceType, visibilityId, visibility;
-        string spawn, clone, name, ports;
+        string filter, info, del, lock, unlock, publish, sourceType, visibilityId, visibility;
+        string spawn, clone, name, ports, description;
+        string grantId, grantKey, revokeId, revokeKey, trusted, transferId, transferKey;
 
         for (size_t i = 2; i < args.length; i++) {
-            if (args[i] == "--list" || args[i] == "-l") list = true;
+            if (args[i] == "--help" || args[i] == "-h") { printImageHelp(args[0]); return 0; }
+            else if (args[i] == "--list" || args[i] == "-l") list = true;
+            else if (args[i] == "--owned") filter = "owned";
+            else if (args[i] == "--shared") filter = "shared";
+            else if (args[i] == "--public") filter = "public";
+            else if (args[i] == "--description" && i+1 < args.length) description = args[++i];
+            else if (args[i] == "--grant" && i+2 < args.length) {
+                grantId = args[++i];
+                grantKey = args[++i];
+            }
+            else if (args[i] == "--revoke" && i+2 < args.length) {
+                revokeId = args[++i];
+                revokeKey = args[++i];
+            }
+            else if (args[i] == "--trusted" && i+1 < args.length) trusted = args[++i];
+            else if (args[i] == "--transfer" && i+2 < args.length) {
+                transferId = args[++i];
+                transferKey = args[++i];
+            }
             else if (args[i] == "--info" && i+1 < args.length) info = args[++i];
             else if (args[i] == "--delete" && i+1 < args.length) del = args[++i];
             else if (args[i] == "--lock" && i+1 < args.length) lock = args[++i];
@@ -2770,7 +2896,9 @@ int main(string[] args) {
             return 1;
         }
 
-        cmdImage(list, info, del, lock, unlock, publish, sourceType, visibilityId, visibility, spawn, clone, name, ports, publicKey, secretKey);
+        cmdImage(list, filter, info, del, lock, unlock, publish, sourceType, visibilityId, visibility, spawn, clone, name, ports,
+                 description, grantId, grantKey, revokeId, revokeKey, trusted, transferId, transferKey,
+                 publicKey, secretKey);
         return 0;
     }
 

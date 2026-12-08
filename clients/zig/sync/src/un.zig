@@ -2283,7 +2283,7 @@ pub fn main() !u8 {
         std.debug.print("  image --publish ID --source-type TYPE [--name N] [--description TEXT]  Publish from service/snapshot\n", .{});
         std.debug.print("  image --visibility ID MODE  Set visibility (private/unlisted/public)\n", .{});
         std.debug.print("  image --spawn ID --name NAME  Spawn service from image\n", .{});
-        std.debug.print("  image --clone ID --name NAME  Clone an image\n", .{});
+        std.debug.print("  image --clone ID --name NAME [--description TEXT]  Clone an image\n", .{});
         std.debug.print("  image --grant ID KEY      Grant an API key access to an image\n", .{});
         std.debug.print("  image --revoke ID KEY     Revoke an API key's access to an image\n", .{});
         std.debug.print("  image --trusted ID        List API keys trusted for an image\n", .{});
@@ -2913,6 +2913,7 @@ pub fn main() !u8 {
             const is_grant = grant_id != null;
             const img_id = if (is_grant) grant_id.? else revoke_id.?;
             const key = if (is_grant) grant_key.? else revoke_key.?;
+            if (!cliRequirePathId(img_id)) return 1;
             var body = std.ArrayList(u8).init(allocator);
             defer body.deinit();
             try body.append('{');
@@ -2924,11 +2925,12 @@ pub fn main() !u8 {
             const resp = (try cliFetch(allocator, "POST", path, body.items, public_key, secret_key)) orelse return 1;
             allocator.free(resp);
             if (is_grant) {
-                std.debug.print("{s}Access granted to {s} for image {s}{s}\n", .{ GREEN, key, img_id, RESET });
+                std.debug.print("{s}Image {s} access granted to {s}{s}\n", .{ GREEN, img_id, key, RESET });
             } else {
-                std.debug.print("{s}Access revoked from {s} for image {s}{s}\n", .{ GREEN, key, img_id, RESET });
+                std.debug.print("{s}Image {s} access revoked from {s}{s}\n", .{ GREEN, img_id, key, RESET });
             }
         } else if (trusted_id) |tid| {
+            if (!cliRequirePathId(tid)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/trusted", .{tid});
             defer allocator.free(path);
             const resp = (try cliFetch(allocator, "GET", path, "", public_key, secret_key)) orelse return 1;
@@ -2945,18 +2947,20 @@ pub fn main() !u8 {
             }
             const out = std.io.getStdOut().writer();
             if (keys != null and keys.? == .array and keys.?.array.items.len > 0) {
-                out.print("Trusted keys for image {s}:\n", .{tid}) catch {};
                 for (keys.?.array.items) |k| {
                     if (k == .string) {
-                        out.print("  {s}\n", .{k.string}) catch {};
+                        out.print("{s}\n", .{k.string}) catch {};
                     } else if (jsonStr(k, "api_key")) |ak| {
-                        out.print("  {s}\n", .{ak}) catch {};
+                        out.print("{s}\n", .{ak}) catch {};
+                    } else if (jsonStr(k, "trusted_api_key")) |tak| {
+                        out.print("{s}\n", .{tak}) catch {};
                     }
                 }
             } else {
-                out.print("No trusted keys for image {s}\n", .{tid}) catch {};
+                out.print("No trusted API keys.\n", .{}) catch {};
             }
         } else if (transfer_id) |xid| {
+            if (!cliRequirePathId(xid)) return 1;
             // POST /images/:id/transfer with {"to_api_key": KEY}
             var body = std.ArrayList(u8).init(allocator);
             defer body.deinit();
@@ -2978,28 +2982,33 @@ pub fn main() !u8 {
                 if (!try cliCall(allocator, "GET", "/images", "", public_key, secret_key)) return 1;
             }
         } else if (info) |inf| {
+            if (!cliRequirePathId(inf)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{inf});
             defer allocator.free(path);
             if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (delete) |del_id| {
+            if (!cliRequirePathId(del_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{del_id});
             defer allocator.free(path);
             const success_msg = try std.fmt.allocPrint(allocator, "Image deleted: {s}", .{del_id});
             defer allocator.free(success_msg);
             if (!try execDestructiveCurl(allocator, "DELETE", path, "", public_key, secret_key, success_msg)) return 1;
         } else if (lock) |lock_id| {
+            if (!cliRequirePathId(lock_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/lock", .{lock_id});
             defer allocator.free(path);
             const resp = (try cliFetch(allocator, "POST", path, "", public_key, secret_key)) orelse return 1;
             allocator.free(resp);
             std.debug.print("{s}Image locked: {s}{s}\n", .{ GREEN, lock_id, RESET });
         } else if (unlock) |unlock_id| {
+            if (!cliRequirePathId(unlock_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/unlock", .{unlock_id});
             defer allocator.free(path);
             const success_msg = try std.fmt.allocPrint(allocator, "Image unlocked: {s}", .{unlock_id});
             defer allocator.free(success_msg);
             if (!try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg)) return 1;
         } else if (publish) |pub_id| {
+            if (!cliRequirePathId(pub_id)) return 1;
             if (source_type == null) {
                 std.debug.print("{s}Error: --publish requires --source-type (service or snapshot){s}\n", .{ RED, RESET });
                 return 1;
@@ -3014,6 +3023,7 @@ pub fn main() !u8 {
             try body.append('}');
             if (!try cliCall(allocator, "POST", "/images", body.items, public_key, secret_key)) return 1;
         } else if (visibility_id) |vis_id| {
+            if (!cliRequirePathId(vis_id)) return 1;
             if (visibility_mode == null) {
                 std.debug.print("{s}Error: --visibility requires a mode (private, unlisted, or public){s}\n", .{ RED, RESET });
                 return 1;
@@ -3027,6 +3037,7 @@ pub fn main() !u8 {
             if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
             std.debug.print("{s}Image visibility set to {s}: {s}{s}\n", .{ GREEN, visibility_mode.?, vis_id, RESET });
         } else if (spawn) |spawn_id| {
+            if (!cliRequirePathId(spawn_id)) return 1;
             var body = std.ArrayList(u8).init(allocator);
             defer body.deinit();
             try body.append('{');
@@ -3043,13 +3054,16 @@ pub fn main() !u8 {
             defer allocator.free(path);
             if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
         } else if (clone) |clone_id| {
-            const nm = try jsonEscapeAlloc(allocator, name orelse "");
-            defer allocator.free(nm);
-            const json = try std.fmt.allocPrint(allocator, "{{\"name\":\"{s}\"}}", .{nm});
-            defer allocator.free(json);
+            if (!cliRequirePathId(clone_id)) return 1;
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "name", name orelse "");
+            if (description) |d| try appendJsonField(&body, true, "description", d);
+            try body.append('}');
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/clone", .{clone_id});
             defer allocator.free(path);
-            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
+            if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
         } else {
             std.debug.print("{s}Error: No image action specified. Use --list, --info, --delete, --publish, etc.{s}\n", .{ RED, RESET });
             return 1;

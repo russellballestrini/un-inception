@@ -279,6 +279,15 @@ data class Args(
     var imageClone: String? = null,
     var imageName: String? = null,
     var imagePorts: String? = null,
+    var imageFilter: String? = null,
+    var imageDescription: String? = null,
+    var imageGrant: String? = null,
+    var imageGrantKey: String? = null,
+    var imageRevoke: String? = null,
+    var imageRevokeKey: String? = null,
+    var imageTrusted: String? = null,
+    var imageTransfer: String? = null,
+    var imageTransferKey: String? = null,
     var accountIndex: Int = -1,
     var targetOs: String? = null
 )
@@ -366,14 +375,14 @@ fun cmdExecute(args: Args) {
             val content = File(filepath).readBytes()
             inputFiles.add(mapOf(
                 "filename" to File(filepath).name,
-                "content_base64" to Base64.getEncoder().encodeToString(content)
+                "content" to Base64.getEncoder().encodeToString(content)
             ))
         }
         payload["input_files"] = inputFiles
     }
 
     if (args.artifacts) {
-        payload["return_artifacts"] = true
+        payload["return_artifact"] = true
     }
     if (args.network != null) {
         payload["network_mode"] = args.network!!
@@ -471,7 +480,7 @@ fun cmdSession(args: Args) {
             }
             mapOf(
                 "filename" to file.name,
-                "content_base64" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
+                "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
             )
         }
         payload["input_files"] = inputFiles
@@ -525,14 +534,14 @@ fun cmdService(args: Args) {
     }
 
     if (args.serviceLogs != null) {
-        val result = apiRequest("/services/${pathSeg(args.serviceLogs)}/logs", "GET", null, publicKey, secretKey)
-        println(result["logs"] ?: "")
+        val result = apiRequest("/services/${pathSeg(args.serviceLogs)}/logs?all=true", "GET", null, publicKey, secretKey)
+        println(result["log"] ?: result["logs"] ?: "")
         return
     }
 
     if (args.serviceTail != null) {
-        val result = apiRequest("/services/${pathSeg(args.serviceTail)}/logs?lines=9000", "GET", null, publicKey, secretKey)
-        println(result["logs"] ?: "")
+        val result = apiRequest("/services/${pathSeg(args.serviceTail)}/logs", "GET", null, publicKey, secretKey)
+        println(result["log"] ?: result["logs"] ?: "")
         return
     }
 
@@ -662,7 +671,7 @@ fun cmdService(args: Args) {
                 }
                 mapOf(
                     "filename" to file.name,
-                    "content_base64" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
+                    "content" to java.util.Base64.getEncoder().encodeToString(file.readBytes())
                 )
             }
             payload["input_files"] = inputFiles
@@ -792,8 +801,13 @@ fun cmdLanguages(args: Args) {
 fun cmdImage(args: Args) {
     val (publicKey, secretKey) = getApiKeys(args.apiKey, args.accountIndex)
 
-    if (args.imageList) {
-        val result = apiRequest("/images", "GET", null, publicKey, secretKey)
+    val hasImageAction = args.imageInfo != null || args.imageDelete != null || args.imageLock != null ||
+        args.imageUnlock != null || args.imagePublish != null || args.imageVisibility != null ||
+        args.imageSpawn != null || args.imageClone != null || args.imageGrant != null ||
+        args.imageRevoke != null || args.imageTrusted != null || args.imageTransfer != null
+    if (args.imageList || (args.imageFilter != null && !hasImageAction)) {
+        val path = if (args.imageFilter != null) "/images/${pathSeg(args.imageFilter)}" else "/images"
+        val result = apiRequest(path, "GET", null, publicKey, secretKey)
         println(toJson(result))
         return
     }
@@ -834,6 +848,9 @@ fun cmdImage(args: Args) {
         if (args.imageName != null) {
             payload["name"] = args.imageName!!
         }
+        if (args.imageDescription != null) {
+            payload["description"] = args.imageDescription!!
+        }
         val result = apiRequest("/images", "POST", payload, publicKey, secretKey)
         println("${GREEN}Image published${RESET}")
         println(toJson(result))
@@ -870,13 +887,50 @@ fun cmdImage(args: Args) {
         if (args.imageName != null) {
             payload["name"] = args.imageName!!
         }
+        if (args.imageDescription != null) {
+            payload["description"] = args.imageDescription!!
+        }
         val result = apiRequest("/images/${pathSeg(args.imageClone)}/clone", "POST", payload, publicKey, secretKey)
         println("${GREEN}Image cloned${RESET}")
         println(toJson(result))
         return
     }
 
-    System.err.println("${RED}Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID${RESET}")
+    if (args.imageGrant != null) {
+        imageGrantAccess(pathSeg(args.imageGrant), args.imageGrantKey!!, publicKey, secretKey)
+        println("${GREEN}Image ${args.imageGrant} access granted to ${args.imageGrantKey}${RESET}")
+        return
+    }
+
+    if (args.imageRevoke != null) {
+        imageRevokeAccess(pathSeg(args.imageRevoke), args.imageRevokeKey!!, publicKey, secretKey)
+        println("${GREEN}Image ${args.imageRevoke} access revoked from ${args.imageRevokeKey}${RESET}")
+        return
+    }
+
+    if (args.imageTrusted != null) {
+        val result = apiRequest("/images/${pathSeg(args.imageTrusted)}/trusted", "GET", null, publicKey, secretKey)
+        val keys = (result["trusted_keys"] ?: result["trusted"]) as? List<*> ?: emptyList<Any>()
+        if (keys.isEmpty()) {
+            println("No trusted API keys.")
+        }
+        for (k in keys) {
+            if (k is Map<*, *>) {
+                println(k["api_key"] ?: k["trusted_api_key"] ?: k.toString())
+            } else {
+                println(k)
+            }
+        }
+        return
+    }
+
+    if (args.imageTransfer != null) {
+        imageTransfer(pathSeg(args.imageTransfer), args.imageTransferKey!!, publicKey, secretKey)
+        println("${GREEN}Image ${args.imageTransfer} transferred to ${args.imageTransferKey}${RESET}")
+        return
+    }
+
+    System.err.println("${RED}Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY${RESET}")
     exitProcess(1)
 }
 
@@ -1717,7 +1771,7 @@ fun cmdServiceEnv(args: Args) {
                 exitProcess(1)
             }
             val result = serviceEnvExport(target, publicKey, secretKey)
-            val content = result["content"] as? String
+            val content = (result["env"] ?: result["content"]) as? String
             if (content != null) print(content)
         }
         "delete" -> {
@@ -1989,6 +2043,29 @@ fun parseArgs(args: Array<String>): Args {
             "--clone" -> {
                 if (result.command == "image") result.imageClone = args[++i]
             }
+            "--owned", "--shared", "--public" -> {
+                if (result.command == "image") result.imageFilter = args[i].substring(2)
+            }
+            "--description" -> result.imageDescription = args[++i]
+            "--grant", "--revoke", "--transfer" -> {
+                val flag = args[i]
+                if (i + 2 >= args.size) {
+                    System.err.println("${RED}Error: $flag requires ID and API key${RESET}")
+                    kotlin.system.exitProcess(1)
+                }
+                val id = args[++i]
+                val key = args[++i]
+                if (result.command == "image") {
+                    when (flag) {
+                        "--grant" -> { result.imageGrant = id; result.imageGrantKey = key }
+                        "--revoke" -> { result.imageRevoke = id; result.imageRevokeKey = key }
+                        else -> { result.imageTransfer = id; result.imageTransferKey = key }
+                    }
+                }
+            }
+            "--trusted" -> {
+                if (result.command == "image") result.imageTrusted = args[++i]
+            }
             "env" -> {
                 if (result.command == "service" && i + 1 < args.size) {
                     result.envAction = args[++i]
@@ -2249,7 +2326,10 @@ fun serviceCreate(name: String, ports: String? = null, domains: String? = null, 
     val payload = mutableMapOf<String, Any>("name" to name)
     if (targetOs != null) payload["os"] = targetOs
     if (ports != null) payload["ports"] = ports.split(",").map { it.trim().toInt() }
-    if (domains != null) payload["domains"] = domains
+    if (domains != null) {
+        val domainList = domains.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        if (domainList.isNotEmpty()) payload["custom_domains"] = domainList
+    }
     if (bootstrap != null) payload["bootstrap"] = bootstrap
     if (networkMode != null) payload["network_mode"] = networkMode
     val result = apiRequest("/services", "POST", payload, pk, sk)
@@ -2296,7 +2376,7 @@ fun serviceLogs(serviceId: String, allLogs: Boolean = false, publicKey: String? 
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val path = if (allLogs) "/services/${pathSeg(serviceId)}/logs?all=true" else "/services/${pathSeg(serviceId)}/logs"
     val result = apiRequest(path, "GET", null, pk, sk)
-    return result["logs"]?.toString()
+    return (result["log"] ?: result["logs"])?.toString()
 }
 
 fun serviceExecute(serviceId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -2782,7 +2862,7 @@ Service options:
   --env-file FILE   Load vault variables from file
   --info ID         Get service details
   --logs ID         Get all logs
-  --tail ID         Get last 9000 lines
+  --tail ID         Get recent logs
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
   --destroy ID      Destroy service
@@ -2807,15 +2887,23 @@ Key options:
 
 Image options:
   --list            List all images
+  --owned           List images you own
+  --shared          List images shared with you
+  --public          List public images
   --info ID         Get image details
   --delete ID       Delete an image
   --lock ID         Lock image to prevent deletion
   --unlock ID       Unlock image
   --publish ID      Publish image from service/snapshot (requires --source-type)
   --source-type TYPE  Source type: service or snapshot
+  --description TEXT  Image description (with --publish or --clone)
   --visibility ID MODE  Set visibility: private, unlisted, or public
   --spawn ID        Spawn new service from image
   --clone ID        Clone an image
+  --grant ID KEY    Grant API key access to an image
+  --revoke ID KEY   Revoke API key access to an image
+  --trusted ID      List API keys trusted for an image
+  --transfer ID KEY Transfer image ownership to API key
   --name NAME       Name for spawned service or cloned image
   --ports PORTS     Ports for spawned service
 
