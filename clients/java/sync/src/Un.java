@@ -2133,6 +2133,30 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return createService(name, ports, bootstrap, unfreezeOnDemand, inputFiles, targetOs,
+            customDomains, null, null, publicKey, secretKey);
+    }
+
+    /**
+     * Create a new service with a service type and/or uploaded bootstrap script.
+     *
+     * @param serviceType Optional service type (e.g. minecraft, tcp, udp); null = omit
+     * @param bootstrapContent Optional bootstrap script body (sent as bootstrap_content); null = omit
+     * @see #createService(String, String, String, boolean, List, String, List, String, String)
+     */
+    public static Map<String, Object> createService(
+        String name,
+        String ports,
+        String bootstrap,
+        boolean unfreezeOnDemand,
+        List<Map<String, String>> inputFiles,
+        String targetOs,
+        List<String> customDomains,
+        String serviceType,
+        String bootstrapContent,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
 
@@ -2156,6 +2180,12 @@ public class Un {
             } else {
                 data.put("bootstrap", bootstrap);
             }
+        }
+        if (bootstrapContent != null) {
+            data.put("bootstrap_content", bootstrapContent);
+        }
+        if (serviceType != null && !serviceType.isEmpty()) {
+            data.put("service_type", serviceType);
         }
         if (unfreezeOnDemand) {
             data.put("unfreeze_on_demand", true);
@@ -3331,7 +3361,7 @@ public class Un {
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("to_api_key", toApiKey);
-        return makeRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
+        return makeDestructiveRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
     }
 
     /**
@@ -4316,6 +4346,8 @@ public class Un {
         System.out.println("  --name NAME           Service name (creates new)");
         System.out.println("  --ports PORTS         Comma-separated ports");
         System.out.println("  --bootstrap CMD       Bootstrap command");
+        System.out.println("  --bootstrap-file FILE Upload local file as bootstrap script");
+        System.out.println("  --type TYPE           Service type (minecraft/mumble/teamspeak/source/tcp/udp)");
         System.out.println("  --domains DOMAINS     Custom domains (comma-separated)");
         System.out.println("  --add-domain ID       Add domains (requires --domains)");
         System.out.println("  --remove-domain ID    Remove domains (requires --domains)");
@@ -4782,6 +4814,8 @@ public class Un {
         String name = null;
         String ports = null;
         String bootstrap = null;
+        String bootstrapFile = null;
+        String serviceType = null;
         String infoId = null;
         String logsId = null;
         String freezeId = null;
@@ -4826,6 +4860,20 @@ public class Un {
                     System.exit(2);
                 }
                 bootstrap = args.get(++i);
+                i++;
+            } else if (arg.equals("--bootstrap-file")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --bootstrap-file requires a value");
+                    System.exit(2);
+                }
+                bootstrapFile = args.get(++i);
+                i++;
+            } else if (arg.equals("--type")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --type requires a value");
+                    System.exit(2);
+                }
+                serviceType = args.get(++i);
                 i++;
             } else if (arg.equals("--info")) {
                 if (i + 1 >= args.size()) {
@@ -5005,18 +5053,28 @@ public class Un {
             Object svcExit = result.get("exit_code");
             int svcRc = 0;
             if (svcExit instanceof Number) {
-                svcRc = ((Number) svcExit).intValue();
+                double raw = ((Number) svcExit).doubleValue();
+                svcRc = (raw == Math.floor(raw) && raw >= Integer.MIN_VALUE && raw <= Integer.MAX_VALUE) ? (int) raw : 1;
             } else if (svcExit != null) {
                 try {
                     svcRc = Integer.parseInt(svcExit.toString().trim());
                 } catch (NumberFormatException e) {
-                    svcRc = 0;
+                    svcRc = 1;
                 }
+            }
+            Object svcStatus = result.get("status");
+            if (svcStatus == null && result.get("result") instanceof Map) {
+                svcStatus = ((Map<?, ?>) result.get("result")).get("status");
+            }
+            if (svcRc == 0 && isFailedJobStatus(svcStatus)) {
+                System.err.println("Error: service execute job " + svcStatus);
+                svcRc = 1;
             }
             if (svcRc != 0) {
                 System.out.flush();
                 System.err.flush();
-                System.exit(svcRc);
+                int clamped = (svcRc >= 1 && svcRc <= 255) ? svcRc : 1;
+                System.exit(clamped);
             }
         } else if (resizeId != null) {
             int resizeVcpu = vcpu;
@@ -5044,14 +5102,29 @@ public class Un {
         } else if (name != null) {
             // Build input_files from -f args
             List<Map<String, String>> inputFiles = buildInputFiles(files);
+            String bootstrapContent = null;
+            if (bootstrapFile != null) {
+                try {
+                    bootstrapContent = new String(Files.readAllBytes(Paths.get(bootstrapFile)), StandardCharsets.UTF_8);
+                } catch (IOException | java.nio.file.InvalidPathException e) {
+                    System.err.println("Error: cannot read bootstrap file " + bootstrapFile + ": " + e.getMessage());
+                    System.exit(1);
+                }
+            }
             Map<String, Object> result = createService(name, ports, bootstrap, false, inputFiles, targetOs,
-                domainList.isEmpty() ? null : domainList, publicKey, secretKey);
+                domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent, publicKey, secretKey);
             System.out.println("Service created:");
             printMap(result);
         } else {
             System.err.println("Error: No service action specified. Use --list, --name, --info, etc.");
             System.exit(2);
         }
+    }
+
+    /** True when a job status means the command did not complete successfully. */
+    private static boolean isFailedJobStatus(Object status) {
+        String st = status != null ? status.toString() : "";
+        return st.equals("failed") || st.equals("timeout") || st.equals("cancelled");
     }
 
     /** Split a comma-separated --domains value into trimmed, non-empty entries. */

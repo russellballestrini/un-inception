@@ -827,8 +827,31 @@ void CmdService(Args args)
         result = Unsandbox.AwaitServiceExecJob(result, jobPath => ApiRequest(jobPath, HttpMethod.Get, null, publicKey, secretKey));
         if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl) Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
         if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl) Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
-        var svcExit = result.TryGetValue("exit_code", out var svcEc) && svcEc is JsonElement svcEcEl && svcEcEl.ValueKind == JsonValueKind.Number && svcEcEl.TryGetInt32(out var svcRc) ? svcRc : 0;
-        if (svcExit != 0) Environment.Exit(svcExit);
+        var svcExit = 0;
+        if (result.TryGetValue("exit_code", out var svcEc) && svcEc is JsonElement svcEcEl && svcEcEl.ValueKind == JsonValueKind.Number)
+        {
+            svcExit = svcEcEl.TryGetInt32(out var svcRc) ? svcRc : 1;
+        }
+        string? svcStatus = null;
+        if (result.TryGetValue("status", out var svcSt) && svcSt is JsonElement svcStEl && svcStEl.ValueKind == JsonValueKind.String)
+        {
+            svcStatus = svcStEl.GetString();
+        }
+        else if (result.TryGetValue("result", out var svcNested) && svcNested is JsonElement svcNestedEl && svcNestedEl.ValueKind == JsonValueKind.Object
+            && svcNestedEl.TryGetProperty("status", out var svcNestedSt) && svcNestedSt.ValueKind == JsonValueKind.String)
+        {
+            svcStatus = svcNestedSt.GetString();
+        }
+        if (svcExit == 0 && (svcStatus == "failed" || svcStatus == "timeout" || svcStatus == "cancelled"))
+        {
+            Console.Error.WriteLine($"{RED}Error: service execute job {svcStatus}{RESET}");
+            svcExit = 1;
+        }
+        if (svcExit != 0)
+        {
+            int clamped = (svcExit >= 1 && svcExit <= 255) ? svcExit : 1;
+            Environment.Exit(clamped);
+        }
         return;
     }
 
@@ -1150,7 +1173,7 @@ void CmdImage(Args args)
     if (args.ImageTransfer != null)
     {
         var payload = new Dictionary<string, object> { ["to_api_key"] = args.ImageAccessKey! };
-        ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageTransfer)}/transfer", HttpMethod.Post, payload, publicKey, secretKey);
+        ApiRequestWithSudo($"/images/{Unsandbox.ValidatePathSegment(args.ImageTransfer)}/transfer", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Image {args.ImageTransfer} transferred to {args.ImageAccessKey}{RESET}");
         return;
     }
@@ -2779,7 +2802,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["to_api_key"] = toApiKey };
-        try { ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/transfer", HttpMethod.Post, payload, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Unsandbox.ValidatePathSegment(imageId)}/transfer", HttpMethod.Post, payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 

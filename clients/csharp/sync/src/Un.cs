@@ -1217,7 +1217,7 @@ class Un
                 Environment.Exit(1);
             }
             var payload = new Dictionary<string, object> { ["to_api_key"] = args.ImageTransferKey };
-            ApiRequest($"/images/{Un.Seg(args.ImageTransfer)}/transfer", "POST", payload, publicKey, secretKey);
+            ApiRequestWithSudo($"/images/{Un.Seg(args.ImageTransfer)}/transfer", "POST", payload, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Image {args.ImageTransfer} transferred to {args.ImageTransferKey}{RESET}");
             return;
         }
@@ -1389,9 +1389,24 @@ class Un
             int svcExit = 0;
             if (result.ContainsKey("exit_code") && result["exit_code"] != null)
             {
-                try { svcExit = Convert.ToInt32(result["exit_code"]); } catch (Exception) { svcExit = 0; }
+                try { svcExit = Convert.ToInt32(result["exit_code"]); } catch (Exception) { svcExit = 1; }
             }
-            if (svcExit != 0) Environment.Exit(svcExit);
+            string svcStatus = result.ContainsKey("status") ? result["status"] as string : null;
+            if (svcStatus == null && result.ContainsKey("result"))
+            {
+                var nestedResult = result["result"] as Dictionary<string, object>;
+                if (nestedResult != null && nestedResult.ContainsKey("status")) svcStatus = nestedResult["status"] as string;
+            }
+            if (svcExit == 0 && (svcStatus == "failed" || svcStatus == "timeout" || svcStatus == "cancelled"))
+            {
+                Console.Error.WriteLine($"{RED}Error: service execute job {svcStatus}{RESET}");
+                svcExit = 1;
+            }
+            if (svcExit != 0)
+            {
+                int clamped = (svcExit >= 1 && svcExit <= 255) ? svcExit : 1;
+                Environment.Exit(clamped);
+            }
             return;
         }
 
@@ -1466,6 +1481,18 @@ class Un
             if (args.ServiceBootstrap != null)
             {
                 payload["bootstrap"] = args.ServiceBootstrap;
+            }
+            if (args.ServiceBootstrapFile != null)
+            {
+                try
+                {
+                    payload["bootstrap_content"] = File.ReadAllText(args.ServiceBootstrapFile, Encoding.UTF8);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"{RED}Error: cannot read bootstrap file {args.ServiceBootstrapFile}: {ex.Message}{RESET}");
+                    Environment.Exit(1);
+                }
             }
             if (args.Network != null)
             {
@@ -2320,6 +2347,7 @@ class Un
         public string ServicePorts = null;
         public string ServiceDomains = null;
         public string ServiceBootstrap = null;
+        public string ServiceBootstrapFile = null;
         public string ServiceInfo = null;
         public string ServiceLogs = null;
         public string ServiceTail = null;
@@ -2434,6 +2462,7 @@ class Un
             else if (arg == "--domains") result.ServiceDomains = args[++i];
             else if (arg == "--type") result.ServiceType = args[++i];
             else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
+            else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
             else if (arg == "--info")
             {
                 var val = args[++i];
@@ -2954,6 +2983,7 @@ Service options:
   --ports PORTS     Comma-separated ports
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
+  --bootstrap-file FILE   Upload local file as bootstrap script
   --info ID         Get service details
   --logs ID         Get all logs
   --tail ID         Get last 9000 lines
@@ -3447,7 +3477,7 @@ public static class Unsandbox
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
 
-    public static string ServiceCreate(string name, string ports = null, string domains = null, string bootstrap = null, string networkMode = null, List<Dictionary<string, string>> inputFiles = null, string publicKey = null, string secretKey = null, string os = null)
+    public static string ServiceCreate(string name, string ports = null, string domains = null, string bootstrap = null, string networkMode = null, List<Dictionary<string, string>> inputFiles = null, string publicKey = null, string secretKey = null, string os = null, string bootstrapContent = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["name"] = name };
@@ -3468,6 +3498,7 @@ public static class Unsandbox
             if (domainList.Count > 0) payload["custom_domains"] = domainList;
         }
         if (bootstrap != null) payload["bootstrap"] = bootstrap;
+        if (bootstrapContent != null) payload["bootstrap_content"] = bootstrapContent;
         if (networkMode != null) payload["network_mode"] = networkMode;
         if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
         try

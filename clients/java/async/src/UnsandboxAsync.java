@@ -2051,6 +2051,29 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        return createService(name, ports, bootstrap, unfreezeOnDemand, targetOs, customDomains,
+            null, null, publicKey, secretKey);
+    }
+
+    /**
+     * Create a new service with a service type and/or uploaded bootstrap script.
+     *
+     * @param serviceType Optional service type (e.g. minecraft, tcp, udp); null = omit
+     * @param bootstrapContent Optional bootstrap script body (sent as bootstrap_content); null = omit
+     * @see #createService(String, String, String, boolean, String, List, String, String)
+     */
+    public static CompletableFuture<Map<String, Object>> createService(
+        String name,
+        String ports,
+        String bootstrap,
+        boolean unfreezeOnDemand,
+        String targetOs,
+        List<String> customDomains,
+        String serviceType,
+        String bootstrapContent,
+        String publicKey,
+        String secretKey
+    ) {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
 
@@ -2073,6 +2096,12 @@ public class UnsandboxAsync {
             } else {
                 data.put("bootstrap", bootstrap);
             }
+        }
+        if (bootstrapContent != null) {
+            data.put("bootstrap_content", bootstrapContent);
+        }
+        if (serviceType != null && !serviceType.isEmpty()) {
+            data.put("service_type", serviceType);
         }
         if (unfreezeOnDemand) {
             data.put("unfreeze_on_demand", true);
@@ -3042,7 +3071,7 @@ public class UnsandboxAsync {
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("to_api_key", toApiKey);
-        return makeRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
+        return makeDestructiveRequest("POST", "/images/" + iid + "/transfer", creds[0], creds[1], data);
     }
 
     /**
@@ -3973,6 +4002,8 @@ public class UnsandboxAsync {
         System.out.println("  --name NAME           Service name (creates new)");
         System.out.println("  --ports PORTS         Comma-separated ports");
         System.out.println("  --bootstrap CMD       Bootstrap command");
+        System.out.println("  --bootstrap-file FILE Upload local file as bootstrap script");
+        System.out.println("  --type TYPE           Service type (minecraft/mumble/teamspeak/source/tcp/udp)");
         System.out.println("  --info ID             Get service details");
         System.out.println("  --logs ID             Get all logs");
         System.out.println("  --freeze ID           Pause service");
@@ -4453,6 +4484,8 @@ public class UnsandboxAsync {
         String name = null;
         String ports = null;
         String bootstrap = null;
+        String bootstrapFile = null;
+        String serviceType = null;
         String infoId = null;
         String logsId = null;
         String freezeId = null;
@@ -4497,6 +4530,20 @@ public class UnsandboxAsync {
                     System.exit(2);
                 }
                 bootstrap = args.get(++i);
+                i++;
+            } else if (arg.equals("--bootstrap-file")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --bootstrap-file requires a value");
+                    System.exit(2);
+                }
+                bootstrapFile = args.get(++i);
+                i++;
+            } else if (arg.equals("--type")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --type requires a value");
+                    System.exit(2);
+                }
+                serviceType = args.get(++i);
                 i++;
             } else if (arg.equals("--info")) {
                 if (i + 1 >= args.size()) {
@@ -4701,8 +4748,17 @@ public class UnsandboxAsync {
         } else if (name != null) {
             // Create new service
             List<String> domainList = parseDomainList(domains);
+            String bootstrapContent = null;
+            if (bootstrapFile != null) {
+                try {
+                    bootstrapContent = new String(Files.readAllBytes(Paths.get(bootstrapFile)), StandardCharsets.UTF_8);
+                } catch (IOException | java.nio.file.InvalidPathException e) {
+                    System.err.println("Error: cannot read bootstrap file " + bootstrapFile + ": " + e.getMessage());
+                    System.exit(1);
+                }
+            }
             Map<String, Object> result = createService(name, ports, bootstrap, false, targetOs,
-                domainList.isEmpty() ? null : domainList, publicKey, secretKey).get();
+                domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent, publicKey, secretKey).get();
             System.out.println("Service created:");
             printMap(result);
         } else {
