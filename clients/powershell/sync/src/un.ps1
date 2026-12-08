@@ -1683,7 +1683,7 @@ function Invoke-Service {
         $idx = [array]::IndexOf($CmdArgs, "--logs")
         $serviceId = $CmdArgs[$idx + 1]
         $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/logs"
-        Write-Host $result.logs
+        Write-Host $(if ($null -ne $result.log) { $result.log } else { $result.logs })
         return
     }
 

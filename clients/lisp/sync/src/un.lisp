@@ -865,8 +865,20 @@
          (format *error-output* "Fetching bootstrap script from ~a...~%" id)
          (let* ((json "{\"command\":\"cat /tmp/bootstrap.sh\"}")
                 (response (curl-post api-key (format nil "/services/~a/execute" (validate-resource-id id)) json))
-                (stdout-val (parse-json-field response "stdout")))
-           (if stdout-val
+                (parsed (json-parse response))
+                (job-id (json-get parsed "job_id"))
+                (stdout-val
+                  (if (and (stringp job-id) (null (json-get parsed "stdout")))
+                      ;; HTTP 202: only a job_id came back, so poll our job to completion
+                      (let* ((job (wait-for-job api-key job-id))
+                             (status (json-get job "status")))
+                        (unless (equal status "completed")
+                          (format *error-output* "~aError: bootstrap fetch job ~a ended with status ~a~a~%"
+                                  *red* job-id status *reset*)
+                          (uiop:quit 1))
+                        (job-result-field job "stdout"))
+                      (parse-json-field response "stdout"))))
+           (if (and (stringp stdout-val) (plusp (length stdout-val)))
                (if service-type
                    (progn
                      (write-private-file service-type stdout-val #o700)

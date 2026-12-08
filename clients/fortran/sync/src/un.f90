@@ -1870,7 +1870,7 @@ contains
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:GET:/services/$UN_ID/logs:" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/services/$UN_ID/logs" ', &
-                ') || exit 1; printf "%s\n" "$R" | jq -r ".logs"'
+                ') || exit 1; printf "%s\n" "$R" | jq -r ".log // .logs // empty"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'sleep' .and. len_trim(service_id) > 0) then
             write(full_cmd, '(20A)') &

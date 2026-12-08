@@ -593,7 +593,7 @@ service_logs(ServiceId) :-
     get_secret_key(SecretKey),
     set_path_id(ServiceId),
     format(atom(Cmd),
-        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" --un-auth | jq -r ".logs"',
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/services/$UN_ID/logs:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/services/$UN_ID/logs" --un-auth | jq -r ".log // .logs // empty"',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
