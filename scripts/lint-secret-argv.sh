@@ -160,6 +160,20 @@ if [ -n "$net_hits" ]; then
     fail=1
 fi
 
+ret_art_hits=$(retired_key_hits return_artifacts "")
+if [ -n "$ret_art_hits" ]; then
+    echo "FAIL: \"return_artifacts\" used as a request payload key; POST /execute takes \"return_artifact\" (singular)"
+    echo "$ret_art_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+tms_hits=$(retired_key_hits timeout_ms "")
+if [ -n "$tms_hits" ]; then
+    echo "FAIL: \"timeout_ms\" used as a request payload key; POST /services/:id/execute takes \"timeout\""
+    echo "$tms_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 # Dead session routes (Wave 28 regression gates). Session commands run with
 # POST /sessions/:id/execute, never POST /sessions/:id/shell (that path is only
 # the ws:// / wss:// interactive shell, opened with a GET upgrade). Sessions
