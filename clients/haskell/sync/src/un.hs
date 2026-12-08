@@ -58,7 +58,8 @@ import System.FilePath (takeExtension, takeFileName)
 import System.Process (readProcessWithExitCode, createProcess, proc, CreateProcess(std_out), StdStream(CreatePipe), waitForProcess)
 import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose, Handle, hGetLine, hIsEOF, hSetEncoding, mkTextEncoding)
 import System.Directory (createDirectoryIfMissing, removeFile, getTemporaryDirectory)
-import Data.List (isPrefixOf, intercalate, stripPrefix)
+import Data.List (isPrefixOf, isSuffixOf, intercalate, stripPrefix)
+import Data.Maybe (isJust)
 import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
@@ -183,6 +184,14 @@ extToLang ext = lookup ext extMap
              , (".p", "prolog"), (".4th", "forth"), (".forth", "forth")
              , (".fth", "forth"), (".ps1", "powershell")
              ]
+
+-- Language for a filename: compound extensions (.deno.ts, .dotnet.cs) first,
+-- then our single-extension lookup
+langForFile :: String -> Maybe String
+langForFile filename
+  | ".deno.ts" `isSuffixOf` filename = Just "deno"
+  | ".dotnet.cs" `isSuffixOf` filename = Just "dotnet"
+  | otherwise = extToLang (takeExtension filename)
 
 -- Ports go into JSON unquoted, so every CSV token must be an integer 1..65535.
 -- Anything else aborts (stderr, exit 1) before a request body is built.
@@ -460,23 +469,30 @@ parseExecute args =
   case parseExecArgs args defaultExecOpts of
     Right (Just opts) -> return $ Execute opts
     Right Nothing -> return Help
-    Left arg -> do
-      hPutStrLn stderr $ red ++ "Unknown option: " ++ arg ++ reset
-      exitFailure
+    Left (code, msg) -> do
+      hPutStrLn stderr $ red ++ msg ++ reset
+      exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
+    valueFlags = ["-e", "-f", "-o", "-n", "-v"]
+    parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
+    parseExecArgs [flag] _
+      | flag `elem` valueFlags = Left (2, "Error: " ++ flag ++ " requires a value")
+    parseExecArgs (flag:val:rest) opts
+      | flag == "-e" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
+      | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
+      | flag == "-o" = parseExecArgs rest opts { exOutDir = Just val }
+      | flag == "-n" = parseExecArgs rest opts { exNetwork = Just val }
+      | flag == "-v" = case reads val :: [(Int, String)] of
+          [(n, "")] | n >= 1 && n <= 8 -> parseExecArgs rest opts { exVcpu = Just n }
+          _ -> Left (2, "Error: -v requires an integer 1-8, got: " ++ val)
     parseExecArgs (arg:rest) opts
-      | "-e" `isPrefixOf` arg = parseExecArgs rest opts { exEnv = parseEnv rest : exEnv opts }
-      | "-f" `isPrefixOf` arg = parseExecArgs rest opts { exFiles = head rest : exFiles opts }
       | "-a" == arg = parseExecArgs rest opts { exArtifacts = True }
-      | "-o" `isPrefixOf` arg = parseExecArgs rest opts { exOutDir = Just (head rest) }
-      | "-n" `isPrefixOf` arg = parseExecArgs rest opts { exNetwork = Just (head rest) }
-      | "-v" `isPrefixOf` arg = parseExecArgs rest opts { exVcpu = Just (read (head rest)) }
-      | "-" `isPrefixOf` arg = Left arg
+      | "-" `isPrefixOf` arg = Left (1, "Unknown option: " ++ arg)
       | null (exFile opts) = parseExecArgs rest opts { exFile = arg }
       | otherwise = parseExecArgs rest opts
-    parseEnv (kv:rest) =
+    parseEnv kv =
       let (k, v) = span (/= '=') kv
       in (k, drop 1 v)
 
@@ -506,7 +522,7 @@ hmacSign = hmacSha256
 
 -- | Detect language from filename extension
 detectLanguage :: String -> Maybe String
-detectLanguage filename = extToLang (takeExtension filename)
+detectLanguage = langForFile
 
 -- | Get list of supported languages (list of strings)
 getLanguages :: IO [String]
@@ -643,7 +659,7 @@ sessionCreateWithOs targetOs shell network = do
   let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{\"shell\":\"" ++ escapeJSON shellVal ++ "\"" ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
-  return $ extractJsonString stdout "id"
+  return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "session_id")
 
 -- | Destroy a session
 sessionDestroy :: String -> IO Bool
@@ -717,7 +733,7 @@ serviceCreateWithOs targetOs name ports bootstrap network = do
   let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJson ++ bootstrapJson ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
-  return $ extractJsonString stdout "id"
+  return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "service_id")
 
 -- | Destroy a service
 serviceDestroy :: String -> IO Bool
@@ -1004,6 +1020,17 @@ validateKeys = do
 -- | Minimal JSON value, enough to read our logs responses
 data LogJson = LJNull | LJBool Bool | LJNum String | LJStr String
              | LJArr [LogJson] | LJObj [(String, LogJson)]
+
+-- | Field of a parsed JSON object, if present
+jsonObjField :: String -> LogJson -> Maybe LogJson
+jsonObjField k (LJObj kvs) = lookup k kvs
+jsonObjField _ _ = Nothing
+
+-- | String field of a parsed JSON object, if present and a string
+jsonObjStr :: String -> LogJson -> Maybe String
+jsonObjStr k v = case jsonObjField k v of
+  Just (LJStr s) -> Just s
+  _ -> Nothing
 
 -- | Parse a complete JSON document
 parseLogJson :: String -> Maybe LogJson
@@ -1326,7 +1353,7 @@ executeCommand opts = do
 
   -- Detect language
   let ext = takeExtension file
-  lang <- case extToLang ext of
+  lang <- case langForFile file of
     Just l -> return l
     Nothing -> do
       hPutStrLn stderr $ "Error: Unknown extension: " ++ ext
@@ -1350,7 +1377,9 @@ executeCommand opts = do
         ) (exFiles opts)
       return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
 
-  let artifactsJSON = if exArtifacts opts then ",\"return_artifact\":true" else ""
+  -- -a requests artifacts; -o DIR implies -a
+  let wantArtifacts = exArtifacts opts || isJust (exOutDir opts)
+  let artifactsJSON = if wantArtifacts then ",\"return_artifact\":true" else ""
   let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (exNetwork opts)
   let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (exVcpu opts)
 
@@ -1365,9 +1394,82 @@ executeCommand opts = do
   unless (null stdout) $ putStr $ blue ++ stdout ++ reset
   unless (null stderr) $ putStr $ red ++ stderr ++ reset
 
+  -- Save returned artifacts (count failures; any failure means non-zero exit)
+  artifactFailures <- if wantArtifacts
+    then saveArtifacts (responseArtifacts stdout) (exOutDir opts)
+    else return 0
+
   -- Parse exit code from response
   let responseExitCode = parseExitCode stdout
-  exitWith $ if responseExitCode == 0 then ExitSuccess else ExitFailure responseExitCode
+  exitWith $ if responseExitCode /= 0 then ExitFailure responseExitCode
+             else if artifactFailures > 0 then ExitFailure 1
+             else ExitSuccess
+
+-- | Artifact objects from an execute response ("artifacts":[{...}, ...])
+responseArtifacts :: String -> [LogJson]
+responseArtifacts resp = case parseLogJson resp >>= jsonObjField "artifacts" of
+  Just (LJArr items) -> items
+  _ -> []
+
+-- | Strict basename check for a server-supplied artifact filename: non-empty,
+-- at most 255 UTF-8 bytes, not "." or "..", no leading "-", no "/" or "\\",
+-- and no control chars (< 0x20) or DEL (0x7F).
+isSafeArtifactFilename :: String -> Bool
+isSafeArtifactFilename name =
+  not (null name) && name /= "." && name /= ".." && take 1 name /= "-"
+    && BS.length (utf8Bytes name) <= 255
+    && not (any unsafeChar name)
+  where
+    unsafeChar c = c == '/' || c == '\\' || ord c < 0x20 || ord c == 0x7f
+
+-- | Write execute-response artifacts into outDir (default ".", created 0700
+-- if missing). Unsafe filenames are skipped, a symlink at our target is
+-- refused, and each file goes to a temp file renamed into place.
+-- Returns our count of artifacts not saved.
+saveArtifacts :: [LogJson] -> Maybe FilePath -> IO Int
+saveArtifacts [] _ = return 0
+saveArtifacts artifacts outDir = do
+  let dir = maybe "." id outDir
+  st <- try (System.Posix.Files.getFileStatus dir) :: IO (Either IOError System.Posix.Files.FileStatus)
+  ready <- case st of
+    Right fs | System.Posix.Files.isDirectory fs -> return True
+    Right _ -> do
+      hPutStrLn stderr $ red ++ "Error: artifact output path is not a directory: " ++ dir ++ reset
+      return False
+    Left _ -> do
+      made <- try (createDirectoryIfMissing True dir >> System.Posix.Files.setFileMode dir 0o700) :: IO (Either IOError ())
+      case made of
+        Right () -> return True
+        Left e -> do
+          hPutStrLn stderr $ red ++ "Error: cannot create artifact directory " ++ dir ++ ": " ++ show e ++ reset
+          return False
+  if not ready
+    then return (length artifacts)
+    else do
+      results <- mapM (saveOne dir) artifacts
+      return (length (filter not results))
+  where
+    saveOne dir artifact =
+      case jsonObjStr "filename" artifact of
+        Just name | isSafeArtifactFilename name ->
+          case maybe (jsonObjStr "content" artifact) Just (jsonObjStr "content_base64" artifact) of
+            Nothing -> warn ("skipping artifact " ++ show name ++ " with no content")
+            Just enc -> case B64.decode (BSC.pack (filter (`notElem` " \t\r\n") enc)) of
+              Left _ -> warn ("skipping artifact " ++ show name ++ ": invalid base64")
+              Right bytes -> do
+                let target = dir </> name
+                written <- try (writePrivateBytesMode target bytes 0o700) :: IO (Either IOError ())
+                case written of
+                  Right () -> do
+                    hPutStrLn stderr $ "Saved: " ++ target
+                    return True
+                  Left e -> do
+                    hPutStrLn stderr $ red ++ "Error: could not write artifact " ++ target ++ ": " ++ show e ++ reset
+                    return False
+        other -> warn ("skipping artifact with unsafe filename " ++ show (maybe "" id other))
+    warn msg = do
+      hPutStrLn stderr $ yellow ++ "Warning: " ++ msg ++ reset
+      return False
 
 -- Session command
 sessionCommand :: SessionOpts -> IO ()
@@ -1455,8 +1557,34 @@ serviceCommand opts = do
           putStrLn $ green ++ "Service resized to " ++ show vcpu ++ " vCPU, " ++ show ram ++ " GB RAM" ++ reset
     ServiceExecute sid cmd -> do
       let json = "{\"command\":\"" ++ escapeJSON cmd ++ "\"}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
-      unless (null stdout) $ putStr $ blue ++ stdout ++ reset
+      (_, resp, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
+      let parsed = parseLogJson resp
+      case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+        -- Accepted as a background job: poll it until it finishes
+        (Just jid, Nothing) -> do
+          polled <- pollServiceJob apiKey jid
+          case polled of
+            Left err -> do
+              hPutStrLn stderr $ red ++ "Error: " ++ err ++ reset
+              exitFailure
+            Right job -> do
+              let jobOut = maybe "" id (jsonObjStr "stdout" job)
+                  jobErr = maybe "" id (jsonObjStr "stderr" job)
+                  jobStatus = maybe "" id (jsonObjStr "status" job)
+                  jobCode = case jsonObjField "exit_code" job of
+                    Just (LJNum n) -> case reads n :: [(Int, String)] of
+                      [(c, "")] -> c
+                      _ -> 1
+                    _ -> if jobStatus == "completed" then 0 else 1
+                  finalCode = if jobCode /= 0 then jobCode
+                              else if jobStatus == "completed" then 0
+                              else 1
+              unless (null jobOut) $ putStr $ blue ++ jobOut ++ reset
+              unless (null jobErr) $ hPutStr stderr $ red ++ jobErr ++ reset
+              when (jobStatus /= "completed") $
+                hPutStrLn stderr $ red ++ "Error: job " ++ jid ++ " ended with status " ++ jobStatus ++ reset
+              exitWith $ if finalCode == 0 then ExitSuccess else ExitFailure finalCode
+        _ -> unless (null resp) $ putStr $ blue ++ resp ++ reset
     ServiceDumpBootstrap sid maybeFile -> do
       hPutStrLn stderr $ "Fetching bootstrap script from " ++ sid ++ "..."
       let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
@@ -1587,7 +1715,7 @@ serviceCommand opts = do
 
           -- Auto-set vault if env vars were provided
           when (not (null (svcEnvs opts)) || svcEnvFile opts /= Nothing) $ do
-            case extractJsonString stdout "id" of
+            case maybe (extractJsonString stdout "id") Just (extractJsonString stdout "service_id") of
               Just serviceId -> do
                 envContent <- buildEnvContent (svcEnvs opts) (svcEnvFile opts)
                 when (not (null envContent)) $ do
@@ -1596,6 +1724,31 @@ serviceCommand opts = do
                     then putStrLn $ green ++ "Vault configured with environment variables" ++ reset
                     else hPutStrLn stderr $ yellow ++ "Warning: Failed to set vault" ++ reset
               Nothing -> return ()
+
+-- | Poll GET /jobs/:id (1s delay growing to 5s) until our job reaches a
+-- terminal status. Gives up loudly (Left) after ~10 minutes; never reports
+-- success for a job we could not observe finishing.
+pollServiceJob :: String -> String -> IO (Either String LogJson)
+pollServiceJob apiKey jid
+  | null jid || length jid > 128 || not (all isJobIdChar jid) =
+      return $ Left ("invalid job_id in response: " ++ show jid)
+  | otherwise = go 0 1
+  where
+    isJobIdChar c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    terminalStates = ["completed", "failed", "timeout", "cancelled"]
+    maxWaitSecs = 600 :: Int
+    go :: Int -> Int -> IO (Either String LogJson)
+    go waited delay
+      | waited >= maxWaitSecs =
+          return $ Left ("job " ++ jid ++ " did not finish within " ++ show maxWaitSecs ++ "s")
+      | otherwise = do
+          threadDelay (delay * 1000000)
+          (ec, resp, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jid)
+          let parsed = parseLogJson resp
+          case (ec, parsed, parsed >>= jsonObjStr "status") of
+            (ExitSuccess, Just job, Just st) | st `elem` terminalStates -> return (Right job)
+            _ -> go (waited + delay) (min 5 (delay + 1))
 
 -- Check for clock drift error
 checkClockDriftError :: String -> IO ()
@@ -2594,7 +2747,11 @@ writePrivateFile path content = writePrivateFileMode path content 0o600
 -- | writePrivateFile with an explicit owner-only mode (e.g. 0o700 for an
 -- executable bootstrap dump). Same atomic, symlink-refusing temp + rename.
 writePrivateFileMode :: FilePath -> String -> FileMode -> IO ()
-writePrivateFileMode path content mode = do
+writePrivateFileMode path content mode = writePrivateBytesMode path (utf8Bytes content) mode
+
+-- | Raw-bytes form of writePrivateFileMode (binary-safe, e.g. artifacts).
+writePrivateBytesMode :: FilePath -> BS.ByteString -> FileMode -> IO ()
+writePrivateBytesMode path bytes mode = do
   st <- try (System.Posix.Files.getSymbolicLinkStatus path) :: IO (Either IOError System.Posix.Files.FileStatus)
   case st of
     Right fs | System.Posix.Files.isSymbolicLink fs ->
@@ -2602,7 +2759,7 @@ writePrivateFileMode path content mode = do
     _ -> return ()
   (tmp, h) <- openTempFile (takeDirectory path) ("." ++ takeFileName path ++ ".tmp")
   (do System.Posix.Files.setFileMode tmp mode
-      BS.hPut h (utf8Bytes content)
+      BS.hPut h bytes
       hClose h
       System.Posix.Files.rename tmp path)
     `onException` (do

@@ -93,6 +93,19 @@
   (let ((dot-pos (position #\. filename :from-end t)))
     (if dot-pos (subseq filename dot-pos) "")))
 
+;; Compound suffixes pick a runtime that a single extension cannot: .deno.ts
+;; runs on deno (not typescript), .dotnet.cs on dotnet (not csharp).
+(defparameter *compound-ext-map*
+  '((".deno.ts" . "deno") (".dotnet.cs" . "dotnet")))
+
+(defun detect-language (filename)
+  "Language for FILENAME: compound suffixes first, then our single-extension map."
+  (or (cdr (assoc-if (lambda (suffix)
+                       (let ((n (length suffix)) (len (length filename)))
+                         (and (>= len n) (string= suffix filename :start2 (- len n)))))
+                     *compound-ext-map*))
+      (cdr (assoc (get-extension filename) *ext-map* :test #'string=))))
+
 (defun escape-json (s)
   (with-output-to-string (out)
     (loop for c across s do
@@ -756,7 +769,7 @@
 (defun execute-cmd (file)
   (let* ((api-key (get-api-key))
          (ext (get-extension file))
-         (language (cdr (assoc ext *ext-map* :test #'string=))))
+         (language (detect-language file)))
     (unless language
       (format t "Error: Unknown extension: ~a~%" ext)
       (uiop:quit 1))
@@ -778,8 +791,12 @@
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
                (json (format nil "{\"shell\":\"~a\"~a~a}" (escape-json sh) (os-json) input-files-json))
-               (response (curl-post api-key "/sessions" json)))
+               (response (curl-post api-key "/sessions" json))
+               (session-id (or (parse-json-field response "session_id")
+                               (parse-json-field response "id"))))
           (format t "~aSession created (WebSocket required)~a~%" *yellow* *reset*)
+          (when session-id
+            (format t "Session ID: ~a~%" session-id))
           (format t "~a~%" response))))))
 
 (defun service-cmd (action id name ports bootstrap bootstrap-file service-type input-files env-vars env-file)
@@ -832,9 +849,17 @@
        (when (and id bootstrap)
          (let* ((json (format nil "{\"command\":\"~a\"}" (escape-json bootstrap)))
                 (response (curl-post api-key (format nil "/services/~a/execute" (validate-resource-id id)) json))
-                (stdout-val (parse-json-field response "stdout")))
-           (when stdout-val
-             (format t "~a~a~a" *blue* stdout-val *reset*)))))
+                (parsed (json-parse response))
+                (job-id (json-get parsed "job_id")))
+           (cond
+             ;; HTTP 202: only a job_id came back, so poll our job to completion
+             ((and (stringp job-id) (null (json-get parsed "stdout")))
+              (print-exec-result (wait-for-job api-key job-id)))
+             ((or (json-get parsed "stdout") (json-get parsed "stderr") (json-get parsed "exit_code"))
+              (print-exec-result parsed))
+             (t
+              (format *error-output* "~aError: unexpected service execute response: ~a~a~%" *red* response *reset*)
+              (uiop:quit 1))))))
       ((string= action "dump-bootstrap")
        (when id
          (format *error-output* "Fetching bootstrap script from ~a...~%" id)
@@ -875,8 +900,11 @@
               (input-files-json (build-input-files-json input-files))
               (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (os-json) input-files-json))
               (response (curl-post api-key "/services" json))
-              (service-id (parse-json-field response "id")))
+              (service-id (or (parse-json-field response "service_id")
+                              (parse-json-field response "id"))))
          (format t "~aService created~a~%" *green* *reset*)
+         (when service-id
+           (format t "Service ID: ~a~%" service-id))
          (format t "~a~%" response)
          ;; Auto-set vault if env vars were provided
          (let ((env-content (build-env-content env-vars env-file)))
@@ -1495,6 +1523,87 @@
 (defun json-get (obj key)
   (and (consp obj) (eq (car obj) :obj) (cdr (assoc key (cdr obj) :test #'string=))))
 
+;; Service execute: our API may answer HTTP 202 with only a job_id instead of
+;; output. We poll GET /jobs/:id until our job reaches a terminal status.
+(defparameter *job-terminal-statuses* '("completed" "failed" "timeout" "cancelled"))
+(defparameter *job-poll-max-seconds* 600)
+(defparameter *job-poll-max-bad-responses* 10)
+
+(defun job-result-field (obj key)
+  "KEY from OBJ, falling back to a nested \"result\" object."
+  (or (json-get obj key)
+      (json-get (json-get obj "result") key)))
+
+(defun wait-for-job (api-key job-id)
+  "Poll GET /jobs/JOB-ID, sleeping 1s growing to 5s, until a terminal status;
+   returns our parsed job object. Exits 1 loudly once our wait cap or our
+   consecutive bad-response limit is exceeded -- never fakes success."
+  (let ((path (format nil "/jobs/~a" (validate-resource-id job-id)))
+        (delay 1)
+        (waited 0)
+        (bad 0)
+        (last-status "unknown"))
+    (loop
+      (let* ((pause delay)
+             (job (handler-case
+                      (let* ((response (curl-get api-key path))
+                             (parsed (json-parse response))
+                             (status (json-get parsed "status")))
+                        (if (stringp status)
+                            (progn (setf bad 0 last-status status) parsed)
+                            (progn
+                              (incf bad)
+                              (format *error-output* "~aWarning: unexpected job response (~a/~a): ~a~a~%"
+                                      *yellow* bad *job-poll-max-bad-responses* response *reset*)
+                              nil)))
+                    (unsandbox-api-error (e)
+                      ;; 429 is transient: back off and retry; anything else is fatal
+                      (unless (eql (api-error-status e) 429)
+                        (error e))
+                      (incf bad)
+                      (let ((ra (api-error-retry-after e)))
+                        (when (integerp ra)
+                          (setf pause (min 60 (max pause ra)))))
+                      nil))))
+        (when (and job (member (json-get job "status") *job-terminal-statuses* :test #'string=))
+          (return job))
+        (when (>= bad *job-poll-max-bad-responses*)
+          (format *error-output* "~aError: polling job ~a failed after ~a consecutive bad responses~a~%"
+                  *red* job-id bad *reset*)
+          (uiop:quit 1))
+        (when (>= waited *job-poll-max-seconds*)
+          (format *error-output* "~aError: job ~a did not finish within ~a seconds (last status: ~a)~a~%"
+                  *red* job-id *job-poll-max-seconds* last-status *reset*)
+          (uiop:quit 1))
+        (sleep pause)
+        (incf waited pause)
+        (setf delay (min 5 (1+ delay)))))))
+
+(defun print-exec-result (obj)
+  "Print stdout (blue) and stderr from an execute or job result, then exit
+   non-zero when our command failed: its exit_code if non-zero, else 1 for a
+   failed/timeout/cancelled job status."
+  (let* ((stdout (job-result-field obj "stdout"))
+         (stderr (job-result-field obj "stderr"))
+         (raw-code (job-result-field obj "exit_code"))
+         (code (cond ((integerp raw-code) raw-code)
+                     ((stringp raw-code) (ignore-errors (parse-integer raw-code :junk-allowed t)))
+                     (t nil)))
+         (status (json-get obj "status")))
+    (when (and (stringp stdout) (plusp (length stdout)))
+      (format t "~a~a~a" *blue* stdout *reset*))
+    (when (and (stringp stderr) (plusp (length stderr)))
+      (format *error-output* "~a~a~a" *red* stderr *reset*))
+    (finish-output)
+    (finish-output *error-output*)
+    (cond
+      ((and code (/= code 0))
+       (uiop:quit code))
+      ((and (stringp status) (member status '("failed" "timeout" "cancelled") :test #'string=))
+       (let ((err (json-get obj "error")))
+         (format *error-output* "~aError: job ~a~@[: ~a~]~a~%" *red* status (and (stringp err) err) *reset*))
+       (uiop:quit 1)))))
+
 (defun custom-cursor-file-p (cursor-file)
   (and (stringp cursor-file) (plusp (length cursor-file))))
 
@@ -1739,8 +1848,12 @@
            (let* ((name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
                   (description-json (if description (format nil ",\"description\":\"~a\"" (escape-json description)) ""))
                   (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a~a}" (escape-json source-type) (escape-json id) name-json description-json))
-                  (response (curl-post api-key "/images" json)))
+                  (response (curl-post api-key "/images" json))
+                  (job-id (or (parse-json-field response "job_id")
+                              (parse-json-field response "id"))))
              (format t "~aImage published~a~%" *green* *reset*)
+             (when job-id
+               (format t "Job ID: ~a~%" job-id))
              (format t "~a~%" response))))
       ((string= action "visibility")
        (if (or (null visibility-mode) (string= visibility-mode ""))
@@ -1759,8 +1872,12 @@
                         (ports ports-json)
                         (t "")))
               (json (format nil "{~a}" content))
-              (response (curl-post api-key (format nil "/images/~a/spawn" (validate-resource-id id)) json)))
+              (response (curl-post api-key (format nil "/images/~a/spawn" (validate-resource-id id)) json))
+              (service-id (or (parse-json-field response "service_id")
+                              (parse-json-field response "id"))))
          (format t "~aService spawned from image~a~%" *green* *reset*)
+         (when service-id
+           (format t "Service ID: ~a~%" service-id))
          (format t "~a~%" response)))
       ((string= action "clone")
        (let* ((name-json (if name (format nil "\"name\":\"~a\"" (escape-json name)) ""))

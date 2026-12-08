@@ -134,6 +134,55 @@ sub hmac-sha256-hex(Str $key, Str $message --> Str) is export {
 }
 
 # ============================================================================
+# Base64 (RFC 4648): pure Raku, since our core has no built-in codec
+# ============================================================================
+
+my constant BASE64-ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+#| Encode bytes as standard padded base64
+sub base64-encode(Blob $bytes --> Str) is export {
+    my @alphabet = BASE64-ALPHABET.comb;
+    my $n = $bytes.elems;
+    my @out;
+    my $i = 0;
+    while $i < $n {
+        my $b0 = $bytes[$i];
+        my $b1 = $i + 1 < $n ?? $bytes[$i + 1] !! 0;
+        my $b2 = $i + 2 < $n ?? $bytes[$i + 2] !! 0;
+        my $triple = ($b0 +< 16) +| ($b1 +< 8) +| $b2;
+        @out.push: @alphabet[($triple +> 18) +& 0x3F];
+        @out.push: @alphabet[($triple +> 12) +& 0x3F];
+        @out.push: ($i + 1 < $n) ?? @alphabet[($triple +> 6) +& 0x3F] !! '=';
+        @out.push: ($i + 2 < $n) ?? @alphabet[$triple +& 0x3F] !! '=';
+        $i += 3;
+    }
+    @out.join
+}
+
+#| Decode base64 into bytes; whitespace is ignored, trailing padding optional,
+#| any other character outside our alphabet dies with a clear message
+sub base64-decode(Str $b64 --> Buf) is export {
+    my %value = BASE64-ALPHABET.comb.antipairs;
+    my $data = $b64.subst(/\s+/, '', :g).subst(/'='**1..2 $/, '');
+    die "base64-decode: misplaced '=' padding" if $data.contains('=');
+    die "base64-decode: invalid length" if $data.chars % 4 == 1;
+    my $buf = Buf.new;
+    my $acc = 0;
+    my $bits = 0;
+    for $data.comb -> $ch {
+        my $v = %value{$ch};
+        die "base64-decode: invalid character '$ch'" without $v;
+        $acc = (($acc +< 6) +| $v) +& 0xFFFFFF;
+        $bits += 6;
+        if $bits >= 8 {
+            $bits -= 8;
+            $buf.push: ($acc +> $bits) +& 0xFF;
+        }
+    }
+    $buf
+}
+
+# ============================================================================
 # JSON: JSON::Fast when installed, pure-Raku fallback otherwise
 # ============================================================================
 
@@ -942,7 +991,7 @@ sub execute(
             } elsif %f<content>:exists {
                 @files.push({
                     filename => %f<filename>,
-                    content => %f<content>.encode.base64
+                    content => base64-encode(%f<content> ~~ Blob ?? %f<content> !! %f<content>.Str.encode('utf8'))
                 });
             } else {
                 @files.push(%f);
@@ -995,7 +1044,7 @@ sub execute-async(
             } elsif %f<content>:exists {
                 @files.push({
                     filename => %f<filename>,
-                    content => %f<content>.encode.base64
+                    content => base64-encode(%f<content> ~~ Blob ?? %f<content> !! %f<content>.Str.encode('utf8'))
                 });
             } else {
                 @files.push(%f);
@@ -1309,7 +1358,7 @@ sub service-create(
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
     my %result = api-request('/services', 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    return %result<service_id> // %result<id> // '';
 }
 
 #| Destroy a service
@@ -1534,7 +1583,7 @@ sub image-publish(
     %payload<name> = $name if $name;
     %payload<description> = $description if $description;
     my %result = api-request('/images', 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    return %result<job_id> // %result<id> // '';
 }
 
 #| Delete an image
@@ -1605,7 +1654,7 @@ sub image-spawn(
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
     my %result = api-request("/images/{path-id($image-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
-    return %result<id> // '';
+    return %result<service_id> // %result<id> // '';
 }
 
 #| Clone an image
@@ -1786,6 +1835,10 @@ sub version() returns Str is export {
 #|
 #| Returns: Language name or Nil if undetected
 sub detect-language(Str $filename) returns Str is export {
+    # Compound suffixes first, before our single-extension lookup
+    return 'deno'   if $filename.ends-with('.deno.ts');
+    return 'dotnet' if $filename.ends-with('.dotnet.cs');
+
     my $ext = $filename.IO.extension;
 
     return %EXT_MAP{$ext} if %EXT_MAP{$ext}:exists;
@@ -2074,7 +2127,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
             my $content = $filepath.IO.slurp(:bin);
             @files.push({
                 filename => $filepath.IO.basename,
-                content => $content.encode('latin1').decode('latin1').encode.base64
+                content => base64-encode($content)
             });
         }
         %payload<input_files> = @files;
@@ -2105,7 +2158,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 note "{$RED}Error: refusing unsafe artifact filename '{$filename // '(null)'}'{$RESET}";
                 exit 1;
             }
-            my $content = %artifact<content_base64>.decode('base64');
+            my $content = base64-decode(~(%artifact<content_base64> // ''));
             # $filename is a validated basename, so our path stays inside $output-dir
             my $path = "$output-dir/$filename";
             # Refuse symlinks; O_EXCL temp + rename, owner-only rwx (0700)
@@ -2203,7 +2256,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
             my $content = $filepath.IO.slurp(:bin);
             @files.push({
                 filename => $filepath.IO.basename,
-                content => $content.encode('latin1').decode('latin1').encode.base64
+                content => base64-encode($content)
             });
         }
         %payload<input_files> = @files;
@@ -2211,7 +2264,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
 
     say "{$YELLOW}Creating session...{$RESET}";
     my %result = api-request('/sessions', 'POST', %payload, :$public-key, :$secret-key);
-    say "{$GREEN}Session created: {%result<id>}{$RESET}";
+    say "{$GREEN}Session created: {%result<session_id> // %result<id> // 'N/A'}{$RESET}";
     say "{$YELLOW}(Interactive sessions require WebSocket - use un2 for full support){$RESET}";
 }
 
@@ -2433,14 +2486,14 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 my $content = $filepath.IO.slurp(:bin);
                 @files.push({
                     filename => $filepath.IO.basename,
-                    content => $content.encode('latin1').decode('latin1').encode.base64
+                    content => base64-encode($content)
                 });
             }
             %payload<input_files> = @files;
         }
 
         my %result = api-request('/services', 'POST', %payload, :$public-key, :$secret-key);
-        say "{$GREEN}Service created: {%result<id>}{$RESET}";
+        say "{$GREEN}Service created: {%result<service_id> // %result<id> // 'N/A'}{$RESET}";
         say "Name: {%result<name>}";
         say "URL: {%result<url>}" if %result<url>;
         return;
@@ -2961,7 +3014,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         %payload<description> = $description if $description;
         my %result = api-request('/images', 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Image published successfully{$RESET}";
-        say "Image ID: {%result<id> // 'N/A'}";
+        say "Job ID: {%result<job_id> // %result<id> // 'N/A'}";
         return;
     }
 
@@ -2984,7 +3037,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         }
         my %result = api-request("/images/{cli-path-id($spawn-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Service spawned from image{$RESET}";
-        say "Service ID: {%result<id> // 'N/A'}";
+        say "Service ID: {%result<service_id> // %result<id> // 'N/A'}";
         return;
     }
 

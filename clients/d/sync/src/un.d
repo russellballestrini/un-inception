@@ -159,6 +159,11 @@ string detectLanguage(string filename) {
         ".4th": "forth", ".forth": "forth", ".fth": "forth", ".ps1": "powershell"
     ];
 
+    // Compound extensions first: our single-extension lookup would see
+    // only ".ts" / ".cs" and pick our wrong runtime.
+    if (filename.endsWith(".deno.ts")) return "deno";
+    if (filename.endsWith(".dotnet.cs")) return "dotnet";
+
     string ext = extension(filename);
     return langMap.get(ext, "");
 }
@@ -1688,7 +1693,161 @@ void cmdServiceEnv(string action, string target, string[] svcEnvs, string svcEnv
     exit(1);
 }
 
-void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network, int vcpu, string publicKey, string secretKey) {
+// Poll GET /jobs/:id for a service execute that came back as a job (HTTP 202)
+// until it reaches a terminal status. Sleeps 1s growing to 5s, retries 429 /
+// 5xx / network errors, and gives up loudly after 10 minutes: never fakes a
+// result. Returns our parsed terminal job object.
+JSONValue pollServiceJob(string jobId, string publicKey, string secretKey) {
+    import core.thread : Thread;
+    import core.time : seconds, MonoTime;
+
+    bool ok = validPathId(jobId) && jobId.length <= 128;
+    foreach (char c; jobId) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) { ok = false; break; }
+    }
+    if (!ok) {
+        stderr.writefln("%sError: invalid job_id in service execute response: %s%s", RED, curlConfigQuote(jobId), RESET);
+        exit(1);
+    }
+
+    string path = "/jobs/" ~ jobId;
+    auto deadline = MonoTime.currTime + 600.seconds;
+    long delay = 1;
+    while (true) {
+        if (MonoTime.currTime >= deadline) {
+            stderr.writefln("%sError: job %s did not finish within 10 minutes (it may still be running)%s", RED, jobId, RESET);
+            exit(1);
+        }
+        Thread.sleep(delay.seconds);
+        if (delay < 5) delay++;
+
+        string authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey);
+        string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+        auto r = curlCapture(cmd, false);
+        if (r.status == 0 || r.status == 429 || r.status >= 500) {
+            stderr.writefln("%sWarning: polling job %s got HTTP %d, retrying%s", YELLOW, jobId, r.status, RESET);
+            if (r.retryAfter > 0) Thread.sleep((r.retryAfter > 60 ? 60 : r.retryAfter).seconds);
+            continue;
+        }
+        if (r.status < 200 || r.status >= 300) {
+            printPaasError(r.status, r.body);
+            stderr.writefln("%sError: could not poll job %s%s", RED, jobId, RESET);
+            exit(1);
+        }
+        JSONValue job;
+        try { job = parseJSON(r.body); } catch (Exception) {
+            stderr.writefln("%sWarning: unparseable job response, retrying%s", YELLOW, RESET);
+            continue;
+        }
+        string st = jStr(job, "status");
+        if (st == "completed" || st == "failed" || st == "timeout" || st == "cancelled") return job;
+    }
+}
+
+// Strict basename check for a server-supplied artifact filename: non-empty,
+// at most 255 bytes, not "." or "..", no leading "-", no "/" or "\\", and no
+// control bytes (< 0x20) or DEL (0x7F).
+bool isSafeArtifactFilename(string name) {
+    if (name.empty || name.length > 255) return false;
+    if (name == "." || name == ".." || name[0] == '-') return false;
+    foreach (char c; name) {
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
+// Write execute-response artifacts into outDir ("." if empty; created 0700 if
+// missing). Unsafe names are skipped, a symlink at our target is refused, and
+// each file goes to a random mkstemp sibling (0700) renamed into place by
+// writePrivateFile. Returns our count of artifacts not saved.
+int saveArtifacts(JSONValue root, string outDir) {
+    import std.base64 : Base64;
+    import core.sys.posix.sys.stat : chmod;
+    import std.string : toStringz;
+
+    if (root.type != JSONType.object) return 0;
+    auto arr = "artifacts" in root.object;
+    if (arr is null || arr.type != JSONType.array || arr.array.length == 0) return 0;
+    int total = cast(int) arr.array.length;
+
+    string dir = outDir.empty ? "." : outDir;
+    if (!exists(dir)) {
+        try {
+            mkdirRecurse(dir);
+            chmod(dir.toStringz, octal!"700");
+        } catch (Exception e) {
+            stderr.writefln("%sError: cannot create artifact directory %s: %s%s", RED, dir, e.msg, RESET);
+            return total;
+        }
+    } else if (!isDir(dir)) {
+        stderr.writefln("%sError: artifact output path is not a directory: %s%s", RED, dir, RESET);
+        return total;
+    }
+
+    int failures = 0;
+    foreach (art; arr.array) {
+        string filename = jStr(art, "filename");
+        if (!isSafeArtifactFilename(filename)) {
+            stderr.writefln("%sWarning: skipping artifact with unsafe filename %s%s", YELLOW, curlConfigQuote(filename), RESET);
+            failures++;
+            continue;
+        }
+        string encoded;
+        bool haveContent = false;
+        foreach (key; ["content_base64", "content"]) {
+            if (art.type == JSONType.object) {
+                auto p = key in art.object;
+                if (p !is null && p.type == JSONType.string) {
+                    encoded = p.str;
+                    haveContent = true;
+                    break;
+                }
+            }
+        }
+        if (!haveContent) {
+            stderr.writefln("%sWarning: skipping artifact %s with no content%s", YELLOW, filename, RESET);
+            failures++;
+            continue;
+        }
+        ubyte[] data;
+        try {
+            string clean;
+            foreach (char c; encoded) {
+                if (c != '\n' && c != '\r' && c != ' ' && c != '\t') clean ~= c;
+            }
+            data = Base64.decode(clean);
+        } catch (Exception e) {
+            stderr.writefln("%sWarning: skipping artifact %s: invalid base64 (%s)%s", YELLOW, filename, e.msg, RESET);
+            failures++;
+            continue;
+        }
+
+        string target = buildPath(dir, filename);
+        bool ok = false;
+        try {
+            // isSymlink uses lstat (also catches a dangling link); it throws
+            // only when nothing exists at target, which is our normal case.
+            bool isLink = false;
+            try { isLink = isSymlink(target); } catch (Exception) {}
+            if (isLink) {
+                stderr.writefln("%sError: refusing to write artifact through symlink %s%s", RED, target, RESET);
+            } else {
+                // mkstemp sibling + fchmod 0700 + atomic rename (also re-checks symlink via lstat)
+                ok = writePrivateFile(target, cast(string) data, octal!"700");
+                if (!ok) stderr.writefln("%sError: could not write artifact %s%s", RED, target, RESET);
+            }
+        } catch (Exception e) {
+            stderr.writefln("%sError: could not write artifact %s: %s%s", RED, target, e.msg, RESET);
+            ok = false;
+        }
+        if (ok) stderr.writefln("Saved: %s", target);
+        else failures++;
+    }
+    return failures;
+}
+
+void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputDir, string network, int vcpu, string publicKey, string secretKey) {
     string lang = detectLanguage(sourceFile);
     if (lang.empty) {
         stderr.writefln("%sError: Cannot detect language%s", RED, RESET);
@@ -1721,6 +1880,16 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
     string result = execCurl(cmd);
 
     writeln(result);
+
+    if (artifacts) {
+        JSONValue root;
+        try { root = parseJSON(result); } catch (Exception) {}
+        int failures = saveArtifacts(root, outputDir);
+        if (failures > 0) {
+            stderr.writefln("%sError: %d artifact(s) could not be saved%s", RED, failures, RESET);
+            exit(1);
+        }
+    }
 }
 
 void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey) {
@@ -1847,27 +2016,41 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ execute ~ "/execute"), authHeaders, bodyFile(json));
         string result = execCurl(cmd);
 
-        // Simple JSON parsing for stdout/stderr
-        import std.algorithm : findSplitAfter;
-        auto stdoutSearch = result.findSplitAfter(`"stdout":"`);
-        if (stdoutSearch[0].length > 0 && stdoutSearch[1].length > 0) {
-            auto stdoutEnd = stdoutSearch[1].findSplitAfter(`"`);
-            if (stdoutEnd[0].length > 1) {
-                string output = stdoutEnd[0][0..$-1];
-                output = output.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\");
-                write(output);
-            }
+        JSONValue root;
+        try { root = parseJSON(result); } catch (Exception) {}
+        // HTTP 202: our command runs as a job ({"job_id":...} with no stdout).
+        if (root.type == JSONType.object && !jStr(root, "job_id").empty &&
+            ("stdout" in root.object) is null) {
+            root = pollServiceJob(jStr(root, "job_id"), publicKey, secretKey);
         }
+        if (root.type != JSONType.object) {
+            stderr.writefln("%sError: unexpected response from service execute: %s%s", RED, result, RESET);
+            exit(1);
+        }
+        // Job responses may nest output under "result".
+        JSONValue out_ = root;
+        if (("stdout" in root.object) is null && ("result" in root.object) !is null &&
+            root.object["result"].type == JSONType.object) out_ = root.object["result"];
+        write(jStr(out_, "stdout"));
+        stdout.flush();
+        stderr.write(jStr(out_, "stderr"));
 
-        auto stderrSearch = result.findSplitAfter(`"stderr":"`);
-        if (stderrSearch[0].length > 0 && stderrSearch[1].length > 0) {
-            auto stderrEnd = stderrSearch[1].findSplitAfter(`"`);
-            if (stderrEnd[0].length > 1) {
-                string errout = stderrEnd[0][0..$-1];
-                errout = errout.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\");
-                stderr.write(errout);
-            }
+        string status = jStr(root, "status");
+        long code = 0;
+        foreach (src; [out_, root]) {
+            if (src.type != JSONType.object) continue;
+            auto ec = "exit_code" in src.object;
+            if (ec is null) continue;
+            if (ec.type == JSONType.integer) { code = ec.integer; break; }
+            if (ec.type == JSONType.uinteger) { code = cast(long) ec.uinteger; break; }
         }
+        if (status == "failed" || status == "timeout" || status == "cancelled") {
+            string err = jStr(root, "error");
+            stderr.writefln("%sError: service execute job %s%s%s", RED, status,
+                            err.empty ? "" : ": " ~ err, RESET);
+            exit(code != 0 ? cast(int) code : 1);
+        }
+        if (code != 0) exit(cast(int) code);
         return;
     }
 
@@ -2905,12 +3088,13 @@ int main(string[] args) {
     // Execute mode
     string[] envs;
     bool artifacts = false;
-    string network, sourceFile;
+    string network, sourceFile, outputDir;
     int vcpu = 0;
 
     for (size_t i = 1; i < args.length; i++) {
         if (args[i] == "-e" && i+1 < args.length) envs ~= args[++i];
         else if (args[i] == "-a") artifacts = true;
+        else if (args[i] == "-o" && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
         else if (args[i] == "-v" && i+1 < args.length) vcpu = to!int(args[++i]);
         else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
@@ -2927,6 +3111,6 @@ int main(string[] args) {
         return 1;
     }
 
-    cmdExecute(sourceFile, envs, artifacts, network, vcpu, publicKey, secretKey);
+    cmdExecute(sourceFile, envs, artifacts, outputDir, network, vcpu, publicKey, secretKey);
     return 0;
 }

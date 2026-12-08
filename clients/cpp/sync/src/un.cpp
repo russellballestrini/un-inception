@@ -75,6 +75,8 @@
 #include <cctype>
 #include <iterator>
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 
 using namespace std;
 
@@ -150,6 +152,13 @@ map<string, string> lang_map = {
 };
 
 string detect_language(const string& filename) {
+    // Compound extensions first: our single-extension lookup would see .ts / .cs.
+    auto ends_with = [&](const string& suf) {
+        return filename.size() >= suf.size() &&
+               filename.compare(filename.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    if (ends_with(".deno.ts")) return "deno";
+    if (ends_with(".dotnet.cs")) return "dotnet";
     size_t dot = filename.rfind('.');
     if (dot == string::npos) return "";
     string ext = filename.substr(dot);
@@ -362,6 +371,244 @@ static long long json_scan_number(const string& body, const string& key) {
     i++;
     while (i < body.size() && isspace((unsigned char)body[i])) i++;
     return atoll(body.c_str() + i);
+}
+
+// Base64 decode (standard alphabet). Whitespace is skipped, '=' ends our
+// input. Returns false on any other non-alphabet byte.
+static bool base64_decode(const string& in, string& out) {
+    out.clear();
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        if (isspace(c)) continue;
+        int d;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+') d = 62;
+        else if (c == '/') d = 63;
+        else return false;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(char((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return true;
+}
+
+// Decode a JSON string literal starting at body[i] == '"'. Handles all
+// escapes including \uXXXX (with surrogate pairs) into UTF-8. On success
+// sets out, advances i past our closing quote and returns true.
+static bool json_decode_string_at(const string& body, size_t& i, string& out) {
+    if (i >= body.size() || body[i] != '"') return false;
+    out.clear();
+    auto hex4 = [&](size_t p, unsigned& v) -> bool {
+        if (p + 4 > body.size()) return false;
+        v = 0;
+        for (size_t k = p; k < p + 4; k++) {
+            char h = body[k];
+            v <<= 4;
+            if (h >= '0' && h <= '9') v |= h - '0';
+            else if (h >= 'a' && h <= 'f') v |= h - 'a' + 10;
+            else if (h >= 'A' && h <= 'F') v |= h - 'A' + 10;
+            else return false;
+        }
+        return true;
+    };
+    for (i++; i < body.size(); i++) {
+        char c = body[i];
+        if (c == '"') { i++; return true; }
+        if (c != '\\') { out += c; continue; }
+        if (++i >= body.size()) return false;
+        char e = body[i];
+        switch (e) {
+            case 'n': out += '\n'; break;
+            case 't': out += '\t'; break;
+            case 'r': out += '\r'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                unsigned cp;
+                if (!hex4(i + 1, cp)) return false;
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < body.size() &&
+                    body[i + 1] == '\\' && body[i + 2] == 'u') {
+                    unsigned lo;
+                    if (hex4(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                if (cp < 0x80) out += char(cp);
+                else if (cp < 0x800) { out += char(0xC0 | (cp >> 6)); out += char(0x80 | (cp & 0x3F)); }
+                else if (cp < 0x10000) { out += char(0xE0 | (cp >> 12)); out += char(0x80 | ((cp >> 6) & 0x3F)); out += char(0x80 | (cp & 0x3F)); }
+                else { out += char(0xF0 | (cp >> 18)); out += char(0x80 | ((cp >> 12) & 0x3F)); out += char(0x80 | ((cp >> 6) & 0x3F)); out += char(0x80 | (cp & 0x3F)); }
+                break;
+            }
+            default: out += e; break;  // \" \\ \/
+        }
+    }
+    return false;
+}
+
+// Split our top-level "artifacts":[{...},{...}] array into raw object texts.
+// Strings are skipped while tracking depth so braces inside values are safe.
+static vector<string> json_scan_object_array(const string& body, const string& key) {
+    vector<string> objs;
+    string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
+    if (pos == string::npos) return objs;
+    size_t i = pos + needle.size();
+    while (i < body.size() && isspace((unsigned char)body[i])) i++;
+    if (i >= body.size() || body[i] != ':') return objs;
+    i++;
+    while (i < body.size() && isspace((unsigned char)body[i])) i++;
+    if (i >= body.size() || body[i] != '[') return objs;
+    i++;
+    int depth = 0;
+    size_t start = 0;
+    while (i < body.size()) {
+        char c = body[i];
+        if (c == '"') {
+            string skip;
+            if (!json_decode_string_at(body, i, skip)) break;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            if (depth == 0 && c == '{') start = i;
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (depth == 0) break;  // end of our array
+            depth--;
+            if (depth == 0 && c == '}') objs.push_back(body.substr(start, i - start + 1));
+        }
+        i++;
+    }
+    return objs;
+}
+
+// String value of a top-level key inside one JSON object text. Returns
+// false when absent or not a string.
+static bool json_object_string(const string& obj, const string& key, string& out) {
+    int depth = 0;
+    size_t i = 0;
+    while (i < obj.size()) {
+        char c = obj[i];
+        if (c == '"') {
+            string s;
+            if (!json_decode_string_at(obj, i, s)) return false;
+            if (depth == 1 && s == key) {
+                size_t j = i;
+                while (j < obj.size() && isspace((unsigned char)obj[j])) j++;
+                if (j < obj.size() && obj[j] == ':') {
+                    j++;
+                    while (j < obj.size() && isspace((unsigned char)obj[j])) j++;
+                    if (j < obj.size() && obj[j] == '"') return json_decode_string_at(obj, j, out);
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') depth--;
+        i++;
+    }
+    return false;
+}
+
+// Strict basename check for a server-supplied artifact filename: non-empty,
+// at most 255 bytes, not "." or "..", no leading '-', no '/' or '\\', and no
+// control bytes (< 0x20) or DEL (0x7F).
+static bool is_safe_artifact_filename(const string& name) {
+    if (name.empty() || name.size() > 255) return false;
+    if (name == "." || name == ".." || name[0] == '-') return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
+// Write execute-response artifacts into out_dir ("." if empty; created 0700
+// if missing). Unsafe names are skipped, a symlink at our target is refused,
+// and each file goes to a mkstemp (O_EXCL) temp in our same directory, is
+// fchmod 0700 + fsync'd, then renamed into place. Returns our failure count.
+static int save_artifacts(const string& response, const string& out_dir) {
+    vector<string> objs = json_scan_object_array(response, "artifacts");
+    if (objs.empty()) return 0;
+    string dir = out_dir.empty() ? string(".") : out_dir;
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0) {
+        if (mkdir(dir.c_str(), 0700) != 0) {
+            cerr << "\033[31mError: cannot create artifact directory " << dir << ": " << strerror(errno) << "\033[0m" << endl;
+            return (int)objs.size();
+        }
+    } else if (!S_ISDIR(st.st_mode)) {
+        cerr << "\033[31mError: artifact output path is not a directory: " << dir << "\033[0m" << endl;
+        return (int)objs.size();
+    }
+
+    int failures = 0;
+    for (const string& obj : objs) {
+        string filename, encoded, data;
+        if (!json_object_string(obj, "filename", filename) || !is_safe_artifact_filename(filename)) {
+            cerr << "Warning: skipping artifact with unsafe filename '" << escape_json(filename) << "'" << endl;
+            failures++;
+            continue;
+        }
+        if (!json_object_string(obj, "content_base64", encoded) &&
+            !json_object_string(obj, "content", encoded)) {
+            cerr << "Warning: skipping artifact " << filename << " with no content" << endl;
+            failures++;
+            continue;
+        }
+        if (!base64_decode(encoded, data)) {
+            cerr << "Warning: skipping artifact " << filename << ": invalid base64" << endl;
+            failures++;
+            continue;
+        }
+
+        string target = dir + "/" + filename;
+        struct stat lst;
+        if (lstat(target.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            cerr << "\033[31mError: refusing to write artifact through symlink: " << target << "\033[0m" << endl;
+            failures++;
+            continue;
+        }
+        string tmpl = dir + "/.un-artifact.XXXXXX";
+        vector<char> tmp_path(tmpl.begin(), tmpl.end());
+        tmp_path.push_back('\0');
+        int fd = mkstemp(tmp_path.data());  // O_CREAT|O_EXCL: never follows a symlink
+        if (fd < 0) {
+            cerr << "\033[31mError: could not create temp file for artifact " << target << ": " << strerror(errno) << "\033[0m" << endl;
+            failures++;
+            continue;
+        }
+        bool ok = true;
+        size_t written = 0;
+        while (ok && written < data.size()) {
+            ssize_t n = write(fd, data.data() + written, data.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+            } else {
+                written += (size_t)n;
+            }
+        }
+        if (ok && fchmod(fd, 0700) != 0) ok = false;
+        if (ok && fsync(fd) != 0) ok = false;
+        if (close(fd) != 0) ok = false;
+        if (ok && rename(tmp_path.data(), target.c_str()) != 0) ok = false;
+        if (!ok) {
+            cerr << "\033[31mError: could not write artifact " << target << ": " << strerror(errno) << "\033[0m" << endl;
+            unlink(tmp_path.data());
+            failures++;
+            continue;
+        }
+        cerr << "Saved: " << target << endl;
+    }
+    return failures;
 }
 
 // buy_credit_url, else fund.card_url, else topup_url ("" if none).
@@ -2113,7 +2360,7 @@ void cmd_service_env(const string& action, const string& target, const vector<st
     }
 }
 
-void cmd_execute(const string& source_file, const vector<string>& envs, const vector<string>& files, bool artifacts, const string& network, int vcpu, const string& public_key, const string& secret_key) {
+void cmd_execute(const string& source_file, const vector<string>& envs, const vector<string>& files, bool artifacts, const string& out_dir, const string& network, int vcpu, const string& public_key, const string& secret_key) {
     string lang = detect_language(source_file);
     if (lang.empty()) {
         cerr << RED << "Error: Cannot detect language" << RESET << endl;
@@ -2126,15 +2373,37 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
 
     if (!envs.empty()) {
         json << ",\"env\":{";
+        bool first_env = true;
         for (size_t i = 0; i < envs.size(); i++) {
             size_t eq = envs[i].find('=');
             if (eq != string::npos) {
-                if (i > 0) json << ",";
-                json << "\"" << envs[i].substr(0, eq) << "\":\""
+                if (!first_env) json << ",";
+                first_env = false;
+                json << "\"" << escape_json(envs[i].substr(0, eq)) << "\":\""
                      << escape_json(envs[i].substr(eq + 1)) << "\"";
             }
         }
         json << "}";
+    }
+
+    // -f FILE: send each file (binary, base64) as input_files -> /tmp/ in our container
+    if (!files.empty()) {
+        json << ",\"input_files\":[";
+        for (size_t i = 0; i < files.size(); i++) {
+            ifstream file(files[i], ios::binary);
+            if (!file) {
+                cerr << RED << "Error: Input file not found: " << files[i] << RESET << endl;
+                exit(1);
+            }
+            ostringstream content;
+            content << file.rdbuf();
+            size_t slash = files[i].find_last_of("/\\");
+            string filename = slash == string::npos ? files[i] : files[i].substr(slash + 1);
+            if (i > 0) json << ",";
+            json << "{\"filename\":\"" << escape_json(filename) << "\",\"content\":\""
+                 << base64_encode(content.str()) << "\"}";
+        }
+        json << "]";
     }
 
     if (artifacts) json << ",\"return_artifact\":true";
@@ -2188,6 +2457,13 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
     int exit_code = 1;
     if (exit_pos != string::npos) {
         exit_code = stoi(result.substr(exit_pos + 12));
+    }
+    if (artifacts) {
+        int failures = save_artifacts(result, out_dir);
+        if (failures > 0) {
+            cerr << RED << "Error: " << failures << " artifact(s) not saved" << RESET << endl;
+            if (exit_code == 0) exit_code = 1;
+        }
     }
     exit(exit_code);
 }
@@ -2352,36 +2628,53 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                      "--data-binary " + body_arg(json.str());
         string result = exec_curl(cmd);
 
-        size_t stdout_pos = result.find("\"stdout\":\"");
-        size_t stderr_pos = result.find("\"stderr\":\"");
-
-        if (stdout_pos != string::npos) {
-            stdout_pos += 10;
-            size_t end = result.find("\"", stdout_pos);
-            while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-            if (end != string::npos) {
-                string out = result.substr(stdout_pos, end - stdout_pos);
-                size_t pos = 0;
-                while ((pos = out.find("\\n", pos)) != string::npos) {
-                    out.replace(pos, 2, "\n");
+        // HTTP 202: our command runs as a job; poll GET /jobs/:id until terminal.
+        string out, err, job_id;
+        bool has_stdout = json_object_string(result, "stdout", out);
+        bool has_stderr = json_object_string(result, "stderr", err);
+        if (!has_stdout && json_object_string(result, "job_id", job_id)) {
+            if (!safe_path_id(job_id) || job_id.size() > 128) {
+                cerr << RED << "Error: server returned an invalid job_id" << RESET << endl;
+                exit(1);
+            }
+            const time_t deadline = time(nullptr) + 600;  // cap total wait at 10 minutes
+            int delay = 1;
+            string status;
+            while (true) {
+                result = get_job(job_id, public_key, secret_key);
+                json_object_string(result, "status", status);
+                if (status == "completed" || status == "failed" ||
+                    status == "timeout" || status == "cancelled") break;
+                if (time(nullptr) + delay > deadline) {
+                    cerr << RED << "Error: job " << job_id << " did not finish within 10 minutes (last status: "
+                         << (status.empty() ? string("unknown") : status) << ")" << RESET << endl;
+                    exit(1);
                 }
-                cout << BLUE << out << RESET;
+                ::sleep(delay);  // our "sleep" parameter shadows sleep()
+                if (delay < 5) delay++;
+            }
+            has_stdout = json_object_string(result, "stdout", out);
+            has_stderr = json_object_string(result, "stderr", err);
+            if (status != "completed") {
+                if (has_stdout) cout << BLUE << out << RESET;
+                if (has_stderr) cerr << RED << err << RESET;
+                string jerr;
+                json_object_string(result, "error", jerr);
+                cerr << RED << "Error: job " << job_id << " " << status
+                     << (jerr.empty() ? string("") : ": " + jerr) << RESET << endl;
+                long long code = json_scan_number(result, "exit_code");
+                exit(code != 0 ? (int)code : 1);
             }
         }
 
-        if (stderr_pos != string::npos) {
-            stderr_pos += 10;
-            size_t end = result.find("\"", stderr_pos);
-            while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-            if (end != string::npos) {
-                string err = result.substr(stderr_pos, end - stderr_pos);
-                size_t pos = 0;
-                while ((pos = err.find("\\n", pos)) != string::npos) {
-                    err.replace(pos, 2, "\n");
-                }
-                cerr << RED << err << RESET;
-            }
+        if (!has_stdout && !has_stderr) {
+            cerr << RED << "Error: unexpected response from service execute: " << result << RESET << endl;
+            exit(1);
         }
+        if (has_stdout) cout << BLUE << out << RESET;
+        if (has_stderr) cerr << RED << err << RESET;
+        long long code = json_scan_number(result, "exit_code");
+        if (code != 0) exit((int)code);
         return;
     }
 
@@ -3560,7 +3853,7 @@ int main(int argc, char* argv[]) {
     // Execute mode
     vector<string> envs, files;
     bool artifacts = false;
-    string network, source_file;
+    string network, source_file, out_dir;
     int vcpu = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -3568,6 +3861,7 @@ int main(int argc, char* argv[]) {
         if (arg == "-e" && i+1 < argc) envs.push_back(argv[++i]);
         else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
         else if (arg == "-a") artifacts = true;
+        else if (arg == "-o" && i+1 < argc) out_dir = argv[++i];
         else if (arg == "-n" && i+1 < argc) network = argv[++i];
         else if (arg == "-v" && i+1 < argc) vcpu = stoi(argv[++i]);
         else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
@@ -3584,7 +3878,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    cmd_execute(source_file, envs, files, artifacts, network, vcpu, public_key, secret_key);
+    cmd_execute(source_file, envs, files, artifacts, out_dir, network, vcpu, public_key, secret_key);
     return 0;
 }
 #endif  // UN_NO_MAIN

@@ -292,6 +292,10 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
 # =============================================================================
 
 detect_language <- function(filename) {
+    # Compound extensions win over our single-extension lookup
+    lower_name <- tolower(basename(filename))
+    if (endsWith(lower_name, ".deno.ts")) return("deno")
+    if (endsWith(lower_name, ".dotnet.cs")) return("dotnet")
     ext <- tolower(sub(".*(\\..*)$", "\\1", filename))
     lang <- ext_map[[ext]]
     if (is.null(lang)) {
@@ -600,7 +604,7 @@ execute <- function(code, language, env = NULL, input_files = NULL,
 
     if (!is.null(env)) payload$env <- env
     if (!is.null(input_files)) payload$input_files <- input_files
-    if (network != "zerotrust") payload$network <- network
+    if (network != "zerotrust") payload$network_mode <- network
     if (!is.null(timeout)) payload$timeout <- timeout
 
     result <- api_request("/execute", creds$public_key, creds$secret_key,
@@ -690,7 +694,7 @@ wait <- function(job_id, poll_interval = 1, max_wait = 300,
     repeat {
         result <- get_job(job_id, creds$public_key, creds$secret_key)
 
-        if (!is.null(result$status) && result$status %in% c("completed", "failed", "timeout")) {
+        if (!is.null(result$status) && result$status %in% c("completed", "failed", "timeout", "cancelled")) {
             return(result)
         }
 
@@ -873,7 +877,7 @@ session_create <- function(shell = "bash", network = "zerotrust",
                            public_key = NULL, secret_key = NULL, os = NULL) {
     payload <- with_os(list(shell = shell), os)
     creds <- get_credentials(public_key, secret_key)
-    if (network != "zerotrust") payload$network <- network
+    if (network != "zerotrust") payload$network_mode <- network
     return(api_request("/sessions", creds$public_key, creds$secret_key,
                        method = "POST", data = payload))
 }
@@ -1013,7 +1017,7 @@ service_create <- function(name, ports = NULL, domains = NULL, bootstrap = NULL,
     # as.list keeps a single domain a JSON array under auto_unbox
     if (!is.null(domains)) payload$custom_domains <- as.list(trimws(strsplit(domains, ",")[[1]]))
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
-    if (network != "semitrusted") payload$network <- network
+    if (network != "semitrusted") payload$network_mode <- network
     return(api_request("/services", creds$public_key, creds$secret_key,
                        method = "POST", data = payload))
 }
@@ -1152,8 +1156,42 @@ service_execute <- function(service_id, command, timeout_ms = 30000,
                      paste(as.character(timeout_ms), collapse = " ")), call. = FALSE)
     }
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/services/", validate_resource_id(service_id), "/execute"), creds$public_key, creds$secret_key,
-                       method = "POST", data = list(command = command, timeout = as.integer(timeout_ms))))
+    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/execute"), creds$public_key, creds$secret_key,
+                          method = "POST", data = list(command = command, timeout = as.integer(timeout_ms)))
+    return(resolve_service_execute(result, creds$public_key, creds$secret_key))
+}
+
+# POST /services/:id/execute may answer 202 with only a job_id (no stdout).
+# Poll GET /jobs/:job_id (1s backoff growing to 5s, capped at max_wait
+# seconds) until our job reaches a terminal status, then return its result.
+# Stops loudly on timeout; never fabricates output.
+resolve_service_execute <- function(result, public_key, secret_key, max_wait = 600) {
+    if (!is.list(result) || is.null(result$job_id) || !is.null(result$stdout)) {
+        return(result)
+    }
+    job_id <- validate_resource_id(as.character(result$job_id))
+    terminal <- c("completed", "failed", "timeout", "cancelled")
+    start_time <- Sys.time()
+    delay <- 1
+    repeat {
+        job <- get_job(job_id, public_key, secret_key)
+        if (is.list(job) && !is.null(job$status) && job$status %in% terminal) {
+            # Some responses nest output under $result; flatten it for callers
+            if (is.list(job$result)) {
+                for (k in c("stdout", "stderr", "exit_code", "error")) {
+                    if (is.null(job[[k]]) && !is.null(job$result[[k]])) job[[k]] <- job$result[[k]]
+                }
+            }
+            return(job)
+        }
+        elapsed <- as.numeric(difftime(Sys.time(), start_time, units = "secs"))
+        if (elapsed >= max_wait) {
+            stop(sprintf("service execute job %s did not finish within %d seconds", job_id, as.integer(max_wait)),
+                 call. = FALSE)
+        }
+        Sys.sleep(min(delay, max(0, max_wait - elapsed)))
+        delay <- min(delay * 1.5, 5)
+    }
 }
 
 #' Get Service Environment
@@ -1564,7 +1602,7 @@ image_spawn <- function(image_id, name = NULL, ports = NULL, bootstrap = NULL, n
     if (!is.null(name)) payload$name <- name
     if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
-    if (!is.null(network)) payload$network <- network
+    if (!is.null(network)) payload$network_mode <- network
     result <- api_request(paste0("/images/", validate_resource_id(image_id), "/spawn"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
@@ -2264,7 +2302,7 @@ cmd_execute <- function(args) {
         payload$return_artifact <- TRUE
     }
     if (!is.null(args$network)) {
-        payload$network <- args$network
+        payload$network_mode <- args$network
     }
 
     # Execute
@@ -2362,7 +2400,7 @@ cmd_session <- function(args) {
     payload <- with_os(list(shell = "bash"), args$os)
 
     if (!is.null(args$network)) {
-        payload$network <- args$network
+        payload$network_mode <- args$network
     }
 
     # Add input files
@@ -3183,6 +3221,21 @@ cmd_service <- function(args) {
         cat(sprintf("Fetching bootstrap script from %s...\n", args$dump_bootstrap), file = stderr())
         payload <- list(command = "cat /tmp/bootstrap.sh")
         result <- api_request(paste0("/services/", validate_resource_id(args$dump_bootstrap), "/execute"), public_key, secret_key, method = "POST", data = payload)
+        result <- tryCatch(resolve_service_execute(result, public_key, secret_key), error = function(e) {
+            cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+            quit(status = 1)
+        })
+        if (!is.null(result$stderr) && nzchar(result$stderr)) {
+            cat(result$stderr, file = stderr())
+        }
+        exit_code <- suppressWarnings(as.integer(result$exit_code))
+        if ((!is.null(result$status) && result$status %in% c("failed", "timeout", "cancelled")) ||
+            (length(exit_code) == 1 && !is.na(exit_code) && exit_code != 0)) {
+            cat(sprintf("%sError: Bootstrap fetch failed (status %s, exit code %s)%s\n", RED,
+                        if (is.null(result$status)) "n/a" else result$status,
+                        if (length(exit_code) == 1 && !is.na(exit_code)) exit_code else "n/a", RESET), file = stderr())
+            quit(status = if (length(exit_code) == 1 && !is.na(exit_code) && exit_code != 0) exit_code else 1)
+        }
 
         if (!is.null(result$stdout) && result$stdout != "") {
             bootstrap <- result$stdout
@@ -3239,7 +3292,7 @@ cmd_service <- function(args) {
         }
 
         if (!is.null(args$network)) {
-            payload$network <- args$network
+            payload$network_mode <- args$network
         }
 
         if (!is.null(args$vcpu)) {

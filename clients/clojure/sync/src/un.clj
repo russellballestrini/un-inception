@@ -182,6 +182,16 @@
       (subs filename dot-pos)
       "")))
 
+(defn compound-extension-language
+  "Language for a compound suffix (\".deno.ts\" -> deno, \".dotnet.cs\" -> dotnet),
+  checked before our single-extension lookup; nil otherwise."
+  [filename]
+  (let [f (str/lower-case (str filename))]
+    (cond
+      (str/ends-with? f ".deno.ts") "deno"
+      (str/ends-with? f ".dotnet.cs") "dotnet"
+      :else nil)))
+
 (defn escape-json
   "Escape s for a JSON string literal: quotes, backslash, \\b \\f \\n \\r \\t,
   and every other control char < 0x20 as \\u00XX (RFC 8259)."
@@ -797,11 +807,185 @@
         (println "Usage: un.clj service env <status|set|export|delete> <service_id>"))
       (System/exit 1))))
 
+(defn- response-id
+  "First non-empty id among keys (e.g. \"service_id\" then \"id\") in a JSON response."
+  [response & ks]
+  (some #(non-empty-str (extract-field % (str response))) ks))
+
+(defn- require-response-id!
+  "Our id from response under ks, or print an error naming what is missing and exit 1."
+  [response what & ks]
+  (or (apply response-id response ks)
+      (do
+        (binding [*out* *err*]
+          (println (str red "Error: " what " response has no " (str/join " or " ks) reset)))
+        (System/exit 1))))
+
+(def ^:private job-terminal-statuses #{"completed" "failed" "timeout" "cancelled"})
+(def ^:private job-max-wait-ms (* 10 60 1000))
+
+(defn wait-for-job
+  "Poll GET /jobs/:id (1s growing to 5s) until a terminal status; returns our
+  parsed job map. Exits 1 loudly on a bad id, an unparseable body, or after
+  ~10 minutes without a terminal status - never a faked result."
+  [api-key job-id]
+  (let [jid (validate-resource-id! job-id)
+        deadline (+ (System/currentTimeMillis) job-max-wait-ms)]
+    (loop [delay-ms 1000]
+      (let [body (curl-get api-key (str "/jobs/" jid))
+            job (json-parse body)]
+        (when-not (map? job)
+          (binding [*out* *err*]
+            (println (str red "Error: unparseable job response for " jid ": " body reset)))
+          (System/exit 1))
+        (cond
+          (contains? job-terminal-statuses (get job "status")) job
+          (>= (System/currentTimeMillis) deadline)
+          (do
+            (binding [*out* *err*]
+              (println (str red "Error: job " jid " did not finish within "
+                            (quot job-max-wait-ms 1000) "s (last status: " (get job "status") ")" reset)))
+            (System/exit 1))
+          :else (do
+                  (Thread/sleep (long delay-ms))
+                  (recur (min 5000 (long (* delay-ms 1.5))))))))))
+
+(defn- job-exit-code
+  "Integer exit_code from a parsed result map, or default when absent. A
+  failed/timeout/cancelled status never yields 0, so a dead job cannot pass."
+  [m default]
+  (let [v (get m "exit_code")
+        code (cond
+               (number? v) (int v)
+               (string? v) (or (try (Integer/parseInt v) (catch Exception _ nil)) default)
+               :else default)]
+    (if (and (zero? code) (#{"failed" "timeout" "cancelled"} (get m "status")))
+      1
+      code)))
+
+(defn- safe-artifact-filename?
+  "Strict basename check for a server-supplied artifact filename: non-empty,
+  at most 255 UTF-8 bytes, not \".\" or \"..\", no leading \"-\", no \"/\" or
+  \"\\\", and no control bytes (< 0x20) or DEL (0x7F)."
+  [name]
+  (boolean
+    (and (string? name)
+         (seq name)
+         (not (#{"." ".."} name))
+         (not (str/starts-with? name "-"))
+         (let [^bytes raw (.getBytes ^String name "UTF-8")]
+           (and (<= (alength raw) 255)
+                (not-any? (fn [b]
+                            (let [u (bit-and (int b) 0xff)]
+                              (or (< u 0x20) (= u 0x7F) (= u 0x2F) (= u 0x5C))))
+                          raw))))))
+
+(defn save-artifacts
+  "Write execute-response artifacts into out-dir (or \".\"), creating it 0700
+  if missing. Unsafe names are skipped, a symlink at our target is refused,
+  and each file goes to a temp file in our directory (0700) that is then
+  atomically renamed into place. Returns our count of artifacts not saved."
+  [artifacts out-dir]
+  (if-not (and (sequential? artifacts) (seq artifacts))
+    0
+    (let [dir (java.nio.file.Paths/get (or out-dir ".") (make-array String 0))
+          no-links (make-array java.nio.file.LinkOption 0)
+          perms (java.nio.file.attribute.PosixFilePermissions/fromString "rwx------")
+          perm-attrs (into-array java.nio.file.attribute.FileAttribute
+                                 [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute perms)])
+          dir-ok? (cond
+                    (not (java.nio.file.Files/exists dir no-links))
+                    (try
+                      (java.nio.file.Files/createDirectories dir perm-attrs)
+                      true
+                      (catch Exception e
+                        (binding [*out* *err*]
+                          (println (str red "Error: cannot create artifact directory " dir ": " (.getMessage e) reset)))
+                        false))
+                    (not (java.nio.file.Files/isDirectory dir no-links))
+                    (do
+                      (binding [*out* *err*]
+                        (println (str red "Error: artifact output path is not a directory: " dir reset)))
+                      false)
+                    :else true)]
+      (if-not dir-ok?
+        (count artifacts)
+        (reduce
+          (fn [failures artifact]
+            (let [filename (when (map? artifact) (get artifact "filename"))
+                  encoded (when (map? artifact)
+                            (let [b (get artifact "content_base64")]
+                              (if (string? b) b (get artifact "content"))))]
+              (cond
+                (not (safe-artifact-filename? filename))
+                (do
+                  (binding [*out* *err*]
+                    (println (str "Warning: skipping artifact with unsafe filename " (pr-str filename))))
+                  (inc failures))
+                (not (string? encoded))
+                (do
+                  (binding [*out* *err*]
+                    (println (str "Warning: skipping artifact " (pr-str filename) " with no content")))
+                  (inc failures))
+                :else
+                (let [data (try (.decode (java.util.Base64/getMimeDecoder) ^String encoded)
+                                (catch IllegalArgumentException e
+                                  (binding [*out* *err*]
+                                    (println (str "Warning: skipping artifact " (pr-str filename)
+                                                  ": invalid base64 (" (.getMessage e) ")")))
+                                  nil))]
+                  (if (nil? data)
+                    (inc failures)
+                    (let [target (.resolve dir ^String filename)]
+                      (try
+                        (when (java.nio.file.Files/isSymbolicLink target)
+                          (throw (java.io.IOException. "refusing to write through symlink")))
+                        (let [tmp (java.nio.file.Files/createTempFile dir ".un-artifact." ".tmp" perm-attrs)]
+                          (try
+                            (java.nio.file.Files/write tmp ^bytes data (make-array java.nio.file.OpenOption 0))
+                            (java.nio.file.Files/setPosixFilePermissions tmp perms)
+                            (java.nio.file.Files/move tmp target
+                              (into-array java.nio.file.CopyOption
+                                          [java.nio.file.StandardCopyOption/ATOMIC_MOVE
+                                           java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+                            (finally
+                              (java.nio.file.Files/deleteIfExists tmp))))
+                        (binding [*out* *err*]
+                          (println (str "Saved: " target)))
+                        failures
+                        (catch Exception e
+                          (binding [*out* *err*]
+                            (println (str red "Error: could not write artifact " target ": " (.getMessage e) reset)))
+                          (inc failures)))))))))
+          0
+          artifacts)))))
+
+(defn service-execute-result
+  "POST /services/:id/execute and return our parsed result map. A 202 body
+  carrying job_id without stdout is polled via GET /jobs/:job_id until
+  terminal. Exits 1 if our response cannot be parsed."
+  [api-key sid command]
+  (let [json (str "{\"command\":\"" (escape-json command) "\"}")
+        response (curl-post api-key (str "/services/" (validate-resource-id! sid) "/execute") json)
+        parsed (json-parse response)]
+    (when-not (map? parsed)
+      (binding [*out* *err*]
+        (println (str red "Error: unparseable service execute response: " response reset)))
+      (System/exit 1))
+    (if (and (non-empty-str (get parsed "job_id"))
+             (not (contains? parsed "stdout")))
+      (wait-for-job api-key (get parsed "job_id"))
+      parsed)))
+
 (defn execute-command [file env-vars artifacts out-dir network vcpu]
   (let [api-key (get-api-key)
         ext (get-extension file)
         code (slurp file)
-        language (or (get ext-map ext) (detect-language-from-shebang code))]
+        language (or (compound-extension-language file)
+                     (get ext-map ext)
+                     (detect-language-from-shebang code))
+        ;; -a requests artifacts; -o DIR implies -a
+        want-artifacts (boolean (or artifacts out-dir))]
     (when-not language
       (binding [*out* *err*]
         (println (str "Error: Unknown extension: " ext)))
@@ -812,23 +996,45 @@
                                                (str "\"" (escape-json k) "\":\"" (escape-json v) "\""))
                                              env-vars))
                           "}"))
-          artifacts-json (if artifacts ",\"return_artifact\":true" "")
+          artifacts-json (if want-artifacts ",\"return_artifact\":true" "")
           network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
           vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
           json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
                     env-json artifacts-json network-json vcpu-json (os-json) "}")]
       (let [response (curl-post api-key "/execute" json)
-            stdout-val (extract-field "stdout" response)
-            stderr-val (extract-field "stderr" response)
-            exit-code (or (some-> (extract-field "exit_code" response) Integer/parseInt) 0)]
+            parsed (json-parse response)
+            result (if (and (map? parsed)
+                            (non-empty-str (get parsed "job_id"))
+                            (#{"pending" "running"} (get parsed "status")))
+                     (wait-for-job api-key (get parsed "job_id"))
+                     parsed)
+            [stdout-val stderr-val exit-code]
+            (if (map? result)
+              [(non-empty-str (get result "stdout"))
+               (non-empty-str (get result "stderr"))
+               (job-exit-code result 0)]
+              [(some-> (extract-field "stdout" response) unescape-json)
+               (some-> (extract-field "stderr" response) unescape-json)
+               (or (some-> (extract-field "exit_code" response) Integer/parseInt) 0)])]
         (when stdout-val
-          (print (str blue (unescape-json stdout-val) reset))
+          (print (str blue stdout-val reset))
           (flush))
         (when stderr-val
           (binding [*out* *err*]
-            (print (str red (unescape-json stderr-val) reset))
+            (print (str red stderr-val reset))
             (flush)))
-        (System/exit exit-code)))))
+        (let [artifact-failures (if want-artifacts
+                                  (if (map? result)
+                                    (save-artifacts (get result "artifacts") out-dir)
+                                    (do
+                                      (binding [*out* *err*]
+                                        (println (str red "Error: could not parse execute response for artifacts" reset)))
+                                      1))
+                                  0)]
+          (when (pos? artifact-failures)
+            (binding [*out* *err*]
+              (println (str red "Error: " artifact-failures " artifact(s) not saved" reset))))
+          (System/exit (if (and (zero? exit-code) (pos? artifact-failures)) 1 exit-code)))))))
 
 (declare write-owner-only)
 
@@ -844,8 +1050,11 @@
                     vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
                     input-files-json (build-input-files-json input-files)
                     json (str "{\"shell\":\"" (escape-json sh) "\"" network-json vcpu-json (os-json) input-files-json "}")]
-                (println (str yellow "Session created (WebSocket required)" reset))
-                (println (curl-post api-key "/sessions" json))))))
+                (let [response (curl-post api-key "/sessions" json)
+                      session-id (require-response-id! response "session create" "session_id" "id")]
+                  (println (str yellow "Session created (WebSocket required)" reset))
+                  (println (str "Session ID: " session-id))
+                  (println response))))))
 
 (defn service-command [action sid name ports bootstrap bootstrap-file service-type network vcpu input-files envs env-file unfreeze-on-demand]
   (let [api-key (get-api-key)]
@@ -880,20 +1089,27 @@
       :set-unfreeze-on-demand (when sid
                                 (set-unfreeze-on-demand sid unfreeze-on-demand))
       :execute (when (and sid bootstrap)
-                 (let [json (str "{\"command\":\"" (escape-json bootstrap) "\"}")
-                       response (curl-post api-key (str "/services/" (validate-resource-id! sid) "/execute") json)
-                       stdout-val (extract-field "stdout" response)]
+                 (let [result (service-execute-result api-key sid bootstrap)
+                       stdout-val (non-empty-str (get result "stdout"))
+                       stderr-val (non-empty-str (get result "stderr"))
+                       exit-code (job-exit-code result 0)]
                    (when stdout-val
-                     (print (str blue (unescape-json stdout-val) reset))
-                     (flush))))
+                     (print (str blue stdout-val reset))
+                     (flush))
+                   (when stderr-val
+                     (binding [*out* *err*]
+                       (print (str red stderr-val reset))
+                       (flush)))
+                   (when-not (zero? exit-code)
+                     (System/exit exit-code))))
       :dump-bootstrap (when sid
                         (binding [*out* *err*]
                           (println (str "Fetching bootstrap script from " sid "...")))
-                        (let [json "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-                              response (curl-post api-key (str "/services/" (validate-resource-id! sid) "/execute") json)
-                              stdout-val (extract-field "stdout" response)]
+                        (let [result (service-execute-result api-key sid "cat /tmp/bootstrap.sh")
+                              stdout-val (when (zero? (job-exit-code result 0))
+                                           (non-empty-str (get result "stdout")))]
                           (if stdout-val
-                            (let [script (unescape-json stdout-val)]
+                            (let [script stdout-val]
                               (if service-type
                                 (do
                                   (try
@@ -922,8 +1138,9 @@
                       input-files-json (build-input-files-json input-files)
                       json (str "{\"name\":\"" (escape-json name) "\"" ports-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
                       response (curl-post api-key "/services" json)
-                      service-id (extract-field "id" response)]
+                      service-id (require-response-id! response "service create" "service_id" "id")]
                   (println (str green "Service created" reset))
+                  (println (str "Service ID: " service-id))
                   (println response)
                   ;; Auto-set vault if env vars were provided
                   (when (and service-id (or (seq envs) env-file))
@@ -1372,8 +1589,11 @@
                    (if name (str ",\"name\":\"" (escape-json name) "\"") "")
                    (if description (str ",\"description\":\"" (escape-json description) "\"") "")
                    "}")]
-     (println (str green "Image published" reset))
-     (println (curl-post api-key "/images" json)))))
+     (let [response (curl-post api-key "/images" json)
+           job-id (require-response-id! response "image publish" "job_id" "id")]
+       (println (str green "Image published" reset))
+       (println (str "Job ID: " job-id))
+       (println response)))))
 
 (defn image-visibility [id visibility]
   (let [api-key (get-api-key)
@@ -1388,8 +1608,11 @@
                   (if (and name ports) "," "")
                   (if ports (str "\"ports\":[" (validate-ports! ports) "]") "")
                   "}")]
-    (println (str green "Service spawned from image" reset))
-    (println (curl-post api-key (str "/images/" (validate-resource-id! id) "/spawn") json))))
+    (let [response (curl-post api-key (str "/images/" (validate-resource-id! id) "/spawn") json)
+          service-id (require-response-id! response "image spawn" "service_id" "id")]
+      (println (str green "Service spawned from image" reset))
+      (println (str "Service ID: " service-id))
+      (println response))))
 
 (defn image-clone
   ([id name] (image-clone id name nil))

@@ -96,6 +96,19 @@
   (let ((dot-pos (string-rindex filename #\.)))
     (if dot-pos (substring filename dot-pos) "")))
 
+;; Compound suffixes pick a runtime that a single extension cannot: .deno.ts
+;; runs on deno (not typescript), .dotnet.cs on dotnet (not csharp).
+(define compound-ext-map
+  '((".deno.ts" . "deno") (".dotnet.cs" . "dotnet")))
+
+(define (detect-language filename)
+  "Language for FILENAME: compound suffixes first, then our single-extension map."
+  (let loop ((pairs compound-ext-map))
+    (cond
+      ((null? pairs) (assoc-ref ext-map (get-extension filename)))
+      ((string-suffix? (car (car pairs)) filename) (cdr (car pairs)))
+      (else (loop (cdr pairs))))))
+
 (define (escape-json s)
   (string-append
     (string-concatenate
@@ -996,7 +1009,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
 (define (execute-cmd file)
   (let* ((api-key (get-api-key))
          (ext (get-extension file))
-         (language (assoc-ref ext-map ext)))
+         (language (detect-language file)))
     (when (not language)
       (format (current-error-port) "Error: Unknown extension: ~a\n" ext)
       (exit 1))
@@ -1023,8 +1036,12 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
                (json (format #f "{\"shell\":\"~a\"~a~a}" (escape-json sh) input-files-json (os-json)))
-               (response (curl-post api-key "/sessions" json)))
+               (response (curl-post api-key "/sessions" json))
+               (session-id (or (json-extract-string response "session_id")
+                               (json-extract-string response "id"))))
           (format #t "~aSession created (WebSocket required)~a\n" yellow reset)
+          (when session-id
+            (format #t "Session ID: ~a\n" session-id))
           (display response)
           (newline))))))
 
@@ -1091,9 +1108,17 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
        (when (and id bootstrap)
          (let* ((json (format #f "{\"command\":\"~a\"}" (escape-json bootstrap)))
                 (response (curl-post api-key (format #f "/services/~a/execute" (validate-resource-id id)) json))
-                (stdout-val (json-extract-string response "stdout")))
-           (when stdout-val
-             (display (format #f "~a~a~a" blue stdout-val reset))))))
+                (parsed (json-parse response))
+                (job-id (json-get parsed "job_id")))
+           (cond
+             ;; HTTP 202: only a job_id came back, so poll our job to completion
+             ((and (string? job-id) (not (json-get parsed "stdout")))
+              (print-exec-result (wait-for-job api-key job-id)))
+             ((or (json-get parsed "stdout") (json-get parsed "stderr") (json-get parsed "exit_code"))
+              (print-exec-result parsed))
+             (else
+              (format (current-error-port) "~aError: unexpected service execute response: ~a~a\n" red response reset)
+              (exit 1))))))
       ((equal? action "dump-bootstrap")
        (when id
          (format (current-error-port) "Fetching bootstrap script from ~a...\n" id)
@@ -1124,8 +1149,11 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
               (input-files-json (build-input-files-json input-files))
               (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json)))
               (response (curl-post api-key "/services" json))
-              (service-id (json-extract-string response "id")))
+              (service-id (or (json-extract-string response "service_id")
+                              (json-extract-string response "id"))))
          (format #t "~aService created~a\n" green reset)
+         (when service-id
+           (format #t "Service ID: ~a\n" service-id))
          (display response)
          (newline)
          ;; Auto-set vault if env vars were provided
@@ -1409,6 +1437,91 @@ Any other filter is rejected with an error."
 (define (json-get obj key)
   (and (pair? obj) (eq? (car obj) 'obj)
        (let ((p (assoc key (cdr obj)))) (and p (cdr p)))))
+
+;; Service execute: our API may answer HTTP 202 with only a job_id instead of
+;; output. We poll GET /jobs/:id until our job reaches a terminal status.
+(define job-terminal-statuses '("completed" "failed" "timeout" "cancelled"))
+(define job-poll-max-seconds 600)
+(define job-poll-max-bad-responses 10)
+
+(define (job-result-field obj key)
+  "KEY from OBJ, falling back to a nested \"result\" object."
+  (or (json-get obj key)
+      (json-get (json-get obj "result") key)))
+
+(define (wait-for-job api-key job-id)
+  "Poll GET /jobs/JOB-ID, sleeping 1s growing to 5s, until a terminal status;
+   returns our parsed job object. Exits 1 loudly once our wait cap or our
+   consecutive bad-response limit is exceeded -- never fakes success."
+  (let ((path (format #f "/jobs/~a" (validate-resource-id job-id))))
+    (let loop ((delay 1) (waited 0) (bad 0) (last-status "unknown"))
+      (let* ((pause delay)
+             (outcome
+              ;; outcome: (job . pause) where job is #f on a bad response
+              (catch 'unsandbox-api-error
+                (lambda ()
+                  (let* ((response (curl-get api-key path))
+                         (parsed (json-parse response))
+                         (status (json-get parsed "status")))
+                    (if (string? status)
+                        (cons parsed pause)
+                        (begin
+                          (format (current-error-port) "~aWarning: unexpected job response (~a/~a): ~a~a\n"
+                                  yellow (+ bad 1) job-poll-max-bad-responses response reset)
+                          (cons #f pause)))))
+                (lambda (key status msg url retry)
+                  ;; 429 is transient: back off and retry; anything else is fatal
+                  (if (eqv? status 429)
+                      (cons #f (if (and (real? retry) (> retry pause))
+                                   (min 60 (inexact->exact (ceiling retry)))
+                                   pause))
+                      (throw key status msg url retry)))))
+             (job (car outcome))
+             (pause (cdr outcome))
+             (status (and job (json-get job "status")))
+             (bad (if job 0 (+ bad 1)))
+             (last-status (or status last-status)))
+        (cond
+          ((and status (member status job-terminal-statuses))
+           job)
+          ((>= bad job-poll-max-bad-responses)
+           (format (current-error-port) "~aError: polling job ~a failed after ~a consecutive bad responses~a\n"
+                   red job-id bad reset)
+           (exit 1))
+          ((>= waited job-poll-max-seconds)
+           (format (current-error-port) "~aError: job ~a did not finish within ~a seconds (last status: ~a)~a\n"
+                   red job-id job-poll-max-seconds last-status reset)
+           (exit 1))
+          (else
+           (sleep pause)
+           (loop (min 5 (+ delay 1)) (+ waited pause) bad last-status)))))))
+
+(define (print-exec-result obj)
+  "Print stdout (blue) and stderr from an execute or job result, then exit
+   non-zero when our command failed: its exit_code if non-zero, else 1 for a
+   failed/timeout/cancelled job status."
+  (let* ((stdout (job-result-field obj "stdout"))
+         (stderr (job-result-field obj "stderr"))
+         (raw-code (job-result-field obj "exit_code"))
+         (code (cond ((integer? raw-code) (inexact->exact raw-code))
+                     ((string? raw-code) (string->number raw-code))
+                     (else #f)))
+         (status (json-get obj "status")))
+    (when (and (string? stdout) (> (string-length stdout) 0))
+      (display (format #f "~a~a~a" blue stdout reset)))
+    (when (and (string? stderr) (> (string-length stderr) 0))
+      (display (format #f "~a~a~a" red stderr reset) (current-error-port)))
+    (force-output (current-output-port))
+    (force-output (current-error-port))
+    (cond
+      ((and (integer? code) (not (= code 0)))
+       (exit code))
+      ((and (string? status) (member status '("failed" "timeout" "cancelled")))
+       (let ((err (json-get obj "error")))
+         (if (string? err)
+             (format (current-error-port) "~aError: job ~a: ~a~a\n" red status err reset)
+             (format (current-error-port) "~aError: job ~a~a\n" red status reset)))
+       (exit 1)))))
 
 (define (custom-cursor-file rest)
   ;; Our optional --cursor-file argument when it is a non-empty string, else #f
@@ -1699,9 +1812,10 @@ Any other filter is rejected with an error."
                   (desc-json (if description (format #f ",\"description\":\"~a\"" (escape-json description)) ""))
                   (json (format #f "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a~a}" (escape-json source-type) (escape-json id) name-json desc-json))
                   (response (curl-post api-key "/images" json))
-                  (image-id (json-extract-string response "id")))
+                  (job-id (or (json-extract-string response "job_id")
+                              (json-extract-string response "id"))))
              (format #t "~aImage published successfully~a\n" green reset)
-             (format #t "Image ID: ~a\n" (or image-id "N/A")))))
+             (format #t "Job ID: ~a\n" (or job-id "N/A")))))
       ((equal? action "visibility")
        (if (not visibility-mode)
            (begin
@@ -1715,7 +1829,8 @@ Any other filter is rejected with an error."
               (ports-json (if ports (format #f "~a\"ports\":[~a]" (if name "," "") (validate-ports ports)) ""))
               (json (format #f "{~a~a}" name-json ports-json))
               (response (curl-post api-key (format #f "/images/~a/spawn" (validate-resource-id id)) json))
-              (service-id (json-extract-string response "id")))
+              (service-id (or (json-extract-string response "service_id")
+                              (json-extract-string response "id"))))
          (format #t "~aService spawned from image~a\n" green reset)
          (format #t "Service ID: ~a\n" (or service-id "N/A"))))
       ((equal? action "clone")

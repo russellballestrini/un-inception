@@ -896,6 +896,10 @@ pub fn detectLanguage(filename: []const u8) ?[]const u8 {
         .{ .ext = ".ps1", .lang = "powershell" },
     };
 
+    // Compound extensions win over our single-extension table
+    if (mem.endsWith(u8, filename, ".deno.ts")) return "deno";
+    if (mem.endsWith(u8, filename, ".dotnet.cs")) return "dotnet";
+
     const idx = mem.lastIndexOfScalar(u8, filename, '.') orelse return null;
     const ext = filename[idx..];
 
@@ -1798,6 +1802,180 @@ fn buildInputFilesJson(allocator: std.mem.Allocator, files: std.ArrayList([]cons
     return list.toOwnedSlice();
 }
 
+/// Strict basename check for a server-supplied artifact filename: non-empty,
+/// at most 255 bytes, not "." or "..", no leading "-", no "/" or "\\", and
+/// no control bytes (< 0x20) or DEL (0x7F).
+fn isSafeArtifactFilename(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) return false;
+    if (name[0] == '-') return false;
+    for (name) |c| {
+        if (c < 0x20 or c == 0x7F or c == '/' or c == '\\') return false;
+    }
+    return true;
+}
+
+/// Ensure our artifact output directory exists (created 0700 when missing)
+/// and is a directory. Returns false on any failure.
+fn ensureArtifactDir(dir: []const u8) bool {
+    std.posix.mkdir(dir, 0o700) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        error.FileNotFound => {
+            if (fs.path.dirname(dir)) |parent| fs.cwd().makePath(parent) catch return false;
+            std.posix.mkdir(dir, 0o700) catch |err2| switch (err2) {
+                error.PathAlreadyExists => {},
+                else => return false,
+            };
+        },
+        else => return false,
+    };
+    var d = fs.cwd().openDir(dir, .{}) catch return false;
+    d.close();
+    return true;
+}
+
+/// Decode standard base64, ignoring ASCII whitespace (line-wrapped payloads).
+/// Caller frees.
+fn decodeBase64Alloc(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
+    var clean = std.ArrayList(u8).init(allocator);
+    defer clean.deinit();
+    for (encoded) |c| {
+        if (!std.ascii.isWhitespace(c)) try clean.append(c);
+    }
+    const decoder = std.base64.standard.Decoder;
+    const size = try decoder.calcSizeForSlice(clean.items);
+    const out = try allocator.alloc(u8, size);
+    errdefer allocator.free(out);
+    try decoder.decode(out, clean.items);
+    return out;
+}
+
+/// Save `artifacts` from an execute response into out_dir. Unsafe filenames
+/// are skipped, a symlink at our target is refused, and each file goes to an
+/// O_EXCL temp file in out_dir that is renamed into place with mode 0700
+/// (writePrivateAtomicMode). Returns our count of artifacts not saved.
+fn saveArtifacts(allocator: std.mem.Allocator, response: []const u8, out_dir: []const u8) usize {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
+        std.debug.print("{s}Error: cannot parse execute response for artifacts{s}\n", .{ RED, RESET });
+        return 1;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return 0;
+    const arts_v = parsed.value.object.get("artifacts") orelse return 0;
+    if (arts_v != .array) return 0;
+    const arts = arts_v.array.items;
+    if (arts.len == 0) return 0;
+
+    if (!ensureArtifactDir(out_dir)) {
+        std.debug.print("{s}Error: cannot create artifact directory {s}{s}\n", .{ RED, out_dir, RESET });
+        return arts.len;
+    }
+
+    var failures: usize = 0;
+    for (arts) |art| {
+        const filename = jsonStr(art, "filename") orelse "";
+        if (!isSafeArtifactFilename(filename)) {
+            std.debug.print("{s}Warning: skipping artifact with unsafe filename{s}\n", .{ YELLOW, RESET });
+            failures += 1;
+            continue;
+        }
+        const encoded = jsonStr(art, "content_base64") orelse jsonStr(art, "content") orelse {
+            std.debug.print("{s}Warning: skipping artifact {s} with no content{s}\n", .{ YELLOW, filename, RESET });
+            failures += 1;
+            continue;
+        };
+        const data = decodeBase64Alloc(allocator, encoded) catch {
+            std.debug.print("{s}Warning: skipping artifact {s}: invalid base64{s}\n", .{ YELLOW, filename, RESET });
+            failures += 1;
+            continue;
+        };
+        defer allocator.free(data);
+        const target = std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, filename }) catch {
+            failures += 1;
+            continue;
+        };
+        defer allocator.free(target);
+        if (!writePrivateAtomicMode(allocator, target, data, 0o700)) {
+            std.debug.print("{s}Error: could not write artifact {s} (symlink or I/O error){s}\n", .{ RED, target, RESET });
+            failures += 1;
+            continue;
+        }
+        std.debug.print("Saved: {s}\n", .{target});
+    }
+    return failures;
+}
+
+/// Cap on how long we poll an async service execute job before failing.
+const SERVICE_JOB_MAX_WAIT_S: i64 = 600;
+
+/// Poll GET /jobs/:id after an async (HTTP 202) service execute until our job
+/// reaches a terminal status (completed/failed/timeout/cancelled), then print
+/// stdout/stderr. Transient errors (no response, 429, 5xx) are retried until
+/// our cap; exceeding it fails loudly. Returns our process exit code.
+fn cliWaitServiceJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) !u8 {
+    if (!cliRequirePathId(job_id)) return 1;
+    const path = try std.fmt.allocPrint(allocator, "/jobs/{s}", .{job_id});
+    defer allocator.free(path);
+    std.debug.print("{s}Command running as job {s}, waiting...{s}\n", .{ YELLOW, job_id, RESET });
+
+    const start = std.time.timestamp();
+    var delay_s: u64 = 1;
+    while (true) {
+        if (std.time.timestamp() - start >= SERVICE_JOB_MAX_WAIT_S) {
+            std.debug.print("{s}Error: job {s} did not finish within {d}s (it may still be running){s}\n", .{ RED, job_id, SERVICE_JOB_MAX_WAIT_S, RESET });
+            return 1;
+        }
+        std.time.sleep(delay_s * std.time.ns_per_s);
+        if (delay_s < 5) delay_s += 1;
+
+        const r = try execCurlWithStatus(allocator, "GET", path, "", public_key, secret_key, &.{});
+        defer allocator.free(r.body);
+        if (r.status == 0 or r.status == 429 or r.status >= 500) continue; // transient: retry
+        if (r.status < 200 or r.status >= 300) {
+            if (!isPaymentRateError(r.status, r.body)) {
+                std.debug.print("{s}Error: HTTP {d} polling job {s}{s}\n", .{ RED, r.status, job_id, RESET });
+                if (r.body.len > 0) std.debug.print("{s}\n", .{r.body});
+            }
+            return 1;
+        }
+
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, r.body, .{}) catch {
+            std.debug.print("{s}Error: cannot parse job response{s}\n{s}\n", .{ RED, RESET, r.body });
+            return 1;
+        };
+        defer parsed.deinit();
+        const status = jsonStr(parsed.value, "status") orelse "";
+        const terminal = mem.eql(u8, status, "completed") or mem.eql(u8, status, "failed") or
+            mem.eql(u8, status, "timeout") or mem.eql(u8, status, "cancelled");
+        if (!terminal) continue;
+
+        // Output lives at top level; fall back to a nested "result" object.
+        var res = parsed.value;
+        if (jsonStr(res, "stdout") == null and jsonStr(res, "stderr") == null and res == .object) {
+            if (res.object.get("result")) |inner| {
+                if (inner == .object) res = inner;
+            }
+        }
+        if (jsonStr(res, "stdout")) |so| std.io.getStdOut().writer().writeAll(so) catch {};
+        if (jsonStr(res, "stderr")) |se| std.io.getStdErr().writer().writeAll(se) catch {};
+
+        var code: i64 = 0;
+        if (res == .object) {
+            if (res.object.get("exit_code")) |ec| {
+                if (ec == .integer) code = ec.integer;
+            }
+        }
+        if (!mem.eql(u8, status, "completed")) {
+            std.debug.print("{s}Job {s} ended with status: {s}{s}\n", .{ RED, job_id, status, RESET });
+            if (code == 0) code = 1;
+        }
+        if (code == 0) return 0;
+        if (code < 0 or code > 255) return 1;
+        const code_u8: u8 = @intCast(code);
+        return code_u8;
+    }
+}
+
 /// Load credentials from a CSV file at the given 0-based row index,
 /// skipping blank lines and lines starting with '#'.
 /// Returns allocated pk and sk slices, or null if not found.
@@ -2507,7 +2685,19 @@ pub fn main() !u8 {
             if (!cliRequirePathId(exec_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{exec_id});
             defer allocator.free(path);
-            if (!try cliCall(allocator, "POST", path, json.items, public_key, secret_key)) return 1;
+            const resp = (try cliFetch(allocator, "POST", path, json.items, public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            // HTTP 202: a long-running command was handed off to a job
+            // (job_id, no stdout yet), so poll it to a terminal status.
+            if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |parsed| {
+                defer parsed.deinit();
+                if (jsonStr(parsed.value, "job_id")) |jid| {
+                    if (parsed.value.object.get("stdout") == null) {
+                        return try cliWaitServiceJob(allocator, jid, public_key, secret_key);
+                    }
+                }
+            } else |_| {}
+            std.io.getStdOut().writer().print("{s}\n", .{resp}) catch {};
         } else if (dump_bootstrap) |bootstrap_id| {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});
             // Plain literal, not a format string: single braces.
@@ -3118,26 +3308,68 @@ pub fn main() !u8 {
         return try cmdKeyValidate(allocator, public_key, secret_key);
     }
 
-    // Execute mode - find source file (skip known flags and their values)
+    // Execute mode - collect our flags (-e/-n/-v/-a/-o/-f) and find our source file
     var source_file: ?[]const u8 = null;
+    var exec_envs = std.ArrayList([]const u8).init(allocator);
+    defer exec_envs.deinit();
+    var exec_files = std.ArrayList([]const u8).init(allocator);
+    defer exec_files.deinit();
+    var network_mode: ?[]const u8 = null;
+    var exec_vcpu: ?u32 = null;
+    var return_artifact = false;
+    var artifact_dir: ?[]const u8 = null;
     {
+        const stderr = std.io.getStdErr().writer();
         var exec_i: usize = 1;
         while (exec_i < args.len) : (exec_i += 1) {
             const arg = args[exec_i];
-            if (mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
+            const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
                 mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or
-                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v"))
-            {
-                exec_i += 1; // skip value
+                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v") or
+                mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "-f");
+            if (takes_value) {
+                if (exec_i + 1 >= args.len) {
+                    stderr.print("{s}Error: {s} requires a value{s}\n", .{ RED, arg, RESET }) catch {};
+                    return 2;
+                }
+                exec_i += 1;
+                const val = args[exec_i];
+                if (mem.eql(u8, arg, "-e")) {
+                    const eq = mem.indexOfScalar(u8, val, '=') orelse 0;
+                    if (eq == 0) {
+                        stderr.print("{s}Error: -e expects KEY=VALUE, got: {s}{s}\n", .{ RED, val, RESET }) catch {};
+                        return 2;
+                    }
+                    try exec_envs.append(val);
+                } else if (mem.eql(u8, arg, "-n")) {
+                    network_mode = val;
+                } else if (mem.eql(u8, arg, "-v")) {
+                    const n = std.fmt.parseInt(u32, val, 10) catch 0;
+                    if (n < 1 or n > 8) {
+                        stderr.print("{s}Error: -v requires an integer 1-8, got: {s}{s}\n", .{ RED, val, RESET }) catch {};
+                        return 2;
+                    }
+                    exec_vcpu = n;
+                } else if (mem.eql(u8, arg, "-o")) {
+                    artifact_dir = val;
+                } else if (mem.eql(u8, arg, "-f")) {
+                    fs.cwd().access(val, .{}) catch {
+                        stderr.print("{s}Error: File not found: {s}{s}\n", .{ RED, val, RESET }) catch {};
+                        return 1;
+                    };
+                    try exec_files.append(val);
+                }
+                // --account / -p / -k were consumed by our credential pre-scan
             } else if (mem.eql(u8, arg, "-a")) {
-                // no value
+                return_artifact = true;
             } else if (mem.startsWith(u8, arg, "-")) {
-                const stderr = std.io.getStdErr().writer();
                 stderr.print("{s}Unknown option: {s}{s}\n", .{ RED, arg, RESET }) catch {};
                 std.process.exit(1);
-            } else {
+            } else if (source_file == null) {
                 source_file = arg;
-                break;
+            } else {
+                stderr.print("{s}Error: unexpected argument: {s}{s}\n", .{ RED, arg, RESET }) catch {};
+                return 2;
             }
         }
     }
@@ -3171,6 +3403,28 @@ pub fn main() !u8 {
     try writer.writeByte('{');
     try appendJsonField(&json_buf, false, "language", lang);
     try appendJsonField(&json_buf, true, "code", code);
+    if (exec_envs.items.len > 0) {
+        // Every entry was checked for a non-empty KEY before '=' while parsing
+        try writer.writeAll(",\"env\":{");
+        var first_env = true;
+        for (exec_envs.items) |kv| {
+            const eq = mem.indexOfScalar(u8, kv, '=') orelse continue;
+            if (!first_env) try writer.writeByte(',');
+            first_env = false;
+            try writer.writeByte('"');
+            try writeJsonEscaped(writer, kv[0..eq]);
+            try writer.writeAll("\":\"");
+            try writeJsonEscaped(writer, kv[eq + 1 ..]);
+            try writer.writeByte('"');
+        }
+        try writer.writeByte('}');
+    }
+    if (network_mode) |nm| try appendJsonField(&json_buf, true, "network_mode", nm);
+    if (exec_vcpu) |vc| try writer.print(",\"vcpu\":{d}", .{vc});
+    if (return_artifact) try writer.writeAll(",\"return_artifact\":true");
+    const exec_files_json = try buildInputFilesJson(allocator, exec_files);
+    defer allocator.free(exec_files_json);
+    try writer.writeAll(exec_files_json);
     try writer.writeAll(osJsonField(g_target_os) catch "");
     try writer.writeAll("}");
 
@@ -3209,6 +3463,14 @@ pub fn main() !u8 {
 
     // Print response
     std.debug.print("{s}\n", .{response_content});
+
+    if (return_artifact) {
+        const failures = saveArtifacts(allocator, response_content, artifact_dir orelse ".");
+        if (failures > 0) {
+            std.debug.print("{s}Error: {d} artifact(s) not saved{s}\n", .{ RED, failures, RESET });
+            return 1;
+        }
+    }
 
     return 0;
 }
