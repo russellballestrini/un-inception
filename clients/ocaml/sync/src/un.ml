@@ -218,6 +218,23 @@ let get_extension filename =
     String.sub filename dot_pos (String.length filename - dot_pos)
   with Not_found -> ""
 
+(** Language for a compound suffix (".deno.ts", ".dotnet.cs"), checked before
+    our single extension. Needs a stem: "x.deno.ts" is deno, ".deno.ts" is not. *)
+let compound_ext_lang filename =
+  let base = Filename.basename filename in
+  let bl = String.length base in
+  let check (suffix, lang) =
+    let sl = String.length suffix in
+    if bl > sl && String.sub base (bl - sl) sl = suffix then Some lang else None in
+  List.fold_left (fun acc pair -> match acc with Some _ -> acc | None -> check pair)
+    None [(".deno.ts", "deno"); (".dotnet.cs", "dotnet")]
+
+(** Language for a filename: compound suffix first, then our single extension *)
+let file_to_lang filename =
+  match compound_ext_lang filename with
+  | Some lang -> Some lang
+  | None -> ext_to_lang (get_extension filename)
+
 (** Escape JSON string *)
 let escape_json s =
   let buf = Buffer.create (String.length s) in
@@ -274,6 +291,20 @@ let extract_json_value json_str key =
     let _ = Str.search_forward regex json_str 0 in
     Some (Str.matched_group 1 json_str)
   with Not_found -> None
+
+(** ID from a create response: our primary field (session_id, service_id,
+    job_id), falling back to "id" *)
+let extract_id response primary =
+  match extract_json_value response primary with
+  | Some id -> Some id
+  | None -> extract_json_value response "id"
+
+(** True when our JSON text has [key] as an object key *)
+let has_json_key json_str key =
+  try
+    ignore (Str.search_forward (Str.regexp ("\"" ^ key ^ "\"[ \t\r\n]*:")) json_str 0);
+    true
+  with Not_found -> false
 
 (** Extract JSON integer value *)
 let extract_json_int json_str key =
@@ -1083,10 +1114,13 @@ let get_job ?public_key ?secret_key job_id =
   let response = api_get ?public_key ?secret_key (Printf.sprintf "/jobs/%s" (validate_resource_id job_id)) in
 
   let status = match extract_json_value response "status" with Some s -> s | None -> "unknown" in
-  let result = if status = "completed" || status = "failed" then
+  let terminal = List.mem status ["completed"; "failed"; "timeout"; "cancelled"] in
+  let result = if terminal then
     let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
     let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
     let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+    (* failed / timeout / cancelled is never a success, whatever exit_code says *)
+    let exit_code = if status <> "completed" && exit_code = 0 then 1 else exit_code in
     Some { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = Some job_id }
   else None in
 
@@ -1275,8 +1309,7 @@ let hmac_sign secret message = hmac_sha256 secret message
 
 (** Detect language from filename *)
 let detect_language filename =
-  let ext = get_extension filename in
-  ext_to_lang ext
+  file_to_lang filename
 
 (** List all sessions *)
 let session_list ?public_key ?secret_key () =
@@ -1293,7 +1326,7 @@ let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os ()
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s}" (escape_json shell) network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/sessions" json in
-  extract_json_value response "id"
+  extract_id response "session_id"
 
 (** Destroy a session *)
 let session_destroy ?public_key ?secret_key session_id =
@@ -1373,7 +1406,7 @@ let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s}" (escape_json name) ports_json bootstrap_json network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/services" json in
-  extract_json_value response "id"
+  extract_id response "service_id"
 
 (** Destroy a service *)
 let service_destroy ?public_key ?secret_key service_id =
@@ -1427,6 +1460,40 @@ let service_logs ?public_key ?secret_key ?(all_logs=false) service_id =
   in
   api_get ?public_key ?secret_key endpoint
 
+(** A job_id from a response, safe for a URL path: 1..256 chars of A-Z a-z 0-9 _ - *)
+let is_safe_job_id id =
+  let n = String.length id in
+  let ok = ref (n > 0 && n <= 256) in
+  String.iter (fun c ->
+    match c with
+    | 'A'..'Z' | 'a'..'z' | '0'..'9' | '_' | '-' -> ()
+    | _ -> ok := false) id;
+  !ok
+
+(** Result of POST /services/:id/execute. An async run answers 202 {job_id}
+    without stdout; we then poll GET /jobs/:job_id ([wait]) until terminal.
+    @raise Invalid_argument on an unsafe job_id
+    @raise Failure if polling gives up *)
+let service_execute_result ?public_key ?secret_key response =
+  match extract_json_value response "job_id" with
+  | Some job_id when not (has_json_key response "stdout") ->
+    if not (is_safe_job_id job_id) then
+      invalid_arg ("Invalid job_id in service execute response: " ^ String.escaped job_id);
+    wait ?public_key ?secret_key job_id
+  | _ ->
+    let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
+    let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
+    let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+    { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
+
+(** CLI form of [service_execute_result]: a bad job_id or a poll that gives up
+    is reported on stderr with exit 1, never an empty success *)
+let cli_service_execute_result response =
+  try service_execute_result response with
+  | Invalid_argument msg | Failure msg ->
+    Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
+    exit 1
+
 (** Execute a command in a service *)
 let service_execute ?public_key ?secret_key ?timeout_ms service_id command =
   let timeout_json = match timeout_ms with
@@ -1435,10 +1502,7 @@ let service_execute ?public_key ?secret_key ?timeout_ms service_id command =
     | None -> "" in
   let json = Printf.sprintf "{\"command\":\"%s\"%s}" (escape_json command) timeout_json in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/execute" (validate_resource_id service_id)) json in
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
-  { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
+  service_execute_result ?public_key ?secret_key response
 
 (** Get service environment vault *)
 let service_env_get_lib ?public_key ?secret_key service_id =
@@ -1559,7 +1623,7 @@ let image_publish ?public_key ?secret_key source_type source_id ?name ?descripti
   let desc_json = match description with Some d -> Printf.sprintf ",\"description\":\"%s\"" (escape_json d) | None -> "" in
   let json = Printf.sprintf "{\"source_type\":\"%s\",\"source_id\":\"%s\"%s%s}" (escape_json source_type) (escape_json source_id) name_json desc_json in
   let response = api_post ?public_key ?secret_key "/images" json in
-  extract_json_value response "id"
+  extract_id response "job_id"
 
 (** Delete an image *)
 let image_delete ?public_key ?secret_key image_id =
@@ -1614,7 +1678,7 @@ let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?networ
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" (validate_resource_id image_id)) json in
-  extract_json_value response "id"
+  extract_id response "service_id"
 
 (** Clone an image *)
 let image_clone ?public_key ?secret_key image_id ?name ?description () =
@@ -2049,7 +2113,7 @@ let extract_field field json =
 let execute_command file env_vars artifacts out_dir network vcpu =
   let api_key = get_api_key () in
   let ext = get_extension file in
-  let language = match ext_to_lang ext with
+  let language = match file_to_lang file with
     | Some lang -> lang
     | None ->
       Printf.fprintf stderr "Error: Unknown extension: %s\n" ext;
@@ -2534,9 +2598,13 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
         | Some cmd ->
           let json = Printf.sprintf "{\"command\":\"%s\"}" (escape_json cmd) in
           let response = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/execute") json in
-          (match extract_field "stdout" response with
-           | Some s -> Printf.printf "%s%s%s" blue (unescape_json s) reset
-           | None -> ())
+          let result = cli_service_execute_result response in
+          if result.stdout <> "" then Printf.printf "%s%s%s" blue result.stdout reset;
+          if result.stderr <> "" then Printf.fprintf stderr "%s%s%s" red result.stderr reset;
+          if result.exit_code <> 0 then begin
+            flush stdout;
+            exit (if result.exit_code > 0 && result.exit_code < 256 then result.exit_code else 1)
+          end
         | None ->
           Printf.fprintf stderr "Error: --command required with --execute\n";
           exit 1)
@@ -2549,9 +2617,11 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        Printf.fprintf stderr "Fetching bootstrap script from %s...\n" sid;
        let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}" in
        let response = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/execute") json in
-       (match extract_field "stdout" response with
-        | Some s ->
-          let script = unescape_json s in
+       (match (cli_service_execute_result response).stdout with
+        | "" ->
+          Printf.fprintf stderr "%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s\n" red reset;
+          exit 1
+        | script ->
           (match service_type with
            | Some file ->
              (try write_private_file ~mode:0o700 file script
@@ -2563,10 +2633,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
                 exit 1);
              Printf.printf "Bootstrap saved to %s\n" file
            | None ->
-             Printf.printf "%s" script)
-        | None ->
-          Printf.fprintf stderr "%sError: Failed to fetch bootstrap (service not running or no bootstrap file)%s\n" red reset;
-          exit 1)
+             Printf.printf "%s" script))
      | None ->
        Printf.fprintf stderr "Error: --dump-bootstrap requires service ID\n";
        exit 1)
@@ -2591,7 +2658,10 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        Printf.printf "%sService created%s\n" green reset;
        Printf.printf "%s\n" response;
        (* Auto-set vault if env vars were provided *)
-       (match extract_json_value response "id" with
+       (match extract_id response "service_id" with
+        | None when envs <> [] || env_file <> None ->
+          Printf.fprintf stderr "%sError: no service id in response; vault not set%s\n" red reset;
+          exit 1
         | Some service_id when envs <> [] || env_file <> None ->
           let env_content = build_env_content envs env_file in
           if String.length env_content > 0 then

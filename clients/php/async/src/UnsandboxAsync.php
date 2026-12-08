@@ -518,6 +518,16 @@ class UnsandboxAsync {
             return null;
         }
 
+        // Compound extensions first (case-insensitive): ".deno.ts" and
+        // ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+        $lower = strtolower($filename);
+        if (substr($lower, -8) === '.deno.ts') {
+            return 'deno';
+        }
+        if (substr($lower, -10) === '.dotnet.cs') {
+            return 'dotnet';
+        }
+
         $parts = explode('.', $filename);
         $ext = strtolower((string)end($parts));
 

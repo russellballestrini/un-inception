@@ -222,7 +222,7 @@ void CmdSession(Args args)
 
     Console.WriteLine($"{YELLOW}Creating session...{RESET}");
     var createResult = ApiRequest("/sessions", HttpMethod.Post, createPayload, publicKey, secretKey);
-    var sessionId = createResult.TryGetValue("id", out var sid) && sid is JsonElement sidEl ? sidEl.GetString() : "unknown";
+    var sessionId = Unsandbox.FirstString(createResult, "session_id", "id") ?? "unknown";
     Console.WriteLine($"{GREEN}Session created: {sessionId}{RESET}");
     Console.WriteLine($"{YELLOW}(Interactive sessions require WebSocket - use un2 for full support){RESET}");
 }
@@ -808,6 +808,7 @@ void CmdService(Args args)
     {
         var payload = new Dictionary<string, object> { ["command"] = args.ServiceCommand ?? "" };
         var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceExecute)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        result = Unsandbox.AwaitServiceExecJob(result, jobPath => ApiRequest(jobPath, HttpMethod.Get, null, publicKey, secretKey));
         if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl) Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
         if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl) Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
         return;
@@ -818,6 +819,7 @@ void CmdService(Args args)
         Console.Error.WriteLine($"Fetching bootstrap script from {args.ServiceDumpBootstrap}...");
         var payload = new Dictionary<string, object> { ["command"] = "cat /tmp/bootstrap.sh" };
         var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceDumpBootstrap)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        result = Unsandbox.AwaitServiceExecJob(result, jobPath => ApiRequest(jobPath, HttpMethod.Get, null, publicKey, secretKey));
         var bootstrap = result.TryGetValue("stdout", out var bs) && bs is JsonElement bsEl ? bsEl.GetString() : null;
         if (!string.IsNullOrEmpty(bootstrap))
         {
@@ -874,10 +876,12 @@ void CmdService(Args args)
         }
 
         var result = ApiRequest("/services", HttpMethod.Post, payload, publicKey, secretKey);
-        var serviceId = result.TryGetValue("id", out var id) && id is JsonElement idEl ? idEl.GetString() : null;
+        var serviceId = Unsandbox.FirstString(result, "service_id", "id");
         Console.WriteLine($"{GREEN}Service created: {serviceId}{RESET}");
-        if (result.TryGetValue("name", out var name) && name is JsonElement nameEl) Console.WriteLine($"Name: {nameEl.GetString()}");
-        if (result.TryGetValue("url", out var url) && url is JsonElement urlEl) Console.WriteLine($"URL: {urlEl.GetString()}");
+        var svcName = Unsandbox.FirstString(result, "name");
+        if (svcName != null) Console.WriteLine($"Name: {svcName}");
+        var svcUrl = Unsandbox.FirstString(result, "url");
+        if (svcUrl != null) Console.WriteLine($"URL: {svcUrl}");
 
         if (!string.IsNullOrEmpty(serviceId) && (args.Env.Count > 0 || !string.IsNullOrEmpty(args.EnvFile)))
         {
@@ -1069,7 +1073,7 @@ void CmdImage(Args args)
         if (!string.IsNullOrEmpty(args.ImageDescription)) payload["description"] = args.ImageDescription;
 
         var result = ApiRequest("/images", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = Unsandbox.FirstString(result, "job_id", "id", "image_id") ?? "unknown";
         Console.WriteLine($"{GREEN}Image published: {id}{RESET}");
         return;
     }
@@ -1139,7 +1143,7 @@ void CmdImage(Args args)
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/images/{Unsandbox.ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = Unsandbox.FirstString(result, "service_id", "id") ?? "unknown";
         Console.WriteLine($"{GREEN}Service spawned: {id}{RESET}");
         if (result.TryGetValue("url", out var url) && url is JsonElement urlEl) Console.WriteLine($"URL: {urlEl.GetString()}");
         return;
@@ -1413,6 +1417,9 @@ bool ServiceEnvSet(string serviceId, string envContent, string publicKey, string
 
 string DetectLanguage(string filename)
 {
+    // Compound extensions win over their single-extension suffix (.ts / .cs)
+    var compound = Unsandbox.CompoundLanguage(filename);
+    if (compound != null) return compound;
     var ext = Path.GetExtension(filename);
     if (string.IsNullOrEmpty(ext) || !extMap.TryGetValue(ext, out var language))
         throw new Exception($"Unsupported file extension: {ext}");
@@ -1951,6 +1958,54 @@ public static class Unsandbox
         return id;
     }
 
+    /// <summary>.deno.ts -> deno, .dotnet.cs -> dotnet (case-insensitive), else null.</summary>
+    public static string? CompoundLanguage(string? filename)
+    {
+        if (filename == null) return null;
+        var lower = filename.ToLowerInvariant();
+        if (lower.EndsWith(".deno.ts")) return "deno";
+        if (lower.EndsWith(".dotnet.cs")) return "dotnet";
+        return null;
+    }
+
+    /// <summary>First non-empty string value among keys, or null when none is present.</summary>
+    public static string? FirstString(Dictionary<string, object>? result, params string[] keys)
+    {
+        if (result == null) return null;
+        foreach (var k in keys)
+        {
+            if (result.TryGetValue(k, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.String)
+            {
+                var str = el.GetString();
+                if (!string.IsNullOrEmpty(str)) return str;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// POST /services/:id/execute may answer 202 with only a job_id; poll
+    /// GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+    /// </summary>
+    public static Dictionary<string, object> AwaitServiceExecJob(Dictionary<string, object> result, Func<string, Dictionary<string, object>> getJob)
+    {
+        if (result.ContainsKey("stdout")) return result;
+        var jobId = FirstString(result, "job_id");
+        if (jobId == null) return result;
+        var path = $"/jobs/{ValidatePathSegment(jobId)}";
+        int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+        int pollCount = 0;
+        while (true)
+        {
+            Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
+            pollCount++;
+            var job = getJob(path);
+            var status = FirstString(job, "status");
+            if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+                return job;
+        }
+    }
+
     /// <summary>Validate a platform log source: all, api, portal or pool/NODE (NODE a safe path segment).</summary>
     public static string ValidateLogSource(string? source)
     {
@@ -2171,6 +2226,8 @@ public static class Unsandbox
     /// <summary>Detect language from filename extension</summary>
     public static string? DetectLanguage(string filename)
     {
+        var compound = CompoundLanguage(filename);
+        if (compound != null) return compound;
         var ext = Path.GetExtension(filename);
         return ExtMap.TryGetValue(ext, out var lang) ? lang : null;
     }
@@ -2212,7 +2269,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/sessions", HttpMethod.Post, payload, pk, sk);
-            return new SessionInfo { Id = GetString(result, "id"), Status = "running" };
+            return new SessionInfo { Id = FirstString(result, "session_id", "id"), Status = "running" };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2312,7 +2369,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/services", HttpMethod.Post, payload, pk, sk);
-            return GetString(result, "id");
+            return FirstString(result, "service_id", "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2393,6 +2450,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/execute", HttpMethod.Post, payload, pk, sk);
+            result = AwaitServiceExecJob(result, jobPath => ApiCall(jobPath, HttpMethod.Get, null, pk, sk));
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -2590,7 +2648,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall("/images", HttpMethod.Post, payload, pk, sk);
-            return GetString(result, "id");
+            return FirstString(result, "job_id", "id", "image_id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2675,7 +2733,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/spawn", HttpMethod.Post, payload, pk, sk);
-            return GetString(result, "id");
+            return FirstString(result, "service_id", "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }

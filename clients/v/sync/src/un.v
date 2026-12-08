@@ -76,6 +76,17 @@ fn resolve_portal_base() string {
 }
 
 fn detect_language(filename string) !string {
+	// Compound suffixes are checked before our single extension (mirrors C
+	// detect_language_from_extension): x.deno.ts -> deno, x.ts -> typescript.
+	// A stem is required: "x.deno.ts", not ".deno.ts" alone.
+	base := os.file_name(filename)
+	lower_base := base.to_lower()
+	compound := [['.deno.ts', 'deno'], ['.dotnet.cs', 'dotnet']]
+	for pair in compound {
+		if base.len > pair[0].len && lower_base.ends_with(pair[0]) {
+			return pair[1]
+		}
+	}
 	ext := os.file_ext(filename)
 	lang_map := {
 		'.py':      'python'
@@ -1007,12 +1018,14 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 
 	if envs.len > 0 {
 		json += ',"env":{'
-		for i, e in envs {
+		mut first_env := true
+		for e in envs {
 			parts := e.split_nth('=', 2)
 			if parts.len == 2 {
-				if i > 0 {
+				if !first_env {
 					json += ','
 				}
+				first_env = false
 				json += '"${escape_json(parts[0])}":"${escape_json(parts[1])}"'
 			}
 		}
@@ -1037,7 +1050,206 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 	secret_key := get_secret_key()
 	sig_prefix := signed_shell_prefix('POST', '/execute', json, secret_key)
 	cmd := sig_prefix + curl_base('POST', '/execute', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
-	println(exec_curl_body(cmd, json))
+	response := exec_curl_body(cmd, json)
+	println(response)
+	if artifacts {
+		save_artifacts(response, '')
+	}
+}
+
+struct ArtifactEntry {
+	filename       string
+	name           string
+	content        string
+	content_base64 string
+}
+
+struct ArtifactsResult {
+	artifacts []ArtifactEntry
+}
+
+// Strict basename rules for a server-supplied artifact filename: returns ''
+// when safe, otherwise our reason for refusing it.
+fn artifact_name_error(name string) string {
+	if name.len == 0 {
+		return 'empty filename'
+	}
+	if name.len > 255 {
+		return 'filename longer than 255 bytes'
+	}
+	if name == '.' || name.contains('..') {
+		return "filename contains '..' or is a dot entry"
+	}
+	if name.contains('/') || name.contains('\\') {
+		return 'filename contains a path separator'
+	}
+	if name[0] == `-` {
+		return "filename starts with '-'"
+	}
+	for c in name.bytes() {
+		if c < 0x20 || c == 0x7f {
+			return 'filename contains control bytes'
+		}
+	}
+	return ''
+}
+
+// Strict standard-alphabet base64 check (base64.decode silently skips bad
+// input, so we validate first).
+fn is_valid_base64(s string) bool {
+	if s.len % 4 != 0 {
+		return false
+	}
+	mut pad := 0
+	for i, c in s.bytes() {
+		if c == `=` {
+			if i < s.len - 2 {
+				return false
+			}
+			pad++
+			continue
+		}
+		if pad > 0 {
+			return false
+		}
+		if !(c.is_letter() || c.is_digit() || c == `+` || c == `/`) {
+			return false
+		}
+	}
+	return true
+}
+
+// Decode response artifacts (filename + base64 content) into out_dir (cwd
+// when empty). Unsafe names, symlinked or non-regular destinations and bad
+// base64 are warned about and skipped. Writes are atomic with mode 0700.
+fn save_artifacts(response string, out_dir string) int {
+	res := vjson.decode[ArtifactsResult](response) or {
+		eprintln('${yellow}Warning: cannot parse artifacts from response${reset}')
+		return 0
+	}
+	dir := if out_dir == '' { '.' } else { out_dir }
+	mut saved := 0
+	for art in res.artifacts {
+		name := if art.filename != '' { art.filename } else { art.name }
+		why := artifact_name_error(name)
+		if why != '' {
+			eprintln('${yellow}Warning: skipping unsafe artifact filename "${escape_json(name)}": ${why}${reset}')
+			continue
+		}
+		b64 := if art.content_base64 != '' { art.content_base64 } else { art.content }
+		if b64 == '' {
+			eprintln('${yellow}Warning: skipping artifact ${name}: no content${reset}')
+			continue
+		}
+		if !is_valid_base64(b64) {
+			eprintln('${yellow}Warning: skipping artifact ${name}: invalid base64${reset}')
+			continue
+		}
+		data := base64.decode_str(b64)
+		dest := os.join_path(dir, name)
+		if os.is_link(dest) {
+			eprintln('${yellow}Warning: skipping artifact ${name}: destination is a symlink${reset}')
+			continue
+		}
+		if os.exists(dest) && os.inode(dest).typ != .regular {
+			eprintln('${yellow}Warning: skipping artifact ${name}: destination is not a regular file${reset}')
+			continue
+		}
+		write_private_atomic_mode(dest, data, 0o700) or {
+			eprintln('${yellow}Warning: failed saving artifact ${name}: ${err}${reset}')
+			continue
+		}
+		eprintln('Saved artifact: ${dest}')
+		saved++
+	}
+	return saved
+}
+
+struct ServiceExecResult {
+	job_id    string
+	status    string
+	stdout    string
+	stderr    string
+	exit_code int
+	err       string @[json: 'error']
+}
+
+fn parse_service_exec(body string) ServiceExecResult {
+	return vjson.decode[ServiceExecResult](body) or {
+		ServiceExecResult{
+			job_id:    extract_json_string(body, 'job_id')
+			status:    extract_json_string(body, 'status')
+			stdout:    extract_json_string(body, 'stdout')
+			stderr:    extract_json_string(body, 'stderr')
+			exit_code: extract_json_bare(body, 'exit_code').int()
+			err:       extract_json_string(body, 'error')
+		}
+	}
+}
+
+fn is_safe_job_id(id string) bool {
+	if id.len == 0 || id.len > 128 {
+		return false
+	}
+	for c in id.bytes() {
+		if !(c.is_letter() || c.is_digit() || c == `_` || c == `-`) {
+			return false
+		}
+	}
+	return true
+}
+
+const job_poll_max_seconds = i64(900)
+
+// POST /services/:id/execute answers a synchronous run with stdout, but an
+// async run (HTTP 202) with only {job_id}. Then we poll GET /jobs/:job_id
+// until a terminal status (completed, failed, timeout, cancelled). Exits
+// non-zero on an unsafe job id, a non-retryable HTTP error, or when polling
+// exceeds job_poll_max_seconds.
+fn resolve_service_exec(response string, pub_key string, secret_key string) ServiceExecResult {
+	first := parse_service_exec(response)
+	if response.contains('"stdout"') {
+		return first
+	}
+	if first.job_id == '' {
+		if first.err != '' {
+			eprintln('${red}Error: service execute failed: ${first.err}${reset}')
+			exit(1)
+		}
+		return first
+	}
+	if !is_safe_job_id(first.job_id) {
+		eprintln('${red}Error: invalid job_id in service execute response (expected 1-128 chars of A-Z a-z 0-9 _ -)${reset}')
+		exit(1)
+	}
+	path := '/jobs/' + first.job_id
+	deadline := time.now().unix() + job_poll_max_seconds
+	mut delay_ms := 500
+	for {
+		sig_prefix := signed_shell_prefix('GET', path, '', secret_key)
+		cmd := sig_prefix + curl_base('GET', path, pub_key)
+		r := curl_capture(cmd, '')
+		exit_on_payment_rate_error(r)
+		if r.status >= 200 && r.status < 300 {
+			job := parse_service_exec(r.body)
+			if job.status in ['completed', 'failed', 'timeout', 'cancelled'] {
+				return job
+			}
+		} else if r.status >= 400 && r.status < 500 {
+			eprintln('${red}Error: polling job ${first.job_id} failed: HTTP ${r.status}${reset}')
+			if r.body.trim_space() != '' {
+				eprintln(r.body.trim_space())
+			}
+			exit(1)
+		}
+		if time.now().unix() >= deadline {
+			eprintln('${red}Error: job ${first.job_id} did not finish within ${job_poll_max_seconds}s; giving up${reset}')
+			exit(1)
+		}
+		time.sleep(delay_ms * time.millisecond)
+		delay_ms = if delay_ms * 2 > 5000 { 5000 } else { delay_ms * 2 }
+	}
+	return first
 }
 
 fn cmd_session(list bool, kill string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
@@ -1167,14 +1379,19 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		sig_prefix := signed_shell_prefix('POST', '/services/${execute}/execute', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/services/' + execute + '/execute', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
-
-		stdout_str := extract_json_string(result, 'stdout')
-		stderr_str := extract_json_string(result, 'stderr')
-		if stdout_str != '' {
-			print(stdout_str)
+		res := resolve_service_exec(result, pub_key, secret_key)
+		if res.stdout != '' {
+			print(res.stdout)
 		}
-		if stderr_str != '' {
-			eprint(stderr_str)
+		if res.stderr != '' {
+			eprint(res.stderr)
+		}
+		if res.exit_code != 0 {
+			exit(res.exit_code)
+		}
+		if res.status in ['failed', 'timeout', 'cancelled'] {
+			eprintln('${red}Error: job ${res.status}${reset}')
+			exit(1)
 		}
 		return
 	}
@@ -1201,8 +1418,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		sig_prefix := signed_shell_prefix('POST', '/services/${dump_bootstrap}/execute', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/services/' + dump_bootstrap + '/execute', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
-
-		bootstrap_script := extract_json_string(result, 'stdout')
+		bootstrap_script := resolve_service_exec(result, pub_key, secret_key).stdout
 		if bootstrap_script != '' {
 			if dump_file != '' {
 				// Refuse symlinks; atomic owner-only 0700 write (executable
@@ -1268,7 +1484,10 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 		// Auto-set vault if -e or --env-file provided
 		if svc_envs.len > 0 || svc_env_file != '' {
-			service_id := extract_json_string(result, 'service_id')
+			mut service_id := extract_json_string(result, 'service_id')
+			if service_id == '' {
+				service_id = extract_json_string(result, 'id')
+			}
 			if service_id != '' {
 				env_content := build_env_content(svc_envs, svc_env_file)
 				if env_content.len > 0 {

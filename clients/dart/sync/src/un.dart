@@ -324,6 +324,10 @@ String validatePathSegment(String? id) {
 }
 
 String detectLanguage(String filename) {
+  // Compound extensions win over their single-extension suffix (.ts / .cs)
+  final lower = filename.toLowerCase();
+  if (lower.endsWith('.deno.ts')) return 'deno';
+  if (lower.endsWith('.dotnet.cs')) return 'dotnet';
   final dotIndex = filename.lastIndexOf('.');
   if (dotIndex == -1) {
     throw Exception('Cannot detect language: no file extension');
@@ -334,6 +338,38 @@ String detectLanguage(String filename) {
     throw Exception('Unsupported file extension: $ext');
   }
   return lang;
+}
+
+/// First non-empty string value among [keys] in a JSON object response, or null.
+String? firstId(Map<String, dynamic> result, List<String> keys) {
+  for (final k in keys) {
+    final v = result[k];
+    if (v != null) {
+      final s = v.toString();
+      if (s.isNotEmpty) return s;
+    }
+  }
+  return null;
+}
+
+const jobTerminalStatuses = {'completed', 'failed', 'timeout', 'cancelled'};
+
+/// POST /services/:id/execute may answer 202 with only a job_id; poll
+/// GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+Future<Map<String, dynamic>> awaitServiceExecJob(Map<String, dynamic> result, String publicKey, String? secretKey) async {
+  if (result.containsKey('stdout')) return result;
+  final jobId = firstId(result, ['job_id']);
+  if (jobId == null) return result;
+  final path = '/jobs/${validatePathSegment(jobId)}';
+  const delaysMs = [300, 450, 700, 900, 650, 1600, 2000];
+  var polls = 0;
+  while (true) {
+    await Future.delayed(Duration(milliseconds: delaysMs[polls < delaysMs.length ? polls : delaysMs.length - 1]));
+    polls++;
+    final job = await apiRequestCurl(path, 'GET', null, publicKey, secretKey);
+    final status = firstId(job, ['status']);
+    if (status != null && jobTerminalStatuses.contains(status)) return job;
+  }
 }
 
 String? getLanguagesCachePath() {
@@ -1012,7 +1048,7 @@ Future<void> cmdSession(Args args) async {
 
   print('${yellow}Creating session...$reset');
   final result = await apiRequestCurl('/sessions', 'POST', jsonEncode(payload), publicKey, secretKey);
-  print('${green}Session created: ${result['id'] ?? 'N/A'}$reset');
+  print('${green}Session created: ${firstId(result, ['session_id', 'id']) ?? 'N/A'}$reset');
   print('${yellow}(Interactive sessions require WebSocket - use un2 for full support)$reset');
 }
 
@@ -1124,7 +1160,9 @@ Future<void> cmdService(Args args) async {
     final payload = <String, dynamic>{
       'command': args.serviceCommand,
     };
-    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceExecute)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await awaitServiceExecJob(
+        await apiRequestCurl('/services/${validatePathSegment(args.serviceExecute)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey),
+        publicKey, secretKey);
     final stdoutText = result['stdout'] as String?;
     final stderrText = result['stderr'] as String?;
     if (stdoutText != null && stdoutText.isNotEmpty) {
@@ -1141,7 +1179,9 @@ Future<void> cmdService(Args args) async {
     final payload = <String, dynamic>{
       'command': 'cat /tmp/bootstrap.sh',
     };
-    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceDumpBootstrap)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+    final result = await awaitServiceExecJob(
+        await apiRequestCurl('/services/${validatePathSegment(args.serviceDumpBootstrap)}/execute', 'POST', jsonEncode(payload), publicKey, secretKey),
+        publicKey, secretKey);
 
     final bootstrap = result['stdout'] as String?;
     if (bootstrap != null && bootstrap.isNotEmpty) {
@@ -1218,7 +1258,7 @@ Future<void> cmdService(Args args) async {
     }
 
     final result = await apiRequestCurl('/services', 'POST', jsonEncode(payload), publicKey, secretKey);
-    final serviceId = result['id'] as String?;
+    final serviceId = firstId(result, ['service_id', 'id']);
     print('${green}Service created: ${serviceId ?? 'N/A'}$reset');
     print('Name: ${result['name'] ?? 'N/A'}');
     if (result.containsKey('url')) {

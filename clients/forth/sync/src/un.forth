@@ -141,8 +141,20 @@
     2drop 0 0
 ;
 
-\ Detect language from filename
+\ True when addr len ends with suffix saddr slen and our basename is longer
+\ than that suffix (a non-"/" char precedes it): x.deno.ts, not .deno.ts
+: stem-suffix? ( addr len saddr slen -- flag )
+    2swap 2 pick over < 0= if 2drop 2drop false exit then
+    + over -
+    dup 1- c@ [char] / = if drop 2drop false exit then
+    over 2swap compare 0=
+;
+
+\ Detect language from filename. Compound suffixes (.deno.ts, .dotnet.cs)
+\ win over our single extension, as in clients/c/src/un.c.
 : detect-language ( addr len -- addr len )
+    2dup s\" .deno.ts" stem-suffix? if 2drop s\" deno" exit then
+    2dup s\" .dotnet.cs" stem-suffix? if 2drop s\" dotnet" exit then
     find-ext ext-lang
 ;
 
@@ -784,6 +796,26 @@ variable sa-fid
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/execute:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
     s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/execute\" -H 'Content-Type: application/json' --un-auth --data-binary @-)" r@ write-line throw
+    \ An async run answers HTTP 202 {job_id} with no stdout: poll GET
+    \ /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff until a
+    \ terminal status, giving up loudly after 600 s
+    s\" JID=$(printf '%s\\n' \"$RESP\" | jq -r 'select(.stdout == null) | .job_id // empty' 2>/dev/null)" r@ write-line throw
+    s\" if [ -n \"$JID\" ]; then" r@ write-line throw
+    s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
+    s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
+    s\"   D=1; W=0; ST=" r@ write-line throw
+    s\"   while [ $W -lt 600 ]; do" r@ write-line throw
+    s\"     sleep $D; W=$((W + D)); D=$((D * 2 > 5 ? 5 : D * 2))" r@ write-line throw
+    s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$TIMESTAMP:GET:/jobs/$JID:\" | unsb_hmac)" r@ write-line throw
+    s\"     R=$(curl -s \"$UN_API/jobs/$JID\" --un-auth) || continue" r@ write-line throw
+    s\"     ST=$(printf '%s\\n' \"$R\" | jq -r '.status // empty' 2>/dev/null)" r@ write-line throw
+    s\"     case $ST in completed|failed|timeout|cancelled) RESP=$R; break ;; esac" r@ write-line throw
+    s\"   done" r@ write-line throw
+    s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // 0' 2>/dev/null)" r@ write-line throw
+    s\" if [ \"$EC\" != 0 ]; then echo \"Error: Failed to fetch bootstrap (exit $EC)\" >&2; exit 1; fi" r@ write-line throw
     s\" STDOUT=$(echo \"$RESP\" | jq -r '.stdout // empty')" r@ write-line throw
     s\" if [ -n \"$STDOUT\" ]; then" r@ write-line throw
     2dup 0 0 d= if
@@ -873,7 +905,7 @@ variable sa-fid
     s\" printf '%s\\n' \"$RESP\" | jq . || exit $?" r@ write-line throw
     s\" # Auto-set vault if env vars were provided" r@ write-line throw
     s\" if [ -n \"$ENV_CONTENT\" ]; then" r@ write-line throw
-    s\"   SERVICE_ID=$(echo \"$RESP\" | jq -r '.id // empty')" r@ write-line throw
+    s\"   SERVICE_ID=$(echo \"$RESP\" | jq -r '.service_id // .id // empty')" r@ write-line throw
     s\"   if [ -n \"$SERVICE_ID\" ]; then" r@ write-line throw
     s\"     unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
     s\"     echo -e '\\x1b[33mSetting vault for service...\\x1b[0m'" r@ write-line throw

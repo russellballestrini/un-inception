@@ -55,6 +55,8 @@ BEGIN {
     # No HOME: no cache (never a shared /.unsandbox or /tmp path).
     LANGUAGES_CACHE_FILE = ENVIRON["HOME"] != "" ? ENVIRON["HOME"] "/.unsandbox/languages.json" : ""
     LAST_ERROR = ""
+    # Upper bound (seconds) on polling an async service execute job
+    SERVICE_JOB_MAX_WAIT = 600
 
     # Extension to language map
     # Kept in sync with detect_language_from_extension() in clients/c/src/un.c
@@ -158,8 +160,22 @@ function set_error(msg) {
     LAST_ERROR = msg
 }
 
-function detect_language(filename    , ext) {
+# Compound suffixes (".deno.ts", ".dotnet.cs") are checked before the single
+# extension, matching detect_language_from_extension() in clients/c/src/un.c.
+# The basename must be longer than the suffix ("x.deno.ts", not ".deno.ts").
+function compound_language(filename    , base, blen) {
+    base = filename
+    sub(/^.*\//, "", base)
+    blen = length(base)
+    if (blen > 8 && substr(base, blen - 7) == ".deno.ts") return "deno"
+    if (blen > 10 && substr(base, blen - 9) == ".dotnet.cs") return "dotnet"
+    return ""
+}
+
+function detect_language(filename    , ext, lang) {
     if (filename == "") return ""
+    lang = compound_language(filename)
+    if (lang != "") return lang
     ext = get_extension(filename)
     if (ext in ext_map) {
         return ext_map[ext]
@@ -368,17 +384,49 @@ function sh_sha256(prefix_esc, data    , cmd, out) {
     return out
 }
 
+# Byte value of each one-byte string, 0..255. Under gawk -b or LC_ALL=C,
+# sprintf("%c", n) is the single byte n, so the table covers every byte. In a
+# UTF-8 locale (our shebang runs plain awk, so the caller's locale applies)
+# sprintf("%c", n) for n >= 128 is the two-byte character U+00nn and length()
+# / substr() count characters, not bytes; those entries then key Latin-1
+# characters. Byte-exact callers (hmac_sign_stdin, urlenc) therefore only use
+# ORD on pure-ASCII input and send anything else through bytes_hex().
+function ord_init(    i) {
+    if (ORD_READY) return
+    for (i = 0; i < 256; i++) ORD[sprintf("%c", i)] = i
+    ORD_READY = 1
+}
+
+# Raw bytes of s as lowercase hex pairs (k[1..n]), independent of the locale.
+# s travels on od's stdin only, never an argv. Returns n.
+function bytes_hex(s, k    , cmd, hex, h, n, i, m, t) {
+    cmd = "od -An -tx1 -v"
+    printf "%s", s |& cmd
+    close(cmd, "to")
+    hex = ""
+    while ((cmd |& getline h) > 0) hex = hex " " h
+    close(cmd); http_check()
+    delete k
+    n = 0; m = split(hex, t, /[ \t]+/)
+    for (i = 1; i <= m; i++) if (t[i] != "") k[++n] = t[i]
+    return n
+}
+
 # HMAC-SHA256 (RFC 2104) built from plain SHA-256, so our secret never appears
-# on any command line (openssl -hmac would put it in argv).
-function hmac_sign_stdin(secret, message    , i, b, kh, klen, ip, op, inner, inner_esc) {
-    if (!("a" in ORD)) for (i = 1; i < 128; i++) ORD[sprintf("%c", i)] = i
-    klen = length(secret)
+# on any command line (openssl -hmac would put it in argv). Key bytes come from
+# ORD for ASCII secrets and from bytes_hex() otherwise, so a non-ASCII secret
+# is signed over its UTF-8 bytes whatever the locale.
+function hmac_sign_stdin(secret, message    , i, b, kh, klen, ip, op, inner, inner_esc, kb, raw) {
+    ord_init()
+    raw = (secret !~ /^[\001-\177]*$/)
+    klen = raw ? bytes_hex(secret, kb) : length(secret)
     kh = ""
     if (klen > 64) { kh = sh_sha256("", secret); klen = 32 }
     ip = ""; op = ""
     for (i = 1; i <= 64; i++) {
         if (i > klen) b = 0
         else if (kh != "") b = strtonum("0x" substr(kh, 2 * i - 1, 2))
+        else if (raw) b = strtonum("0x" kb[i])
         else b = ORD[substr(secret, i, 1)]
         ip = ip sprintf("\\%03o", xor(b, 54))
         op = op sprintf("\\%03o", xor(b, 92))
@@ -537,7 +585,7 @@ function escape_json(s    , out, i, c, n) {
     gsub(/\010/, "\\b", s)
     gsub(/\f/, "\\f", s)
     if (s !~ /[\001-\037]/) return s
-    if (!("a" in ORD)) for (i = 1; i < 128; i++) ORD[sprintf("%c", i)] = i
+    ord_init()
     out = ""; n = length(s)
     for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
@@ -564,7 +612,7 @@ function os_json(target_os) {
 function execute(filename    , ext, language, code, line) {
     # Get extension and language
     ext = get_extension(filename)
-    language = ext_map[ext]
+    language = detect_language(filename)
 
     if (language == "") {
         print RED "Error: Unknown extension: ." ext RESET > "/dev/stderr"
@@ -898,7 +946,7 @@ function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, e
     close(cmd); http_check()
 }
 
-function service_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
+function service_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response, rc) {
     get_api_keys()
     endpoint = "/services/" path_id(id) "/execute"
     json = "{\"command\":\"" escape_json(command) "\"}"
@@ -915,7 +963,68 @@ function service_execute(id, command    , timestamp, signature, sig_input, sig_c
     }
     close(cmd); http_check()
     if (body_tmp != "") body_rm(body_tmp)
-    print response
+    response = service_exec_result(response)
+    rc = print_exec_output(response)
+    if (rc != 0) exit rc
+}
+
+# POST /services/:id/execute answers HTTP 202 {"job_id":...} with no stdout
+# for async runs. Then poll GET /jobs/:job_id (signed like every other GET)
+# with a 1s, 2s, 4s, 5s, 5s... backoff until the job reaches a terminal status
+# (completed, failed, timeout, cancelled) and return that job JSON. A response
+# that already carries stdout, or has no job_id, comes back unchanged. An
+# invalid job id or a job still running after SERVICE_JOB_MAX_WAIT seconds
+# exits 1: never a fake success.
+function service_exec_result(response    , job_id, endpoint, timestamp, signature, sig_input, cmd, line, job, status, delay, waited) {
+    if (response ~ /"stdout"[ \t\r\n]*:/) return response
+    job_id = json_str_field(response, "job_id")
+    if (job_id == "") return response
+    if (length(job_id) > 128 || job_id !~ /^[A-Za-z0-9_-]+$/) {
+        print RED "Error: server returned an invalid job id" RESET > "/dev/stderr"
+        exit 1
+    }
+    endpoint = "/jobs/" job_id
+    delay = 1; waited = 0
+    while (waited < SERVICE_JOB_MAX_WAIT) {
+        system("sleep " delay)
+        waited += delay
+        delay = (delay * 2 > 5) ? 5 : delay * 2
+        timestamp = systime(); signature = ""
+        if (GLOBAL_SECRET_KEY != "") {
+            sig_input = timestamp ":GET:" endpoint ":"
+            signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+        }
+        cmd = CURL " -s " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
+        job = ""
+        while ((cmd | getline line) > 0) job = job line
+        close(cmd); http_check()
+        status = json_str_field(job, "status")
+        if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled") return job
+    }
+    print RED "Error: job " job_id " still not finished after " waited "s; check later with: un jobs --get " job_id RESET > "/dev/stderr"
+    exit 1
+}
+
+# Print an execute / job result's stdout and stderr and return its exit code:
+# exit_code when present, else 1 for a failed / timeout / cancelled job or a
+# response with neither stdout nor exit_code (nothing was verified), else 0.
+function print_exec_output(response    , out, err, code, status) {
+    out = json_str_field(response, "stdout")
+    err = json_str_field(response, "stderr")
+    code = json_num_field(response, "exit_code")
+    status = json_str_field(response, "status")
+    if (out != "") printf "%s", out
+    if (err != "") printf "%s", err > "/dev/stderr"
+    if (code != "") return code + 0
+    if (status == "failed" || status == "timeout" || status == "cancelled") {
+        print RED "Error: job " status RESET > "/dev/stderr"
+        return 1
+    }
+    if (response !~ /"stdout"[ \t\r\n]*:/) {
+        print RED "Error: unexpected response: " response RESET > "/dev/stderr"
+        return 1
+    }
+    return 0
 }
 
 # Handle 428 Sudo OTP challenge - prompt user for OTP and retry
@@ -1086,7 +1195,7 @@ function set_unfreeze_on_demand(id, enabled    , endpoint, json, tmp, timestamp,
     print GREEN "Service unfreeze_on_demand set to " enabled_str RESET
 }
 
-function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestamp, signature, sig_input, sig_cmd) {
+function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestamp, signature, sig_input, sig_cmd, code) {
     get_api_keys()
     print "Fetching bootstrap script from " id "..." > "/dev/stderr"
 
@@ -1111,15 +1220,16 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
     }
     close(cmd); http_check()
     if (body_tmp != "") body_rm(body_tmp)
+    response = service_exec_result(response)
+    code = json_num_field(response, "exit_code")
+    if (code != "" && code + 0 != 0) {
+        print RED "Error: Failed to fetch bootstrap (cat exited " code ")" RESET > "/dev/stderr"
+        exit 1
+    }
 
     # Parse stdout from response
-    if (match(response, /"stdout":"([^"]*)"/, arr)) {
-        stdout = arr[1]
-        # Unescape JSON
-        gsub(/\\n/, "\n", stdout)
-        gsub(/\\t/, "\t", stdout)
-        gsub(/\\"/, "\"", stdout)
-        gsub(/\\\\/, "\\", stdout)
+    if (response ~ /"stdout"[ \t\r\n]*:[ \t\r\n]*"/) {
+        stdout = json_str_field(response, "stdout")
 
         if (dump_file != "") {
             # Atomic private write (refuses symlinks, 0600 temp + rename)
@@ -1301,11 +1411,9 @@ function service_create(name, ports, domains, service_type, bootstrap, bootstrap
     # Clean up
     body_rm(tmp)
 
-    # Extract service ID for auto-vault
-    LAST_SERVICE_ID = ""
-    if (match(response, /"id":"([^"]+)"/, arr)) {
-        LAST_SERVICE_ID = arr[1]
-    }
+    # Extract service ID for auto-vault (service_id, falling back to id)
+    LAST_SERVICE_ID = json_str_field(response, "service_id")
+    if (LAST_SERVICE_ID == "") LAST_SERVICE_ID = json_str_field(response, "id")
 
     # Print response
     print response
@@ -2362,8 +2470,8 @@ function get_languages(json_output) {
 # ============================================================================
 
 # Percent-encode one query value (RFC 3986 unreserved characters pass through).
-function urlenc(s    , out, i, c, n, cmd, hex, h, k) {
-    if (!("a" in ORD)) for (i = 1; i < 128; i++) ORD[sprintf("%c", i)] = i
+function urlenc(s    , out, i, c, n, k) {
+    ord_init()
     if (s ~ /^[\001-\177]*$/) {
         out = ""; n = length(s)
         for (i = 1; i <= n; i++) {
@@ -2374,15 +2482,8 @@ function urlenc(s    , out, i, c, n, cmd, hex, h, k) {
         return out
     }
     # Non-ASCII: let od hand back the raw bytes; the value travels on stdin only.
-    cmd = "od -An -tx1 -v"
-    printf "%s", s |& cmd
-    close(cmd, "to")
-    hex = ""
-    while ((cmd |& getline h) > 0) hex = hex " " h
-    close(cmd); http_check()
-    out = ""; n = split(hex, k, /[ \t]+/)
+    out = ""; n = bytes_hex(s, k)
     for (i = 1; i <= n; i++) {
-        if (k[i] == "") continue
         c = strtonum("0x" k[i])
         if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126)
             out = out sprintf("%c", c)

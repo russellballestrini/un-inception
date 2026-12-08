@@ -340,6 +340,15 @@ end
 
 function Un.detect_language(filename)
     if not filename then return nil end
+    -- Compound suffixes are checked before the single extension, and need
+    -- a stem before them ("x.deno.ts", not ".deno.ts" alone).
+    local base = (filename:match("([^/]*)$") or filename):lower()
+    for _, c in ipairs({ { ".deno.ts", "deno" }, { ".dotnet.cs", "dotnet" } }) do
+        local suffix = c[1]
+        if #base > #suffix and base:sub(-#suffix) == suffix then
+            return c[2]
+        end
+    end
     local ext = filename:match("%.([^%.]+)$")
     return ext and EXT_MAP[ext:lower()] or nil
 end
@@ -700,7 +709,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
     end
 
     local content_type = opts.content_type or "application/json"
-    local signature = ""
+    local signature = nil
     if sk and sk ~= "" then
         -- The server verifies against the request path without the query string
         -- (conn.request_path), so sign only the part before '?'.
@@ -716,7 +725,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
         headers["Content-Length"] = tostring(#body_str)
     end
 
-    if signature then
+    if signature and signature ~= "" then
         headers["X-Timestamp"] = timestamp
         headers["X-Signature"] = signature
     end
@@ -759,7 +768,7 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
     local timestamp = tostring(os.time())
     local body_str = body and json.encode(body) or ""
 
-    local signature = ""
+    local signature = nil
     if sk and sk ~= "" then
         -- The server verifies against the request path without the query string
         -- (conn.request_path), so sign only the part before '?'.
@@ -771,7 +780,7 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
         ["Content-Type"] = "application/json"
     }
 
-    if signature then
+    if signature and signature ~= "" then
         headers["X-Timestamp"] = timestamp
         headers["X-Signature"] = signature
     end
@@ -1662,7 +1671,7 @@ function Un.validate_keys_raw(opts)
     local pk, sk = Un.get_credentials(opts)
 
     local timestamp = tostring(os.time())
-    local signature = ""
+    local signature = nil
     if sk and sk ~= "" then
         signature = Un.hmac_sign(sk, timestamp .. ":POST:/keys/validate:")
     end
@@ -1672,7 +1681,7 @@ function Un.validate_keys_raw(opts)
         ["Content-Type"] = "application/json"
     }
 
-    if signature then
+    if signature and signature ~= "" then
         headers["X-Timestamp"] = timestamp
         headers["X-Signature"] = signature
     end

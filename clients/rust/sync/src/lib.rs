@@ -610,40 +610,67 @@ pub struct ServiceUpdateOptions {
 }
 
 /// LXD container image information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Our `/images` API is not uniform about which key carries an image's ID:
+/// list/get responses use `image_id`, clone responses may use `id`, and
+/// `POST /images` (publish) returns an async `job_id`. Every field defaults
+/// (and tolerates `null`) so all image endpoints deserialize cleanly; use
+/// [`LxdImage::effective_id`] to read whichever ID our API populated.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LxdImage {
-    /// Image ID
+    /// Image ID (`unsb-image-...`)
+    #[serde(default, deserialize_with = "null_default")]
     pub image_id: String,
+    /// Alternate ID field some responses use (e.g. clone returns `id`)
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    /// Async job ID returned by `POST /images` (publish)
+    #[serde(default, deserialize_with = "null_default")]
+    pub job_id: String,
     /// Image name
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub name: String,
     /// Image description
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub description: String,
     /// Source type: "service" or "snapshot"
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub source_type: String,
     /// Source ID (session_id or service_id)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub source_id: String,
     /// Image visibility: "private", "unlisted", or "public"
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub visibility: String,
     /// Whether the image is locked (cannot be modified/deleted)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub locked: bool,
     /// Owner API key
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub owner_key: String,
     /// List of API keys with access to this image
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub trusted_keys: Vec<String>,
     /// Created timestamp
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub created_at: String,
     /// Size in bytes
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub size_bytes: u64,
+}
+
+impl LxdImage {
+    /// Image ID from whichever field our API populated
+    /// (`image_id`, then `id`, then publish's `job_id`).
+    pub fn effective_id(&self) -> &str {
+        if !self.image_id.is_empty() {
+            &self.image_id
+        } else if !self.id.is_empty() {
+            &self.id
+        } else {
+            &self.job_id
+        }
+    }
 }
 
 /// Result of spawning a service from an image
@@ -756,6 +783,7 @@ struct EnvExportResponse {
 
 #[derive(Debug, Deserialize)]
 struct ImagesListResponse {
+    #[serde(default, deserialize_with = "null_default")]
     images: Vec<LxdImage>,
 }
 
@@ -838,6 +866,15 @@ fn get_language_map() -> HashMap<&'static str, &'static str> {
 /// assert_eq!(detect_language("unknown"), None);
 /// ```
 pub fn detect_language(filename: &str) -> Option<&'static str> {
+    // Compound extensions first (case-insensitive): `.deno.ts` and
+    // `.dotnet.cs` select a runtime that plain `.ts`/`.cs` would not.
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".deno.ts") {
+        return Some("deno");
+    }
+    if lower.ends_with(".dotnet.cs") {
+        return Some("dotnet");
+    }
     let ext = filename.rsplit('.').next()?;
     if ext == filename || ext.contains('/') {
         return None; // No extension (a dot in a directory name is not one)
@@ -2018,7 +2055,7 @@ pub fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) -> Res
 /// ```ignore
 /// let creds = resolve_credentials(None, None, None)?;
 /// let image = image_publish("service", "svc-abc123", "my-app-image", Some("Production app v1.0"), &creds)?;
-/// println!("Published image: {}", image.image_id);
+/// println!("Published image: {}", image.effective_id());
 /// ```
 pub fn image_publish(
     source_type: &str,
@@ -5348,7 +5385,7 @@ fn format_image_list(images: &[LxdImage]) {
     for img in images {
         println!(
             "{:<40} {:<20} {:<10} {}",
-            img.image_id, img.name, img.visibility, img.created_at
+            img.effective_id(), img.name, img.visibility, img.created_at
         );
     }
 }
@@ -5380,7 +5417,7 @@ fn cmd_image(opts: &CliOptions) -> i32 {
     if let Some(ref id) = opts.image_info {
         match get_image(id, &creds) {
             Ok(img) => {
-                println!("Image ID: {}", img.image_id);
+                println!("Image ID: {}", img.effective_id());
                 println!("Name: {}", img.name);
                 println!("Description: {}", img.description);
                 println!("Source Type: {}", img.source_type);
@@ -5458,7 +5495,7 @@ fn cmd_image(opts: &CliOptions) -> i32 {
             &creds,
         ) {
             Ok(img) => {
-                println!("Image published: {}", img.image_id);
+                println!("Image published: {}", img.effective_id());
                 return EXIT_SUCCESS;
             }
             Err(e) => {
@@ -5600,7 +5637,7 @@ fn cmd_image(opts: &CliOptions) -> i32 {
         let name = opts.image_name.clone().unwrap_or_else(|| format!("{}-clone", id));
         match clone_image(id, &name, opts.image_description.as_deref(), &creds) {
             Ok(img) => {
-                println!("Image cloned: {}", img.image_id);
+                println!("Image cloned: {}", img.effective_id());
                 println!("Name: {}", img.name);
                 return EXIT_SUCCESS;
             }
@@ -6226,6 +6263,11 @@ mod tests {
         assert_eq!(detect_language("a.awk"), Some("awk"));
         assert_eq!(detect_language("a.ps1"), Some("powershell"));
         assert_eq!(detect_language("pkg.d/run"), None);
+        // Compound extensions win over plain .ts/.cs, case-insensitively
+        assert_eq!(detect_language("app.deno.ts"), Some("deno"));
+        assert_eq!(detect_language("APP.Deno.TS"), Some("deno"));
+        assert_eq!(detect_language("prog.dotnet.cs"), Some("dotnet"));
+        assert_eq!(detect_language("Prog.DOTNET.cs"), Some("dotnet"));
     }
 
     #[test]

@@ -490,7 +490,7 @@ fun cmdSession(args: Args) {
 
     println("${YELLOW}Creating session...${RESET}")
     val result = apiRequest("/sessions", "POST", payload, publicKey, secretKey)
-    println("${GREEN}Session created: ${result["id"] ?: "N/A"}${RESET}")
+    println("${GREEN}Session created: ${firstId(result, "session_id", "id") ?: "N/A"}${RESET}")
     println("${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}")
 }
 
@@ -599,7 +599,9 @@ fun cmdService(args: Args) {
 
     if (args.serviceExecute != null) {
         val payload = mutableMapOf<String, Any>("command" to args.serviceCommand!!)
-        val result = apiRequest("/services/${pathSeg(args.serviceExecute)}/execute", "POST", payload, publicKey, secretKey)
+        val result = awaitServiceExecJob(
+            apiRequest("/services/${pathSeg(args.serviceExecute)}/execute", "POST", payload, publicKey, secretKey),
+            publicKey, secretKey)
         if (result.containsKey("stdout")) {
             val stdout = result["stdout"] as? String
             if (stdout != null && stdout.isNotEmpty()) {
@@ -618,7 +620,9 @@ fun cmdService(args: Args) {
     if (args.serviceDumpBootstrap != null) {
         System.err.println("Fetching bootstrap script from ${args.serviceDumpBootstrap}...")
         val payload = mutableMapOf<String, Any>("command" to "cat /tmp/bootstrap.sh")
-        val result = apiRequest("/services/${pathSeg(args.serviceDumpBootstrap)}/execute", "POST", payload, publicKey, secretKey)
+        val result = awaitServiceExecJob(
+            apiRequest("/services/${pathSeg(args.serviceDumpBootstrap)}/execute", "POST", payload, publicKey, secretKey),
+            publicKey, secretKey)
 
         val bootstrap = result["stdout"] as? String
         if (bootstrap != null && bootstrap.isNotEmpty()) {
@@ -685,7 +689,7 @@ fun cmdService(args: Args) {
         args.targetOs?.let { payload["os"] = it }
 
         val result = apiRequest("/services", "POST", payload, publicKey, secretKey)
-        val serviceId = result["id"] as? String
+        val serviceId = firstId(result, "service_id", "id")
         println("${GREEN}Service created: ${serviceId ?: "N/A"}${RESET}")
         println("Name: ${result["name"] ?: "N/A"}")
         if (result.containsKey("url")) {
@@ -852,7 +856,7 @@ fun cmdImage(args: Args) {
             payload["description"] = args.imageDescription!!
         }
         val result = apiRequest("/images", "POST", payload, publicKey, secretKey)
-        println("${GREEN}Image published${RESET}")
+        println("${GREEN}Image published: ${firstId(result, "job_id", "id", "image_id") ?: "N/A"}${RESET}")
         println(toJson(result))
         return
     }
@@ -891,7 +895,7 @@ fun cmdImage(args: Args) {
             payload["description"] = args.imageDescription!!
         }
         val result = apiRequest("/images/${pathSeg(args.imageClone)}/clone", "POST", payload, publicKey, secretKey)
-        println("${GREEN}Image cloned${RESET}")
+        println("${GREEN}Image cloned: ${firstId(result, "id", "image_id") ?: "N/A"}${RESET}")
         println(toJson(result))
         return
     }
@@ -1425,6 +1429,10 @@ fun hmacSha256(secretKey: String, data: String): String {
 fun signingPath(path: String): String = path.substringBefore('?')
 
 fun detectLanguage(filename: String): String {
+    // Compound extensions win over their single-extension suffix (.ts / .cs)
+    val lowerName = filename.lowercase()
+    if (lowerName.endsWith(".deno.ts")) return "deno"
+    if (lowerName.endsWith(".dotnet.cs")) return "dotnet"
     val ext = filename.substringAfterLast('.', "")
     // A dot in a directory name ("pkg.d/run") is not an extension
     if (ext.isNotEmpty() && !ext.contains('/')) {
@@ -2180,6 +2188,38 @@ fun getJobRateLimited(jobId: String, publicKey: String?, secretKey: String): Map
 }
 
 /**
+ * First non-empty value among keys of an API response (e.g. "session_id", "id"), or null.
+ */
+fun firstId(result: Map<String, Any?>?, vararg keys: String): String? {
+    if (result == null) return null
+    for (k in keys) {
+        val v = result[k]?.toString()
+        if (!v.isNullOrEmpty()) return v
+    }
+    return null
+}
+
+/**
+ * POST /services/:id/execute may answer 202 with only a job_id; poll
+ * GET /jobs/:job_id (path-segment validated) until a terminal status
+ * before reading stdout/stderr.
+ */
+fun awaitServiceExecJob(result: Map<String, Any>, publicKey: String?, secretKey: String): Map<String, Any> {
+    if (result.containsKey("stdout")) return result
+    val jobId = firstId(result, "job_id") ?: return result
+    pathSeg(jobId)
+    val pollDelays = intArrayOf(300, 450, 700, 900, 650, 1600, 2000)
+    val terminalStates = setOf("completed", "failed", "timeout", "cancelled")
+    var pollCount = 0
+    while (true) {
+        Thread.sleep(pollDelays[minOf(pollCount, pollDelays.size - 1)].toLong())
+        pollCount++
+        val job = getJobRateLimited(jobId, publicKey, secretKey)
+        if ((job["status"]?.toString() ?: "") in terminalStates) return job
+    }
+}
+
+/**
  * Wait for job completion with polling.
  */
 fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null, timeoutMs: Long = 0): Map<String, Any> {
@@ -2333,7 +2373,7 @@ fun serviceCreate(name: String, ports: String? = null, domains: String? = null, 
     if (bootstrap != null) payload["bootstrap"] = bootstrap
     if (networkMode != null) payload["network_mode"] = networkMode
     val result = apiRequest("/services", "POST", payload, pk, sk)
-    return result["id"]?.toString()
+    return firstId(result, "service_id", "id")
 }
 
 fun serviceDestroy(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -2381,7 +2421,7 @@ fun serviceLogs(serviceId: String, allLogs: Boolean = false, publicKey: String? 
 
 fun serviceExecute(serviceId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/services/${pathSeg(serviceId)}/execute", "POST", mapOf("command" to command), pk, sk)
+    return awaitServiceExecJob(apiRequest("/services/${pathSeg(serviceId)}/execute", "POST", mapOf("command" to command), pk, sk), pk, sk)
 }
 
 fun serviceEnvGet(serviceId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -2493,7 +2533,7 @@ fun imagePublish(sourceType: String, sourceId: String, name: String? = null, des
     if (name != null) payload["name"] = name
     if (description != null) payload["description"] = description
     val result = apiRequest("/images", "POST", payload, pk, sk)
-    return result["image_id"]?.toString()
+    return firstId(result, "job_id", "id", "image_id")
 }
 
 fun imageDelete(imageId: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
@@ -2555,7 +2595,7 @@ fun imageClone(imageId: String, name: String? = null, description: String? = nul
     if (name != null) payload["name"] = name
     if (description != null) payload["description"] = description
     val result = apiRequest("/images/${pathSeg(imageId)}/clone", "POST", payload, pk, sk)
-    return result["image_id"]?.toString()
+    return firstId(result, "id", "image_id")
 }
 
 // PaaS Logs functions: GET {PORTAL_BASE}/logs/{source}[/stream] (partner log access)

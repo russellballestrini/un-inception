@@ -1257,6 +1257,12 @@ function detectLanguage(filename) {
     return null;
   }
 
+  // Compound extensions first (case-insensitive): ".deno.ts" and
+  // ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.deno.ts')) return 'deno';
+  if (lower.endsWith('.dotnet.cs')) return 'dotnet';
+
   const ext = filename.split('.').pop().toLowerCase();
   // A dot in a directory name ("pkg.d/run") is not an extension
   if (ext.includes('/') || ext.includes('\\')) return null;
@@ -3759,7 +3765,7 @@ async function handleImage(opts) {
   if (opts.list || (opts.imageFilter && !otherImageAction)) {
     const images = await listImages(opts.imageFilter, pk, sk);
     formatTable(images, [
-      { key: 'image_id', label: 'ID' },
+      { key: 'image_id', label: 'ID', getter: (s) => s.id || s.image_id || 'N/A' },
       { key: 'name', label: 'NAME' },
       { key: 'visibility', label: 'VISIBILITY' },
       { key: 'source_type', label: 'SOURCE' },
@@ -3806,7 +3812,8 @@ async function handleImage(opts) {
     if (opts.name) pubOpts.name = opts.name;
     if (opts.description) pubOpts.description = opts.description;
     const result = await imagePublish(opts.sourceType, opts.publish, pubOpts);
-    const imageId = result.image_id || result.id;
+    // POST /images is async and returns job_id; fall back to id/image_id.
+    const imageId = result.job_id || result.id || result.image_id;
     console.log(`Image published: ${imageId}`);
     return;
   }
@@ -3844,7 +3851,7 @@ async function handleImage(opts) {
     if (opts.name) cloneOpts.name = opts.name;
     if (opts.description) cloneOpts.description = opts.description;
     const result = await cloneImage(opts.clone, cloneOpts);
-    const imageId = result.image_id || result.id;
+    const imageId = result.id || result.image_id;
     console.log(`Image cloned: ${imageId}`);
     return;
   }

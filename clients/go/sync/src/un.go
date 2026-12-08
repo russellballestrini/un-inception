@@ -991,6 +991,16 @@ func GetLanguages(creds *Credentials) ([]string, error) {
 //	DetectLanguage("main.go")    // -> "go"
 //	DetectLanguage("unknown")    // -> ""
 func DetectLanguage(filename string) string {
+	// Compound extensions first (case-insensitive): ".deno.ts" and
+	// ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+	lower := strings.ToLower(filename)
+	if strings.HasSuffix(lower, ".deno.ts") {
+		return "deno"
+	}
+	if strings.HasSuffix(lower, ".dotnet.cs") {
+		return "dotnet"
+	}
+
 	if !strings.Contains(filename, ".") {
 		return ""
 	}
@@ -4241,6 +4251,18 @@ func parseImageFlags(args []string, fs *imageFlags) {
 	}
 }
 
+// imageIDFrom returns the first non-empty string value among keys in an
+// image API response (our API uses image_id, id, or job_id depending on
+// endpoint).
+func imageIDFrom(data map[string]interface{}, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := data[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 	fs := &imageFlags{}
 	parseImageFlags(args, fs)
@@ -4258,6 +4280,16 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		images, err := ListImages(creds, fs.filter)
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
+		}
+		// Our API may key an image's ID as "image_id" or "id"; normalize
+		// so our ID column is never blank.
+		for _, img := range images {
+			if img == nil {
+				continue
+			}
+			if id := imageIDFrom(img, "image_id", "id"); id != "" {
+				img["image_id"] = id
+			}
 		}
 		formatList(images, []string{"image_id", "name", "visibility", "source_type", "created_at"})
 		return ExitSuccess
@@ -4320,13 +4352,8 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
-		imageID := ""
-		if id, ok := result["image_id"].(string); ok {
-			imageID = id
-		} else if id, ok := result["id"].(string); ok {
-			imageID = id
-		}
-		fmt.Printf("Image published: %s\n", imageID)
+		// POST /images is async and returns job_id; fall back to id/image_id.
+		fmt.Printf("Image published: %s\n", imageIDFrom(result, "job_id", "id", "image_id"))
 		return ExitSuccess
 	}
 
@@ -4385,13 +4412,7 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
-		imageID := ""
-		if id, ok := result["image_id"].(string); ok {
-			imageID = id
-		} else if id, ok := result["id"].(string); ok {
-			imageID = id
-		}
-		fmt.Printf("Image cloned: %s\n", imageID)
+		fmt.Printf("Image cloned: %s\n", imageIDFrom(result, "id", "image_id"))
 		return ExitSuccess
 	}
 

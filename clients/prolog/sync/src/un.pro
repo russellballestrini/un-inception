@@ -117,7 +117,21 @@ ext_lang('.forth', 'forth').
 ext_lang('.fth', 'forth').
 ext_lang('.ps1', 'powershell').
 
-% Detect language from filename
+% Compound suffixes, checked before our single extension
+compound_ext_lang('.deno.ts', 'deno').
+compound_ext_lang('.dotnet.cs', 'dotnet').
+
+% Detect language from filename. A compound suffix wins over our single
+% extension (x.deno.ts is deno, x.ts typescript) and needs a stem: a bare
+% ".deno.ts" is not deno.
+detect_language(Filename, Language) :-
+    file_base_name(Filename, Base),
+    downcase_atom(Base, BaseLower),
+    atom_length(BaseLower, BaseLen),
+    compound_ext_lang(Suffix, Language),
+    atom_length(Suffix, SuffixLen),
+    BaseLen > SuffixLen,
+    sub_atom(BaseLower, _, SuffixLen, 0, Suffix), !.
 detect_language(Filename, Language) :-
     file_name_extension(_, Ext, Filename),
     downcase_atom(Ext, ExtLower),
@@ -332,7 +346,19 @@ hmac_prelude(Prelude) :-
     '  command curl --connect-timeout 30 --max-time "${UN_CURL_TIMEOUT:-120}" -K - -D "$h" "${av[@]}" >"$b" < <(un_hcfg "${hv[@]}"); rc=$?; rm -f "${dv[@]}";',
     '  st=$(awk \'{sub(/\\r$/,"")} /^HTTP\\//{c=$2} END{print c}\' "$h"); f=$b; for a in "${av[@]}"; do [ "$p" = -o ] && f=$a; p=$a; done;',
     '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
-    '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }'
+    '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }',
+    'un_exec_resolve() { local r=$1 j st ts sig d=1 n=0',
+    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and (has("stdout") | not) then .job_id else empty end\' 2>/dev/null)',
+    '  if [ -z "$j" ]; then printf %s "$r"; return 0; fi',
+    '  case $j in *[!A-Za-z0-9_-]*) echo "Error: invalid job_id in service execute response" >&2; return 1 ;; esac',
+    '  [ ${#j} -le 256 ] || { echo "Error: invalid job_id in service execute response" >&2; return 1; }',
+    '  while [ $n -lt 120 ]; do sleep $d; n=$((n + 1)); d=$((d * 2)); [ $d -gt 5 ] && d=5',
+    '    ts=$(date +%s); sig=$(hmac "$UN_SK" "$ts:GET:/jobs/$j:")',
+    '    r=$(UNSB_TS="$ts" UNSB_SIG="$sig" curl -s -X GET "$UN_API/jobs/$j" --un-auth) || { echo "Error: GET /jobs/$j failed" >&2; return 1; }',
+    '    st=$(printf %s "$r" | jq -r \'.status // empty\' 2>/dev/null)',
+    '    case $st in completed|failed|timeout|cancelled) printf %s "$r"; return 0 ;; esac',
+    '  done',
+    '  echo "Error: job $j did not finish while polling" >&2; return 1; }'
     ], '\n', Prelude).
 
 % POSIX single-quote any atomic value as one shell word: wrap it in '...'
@@ -664,11 +690,11 @@ service_dump_bootstrap(ServiceId, DumpFile) :-
     (   DumpFile = ''
     ->  % No file specified, print to stdout
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
             [])
     ;   % File specified, save to file
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then if [ -L "$UN_DUMP_FILE" ]; then echo "Error: refusing to write through symlink: $UN_DUMP_FILE" >&2; exit 1; fi; t=$(umask 077; mktemp "$(dirname -- "$UN_DUMP_FILE")/.un-dump.XXXXXX") || exit 1; if chmod 700 -- "$t" && printf \'%s\\n\' "$STDOUT" > "$t" && mv -f -- "$t" "$UN_DUMP_FILE"; then echo "Bootstrap saved to $UN_DUMP_FILE"; else rm -f -- "$t"; exit 1; fi; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then if [ -L "$UN_DUMP_FILE" ]; then echo "Error: refusing to write through symlink: $UN_DUMP_FILE" >&2; exit 1; fi; t=$(umask 077; mktemp "$(dirname -- "$UN_DUMP_FILE")/.un-dump.XXXXXX") || exit 1; if chmod 700 -- "$t" && printf \'%s\\n\' "$STDOUT" > "$t" && mv -f -- "$t" "$UN_DUMP_FILE"; then echo "Bootstrap saved to $UN_DUMP_FILE"; else rm -f -- "$t"; exit 1; fi; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
             [])
     ),
     signed_shell(SecretKey, Cmd, 0).
@@ -1260,7 +1286,7 @@ service_create_with_vault(Name, Ports, Bootstrap, BootstrapFile, ServiceType, In
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w ~w TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); if [ -n "$SVC_ID" ]; then echo -e "\\x1b[32m$SVC_ID created\\x1b[0m"; ENV_CONTENT=""; ENV_LINES="$UN_ENVS"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="$UN_ENV_FILE"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -n "$ENV_CONTENT" ]; then TS2=$(date +%s); SIG2=$(hmac "$UN_SK" "$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"); UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -X PUT "$UN_API/services/$SVC_ID/env" --un-auth -H "Content-Type: text/plain" --un-body "$ENV_CONTENT" >/dev/null && echo -e "\\x1b[32mVault configured\\x1b[0m"; fi; else echo "$RESP" | jq .; fi',
+        'echo -e "\\x1b[33mCreating service...\\x1b[0m"; INPUT_FILES=""; ~w ~w TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); SVC_ID=$(echo "$RESP" | jq -r ".service_id // .id // empty"); case $SVC_ID in *[!A-Za-z0-9._-]*|*..*) echo "Error: invalid service id in response" >&2; exit 1 ;; esac; if [ -n "$SVC_ID" ]; then echo -e "\\x1b[32m$SVC_ID created\\x1b[0m"; ENV_CONTENT=""; ENV_LINES="$UN_ENVS"; if [ -n "$ENV_LINES" ]; then ENV_CONTENT="$ENV_LINES"; fi; ENV_FILE="$UN_ENV_FILE"; if [ -n "$ENV_FILE" ] && [ -f "$ENV_FILE" ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in "#"*|"") continue ;; esac; if [ -n "$ENV_CONTENT" ]; then ENV_CONTENT="$ENV_CONTENT\\n"; fi; ENV_CONTENT="$ENV_CONTENT$line"; done < "$ENV_FILE"; fi; if [ -n "$ENV_CONTENT" ]; then TS2=$(date +%s); SIG2=$(hmac "$UN_SK" "$TS2:PUT:/services/$SVC_ID/env:$ENV_CONTENT"); UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -X PUT "$UN_API/services/$SVC_ID/env" --un-auth -H "Content-Type: text/plain" --un-body "$ENV_CONTENT" >/dev/null && echo -e "\\x1b[32mVault configured\\x1b[0m"; fi; else echo "$RESP" | jq .; fi',
         [FileArgs, BodyCmd]),
     signed_shell(SecretKey, Cmd, 0).
 

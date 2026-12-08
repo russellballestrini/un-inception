@@ -592,6 +592,9 @@ pub struct LxdImage {
     /// Alternate ID field some responses use (e.g. publish returns `id`)
     #[serde(default, deserialize_with = "null_default")]
     pub id: String,
+    /// Async job ID returned by `POST /images` (publish)
+    #[serde(default, deserialize_with = "null_default")]
+    pub job_id: String,
     /// Image name
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
@@ -628,13 +631,22 @@ pub struct LxdImage {
 }
 
 impl LxdImage {
-    /// Image ID from whichever field our API populated (`image_id` or `id`).
-    pub fn id(&self) -> &str {
-        if self.image_id.is_empty() {
+    /// Image ID from whichever field our API populated
+    /// (`image_id`, then `id`, then publish's `job_id`).
+    pub fn effective_id(&self) -> &str {
+        if !self.image_id.is_empty() {
+            &self.image_id
+        } else if !self.id.is_empty() {
             &self.id
         } else {
-            &self.image_id
+            &self.job_id
         }
+    }
+
+    /// Image ID from whichever field our API populated.
+    /// Kept for compatibility; equivalent to [`LxdImage::effective_id`].
+    pub fn id(&self) -> &str {
+        self.effective_id()
     }
 }
 
@@ -851,6 +863,15 @@ fn get_language_map() -> HashMap<&'static str, &'static str> {
 /// assert_eq!(detect_language("unknown"), None);
 /// ```
 pub fn detect_language(filename: &str) -> Option<&'static str> {
+    // Compound extensions first (case-insensitive): `.deno.ts` and
+    // `.dotnet.cs` select a runtime that plain `.ts`/`.cs` would not.
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".deno.ts") {
+        return Some("deno");
+    }
+    if lower.ends_with(".dotnet.cs") {
+        return Some("dotnet");
+    }
     let ext = filename.rsplit('.').next()?;
     if ext == filename || ext.contains('/') {
         return None; // No extension (a dot in a directory name is not one)
@@ -5135,13 +5156,13 @@ fn format_image_list(images: &[LxdImage]) {
     for img in images {
         println!(
             "{:<40} {:<20} {:<10} {}",
-            img.id(), img.name, img.visibility, img.created_at
+            img.effective_id(), img.name, img.visibility, img.created_at
         );
     }
 }
 
 fn print_image_info(img: &LxdImage) {
-    println!("Image ID: {}", img.id());
+    println!("Image ID: {}", img.effective_id());
     println!("Name: {}", img.name);
     println!("Description: {}", img.description);
     println!("Source Type: {}", img.source_type);
@@ -5242,7 +5263,7 @@ async fn cmd_image(opts: &CliOptions) -> i32 {
         .await
         {
             Ok(img) => {
-                println!("Image published: {}", img.id());
+                println!("Image published: {}", img.effective_id());
                 EXIT_SUCCESS
             }
             Err(e) => image_cli_error(e),
@@ -5406,7 +5427,7 @@ async fn cmd_image(opts: &CliOptions) -> i32 {
         .await
         {
             Ok(img) => {
-                println!("Image cloned: {}", img.id());
+                println!("Image cloned: {}", img.effective_id());
                 EXIT_SUCCESS
             }
             Err(e) => image_cli_error(e),
@@ -5853,6 +5874,11 @@ mod tests {
         assert_eq!(detect_language("a.awk"), Some("awk"));
         assert_eq!(detect_language("a.ps1"), Some("powershell"));
         assert_eq!(detect_language("pkg.d/run"), None);
+        // Compound extensions win over plain .ts/.cs, case-insensitively
+        assert_eq!(detect_language("app.deno.ts"), Some("deno"));
+        assert_eq!(detect_language("APP.Deno.TS"), Some("deno"));
+        assert_eq!(detect_language("prog.dotnet.cs"), Some("dotnet"));
+        assert_eq!(detect_language("Prog.DOTNET.cs"), Some("dotnet"));
     }
 
     #[test]

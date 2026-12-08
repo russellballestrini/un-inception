@@ -346,6 +346,44 @@ interface ApiKeys {
   secretKey: string;
 }
 
+const JOB_TERMINAL_STATUSES = new Set(['completed', 'failed', 'timeout', 'cancelled']);
+
+/**
+ * Poll GET /jobs/:job_id until our job reaches a terminal status, then return
+ * its final payload. Exits non-zero on an invalid job_id, a non-completed
+ * terminal status, or when our job does not finish within ~10 minutes.
+ */
+async function waitServiceExecuteJob(jobId: unknown, keys: ApiKeys): Promise<any> {
+  if (typeof jobId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
+    console.error(`${RED}Error: Invalid job_id in service execute response: ${JSON.stringify(jobId)}${RESET}`);
+    process.exit(1);
+  }
+  const path = `/jobs/${validatePathSegment(jobId as string, 'job_id')}`;
+  const delays = [300, 450, 700, 900, 650, 1600, 2000];
+  const deadline = Date.now() + 600000;
+  for (let attempt = 0; ; attempt++) {
+    await new Promise<void>((r) => setTimeout(r, delays[Math.min(attempt, delays.length - 1)]));
+    const job = await apiRequest(path, "GET", null, keys);
+    const status = job && typeof job === 'object' ? String(job.status || '') : '';
+    if (JOB_TERMINAL_STATUSES.has(status)) {
+      if (status !== 'completed') {
+        const detail = job.error || job.stderr || '';
+        console.error(`${RED}Error: Job ${jobId} ${status}${detail ? `: ${detail}` : ''}${RESET}`);
+        process.exit(1);
+      }
+      // Some job payloads nest our execution output under "result"
+      if (job.stdout === undefined && job.result && typeof job.result === 'object') {
+        return { ...job, ...job.result };
+      }
+      return job;
+    }
+    if (Date.now() > deadline) {
+      console.error(`${RED}Error: Job ${jobId} did not finish within 600 seconds (last status: ${status || 'unknown'})${RESET}`);
+      process.exit(1);
+    }
+  }
+}
+
 /**
  * Validate a resource ID before interpolating it into an API path. Rejects
  * empty, ".", "..", path/query/fragment separators, whitespace and control
@@ -458,6 +496,11 @@ function getApiKeys(argsPublicKey: string | null, argsSecretKey: string | null, 
 }
 
 function detectLanguage(filename: string): string {
+  // Compound extensions first (case-insensitive): ".deno.ts" and
+  // ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.deno.ts')) return 'deno';
+  if (lower.endsWith('.dotnet.cs')) return 'dotnet';
   const ext = path.extname(filename).toLowerCase();
   const lang = EXT_MAP[ext];
   if (!lang) {
@@ -1247,7 +1290,12 @@ async function cmdService(args: Args): Promise<void> {
   if (args.dumpBootstrap) {
     console.error(`Fetching bootstrap script from ${args.dumpBootstrap}...`);
     const payload = { command: "cat /tmp/bootstrap.sh" };
-    const result = await apiRequest(`/services/${validatePathSegment(args.dumpBootstrap)}/execute`, "POST", payload, keys);
+    let result = await apiRequest(`/services/${validatePathSegment(args.dumpBootstrap)}/execute`, "POST", payload, keys);
+    // Service execute may run asynchronously: a job_id without stdout means
+    // we must poll GET /jobs/:job_id until our job reaches a terminal state.
+    if (result && typeof result === 'object' && result.stdout === undefined && result.job_id !== undefined) {
+      result = await waitServiceExecuteJob(result.job_id, keys);
+    }
 
     if (result.stdout) {
       const bootstrap = result.stdout;

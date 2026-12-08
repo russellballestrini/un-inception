@@ -1187,6 +1187,14 @@ def detect_language(filename: str) -> Optional[str]:
     if not filename or "." not in filename:
         return None
 
+    # Compound extensions first (case-insensitive): ".deno.ts" and
+    # ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+    lower = filename.lower()
+    if lower.endswith(".deno.ts"):
+        return "deno"
+    if lower.endswith(".dotnet.cs"):
+        return "dotnet"
+
     ext = filename.rsplit(".", 1)[-1].lower()
     if "/" in ext:  # a dot in a directory name ("pkg.d/run") is not an extension
         return None

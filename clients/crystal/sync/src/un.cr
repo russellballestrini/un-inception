@@ -80,6 +80,10 @@ MAX_ENV_CONTENT_SIZE = 65536
 LANGUAGES_CACHE_TTL = 3600  # 1 hour in seconds
 
 def detect_language(filename : String) : String
+  # Compound extensions win over their single-extension suffix (.ts / .cs)
+  lower = filename.downcase
+  return "deno" if lower.ends_with?(".deno.ts")
+  return "dotnet" if lower.ends_with?(".dotnet.cs")
   ext = File.extname(filename)
   EXT_MAP.fetch(ext, "unknown")
 end
@@ -536,6 +540,41 @@ def api_request(endpoint : String, public_key : String, secret_key : String?, me
   end
 end
 
+# First non-empty string value among keys in a JSON object response, or nil.
+def first_id(result : JSON::Any, *keys : String) : String?
+  h = result.as_h?
+  return nil unless h
+  keys.each do |k|
+    if v = h[k]?.try(&.as_s?)
+      return v unless v.empty?
+    end
+  end
+  nil
+end
+
+JOB_TERMINAL_STATUSES = ["completed", "failed", "timeout", "cancelled"]
+
+# POST /services/:id/execute may answer 202 with only a job_id; poll
+# GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+def await_service_exec_job(result : JSON::Any, public_key : String, secret_key : String?) : JSON::Any
+  h = result.as_h?
+  return result unless h
+  return result if h.has_key?("stdout")
+  job_id = first_id(result, "job_id")
+  return result unless job_id
+  path = "/jobs/#{path_id(job_id, "job ID")}"
+  delays = [0.3, 0.45, 0.7, 0.9, 0.65, 1.6, 2.0]
+  polls = 0
+  loop do
+    delay = delays[Math.min(polls, delays.size - 1)]
+    sleep delay.seconds
+    polls += 1
+    job = api_request(path, public_key, secret_key)
+    status = first_id(job, "status")
+    return job if status && JOB_TERMINAL_STATUSES.includes?(status)
+  end
+end
+
 def api_request_text(endpoint : String, public_key : String, secret_key : String?, body : String) : Bool
   url = URI.parse(API_BASE + endpoint)
   headers = HTTP::Headers{
@@ -862,7 +901,7 @@ def cmd_session(args)
 
   puts "#{YELLOW}Creating session...#{RESET}"
   result = api_request("/sessions", public_key, secret_key, method: "POST", data: payload)
-  puts "#{GREEN}Session created: #{result["id"]?.try(&.as_s?) || "N/A"}#{RESET}"
+  puts "#{GREEN}Session created: #{first_id(result, "session_id", "id") || "N/A"}#{RESET}"
   puts "#{YELLOW}(Interactive sessions require WebSocket - use un2 for full support)#{RESET}"
 end
 
@@ -1914,6 +1953,7 @@ def cmd_service(args)
     command = args[:command]?.as?(String) || ""
     payload = JSON.parse({command: command}.to_json)
     result = api_request("/services/#{path_id(execute_id)}/execute", public_key, secret_key, method: "POST", data: payload)
+    result = await_service_exec_job(result, public_key, secret_key)
     if stdout = result["stdout"]?.try(&.as_s?)
       print BLUE, stdout, RESET
     end
@@ -1927,6 +1967,7 @@ def cmd_service(args)
     STDERR.puts "Fetching bootstrap script from #{dump_id}..."
     payload = JSON.parse({command: "cat /tmp/bootstrap.sh"}.to_json)
     result = api_request("/services/#{path_id(dump_id)}/execute", public_key, secret_key, method: "POST", data: payload)
+    result = await_service_exec_job(result, public_key, secret_key)
 
     if bootstrap = result["stdout"]?.try(&.as_s?)
       if file_path = args[:dump_file]?.as?(String)
@@ -2073,7 +2114,7 @@ def cmd_service(args)
 
     # Create service
     result = api_request("/services", public_key, secret_key, method: "POST", data: payload)
-    puts "#{GREEN}Service created: #{result["id"]?.try(&.as_s?) || "N/A"}#{RESET}"
+    puts "#{GREEN}Service created: #{first_id(result, "service_id", "id") || "N/A"}#{RESET}"
     puts "Name: #{result["name"]?.try(&.as_s?) || "N/A"}"
     if url = result["url"]?.try(&.as_s?)
       puts "URL: #{url}"
@@ -2083,7 +2124,7 @@ def cmd_service(args)
     svc_envs = args[:svc_envs]?.as?(Array(String)) || [] of String
     svc_env_file = args[:svc_env_file]?.as?(String)
     if !svc_envs.empty? || (svc_env_file && !svc_env_file.empty?)
-      if service_id = result["id"]?.try(&.as_s?)
+      if service_id = first_id(result, "service_id", "id")
         env_content = build_env_content(svc_envs, svc_env_file)
         if api_request_text("/services/#{path_id(service_id)}/env", public_key, secret_key, env_content)
           puts "#{GREEN}Vault configured for service #{service_id}#{RESET}"

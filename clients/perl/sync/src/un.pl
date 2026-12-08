@@ -42,6 +42,7 @@ package Un;
 # Imports above land in main; Un needs its own.
 use JSON::PP;
 use Digest::SHA qw(hmac_sha256_hex);
+use Encode qw(encode_utf8);
 use File::Basename;
 use File::Path qw(make_path);
 use Fcntl ();
@@ -105,6 +106,14 @@ sub set_error {
 sub detect_language {
     my ($filename) = @_;
     return undef unless $filename;
+    # Compound suffixes are checked before the single extension, and need
+    # a stem before them ("x.deno.ts", not ".deno.ts" alone).
+    my $base = lc(basename($filename));
+    for my $c (['.deno.ts', 'deno'], ['.dotnet.cs', 'dotnet']) {
+        my ($suffix, $lang) = @$c;
+        return $lang
+            if length($base) > length($suffix) && substr($base, -length($suffix)) eq $suffix;
+    }
     my ($name, $dir, $ext) = fileparse($filename, qr/\.[^.]*/);
     return $EXT_MAP{lc($ext)};
 }
@@ -112,6 +121,10 @@ sub detect_language {
 sub hmac_sign {
     my ($secret, $message) = @_;
     return undef unless defined $secret && defined $message;
+    # Digest::SHA wants bytes: a wide (UTF-8 flagged) string would die with
+    # "Wide character in subroutine entry".
+    $secret = encode_utf8($secret) if utf8::is_utf8($secret);
+    $message = encode_utf8($message) if utf8::is_utf8($message);
     return hmac_sha256_hex($message, $secret);
 }
 
@@ -296,6 +309,8 @@ sub api_request {
     if ($body) {
         $body_str = ref($body) ? encode_json($body) : $body;
     }
+    # Sign and send the same UTF-8 bytes
+    $body_str = encode_utf8($body_str) if utf8::is_utf8($body_str);
 
     my $ua = LWP::UserAgent->new(timeout => 300, max_redirect => 0);
     my $url = "$API_BASE$endpoint";
@@ -348,6 +363,8 @@ sub api_request_with_sudo {
     if ($body) {
         $body_str = ref($body) ? encode_json($body) : $body;
     }
+    # Sign and send the same UTF-8 bytes
+    $body_str = encode_utf8($body_str) if utf8::is_utf8($body_str);
 
     my $ua = LWP::UserAgent->new(timeout => 300, max_redirect => 0);
     my $url = "$API_BASE$endpoint";

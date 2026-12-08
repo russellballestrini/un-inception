@@ -89,7 +89,17 @@ let langMap = {
   ".ps1": "powershell"
 }.toTable
 
+# Compound suffixes, checked before the single extension (mirrors C
+# detect_language_from_extension): "x.deno.ts" -> deno, "x.ts" -> typescript.
+const compoundLangSuffixes = [(".deno.ts", "deno"), (".dotnet.cs", "dotnet")]
+
 proc detectLanguage(filename: string): string =
+  let base = extractFilename(filename)
+  let lowerBase = base.toLowerAscii()
+  for (suffix, lang) in compoundLangSuffixes:
+    # Require a stem before the suffix: "x.deno.ts", not ".deno.ts" alone
+    if base.len > suffix.len and lowerBase.endsWith(suffix):
+      return lang
   let ext = splitFile(filename).ext
   result = langMap.getOrDefault(ext, "")
 
@@ -769,6 +779,139 @@ proc cmdServiceEnv(action, target: string, envs: seq[string], envFile, publicKey
     stderr.writeLine("Usage: un.nim service env <status|set|export|delete> <service_id>")
     quit(1)
 
+proc artifactNameError(name: string): string =
+  ## Strict basename rules for server-supplied artifact filenames; returns
+  ## "" when safe, otherwise our reason for refusing it.
+  if name.len == 0: return "empty filename"
+  if name.len > 255: return "filename longer than 255 bytes"
+  if name == "." or name.contains(".."): return "filename contains '..' or is a dot entry"
+  if name.contains('/') or name.contains('\\'): return "filename contains a path separator"
+  if name[0] == '-': return "filename starts with '-'"
+  for c in name:
+    if ord(c) < 0x20 or ord(c) == 0x7f: return "filename contains control bytes"
+  return ""
+
+proc saveArtifacts(res: JsonNode, outDir: string): int =
+  ## Decode result["artifacts"] (filename + base64 content) into outDir
+  ## (cwd when empty). Unsafe names, symlinked or non-regular destinations
+  ## and undecodable content are warned about and skipped. Files are written
+  ## atomically with mode 0700. Returns our count of saved files.
+  result = 0
+  if res.isNil or res.kind != JObject or not res.hasKey("artifacts"): return
+  let arts = res["artifacts"]
+  if arts.kind != JArray or arts.len == 0: return
+  let dir = if outDir == "": "." else: outDir
+  for art in arts:
+    if art.kind != JObject:
+      stderr.writeLine(YELLOW & "Warning: skipping malformed artifact entry" & RESET)
+      continue
+    var name = ""
+    if art.hasKey("filename") and art["filename"].kind == JString:
+      name = art["filename"].getStr()
+    elif art.hasKey("name") and art["name"].kind == JString:
+      name = art["name"].getStr()
+    let why = artifactNameError(name)
+    if why != "":
+      stderr.writeLine(YELLOW & "Warning: skipping unsafe artifact filename " & escapeJson(name) & ": " & why & RESET)
+      continue
+    var b64 = ""
+    var hasContent = false
+    for key in ["content_base64", "content"]:
+      if art.hasKey(key) and art[key].kind == JString:
+        b64 = art[key].getStr()
+        hasContent = true
+        break
+    if not hasContent:
+      stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": no content" & RESET)
+      continue
+    var data = ""
+    try:
+      data = base64.decode(b64)
+    except CatchableError:
+      stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": invalid base64" & RESET)
+      continue
+    let dest = dir / name
+    var st: posix.Stat
+    if posix.lstat(dest.cstring, st) == 0:
+      if posix.S_ISLNK(st.st_mode):
+        stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": destination is a symlink" & RESET)
+        continue
+      if not posix.S_ISREG(st.st_mode):
+        stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": destination is not a regular file" & RESET)
+        continue
+    if not writePrivateFile(dest, data, 0o700):
+      stderr.writeLine(YELLOW & "Warning: failed saving artifact " & name & RESET)
+      continue
+    stderr.writeLine("Saved artifact: " & dest)
+    inc result
+
+proc isSafeJobId(id: string): bool =
+  id.len > 0 and id.len <= 128 and
+    id.allCharsInSet({'A'..'Z', 'a'..'z', '0'..'9', '_', '-'})
+
+const JOB_TERMINAL_STATUSES = ["completed", "failed", "timeout", "cancelled"]
+const JOB_POLL_MAX_SECONDS = 900.0
+
+proc resolveServiceExec(response, publicKey, secretKey: string): JsonNode =
+  ## POST /services/:id/execute answers a synchronous run with stdout, but
+  ## an async run (HTTP 202) with only {job_id}. In that case poll
+  ## GET /jobs/:job_id until a terminal status and return our job result.
+  ## Exits non-zero on an unparseable reply, an unsafe job id, a non-retryable
+  ## HTTP error or when polling exceeds JOB_POLL_MAX_SECONDS.
+  var j: JsonNode = nil
+  try: j = parseJson(response)
+  except CatchableError: j = nil
+  if j.isNil or j.kind != JObject:
+    stderr.writeLine(RED & "Error: unexpected service execute response" & RESET)
+    if response.strip() != "": stderr.writeLine(response.strip())
+    quit(1)
+  if j.hasKey("stdout"):
+    return j
+  if not j.hasKey("job_id"):
+    if j.hasKey("error"):
+      stderr.writeLine(RED & "Error: service execute failed" & RESET)
+      stderr.writeLine(response.strip())
+      quit(1)
+    return j
+  let jobId = if j["job_id"].kind == JString: j["job_id"].getStr() else: ""
+  if not isSafeJobId(jobId):
+    stderr.writeLine(RED & "Error: invalid job_id in service execute response (expected 1-128 chars of A-Z a-z 0-9 _ -)" & RESET)
+    quit(1)
+  let path = "/jobs/" & jobId
+  let deadline = epochTime() + JOB_POLL_MAX_SECONDS
+  var delayMs = 500
+  while true:
+    let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
+    let cmd = fmt"""curl -s -X GET {apiUrl(path)} {authHeaders}"""
+    let r = curlCapture(cmd)
+    quitOnPaymentRate(r)
+    if r.isOk:
+      var job: JsonNode = nil
+      try: job = parseJson(r.body)
+      except CatchableError: job = nil
+      if not job.isNil and job.kind == JObject and job.hasKey("status") and
+          job["status"].kind == JString and job["status"].getStr() in JOB_TERMINAL_STATUSES:
+        # Some servers nest our run output under "result"
+        if not job.hasKey("stdout") and job.hasKey("result") and job["result"].kind == JObject:
+          for k, v in job["result"].pairs:
+            if not job.hasKey(k): job[k] = v
+        return job
+    elif r.status >= 400 and r.status < 500:
+      # Not transient (402/403-credit/429 already exited above)
+      stderr.writeLine(RED & "Error: polling job " & jobId & " failed" & RESET)
+      reportHttpFailure(r)
+      quit(1)
+    if epochTime() >= deadline:
+      stderr.writeLine(RED & "Error: job " & jobId & " did not finish within " & $int(JOB_POLL_MAX_SECONDS) & "s; giving up" & RESET)
+      quit(1)
+    sleep(delayMs)
+    delayMs = min(delayMs * 2, 5000)
+
+proc jobOutStr(j: JsonNode, key: string): string =
+  if not j.isNil and j.kind == JObject and j.hasKey(key) and j[key].kind == JString:
+    j[key].getStr()
+  else: ""
+
 proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network: string, vcpu: int, publicKey: string, secretKey: string) =
   let lang = detectLanguage(sourceFile)
   if lang == "":
@@ -780,11 +923,13 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
 
   if envs.len > 0:
     json.add(""","env":{""")
-    for i, e in envs:
+    var firstEnv = true
+    for e in envs:
       let parts = e.split('=', 1)
       if parts.len == 2:
-        if i > 0: json.add(",")
-        json.add(fmt""""{parts[0]}":"{escapeJson(parts[1])}"""")
+        if not firstEnv: json.add(",")
+        firstEnv = false
+        json.add(fmt""""{escapeJson(parts[0])}":"{escapeJson(parts[1])}"""")
     json.add("}")
 
   if artifacts: json.add(""","return_artifact":true""")
@@ -795,7 +940,16 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
 
   let authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey)
   let cmd = fmt"""curl -s -X POST {apiUrl("/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
-  echo execCurlBody(cmd, json)
+  let response = execCurlBody(cmd, json)
+  echo response
+  if artifacts:
+    var parsed: JsonNode = nil
+    try: parsed = parseJson(response)
+    except CatchableError: parsed = nil
+    if parsed.isNil:
+      stderr.writeLine(YELLOW & "Warning: cannot parse response; no artifacts saved" & RESET)
+    else:
+      discard saveArtifacts(parsed, "")
 
 proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network: string, vcpu: int, tmux, screen: bool, inputFiles: seq[string], publicKey: string, secretKey: string) =
   if list:
@@ -1046,34 +1200,17 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     let path = fmt"/services/{pathId(execute)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(execute) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
-    let result = execCurlBody(cmd, json)
-
-    # Simple parsing for stdout/stderr
-    let stdoutStart = result.find("\"stdout\":\"")
-    if stdoutStart >= 0:
-      let start = stdoutStart + 10
-      var endPos = start
-      while endPos < result.len:
-        if result[endPos] == '"' and (endPos == 0 or result[endPos-1] != '\\'):
-          break
-        inc endPos
-      if endPos > start:
-        var output = result[start..<endPos]
-        output = output.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-        stdout.write(output)
-
-    let stderrStart = result.find("\"stderr\":\"")
-    if stderrStart >= 0:
-      let start = stderrStart + 10
-      var endPos = start
-      while endPos < result.len:
-        if result[endPos] == '"' and (endPos == 0 or result[endPos-1] != '\\'):
-          break
-        inc endPos
-      if endPos > start:
-        var errout = result[start..<endPos]
-        errout = errout.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-        stderr.write(errout)
+    let response = execCurlBody(cmd, json)
+    let res = resolveServiceExec(response, publicKey, secretKey)
+    stdout.write(jobOutStr(res, "stdout"))
+    stderr.write(jobOutStr(res, "stderr"))
+    let exitCode = if res.hasKey("exit_code"): jsonInt(res["exit_code"]) else: 0
+    if exitCode != 0:
+      quit(exitCode)
+    if res.hasKey("status") and res["status"].kind == JString and
+        res["status"].getStr() in ["failed", "timeout", "cancelled"]:
+      stderr.writeLine(RED & "Error: job " & res["status"].getStr() & RESET)
+      quit(1)
     return
 
   if dumpBootstrap != "":
@@ -1082,20 +1219,12 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     let path = fmt"/services/{pathId(dumpBootstrap)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(dumpBootstrap) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
-    let result = execCurlBody(cmd, json)
+    let response = execCurlBody(cmd, json)
+    let res = resolveServiceExec(response, publicKey, secretKey)
 
-    let stdoutStart = result.find("\"stdout\":\"")
-    if stdoutStart >= 0:
-      let start = stdoutStart + 10
-      var endPos = start
-      while endPos < result.len:
-        if result[endPos] == '"' and (endPos == 0 or result[endPos-1] != '\\'):
-          break
-        inc endPos
-      if endPos > start:
-        var bootstrapScript = result[start..<endPos]
-        bootstrapScript = bootstrapScript.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-
+    if res.hasKey("stdout") and res["stdout"].kind == JString:
+      let bootstrapScript = res["stdout"].getStr()
+      if bootstrapScript.len > 0:
         if dumpFile != "":
           # Atomic, symlink-refusing, owner-only (0700: script stays executable).
           if symlinkExists(dumpFile) or not writePrivateFile(dumpFile, bootstrapScript, 0o700):
@@ -1140,7 +1269,8 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
 
     # Auto-set vault if -e or --env-file provided
     if svcEnvs.len > 0 or svcEnvFile != "":
-      let serviceId = extractJsonField(response, "service_id")
+      var serviceId = extractJsonField(response, "service_id")
+      if serviceId == "": serviceId = extractJsonField(response, "id")
       if serviceId != "":
         let envContent = buildEnvContent(svcEnvs, svcEnvFile)
         if serviceEnvSet(serviceId, envContent, publicKey, secretKey):

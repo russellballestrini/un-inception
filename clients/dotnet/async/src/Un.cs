@@ -268,7 +268,7 @@ async Task CmdSessionAsync(Args args)
 
     Console.WriteLine($"{YELLOW}Creating session...{RESET}");
     var createResult = await ApiRequestAsync("/sessions", HttpMethod.Post, payload, publicKey, secretKey);
-    var sessionId = createResult.TryGetValue("id", out var id) && id is JsonElement idEl ? idEl.GetString() : "unknown";
+    var sessionId = FirstString(createResult, "session_id", "id") ?? "unknown";
     Console.WriteLine($"{GREEN}Session created: {sessionId}{RESET}");
     Console.WriteLine($"{YELLOW}(Interactive sessions require WebSocket - use un2 for full support){RESET}");
 }
@@ -418,6 +418,52 @@ static string ValidatePathSegment(string? id)
             throw new ArgumentException($"Invalid resource ID: '{id}'");
     }
     return id;
+}
+
+// .deno.ts -> deno, .dotnet.cs -> dotnet (case-insensitive), else null.
+static string? CompoundLanguage(string? filename)
+{
+    if (filename == null) return null;
+    var lower = filename.ToLowerInvariant();
+    if (lower.EndsWith(".deno.ts")) return "deno";
+    if (lower.EndsWith(".dotnet.cs")) return "dotnet";
+    return null;
+}
+
+// First non-empty string value among keys, or null when none is present.
+static string? FirstString(Dictionary<string, object>? result, params string[] keys)
+{
+    if (result == null) return null;
+    foreach (var k in keys)
+    {
+        if (result.TryGetValue(k, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.String)
+        {
+            var str = el.GetString();
+            if (!string.IsNullOrEmpty(str)) return str;
+        }
+    }
+    return null;
+}
+
+// POST /services/:id/execute may answer 202 with only a job_id; poll
+// GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+async Task<Dictionary<string, object>> AwaitServiceExecJobAsync(Dictionary<string, object> result, string publicKey, string secretKey)
+{
+    if (result.ContainsKey("stdout")) return result;
+    var jobId = FirstString(result, "job_id");
+    if (jobId == null) return result;
+    var jobPath = $"/jobs/{ValidatePathSegment(jobId)}";
+    int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+    int pollCount = 0;
+    while (true)
+    {
+        await Task.Delay(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
+        pollCount++;
+        var job = await ApiRequestAsync(jobPath, HttpMethod.Get, null, publicKey, secretKey);
+        var status = FirstString(job, "status");
+        if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+            return job;
+    }
 }
 
 // A server-returned artifact filename, or null when it is unsafe to join onto
@@ -801,6 +847,7 @@ async Task CmdServiceAsync(Args args)
     {
         var payload = new Dictionary<string, object> { ["command"] = args.ServiceCommand ?? "" };
         var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceExecute)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        result = await AwaitServiceExecJobAsync(result, publicKey, secretKey);
         if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl) Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
         if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl) Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
         return;
@@ -811,6 +858,7 @@ async Task CmdServiceAsync(Args args)
         Console.Error.WriteLine($"Fetching bootstrap script from {args.ServiceDumpBootstrap}...");
         var payload = new Dictionary<string, object> { ["command"] = "cat /tmp/bootstrap.sh" };
         var result = await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceDumpBootstrap)}/execute", HttpMethod.Post, payload, publicKey, secretKey);
+        result = await AwaitServiceExecJobAsync(result, publicKey, secretKey);
         var bootstrap = result.TryGetValue("stdout", out var bs) && bs is JsonElement bsEl ? bsEl.GetString() : null;
         if (!string.IsNullOrEmpty(bootstrap))
         {
@@ -852,10 +900,12 @@ async Task CmdServiceAsync(Args args)
         if (args.ServiceCreateUnfreezeOnDemand) payload["unfreeze_on_demand"] = true;
 
         var result = await ApiRequestAsync("/services", HttpMethod.Post, payload, publicKey, secretKey);
-        var serviceId = result.TryGetValue("id", out var id) && id is JsonElement idEl ? idEl.GetString() : null;
+        var serviceId = FirstString(result, "service_id", "id");
         Console.WriteLine($"{GREEN}Service created: {serviceId}{RESET}");
-        if (result.TryGetValue("name", out var name) && name is JsonElement nameEl) Console.WriteLine($"Name: {nameEl.GetString()}");
-        if (result.TryGetValue("url", out var url) && url is JsonElement urlEl) Console.WriteLine($"URL: {urlEl.GetString()}");
+        var svcName = FirstString(result, "name");
+        if (svcName != null) Console.WriteLine($"Name: {svcName}");
+        var svcUrl = FirstString(result, "url");
+        if (svcUrl != null) Console.WriteLine($"URL: {svcUrl}");
 
         if (!string.IsNullOrEmpty(serviceId) && (args.Env.Count > 0 || !string.IsNullOrEmpty(args.EnvFile)))
         {
@@ -1043,7 +1093,7 @@ async Task CmdImageAsync(Args args)
         if (!string.IsNullOrEmpty(args.ImageDescription)) payload["description"] = args.ImageDescription;
 
         var result = await ApiRequestAsync("/images", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = FirstString(result, "job_id", "id", "image_id") ?? "unknown";
         Console.WriteLine($"{GREEN}Image published: {id}{RESET}");
         return;
     }
@@ -1102,7 +1152,7 @@ async Task CmdImageAsync(Args args)
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = await ApiRequestAsync($"/images/{ValidatePathSegment(args.ImageSpawn)}/spawn", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = FirstString(result, "service_id", "id") ?? "unknown";
         Console.WriteLine($"{GREEN}Service spawned: {id}{RESET}");
         if (result.TryGetValue("url", out var url) && url is JsonElement urlEl) Console.WriteLine($"URL: {urlEl.GetString()}");
         return;
@@ -1379,6 +1429,9 @@ async Task<bool> ServiceEnvSetAsync(string serviceId, string envContent, string 
 
 string DetectLanguage(string filename)
 {
+    // Compound extensions win over their single-extension suffix (.ts / .cs)
+    var compound = CompoundLanguage(filename);
+    if (compound != null) return compound;
     var ext = Path.GetExtension(filename);
     if (string.IsNullOrEmpty(ext) || !extMap.TryGetValue(ext, out var language))
         throw new Exception($"Unsupported file extension: {ext}");
