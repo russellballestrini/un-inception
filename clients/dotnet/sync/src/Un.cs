@@ -853,6 +853,8 @@ void CmdService(Args args)
         var payload = new Dictionary<string, object> { ["name"] = args.ServiceName };
         if (args.ServicePorts != null)
             payload["ports"] = args.ServicePorts.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (args.ServiceDomains != null)
+            payload["custom_domains"] = args.ServiceDomains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
         if (args.ServiceType != null) payload["service_type"] = args.ServiceType;
         if (args.ServiceBootstrap != null) payload["bootstrap"] = args.ServiceBootstrap;
         else if (args.ServiceBootstrapFile != null) payload["bootstrap"] = File.ReadAllText(args.ServiceBootstrapFile);
@@ -1004,7 +1006,7 @@ void CmdSnapshot(Args args)
         if (args.Network != null) payload["network_mode"] = args.Network;
 
         var result = ApiRequest($"/snapshots/{Unsandbox.ValidatePathSegment(args.SnapshotClone)}/clone", HttpMethod.Post, payload, publicKey, secretKey);
-        var id = result.TryGetValue("id", out var idObj) && idObj is JsonElement idEl ? idEl.GetString() : "unknown";
+        var id = Unsandbox.FirstString(result, "service_id", "session_id", "id") ?? "unknown";
         Console.WriteLine($"{GREEN}Cloned to {args.SnapshotCloneType ?? "session"}: {id}{RESET}");
         return;
     }
@@ -1484,6 +1486,7 @@ Args ParseArgs(string[] args)
         else if (arg == "--snapshot-name") result.SnapshotName = args[++i];
         else if (arg == "--hot") result.SnapshotHot = true;
         else if (arg == "--ports") result.ServicePorts = args[++i];
+        else if (arg == "--domains") result.ServiceDomains = args[++i];
         else if (arg == "--type") result.ServiceType = args[++i];
         else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
         else if (arg == "--bootstrap-file") result.ServiceBootstrapFile = args[++i];
@@ -1847,6 +1850,7 @@ Service options:
   --list            List services
   --name NAME       Create service with name
   --ports PORTS     Comma-separated ports
+  --domains LIST    Comma-separated custom domains
   --type TYPE       Service type (minecraft/mumble/teamspeak/source/tcp/udp)
   --bootstrap CMD   Bootstrap command
   --bootstrap-file FILE   Bootstrap from file
@@ -2277,7 +2281,7 @@ public static class Unsandbox
     public static bool SessionDestroy(string sessionId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/sessions/{Unsandbox.ValidatePathSegment(sessionId)}", HttpMethod.Delete, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/sessions/{Unsandbox.ValidatePathSegment(sessionId)}", HttpMethod.Delete, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2377,7 +2381,7 @@ public static class Unsandbox
     public static bool ServiceDestroy(string serviceId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}", HttpMethod.Delete, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/services/{Unsandbox.ValidatePathSegment(serviceId)}", HttpMethod.Delete, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2405,7 +2409,7 @@ public static class Unsandbox
     public static bool ServiceUnlock(string serviceId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2413,6 +2417,15 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["unfreeze_on_demand"] = enabled };
+        try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    /// <summary>Show or hide our freeze page when a frozen service is visited</summary>
+    public static bool ServiceSetShowFreezePage(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["show_freeze_page"] = enabled };
         try { ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
@@ -2577,7 +2590,7 @@ public static class Unsandbox
     public static bool SnapshotDelete(string snapshotId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}", HttpMethod.Delete, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}", HttpMethod.Delete, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2591,7 +2604,7 @@ public static class Unsandbox
     public static bool SnapshotUnlock(string snapshotId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2605,7 +2618,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/snapshots/{Unsandbox.ValidatePathSegment(snapshotId)}/clone", HttpMethod.Post, payload, pk, sk);
-            return GetString(result, "id");
+            return FirstString(result, "service_id", "session_id", "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -2656,7 +2669,7 @@ public static class Unsandbox
     public static bool ImageDelete(string imageId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}", HttpMethod.Delete, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Unsandbox.ValidatePathSegment(imageId)}", HttpMethod.Delete, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2670,7 +2683,7 @@ public static class Unsandbox
     public static bool ImageUnlock(string imageId, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        try { ApiCall($"/images/{Unsandbox.ValidatePathSegment(imageId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Unsandbox.ValidatePathSegment(imageId)}/unlock", HttpMethod.Post, null, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -2866,7 +2879,43 @@ public static class Unsandbox
         return (pk, sk);
     }
 
-    private static Dictionary<string, object> ApiCall(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+    // Destructive/unlock operations may answer HTTP 428 with a sudo OTP
+    // challenge. Interactive callers are prompted for our emailed one-time
+    // code and our request is retried with X-Sudo-OTP / X-Sudo-Challenge;
+    // non-interactive callers get a clear error instead of a hang.
+    private static Dictionary<string, object> ApiCallWithSudo(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+    {
+        try
+        {
+            return ApiCall(endpoint, method, data, publicKey, secretKey);
+        }
+        catch (UnsandboxApiException ex) when (ex.StatusCode == 428)
+        {
+            string? challengeId = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(ex.ResponseBody);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("challenge_id", out var cid)
+                    && cid.ValueKind == JsonValueKind.String)
+                    challengeId = cid.GetString();
+            }
+            catch { }
+
+            if (Console.IsInputRedirected)
+                throw new Exception("Sudo confirmation required (HTTP 428) but no interactive terminal is available to enter our one-time code");
+
+            Console.Error.WriteLine("Confirmation required. Check your email for a one-time code.");
+            Console.Error.Write("Enter OTP: ");
+            var otp = Console.ReadLine()?.Trim();
+            if (string.IsNullOrEmpty(otp))
+                throw new Exception("Sudo confirmation cancelled (no OTP entered)");
+
+            return ApiCall(endpoint, method, data, publicKey, secretKey, otp, challengeId);
+        }
+    }
+
+    private static Dictionary<string, object> ApiCall(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey, string? sudoOtp = null, string? sudoChallengeId = null)
     {
         var body = data != null ? JsonSerializer.Serialize(data, _jsonOptions) : "";
         using var request = new HttpRequestMessage(method, endpoint);
@@ -2886,6 +2935,13 @@ public static class Unsandbox
         else
         {
             request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        }
+
+        if (!string.IsNullOrEmpty(sudoOtp))
+        {
+            request.Headers.Add("X-Sudo-OTP", sudoOtp);
+            if (!string.IsNullOrEmpty(sudoChallengeId))
+                request.Headers.Add("X-Sudo-Challenge", sudoChallengeId);
         }
 
         var response = _httpClient.Send(request);
@@ -3052,6 +3108,7 @@ class Args
     public string? ServiceShowFreezePage;
     public bool ServiceShowFreezePageEnabled = true;
     public bool ServiceCreateUnfreezeOnDemand;
+    public string? ServiceDomains;
     public string? EnvFile, EnvAction, EnvTarget;
     public bool KeyBuyCredit, KeyRotate;
     public string? KeyOtp;
