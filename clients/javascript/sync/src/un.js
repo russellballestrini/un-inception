@@ -1137,6 +1137,10 @@ async function waitForJob(jobId, publicKey, secretKey) {
     const status = response.status;
 
     if (['completed', 'failed', 'timeout', 'cancelled'].includes(status)) {
+      // Merge a nested "result" object up to top level when "stdout" is absent
+      if (response.stdout === undefined && response.result && typeof response.result === 'object') {
+        return { ...response, ...response.result };
+      }
       return response;
     }
 
@@ -3629,6 +3633,17 @@ async function handleService(opts) {
     if (result.exit_code !== undefined) {
       console.log('---');
       console.log(`Exit code: ${result.exit_code}`);
+    }
+    // Propagate non-zero exit codes clamped into 1..255 (1 on failed/timeout/cancelled)
+    const svcCode = Number(result.exit_code);
+    let svcExit = 0;
+    if (Number.isFinite(svcCode) && svcCode !== 0) {
+      svcExit = Math.min(255, Math.max(1, Math.trunc(svcCode)));
+    } else if (['failed', 'timeout', 'cancelled'].includes(result.status)) {
+      svcExit = 1;
+    }
+    if (svcExit !== 0) {
+      process.exit(svcExit);
     }
     return;
   }

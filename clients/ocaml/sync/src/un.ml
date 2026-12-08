@@ -990,131 +990,6 @@ let api_post_with_sudo ?public_key ?secret_key endpoint json =
    Library API - Core Execution Functions
    ============================================================================ *)
 
-(**
-   Execute code synchronously and return results.
-
-   @param language Programming language (python, javascript, go, rust, etc.)
-   @param code Source code to execute
-   @param opts Execution options (optional)
-   @param public_key API public key (optional if env vars set)
-   @param secret_key API secret key (optional if env vars set)
-   @return Execution result
-
-   @example
-   {[
-     let result = execute "python" "print('Hello')" () in
-     print_endline result.stdout
-   ]}
-*)
-let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language code =
-  let os_json = os_json os in
-  let env_json = if opts.env = [] then ""
-    else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
-      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
-  in
-  let input_files_json = build_input_files_json opts.input_files in
-  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
-  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
-  let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
-  let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
-
-  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
-    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
-
-  let response = api_post ?public_key ?secret_key "/execute" json in
-
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
-  let job_id = extract_json_value response "job_id" in
-
-  { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
-
-(**
-   Execute code asynchronously. Returns immediately with job_id for polling.
-
-   @param language Programming language
-   @param code Source code to execute
-   @param opts Execution options (optional)
-   @param public_key API public key (optional)
-   @param secret_key API secret key (optional)
-   @return Job status with job_id
-
-   @example
-   {[
-     let job = execute_async "python" long_code () in
-     let result = wait job.job_id () in
-     print_endline result.stdout
-   ]}
-*)
-let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os language code =
-  let os_json = os_json os in
-  let env_json = if opts.env = [] then ""
-    else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
-      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
-  in
-  let input_files_json = build_input_files_json opts.input_files in
-  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
-  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
-  let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
-  let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
-
-  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
-    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
-
-  let response = api_post ?public_key ?secret_key "/execute/async" json in
-
-  let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
-  let status = match extract_json_value response "status" with Some s -> s | None -> "pending" in
-
-  { job_id; status; result = None }
-
-(**
-   Execute code with automatic language detection from shebang.
-
-   @param code Source code with shebang (e.g., #!/usr/bin/env python3)
-   @param opts Execution options (optional)
-   @param public_key API public key (optional)
-   @param secret_key API secret key (optional)
-   @return Execution result
-*)
-let run ?public_key ?secret_key ?(opts=default_exec_options) code =
-  let endpoint = Printf.sprintf "/run?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
-  let (pk, sk) = get_credentials ?public_key ?secret_key () in
-  let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let (_, response) = curl_request ~config:auth_headers ~data:code
-    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
-  check_clock_drift response;
-
-  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
-  let job_id = extract_json_value response "job_id" in
-
-  { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
-
-(**
-   Execute code asynchronously with automatic language detection.
-
-   @param code Source code with shebang
-   @param opts Execution options (optional)
-   @param public_key API public key (optional)
-   @param secret_key API secret key (optional)
-   @return Job status with job_id
-*)
-let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
-  let endpoint = Printf.sprintf "/run/async?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
-  let (pk, sk) = get_credentials ?public_key ?secret_key () in
-  let auth_headers = build_auth_headers pk sk "POST" endpoint code in
-  let (_, response) = curl_request ~config:auth_headers ~data:code
-    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
-  check_clock_drift response;
-
-  let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
-  let status = match extract_json_value response "status" with Some s -> s | None -> "pending" in
-
-  { job_id; status; result = None }
-
 (* ============================================================================
    Library API - Job Management
    ============================================================================ *)
@@ -1176,6 +1051,150 @@ let wait ?public_key ?secret_key ?(max_polls=100) job_id =
     end
   in
   poll 0
+
+(**
+   Execute code synchronously and return results.
+
+   @param language Programming language (python, javascript, go, rust, etc.)
+   @param code Source code to execute
+   @param opts Execution options (optional)
+   @param public_key API public key (optional if env vars set)
+   @param secret_key API secret key (optional if env vars set)
+   @return Execution result
+
+   @example
+   {[
+     let result = execute "python" "print('Hello')" () in
+     print_endline result.stdout
+   ]}
+*)
+let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language code =
+  let os_json = os_json os in
+  let env_json = if opts.env = [] then ""
+    else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
+      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
+  in
+  let input_files_json = build_input_files_json opts.input_files in
+  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
+  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
+  let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
+  let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
+
+  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
+    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
+
+  let response = api_post ?public_key ?secret_key "/execute" json in
+
+  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+  let job_id = extract_json_value response "job_id" in
+  let pending = match extract_json_value response "status" with
+    | Some ("pending" | "running") -> true | _ -> false in
+
+  (* HTTP 202: a job_id without stdout (or a pending/running status) means our
+     job is still running - poll it to a terminal state rather than return a
+     fake empty success *)
+  match job_id with
+  | Some jid when jid <> "" && (pending || extract_json_value response "stdout" = None) ->
+    wait ?public_key ?secret_key jid
+  | _ ->
+    { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
+
+(**
+   Execute code asynchronously. Returns immediately with job_id for polling.
+
+   @param language Programming language
+   @param code Source code to execute
+   @param opts Execution options (optional)
+   @param public_key API public key (optional)
+   @param secret_key API secret key (optional)
+   @return Job status with job_id
+
+   @example
+   {[
+     let job = execute_async "python" long_code () in
+     let result = wait job.job_id () in
+     print_endline result.stdout
+   ]}
+*)
+let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os language code =
+  let os_json = os_json os in
+  let env_json = if opts.env = [] then ""
+    else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
+      Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) opts.env)) ^ "}"
+  in
+  let input_files_json = build_input_files_json opts.input_files in
+  let artifacts_json = if opts.return_artifacts then ",\"return_artifact\":true" else "" in
+  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
+  let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
+  let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
+
+  let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s%s%s}"
+    (escape_json language) (escape_json code) env_json input_files_json artifacts_json network_json vcpu_json ttl_json os_json in
+
+  let response = api_post ?public_key ?secret_key "/execute/async" json in
+
+  let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
+  let status = match extract_json_value response "status" with Some s -> s | None -> "pending" in
+
+  { job_id; status; result = None }
+
+(**
+   Execute code with automatic language detection from shebang.
+
+   @param code Source code with shebang (e.g., #!/usr/bin/env python3)
+   @param opts Execution options (optional)
+   @param public_key API public key (optional)
+   @param secret_key API secret key (optional)
+   @return Execution result
+*)
+let run ?public_key ?secret_key ?(opts=default_exec_options) code =
+  let endpoint = Printf.sprintf "/run?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
+  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  let auth_headers = build_auth_headers pk sk "POST" endpoint code in
+  let (_, response) = curl_request ~config:auth_headers ~data:code
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
+  check_clock_drift response;
+
+  let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
+  let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
+  let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
+  let job_id = extract_json_value response "job_id" in
+  let pending = match extract_json_value response "status" with
+    | Some ("pending" | "running") -> true | _ -> false in
+
+  (* HTTP 202: a job_id without stdout (or a pending/running status) means our
+     job is still running - poll it to a terminal state rather than return a
+     fake empty success *)
+  match job_id with
+  | Some jid when jid <> "" && (pending || extract_json_value response "stdout" = None) ->
+    wait ?public_key ?secret_key jid
+  | _ ->
+    { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id }
+
+(**
+   Execute code asynchronously with automatic language detection.
+
+   @param code Source code with shebang
+   @param opts Execution options (optional)
+   @param public_key API public key (optional)
+   @param secret_key API secret key (optional)
+   @return Job status with job_id
+*)
+let run_async ?public_key ?secret_key ?(opts=default_exec_options) code =
+  let endpoint = Printf.sprintf "/run/async?ttl=%d&network_mode=%s" opts.ttl opts.network_mode in
+  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  let auth_headers = build_auth_headers pk sk "POST" endpoint code in
+  let (_, response) = curl_request ~config:auth_headers ~data:code
+    (Printf.sprintf " -X POST %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
+  check_clock_drift response;
+
+  let job_id = match extract_json_value response "job_id" with Some s -> s | None -> "" in
+  let status = match extract_json_value response "status" with Some s -> s | None -> "pending" in
+
+  { job_id; status; result = None }
+
 
 (**
    Cancel a running job.
@@ -1418,13 +1437,20 @@ let cli_ports p =
     exit 1
 
 (** Create a new service *)
-let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu ?os () =
+let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu ?os ?domains () =
   let os_json = os_json os in
+  let domains_json = match domains with
+    | Some ds ->
+      let ds = List.filter (fun x -> x <> "") (List.map String.trim ds) in
+      if ds = [] then ""
+      else Printf.sprintf ",\"custom_domains\":[%s]"
+          (String.concat "," (List.map (fun x -> Printf.sprintf "\"%s\"" (escape_json x)) ds))
+    | None -> "" in
   let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (validate_ports p) | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
-  let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s}" (escape_json name) ports_json bootstrap_json network_json vcpu_json os_json in
+  let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s%s}" (escape_json name) ports_json bootstrap_json network_json vcpu_json domains_json os_json in
   let response = api_post ?public_key ?secret_key "/services" json in
   extract_id response "service_id"
 

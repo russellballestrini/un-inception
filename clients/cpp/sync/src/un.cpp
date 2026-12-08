@@ -2386,6 +2386,78 @@ void cmd_service_env(const string& action, const string& target, const vector<st
     }
 }
 
+// Job bodies may nest stdout/stderr/exit_code/artifacts under "result": when
+// our body has no top-level "stdout" and a top-level "result" is an object,
+// return that object's text; otherwise return body unchanged.
+static string unwrap_job_result(const string& body) {
+    string tmp;
+    if (json_object_string(body, "stdout", tmp)) return body;
+    int depth = 0;
+    size_t i = 0;
+    while (i < body.size()) {
+        char c = body[i];
+        if (c == '"') {
+            string key;
+            if (!json_decode_string_at(body, i, key)) return body;
+            if (depth == 1 && key == "result") {
+                size_t j = json_skip_ws(body, i);
+                if (j < body.size() && body[j] == ':') {
+                    j = json_skip_ws(body, j + 1);
+                    if (j < body.size() && body[j] == '{') {
+                        size_t start = j;
+                        json_skip_value(body, j);
+                        return body.substr(start, j - start);
+                    }
+                    return body;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') depth--;
+        i++;
+    }
+    return body;
+}
+
+// Integer value of a top-level key inside one JSON object text. Returns
+// false when absent or not a number.
+static bool json_top_number(const string& obj, const string& key, long long& out) {
+    int depth = 0;
+    size_t i = 0;
+    while (i < obj.size()) {
+        char c = obj[i];
+        if (c == '"') {
+            string k;
+            if (!json_decode_string_at(obj, i, k)) return false;
+            if (depth == 1 && k == key) {
+                size_t j = json_skip_ws(obj, i);
+                if (j < obj.size() && obj[j] == ':') {
+                    j = json_skip_ws(obj, j + 1);
+                    if (j < obj.size() && (obj[j] == '-' || isdigit((unsigned char)obj[j]))) {
+                        out = (long long)strtod(obj.c_str() + j, nullptr);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') depth--;
+        i++;
+    }
+    return false;
+}
+
+// Process exit status for a remote exit_code: 0 stays 0, 1..255 pass
+// through, anything else (negative, >255) becomes 1 - never a fake 0.
+static int clamp_exit_code(long long code) {
+    if (code == 0) return 0;
+    if (code > 0 && code <= 255) return (int)code;
+    return 1;
+}
+
 void cmd_execute(const string& source_file, const vector<string>& envs, const vector<string>& files, bool artifacts, const string& out_dir, const string& network, int vcpu, const string& public_key, const string& secret_key) {
     string lang = detect_language(source_file);
     if (lang.empty()) {
@@ -2446,46 +2518,36 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
 
     string result = exec_curl(cmd);
 
-    // Simple parsing (stdout/stderr/exit_code)
-    size_t stdout_pos = result.find("\"stdout\":\"");
-    size_t stderr_pos = result.find("\"stderr\":\"");
-    size_t exit_pos = result.find("\"exit_code\":");
+    // HTTP 202 {"job_id": ...} without stdout: poll GET /jobs/:id until a
+    // terminal status (bounded at 10 minutes, fails loudly), then read our
+    // payload - nested under "result" when there is no top-level stdout.
+    string job_id, status;
+    result = resolve_service_exec_job(result, public_key, secret_key, job_id, status);
+    string payload = unwrap_job_result(result);
 
-    if (stdout_pos != string::npos) {
-        stdout_pos += 10;
-        size_t end = result.find("\"", stdout_pos);
-        while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-        if (end != string::npos) {
-            string out = result.substr(stdout_pos, end - stdout_pos);
-            // Unescape
-            size_t pos = 0;
-            while ((pos = out.find("\\n", pos)) != string::npos) {
-                out.replace(pos, 2, "\n");
-            }
-            cout << BLUE << out << RESET;
-        }
+    string out, err;
+    bool has_stdout = json_object_string(payload, "stdout", out);
+    bool has_stderr = json_object_string(payload, "stderr", err);
+    long long raw_code = 0;
+    bool has_exit = json_top_number(payload, "exit_code", raw_code);
+
+    if (!has_stdout && !has_stderr && !has_exit) {
+        cerr << RED << "Error: unexpected /execute response: " << result << RESET << endl;
+        exit(1);
     }
+    if (has_stdout) cout << BLUE << out << RESET << flush;
+    if (has_stderr) cerr << RED << err << RESET << flush;
 
-    if (stderr_pos != string::npos) {
-        stderr_pos += 10;
-        size_t end = result.find("\"", stderr_pos);
-        while (end > 0 && result[end-1] == '\\') end = result.find("\"", end+1);
-        if (end != string::npos) {
-            string err = result.substr(stderr_pos, end - stderr_pos);
-            size_t pos = 0;
-            while ((pos = err.find("\\n", pos)) != string::npos) {
-                err.replace(pos, 2, "\n");
-            }
-            cerr << RED << err << RESET;
-        }
-    }
-
-    int exit_code = 1;
-    if (exit_pos != string::npos) {
-        exit_code = stoi(result.substr(exit_pos + 12));
+    int exit_code = clamp_exit_code(raw_code);
+    if (!status.empty() && status != "completed") {
+        string jerr;
+        json_object_string(result, "error", jerr);
+        cerr << RED << "Error: job " << job_id << " " << status
+             << (jerr.empty() ? string("") : ": " + jerr) << RESET << endl;
+        if (exit_code == 0) exit_code = 1;
     }
     if (artifacts) {
-        int failures = save_artifacts(result, out_dir);
+        int failures = save_artifacts(payload, out_dir);
         if (failures > 0) {
             cerr << RED << "Error: " << failures << " artifact(s) not saved" << RESET << endl;
             if (exit_code == 0) exit_code = 1;
@@ -2690,8 +2752,9 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         // HTTP 202: our command runs as a job; poll GET /jobs/:id until terminal.
         string out, err, job_id, status;
         result = resolve_service_exec_job(result, public_key, secret_key, job_id, status);
-        bool has_stdout = json_object_string(result, "stdout", out);
-        bool has_stderr = json_object_string(result, "stderr", err);
+        string payload = unwrap_job_result(result);
+        bool has_stdout = json_object_string(payload, "stdout", out);
+        bool has_stderr = json_object_string(payload, "stderr", err);
         if (!status.empty()) {
             if (status != "completed") {
                 if (has_stdout) cout << BLUE << out << RESET;
@@ -2700,8 +2763,8 @@ void cmd_service(const string& name, const string& ports, const string& type, co
                 json_object_string(result, "error", jerr);
                 cerr << RED << "Error: job " << job_id << " " << status
                      << (jerr.empty() ? string("") : ": " + jerr) << RESET << endl;
-                long long code = json_scan_number(result, "exit_code");
-                exit(code != 0 ? (int)code : 1);
+                long long code = json_scan_number(payload, "exit_code");
+                exit(code != 0 ? clamp_exit_code(code) : 1);
             }
         }
 
@@ -2711,8 +2774,8 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         }
         if (has_stdout) cout << BLUE << out << RESET;
         if (has_stderr) cerr << RED << err << RESET;
-        long long code = json_scan_number(result, "exit_code");
-        if (code != 0) exit((int)code);
+        long long code = json_scan_number(payload, "exit_code");
+        if (code != 0) exit(clamp_exit_code(code));
         return;
     }
 
@@ -2796,7 +2859,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
         }
 
         string bootstrap_script;
-        if (json_object_string(result, "stdout", bootstrap_script)) {
+        if (json_object_string(unwrap_job_result(result), "stdout", bootstrap_script)) {
             if (!dump_file.empty()) {
                 // Symlink-safe: refuses a symlink at dump_file, writes a
                 // 0700 O_EXCL temp file in the same dir, then rename()s.
@@ -3892,7 +3955,19 @@ int main(int argc, char* argv[]) {
         if (arg == "-e" && i+1 < argc) envs.push_back(argv[++i]);
         else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
         else if (arg == "-a") artifacts = true;
-        else if (arg == "-o" && i+1 < argc) out_dir = argv[++i];
+        else if (arg == "--artifacts") artifacts = true;
+        else if (arg == "-o" || arg == "--output" || arg.rfind("--output=", 0) == 0) {
+            string dir;
+            if (arg.rfind("--output=", 0) == 0) dir = arg.substr(9);
+            else if (i+1 < argc) dir = argv[++i];
+            if (dir.empty()) {
+                cerr << RED << "Error: " << (arg.rfind("--output=", 0) == 0 ? string("--output") : arg)
+                     << " requires a directory" << RESET << endl;
+                return 2;
+            }
+            out_dir = dir;
+            artifacts = true;  // -o/--output implies -a
+        }
         else if (arg == "-n" && i+1 < argc) network = argv[++i];
         else if (arg == "-v" && i+1 < argc) vcpu = stoi(argv[++i]);
         else if (arg == "-k" && i+1 < argc) public_key = argv[++i];

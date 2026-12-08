@@ -552,16 +552,30 @@ execute() {
     local network_mode="${3:-zerotrust}"
     local target_os="${4:-$TARGET_OS}"
     local return_artifact="${5:-${RETURN_ARTIFACTS:-0}}"
+    # Optional JSON object merged into our body: {env, input_files, vcpu}
+    local extra="${6:-}"
 
-    local body
+    local body result job_id
     body=$(jq -n --arg lang "$language" --arg code "$code" --arg net "$network_mode" \
         '{language: $lang, code: $code, network_mode: $net, ttl: 60}')
     if [ "$return_artifact" = "1" ] || [ "$return_artifact" = "true" ]; then
         body=$(echo "$body" | jq '. + {return_artifact: true}')
     fi
+    if [ -n "$extra" ]; then
+        body=$(echo "$body" | jq --argjson x "$extra" '. + $x') || return 1
+    fi
     body=$(_with_os "$body" "$target_os") || return 1
 
-    api_request "POST" "/execute" "$body"
+    result=$(api_request "POST" "/execute" "$body") || return 1
+    # HTTP 202: {"job_id":...,"status":"pending"|"running"} without stdout;
+    # poll GET /jobs/:id until our job reaches a terminal state.
+    job_id=$(printf '%s' "$result" | jq -r 'if (.job_id // "") != "" and .stdout == null and .exit_code == null then .job_id else "" end' 2>/dev/null)
+    if [ -n "$job_id" ]; then
+        _valid_id "$job_id" || return 1
+        wait_job "$job_id"
+        return $?
+    fi
+    printf '%s' "$result"
 }
 
 execute_async() {
@@ -588,10 +602,19 @@ wait_job() {
         # A 429 while polling is transient: keep polling
         job=$(get_job "$job_id") || job=""
         local status
-        status=$(echo "$job" | jq -r '.status')
+        status=$(echo "$job" | jq -r '.status // empty' 2>/dev/null)
 
-        [ "$status" = "completed" ] && echo "$job" && return 0
-        [ "$status" = "failed" ] && { set_error "Job failed"; return 1; }
+        case "$status" in
+            completed|failed|timeout|cancelled)
+                # Some job responses nest stdout / stderr / exit_code /
+                # artifacts under .result: lift them to our top level.
+                job=$(printf '%s' "$job" | jq -c 'if (.stdout == null and (.result | type) == "object") then . + .result else . end')
+                printf '%s' "$job"
+                [ "$status" = "completed" ] && return 0
+                set_error "Job $status"
+                return 1
+                ;;
+        esac
 
         local delay=${delays[$((i % 7))]}
         sleep "$(echo "scale=3; $delay/1000" | bc)"
@@ -748,6 +771,8 @@ service_create() {
     local bootstrap="${3:-}"
     local input_files_json="${4:-}"
     local target_os="${5:-$TARGET_OS}"
+    # Comma-separated custom domains
+    local domains="${6:-}"
 
     local body
     body=$(jq -n --arg name "$name" '{name: $name}')
@@ -761,6 +786,9 @@ service_create() {
     fi
     if [ -n "$input_files_json" ]; then
         body=$(echo "$body" | jq --argjson files "$input_files_json" '. + {input_files: $files}')
+    fi
+    if [ -n "$domains" ]; then
+        body=$(echo "$body" | jq --arg d "$domains" '. + {custom_domains: ($d | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}')
     fi
 
     api_request "POST" "/services" "$body"
@@ -1480,6 +1508,53 @@ health_check() {
 # CLI Implementation
 # ============================================================================
 
+# Exit code for an execute / job result: exit_code (or .result.exit_code)
+# clamped into 1..255 when non-zero; 1 for a failed / timeout / cancelled job
+# or a response with no stdout and no exit_code (nothing verified); else 0.
+_exec_exit_code() {
+    local code
+    code=$(printf '%s' "$1" | jq -r '
+        (.exit_code // .result.exit_code) as $ec
+        | if $ec != null then ($ec | tostring)
+          elif ((.status // "") | IN("failed", "timeout", "cancelled")) then "1"
+          elif (.stdout != null or .result.stdout != null) then "0"
+          else "1" end' 2>/dev/null) || code=1
+    case "$code" in
+        ''|*[!0-9-]*) code=1 ;;
+    esac
+    if [ "$code" -ne 0 ] 2>/dev/null && { [ "$code" -lt 1 ] || [ "$code" -gt 255 ]; }; then
+        code=1
+    fi
+    printf '%s' "$code"
+}
+
+# Print stdout / stderr of an execute result (with .result.* fallbacks),
+# save artifacts when requested, and exit with our clamped exit code.
+_finish_execute() {
+    local result="$1"
+    if ! printf '%s' "$result" | jq -e . >/dev/null 2>&1; then
+        echo -e "${RED}Error: Failed to execute${RESET}" >&2
+        exit 1
+    fi
+    printf '%s' "$result" | jq -r '.stdout // .result.stdout // empty'
+    printf '%s' "$result" | jq -r '.stderr // .result.stderr // empty' >&2
+    local status
+    status=$(printf '%s' "$result" | jq -r '.status // empty')
+    case "$status" in
+        failed|timeout|cancelled) echo -e "${RED}Error: job $status${RESET}" >&2 ;;
+    esac
+    local artifact_rc=0
+    if [ "${RETURN_ARTIFACTS:-0}" -eq 1 ]; then
+        save_artifacts "$result" "${OUTPUT_DIR:-.}" || artifact_rc=1
+    fi
+    local exit_code
+    exit_code=$(_exec_exit_code "$result")
+    if [ "$exit_code" -ne 0 ]; then
+        exit "$exit_code"
+    fi
+    exit "$artifact_rc"
+}
+
 _is_safe_artifact_name() {
     local name="$1"
     [ -n "$name" ] || return 1
@@ -1499,7 +1574,7 @@ save_artifacts() {
     local result="$1"
     local out_dir="${2:-.}"
     local count
-    count=$(echo "$result" | jq -r '(.artifacts // []) | length' 2>/dev/null || echo 0)
+    count=$(echo "$result" | jq -r '(.artifacts // .result.artifacts // []) | length' 2>/dev/null || echo 0)
     [ "$count" -gt 0 ] || return 0
 
     if [ ! -e "$out_dir" ]; then
@@ -1514,8 +1589,8 @@ save_artifacts() {
 
     local failures=0 idx=0 fname b64 target tmp
     while [ "$idx" -lt "$count" ]; do
-        fname=$(echo "$result" | jq -r --argjson i "$idx" '.artifacts[$i].filename // empty')
-        b64=$(echo "$result" | jq -r --argjson i "$idx" '.artifacts[$i].content_base64 // .artifacts[$i].content // empty')
+        fname=$(echo "$result" | jq -r --argjson i "$idx" '(.artifacts // .result.artifacts)[$i].filename // empty')
+        b64=$(echo "$result" | jq -r --argjson i "$idx" '(.artifacts // .result.artifacts)[$i] | .content_base64 // .content // empty')
         idx=$((idx + 1))
 
         if ! _is_safe_artifact_name "$fname"; then
@@ -1568,25 +1643,8 @@ run_file() {
     }
 
     local result
-    result=$(execute "$lang" "$code" "zerotrust" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}")
-
-    if ! echo "$result" | jq -e . >/dev/null 2>&1; then
-        echo -e "${RED}Error: Failed to execute${RESET}" >&2
-        exit 1
-    fi
-
-    echo "$result" | jq -r '.stdout // empty'
-    echo "$result" | jq -r '.stderr // empty' >&2
-    local artifact_rc=0
-    if [ "${RETURN_ARTIFACTS:-0}" -eq 1 ]; then
-        save_artifacts "$result" "${OUTPUT_DIR:-.}" || artifact_rc=1
-    fi
-    local exit_code
-    exit_code=$(echo "$result" | jq -r '.exit_code // 0')
-    if [ "${exit_code:-0}" -ne 0 ]; then
-        exit "${exit_code}"
-    fi
-    exit "$artifact_rc"
+    result=$(execute "$lang" "$code" "${EXEC_NETWORK:-zerotrust}" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}" "${EXEC_EXTRA:-}")
+    _finish_execute "$result"
 }
 
 cmd_languages() {
@@ -1973,6 +2031,7 @@ cmd_service() {
     local ports=""
     local bootstrap=""
     local bootstrap_file=""
+    local domains=""
     local -a files=()
 
     while [ $# -gt 0 ]; do
@@ -1988,6 +2047,7 @@ cmd_service() {
             --redeploy) action="redeploy"; target="$2"; shift ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
+            --domains) domains="$2"; shift ;;
             --bootstrap) bootstrap="$2"; shift ;;
             --bootstrap-file) bootstrap_file="$2"; shift ;;
             -f|--file) files+=("$2"); shift ;;
@@ -2068,7 +2128,7 @@ cmd_service() {
         *)
             if [ -n "$name" ]; then
                 local result
-                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json")
+                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains")
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
@@ -2385,18 +2445,63 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         elif [ "$_in_subcmd" -eq 0 ] && { [ "${_args[$_i]}" = "-a" ] || [ "${_args[$_i]}" = "--artifacts" ]; }; then
             RETURN_ARTIFACTS=1
         elif [ "$_in_subcmd" -eq 0 ] && { [ "${_args[$_i]}" = "-o" ] || [ "${_args[$_i]}" = "--output" ]; }; then
+            # -o DIR implies -a
+            RETURN_ARTIFACTS=1
             if [ $((_i + 1)) -ge ${#_args[@]} ]; then
                 echo -e "${RED}Error: ${_args[$_i]} requires a directory${RESET}" >&2
                 exit 1
             fi
             _i=$((_i + 1))
             OUTPUT_DIR="${_args[$_i]}"
+        elif [ "$_in_subcmd" -eq 0 ] && case "${_args[$_i]}" in
+                -e|--env|-f|--file|-F|--file-path|-n|--network|-v|--vcpu|-p|--public-key|-k|--secret-key) true ;;
+                *) false ;;
+            esac; then
+            _opt="${_args[$_i]}"
+            if [ $((_i + 1)) -ge ${#_args[@]} ]; then
+                echo -e "${RED}Error: $_opt requires a value${RESET}" >&2
+                exit 1
+            fi
+            _i=$((_i + 1))
+            _val="${_args[$_i]}"
+            case "$_opt" in
+                -e|--env)
+                    if [[ "$_val" != ?*=* ]]; then
+                        echo -e "${RED}Error: Invalid env format '$_val' (expected KEY=VAL)${RESET}" >&2
+                        exit 2
+                    fi
+                    _exec_env=$(jq -cn --argjson e "${_exec_env:-null}" --arg k "${_val%%=*}" --arg v "${_val#*=}" '($e // {}) + {($k): $v}')
+                    ;;
+                -f|--file|-F|--file-path)
+                    if [ ! -f "$_val" ] || [ ! -r "$_val" ]; then
+                        echo -e "${RED}Error: Failed to read input file '$_val'${RESET}" >&2
+                        exit 1
+                    fi
+                    _fname="$_val"
+                    case "$_opt" in -f|--file) _fname=$(basename -- "$_val") ;; esac
+                    _exec_files=$(base64 -- "$_val" | tr -d '\r\n' | jq -cRs --argjson a "${_exec_files:-[]}" --arg f "$_fname" '$a + [{filename: $f, content: .}]')
+                    ;;
+                -n|--network) EXEC_NETWORK="$_val" ;;
+                -v|--vcpu)
+                    if ! [[ "$_val" =~ ^[0-9]+$ ]] || [ "$_val" -le 0 ]; then
+                        echo -e "${RED}Error: invalid vcpu '$_val' (expected a positive integer)${RESET}" >&2
+                        exit 1
+                    fi
+                    _exec_vcpu="$_val"
+                    ;;
+                -p|--public-key) PUBLIC_KEY="$_val" ;;
+                -k|--secret-key) SECRET_KEY="$_val" ;;
+            esac
         else
             _new_args+=("${_args[$_i]}")
         fi
         _i=$((_i + 1))
     done
     set -- "${_new_args[@]+"${_new_args[@]}"}"
+    # Execute extras merged into our POST /execute body
+    EXEC_EXTRA=$(jq -cn --argjson e "${_exec_env:-null}" --argjson f "${_exec_files:-null}" --argjson v "${_exec_vcpu:-null}" \
+        '{env: $e, input_files: $f, vcpu: $v} | with_entries(select(.value != null))')
+    [ "$EXEC_EXTRA" = "{}" ] && EXEC_EXTRA=""
 
     case "$1" in
         languages)
@@ -2434,18 +2539,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
                 echo -e "${RED}Error: -s requires language and code${RESET}" >&2
                 exit 1
             fi
-            result=$(execute "$lang" "$code" "zerotrust" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}")
-            echo "$result" | jq -r '.stdout // empty'
-            echo "$result" | jq -r '.stderr // empty' >&2
-            artifact_rc=0
-            if [ "${RETURN_ARTIFACTS:-0}" -eq 1 ]; then
-                save_artifacts "$result" "${OUTPUT_DIR:-.}" || artifact_rc=1
-            fi
-            exit_code=$(echo "$result" | jq -r '.exit_code // 0')
-            if [ "${exit_code:-0}" -ne 0 ]; then
-                exit "${exit_code}"
-            fi
-            exit "$artifact_rc"
+            result=$(execute "$lang" "$code" "${EXEC_NETWORK:-zerotrust}" "$TARGET_OS" "${RETURN_ARTIFACTS:-0}" "${EXEC_EXTRA:-}")
+            _finish_execute "$result"
             ;;
         --help|-h)
             show_help

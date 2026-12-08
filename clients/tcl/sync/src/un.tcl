@@ -720,7 +720,10 @@ namespace eval Un {
     # Execution Functions (8)
     # ============================================================================
 
-    proc execute {language code {network_mode "zerotrust"} {public_key ""} {secret_key ""} {target_os ""} {return_artifact 0}} {
+    # extra: flat list of key / already-JSON-encoded value pairs merged into
+    # our body (env, input_files, vcpu). HTTP 202 job responses are polled
+    # via wait_job until our job reaches a terminal state.
+    proc execute {language code {network_mode "zerotrust"} {public_key ""} {secret_key ""} {target_os ""} {return_artifact 0} {extra {}}} {
         if {$return_artifact} {
             set body [::json::write object \
                 language [::json::write string $language] \
@@ -735,8 +738,19 @@ namespace eval Un {
                 network_mode [::json::write string $network_mode] \
                 ttl 60]
         }
+        if {[llength $extra] > 0} {
+            set body [string trimright $body "\}"]
+            foreach {k v} $extra {
+                append body ",[::json::write string $k]:$v"
+            }
+            append body "\}"
+        }
         set body [with_os $body $target_os]
-        return [api_request_json "/execute" "POST" $body $public_key $secret_key]
+        set result [api_request_json "/execute" "POST" $body $public_key $secret_key]
+        if {[dict exists $result job_id] && [dict get $result job_id] ne "" && ![dict exists $result stdout] && ![dict exists $result exit_code]} {
+            return [wait_job [dict get $result job_id] $public_key $secret_key 1]
+        }
+        return $result
     }
 
     proc execute_async {language code {network_mode "zerotrust"} {public_key ""} {secret_key ""} {target_os ""}} {
@@ -749,7 +763,9 @@ namespace eval Un {
         return [api_request_json "/execute/async" "POST" $body $public_key $secret_key]
     }
 
-    proc wait_job {job_id {public_key ""} {secret_key ""}} {
+    # return_terminal 1: return failed / timeout / cancelled jobs instead of
+    # raising, so callers can show their stderr and exit non-zero.
+    proc wait_job {job_id {public_key ""} {secret_key ""} {return_terminal 0}} {
         variable CLI_MODE; variable RED; variable RESET
         variable LAST_STATUS; variable LAST_RETRY_AFTER
         set delays {300 450 700 900 650 1600 2000}
@@ -790,11 +806,20 @@ namespace eval Un {
                 return -options $opts $job
             }
             set rate_limited 0
-            set status [dict get $job status]
-            if {$status eq "completed"} { return $job }
-            if {$status eq "failed"} {
-                set_error "Job failed"
-                error "Job failed"
+            set status ""
+            if {[dict exists $job status]} { set status [dict get $job status] }
+            if {$status in {completed failed timeout cancelled}} {
+                # Some job responses nest stdout / stderr / exit_code /
+                # artifacts under "result": lift them to our top level.
+                if {![dict exists $job stdout] && [dict exists $job result]} {
+                    set nested [dict get $job result]
+                    if {![catch {dict size $nested} n] && $n > 0} {
+                        set job [dict merge $job $nested]
+                    }
+                }
+                if {$status eq "completed" || $return_terminal} { return $job }
+                set_error "Job $status"
+                error "Job $status"
             }
             set delay [lindex $delays [expr {$i % 7}]]
             after $delay
@@ -2071,7 +2096,7 @@ Requires a partner API key with log access enabled."
         return $failures
     }
 
-    proc run_file {file {want_artifacts 0} {out_dir "."}} {
+    proc run_file {file {want_artifacts 0} {out_dir "."} {network "zerotrust"} {public_key ""} {secret_key ""} {extra {}}} {
         variable BLUE; variable RED; variable RESET
 
         if {![file exists $file]} {
@@ -2089,13 +2114,47 @@ Requires a partner API key with log access enabled."
             exit 1
         }
 
-        set result [execute $lang $code "zerotrust" "" "" "" $want_artifacts]
+        set result [execute $lang $code $network $public_key $secret_key "" $want_artifacts $extra]
+        finish_execute $result $want_artifacts $out_dir 1
+    }
 
+    # Exit code for an execute / job result: exit_code clamped into 1..255
+    # when non-zero; 1 for a failed / timeout / cancelled job or a response
+    # with neither stdout nor exit_code (nothing verified); else 0.
+    proc exec_exit_code {result} {
+        if {[dict exists $result exit_code]} {
+            set ec [dict get $result exit_code]
+            if {![string is integer -strict $ec]} { return 1 }
+            if {$ec == 0} { return 0 }
+            if {$ec < 1 || $ec > 255} { return 1 }
+            return $ec
+        }
+        if {[dict exists $result status] && [dict get $result status] in {failed timeout cancelled}} {
+            return 1
+        }
+        if {![dict exists $result stdout]} { return 1 }
+        return 0
+    }
+
+    # Print an execute result, save artifacts when requested, and exit.
+    proc finish_execute {result want_artifacts out_dir {color 0}} {
+        variable BLUE; variable RED; variable RESET
         if {[dict exists $result stdout]} {
-            puts -nonewline "${BLUE}[dict get $result stdout]${RESET}"
+            if {$color} {
+                puts -nonewline "${BLUE}[dict get $result stdout]${RESET}"
+            } else {
+                puts -nonewline [dict get $result stdout]
+            }
         }
         if {[dict exists $result stderr]} {
-            puts -nonewline stderr "${RED}[dict get $result stderr]${RESET}"
+            if {$color} {
+                puts -nonewline stderr "${RED}[dict get $result stderr]${RESET}"
+            } else {
+                puts -nonewline stderr [dict get $result stderr]
+            }
+        }
+        if {[dict exists $result status] && [dict get $result status] in {failed timeout cancelled}} {
+            puts stderr "${RED}Error: job [dict get $result status]${RESET}"
         }
 
         set artifact_failures 0
@@ -2103,10 +2162,7 @@ Requires a partner API key with log access enabled."
             set artifact_failures [save_artifacts $result $out_dir]
         }
 
-        set exit_code 0
-        if {[dict exists $result exit_code]} {
-            set exit_code [dict get $result exit_code]
-        }
+        set exit_code [exec_exit_code $result]
         if {$exit_code != 0} {
             exit $exit_code
         }
@@ -2169,6 +2225,23 @@ Environment:
   UNSANDBOX_SECRET_KEY  API secret key}
     }
 
+    # Build execute's extra key / JSON-value list from parsed CLI options.
+    proc exec_extra {env files vcpu} {
+        set extra {}
+        if {[dict size $env] > 0} {
+            set members {}
+            dict for {k v} $env { lappend members $k [::json::write string $v] }
+            lappend extra env [::json::write object {*}$members]
+        }
+        if {[llength $files] > 0} {
+            lappend extra input_files [::json::write array {*}$files]
+        }
+        if {$vcpu ne ""} {
+            lappend extra vcpu $vcpu
+        }
+        return $extra
+    }
+
     proc main {argv} {
         variable CLI_MODE
         set CLI_MODE 1
@@ -2179,6 +2252,13 @@ Environment:
         set want_artifacts 0
         set out_dir "."
         set in_subcmd 0
+        # Execute options: -e/-f/-F/-n/-v/-p/-k
+        set exec_env [dict create]
+        set exec_files {}
+        set exec_network "zerotrust"
+        set exec_vcpu ""
+        set exec_pk ""
+        set exec_sk ""
         for {set i 0} {$i < [llength $argv]} {incr i} {
             if {!$in_subcmd && [llength $filtered] > 0} {
                 set first0 [lindex $filtered 0]
@@ -2208,12 +2288,59 @@ Environment:
             } elseif {!$in_subcmd && ($a eq "-a" || $a eq "--artifacts")} {
                 set want_artifacts 1
             } elseif {!$in_subcmd && ($a eq "-o" || $a eq "--output")} {
+                # -o DIR implies -a
+                set want_artifacts 1
                 if {$i + 1 >= [llength $argv]} {
                     puts stderr "${RED}Error: $a requires a directory${RESET}"
                     exit 1
                 }
                 incr i
                 set out_dir [lindex $argv $i]
+            } elseif {!$in_subcmd && $a in {-e --env -f --file -F --file-path -n --network -v --vcpu -p --public-key -k --secret-key}} {
+                if {$i + 1 >= [llength $argv]} {
+                    puts stderr "${RED}Error: $a requires a value${RESET}"
+                    exit 1
+                }
+                incr i
+                set val [lindex $argv $i]
+                switch -exact -- $a {
+                    -e - --env {
+                        set eq [string first "=" $val]
+                        if {$eq < 1} {
+                            puts stderr "${RED}Error: Invalid env format '$val' (expected KEY=VAL)${RESET}"
+                            exit 2
+                        }
+                        dict set exec_env [string range $val 0 [expr {$eq - 1}]] [string range $val [expr {$eq + 1}] end]
+                    }
+                    -f - --file - -F - --file-path {
+                        if {[catch {
+                            set fh [open $val rb]
+                            set raw [read $fh]
+                            close $fh
+                        } err]} {
+                            puts stderr "${RED}Error: Failed to read input file '$val': $err${RESET}"
+                            exit 1
+                        }
+                        if {$a in {-F --file-path}} {
+                            set fname $val
+                        } else {
+                            set fname [file tail $val]
+                        }
+                        lappend exec_files [::json::write object \
+                            filename [::json::write string $fname] \
+                            content [::json::write string [binary encode base64 $raw]]]
+                    }
+                    -n - --network { set exec_network $val }
+                    -v - --vcpu {
+                        if {![string is integer -strict $val] || $val <= 0} {
+                            puts stderr "${RED}Error: invalid vcpu '$val' (expected a positive integer)${RESET}"
+                            exit 1
+                        }
+                        set exec_vcpu $val
+                    }
+                    -p - --public-key { set exec_pk $val }
+                    -k - --secret-key { set exec_sk $val }
+                }
             } else {
                 lappend filtered $a
             }
@@ -2243,31 +2370,11 @@ Environment:
                     puts stderr "${RED}Error: -s requires language and code${RESET}"
                     exit 1
                 }
-                set result [execute $lang $code "zerotrust" "" "" "" $want_artifacts]
-                if {[dict exists $result stdout]} {
-                    puts -nonewline [dict get $result stdout]
-                }
-                if {[dict exists $result stderr]} {
-                    puts -nonewline stderr [dict get $result stderr]
-                }
-                set artifact_failures 0
-                if {$want_artifacts} {
-                    set artifact_failures [save_artifacts $result $out_dir]
-                }
-                set exit_code 0
-                if {[dict exists $result exit_code]} {
-                    set exit_code [dict get $result exit_code]
-                }
-                if {$exit_code != 0} {
-                    exit $exit_code
-                }
-                if {$artifact_failures > 0} {
-                    exit 1
-                }
-                exit 0
+                set result [execute $lang $code $exec_network $exec_pk $exec_sk "" $want_artifacts [exec_extra $exec_env $exec_files $exec_vcpu]]
+                finish_execute $result $want_artifacts $out_dir
             }
             default {
-                run_file $first_arg $want_artifacts $out_dir
+                run_file $first_arg $want_artifacts $out_dir $exec_network $exec_pk $exec_sk [exec_extra $exec_env $exec_files $exec_vcpu]
             }
         }
     }

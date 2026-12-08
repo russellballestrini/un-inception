@@ -168,6 +168,7 @@ class Args {
   bool languagesJson = false;
   String? serviceName;
   String? servicePorts;
+  String? serviceDomains;
   String? serviceType;
   String? serviceBootstrap;
   String? serviceBootstrapFile;
@@ -359,17 +360,29 @@ const jobTerminalStatuses = {'completed', 'failed', 'timeout', 'cancelled'};
 Future<Map<String, dynamic>> awaitServiceExecJob(Map<String, dynamic> result, String publicKey, String? secretKey) async {
   if (result.containsKey('stdout')) return result;
   final jobId = firstId(result, ['job_id']);
-  if (jobId == null) return result;
+  if (jobId == null) return unwrapJobResult(result);
   final path = '/jobs/${validatePathSegment(jobId)}';
   const delaysMs = [300, 450, 700, 900, 650, 1600, 2000];
   var polls = 0;
+  final deadline = Stopwatch()..start();
   while (true) {
+    if (deadline.elapsed.inSeconds >= 600) {
+      throw Exception('Job $jobId did not finish within 600s');
+    }
     await Future.delayed(Duration(milliseconds: delaysMs[polls < delaysMs.length ? polls : delaysMs.length - 1]));
     polls++;
     final job = await apiRequestCurl(path, 'GET', null, publicKey, secretKey);
     final status = firstId(job, ['status']);
-    if (status != null && jobTerminalStatuses.contains(status)) return job;
+    if (status != null && jobTerminalStatuses.contains(status)) return unwrapJobResult(job);
   }
+}
+
+/// Merge a nested "result" object up to top level when "stdout" is absent.
+Map<String, dynamic> unwrapJobResult(Map<String, dynamic> job) {
+  if (job.containsKey('stdout')) return job;
+  final inner = job['result'];
+  if (inner is! Map) return job;
+  return <String, dynamic>{...job, ...Map<String, dynamic>.from(inner)};
 }
 
 String? getLanguagesCachePath() {
@@ -964,7 +977,10 @@ Future<void> cmdExecute(Args args) async {
     payload['vcpu'] = args.vcpu;
   }
 
-  final result = await apiRequestCurl('/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
+  // HTTP 202 answers with only a job_id: poll until terminal
+  final result = await awaitServiceExecJob(
+      await apiRequestCurl('/execute', 'POST', jsonEncode(payload), publicKey, secretKey),
+      publicKey, secretKey);
 
   final stdoutText = result['stdout'] as String?;
   final stderrText = result['stderr'] as String?;
@@ -1244,6 +1260,10 @@ Future<void> cmdService(Args args) async {
     };
     if (args.servicePorts != null) {
       payload['ports'] = args.servicePorts!.split(',').map((p) => int.parse(p.trim())).toList();
+    }
+    if (args.serviceDomains != null) {
+      final domains = args.serviceDomains!.split(',').map((d) => d.trim()).where((d) => d.isNotEmpty).toList();
+      if (domains.isNotEmpty) payload['custom_domains'] = domains;
     }
     if (args.serviceType != null) {
       payload['service_type'] = args.serviceType;
@@ -2473,8 +2493,15 @@ Args parseArgs(List<String> argv) {
         args.artifacts = true;
         break;
       case '-o':
+      case '--output':
       case '--output-dir':
+        if (i + 1 >= argv.length) {
+          stderr.writeln('Error: ${argv[i]} requires a directory argument');
+          exit(2);
+        }
         args.outputDir = argv[++i];
+        // -o DIR implies -a: ask the API to return artifacts
+        args.artifacts = true;
         break;
       case '-l':
       case '--list':
@@ -2516,6 +2543,9 @@ Args parseArgs(List<String> argv) {
         } else {
           args.servicePorts = argv[++i];
         }
+        break;
+      case '--domains':
+        args.serviceDomains = argv[++i];
         break;
       case '--type':
         args.serviceType = argv[++i];

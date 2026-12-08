@@ -1935,7 +1935,12 @@ fn saveArtifacts(allocator: std.mem.Allocator, response: []const u8, out_dir: []
     };
     defer parsed.deinit();
     if (parsed.value != .object) return 0;
-    const arts_v = parsed.value.object.get("artifacts") orelse return 0;
+    // Artifacts live at top level; fall back to a nested "result" object (job responses).
+    const arts_v = parsed.value.object.get("artifacts") orelse blk: {
+        const inner = parsed.value.object.get("result") orelse return 0;
+        if (inner != .object) return 0;
+        break :blk inner.object.get("artifacts") orelse return 0;
+    };
     if (arts_v != .array) return 0;
     const arts = arts_v.array.items;
     if (arts.len == 0) return 0;
@@ -3601,16 +3606,66 @@ pub fn main() !u8 {
         return 1;
     }
 
-    // Print response
-    std.debug.print("{s}\n", .{response_content});
+    // HTTP 202 / async-style response: poll the job until it reaches a terminal state.
+    var polled_body: ?[]const u8 = null;
+    defer if (polled_body) |pb| allocator.free(pb);
+    var job_failed = false;
+    {
+        const first = std.json.parseFromSlice(std.json.Value, allocator, response_content, .{}) catch {
+            std.debug.print("{s}Error: cannot parse execute response{s}\n{s}\n", .{ RED, RESET, response_content });
+            return 1;
+        };
+        defer first.deinit();
+        const has_stdout = jsonStr(jobOutputObject(first.value), "stdout") != null;
+        if (!has_stdout) {
+            if (jsonStr(first.value, "job_id")) |jid| {
+                polled_body = (try cliPollServiceJob(allocator, jid, public_key, secret_key)) orelse return 1;
+            } else if (http_status == 202) {
+                std.debug.print("{s}Error: HTTP 202 without job_id{s}\n{s}\n", .{ RED, RESET, response_content });
+                return 1;
+            }
+        }
+    }
+    const final_body: []const u8 = polled_body orelse response_content;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, final_body, .{}) catch {
+        std.debug.print("{s}Error: cannot parse execute response{s}\n{s}\n", .{ RED, RESET, final_body });
+        return 1;
+    };
+    defer parsed.deinit();
+
+    if (polled_body != null) {
+        const status = jsonStr(parsed.value, "status") orelse "";
+        if (!mem.eql(u8, status, "completed")) {
+            job_failed = true;
+            const jid = jsonStr(parsed.value, "job_id") orelse "";
+            std.debug.print("{s}Job {s} ended with status: {s}{s}\n", .{ RED, jid, status, RESET });
+        }
+    }
+
+    // Output lives at top level; fall back to a nested "result" object.
+    const res = jobOutputObject(parsed.value);
+    if (jsonStr(res, "stdout")) |so| std.io.getStdOut().writer().writeAll(so) catch {};
+    if (jsonStr(res, "stderr")) |se| std.io.getStdErr().writer().writeAll(se) catch {};
+
+    var exit_code: i64 = 0;
+    if (res == .object) {
+        if (res.object.get("exit_code")) |ec| {
+            if (ec == .integer) exit_code = ec.integer;
+        }
+    }
 
     if (return_artifact) {
-        const failures = saveArtifacts(allocator, response_content, artifact_dir orelse ".");
+        const failures = saveArtifacts(allocator, final_body, artifact_dir orelse ".");
         if (failures > 0) {
             std.debug.print("{s}Error: {d} artifact(s) not saved{s}\n", .{ RED, failures, RESET });
             return 1;
         }
     }
 
-    return 0;
+    if (job_failed and exit_code == 0) return 1;
+    if (exit_code == 0) return 0;
+    if (exit_code < 1 or exit_code > 255) return 1;
+    const code_u8: u8 = @intCast(exit_code);
+    return code_u8;
 }

@@ -489,16 +489,17 @@ module Un
     # @param public_key [String, nil] Optional API key
     # @param secret_key [String, nil] Optional API secret
     # @param name [String, nil] Optional snapshot name
+    # @param hot [Boolean] Live snapshot without freezing the service (default false)
     # @return [String] Snapshot ID
     # @raise [CredentialsError] If no credentials found
     # @raise [APIError] If API request fails
     #
     # @example
     #     snapshot_id = Un.service_snapshot(service_id, name: "production-backup")
-    def service_snapshot(service_id, public_key: nil, secret_key: nil, name: nil)
+    def service_snapshot(service_id, public_key: nil, secret_key: nil, name: nil, hot: false)
       pk, sk = resolve_credentials(public_key, secret_key)
       xid = validate_path_segment(service_id, 'service_id')
-      data = { hot: false }
+      data = { hot: hot ? true : false }
       data[:name] = name if name
 
       response = make_request('POST', "/services/#{xid}/snapshot", pk, sk, data)
@@ -3397,7 +3398,8 @@ module Un
         execute: nil,
         execute_cmd: nil,
         snapshot: nil,
-        snapshot_name: nil
+        snapshot_name: nil,
+        hot: false
       }
 
       parser = parse_global_options(options) do
@@ -3466,6 +3468,9 @@ module Un
       end
       parser.on('--snapshot-name NAME', 'Name for snapshot') do |v|
         service_opts[:snapshot_name] = v
+      end
+      parser.on('--hot', 'Live snapshot (no freeze)') do
+        service_opts[:hot] = true
       end
 
       parser.parse!(ARGV)
@@ -3539,10 +3544,15 @@ module Un
         end
         result = execute_in_service(service_opts[:execute], cmd, **creds)
         cli_print_execute_result(result)
+        # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
+        # wraps to a false success), matching CLI execute.
+        rc = result['exit_code'].to_i
+        exit(rc.between?(1, 255) ? rc : 1) if rc != 0
       elsif service_opts[:snapshot]
         snapshot_id = service_snapshot(
           service_opts[:snapshot],
           name: service_opts[:snapshot_name],
+          hot: service_opts[:hot],
           **creds
         )
         puts "Snapshot created: #{snapshot_id}"
@@ -3653,6 +3663,8 @@ module Un
           --redeploy ID          Re-run bootstrap
           --execute ID 'cmd'     Run command in service
           --snapshot ID          Create snapshot
+          --snapshot-name NAME   Name for snapshot
+          --hot                  Live snapshot (no freeze)
 
         Env Subcommands:
           ruby un.rb service env status ID    Show vault status

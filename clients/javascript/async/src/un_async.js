@@ -1130,6 +1130,10 @@ async function waitForJob(jobId, publicKey, secretKey, timeout = null) {
     const status = response.status;
 
     if (['completed', 'failed', 'timeout', 'cancelled'].includes(status)) {
+      // Merge a nested "result" object up to top level when "stdout" is absent
+      if (response.stdout === undefined && response.result && typeof response.result === 'object') {
+        return { ...response, ...response.result };
+      }
       return response;
     }
 
@@ -1294,13 +1298,14 @@ async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, eph
  *   publicKey: Optional API key
  *   secretKey: Optional API secret
  *   name: Optional snapshot name
+ *   hot: If true, snapshot a running service without freezing it
  *
  * Returns: Promise<string> (snapshot ID)
  */
-async function serviceSnapshot(serviceId, publicKey, secretKey, name = null) {
+async function serviceSnapshot(serviceId, publicKey, secretKey, name = null, hot = false) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const sid = validatePathSegment(serviceId, 'serviceId');
-  const data = {};
+  const data = { hot };
   if (name) {
     data.name = name;
   }
@@ -3480,12 +3485,23 @@ async function handleService(opts) {
       console.log('---');
       console.log(`Exit code: ${result.exit_code}`);
     }
+    // Propagate non-zero exit codes clamped into 1..255 (1 on failed/timeout/cancelled)
+    const svcCode = Number(result.exit_code);
+    let svcExit = 0;
+    if (Number.isFinite(svcCode) && svcCode !== 0) {
+      svcExit = Math.min(255, Math.max(1, Math.trunc(svcCode)));
+    } else if (['failed', 'timeout', 'cancelled'].includes(result.status)) {
+      svcExit = 1;
+    }
+    if (svcExit !== 0) {
+      process.exit(svcExit);
+    }
     return;
   }
 
   // Snapshot service
   if (opts.snapshot) {
-    const snapshotId = await serviceSnapshot(opts.snapshot, pk, sk, opts.snapshotName);
+    const snapshotId = await serviceSnapshot(opts.snapshot, pk, sk, opts.snapshotName, opts.hot);
     console.log(`Snapshot created: ${snapshotId}`);
     return;
   }

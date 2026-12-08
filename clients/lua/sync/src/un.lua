@@ -954,9 +954,16 @@ function Un.wait_job(job_id, opts)
             require("socket").sleep(wait)
         else
             if job then rate_limited = 0 end
-            if job and job.status == "completed" then return job end
-            if job and job.status == "failed" then
-                Un.set_error("Job failed")
+            local jstatus = type(job) == "table" and job.status or nil
+            if jstatus == "completed" or jstatus == "failed"
+                or jstatus == "timeout" or jstatus == "cancelled" then
+                -- Some job responses nest stdout / stderr / exit_code /
+                -- artifacts under "result": lift them to our top level.
+                if job.stdout == nil and type(job.result) == "table" then
+                    for k, v in pairs(job.result) do job[k] = v end
+                end
+                if jstatus == "completed" then return job end
+                Un.set_error("Job " .. jstatus)
                 return nil
             end
 
@@ -2336,10 +2343,48 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         i = 2
         local action = nil
         local target = nil
+        local create = {}
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
                 action = "list"
+            elseif args[i] == "--name" then
+                i = i + 1
+                create.name = args[i]
+            elseif args[i] == "--ports" then
+                i = i + 1
+                create.ports = {}
+                for p in (args[i] or ""):gmatch("[^,]+") do
+                    local n = tonumber(p)
+                    if not n then
+                        io.stderr:write(RED .. "Error: invalid port '" .. p .. "'" .. RESET .. "\n")
+                        os.exit(1)
+                    end
+                    table.insert(create.ports, n)
+                end
+            elseif args[i] == "--domains" then
+                i = i + 1
+                create.custom_domains = {}
+                for d in (args[i] or ""):gmatch("[^,]+") do
+                    d = d:match("^%s*(.-)%s*$")
+                    if d ~= "" then table.insert(create.custom_domains, d) end
+                end
+                if #create.custom_domains == 0 then create.custom_domains = nil end
+            elseif args[i] == "--type" then
+                i = i + 1
+                create.service_type = args[i]
+            elseif args[i] == "--bootstrap" then
+                i = i + 1
+                create.bootstrap = args[i]
+            elseif args[i] == "--bootstrap-file" then
+                i = i + 1
+                local fh = args[i] and io.open(args[i], "rb")
+                if not fh then
+                    io.stderr:write(RED .. "Error: Bootstrap file not found: " .. tostring(args[i]) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                create.bootstrap_content = fh:read("*a")
+                fh:close()
             elseif args[i] == "--info" then
                 action = "info"
                 i = i + 1
@@ -2398,8 +2443,18 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             if log_out then
                 print(log_out)
             end
+        elseif create.name then
+            create.os = target_os
+            local result = Un.service_create(create)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "service create failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service created" .. RESET)
+            print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
+            os.exit(1)
         end
     elseif cmd == "snapshot" then
         i = 2

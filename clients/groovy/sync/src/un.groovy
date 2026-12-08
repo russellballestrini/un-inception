@@ -944,7 +944,12 @@ def execute(String language, String code, Map options = [:]) {
     if (options.returnArtifact) payload.return_artifact = true
     if (options.returnWasmArtifact) payload.return_wasm_artifact = true
 
-    return apiRequest('/execute', 'POST', payload, publicKey, secretKey)
+    def result = apiRequest('/execute', 'POST', payload, publicKey, secretKey)
+    // HTTP 202 answers with only a job_id: poll GET /jobs/:id until terminal
+    if (result instanceof Map && !result.containsKey('stdout') && result.job_id) {
+        return wait(result.job_id.toString(), options + [publicKey: publicKey, secretKey: secretKey])
+    }
+    return result
 }
 
 /**
@@ -1142,6 +1147,10 @@ def wait(String jobId, Map options = [:]) {
         def status = result.status ?: ''
 
         if (status in terminalStates) {
+            // Merge a nested "result" object up to top level when "stdout" is absent
+            if (result instanceof Map && !result.containsKey('stdout') && result.result instanceof Map) {
+                result = result + result.result
+            }
             if (status == 'failed') {
                 throw new ExecutionError(
                     "Job failed: ${result.error ?: 'Unknown error'}",
@@ -2363,6 +2372,7 @@ class Args {
     Boolean serviceList = false
     String serviceName = null
     String servicePorts = null
+    String serviceDomains = null
     String serviceType = null
     String serviceBootstrap = null
     String serviceBootstrapFile = null
@@ -3212,7 +3222,7 @@ def cmdService(args) {
             println(String.format("%-20s %-15s %-10s %-15s %s", "ID", "Name", "Status", "Ports", "Domains"))
             services.each { s ->
                 def ports = (s.ports ?: []).join(',')
-                def domains = (s.domains ?: []).join(',')
+                def domains = (s.custom_domains ?: s.domains ?: []).join(',')
                 println(String.format("%-20s %-15s %-10s %-15s %s",
                     s.id ?: '', s.name ?: '', s.status ?: '', ports, domains))
             }
@@ -3319,6 +3329,10 @@ def cmdService(args) {
 
         if (args.servicePorts) {
             payload.ports = args.servicePorts.split(',').collect { it.trim().toInteger() }
+        }
+        if (args.serviceDomains) {
+            def domainList = args.serviceDomains.split(',').collect { it.trim() }.findAll { it }
+            if (domainList) payload.custom_domains = domainList
         }
         if (args.serviceType) payload.service_type = args.serviceType
         if (args.serviceBootstrap) payload.bootstrap = args.serviceBootstrap
@@ -3566,6 +3580,9 @@ def parseArgs(argv) {
                 if (args.command == 'snapshot') args.snapshotPorts = argv[++i]
                 else if (args.command == 'image') args.imagePorts = argv[++i]
                 else args.servicePorts = argv[++i]
+                break
+            case '--domains':
+                args.serviceDomains = argv[++i]
                 break
             case '--bootstrap':
                 args.serviceBootstrap = argv[++i]
