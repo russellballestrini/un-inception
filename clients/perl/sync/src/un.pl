@@ -464,7 +464,16 @@ sub execute {
     $body->{return_artifact} = JSON::PP::true if $opts{return_artifact};
     _with_os($body, %opts) or return undef;
     delete $opts{os};
-    return api_request('POST', '/execute', $body, %opts);
+    my $result = api_request('POST', '/execute', $body, %opts);
+    # HTTP 202: {"job_id":...,"status":"pending"|"running"} without stdout;
+    # poll GET /jobs/:id until our job reaches a terminal state.
+    if (ref($result) eq 'HASH' && defined($result->{job_id}) && !ref($result->{job_id})
+        && $result->{job_id} ne '' && !defined($result->{stdout}) && !defined($result->{exit_code})) {
+        my $job_id = $result->{job_id};
+        _seg($job_id) or return undef;
+        return wait_job($job_id, %opts);
+    }
+    return $result;
 }
 
 sub execute_async {
@@ -512,9 +521,16 @@ sub wait_job {
             next;
         }
         $rate_limited = 0 if $job;
-        return $job if $job && $job->{status} eq 'completed';
-        if ($job && $job->{status} eq 'failed') {
-            set_error("Job failed: " . ($job->{error} || 'unknown'));
+        my $status = (ref($job) eq 'HASH' && defined $job->{status}) ? $job->{status} : '';
+        if ($status eq 'completed' || $status eq 'failed'
+            || $status eq 'timeout' || $status eq 'cancelled') {
+            # Some job responses nest stdout / stderr / exit_code / artifacts
+            # under "result": lift them to our top level.
+            if (!defined($job->{stdout}) && ref($job->{result}) eq 'HASH') {
+                $job = { %$job, %{ $job->{result} } };
+            }
+            return $job if $status eq 'completed';
+            set_error("Job $status: " . ($job->{error} || 'unknown'));
             return undef;
         }
 
@@ -1438,7 +1454,10 @@ sub cmd_execute {
         }
     }
 
-    exit($result->{exit_code} || 0);
+    my $rc = $result->{exit_code} // 0;
+    $rc = 1 unless $rc =~ /^-?\d+$/;
+    exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
+    exit 0;
 }
 
 sub cmd_session {

@@ -732,7 +732,7 @@ function Save-UnArtifacts {
 
 function Invoke-Execute {
     param($SourceFile, $EnvVars = @{}, $Network = $null, $Language = $null, $TargetOs = $script:TargetOs,
-          [switch]$Artifacts, [string]$OutputDir = $null)
+          [switch]$Artifacts, [string]$OutputDir = $null, $InputFiles = @(), $Vcpu = $null)
 
     # -o/--output DIR implies -a
     if ($OutputDir) { $Artifacts = $true }
@@ -772,6 +772,12 @@ function Invoke-Execute {
     if ($Network) {
         $payload["network_mode"] = $Network
     }
+    if ($InputFiles -and @($InputFiles).Count -gt 0) {
+        $payload["input_files"] = @($InputFiles)
+    }
+    if ($Vcpu) {
+        $payload["vcpu"] = [int]$Vcpu
+    }
     if ($Artifacts) {
         $payload["return_artifact"] = $true
     }
@@ -794,7 +800,10 @@ function Invoke-Execute {
     $names = @($result.PSObject.Properties.Name)
     $rc = 0
     if ($names -contains "exit_code" -and $null -ne $result.exit_code) {
-        $rc = [int]$result.exit_code
+        try { $rc = [long]$result.exit_code } catch { $rc = 1 }
+        # Clamp a non-zero remote exit code into 1..255 so it never wraps to 0
+        if ($rc -ne 0 -and ($rc -lt 1 -or $rc -gt 255)) { $rc = 1 }
+        $rc = [int]$rc
     } elseif (@("failed", "timeout", "cancelled") -contains "$($result.status)") {
         [Console]::Error.WriteLine("Error: job $($result.status)")
         $rc = 1
@@ -1706,6 +1715,21 @@ function Invoke-Snapshot {
 $JOB_TERMINAL_STATUSES = @("completed", "failed", "timeout", "cancelled")
 $JOB_POLL_MAX_SECONDS = 900
 
+# Some job responses nest stdout / stderr / exit_code / artifacts under a
+# "result" object: when top-level stdout is absent, lift them to our top level.
+function Expand-NestedJobResult {
+    param($Job)
+    if ($null -eq $Job) { return $Job }
+    $names = @($Job.PSObject.Properties.Name)
+    if ($names -contains "stdout" -or -not ($names -contains "result")) { return $Job }
+    $nested = $Job.result
+    if ($nested -isnot [System.Management.Automation.PSCustomObject]) { return $Job }
+    foreach ($p in $nested.PSObject.Properties) {
+        $Job | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force
+    }
+    return $Job
+}
+
 # POST /services/:id/execute answers a synchronous run with stdout, but an
 # async run (HTTP 202) with only {job_id}. Then we poll GET /jobs/:job_id
 # until a terminal status and return our job result. Exits non-zero on an
@@ -1718,7 +1742,7 @@ function Resolve-ServiceExecResult {
     }
     $names = @($Result.PSObject.Properties.Name)
     if ($names -contains "stdout" -or -not ($names -contains "job_id")) {
-        return $Result
+        return (Expand-NestedJobResult $Result)
     }
     $jobId = "$($Result.job_id)"
     if ($jobId.Length -eq 0 -or $jobId.Length -gt 128 -or $jobId -cnotmatch '^[A-Za-z0-9_-]+\z') {
@@ -1732,7 +1756,7 @@ function Resolve-ServiceExecResult {
         if ($r.Success) {
             $job = $r.Response
             if ($job -and $JOB_TERMINAL_STATUSES -contains "$($job.status)") {
-                return $job
+                return (Expand-NestedJobResult $job)
             }
         } else {
             $code = [int]$r.StatusCode
@@ -1964,6 +1988,15 @@ function Invoke-Service {
 
         if ($CmdArgs -contains "--unfreeze-on-demand") {
             $payload["unfreeze_on_demand"] = $true
+        }
+
+        if ($CmdArgs -contains "--domains") {
+            $dIdx = [array]::IndexOf($CmdArgs, "--domains")
+            $domains = @("$($CmdArgs[$dIdx + 1])" -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($domains.Count -gt 0) {
+                # @(...) so a single domain still serializes as a JSON array
+                $payload["custom_domains"] = @($domains)
+            }
         }
 
         # Parse input files
@@ -2598,9 +2631,12 @@ if ($effectiveArgs[0] -eq "session") {
     $inlineLanguage = $null
     $artifacts = $false
     $outputDir = $null
+    $inputFiles = @()
+    $vcpu = $null
 
     for ($i = 0; $i -lt $effectiveArgs.Count; $i++) {
-        switch ($effectiveArgs[$i]) {
+        # Case-sensitive: -f (basename into /tmp/) and -F (path preserved) differ
+        switch -CaseSensitive ($effectiveArgs[$i]) {
             "-a" { $artifacts = $true }
             "--artifacts" { $artifacts = $true }
             { $_ -eq "-o" -or $_ -eq "--output" } {
@@ -2612,13 +2648,46 @@ if ($effectiveArgs[0] -eq "session") {
                 $artifacts = $true
                 $i++
             }
-            "-e" {
-                $kv = $effectiveArgs[$i+1] -split "=", 2
+            { $_ -eq "-e" -or $_ -eq "--env" } {
+                $kv = "$($effectiveArgs[$i+1])" -split "=", 2
+                if ($kv.Count -lt 2 -or -not $kv[0]) {
+                    [Console]::Error.WriteLine("Error: Invalid env format '$($effectiveArgs[$i+1])' (expected KEY=VAL)")
+                    exit 2
+                }
                 $envVars[$kv[0]] = $kv[1]
                 $i++
             }
-            "-n" { $network = $effectiveArgs[$i+1]; $i++ }
-            "-s" { $inlineLanguage = $effectiveArgs[$i+1]; $i++ }
+            { $_ -ceq "-f" -or $_ -eq "--file" -or $_ -ceq "-F" -or $_ -eq "--file-path" } {
+                $opt = $effectiveArgs[$i]
+                if (($i + 1) -ge $effectiveArgs.Count -or -not $effectiveArgs[$i+1]) {
+                    [Console]::Error.WriteLine("Error: $opt requires a file")
+                    exit 1
+                }
+                $filepath = "$($effectiveArgs[$i+1])"
+                try {
+                    $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $filepath -ErrorAction Stop).ProviderPath)
+                } catch {
+                    [Console]::Error.WriteLine("Error: Failed to read input file '${filepath}': $_")
+                    exit 1
+                }
+                $fname = if ($opt -ceq "-F" -or $opt -eq "--file-path") { $filepath } else { [System.IO.Path]::GetFileName($filepath) }
+                $inputFiles += @{
+                    filename = $fname
+                    content = [Convert]::ToBase64String($bytes)
+                }
+                $i++
+            }
+            { $_ -eq "-n" -or $_ -eq "--network" } { $network = $effectiveArgs[$i+1]; $i++ }
+            { $_ -eq "-v" -or $_ -eq "--vcpu" } {
+                $v = "$($effectiveArgs[$i+1])"
+                if ($v -notmatch '^[0-9]+$' -or [int]$v -le 0) {
+                    [Console]::Error.WriteLine("Error: invalid vcpu '$v' (expected a positive integer)")
+                    exit 1
+                }
+                $vcpu = [int]$v
+                $i++
+            }
+            { $_ -eq "-s" -or $_ -eq "--shell" } { $inlineLanguage = $effectiveArgs[$i+1]; $i++ }
             default {
                 if ($effectiveArgs[$i].StartsWith("-")) {
                     Write-Error "${RED}Unknown option: $($effectiveArgs[$i])${RESET}"
@@ -2636,5 +2705,5 @@ if ($effectiveArgs[0] -eq "session") {
     }
 
     Invoke-Execute -SourceFile $sourceFile -EnvVars $envVars -Network $network -Language $inlineLanguage `
-        -Artifacts:$artifacts -OutputDir $outputDir
+        -Artifacts:$artifacts -OutputDir $outputDir -InputFiles $inputFiles -Vcpu $vcpu
 }

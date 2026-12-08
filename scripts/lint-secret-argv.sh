@@ -632,5 +632,124 @@ if [ -n "$ocaml_exec_hits" ]; then
     fail=1
 fi
 
+# Wave 36: Rust JobStatus must carry "stdout" and "result": GET /jobs/:id may
+# return output at our top level or nested under "result", and a struct
+# without those fields silently drops it.
+rust_jobstatus_hits=""
+for f in clients/rust/sync/src/lib.rs clients/rust/async/src/lib.rs; do
+    [ -f "$f" ] || continue
+    body=$(awk '/pub struct JobStatus[[:space:]]*\{/ { p = 1 } p { print } p && /^[[:space:]]*\}/ { exit }' "$f")
+    if [ -z "$body" ]; then
+        rust_jobstatus_hits="$rust_jobstatus_hits$f: no pub struct JobStatus
+"
+        continue
+    fi
+    for field in stdout result; do
+        printf '%s\n' "$body" | grep -qE "^[[:space:]]*pub[[:space:]]+$field[[:space:]]*:" \
+            || rust_jobstatus_hits="$rust_jobstatus_hits$f: JobStatus lacks pub $field
+"
+    done
+done
+if [ -n "$rust_jobstatus_hits" ]; then
+    echo "FAIL: Rust JobStatus must declare stdout and result fields (nested job output)"
+    printf '%s' "$rust_jobstatus_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 36: AwaitServiceExecJob / awaitServiceExecJob must not poll forever.
+# A while (true) / while finished.IsNone loop needs a deadline or max-poll
+# check inside our function. Bodies: brace matching (C#, Dart) or our next
+# column-0 line (F#).
+unbounded_poll_hits=$(awk '
+    function report(   k) {
+        if (loop_line && !bounded) print F ":" loop_line ":" loop_text
+        in_fn = 0; loop_line = 0; bounded = 0; depth = 0; opened = 0
+    }
+    FNR == 1 { if (in_fn) report(); F = FILENAME; fs = (F ~ /\.fs$/) }
+    {
+        line = $0
+        if (in_fn && fs && FNR > start && line ~ /^[^[:space:]]/ && line !~ /^[[:space:]]*$/) report()
+        if (!in_fn && (line ~ />[[:space:]]+[Aa]waitServiceExecJob(Async)?[[:space:]]*\(/ ||
+                       line ~ /^let[[:space:]]+(rec[[:space:]]+)?awaitServiceExecJob[[:space:]]/)) {
+            in_fn = 1; start = FNR; loop_line = 0; bounded = 0; depth = 0; opened = 0
+        }
+        if (!in_fn) next
+        if (line ~ /while[[:space:]]*\(?[[:space:]]*true[[:space:]]*\)?/ || line ~ /while[[:space:]]+finished\.IsNone/) {
+            if (!loop_line) { loop_line = FNR; loop_text = line }
+        }
+        if (line ~ /[Dd]eadline|[Mm]ax_?[Pp]oll|MAX_POLL|[Ee]lapsed|Stopwatch|(pollCount|polls)[[:space:]]*>=?[[:space:]]*[A-Za-z0-9_]/) bounded = 1
+        if (!fs) {
+            o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line)
+            depth += o - c
+            if (o > 0) opened = 1
+            if (opened && depth <= 0) report()
+        }
+    }
+    END { if (in_fn) report() }' \
+    $(ls clients/dotnet/*/src/Un.cs clients/csharp/sync/src/Un.cs clients/dart/sync/src/un.dart clients/fsharp/sync/src/un.fs 2>/dev/null) \
+    | sed 's/[[:space:]]\{2,\}/ /g' | sort -u)
+if [ -n "$unbounded_poll_hits" ]; then
+    echo "FAIL: service-exec job polling loop has no deadline / max-poll bound"
+    echo "$unbounded_poll_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 36: our .NET async SDK must export Version() like every other SDK.
+if [ -f clients/dotnet/async/src/Un.cs ] \
+    && ! grep -qE 'public[[:space:]]+static[[:space:]]+string[[:space:]]+Version[[:space:]]*\([[:space:]]*\)' clients/dotnet/async/src/Un.cs; then
+    echo "FAIL: clients/dotnet/async/src/Un.cs lacks public static string Version()"
+    fail=1
+fi
+
+# Wave 36: Haskell CLI must write remote stderr to stderr, not stdout.
+hs_stderr_hits=$(grep -nHE 'putStr[[:space:]]*\$[[:space:]]*red[[:space:]]*\+\+[[:space:]]*stderr' \
+    clients/haskell/sync/src/un.hs 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT")
+if [ -n "$hs_stderr_hits" ]; then
+    echo "FAIL: Haskell prints remote stderr with putStr (stdout); use hPutStr stderr"
+    echo "$hs_stderr_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 36: COBOL / Fortran / Forth / Prolog shell out to jq; a bare
+# '.stdout // empty' misses job output nested under .result (202 polling).
+nested_jq_hits=$(grep -nHE "jq -r ['\"]\\.stdout // empty['\"]" \
+    clients/cobol/sync/src/un.cob clients/fortran/sync/src/un.f90 \
+    clients/forth/sync/src/un.forth clients/prolog/sync/src/un.pro 2>/dev/null \
+    | grep -v '\.result\.stdout' | sort -u)
+if [ -n "$nested_jq_hits" ]; then
+    echo "FAIL: jq '.stdout // empty' without a .result.stdout fallback (nested job output)"
+    echo "$nested_jq_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 36: in Bash and Tcl, -o / --output DIR implies -a: our -o parse branch
+# must set RETURN_ARTIFACTS=1 / want_artifacts 1 within 6 lines.
+o_implies_a_hits=""
+for spec in 'clients/bash/sync/src/un.sh:RETURN_ARTIFACTS=1' 'clients/tcl/sync/src/un.tcl:want_artifacts 1'; do
+    f="${spec%%:*}"
+    want="${spec#*:}"
+    [ -f "$f" ] || continue
+    res=$(awk -v want="$want" '
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                if (index(L[i], "\"-o\"") == 0 || index(L[i], "\"--output\"") == 0) continue
+                found++
+                ok = 0
+                for (j = i; j <= i + 6 && j <= NR; j++) if (index(L[j], want)) { ok = 1; break }
+                if (!ok) print FILENAME ":" i ":" L[i]
+            }
+            if (!found) print FILENAME ": no -o / --output parse found"
+        }' "$f")
+    [ -n "$res" ] && o_implies_a_hits="$o_implies_a_hits$res
+"
+done
+if [ -n "$o_implies_a_hits" ]; then
+    echo "FAIL: -o / --output must also enable artifacts (-o implies -a) in Bash / Tcl"
+    printf '%s' "$o_implies_a_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

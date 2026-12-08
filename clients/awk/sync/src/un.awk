@@ -634,6 +634,45 @@ function execute(filename    , ext, language, code, line) {
     execute_code(language, code)
 }
 
+# Execute options gathered by the CLI loop (-e/-f/-F/-n/-v): EXEC_ENV_N /
+# EXEC_ENV_K[i] / EXEC_ENV_V[i], EXEC_FILE_N / EXEC_FILE[i] / EXEC_FILE_KEEP[i],
+# EXEC_NETWORK, EXEC_VCPU. Returns the extra ",key:value" JSON members.
+function exec_opts_json(    out, i, fname, b64, cmd) {
+    out = ""
+    if (EXEC_ENV_N > 0) {
+        out = out ",\"env\":{"
+        for (i = 1; i <= EXEC_ENV_N; i++) {
+            if (i > 1) out = out ","
+            out = out "\"" escape_json(EXEC_ENV_K[i]) "\":\"" escape_json(EXEC_ENV_V[i]) "\""
+        }
+        out = out "}"
+    }
+    if (EXEC_FILE_N > 0) {
+        out = out ",\"input_files\":["
+        for (i = 1; i <= EXEC_FILE_N; i++) {
+            if (system("test -f " shq(EXEC_FILE[i]) " -a -r " shq(EXEC_FILE[i])) != 0) {
+                print RED "Error: Failed to read input file '" EXEC_FILE[i] "'" RESET > "/dev/stderr"
+                exit 1
+            }
+            b64 = read_and_base64(EXEC_FILE[i])
+            if (EXEC_FILE_KEEP[i]) {
+                fname = EXEC_FILE[i]
+            } else {
+                cmd = "basename -- " shq(EXEC_FILE[i])
+                fname = ""
+                cmd | getline fname
+                close(cmd)
+            }
+            if (i > 1) out = out ","
+            out = out "{\"filename\":\"" escape_json(fname) "\",\"content\":\"" b64 "\"}"
+        }
+        out = out "]"
+    }
+    if (EXEC_NETWORK != "") out = out ",\"network_mode\":\"" escape_json(EXEC_NETWORK) "\""
+    if (EXEC_VCPU != "") out = out ",\"vcpu\":" vcpu_int(EXEC_VCPU)
+    return out
+}
+
 function execute_code(language, code    , api_key, rc, art_rc) {
     get_api_keys()
     api_key = GLOBAL_PUBLIC_KEY
@@ -643,7 +682,7 @@ function execute_code(language, code    , api_key, rc, art_rc) {
 
     # Build JSON
     json = "{\"language\":\"" escape_json(language) "\",\"code\":\"" escaped_code "\"" os_json(TARGET_OS) \
-           (RETURN_ARTIFACTS ? ",\"return_artifact\":true" : "") "}"
+           (RETURN_ARTIFACTS ? ",\"return_artifact\":true" : "") exec_opts_json() "}"
 
     # Write to temp file
     tmp = body_file(json)
@@ -692,7 +731,8 @@ function execute_code(language, code    , api_key, rc, art_rc) {
     # remote exit code first and artifact failures second.
     art_rc = 0
     if (RETURN_ARTIFACTS) art_rc = save_artifacts(response, ARTIFACTS_DIR)
-    if (rc != 0) exit rc
+    # Clamp a non-zero remote exit code into 1..255 so it never wraps to 0.
+    if (rc != 0) exit ((rc < 1 || rc > 255) ? 1 : rc)
     if (art_rc != 0) exit 1
     exit 0
 }
@@ -3742,6 +3782,32 @@ END {
             }
             ARTIFACTS_DIR = ARGV[++_xi]
             RETURN_ARTIFACTS = 1
+        } else if ((ARGV[_xi] == "-e" || ARGV[_xi] == "--env" || ARGV[_xi] == "-f" || ARGV[_xi] == "--file" || \
+                    ARGV[_xi] == "-F" || ARGV[_xi] == "--file-path" || ARGV[_xi] == "-n" || ARGV[_xi] == "--network" || \
+                    ARGV[_xi] == "-v" || ARGV[_xi] == "--vcpu")) {
+            if (_xi + 1 >= ARGC || ARGV[_xi + 1] == "") {
+                print RED "Error: " ARGV[_xi] " requires a value" RESET > "/dev/stderr"
+                exit 1
+            }
+            _opt = ARGV[_xi]; _val = ARGV[++_xi]
+            if (_opt == "-e" || _opt == "--env") {
+                _eq = index(_val, "=")
+                if (_eq <= 1) {
+                    print RED "Error: Invalid env format '" _val "' (expected KEY=VAL)" RESET > "/dev/stderr"
+                    exit 2
+                }
+                EXEC_ENV_N++
+                EXEC_ENV_K[EXEC_ENV_N] = substr(_val, 1, _eq - 1)
+                EXEC_ENV_V[EXEC_ENV_N] = substr(_val, _eq + 1)
+            } else if (_opt == "-f" || _opt == "--file" || _opt == "-F" || _opt == "--file-path") {
+                EXEC_FILE_N++
+                EXEC_FILE[EXEC_FILE_N] = _val
+                EXEC_FILE_KEEP[EXEC_FILE_N] = (_opt == "-F" || _opt == "--file-path")
+            } else if (_opt == "-n" || _opt == "--network") {
+                EXEC_NETWORK = _val
+            } else {
+                EXEC_VCPU = _val
+            }
         } else if ((ARGV[_xi] == "-p" || ARGV[_xi] == "-k" || ARGV[_xi] == "--account") && _xi + 1 < ARGC) {
             _xi++
         } else {
