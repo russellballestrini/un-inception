@@ -1022,7 +1022,7 @@ validateKeys = do
   apiKey <- getApiKey
   -- Raw POST: an invalid/expired key answers non-2xx with a JSON body our
   -- callers inspect, so this must not fail on status.
-  (_, _, stdout, _) <- curlPostRaw (apiBase ++ "/keys/validate") "{}"
+  (_, _, stdout, _) <- curlPostRaw (apiBase ++ "/keys/validate") ""
   return stdout
 
 -- ============================================================================

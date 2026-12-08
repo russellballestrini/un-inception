@@ -711,6 +711,13 @@ wait <- function(job_id, poll_interval = 1, max_wait = 300,
         result <- get_job(job_id, creds$public_key, creds$secret_key)
 
         if (!is.null(result$status) && result$status %in% c("completed", "failed", "timeout", "cancelled")) {
+            # Some responses nest output under $result; flatten it when top-level
+            # stdout is absent, keeping top-level status/job_id authoritative
+            if (is.list(result$result) && is.null(result$stdout)) {
+                for (k in c("stdout", "stderr", "exit_code", "error", "artifacts")) {
+                    if (is.null(result[[k]]) && !is.null(result$result[[k]])) result[[k]] <- result$result[[k]]
+                }
+            }
             return(result)
         }
 
@@ -1957,7 +1964,7 @@ cmd_paas <- function(args, account_index = -1) {
 validate_keys <- function(public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     timestamp <- as.integer(Sys.time())
-    body <- "{}"
+    body <- ""
     message <- paste(timestamp, "POST", "/keys/validate", body, sep = ":")
     signature <- compute_signature(creds$secret_key, message)
 

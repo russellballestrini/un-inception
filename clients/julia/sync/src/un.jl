@@ -3597,7 +3597,7 @@ function validate_keys(;
 
     url = API_BASE * "/keys/validate"
     timestamp = Int64(floor(time()))
-    body = "{}"
+    body = ""
     signature = compute_signature(sk, timestamp, "POST", "/keys/validate", body)
 
     headers = [
