@@ -2437,6 +2437,17 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "logs"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--resize" then
+                action = "resize"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--vcpu" or args[i] == "-v" then
+                i = i + 1
+                create.vcpu = tonumber(args[i])
+                if not create.vcpu then
+                    io.stderr:write(RED .. "Error: --vcpu requires an integer (1-8)" .. RESET .. "\n")
+                    os.exit(1)
+                end
             end
             i = i + 1
         end
@@ -2475,6 +2486,22 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             if log_out then
                 print(log_out)
             end
+        elseif action == "resize" then
+            local vcpu = create.vcpu
+            if not vcpu then
+                io.stderr:write(RED .. "Error: --resize requires --vcpu N (1-8)" .. RESET .. "\n")
+                os.exit(1)
+            end
+            if vcpu ~= math.floor(vcpu) or vcpu < 1 or vcpu > 8 then
+                io.stderr:write(RED .. "Error: --vcpu must be between 1 and 8" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.service_resize(target, vcpu)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "resize failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service resized to " .. vcpu .. " vCPU, " .. (vcpu * 2) .. " GB RAM: " .. target .. RESET)
         elseif action == "snapshot" then
             local result = Un.snapshot_service(target, snap)
             if not result then
@@ -2493,7 +2520,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then

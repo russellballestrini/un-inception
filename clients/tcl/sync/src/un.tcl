@@ -1779,7 +1779,7 @@ Requires a partner API key with log access enabled."
     }
 
     proc cmd_service {args} {
-        variable GREEN; variable RESET
+        variable GREEN; variable RED; variable RESET
         set action ""
         set target ""
         set name ""
@@ -1787,6 +1787,7 @@ Requires a partner API key with log access enabled."
         set domains ""
         set snap_name ""
         set hot false
+        set svc_vcpu ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1802,6 +1803,8 @@ Requires a partner API key with log access enabled."
                 --lock { set action "lock"; incr i; set target [lindex $args $i] }
                 --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
                 --logs { set action "logs"; incr i; set target [lindex $args $i] }
+                --resize { set action "resize"; incr i; set target [lindex $args $i] }
+                --vcpu - -v { incr i; set svc_vcpu [lindex $args $i] }
                 --name { incr i; set name [lindex $args $i] }
                 --ports { incr i; set ports [lindex $args $i] }
                 --domains { incr i; set domains [lindex $args $i] }
@@ -1846,6 +1849,18 @@ Requires a partner API key with log access enabled."
                     puts [dict get $result logs]
                 }
             }
+            resize {
+                if {$svc_vcpu eq ""} {
+                    puts stderr "${RED}Error: --resize requires --vcpu N (1-8)${RESET}"
+                    exit 1
+                }
+                if {![string is integer -strict $svc_vcpu] || $svc_vcpu < 1 || $svc_vcpu > 8} {
+                    puts stderr "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}"
+                    exit 1
+                }
+                service_resize $target $svc_vcpu
+                puts "${GREEN}Service resized to $svc_vcpu vCPU, [expr {$svc_vcpu * 2}] GB RAM: $target${RESET}"
+            }
             snapshot {
                 set result [snapshot_service $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
@@ -1857,7 +1872,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\]"
                     exit 1
                 }
             }

@@ -1518,6 +1518,7 @@ contains
         write(*, '(A)') '  --freeze ID     Freeze service'
         write(*, '(A)') '  --unfreeze ID   Unfreeze service'
         write(*, '(A)') '  --destroy ID    Destroy service'
+        write(*, '(A)') '  --redeploy ID   Redeploy service (re-run bootstrap)'
         write(*, '(A)') '  --resize ID     Resize service (with -v N)'
         write(*, '(A)') '  --domains D1,D2 Custom domains (with --name)'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
@@ -1975,6 +1976,12 @@ contains
                     call get_arg(i+1, service_id)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--redeploy') then
+                operation = 'redeploy'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                end if
             else if (trim(arg) == '--resize') then
                 operation = 'resize'
                 if (i+1 <= arg_count()) then
@@ -2140,6 +2147,16 @@ contains
                 ') || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Service unfreezing: $UN_ID"'
             call run_cli(full_cmd)
+        else if (trim(operation) == 'redeploy' .and. len_trim(service_id) > 0) then
+            write(full_cmd, '(20A)') &
+                'BODY="{}"; TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/services/$UN_ID/redeploy:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/redeploy" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Service redeployed: $UN_ID"'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'snapshot' .and. len_trim(service_id) > 0) then
             ! Live snapshot: --hot sends "hot": true (no freeze)
             write(full_cmd, '(20A)') &
@@ -2290,7 +2307,7 @@ contains
                 'else echo "$RESP" | jq .; fi'
             call run_cli(full_cmd)
         else
-            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --snapshot, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
+            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --snapshot, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
         end if
     end subroutine handle_service

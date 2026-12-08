@@ -2049,6 +2049,7 @@ cmd_service() {
     local domains=""
     local snapshot_name=""
     local hot="false"
+    local svc_vcpu=""
     local -a files=()
 
     while [ $# -gt 0 ]; do
@@ -2065,6 +2066,8 @@ cmd_service() {
             --unlock) action="unlock"; target="$2"; shift ;;
             --logs) action="logs"; target="$2"; shift ;;
             --redeploy) action="redeploy"; target="$2"; shift ;;
+            --resize) action="resize"; target="$2"; shift ;;
+            -v|--vcpu) svc_vcpu="$2"; shift ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
             --domains) domains="$2"; shift ;;
@@ -2145,6 +2148,18 @@ cmd_service() {
             result=$(service_redeploy "$target" "$bootstrap" "$input_files_json")
             echo -e "${GREEN}Service redeployed: $target${RESET}"
             ;;
+        resize)
+            if [ -z "$svc_vcpu" ]; then
+                echo -e "${RED}Error: --resize requires --vcpu N (1-8)${RESET}" >&2
+                exit 1
+            fi
+            if ! [[ "$svc_vcpu" =~ ^[0-9]+$ ]] || [ "$svc_vcpu" -lt 1 ] || [ "$svc_vcpu" -gt 8 ]; then
+                echo -e "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}" >&2
+                exit 1
+            fi
+            service_resize "$target" "$svc_vcpu" >/dev/null || exit 1
+            echo -e "${GREEN}Service resized to $svc_vcpu vCPU, $((svc_vcpu * 2)) GB RAM: $target${RESET}"
+            ;;
         snapshot)
             local result
             result=$(snapshot_service "$target" "$snapshot_name" "$hot") || exit 1
@@ -2158,7 +2173,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--redeploy ID|--name NAME" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--redeploy ID|--resize ID -v N|--name NAME" >&2
                 exit 1
             fi
             ;;
@@ -2392,6 +2407,7 @@ Service options:
   --unlock ID   Unlock service
   --logs ID     Get service logs
   --redeploy ID Re-run bootstrap (supports -f, --bootstrap)
+  --resize ID   Resize service (requires -v/--vcpu N, 1-8)
   --name NAME   Create service with name
   --ports PORTS Service ports (comma-separated)
   --bootstrap CMD       Bootstrap command

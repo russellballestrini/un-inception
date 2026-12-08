@@ -833,6 +833,29 @@ variable pa-i
     script-run
 ;
 
+\ Service redeploy (re-run bootstrap in place)
+: service-redeploy ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY='{}'" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/redeploy:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/redeploy\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && printf '\\033[32mService redeployed: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 \ Service env status
 : service-env-status ( addr len -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1502,6 +1525,16 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" --redeploy" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --redeploy requires service ID" type cr
+            1 (bye)
+        then
+        3 sarg service-redeploy
+        last-rc @ (bye)
+    then
+
     2dup s\" --snapshot" compare 0= if
         2drop
         argc @ 4 < if
@@ -1641,7 +1674,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 
