@@ -150,6 +150,11 @@
       *> reach our execute script as UN_ARTIFACTS / UN_OUT_DIR
        01  WS-ARTIFACTS        PIC X(1) VALUE "0".
        01  WS-OUT-DIR          PIC X(1024) VALUE SPACES.
+      *> -n/--network MODE (execute, session, service create):
+      *> zerotrust or semitrusted; reaches jq as env.UN_NETWORK and is
+      *> sent as "network_mode" (left out when SPACES; API default)
+       01  WS-NETWORK          PIC X(16) VALUE SPACES.
+       01  WS-NET-VAL          PIC X(256) VALUE SPACES.
       *> Artifact saver (POSIX sh). Usage:
       *>   sh -c "$UNSB_SAVEART" _ RESULT_JSON_FILE OUT_DIR
       *> Writes each .artifacts[] entry (content_base64, else content)
@@ -355,7 +360,11 @@
                    AND WS-ARG1 NOT = "-o"
                    AND WS-ARG1 NOT = "--output"
                    AND WS-ARG1(1:9) NOT = "--output="
+                   AND WS-ARG1 NOT = "-n"
+                   AND WS-ARG1 NOT = "--network"
                EVALUATE TRUE
+                   WHEN WS-ARG1 = "-n" OR WS-ARG1 = "--network"
+                       PERFORM PARSE-NETWORK-FLAG
                    WHEN WS-ARG1 = "--account"
                        ACCEPT WS-ACCOUNT-STR FROM ARGUMENT-VALUE
                        MOVE FUNCTION NUMVAL(WS-ACCOUNT-STR)
@@ -382,6 +391,8 @@
                DISPLAY "  paas logs     Fetch or stream platform logs "
                    "(partner keys; see paas logs -h)" UPON SYSERR
                DISPLAY "  --os OS   Target OS: linux (default) or freebsd "
+                   "(execute, session, service)" UPON SYSERR
+               DISPLAY "  -n MODE   Network: zerotrust or semitrusted "
                    "(execute, session, service)" UPON SYSERR
                MOVE 1 TO RETURN-CODE
                STOP RUN
@@ -598,6 +609,30 @@
                DELIMITED BY SIZE INTO WS-OS-JQ
            END-STRING.
 
+       PARSE-NETWORK-FLAG.
+      *> -n MODE / --network MODE: zerotrust or semitrusted. Our flag
+      *> was just read; ACCEPT takes its value from our next argument.
+           MOVE SPACES TO WS-NET-VAL.
+           ACCEPT WS-NET-VAL FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-NET-VAL
+           END-ACCEPT.
+           IF WS-NET-VAL = SPACES
+               DISPLAY "Error: -n/--network requires a value: "
+                   "zerotrust or semitrusted" UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           IF WS-NET-VAL(17:) NOT = SPACES
+               OR (WS-NET-VAL(1:16) NOT = "zerotrust"
+                   AND WS-NET-VAL(1:16) NOT = "semitrusted")
+               DISPLAY "Error: invalid network mode '"
+                   FUNCTION TRIM(WS-NET-VAL)
+                   "' (expected zerotrust or semitrusted)" UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF.
+           MOVE WS-NET-VAL(1:16) TO WS-NETWORK.
+
        PARSE-ARTIFACT-FLAG.
       *> -a/--artifacts, or -o/--output DIR / --output=DIR (implies -a)
            IF WS-ARG1 = "-a" OR WS-ARG1 = "--artifacts"
@@ -631,6 +666,9 @@
                    OR WS-ARG1 = "-o" OR WS-ARG1 = "--output"
                    OR WS-ARG1(1:9) = "--output="
                    PERFORM PARSE-ARTIFACT-FLAG
+               END-IF
+               IF WS-ARG1 = "-n" OR WS-ARG1 = "--network"
+                   PERFORM PARSE-NETWORK-FLAG
                END-IF
                MOVE SPACES TO WS-ARG1
                ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
@@ -680,6 +718,14 @@
       *> Parse session arguments (simplified)
       *> For full implementation, would need to parse multiple args
            ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
+      *> -n/--network MODE may lead our session options
+           PERFORM UNTIL WS-ARG2 NOT = "-n" AND WS-ARG2 NOT = "--network"
+               PERFORM PARSE-NETWORK-FLAG
+               MOVE SPACES TO WS-ARG2
+               ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG2
+               END-ACCEPT
+           END-PERFORM.
 
            IF WS-ARG2 = "-l" OR WS-ARG2 = "--list"
                PERFORM SESSION-LIST
@@ -712,6 +758,14 @@
 
       *> Parse service arguments
            ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
+      *> -n/--network MODE may come before --name (service create)
+           PERFORM UNTIL WS-ARG2 NOT = "-n" AND WS-ARG2 NOT = "--network"
+               PERFORM PARSE-NETWORK-FLAG
+               MOVE SPACES TO WS-ARG2
+               ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG2
+               END-ACCEPT
+           END-PERFORM.
 
            IF WS-ARG2 = "-l" OR WS-ARG2 = "--list"
                PERFORM SERVICE-LIST
@@ -871,7 +925,9 @@
                "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
                "'{language: $l, code: .} + (if $os != """" then "
                "{os: $os} else {} end) + (if env.UN_ARTIFACTS == ""1"" "
-               "then {return_artifact: true} else {} end)' "
+               "then {return_artifact: true} else {} end) + "
+               "(if (env.UN_NETWORK // """") != """" then "
+               "{network_mode: env.UN_NETWORK} else {} end)' "
                "< ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
@@ -989,6 +1045,8 @@
                    ELSE
                        MOVE WS-ARG3 TO WS-INPUT-FILES
                    END-IF
+               ELSE IF WS-ARG3 = "-n" OR WS-ARG3 = "--network"
+                   PERFORM PARSE-NETWORK-FLAG
                ELSE
                    IF WS-ARG3(1:1) = "-"
                        STRING "Unknown option: " FUNCTION TRIM(WS-ARG3)
@@ -999,7 +1057,7 @@
                        MOVE 1 TO RETURN-CODE
                        STOP RUN
                    END-IF
-               END-IF
+               END-IF END-IF
                ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
            END-PERFORM.
 
@@ -1017,6 +1075,8 @@
                "'{filename: $n, content: .}' >> ""$FL"" || exit 1; done; "
                "JSON=$(jq -sc --arg os ""$UN_OS"" '{shell: ""bash""} + "
                "(if $os != """" then {os: $os} else {} end) + "
+               "(if (env.UN_NETWORK // """") != """" then "
+               "{network_mode: env.UN_NETWORK} else {} end) + "
                "(if length > 0 then {input_files: .} else {} end)' "
                """$FL"") || exit 1; "
                "TS=$(date +%s); "
@@ -1243,6 +1303,8 @@
                    END-IF
                ELSE IF WS-ARG3 = "--env-file"
                    ACCEPT WS-SVC-ENV-FILE FROM ARGUMENT-VALUE
+               ELSE IF WS-ARG3 = "-n" OR WS-ARG3 = "--network"
+                   PERFORM PARSE-NETWORK-FLAG
                ELSE IF WS-ARG3 = "-f"
                    ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
                    IF WS-INPUT-FILES NOT = SPACES
@@ -1254,7 +1316,7 @@
                        MOVE WS-ARG3 TO WS-INPUT-FILES
                    END-IF
                END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
-               END-IF
+               END-IF END-IF
       *> One END-IF per ELSE IF above, so this ACCEPT runs every pass.
       *> Past our last argument ACCEPT leaves WS-ARG3 unchanged: clear it
       *> so our loop ends instead of re-reading our last flag forever
@@ -1382,7 +1444,9 @@
                "+ (if $u != """" then {unfreeze_on_demand: ($u | "
                "ascii_downcase | test(""^(true|1|yes|on)$""))} "
                "else {} end) "
-               "+ (if $os != """" then {os: $os} else {} end)') "
+               "+ (if $os != """" then {os: $os} else {} end) "
+               "+ (if (env.UN_NETWORK // """") != """" then "
+               "{network_mode: env.UN_NETWORK} else {} end)') "
                "|| exit 1; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services:$BODY"" | "
@@ -2893,6 +2957,8 @@
            DISPLAY WS-FILENAME UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_ARTIFACTS" UPON ENVIRONMENT-NAME.
            DISPLAY WS-ARTIFACTS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_NETWORK" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-NETWORK UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_OUT_DIR" UPON ENVIRONMENT-NAME.
            DISPLAY WS-OUT-DIR UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_LANG" UPON ENVIRONMENT-NAME.

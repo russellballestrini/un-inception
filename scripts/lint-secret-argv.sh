@@ -751,5 +751,151 @@ if [ -n "$o_implies_a_hits" ]; then
     fail=1
 fi
 
+# Wave 37-1: all 51 primary SDKs must support network_mode (-n/--network).
+w37_net_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    if ! grep -q 'network_mode' "$f"; then
+        w37_net_hits="$w37_net_hits$f
+"
+    fi
+done
+if [ -n "$w37_net_hits" ]; then
+    echo "FAIL: SDK(s) missing network_mode (-n/--network) support"
+    printf '%s' "$w37_net_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 37-2: bounded job-polling loop in Julia, Crystal, and JavaScript sync.
+w37_poll_hits=""
+for spec in \
+    'clients/julia/sync/src/un.jl:await_service_exec_job' \
+    'clients/crystal/sync/src/un.cr:await_service_exec_job' \
+    'clients/javascript/sync/src/un.js:waitForJob'; do
+    f="${spec%%:*}"
+    fn="${spec#*:}"
+    [ -f "$f" ] || continue
+    res=$(awk -v fn="$fn" '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] !~ "(^|[^A-Za-z0-9_])" fn "([^A-Za-z0-9_]|$)") continue
+                if (L[i] !~ /^(function|def|async[[:space:]]+function|[[:space:]]*function|[[:space:]]*def)/) continue
+                has_loop = 0; has_bound = 0; loop_line = 0
+                for (j = i + 1; j <= i + 45 && j <= NR; j++) {
+                    if (L[j] ~ /^(function|def)[[:space:]]/ || (L[j] ~ /^end[[:space:]]*$/ && j > i + 3)) break
+                    if (L[j] ~ /(while[[:space:]]+\(?true\)?|loop[[:space:]]+do)/) { has_loop = 1; if (!loop_line) loop_line = j }
+                    if (L[j] ~ /([Dd]eadline|[Mm]ax_?[Pp]oll|MAX_POLL|max_wait|elapsed|timeoutMs|timeout_ms|Date\.now\(\)|time\(\)|Time\.monotonic|polls[[:space:]]*>=|pollCount[[:space:]]*>=)/) has_bound = 1
+                }
+                if (has_loop && !has_bound) print FILENAME ":" loop_line ":" L[loop_line]
+            }
+        }' "$f")
+    [ -n "$res" ] && w37_poll_hits="$w37_poll_hits$res
+"
+done
+if [ -n "$w37_poll_hits" ]; then
+    echo "FAIL: unbounded job-polling loop (missing deadline/max-poll guard)"
+    printf '%s' "$w37_poll_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 37-3: all 8 async SDKs must follow CLI_SPEC.md un key parity (valid_through + :expired/suspended).
+w37_async_key_hits=""
+for f in \
+    clients/dotnet/async/src/Un.cs \
+    clients/go/async/src/un_async.go \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/javascript/async/src/un_async.js \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/python/async/src/un_async.py \
+    clients/ruby/async/src/un_async.rb \
+    clients/rust/async/src/lib.rs; do
+    [ -f "$f" ] || continue
+    if ! grep -q 'valid_through' "$f" || ! grep -Eq '(:expired|suspended)' "$f"; then
+        w37_async_key_hits="$w37_async_key_hits$f
+"
+    fi
+done
+if [ -n "$w37_async_key_hits" ]; then
+    echo "FAIL: async SDK(s) missing CLI_SPEC un key parity (valid_through + :expired/suspended)"
+    printf '%s' "$w37_async_key_hits" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 37-4: nested "result" job-output flattening in 15 sync+async SDKs.
+w37_nested_hits=""
+for f in \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/go/sync/src/un.go \
+    clients/go/async/src/un_async.go \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/ruby/sync/src/un.rb \
+    clients/ruby/async/src/un_async.rb \
+    clients/swift/sync/src/un.swift \
+    clients/julia/sync/src/un.jl \
+    clients/crystal/sync/src/un.cr \
+    clients/clojure/sync/src/un.clj \
+    clients/raku/sync/src/un.raku; do
+    [ -f "$f" ] || continue
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            found = 0; ok = 0
+            for (i = 1; i <= NR; i++) {
+                if (L[i] !~ /(completed.*failed.*timeout|failed.*timeout.*cancelled|JOB_TERMINAL_STATUSES|job-terminal-statuses|terminal-states)/) continue
+                found = 1
+                for (j = i; j <= i + 25 && j <= NR; j++) {
+                    if (L[j] ~ /(["\x27<]result["\x27>]|\.result([^A-Za-z0-9_]|$)|flatten|unwrap|merge_job|mergeJob)/) { ok = 1; break }
+                }
+            }
+            if (found && !ok) print FILENAME ": terminal job status check does not flatten nested result"
+        }' "$f")
+    [ -n "$res" ] && w37_nested_hits="$w37_nested_hits$res
+"
+done
+if [ -n "$w37_nested_hits" ]; then
+    echo "FAIL: job polling must flatten nested result object when top-level stdout is absent"
+    printf '%s' "$w37_nested_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 37-5: Fortran sign_request must never splice trim(body) into a shell printf argv command.
+w37_f90_hits=$(grep -nHE 'printf %s ".*trim\(body\)' clients/fortran/sync/src/un.f90 2>/dev/null || true)
+if [ -n "$w37_f90_hits" ]; then
+    echo "FAIL: Fortran sign_request puts raw trim(body) on shell argv"
+    echo "$w37_f90_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 37-6: POSIX exit-code clamping (no raw 256 -> 0 wraparound on remote exit_code).
+w37_exit_hits=$(grep -nHE \
+    'sys\.exit\(exit_code\)|exit\(\$result\[.exit_code.\]|Environment\.Exit\(exitCode\)|process\.exit\(result\.exit_code|exit\(Int32\(exitCode\)\)|exit\(Int32\(truncatingIfNeeded: rc\)\)|System\.exit\(code_exit\)|exit\(exit_code\)|exit exit_code|quit\(exitCode\)|quit\(status = exit_code\)|exitProcess\(exitCode\)|exit\(exitCode\);' \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/dotnet/sync/src/Un.cs \
+    clients/dotnet/async/src/Un.cs \
+    clients/csharp/sync/src/Un.cs \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/swift/sync/src/un.swift \
+    clients/typescript/sync/src/un.ts \
+    clients/julia/sync/src/un.jl \
+    clients/crystal/sync/src/un.cr \
+    clients/nim/sync/src/un.nim \
+    clients/r/sync/src/un.r \
+    clients/dart/sync/src/un.dart \
+    clients/kotlin/sync/src/un.kt 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w37_exit_hits" ]; then
+    echo "FAIL: unclamped remote exit code (256 wraps to 0 on POSIX); clamp to 1..255"
+    echo "$w37_exit_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

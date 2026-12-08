@@ -641,6 +641,18 @@
   "JSON fragment adding \"os\" to a request body only when --os was given."
   (if *target-os* (format nil ",\"os\":\"~a\"" *target-os*) ""))
 
+;; -n/--network MODE: zerotrust | semitrusted for execute/session/service, nil = API default
+(defparameter *network-mode* nil)
+
+(defun normalize-network (value)
+  "Validate a network mode. Returns \"zerotrust\" or \"semitrusted\", nil on invalid."
+  (when (member (or value "") '("zerotrust" "semitrusted") :test #'string=)
+    value))
+
+(defun network-json ()
+  "JSON fragment adding \"network_mode\" to a request body only when -n/--network was given."
+  (if *network-mode* (format nil ",\"network_mode\":\"~a\"" *network-mode*) ""))
+
 (defun load-accounts-csv (path index)
   "Load row INDEX from a CSV file of public_key,secret_key pairs.
    Skips blank lines and lines starting with #. Returns (list pk sk) or nil."
@@ -805,8 +817,8 @@
       (format *error-output* "Error: Unknown extension: ~a~%" ext)
       (uiop:quit 1))
     (let* ((code (read-file file))
-           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a}"
-                         language (escape-json code) (os-json)
+           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a}"
+                         language (escape-json code) (os-json) (network-json)
                          (if want-artifacts ",\"return_artifact\":true" "")))
            (response (curl-post api-key "/execute" json))
            (parsed (json-parse response))
@@ -837,7 +849,7 @@
       (t
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
-               (json (format nil "{\"shell\":\"~a\"~a~a}" (escape-json sh) (os-json) input-files-json))
+               (json (format nil "{\"shell\":\"~a\"~a~a~a}" (escape-json sh) (os-json) (network-json) input-files-json))
                (response (curl-post api-key "/sessions" json))
                (session-id (or (parse-json-field response "session_id")
                                (parse-json-field response "id"))))
@@ -957,7 +969,7 @@
                                           ""))
               (type-json (if service-type (format nil ",\"service_type\":\"~a\"" (escape-json service-type)) ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (os-json) input-files-json))
+              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (os-json) (network-json) input-files-json))
               (response (curl-post api-key "/services" json))
               (service-id (or (parse-json-field response "service_id")
                               (parse-json-field response "id"))))
@@ -2225,9 +2237,40 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
         (uiop:quit 2)))
     (nreverse result)))
 
+(defun strip-network-flag (args)
+  "Remove -n/--network MODE / --network=MODE from args, setting *network-mode*.
+Preserves `paas` subcommand arguments (where -n means --lines) and exits on invalid value."
+  (let ((result nil)
+        (raw nil)
+        (in-paas nil))
+    (loop while args do
+      (let ((arg (pop args)))
+        (cond
+          (in-paas
+           (push arg result))
+          ((string= arg "paas")
+           (setf in-paas t)
+           (push arg result))
+          ((or (string= arg "-n") (string= arg "--network"))
+           (when (null args)
+             (format *error-output* "Error: -n/--network requires a value: zerotrust or semitrusted~%")
+             (uiop:quit 2))
+           (setf raw (pop args)))
+          ((and (> (length arg) 10) (string= (subseq arg 0 10) "--network="))
+           (setf raw (subseq arg 10)))
+          ((string= arg "--network=")
+           (setf raw ""))
+          (t (push arg result)))))
+    (when raw
+      (setf *network-mode* (normalize-network raw))
+      (unless *network-mode*
+        (format *error-output* "Error: invalid network mode '~a' (expected zerotrust or semitrusted)~%" raw)
+        (uiop:quit 2)))
+    (nreverse result)))
+
 (defun main ()
   (let* ((raw-args (uiop:command-line-arguments))
-         (args (strip-account-flag (strip-os-flag raw-args))))
+         (args (strip-network-flag (strip-account-flag (strip-os-flag raw-args)))))
     (if (null args)
         (progn
           (format t "Usage: un.lisp [options] <source_file>~%")
@@ -2242,6 +2285,7 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
           (format t "  -o, --output DIR    Save artifacts to DIR (created 0700; implies -a)~%")
           (format t "~%Global options:~%")
           (format t "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)~%")
+          (format t "  -n, --network MODE  Network mode: zerotrust or semitrusted (execute, session, service)~%")
           (format t "~%Image options:~%")
           (format t "  --list              List all images~%")
           (format t "  --owned             List images you own~%")

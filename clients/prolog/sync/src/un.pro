@@ -526,14 +526,14 @@ execute_source(Language, Filename) :-
     un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
     atomic_list_concat([
     'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT',
-    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)\' < "$UN_FILE") || exit 1',
+    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)\' < "$UN_FILE") || exit 1',
     'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
     'curl -s -X POST "$UN_API/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY" -o "$RF"',
     'RESP=$(cat "$RF")',
     'if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi',
     'RESP=$(un_exec_resolve "$RESP") || exit 1; printf %s "$RESP" > "$RF" || exit 1',
     'jq -r ".stdout // .result.stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // .result.stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2',
-    'EC=$(jq -r \'(.exit_code // .result.exit_code) as $c | if ($c | type) == "number" then $c elif .error then 1 else 0 end\' "$RF" 2>/dev/null); case $EC in \'\'|*[!0-9]*) EC=1 ;; esac',
+    'EC=$(jq -r \'(.exit_code // .result.exit_code) as $c | if ($c | type) == "number" then $c elif .error then 1 elif (.status == "failed" or .status == "timeout" or .status == "cancelled") then 1 else 0 end\' "$RF" 2>/dev/null); case $EC in \'\'|*[!0-9]*) EC=1 ;; esac',
     'AF=0; OD=${UN_OUT_DIR:-.}',
     'if [ "${UN_ARTIFACTS:-0}" = 1 ]; then',
     '  N=$(jq -r \'(.artifacts // .result.artifacts // []) | length\' "$RF" 2>/dev/null); case $N in \'\'|*[!0-9]*) N=0 ;; esac',
@@ -630,7 +630,7 @@ session_create(Shell, InputFiles) :-
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
+        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
         [FileArgs]),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -795,7 +795,7 @@ service_body_cmd(Cmd) :-
     ' + (if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end)',
     ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
     ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
-    ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\') || exit 1;',
+    ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\') || exit 1;',
     ' if [ -n "$UN_BOOTSTRAP_FILE" ]; then BODY=$(printf %s "$BODY" | jq -c --rawfile b "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $b}\') || exit 1; fi;'
     ], Cmd).
 
@@ -1388,6 +1388,37 @@ normalize_os(Value, TargetOs) :-
         halt(1)
     ).
 
+% Global -n MODE / --network MODE / --network=MODE (zerotrust | semitrusted).
+% Preserves `paas` args (where -n means --lines) and `-s LANG CODE` inline code.
+strip_network_flag([], [], '').
+strip_network_flag(['paas'|T], ['paas'|T], '') :- !.
+strip_network_flag([F, L, C|T], [F, L, C|R], Net) :-
+    memberchk(F, ['-s', '--shell']), !,
+    strip_network_flag(T, R, Net).
+strip_network_flag([F], _, _) :-
+    memberchk(F, ['-n', '--network']), !,
+    write(user_error, 'Error: -n/--network requires a value: zerotrust or semitrusted\n'),
+    halt(1).
+strip_network_flag([F, Value|T], R, Net) :-
+    memberchk(F, ['-n', '--network']), !,
+    normalize_network(Value, N1),
+    strip_network_flag(T, R, N2),
+    (   N2 == '' -> Net = N1 ; Net = N2 ).
+strip_network_flag([Arg|T], R, Net) :-
+    atom(Arg), atom_concat('--network=', Value, Arg), !,
+    normalize_network(Value, N1),
+    strip_network_flag(T, R, N2),
+    (   N2 == '' -> Net = N1 ; Net = N2 ).
+strip_network_flag([A|T], [A|R], Net) :-
+    strip_network_flag(T, R, Net).
+
+normalize_network(Value, Net) :-
+    (   memberchk(Value, [zerotrust, semitrusted])
+    ->  Net = Value
+    ;   format(user_error, 'Error: invalid network mode \'~w\' (expected zerotrust or semitrusted)~n', [Value]),
+        halt(1)
+    ).
+
 % Main program
 main(Argv) :-
     % Initialize account_index global to -1 (not set)
@@ -1407,8 +1438,11 @@ main(Argv) :-
     ),
 
     % Parse --os OS / --os=OS global flag; our bash flows read it as UN_OS
-    parse_os_flag(ActualArgv0, ActualArgv, TargetOs),
+    parse_os_flag(ActualArgv0, ActualArgv1, TargetOs),
     setenv('UN_OS', TargetOs),
+    % Parse -n / --network MODE (zerotrust | semitrusted); bash flows read UN_NETWORK
+    strip_network_flag(ActualArgv1, ActualArgv, NetMode),
+    setenv('UN_NETWORK', NetMode),
 
     % Check arguments
     (   ActualArgv = []
@@ -1431,6 +1465,7 @@ main(Argv) :-
         write(user_error, '\n'),
         write(user_error, 'Global options:\n'),
         write(user_error, '  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n'),
+        write(user_error, '  -n, --network MODE  Network mode: zerotrust or semitrusted (execute, session, service)\n'),
         write(user_error, '\n'),
         write(user_error, 'Snapshot options:\n'),
         write(user_error, '  --list, -l          List all snapshots\n'),
