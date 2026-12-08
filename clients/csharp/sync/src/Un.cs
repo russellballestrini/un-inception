@@ -325,7 +325,7 @@ class Un
 
         Console.WriteLine($"{YELLOW}Creating session...{RESET}");
         var createResult = ApiRequest("/sessions", "POST", payload, publicKey, secretKey);
-        Console.WriteLine($"{GREEN}Session created: {createResult["id"]}{RESET}");
+        Console.WriteLine($"{GREEN}Session created: {IdFrom(createResult, "session_id", "id")}{RESET}");
         Console.WriteLine($"{YELLOW}(Interactive sessions require WebSocket - use un2 for full support){RESET}");
     }
 
@@ -861,9 +861,47 @@ class Un
         }
     }
 
-    static string IdFrom(Dictionary<string, object> result)
+    // First non-empty value among keys (default "id"), or "unknown".
+    static string IdFrom(Dictionary<string, object> result, params string[] keys)
     {
-        return result != null && result.ContainsKey("id") && result["id"] != null ? result["id"].ToString() : "unknown";
+        return FirstOf(result, keys.Length > 0 ? keys : new[] { "id" }) ?? "unknown";
+    }
+
+    // First non-empty string value among keys, or null when none is present.
+    internal static string FirstOf(Dictionary<string, object> result, params string[] keys)
+    {
+        if (result == null) return null;
+        foreach (var k in keys)
+        {
+            if (result.ContainsKey(k) && result[k] != null)
+            {
+                string v = result[k].ToString();
+                if (v.Length > 0) return v;
+            }
+        }
+        return null;
+    }
+
+    static readonly string[] JobTerminalStatuses = { "completed", "failed", "timeout", "cancelled" };
+
+    // POST /services/:id/execute may answer 202 with only a job_id; poll
+    // GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+    internal static Dictionary<string, object> AwaitServiceExecJob(Dictionary<string, object> result, Func<string, Dictionary<string, object>> getJob)
+    {
+        if (result == null || result.ContainsKey("stdout")) return result;
+        string jobId = FirstOf(result, "job_id");
+        if (jobId == null) return result;
+        string path = $"/jobs/{Seg(jobId)}";
+        int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+        int pollCount = 0;
+        while (true)
+        {
+            System.Threading.Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
+            pollCount++;
+            var job = getJob(path);
+            string status = FirstOf(job, "status");
+            if (status != null && Array.IndexOf(JobTerminalStatuses, status) >= 0) return job;
+        }
     }
 
     static string FieldOf(Dictionary<string, object> obj, string key)
@@ -1040,7 +1078,7 @@ class Un
             if (args.ImageDescription != null) payload["description"] = args.ImageDescription;
 
             var result = ApiRequest("/images", "POST", payload, publicKey, secretKey);
-            Console.WriteLine($"{GREEN}Image published: {IdFrom(result)}{RESET}");
+            Console.WriteLine($"{GREEN}Image published: {IdFrom(result, "job_id", "id", "image_id")}{RESET}");
             return;
         }
 
@@ -1065,7 +1103,7 @@ class Un
             if (args.Network != null) payload["network_mode"] = args.Network;
 
             var result = ApiRequest($"/images/{Un.Seg(args.ImageSpawn)}/spawn", "POST", payload, publicKey, secretKey);
-            Console.WriteLine($"{GREEN}Service spawned: {IdFrom(result)}{RESET}");
+            Console.WriteLine($"{GREEN}Service spawned: {IdFrom(result, "service_id", "id")}{RESET}");
             string url = FieldOf(result, "url");
             if (url.Length > 0) Console.WriteLine($"URL: {url}");
             return;
@@ -1289,6 +1327,7 @@ class Un
                 ["command"] = args.ServiceCommand
             };
             var result = ApiRequest($"/services/{Un.Seg(args.ServiceExecute)}/execute", "POST", payload, publicKey, secretKey);
+            result = AwaitServiceExecJob(result, p => ApiRequest(p, "GET", null, publicKey, secretKey));
             if (result.ContainsKey("stdout") && !string.IsNullOrEmpty((string)result["stdout"]))
             {
                 Console.Write($"{BLUE}{result["stdout"]}{RESET}");
@@ -1308,6 +1347,7 @@ class Un
                 ["command"] = "cat /tmp/bootstrap.sh"
             };
             var result = ApiRequest($"/services/{Un.Seg(args.ServiceDumpBootstrap)}/execute", "POST", payload, publicKey, secretKey);
+            result = AwaitServiceExecJob(result, p => ApiRequest(p, "GET", null, publicKey, secretKey));
 
             var bootstrap = result.ContainsKey("stdout") ? (string)result["stdout"] : null;
             if (!string.IsNullOrEmpty(bootstrap))
@@ -1393,9 +1433,9 @@ class Un
             }
 
             var result = ApiRequest("/services", "POST", payload, publicKey, secretKey);
-            string serviceId = result.ContainsKey("id") ? (string)result["id"] : null;
+            string serviceId = FirstOf(result, "service_id", "id");
             Console.WriteLine($"{GREEN}Service created: {serviceId}{RESET}");
-            Console.WriteLine($"Name: {result["name"]}");
+            Console.WriteLine($"Name: {FieldOf(result, "name")}");
             if (result.ContainsKey("url"))
             {
                 Console.WriteLine($"URL: {result["url"]}");
@@ -1503,6 +1543,9 @@ class Un
 
     static string DetectLanguage(string filename)
     {
+        // Compound extensions win over their single-extension suffix (.ts / .cs)
+        string compound = CompoundLanguage(filename);
+        if (compound != null) return compound;
         int dotIndex = filename.LastIndexOf('.');
         if (dotIndex == -1)
         {
@@ -1519,6 +1562,16 @@ class Un
             throw new Exception($"Unsupported file extension: {ext}");
         }
         return ExtMap[ext];
+    }
+
+    // .deno.ts -> deno, .dotnet.cs -> dotnet (case-insensitive), else null
+    internal static string CompoundLanguage(string filename)
+    {
+        if (filename == null) return null;
+        string lower = filename.ToLowerInvariant();
+        if (lower.EndsWith(".deno.ts")) return "deno";
+        if (lower.EndsWith(".dotnet.cs")) return "dotnet";
+        return null;
     }
 
     static Dictionary<string, object> ApiRequest(string endpoint, string method, Dictionary<string, object> data, string publicKey, string secretKey, string sudoOtp = null, string sudoChallengeId = null)
@@ -3129,6 +3182,8 @@ public static class Unsandbox
     /// <summary>Detect language from filename extension</summary>
     public static string DetectLanguage(string filename)
     {
+        string compound = Un.CompoundLanguage(filename);
+        if (compound != null) return compound;
         int dotIndex = filename.LastIndexOf('.');
         if (dotIndex == -1) return null;
         string ext = filename.Substring(dotIndex);
@@ -3174,7 +3229,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/sessions", "POST", payload, pk, sk);
-            return new SessionInfo { Id = GetString(result, "id"), Status = "running" };
+            return new SessionInfo { Id = Un.FirstOf(result, "session_id", "id"), Status = "running" };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3288,7 +3343,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/services", "POST", payload, pk, sk);
-            return GetString(result, "id");
+            return Un.FirstOf(result, "service_id", "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3369,6 +3424,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/services/{Un.Seg(serviceId)}/execute", "POST", payload, pk, sk);
+            result = Un.AwaitServiceExecJob(result, p => ApiCall(p, "GET", null, pk, sk));
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -3576,7 +3632,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall("/images", "POST", payload, pk, sk);
-            return GetString(result, "id");
+            return Un.FirstOf(result, "job_id", "id", "image_id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -3675,7 +3731,7 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/images/{Un.Seg(imageId)}/spawn", "POST", payload, pk, sk);
-            return GetString(result, "id");
+            return Un.FirstOf(result, "service_id", "id");
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
@@ -4044,8 +4100,13 @@ public static class Unsandbox
 
     private static Dictionary<string, object> ParseJson(string json)
     {
-        // Reuse the existing ParseJson from the Un class
         json = json.Trim();
+        // Bare JSON arrays (e.g. GET /jobs) are wrapped as {"items": [...]}
+        if (json.StartsWith("["))
+        {
+            var arr = ParseJsonValue(json, 0).Item1;
+            return new Dictionary<string, object> { ["items"] = arr };
+        }
         if (!json.StartsWith("{")) return new Dictionary<string, object>();
 
         var result = new Dictionary<string, object>();

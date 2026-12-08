@@ -126,8 +126,48 @@ function with_os!(payload::Dict, os)
 end
 
 function detect_language(filename::String)::String
+    # Compound extensions win over their single-extension suffix (.ts / .cs)
+    lower = lowercase(filename)
+    endswith(lower, ".deno.ts") && return "deno"
+    endswith(lower, ".dotnet.cs") && return "dotnet"
     ext = lowercase(match(r"\.[^.]+$", filename).match)
     return get(EXT_MAP, ext, "unknown")
+end
+
+# First non-empty value among keys in a JSON object response, or nothing.
+function first_id(result, keys::String...)
+    result isa AbstractDict || return nothing
+    for k in keys
+        v = get(result, k, nothing)
+        if v !== nothing
+            sv = string(v)
+            isempty(sv) || return sv
+        end
+    end
+    return nothing
+end
+
+const JOB_TERMINAL_STATUSES = ("completed", "failed", "timeout", "cancelled")
+
+# POST /services/:id/execute may answer 202 with only a job_id; poll
+# GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+function await_service_exec_job(result, pk, sk)
+    result isa AbstractDict || return result
+    haskey(result, "stdout") && return result
+    job_id = first_id(result, "job_id")
+    job_id === nothing && return result
+    path = "/jobs/$(validate_resource_id(job_id))"
+    delays = (0.3, 0.45, 0.7, 0.9, 0.65, 1.6, 2.0)
+    polls = 0
+    while true
+        sleep(delays[min(polls + 1, length(delays))])
+        polls += 1
+        job = api_request(path, pk, sk)
+        status = first_id(job, "status")
+        if status !== nothing && status in JOB_TERMINAL_STATUSES
+            return job
+        end
+    end
 end
 
 function load_accounts_csv(path::String)::Vector{Tuple{String,String}}
@@ -811,7 +851,7 @@ function cmd_session(args)
 
     println("$(YELLOW)Creating session...$(RESET)")
     result = api_request("/sessions", public_key, secret_key, method="POST", data=payload)
-    println("$(GREEN)Session created: $(get(result, "id", "N/A"))$(RESET)")
+    println("$(GREEN)Session created: $(something(first_id(result, "session_id", "id"), "N/A"))$(RESET)")
     println("$(YELLOW)(Interactive sessions require WebSocket - use un2 for full support)$(RESET)")
 end
 
@@ -901,6 +941,7 @@ function cmd_service(args)
         println(stderr, "Fetching bootstrap script from $(args["dump-bootstrap"])...")
         payload = Dict("command" => "cat /tmp/bootstrap.sh")
         result = api_request("/services/$(validate_resource_id(args["dump-bootstrap"]))/execute", public_key, secret_key, method="POST", data=payload)
+        result = await_service_exec_job(result, public_key, secret_key)
 
         if haskey(result, "stdout") && !isempty(result["stdout"])
             bootstrap = result["stdout"]
@@ -985,7 +1026,7 @@ function cmd_service(args)
         end
 
         result = api_request("/services", public_key, secret_key, method="POST", data=payload)
-        service_id = get(result, "id", nothing)
+        service_id = first_id(result, "service_id", "id")
         println("$(GREEN)Service created: $(something(service_id, "N/A"))$(RESET)")
         println("Name: $(get(result, "name", "N/A"))")
         if haskey(result, "url")
@@ -1897,7 +1938,7 @@ function cmd_image(args)
             payload["description"] = args["description"]
         end
         result = api_request("/images", public_key, secret_key, method="POST", data=payload)
-        println("$(GREEN)Image published$(RESET)")
+        println("$(GREEN)Image published: $(something(first_id(result, "job_id", "id", "image_id"), "N/A"))$(RESET)")
         println(JSON.json(result, 2))
         return
     end
@@ -1924,7 +1965,7 @@ function cmd_image(args)
             payload["ports"] = ports
         end
         result = api_request("/images/$(validate_resource_id(args["spawn"]))/spawn", public_key, secret_key, method="POST", data=payload)
-        println("$(GREEN)Service spawned from image$(RESET)")
+        println("$(GREEN)Service spawned from image: $(something(first_id(result, "service_id", "id"), "N/A"))$(RESET)")
         println(JSON.json(result, 2))
         return
     end
@@ -2622,8 +2663,9 @@ function service_execute(service_id::String, command::String;
         timeout = timeout_ms
     end
     timeout > 0 || throw(ArgumentError("invalid timeout $timeout (expected a positive integer)"))
-    return api_request("/services/$(validate_resource_id(service_id))/execute", pk, sk, method="POST",
-                       data=Dict("command" => command, "timeout" => timeout))
+    result = api_request("/services/$(validate_resource_id(service_id))/execute", pk, sk, method="POST",
+                         data=Dict("command" => command, "timeout" => timeout))
+    return await_service_exec_job(result, pk, sk)
 end
 
 """
@@ -2976,7 +3018,7 @@ function image_publish(source_type::String, source_id::String;
     end
 
     result = api_request("/images", pk, sk, method="POST", data=payload)
-    return get(result, "id", "")
+    return something(first_id(result, "job_id", "id", "image_id"), "")
 end
 
 """
@@ -3156,7 +3198,7 @@ function image_spawn(image_id::String;
     end
 
     result = api_request("/images/$(validate_resource_id(image_id))/spawn", pk, sk, method="POST", data=payload)
-    return get(result, "id", "")
+    return something(first_id(result, "service_id", "id"), "")
 end
 
 """

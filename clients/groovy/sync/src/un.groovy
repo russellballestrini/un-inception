@@ -1072,6 +1072,35 @@ def getJob(String jobId, Map options = [:]) {
 }
 
 /**
+ * First non-empty value among keys of an API response map (e.g. ['session_id', 'id']), or null.
+ */
+def firstId(result, List keys) {
+    if (!(result instanceof Map)) return null
+    for (k in keys) {
+        def v = result[k]
+        if (v != null && v.toString()) return v.toString()
+    }
+    return null
+}
+
+/**
+ * POST /services/:id/execute may answer 202 with only a job_id; poll
+ * GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+ */
+def awaitServiceExecJob(result, String publicKey, String secretKey) {
+    if (!(result instanceof Map) || result.containsKey('stdout')) return result
+    def jobId = firstId(result, ['job_id'])
+    if (!jobId) return result
+    def path = "/jobs/${pathId(jobId, 'job ID')}"
+    def terminalStates = ['completed', 'failed', 'timeout', 'cancelled'] as Set
+    for (int i = 0; ; i++) {
+        Thread.sleep(POLL_DELAYS[Math.min(i, POLL_DELAYS.size() - 1)])
+        def job = apiRequest(path, 'GET', null, publicKey, secretKey)
+        if ((job?.status ?: '') in terminalStates) return job
+    }
+}
+
+/**
  * Wait for job completion with exponential backoff polling.
  *
  * @param jobId Job ID from executeAsync or runAsync
@@ -1370,7 +1399,7 @@ def serviceCreate(String name, Map options = [:]) {
     if (options.bootstrap) payload.bootstrap = options.bootstrap
     if (options.networkMode) payload.network_mode = options.networkMode
     def result = apiRequest('/services', 'POST', payload, publicKey, secretKey)
-    return result.id
+    return firstId(result, ['service_id', 'id'])
 }
 
 /**
@@ -1447,7 +1476,8 @@ def serviceExecute(String serviceId, String command, int timeoutMs = 0, Map opti
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = [command: command]
     if (timeoutMs > 0) payload.timeout = timeoutMs
-    return apiRequest("/services/${pathId(serviceId, 'service ID')}/execute", 'POST', payload, publicKey, secretKey)
+    def result = apiRequest("/services/${pathId(serviceId, 'service ID')}/execute", 'POST', payload, publicKey, secretKey)
+    return awaitServiceExecJob(result, publicKey, secretKey)
 }
 
 /**
@@ -1611,7 +1641,7 @@ def imagePublish(String sourceType, String sourceId, String name = null, String 
     if (name) payload.name = name
     if (description) payload.description = description
     def result = apiRequest('/images', 'POST', payload, publicKey, secretKey)
-    return result.image_id
+    return firstId(result, ['job_id', 'id', 'image_id'])
 }
 
 /**
@@ -1702,7 +1732,7 @@ def imageClone(String imageId, String name = null, String description = null, Ma
     if (name) payload.name = name
     if (description) payload.description = description
     def result = apiRequest("/images/${pathId(imageId, 'image ID')}/clone", 'POST', payload, publicKey, secretKey)
-    return result.image_id
+    return firstId(result, ['id', 'image_id'])
 }
 
 // ============================================================================
@@ -2048,6 +2078,10 @@ def validateKeys(Map options = [:]) {
  * @return Language name or null if undetected
  */
 def detectLanguage(String filename) {
+    // Compound extensions win over their single-extension suffix (.ts / .cs)
+    def lowerName = filename.toLowerCase()
+    if (lowerName.endsWith('.deno.ts')) return 'deno'
+    if (lowerName.endsWith('.dotnet.cs')) return 'dotnet'
     def dotIndex = filename.lastIndexOf('.')
     // A dot in a directory name ("pkg.d/run") is not an extension
     if (dotIndex != -1 && filename.indexOf('/', dotIndex) == -1) {
@@ -2609,7 +2643,7 @@ def cmdSession(args) {
 
     println("${YELLOW}Creating session...${RESET}")
     def output = apiRequest('/sessions', 'POST', payload, publicKey, secretKey)
-    println("${GREEN}Session created: ${output.id ?: 'unknown'}${RESET}")
+    println("${GREEN}Session created: ${firstId(output, ['session_id', 'id']) ?: 'unknown'}${RESET}")
     println("${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}")
 }
 
@@ -2729,7 +2763,7 @@ def cmdImage(args) {
         if (args.imageName) payload.name = args.imageName
         if (args.imageDescription) payload.description = args.imageDescription
         def output = apiRequest("/images", 'POST', payload, publicKey, secretKey)
-        println("${GREEN}Image published${RESET}")
+        println("${GREEN}Image published: ${firstId(output, ['job_id', 'id', 'image_id']) ?: 'unknown'}${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
@@ -2760,7 +2794,7 @@ def cmdImage(args) {
         if (args.imageName) payload.name = args.imageName
         if (args.imageDescription) payload.description = args.imageDescription
         def output = apiRequest("/images/${pathId(args.imageClone, 'image ID')}/clone", 'POST', payload, publicKey, secretKey)
-        println("${GREEN}Image cloned${RESET}")
+        println("${GREEN}Image cloned: ${firstId(output, ['id', 'image_id']) ?: 'unknown'}${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
@@ -3244,6 +3278,7 @@ def cmdService(args) {
     if (args.serviceExecute) {
         def output = apiRequest("/services/${pathId(args.serviceExecute, 'service ID')}/execute", 'POST',
             [command: args.serviceCommand], publicKey, secretKey)
+        output = awaitServiceExecJob(output, publicKey, secretKey)
         if (output.stdout) print("${BLUE}${output.stdout}${RESET}")
         if (output.stderr) System.err.print("${RED}${output.stderr}${RESET}")
         return
@@ -3253,6 +3288,7 @@ def cmdService(args) {
         System.err.println("Fetching bootstrap script from ${args.serviceDumpBootstrap}...")
         def output = apiRequest("/services/${pathId(args.serviceDumpBootstrap, 'service ID')}/execute", 'POST',
             [command: 'cat /tmp/bootstrap.sh'], publicKey, secretKey)
+        output = awaitServiceExecJob(output, publicKey, secretKey)
 
         if (output.stdout) {
             if (args.serviceDumpFile) {
@@ -3309,7 +3345,7 @@ def cmdService(args) {
         }
 
         def output = apiRequest('/services', 'POST', payload, publicKey, secretKey)
-        def serviceId = output.id
+        def serviceId = firstId(output, ['service_id', 'id'])
         println("${GREEN}Service created: ${serviceId ?: 'unknown'}${RESET}")
         println("Name: ${output.name ?: ''}")
         if (output.url) println("URL: ${output.url}")

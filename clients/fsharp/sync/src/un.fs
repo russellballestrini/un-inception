@@ -274,20 +274,31 @@ let getApiKeys (argsKey: string option) (accountIndex: int option) =
                     eprintfn "%sError: UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY not set%s" red reset
                     exit 1
 
+// Compound extensions win over their single-extension suffix (.ts / .cs):
+// .deno.ts -> deno, .dotnet.cs -> dotnet (case-insensitive)
+let compoundLanguage (filename: string) : string option =
+    let lower = filename.ToLowerInvariant()
+    if lower.EndsWith(".deno.ts") then Some "deno"
+    elif lower.EndsWith(".dotnet.cs") then Some "dotnet"
+    else None
+
 let detectLanguage (filename: string) =
-    let dotIndex = filename.LastIndexOf('.')
-    if dotIndex = -1 then
-        failwith "Cannot detect language: no file extension"
-    let ext = filename.Substring(dotIndex)
-    // A dot in a directory name ("pkg.d/run") is not an extension
-    if ext.Contains("/") then
-        failwith "Cannot detect language: no file extension"
-    match Map.tryFind ext extMap with
+    match compoundLanguage filename with
     | Some lang -> lang
     | None ->
-        match Map.tryFind (ext.ToLower()) extMap with
+        let dotIndex = filename.LastIndexOf('.')
+        if dotIndex = -1 then
+            failwith "Cannot detect language: no file extension"
+        let ext = filename.Substring(dotIndex)
+        // A dot in a directory name ("pkg.d/run") is not an extension
+        if ext.Contains("/") then
+            failwith "Cannot detect language: no file extension"
+        match Map.tryFind ext extMap with
         | Some lang -> lang
-        | None -> failwithf "Unsupported file extension: %s" ext
+        | None ->
+            match Map.tryFind (ext.ToLower()) extMap with
+            | Some lang -> lang
+            | None -> failwithf "Unsupported file extension: %s" ext
 
 let jsonEscape (s: string) =
     let sb = StringBuilder("\"")
@@ -671,6 +682,36 @@ let apiRequestRaw (endpoint: string) (method: string) (data: (string * obj) list
 
 let apiRequest (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) =
     apiRequestWithHeaders endpoint method data publicKey secretKey None None
+
+// First non-empty value among keys in a parsed response, or None.
+let firstOf (result: Map<string, obj>) (keys: string list) : string option =
+    keys
+    |> List.tryPick (fun k ->
+        match result.TryFind k with
+        | Some v when not (isNull v) && v.ToString() <> "" -> Some (v.ToString())
+        | _ -> None)
+
+// POST /services/:id/execute may answer 202 with only a job_id; poll
+// GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+let awaitServiceExecJob (result: Map<string, obj>) (publicKey: string) (secretKey: string) : Map<string, obj> =
+    if result.ContainsKey "stdout" then result
+    else
+        match firstOf result ["job_id"] with
+        | None -> result
+        | Some jobId ->
+            let jobPath = sprintf "/jobs/%s" (validatePathId jobId)
+            let pollDelays = [| 300; 450; 700; 900; 650; 1600; 2000 |]
+            let terminal = set [ "completed"; "failed"; "timeout"; "cancelled" ]
+            let mutable pollCount = 0
+            let mutable finished : Map<string, obj> option = None
+            while finished.IsNone do
+                System.Threading.Thread.Sleep(pollDelays.[min pollCount (pollDelays.Length - 1)])
+                pollCount <- pollCount + 1
+                let job = apiRequest jobPath "GET" None publicKey secretKey
+                match firstOf job ["status"] with
+                | Some status when terminal.Contains status -> finished <- Some job
+                | _ -> ()
+            finished.Value
 
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 let handleSudoChallenge (responseBody: string) (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) =
@@ -1124,8 +1165,8 @@ let cmdSession (args: Args) =
 
         printfn "%sCreating session...%s" yellow reset
         let result = apiRequest "/sessions" "POST" (Some payload) publicKey secretKey
-        match result.TryFind "id" with
-        | Some id -> printfn "%sSession created: %s%s" green (id.ToString()) reset
+        match firstOf result ["session_id"; "id"] with
+        | Some id -> printfn "%sSession created: %s%s" green id reset
         | None -> printfn "%sSession created%s" green reset
         printfn "%s(Interactive sessions require WebSocket - use un2 for full support)%s" yellow reset
 
@@ -2062,6 +2103,7 @@ let cmdService (args: Args) =
     elif args.ServiceExecute.IsSome then
         let payload = [("command", box args.ServiceCommand.Value)]
         let result = apiRequest (sprintf "/services/%s/execute" (validatePathId args.ServiceExecute.Value)) "POST" (Some payload) publicKey secretKey
+        let result = awaitServiceExecJob result publicKey secretKey
         match result.TryFind "stdout" with
         | Some stdout when not (String.IsNullOrEmpty(stdout.ToString())) ->
             printf "%s%s%s" blue (stdout.ToString()) reset
@@ -2074,6 +2116,7 @@ let cmdService (args: Args) =
         eprintfn "Fetching bootstrap script from %s..." args.ServiceDumpBootstrap.Value
         let payload = [("command", box "cat /tmp/bootstrap.sh")]
         let result = apiRequest (sprintf "/services/%s/execute" (validatePathId args.ServiceDumpBootstrap.Value)) "POST" (Some payload) publicKey secretKey
+        let result = awaitServiceExecJob result publicKey secretKey
 
         match result.TryFind "stdout" with
         | Some bootstrap when not (String.IsNullOrEmpty(bootstrap.ToString())) ->
@@ -2124,7 +2167,7 @@ let cmdService (args: Args) =
             payload <- payload @ [("vcpu", box args.Vcpu)]
 
         let result = apiRequest "/services" "POST" (Some payload) publicKey secretKey
-        let serviceId = match result.TryFind "id" with | Some id -> Some (id.ToString()) | None -> None
+        let serviceId = firstOf result ["service_id"; "id"]
         match serviceId with
         | Some id -> printfn "%sService created: %s%s" green id reset
         | None -> printfn "%sService created%s" green reset
