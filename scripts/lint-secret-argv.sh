@@ -1257,5 +1257,150 @@ if [ -n "$w39_xfer_hits" ]; then
     fail=1
 fi
 
+# Wave 40-1: every primary SDK accepts --vcpu (long form of -v), sends
+# service_type and supports --bootstrap-file.
+w40_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in '--vcpu' 'service_type' '--bootstrap-file'; do
+        grep -qF -- "$tok" "$f" 2>/dev/null || w40_parity_missing="$w40_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w40_parity_missing" ]; then
+    echo "FAIL: primary SDK sources missing --vcpu / service_type / --bootstrap-file parity"
+    printf '%s' "$w40_parity_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 40-2: remote exit codes are clamped before exiting. A raw
+# Environment.Exit(svcExit) / System.exit(svcRc) wraps 256 to 0 (a failed
+# remote command would pass), and Clojure job-exit-code must clamp to 1..255.
+w40_exit_hits=$(grep -nHE 'Environment\.Exit\(svcExit\)|System\.exit\(svcRc\)' \
+    clients/csharp/*/src/*.cs clients/dotnet/*/src/*.cs \
+    clients/java/*/src/*.java 2>/dev/null \
+    | grep -vE -- "$COMMENT_LINE_PAT" || true)
+clj_src=clients/clojure/sync/src/un.clj
+if [ -f "$clj_src" ]; then
+    w39_indent_body "$clj_src" '^\(defn-? job-exit-code' | grep -qE '255|256|clamp' \
+        || w40_exit_hits="${w40_exit_hits:+$w40_exit_hits
+}$clj_src: job-exit-code never clamps to 1..255"
+fi
+if [ -n "$w40_exit_hits" ]; then
+    echo "FAIL: unclamped remote exit code (C#/.NET/Java svc exit or Clojure job-exit-code)"
+    echo "$w40_exit_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 40-3: POST /images/:id/transfer may answer 428 (sudo OTP). C#/.NET/Java
+# must route it through a sudo-aware helper, never plain ApiRequest / ApiCall /
+# makeRequest (ApiCallWithSudo etc. do not match: next char is not "(").
+w40_xfer_hits=$(grep -nHE '(^|[^A-Za-z])(ApiRequest|ApiCall|makeRequest)(Async)?\(.*/transfer' \
+    clients/csharp/*/src/*.cs clients/dotnet/*/src/*.cs \
+    clients/java/*/src/*.java 2>/dev/null \
+    | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w40_xfer_hits" ]; then
+    echo "FAIL: image transfer bypasses sudo 428 handling (C#/.NET/Java)"
+    echo "$w40_xfer_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 40-4: naive JSON string extraction ([^"]* stops at our first escaped
+# quote) and missing nested "result" handling in Elixir/Erlang/OCaml/AWK.
+w40_json_hits=""
+ex_src=clients/elixir/sync/src/un.ex
+if [ -f "$ex_src" ]; then
+    res=$(grep -nHF 'Regex.run(~r/"#{key}"\s*:\s*"([^"]*)"' "$ex_src" \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w40_json_hits="$w40_json_hits$res (naive string regex)
+"
+    body=$(awk '
+        /^[[:space:]]*defp? cli_poll_job[( ]/ { on = 1; print; next }
+        on && /^[[:space:]]*(defp?|defmacrop?|@[a-z_]+) / { exit }
+        on { print }' "$ex_src")
+    printf '%s\n' "$body" | grep -qE 'unwrap|flatten|"result"' \
+        || w40_json_hits="$w40_json_hits$ex_src: cli_poll_job never flattens nested \"result\"
+"
+fi
+erl_src=clients/erlang/sync/src/un.erl
+if [ -f "$erl_src" ]; then
+    res=$(grep -nHF 'Pattern = "\"" ++ Field ++ "\":\""' "$erl_src" \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w40_json_hits="$w40_json_hits$res (rigid \"Field\":\" pattern)
+"
+fi
+ml_src=clients/ocaml/sync/src/un.ml
+if [ -f "$ml_src" ]; then
+    for fn in extract_json_value extract_field; do
+        w39_indent_body "$ml_src" "^let (rec )?$fn " | grep -qE '\[\^\\*"\]\*' \
+            && w40_json_hits="$w40_json_hits$ml_src: $fn uses naive [^\"]* regex
+"
+    done
+    w39_indent_body "$ml_src" '^let (rec )?save_artifacts ' | grep -qF '"result"' \
+        || w40_json_hits="$w40_json_hits$ml_src: save_artifacts never checks nested \"result\"
+"
+fi
+awk_src=clients/awk/sync/src/un.awk
+if [ -f "$awk_src" ]; then
+    w39_brace_body "$awk_src" '^function service_env_export\(' | grep -qE '\\?"env\\?"' \
+        || w40_json_hits="$w40_json_hits$awk_src: service_env_export only reads \"content\", never \"env\"
+"
+    w39_brace_body "$awk_src" '^function json_string_field\(' | grep -qE '\(\[\^\\*"\]\*\)' \
+        && w40_json_hits="$w40_json_hits$awk_src: json_string_field uses naive ([^\"]*) regex
+"
+fi
+if [ -n "$w40_json_hits" ]; then
+    echo "FAIL: naive JSON string extraction or nested result ignored (Elixir/Erlang/OCaml/AWK)"
+    printf '%s' "$w40_json_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 40-5: job polling treats "queued" like pending/running in every SDK.
+# A non-comment line naming "pending" whose 3-line window also names
+# "running" must name "queued" too.
+w40_queued_hits=""
+for f in $w35_sdk_files; do
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|#|;|--|\(\*|\*|%|\\|!|\{-|'"'"')/) continue
+                if (L[i] !~ /["'"'"':]pending/) continue
+                win = L[i] " " (i < NR ? L[i + 1] : "") " " (i + 1 < NR ? L[i + 2] : "")
+                if (win ~ /["'"'"':]running/ && win !~ /queued/) print FILENAME ":" i ":" L[i]
+            }
+        }' "$f" 2>/dev/null)
+    [ -n "$res" ] && w40_queued_hits="$w40_queued_hits$res
+"
+done
+if [ -n "$w40_queued_hits" ]; then
+    echo "FAIL: job polling checks pending/running but not queued"
+    printf '%s' "$w40_queued_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 40-6: Fortran never sends an operation our API lacks (dump-file), and
+# handle_execute maps failed/timeout/cancelled onto a non-zero EC.
+w40_f90_hits=""
+f90_src=clients/fortran/sync/src/un.f90
+if [ -f "$f90_src" ]; then
+    res=$(grep -nHF "operation = 'dump-file'" "$f90_src" \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w40_f90_hits="$w40_f90_hits$res
+"
+    awk '
+        /^[[:space:]]*subroutine handle_execute[( ]/ { on = 1 }
+        on { print }
+        on && /^[[:space:]]*end subroutine handle_execute/ { exit }' "$f90_src" \
+        | grep -vE '^[[:space:]]*!' \
+        | grep -E 'failed\|timeout\|cancelled' | grep -qE '(^|[^A-Za-z_])EC([^A-Za-z0-9_]|$)' \
+        || w40_f90_hits="$w40_f90_hits$f90_src: handle_execute never maps failed|timeout|cancelled onto EC
+"
+fi
+if [ -n "$w40_f90_hits" ]; then
+    echo "FAIL: Fortran dump-file operation or unchecked failed job status"
+    printf '%s' "$w40_f90_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

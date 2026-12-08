@@ -864,9 +864,12 @@
                (number? v) (int v)
                (string? v) (or (try (Integer/parseInt v) (catch Exception _ nil)) default)
                :else default)]
-    (if (and (zero? code) (#{"failed" "timeout" "cancelled"} (get m "status")))
-      1
-      code)))
+    ;; Clamp to a valid process exit status: 0 stays 0 unless the job died,
+    ;; 1..255 pass through, anything else (negative, >= 256) becomes 1.
+    (cond
+      (zero? code) (if (#{"failed" "timeout" "cancelled"} (get m "status")) 1 0)
+      (and (> code 0) (< code 256)) (int code)
+      :else 1)))
 
 (defn- safe-artifact-filename?
   "Strict basename check for a server-supplied artifact filename: non-empty,
@@ -2462,7 +2465,7 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir (second args) vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
-      (= (first args) "-v")
+      (#{"-v" "--vcpu"} (first args))
       (recur (rest (rest args)) file env-vars artifacts out-dir network (Integer/parseInt (second args)) session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 

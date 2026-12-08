@@ -1849,7 +1849,7 @@
            MOVE 0 TO WS-VCPU.
            ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
            PERFORM UNTIL WS-ARG3 = SPACES
-               IF WS-ARG3 = "-v"
+               IF WS-ARG3 = "-v" OR WS-ARG3 = "--vcpu"
                    ACCEPT WS-VCPU-STR FROM ARGUMENT-VALUE
                    MOVE FUNCTION NUMVAL(WS-VCPU-STR) TO WS-VCPU
                END-IF
@@ -1859,7 +1859,7 @@
        SERVICE-RESIZE.
       *> Validate vcpu
            IF WS-VCPU < 1 OR WS-VCPU > 8
-               DISPLAY "Error: --resize requires -v N (1-8)"
+               DISPLAY "Error: --resize requires -v/--vcpu N (1-8)"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
                STOP RUN

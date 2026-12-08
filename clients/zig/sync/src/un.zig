@@ -2675,12 +2675,21 @@ pub fn main() !u8 {
         var snapshot_id: ?[]const u8 = null;
         var snapshot_name: ?[]const u8 = null;
         var snapshot_hot = false;
+        var session_vcpu: ?u32 = null;
         var input_files = std.ArrayList([]const u8).init(allocator);
         defer input_files.deinit();
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (mem.eql(u8, args[i], "--list")) {
                 list = true;
+            } else if ((mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) and i + 1 < args.len) {
+                i += 1;
+                const n = std.fmt.parseInt(u32, args[i], 10) catch 0;
+                if (n < 1 or n > 8) {
+                    std.debug.print("{s}Error: {s} requires an integer 1-8, got: {s}{s}\n", .{ RED, args[i - 1], args[i], RESET });
+                    return 2;
+                }
+                session_vcpu = n;
             } else if (mem.eql(u8, args[i], "--snapshot") and i + 1 < args.len) {
                 i += 1;
                 snapshot_id = args[i];
@@ -2737,7 +2746,9 @@ pub fn main() !u8 {
             defer allocator.free(input_files_json);
             const sh_esc = try jsonEscapeAlloc(allocator, sh);
             defer allocator.free(sh_esc);
-            const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}}}", .{ sh_esc, input_files_json, osJsonField(g_target_os) catch "" });
+            var vcpu_field_buf: [24]u8 = undefined;
+            const vcpu_field = if (session_vcpu) |vc| (std.fmt.bufPrint(&vcpu_field_buf, ",\"vcpu\":{d}", .{vc}) catch "") else "";
+            const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}{s}}}", .{ sh_esc, vcpu_field, input_files_json, osJsonField(g_target_os) catch "" });
             defer allocator.free(json);
             std.debug.print("\x1b[33mCreating session...\x1b[0m\n", .{});
             if (!try cliCall(allocator, "POST", "/sessions", json, public_key, secret_key)) return 1;
@@ -2828,7 +2839,7 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--resize") and i + 1 < args.len) {
                 i += 1;
                 resize = args[i];
-            } else if (mem.eql(u8, args[i], "-v") and i + 1 < args.len) {
+            } else if ((mem.eql(u8, args[i], "-v") or mem.eql(u8, args[i], "--vcpu")) and i + 1 < args.len) {
                 i += 1;
                 vcpu = std.fmt.parseInt(i32, args[i], 10) catch 0;
             } else if (mem.eql(u8, args[i], "-e") and i + 1 < args.len) {
@@ -2987,7 +2998,7 @@ pub fn main() !u8 {
         } else if (resize) |resize_id| {
             // Validate vcpu
             if (vcpu < 1 or vcpu > 8) {
-                std.debug.print("{s}Error: --resize requires -v N (1-8){s}\n", .{ RED, RESET });
+                std.debug.print("{s}Error: --resize requires -v/--vcpu N (1-8){s}\n", .{ RED, RESET });
                 return 1;
             }
 
@@ -3583,7 +3594,7 @@ pub fn main() !u8 {
             const arg = args[exec_i];
             const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
                 mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or
-                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v") or
+                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
                 mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "-f");
             if (takes_value) {
                 if (exec_i + 1 >= args.len) {
@@ -3601,10 +3612,10 @@ pub fn main() !u8 {
                     try exec_envs.append(val);
                 } else if (mem.eql(u8, arg, "-n")) {
                     network_mode = val;
-                } else if (mem.eql(u8, arg, "-v")) {
+                } else if (mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu")) {
                     const n = std.fmt.parseInt(u32, val, 10) catch 0;
                     if (n < 1 or n > 8) {
-                        stderr.print("{s}Error: -v requires an integer 1-8, got: {s}{s}\n", .{ RED, val, RESET }) catch {};
+                        stderr.print("{s}Error: {s} requires an integer 1-8, got: {s}{s}\n", .{ RED, arg, val, RESET }) catch {};
                         return 2;
                     }
                     exec_vcpu = n;

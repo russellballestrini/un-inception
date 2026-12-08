@@ -424,6 +424,7 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
     parseSessionArgs ("--hot":rest) opts = parseSessionArgs rest opts { sessHot = True }
     parseSessionArgs ("-n":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
     parseSessionArgs ("-v":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (read v) }
+    parseSessionArgs ("--vcpu":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (read v) }
     parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [f] }
     parseSessionArgs (_:rest) opts = parseSessionArgs rest opts
 
@@ -459,6 +460,7 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("--hot":rest) opts = parseServiceArgs rest opts { svcHot = True }
     parseServiceArgs ("-n":net:rest) opts = parseServiceArgs rest opts { svcNetwork = Just net }
     parseServiceArgs ("-v":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
+    parseServiceArgs ("--vcpu":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
     parseServiceArgs ("-f":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [f] }
     parseServiceArgs ("-e":kv:rest) opts =
       let (k, v) = span (/= '=') kv
@@ -476,7 +478,7 @@ parseExecute args =
       exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
-    valueFlags = ["-e", "-f", "-o", "-n", "-v"]
+    valueFlags = ["-e", "-f", "-o", "-n", "-v", "--vcpu"]
     parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
     parseExecArgs [flag] _
@@ -486,9 +488,9 @@ parseExecute args =
       | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
       | flag == "-o" = parseExecArgs rest opts { exOutDir = Just val }
       | flag == "-n" = parseExecArgs rest opts { exNetwork = Just val }
-      | flag == "-v" = case reads val :: [(Int, String)] of
+      | flag == "-v" || flag == "--vcpu" = case reads val :: [(Int, String)] of
           [(n, "")] | n >= 1 && n <= 8 -> parseExecArgs rest opts { exVcpu = Just n }
-          _ -> Left (2, "Error: -v requires an integer 1-8, got: " ++ val)
+          _ -> Left (2, "Error: " ++ flag ++ " requires an integer 1-8, got: " ++ val)
     parseExecArgs (arg:rest) opts
       | "-a" == arg = parseExecArgs rest opts { exArtifacts = True }
       | "-" `isPrefixOf` arg = Left (1, "Unknown option: " ++ arg)
@@ -1288,7 +1290,7 @@ printHelp = do
   putStrLn "  -a              Return artifacts"
   putStrLn "  -o DIR          Output directory"
   putStrLn "  -n MODE         Network mode (zerotrust|semitrusted)"
-  putStrLn "  -v N            vCPU count (1-8)"
+  putStrLn "  -v, --vcpu N    vCPU count (1-8)"
   putStrLn ""
   putStrLn "Service options:"
   putStrLn "  -e KEY=VALUE         Set vault env var (with --name or env set)"
@@ -1296,7 +1298,7 @@ printHelp = do
   putStrLn "  --freeze ID          Freeze service"
   putStrLn "  --unfreeze ID        Unfreeze service"
   putStrLn "  --destroy ID         Destroy service"
-  putStrLn "  --resize ID          Resize service (requires -v N)"
+  putStrLn "  --resize ID          Resize service (requires -v/--vcpu N)"
   putStrLn "  --unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
   putStrLn ""
   putStrLn "Service env commands:"
