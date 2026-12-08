@@ -1133,7 +1133,7 @@ fn cmd_key(buy_credit bool, api_key string) {
 	println('Time Remaining: ${remaining}')
 }
 
-fn cmd_execute(source_file string, envs []string, artifacts bool, network string, vcpu int, target_os string, api_key string) {
+fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string, network string, vcpu int, target_os string, api_key string) {
 	lang := detect_language(source_file) or {
 		eprintln('${red}Error: ${err}${reset}')
 		exit(1)
@@ -1181,9 +1181,25 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 	sig_prefix := signed_shell_prefix('POST', '/execute', json, secret_key)
 	cmd := sig_prefix + curl_base('POST', '/execute', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 	response := exec_curl_body(cmd, json)
-	println(response)
+	// HTTP 202 answers {job_id, status: pending}; poll GET /jobs/:id until done.
+	body := resolve_execute_body(response, pub_key, secret_key)
+	res := parse_service_exec(body)
+	print(res.stdout)
+	eprint(res.stderr)
+	mut artifact_failures := 0
 	if artifacts {
-		save_artifacts(response, '')
+		artifact_failures = save_artifacts(body, out_dir)
+	}
+	if res.exit_code != 0 {
+		exit(res.exit_code)
+	}
+	if res.status in ['failed', 'timeout', 'cancelled'] {
+		eprintln('${red}Error: job ${res.status}${reset}')
+		exit(1)
+	}
+	if artifact_failures > 0 {
+		eprintln('${red}Error: ${artifact_failures} artifact(s) could not be saved${reset}')
+		exit(1)
 	}
 }
 
@@ -1207,8 +1223,8 @@ fn artifact_name_error(name string) string {
 	if name.len > 255 {
 		return 'filename longer than 255 bytes'
 	}
-	if name == '.' || name.contains('..') {
-		return "filename contains '..' or is a dot entry"
+	if name == '.' || name == '..' {
+		return 'filename is a dot entry'
 	}
 	if name.contains('/') || name.contains('\\') {
 		return 'filename contains a path separator'
@@ -1252,47 +1268,66 @@ fn is_valid_base64(s string) bool {
 // Decode response artifacts (filename + base64 content) into out_dir (cwd
 // when empty). Unsafe names, symlinked or non-regular destinations and bad
 // base64 are warned about and skipped. Writes are atomic with mode 0700.
+// Returns our count of artifacts that could not be saved.
 fn save_artifacts(response string, out_dir string) int {
 	res := vjson.decode[ArtifactsResult](response) or {
-		eprintln('${yellow}Warning: cannot parse artifacts from response${reset}')
+		eprintln('${red}Error: cannot parse artifacts from response${reset}')
+		return 1
+	}
+	if res.artifacts.len == 0 {
 		return 0
 	}
 	dir := if out_dir == '' { '.' } else { out_dir }
-	mut saved := 0
+	if !os.is_dir(dir) {
+		if os.exists(dir) || os.is_link(dir) {
+			eprintln('${red}Error: artifact output path is not a directory: ${dir}${reset}')
+			return res.artifacts.len
+		}
+		os.mkdir_all(dir) or {
+			eprintln('${red}Error: cannot create artifact directory ${dir}: ${err}${reset}')
+			return res.artifacts.len
+		}
+	}
+	mut failures := 0
 	for art in res.artifacts {
 		name := if art.filename != '' { art.filename } else { art.name }
 		why := artifact_name_error(name)
 		if why != '' {
 			eprintln('${yellow}Warning: skipping unsafe artifact filename "${escape_json(name)}": ${why}${reset}')
+			failures++
 			continue
 		}
 		b64 := if art.content_base64 != '' { art.content_base64 } else { art.content }
 		if b64 == '' {
 			eprintln('${yellow}Warning: skipping artifact ${name}: no content${reset}')
+			failures++
 			continue
 		}
 		if !is_valid_base64(b64) {
 			eprintln('${yellow}Warning: skipping artifact ${name}: invalid base64${reset}')
+			failures++
 			continue
 		}
 		data := base64.decode_str(b64)
 		dest := os.join_path(dir, name)
 		if os.is_link(dest) {
 			eprintln('${yellow}Warning: skipping artifact ${name}: destination is a symlink${reset}')
+			failures++
 			continue
 		}
 		if os.exists(dest) && os.inode(dest).typ != .regular {
 			eprintln('${yellow}Warning: skipping artifact ${name}: destination is not a regular file${reset}')
+			failures++
 			continue
 		}
 		write_private_atomic_mode(dest, data, 0o700) or {
-			eprintln('${yellow}Warning: failed saving artifact ${name}: ${err}${reset}')
+			eprintln('${red}Error: failed saving artifact ${name}: ${err}${reset}')
+			failures++
 			continue
 		}
-		eprintln('Saved artifact: ${dest}')
-		saved++
+		eprintln('Saved: ${dest}')
 	}
-	return saved
+	return failures
 }
 
 struct ServiceExecResult {
@@ -1337,19 +1372,32 @@ const job_poll_max_seconds = i64(900)
 // non-zero on an unsafe job id, a non-retryable HTTP error, or when polling
 // exceeds job_poll_max_seconds.
 fn resolve_service_exec(response string, pub_key string, secret_key string) ServiceExecResult {
+	return parse_service_exec(resolve_exec_body(response, pub_key, secret_key, 'service execute'))
+}
+
+// POST /execute: same 202 {job_id} handling as resolve_service_exec, but we
+// return our raw terminal body so artifacts (and any extra fields) survive.
+fn resolve_execute_body(response string, pub_key string, secret_key string) string {
+	return resolve_exec_body(response, pub_key, secret_key, 'execute')
+}
+
+// Shared by service execute and /execute: returns our response unchanged when
+// it already carries stdout (or has no job_id), else polls GET /jobs/:job_id
+// until a terminal status and returns that job's raw body.
+fn resolve_exec_body(response string, pub_key string, secret_key string, what string) string {
 	first := parse_service_exec(response)
 	if response.contains('"stdout"') {
-		return first
+		return response
 	}
 	if first.job_id == '' {
 		if first.err != '' {
-			eprintln('${red}Error: service execute failed: ${first.err}${reset}')
+			eprintln('${red}Error: ${what} failed: ${first.err}${reset}')
 			exit(1)
 		}
-		return first
+		return response
 	}
 	if !is_safe_job_id(first.job_id) {
-		eprintln('${red}Error: invalid job_id in service execute response (expected 1-128 chars of A-Z a-z 0-9 _ -)${reset}')
+		eprintln('${red}Error: invalid job_id in ${what} response (expected 1-128 chars of A-Z a-z 0-9 _ -)${reset}')
 		exit(1)
 	}
 	path := '/jobs/' + first.job_id
@@ -1363,7 +1411,7 @@ fn resolve_service_exec(response string, pub_key string, secret_key string) Serv
 		if r.status >= 200 && r.status < 300 {
 			job := parse_service_exec(r.body)
 			if job.status in ['completed', 'failed', 'timeout', 'cancelled'] {
-				return job
+				return r.body
 			}
 		} else if r.status >= 400 && r.status < 500 {
 			eprintln('${red}Error: polling job ${first.job_id} failed: HTTP ${r.status}${reset}')
@@ -1379,7 +1427,7 @@ fn resolve_service_exec(response string, pub_key string, secret_key string) Serv
 		time.sleep(delay_ms * time.millisecond)
 		delay_ms = if delay_ms * 2 > 5000 { 5000 } else { delay_ms * 2 }
 	}
-	return first
+	return response
 }
 
 fn cmd_session(list bool, kill string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
@@ -3505,6 +3553,7 @@ fn main() {
 	// Execute mode
 	mut envs := []string{}
 	mut artifacts := false
+	mut out_dir := ''
 	mut network := ''
 	mut source_file := ''
 	mut vcpu := 0
@@ -3516,7 +3565,18 @@ fn main() {
 				i++
 				envs << args[i]
 			}
-			'-a' { artifacts = true }
+			'-a', '--artifacts' {
+				artifacts = true
+			}
+			'-o', '--output' {
+				i++
+				if i >= args.len {
+					eprintln('${red}Error: -o/--output requires a directory${reset}')
+					exit(1)
+				}
+				out_dir = args[i]
+				artifacts = true
+			}
 			'-n' {
 				i++
 				network = args[i]
@@ -3549,5 +3609,5 @@ fn main() {
 		exit(1)
 	}
 
-	cmd_execute(source_file, envs, artifacts, network, vcpu, target_os, api_key)
+	cmd_execute(source_file, envs, artifacts, out_dir, network, vcpu, target_os, api_key)
 }

@@ -348,10 +348,10 @@ hmac_prelude(Prelude) :-
     '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
     '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }',
     'un_exec_resolve() { local r=$1 j st ts sig d=1 n=0',
-    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and (has("stdout") | not) then .job_id else empty end\' 2>/dev/null)',
+    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and ((has("stdout") | not) or .status == "pending" or .status == "running") then .job_id else empty end\' 2>/dev/null)',
     '  if [ -z "$j" ]; then printf %s "$r"; return 0; fi',
-    '  case $j in *[!A-Za-z0-9_-]*) echo "Error: invalid job_id in service execute response" >&2; return 1 ;; esac',
-    '  [ ${#j} -le 256 ] || { echo "Error: invalid job_id in service execute response" >&2; return 1; }',
+    '  case $j in *[!A-Za-z0-9_-]*) echo "Error: invalid job_id in execute response" >&2; return 1 ;; esac',
+    '  [ ${#j} -le 256 ] || { echo "Error: invalid job_id in execute response" >&2; return 1; }',
     '  while [ $n -lt 120 ]; do sleep $d; n=$((n + 1)); d=$((d * 2)); [ $d -gt 5 ] && d=5',
     '    ts=$(date +%s); sig=$(hmac "$UN_SK" "$ts:GET:/jobs/$j:")',
     '    r=$(UNSB_TS="$ts" UNSB_SIG="$sig" curl -s -X GET "$UN_API/jobs/$j" --un-auth) || { echo "Error: GET /jobs/$j failed" >&2; return 1; }',
@@ -514,16 +514,93 @@ inline_tmp_file(TmpFile, Stream) :-
               throw(Error)
           )).
 
+% Execute a source file. HTTP 202 {job_id} is polled through GET /jobs/ID
+% (un_exec_resolve). With -a / -o DIR (UN_ARTIFACTS=1, UN_OUT_DIR) each
+% returned artifact is saved under a strictly validated basename, never
+% through a symlink, via an owner-only temp file renamed into place (0700).
+% Our exit status is our remote exit_code when non-zero, else 1 if any
+% artifact could not be saved, else 0.
 execute_source(Language, Filename) :-
     % Get API keys
     get_secret_key(SecretKey),
     un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
+    atomic_list_concat([
+    'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT',
+    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)\' < "$UN_FILE") || exit 1',
+    'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
+    'curl -s -X POST "$UN_API/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY" -o "$RF"',
+    'RESP=$(cat "$RF")',
+    'if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi',
+    'RESP=$(un_exec_resolve "$RESP") || exit 1; printf %s "$RESP" > "$RF" || exit 1',
+    'jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2',
+    'EC=$(jq -r \'if (.exit_code | type) == "number" then .exit_code elif .error then 1 else 0 end\' "$RF" 2>/dev/null); case $EC in \'\'|*[!0-9]*) EC=1 ;; esac',
+    'AF=0; OD=${UN_OUT_DIR:-.}',
+    'if [ "${UN_ARTIFACTS:-0}" = 1 ]; then',
+    '  N=$(jq -r \'(.artifacts // []) | length\' "$RF" 2>/dev/null); case $N in \'\'|*[!0-9]*) N=0 ;; esac',
+    '  if [ "$N" -gt 0 ]; then',
+    '    if [ ! -e "$OD" ] && ! mkdir -p -- "$OD"; then echo "Error: cannot create artifact directory: $OD" >&2; AF=1; N=0',
+    '    elif [ ! -d "$OD" ]; then echo "Error: artifact output path is not a directory: $OD" >&2; AF=1; N=0; fi',
+    '  fi',
+    '  I=0',
+    '  while [ "$I" -lt "$N" ]; do',
+    '    AN=$(jq -r --argjson i "$I" \'.artifacts[$i].filename | if type == "string" and (explode | all(. >= 32 and . != 127)) and (contains("/") | not) and (contains("\\\\") | not) then . else "" end\' "$RF" 2>/dev/null)',
+    '    AB=$(jq -r --argjson i "$I" \'.artifacts[$i] | .content_base64 // .content // empty\' "$RF" 2>/dev/null)',
+    '    I=$((I + 1))',
+    '    AL=$(printf %s "$AN" | LC_ALL=C wc -c | tr -d \' \')',
+    '    case $AN in \'\'|.|..|-*) AL=256 ;; esac',
+    '    if [ "$AL" -gt 255 ]; then echo "Warning: skipping artifact $I with unsafe filename" >&2; AF=$((AF + 1)); continue; fi',
+    '    if [ -z "$AB" ]; then echo "Warning: skipping artifact $AN with no content" >&2; AF=$((AF + 1)); continue; fi',
+    '    AT="$OD/$AN"',
+    '    if [ -L "$AT" ] || { [ -e "$AT" ] && [ ! -f "$AT" ]; }; then echo "Error: refusing to write artifact through symlink or non-file: $AT" >&2; AF=$((AF + 1)); continue; fi',
+    '    AX=$(umask 077; mktemp "$OD/.un-artifact.XXXXXX") || { AF=$((AF + 1)); continue; }',
+    '    if printf %s "$AB" | base64 -d > "$AX" 2>/dev/null && chmod 700 -- "$AX" && mv -f -- "$AX" "$AT"; then echo "Saved: $AT" >&2',
+    '    else rm -f -- "$AX"; echo "Error: could not write artifact: $AT" >&2; AF=$((AF + 1)); fi',
+    '  done',
+    'fi',
+    'rm -f "$RF"',
+    'if [ "$EC" != 0 ]; then exit $((EC > 255 ? 255 : EC)); fi',
+    'if [ "$AF" -gt 0 ]; then exit 1; fi',
+    'exit 0'
+    ], '\n', Cmd),
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
 
-    % Build and execute curl command with HMAC
-    format(atom(Cmd),
-        'RF=$(mktemp) || exit 1; trap \'rm -f "$RF"\' EXIT; BODY=$(jq -Rs \'{language: env.UN_LANG, code: .} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end)\' < "$UN_FILE"); TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY" -o "$RF"; RESP=$(cat "$RF"); if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi; jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2; rm -f "$RF"',
-        []),
-    signed_shell(SecretKey, Cmd, 0).
+% Execute flags (anywhere before/after our source file): -a / --artifacts,
+% -o DIR / --output DIR / --output=DIR (implies -a). Our -s LANG CODE pair
+% is passed through untouched so inline code is never read as a flag.
+parse_exec_flags([], []).
+parse_exec_flags([F, L, C|T], [F, L, C|R]) :-
+    memberchk(F, ['-s', '--shell']), !,
+    parse_exec_flags(T, R).
+parse_exec_flags([F|T], R) :-
+    memberchk(F, ['-a', '--artifacts']), !,
+    setenv('UN_ARTIFACTS', '1'),
+    parse_exec_flags(T, R).
+parse_exec_flags([F], _) :-
+    memberchk(F, ['-o', '--output']), !,
+    write(user_error, 'Error: -o/--output requires a directory\n'),
+    halt(1).
+parse_exec_flags([F, D|T], R) :-
+    memberchk(F, ['-o', '--output']), !,
+    set_out_dir(D),
+    parse_exec_flags(T, R).
+parse_exec_flags([F|T], R) :-
+    atom(F), atom_concat('--output=', D, F), !,
+    set_out_dir(D),
+    parse_exec_flags(T, R).
+parse_exec_flags([A|T], [A|R]) :-
+    parse_exec_flags(T, R).
+
+set_out_dir(D) :-
+    (   D == ''
+    ->  write(user_error, 'Error: -o/--output requires a directory\n'),
+        halt(1)
+    ;   setenv('UN_OUT_DIR', D),
+        setenv('UN_ARTIFACTS', '1')
+    ).
 
 % Session list
 session_list :-
@@ -1337,6 +1414,8 @@ main(Argv) :-
     (   ActualArgv = []
     ->  write(user_error, 'Usage: un.pro [options] <source_file>\n'),
         write(user_error, '       un.pro [options] -s LANG \'CODE\'\n'),
+        write(user_error, '  -a, --artifacts     Return and save artifacts from /tmp/artifacts/\n'),
+        write(user_error, '  -o, --output DIR    Artifact output directory (implies -a, default .)\n'),
         write(user_error, '       un.pro session [options]\n'),
         write(user_error, '       un.pro service [options]\n'),
         write(user_error, '       un.pro snapshot [options]\n'),
@@ -1405,14 +1484,18 @@ main(Argv) :-
     ->  handle_key(Rest)
     ;   ActualArgv = ['paas'|Rest]
     ->  handle_paas(Rest)
-    ;   ActualArgv = ['-s', Language, Code|_]
-    ->  execute_inline(Language, Code)
-    ;   ActualArgv = ['--shell', Language, Code|_]
-    ->  execute_inline(Language, Code)
-    ;   ActualArgv = [Filename|_]
-    ->  execute_file(Filename)
-    ;   write(user_error, 'Error: Invalid arguments\n'),
-        halt(1)
+    ;   setenv('UN_ARTIFACTS', '0'),
+        setenv('UN_OUT_DIR', '.'),
+        parse_exec_flags(ActualArgv, ExecArgv),
+        (   ExecArgv = ['-s', Language, Code|_]
+        ->  execute_inline(Language, Code)
+        ;   ExecArgv = ['--shell', Language, Code|_]
+        ->  execute_inline(Language, Code)
+        ;   ExecArgv = [Filename|_]
+        ->  execute_file(Filename)
+        ;   write(user_error, 'Error: Invalid arguments\n'),
+            halt(1)
+        )
     ).
 
 % =============================================================================

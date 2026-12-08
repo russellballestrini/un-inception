@@ -219,6 +219,38 @@ module unsandbox_sdk
         'h() { [ -z "$2" ] || printf ''header = "%s: %s"\n'' "$1" "$(q "$2")"; }; ' // &
         'h Authorization "Bearer $UN_PK"; h X-Timestamp "$UNSB_TS"; h X-Signature "$UNSB_SIG"; ' // &
         'h X-Sudo-OTP "$UNSB_OTP"; h X-Sudo-Challenge "$UNSB_CH"'
+
+    ! Artifact saver (POSIX sh). Exported as UNSB_SAVEART.
+    ! Usage: sh -c "$UNSB_SAVEART" _ RESULT_JSON_FILE OUT_DIR
+    ! Writes each .artifacts[] entry (content_base64, else content) as
+    ! OUT_DIR/<filename>. A filename must be a plain basename: not empty, "."
+    ! or "..", no leading "-", no "/" or "\", no control chars (0x00-0x1f,
+    ! 0x7f), <= 255 UTF-8 bytes. Symlink (or directory) targets are refused;
+    ! each file lands via mktemp + mv with mode 0700 and "Saved: <path>" goes to
+    ! stderr. Exits 1 if any artifact failed.
+    character(len=*), parameter :: SAVEART_SH = &
+        'R=$1; O=${2:-.}; case "$O" in -*) O="./$O";; esac; ' // &
+        'N=$(jq -r ''(.artifacts // []) | length'' "$R" 2>/dev/null) || N=0; ' // &
+        'case "$N" in ''''|*[!0-9]*) N=0;; esac; [ "$N" -gt 0 ] || exit 0; ' // &
+        'if [ ! -e "$O" ]; then mkdir -p -- "$O" || ' // &
+        '{ echo "Error: cannot create artifact directory: $O" >&2; exit 1; }; ' // &
+        'elif [ ! -d "$O" ]; then echo "Error: artifact output path is not a directory: $O" >&2; exit 1; fi; ' // &
+        'F=0; I=0; while [ "$I" -lt "$N" ]; do ' // &
+        'V=$(jq -r --argjson i "$I" ''.artifacts[$i].filename | if type == "string" and . != "" and ' // &
+        '. != "." and . != ".." and (startswith("-") | not) and (utf8bytelength <= 255) and ' // &
+        '(explode | all(. > 31 and . != 127 and . != 47 and . != 92)) then "ok:" + . else "bad" end'' ' // &
+        '"$R" 2>/dev/null); ' // &
+        'B=$(jq -r --argjson i "$I" ''.artifacts[$i] | .content_base64 // .content // empty'' "$R" 2>/dev/null); ' // &
+        'I=$((I + 1)); case "$V" in ok:*) FN=${V#ok:};; *) FN=;; esac; ' // &
+        'case "$FN" in ''''|.|..|-*|*/*|*\\*) echo "Warning: skipping artifact with unsafe filename" >&2; ' // &
+        'F=$((F + 1)); continue;; esac; ' // &
+        'if [ -z "$B" ]; then echo "Warning: skipping artifact $FN with no content" >&2; F=$((F + 1)); continue; fi; ' // &
+        'T="$O/$FN"; if [ -L "$T" ] || [ -d "$T" ]; then ' // &
+        'echo "Error: refusing to write artifact through symlink or directory: $T" >&2; F=$((F + 1)); continue; fi; ' // &
+        'TMP=$(mktemp "$O/.un-artifact.XXXXXX") || { F=$((F + 1)); continue; }; ' // &
+        'if printf ''%s'' "$B" | base64 -d > "$TMP" 2>/dev/null && chmod 700 "$TMP" && mv -f -- "$TMP" "$T"; then ' // &
+        'echo "Saved: $T" >&2; else rm -f -- "$TMP"; echo "Error: could not write artifact: $T" >&2; ' // &
+        'F=$((F + 1)); fi; done; [ "$F" -eq 0 ]'
     character(len=*), parameter, public :: PORTAL_BASE = 'https://unsandbox.com'
     integer, parameter, public :: DEFAULT_TTL = 60
     integer, parameter, public :: DEFAULT_TIMEOUT = 300
@@ -496,7 +528,8 @@ contains
     ! Subroutine: export_signing_env
     ! Description: Hand the secret and the signing helper to child shells via
     !              the environment (UNSB_SK, UNSB_HMAC, UNSB_PAYERR, UNSB_CURL,
-    !              UNSB_HDR). See HMAC_SH, PAYERR_SH, CURL_SH and HDR_SH.
+    !              UNSB_HDR, UNSB_SAVEART). See HMAC_SH, PAYERR_SH, CURL_SH,
+    !              HDR_SH and SAVEART_SH.
     !--------------------------------------------------------------------------
     subroutine export_signing_env(secret_key)
         character(len=*), intent(in) :: secret_key
@@ -506,6 +539,7 @@ contains
         call set_env('UNSB_PAYERR', PAYERR_SH)
         call set_env('UNSB_CURL', CURL_SH)
         call set_env('UNSB_HDR', HDR_SH)
+        call set_env('UNSB_SAVEART', SAVEART_SH)
     end subroutine export_signing_env
 
     !--------------------------------------------------------------------------
@@ -1467,22 +1501,59 @@ contains
 
     subroutine handle_execute(fname)
         character(len=*), intent(in) :: fname
-        character(len=4096) :: full_cmd
-        character(len=1024) :: env_opts, file_opts, net_opt, public_key, secret_key
-        integer :: i, arg_idx
-        logical :: artifacts, has_env, has_files, file_exists
+        character(len=8192) :: full_cmd
+        character(len=4096) :: a, src, out_dir
+        character(len=1024) :: public_key, secret_key
+        integer :: k, n
+        logical :: artifacts, file_exists
+
+        ! Execute flags may sit before or after our source file:
+        ! -a/--artifacts, -o/--output DIR or --output=DIR (-o implies -a).
+        ! --account N was already consumed by our pre-scan; skip it here.
+        artifacts = .false.
+        out_dir = ''
+        src = ''
+        n = arg_count()
+        k = 1
+        do while (k <= n)
+            call get_arg(k, a)
+            if (trim(a) == '-a' .or. trim(a) == '--artifacts') then
+                artifacts = .true.
+            else if (trim(a) == '-o' .or. trim(a) == '--output') then
+                if (k + 1 > n) then
+                    write(0, '(A)') 'Error: -o/--output requires a directory'
+                    stop 1
+                end if
+                k = k + 1
+                call get_arg(k, out_dir)
+                if (len_trim(out_dir) == 0) then
+                    write(0, '(A)') 'Error: -o/--output requires a directory'
+                    stop 1
+                end if
+                artifacts = .true.
+            else if (len_trim(a) > 9 .and. a(1:9) == '--output=') then
+                out_dir = a(10:)
+                artifacts = .true.
+            else if (trim(a) == '--account') then
+                k = k + 1
+            else if (len_trim(src) == 0) then
+                src = a
+            end if
+            k = k + 1
+        end do
+        if (len_trim(src) == 0) src = fname
 
         ! Check if file exists
-        inquire(file=trim(fname), exist=file_exists)
+        inquire(file=trim(src), exist=file_exists)
         if (.not. file_exists) then
-            write(0, '(A,A)') 'Error: File not found: ', trim(fname)
+            write(0, '(A,A)') 'Error: File not found: ', trim(src)
             stop 1
         end if
 
         ! Detect language from extension
-        call detect_language(fname, language, stat)
+        call detect_language(src, language, stat)
         if (stat /= 0) then
-            write(0, '(A,A)') 'Error: Unknown language for file: ', trim(fname)
+            write(0, '(A,A)') 'Error: Unknown language for file: ', trim(src)
             stop 1
         end if
 
@@ -1493,41 +1564,73 @@ contains
             stop 1
         end if
 
-        ! File name, language and os reach our script through the environment
-        call set_env('UN_FILE', trim(fname))
+        ! File name, language, os and artifact options reach our script
+        ! through the environment
+        call set_env('UN_FILE', trim(src))
         call set_env('UN_LANG', trim(language))
         call set_env('UN_OS', trim(target_os))
+        if (artifacts) then
+            call set_env('UN_ARTIFACTS', '1')
+        else
+            call set_env('UN_ARTIFACTS', '0')
+        end if
+        call set_env('UN_OUT_DIR', trim(out_dir))
 
-        ! Build curl command with HMAC auth
-        write(full_cmd, '(40A)') &
-            'TS=$(date +%s); ', &
-            'BODY=$(jq -Rs --arg l "$UN_LANG" --arg os "$UN_OS" ''{language: $l, code: .} + ', &
-            '(if $os != "" then {os: $os} else {} end)'' < "$UN_FILE") || exit 1; ', &
-            'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ', &
-            'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ', &
-            'DF=$(umask 077; mktemp) || { rm -f "$HF" "$BF"; exit 1; }; trap ''rm -f "$HF" "$BF" "$DF"'' EXIT; ', &
-            'printf %s "$BODY" > "$DF" || exit 1; ', &
+        ! Build curl command with HMAC auth. An HTTP 202 {job_id} (pending /
+        ! running, no stdout yet) is polled on GET /jobs/ID with a 1,2,4,5,5.. s
+        ! backoff until a terminal status, giving up loudly after 600 s.
+        ! Artifacts are saved even when our remote program failed; we then exit
+        ! with its exit_code if non-zero, else 1 if any artifact failed.
+        full_cmd = &
+            'TS=$(date +%s); ' // &
+            'BODY=$(jq -Rs --arg l "$UN_LANG" --arg os "$UN_OS" ''{language: $l, code: .} + ' // &
+            '(if $os != "" then {os: $os} else {} end) + ' // &
+            '(if env.UN_ARTIFACTS == "1" then {return_artifact: true} else {} end)'' < "$UN_FILE") || exit 1; ' // &
+            'SIG=$(printf %s "$TS:POST:/execute:$BODY" | sh -c "$UNSB_HMAC"); ' // &
+            'HF=$(mktemp) || exit 1; BF=$(mktemp) || { rm -f "$HF"; exit 1; }; ' // &
+            'DF=$(umask 077; mktemp) || { rm -f "$HF" "$BF"; exit 1; }; trap ''rm -f "$HF" "$BF" "$DF"'' EXIT; ' // &
+            'printf %s "$BODY" > "$DF" || exit 1; ' // &
             'CODE=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_HDR" | curl -s --connect-timeout 30 --max-time 120 -K - ' // &
-                '-D "$HF" -o "$BF" -w "%{http_code}" -X POST "$UN_API/execute" ', &
-            '-H "Content-Type: application/json" ', &
-            '--data-binary @"$DF") || { echo "Error: request failed (curl exit $?)" >&2; exit 1; }; ', &
-            'sh -c "$UNSB_PAYERR" _ "$CODE" "$HF" < "$BF" || exit 1; ', &
-            'RESP=$(cat "$BF"); ', &
-            'if echo "$RESP" | grep -q "timestamp" && ', &
-            '(echo "$RESP" | grep -Eq "(401|expired|invalid)"); then ', &
-            'printf "\033[31m%s\033[0m\n" "Error: Request timestamp expired (must be within 5 minutes of server time)" >&2; ', &
-            'printf "\033[33m%s\033[0m\n" "Your computer''s clock may have drifted." >&2; ', &
-            'echo "Check your system time and sync with NTP if needed:" >&2; ', &
-            'echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; ', &
-            'echo "  macOS:   sudo sntp -sS time.apple.com" >&2; ', &
-            'printf "%s\033[0m\n" "  Windows: w32tm /resync" >&2; ', &
-            'exit 1; fi; ', &
-            'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ', &
-            'jq -r ".stdout // empty" "$BF" | ', &
-            'sed "s/^/\x1b[34m/" | sed "s/$/\x1b[0m/"; ', &
-            'jq -r ".stderr // empty" "$BF" | ', &
-            'sed "s/^/\x1b[31m/" | sed "s/$/\x1b[0m/" >&2; ', &
-            'EC=$(jq -r ".exit_code // 0" "$BF"); exit "${EC:-0}"'
+            '-D "$HF" -o "$BF" -w "%{http_code}" -X POST "$UN_API/execute" ' // &
+            '-H "Content-Type: application/json" ' // &
+            '--data-binary @"$DF") || { echo "Error: request failed (curl exit $?)" >&2; exit 1; }; ' // &
+            'sh -c "$UNSB_PAYERR" _ "$CODE" "$HF" < "$BF" || exit 1; ' // &
+            'RESP=$(cat "$BF"); ' // &
+            'if echo "$RESP" | grep -q "timestamp" && ' // &
+            '(echo "$RESP" | grep -Eq "(401|expired|invalid)"); then ' // &
+            'printf "\033[31m%s\033[0m\n" "Error: Request timestamp expired (must be within 5 minutes of server time)" >&2; ' // &
+            'printf "\033[33m%s\033[0m\n" "Your computer''s clock may have drifted." >&2; ' // &
+            'echo "Check your system time and sync with NTP if needed:" >&2; ' // &
+            'echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; ' // &
+            'echo "  macOS:   sudo sntp -sS time.apple.com" >&2; ' // &
+            'printf "%s\033[0m\n" "  Windows: w32tm /resync" >&2; ' // &
+            'exit 1; fi; ' // &
+            'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ' // &
+            'JID=$(jq -r ''if .stdout == null or .status == "pending" or .status == "running" ' // &
+            'then .job_id // empty else empty end'' "$BF"); ' // &
+            'if [ -n "$JID" ]; then ' // &
+            'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ' // &
+            'if [ -z "$JID" ] || [ ${#JID} -gt 128 ]; then ' // &
+            'echo "Error: server returned an invalid job id" >&2; exit 1; fi; ' // &
+            'D=1; W=0; ST=; ' // &
+            'while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); ' // &
+            'D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); ' // &
+            'SIG=$(printf %s "$TS:GET:/jobs/$JID:" | sh -c "$UNSB_HMAC"); ' // &
+            'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/jobs/$JID") || continue; ' // &
+            'ST=$(printf "%s\n" "$R" | jq -r ".status // empty"); ' // &
+            'case "$ST" in completed|failed|timeout|cancelled) printf "%s\n" "$R" > "$BF"; break;; esac; done; ' // &
+            'case "$ST" in completed|failed|timeout|cancelled) ;; ' // &
+            '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ' // &
+            'jq -r ".stdout // empty" "$BF" | ' // &
+            'sed "s/^/\x1b[34m/" | sed "s/$/\x1b[0m/"; ' // &
+            'jq -r ".stderr // empty" "$BF" | ' // &
+            'sed "s/^/\x1b[31m/" | sed "s/$/\x1b[0m/" >&2; ' // &
+            'AR=0; if [ "$UN_ARTIFACTS" = 1 ]; then ' // &
+            'sh -c "$UNSB_SAVEART" _ "$BF" "${UN_OUT_DIR:-.}" || AR=1; fi; ' // &
+            'EC=$(jq -r ".exit_code // 0" "$BF" 2>/dev/null); ' // &
+            'case "$EC" in ''''|*[!0-9-]*) EC=1;; esac; ' // &
+            'if [ "$EC" -ne 0 ] 2>/dev/null; then [ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi; ' // &
+            'exit "$AR"'
 
         ! Non-zero: request error (already reported on stderr) or our remote
         ! program's own exit code, passed through like our C CLI.

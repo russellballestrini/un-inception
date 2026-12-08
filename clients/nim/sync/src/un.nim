@@ -801,7 +801,7 @@ proc artifactNameError(name: string): string =
   ## "" when safe, otherwise our reason for refusing it.
   if name.len == 0: return "empty filename"
   if name.len > 255: return "filename longer than 255 bytes"
-  if name == "." or name.contains(".."): return "filename contains '..' or is a dot entry"
+  if name == "." or name == "..": return "filename is a dot entry"
   if name.contains('/') or name.contains('\\'): return "filename contains a path separator"
   if name[0] == '-': return "filename starts with '-'"
   for c in name:
@@ -812,15 +812,25 @@ proc saveArtifacts(res: JsonNode, outDir: string): int =
   ## Decode result["artifacts"] (filename + base64 content) into outDir
   ## (cwd when empty). Unsafe names, symlinked or non-regular destinations
   ## and undecodable content are warned about and skipped. Files are written
-  ## atomically with mode 0700. Returns our count of saved files.
+  ## atomically with mode 0700. Returns our count of artifacts that failed.
   result = 0
   if res.isNil or res.kind != JObject or not res.hasKey("artifacts"): return
   let arts = res["artifacts"]
   if arts.kind != JArray or arts.len == 0: return
   let dir = if outDir == "": "." else: outDir
+  if not dirExists(dir):
+    if fileExists(dir) or symlinkExists(dir):
+      stderr.writeLine(RED & "Error: artifact output path is not a directory: " & dir & RESET)
+      return arts.len
+    try:
+      createDir(dir)
+    except OSError:
+      stderr.writeLine(RED & "Error: cannot create artifact directory: " & dir & RESET)
+      return arts.len
   for art in arts:
     if art.kind != JObject:
       stderr.writeLine(YELLOW & "Warning: skipping malformed artifact entry" & RESET)
+      inc result
       continue
     var name = ""
     if art.hasKey("filename") and art["filename"].kind == JString:
@@ -830,6 +840,7 @@ proc saveArtifacts(res: JsonNode, outDir: string): int =
     let why = artifactNameError(name)
     if why != "":
       stderr.writeLine(YELLOW & "Warning: skipping unsafe artifact filename " & escapeJson(name) & ": " & why & RESET)
+      inc result
       continue
     var b64 = ""
     var hasContent = false
@@ -840,27 +851,31 @@ proc saveArtifacts(res: JsonNode, outDir: string): int =
         break
     if not hasContent:
       stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": no content" & RESET)
+      inc result
       continue
     var data = ""
     try:
       data = base64.decode(b64)
     except CatchableError:
       stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": invalid base64" & RESET)
+      inc result
       continue
     let dest = dir / name
     var st: posix.Stat
     if posix.lstat(dest.cstring, st) == 0:
       if posix.S_ISLNK(st.st_mode):
         stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": destination is a symlink" & RESET)
+        inc result
         continue
       if not posix.S_ISREG(st.st_mode):
         stderr.writeLine(YELLOW & "Warning: skipping artifact " & name & ": destination is not a regular file" & RESET)
+        inc result
         continue
     if not writePrivateFile(dest, data, 0o700):
-      stderr.writeLine(YELLOW & "Warning: failed saving artifact " & name & RESET)
+      stderr.writeLine(RED & "Error: failed saving artifact " & name & RESET)
+      inc result
       continue
-    stderr.writeLine("Saved artifact: " & dest)
-    inc result
+    stderr.writeLine("Saved: " & dest)
 
 proc isSafeJobId(id: string): bool =
   id.len > 0 and id.len <= 128 and
@@ -869,7 +884,7 @@ proc isSafeJobId(id: string): bool =
 const JOB_TERMINAL_STATUSES = ["completed", "failed", "timeout", "cancelled"]
 const JOB_POLL_MAX_SECONDS = 900.0
 
-proc resolveServiceExec(response, publicKey, secretKey: string): JsonNode =
+proc resolveServiceExec(response, publicKey, secretKey: string, what = "service execute"): JsonNode =
   ## POST /services/:id/execute answers a synchronous run with stdout, but
   ## an async run (HTTP 202) with only {job_id}. In that case poll
   ## GET /jobs/:job_id until a terminal status and return our job result.
@@ -879,20 +894,20 @@ proc resolveServiceExec(response, publicKey, secretKey: string): JsonNode =
   try: j = parseJson(response)
   except CatchableError: j = nil
   if j.isNil or j.kind != JObject:
-    stderr.writeLine(RED & "Error: unexpected service execute response" & RESET)
+    stderr.writeLine(RED & "Error: unexpected " & what & " response" & RESET)
     if response.strip() != "": stderr.writeLine(response.strip())
     quit(1)
   if j.hasKey("stdout"):
     return j
   if not j.hasKey("job_id"):
     if j.hasKey("error"):
-      stderr.writeLine(RED & "Error: service execute failed" & RESET)
+      stderr.writeLine(RED & "Error: " & what & " failed" & RESET)
       stderr.writeLine(response.strip())
       quit(1)
     return j
   let jobId = if j["job_id"].kind == JString: j["job_id"].getStr() else: ""
   if not isSafeJobId(jobId):
-    stderr.writeLine(RED & "Error: invalid job_id in service execute response (expected 1-128 chars of A-Z a-z 0-9 _ -)" & RESET)
+    stderr.writeLine(RED & "Error: invalid job_id in " & what & " response (expected 1-128 chars of A-Z a-z 0-9 _ -)" & RESET)
     quit(1)
   let path = "/jobs/" & jobId
   let deadline = epochTime() + JOB_POLL_MAX_SECONDS
@@ -929,7 +944,7 @@ proc jobOutStr(j: JsonNode, key: string): string =
     j[key].getStr()
   else: ""
 
-proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network: string, vcpu: int, publicKey: string, secretKey: string) =
+proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: string, network: string, vcpu: int, publicKey: string, secretKey: string) =
   let lang = detectLanguage(sourceFile)
   if lang == "":
     stderr.writeLine(RED & "Error: Cannot detect language" & RESET)
@@ -958,15 +973,23 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
   let authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey)
   let cmd = fmt"""curl -s -X POST {apiUrl("/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
   let response = execCurlBody(cmd, json)
-  echo response
+  # HTTP 202 answers {job_id, status: pending}; poll GET /jobs/:id until done.
+  let res = resolveServiceExec(response, publicKey, secretKey, "execute")
+  stdout.write(jobOutStr(res, "stdout"))
+  stderr.write(jobOutStr(res, "stderr"))
+  var artifactFailures = 0
   if artifacts:
-    var parsed: JsonNode = nil
-    try: parsed = parseJson(response)
-    except CatchableError: parsed = nil
-    if parsed.isNil:
-      stderr.writeLine(YELLOW & "Warning: cannot parse response; no artifacts saved" & RESET)
-    else:
-      discard saveArtifacts(parsed, "")
+    artifactFailures = saveArtifacts(res, outDir)
+  let exitCode = if res.hasKey("exit_code"): jsonInt(res["exit_code"]) else: 0
+  if exitCode != 0:
+    quit(exitCode)
+  if res.hasKey("status") and res["status"].kind == JString and
+      res["status"].getStr() in ["failed", "timeout", "cancelled"]:
+    stderr.writeLine(RED & "Error: job " & res["status"].getStr() & RESET)
+    quit(1)
+  if artifactFailures > 0:
+    stderr.writeLine(RED & "Error: " & $artifactFailures & " artifact(s) could not be saved" & RESET)
+    quit(1)
 
 proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network: string, vcpu: int, tmux, screen: bool, inputFiles: seq[string], publicKey: string, secretKey: string) =
   if list:
@@ -2602,13 +2625,19 @@ proc main() =
   # Execute mode
   var envs: seq[string] = @[]
   var artifacts = false
+  var outDir = ""
   var network, sourceFile = ""
   var vcpu = 0
   i = 0
   while i < args.len:
     case args[i]
     of "-e": envs.add(args[i+1]); inc i
-    of "-a": artifacts = true
+    of "-a", "--artifacts": artifacts = true
+    of "-o", "--output":
+      if i + 1 >= args.len:
+        stderr.writeLine(RED & "Error: " & args[i] & " requires a directory" & RESET)
+        quit(1)
+      outDir = args[i+1]; artifacts = true; inc i
     of "-n": network = args[i+1]; inc i
     of "-v": vcpu = parseInt(args[i+1]); inc i
     of "-k": publicKey = args[i+1]; inc i
@@ -2626,7 +2655,7 @@ proc main() =
     stderr.writeLine(RED & "Error: No source file specified" & RESET)
     quit(1)
 
-  cmdExecute(sourceFile, envs, artifacts, network, vcpu, publicKey, secretKey)
+  cmdExecute(sourceFile, envs, artifacts, outDir, network, vcpu, publicKey, secretKey)
 
 when isMainModule:
   main()

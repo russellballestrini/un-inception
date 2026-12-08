@@ -388,6 +388,54 @@ variable sa-fid
     get-public-key
 ;
 
+\ Execute options: -a / --artifacts asks our API to return artifacts;
+\ -o DIR / --output DIR / --output=DIR picks where they land (implies -a).
+variable want-artifacts  0 want-artifacts !
+variable out-dir-addr    0 out-dir-addr !
+variable out-dir-len     0 out-dir-len !
+variable src-addr        0 src-addr !
+variable src-len         0 src-len !
+variable pa-i
+
+: set-out-dir ( addr len -- )
+    dup 0= if
+        s\" Error: -o/--output requires a directory" stderr write-line drop
+        1 (bye)
+    then
+    out-dir-len ! out-dir-addr !  true want-artifacts !
+;
+
+\ Scan args 1+arg-shift .. argc-1: our flags anywhere, first other word is
+\ our source file. Leaves our source file ( addr len ).
+: parse-execute-args ( -- addr len )
+    1 arg-shift @ + pa-i !
+    begin pa-i @ argc @ < while
+        pa-i @ arg
+        2dup s\" -a" compare 0= >r 2dup s\" --artifacts" compare 0= r> or if
+            2drop true want-artifacts !
+        else 2dup s\" -o" compare 0= >r 2dup s\" --output" compare 0= r> or if
+            2drop
+            pa-i @ 1+ argc @ < 0= if
+                s\" Error: -o/--output requires a directory" stderr write-line drop
+                1 (bye)
+            then
+            1 pa-i +!  pa-i @ arg set-out-dir
+        else 2dup 9 min s\" --output=" compare 0= if
+            9 /string set-out-dir
+        else src-len @ 0= if
+            src-len ! src-addr !
+        else
+            2drop
+        then then then then
+        1 pa-i +!
+    repeat
+    src-len @ 0= if
+        s\" Error: missing source file" stderr write-line drop
+        1 (bye)
+    then
+    src-addr @ src-len @
+;
+
 \ Execute a file
 : execute-file ( addr len -- )
     \ Check file exists
@@ -424,8 +472,14 @@ variable sa-fid
     s\" FILE=" r@ write-file throw
     r@ write-sh-quoted
     s\" \n" r@ write-file throw
+    s\" UN_ARTIFACTS=" r@ write-file throw
+    want-artifacts @ if s\" 1" else s\" 0" then r@ write-line throw
+    s\" OUT_DIR=" r@ write-file throw
+    out-dir-len @ if out-dir-addr @ out-dir-len @ else s\" ." then r@ write-sh-quoted
+    s\" \n" r@ write-file throw
     s\" BODY=$(jq -Rs --arg l \"$EXEC_LANG\" '{language: $l, code: .}' < \"$FILE\")" r@ write-line throw
     s\" BODY" r@ write-os
+    s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then BODY=$(printf '%s' \"$BODY\" | jq -c '. + {return_artifact: true}') || exit 1; fi" r@ write-line throw
     s\" RESP_FILE=$(mktemp) || exit 1; trap 'rm -f \"$RESP_FILE\"' EXIT" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/execute:$BODY\"" r@ write-line throw
@@ -442,11 +496,54 @@ variable sa-fid
     s\"   rm -f \"$RESP_FILE\"" r@ write-line throw
     s\"   exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
+    \ HTTP 202 {job_id} (pending / running, or no stdout yet): poll GET
+    \ /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff until a
+    \ terminal status, giving up loudly after 600 s
+    s\" JID=$(jq -r 'select(((.job_id // \"\") | tostring) != \"\" and (.stdout == null or .status == \"pending\" or .status == \"running\")) | .job_id' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\" if [ -n \"$JID\" ]; then" r@ write-line throw
+    s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
+    s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
+    s\"   D=1; W=0; ST=" r@ write-line throw
+    s\"   while [ $W -lt 600 ]; do" r@ write-line throw
+    s\"     sleep $D; W=$((W + D)); D=$((D * 2 > 5 ? 5 : D * 2))" r@ write-line throw
+    s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$TIMESTAMP:GET:/jobs/$JID:\" | unsb_hmac)" r@ write-line throw
+    s\"     curl -s \"$UN_API/jobs/$JID\" --un-auth -o \"$RESP_FILE\" || continue" r@ write-line throw
+    s\"     ST=$(jq -r '.status // empty' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\"     case $ST in completed|failed|timeout|cancelled) break ;; esac" r@ write-line throw
+    s\"   done" r@ write-line throw
+    s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" jq -r '.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
     s\" jq -r '.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
     s\" EC=$(jq -r 'if (.exit_code | type) == \"number\" then .exit_code elif .error then 1 else 0 end' \"$RESP_FILE\" 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
+    s\" AF=0" r@ write-line throw
+    s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then" r@ write-line throw
+    s\"   N=$(jq -r '(.artifacts // []) | length' \"$RESP_FILE\" 2>/dev/null); case $N in ''|*[!0-9]*) N=0 ;; esac" r@ write-line throw
+    s\"   if [ \"$N\" -gt 0 ]; then" r@ write-line throw
+    s\"     if [ ! -e \"$OUT_DIR\" ] && ! mkdir -p -- \"$OUT_DIR\"; then echo \"Error: cannot create artifact directory: $OUT_DIR\" >&2; AF=1; N=0" r@ write-line throw
+    s\"     elif [ ! -d \"$OUT_DIR\" ]; then echo \"Error: artifact output path is not a directory: $OUT_DIR\" >&2; AF=1; N=0; fi" r@ write-line throw
+    s\"   fi" r@ write-line throw
+    s\"   I=0" r@ write-line throw
+    s\"   while [ \"$I\" -lt \"$N\" ]; do" r@ write-line throw
+    s\"     AN=$(jq -r --argjson i \"$I\" '.artifacts[$i].filename | if type == \"string\" and (explode | all(. >= 32 and . != 127)) and (contains(\"/\") | not) and (contains(\"\\\\\") | not) then . else \"\" end' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\"     AB=$(jq -r --argjson i \"$I\" '.artifacts[$i] | .content_base64 // .content // empty' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\"     I=$((I + 1))" r@ write-line throw
+    s\"     AL=$(printf '%s' \"$AN\" | LC_ALL=C wc -c | tr -d ' ')" r@ write-line throw
+    s\"     case $AN in ''|.|..|-*) AL=256 ;; esac" r@ write-line throw
+    s\"     if [ \"$AL\" -gt 255 ]; then echo \"Warning: skipping artifact $I with unsafe filename\" >&2; AF=$((AF + 1)); continue; fi" r@ write-line throw
+    s\"     if [ -z \"$AB\" ]; then echo \"Warning: skipping artifact $AN with no content\" >&2; AF=$((AF + 1)); continue; fi" r@ write-line throw
+    s\"     AT=\"$OUT_DIR/$AN\"" r@ write-line throw
+    s\"     if [ -L \"$AT\" ] || { [ -e \"$AT\" ] && [ ! -f \"$AT\" ]; }; then echo \"Error: refusing to write artifact through symlink or non-file: $AT\" >&2; AF=$((AF + 1)); continue; fi" r@ write-line throw
+    s\"     ATMP=$(umask 077; mktemp \"$OUT_DIR/.un-artifact.XXXXXX\") || { AF=$((AF + 1)); continue; }" r@ write-line throw
+    s\"     if printf '%s' \"$AB\" | base64 -d > \"$ATMP\" 2>/dev/null && chmod 700 -- \"$ATMP\" && mv -f -- \"$ATMP\" \"$AT\"; then echo \"Saved: $AT\" >&2" r@ write-line throw
+    s\"     else rm -f -- \"$ATMP\"; echo \"Error: could not write artifact: $AT\" >&2; AF=$((AF + 1)); fi" r@ write-line throw
+    s\"   done" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" rm -f \"$RESP_FILE\"" r@ write-line throw
-    s\" exit $((EC > 255 ? 255 : EC))" r@ write-line throw
+    s\" if [ \"$EC\" != 0 ]; then exit $((EC > 255 ? 255 : EC)); fi" r@ write-line throw
+    s\" if [ \"$AF\" -gt 0 ]; then exit 1; fi" r@ write-line throw
+    s\" exit 0" r@ write-line throw
     r> close-file throw
 
     script-run
@@ -2432,7 +2529,9 @@ variable rot-len
 
 \ Usage text (shared by no-args, -e from `gforth un.forth -e bye`, and --help)
 : print-usage
-    s\" Usage: gforth un.forth <source_file>" type cr
+    s\" Usage: gforth un.forth [-a] [-o DIR] <source_file>" type cr
+    s\"          -a, --artifacts      Return and save artifacts from /tmp/artifacts/" type cr
+    s\"          -o, --output DIR     Artifact output directory (implies -a, default .)" type cr
     s\"        gforth un.forth session [options]" type cr
     s\"        gforth un.forth service [options]" type cr
     s\"        gforth un.forth image [options]" type cr
@@ -2556,7 +2655,8 @@ variable rot-len
         last-rc @ (bye)
     then
 
-    \ Default: execute file
+    \ Default: execute file ([-a] [-o DIR] <source_file>, flags in any order)
+    2drop parse-execute-args
     execute-file
 ;
 

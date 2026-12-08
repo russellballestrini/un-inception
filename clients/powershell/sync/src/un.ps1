@@ -635,8 +635,107 @@ function Invoke-ServiceEnv {
     }
 }
 
+# Strict artifact basename: non-empty, not . / .., no leading -, no / or \,
+# no NUL / control chars, <= 255 UTF-8 bytes.
+function Test-SafeArtifactName {
+    param([string]$Name)
+    if ([string]::IsNullOrEmpty($Name)) { return $false }
+    if ($Name -eq "." -or $Name -eq "..") { return $false }
+    if ($Name.StartsWith("-")) { return $false }
+    if ($Name.Contains("/") -or $Name.Contains("\")) { return $false }
+    if ($Name -match '[\x00-\x1f\x7f]') { return $false }
+    if ([System.Text.Encoding]::UTF8.GetByteCount($Name) -gt 255) { return $false }
+    return $true
+}
+
+# Save each result.artifacts entry into $OutDir: strict basename, decode
+# content_base64 (falling back to content), refuse a symlink / reparse point at
+# our target, O_EXCL temp file in $OutDir + rename, owner rwx (0700),
+# "Saved: <path>" on stderr. Returns the number of artifacts that failed.
+function Save-UnArtifacts {
+    param($Result, [string]$OutDir = ".")
+    $artifacts = @()
+    if ($null -ne $Result -and @($Result.PSObject.Properties.Name) -contains "artifacts" -and $null -ne $Result.artifacts) {
+        $artifacts = @($Result.artifacts)
+    }
+    if ($artifacts.Count -eq 0) { return 0 }
+    if (-not $OutDir) { $OutDir = "." }
+    try {
+        if (-not (Test-Path -LiteralPath $OutDir)) {
+            [void](New-Item -ItemType Directory -Path $OutDir -Force -ErrorAction Stop)
+        } elseif (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
+            [Console]::Error.WriteLine("Error: artifact output path is not a directory: $OutDir")
+            return $artifacts.Count
+        }
+    } catch {
+        [Console]::Error.WriteLine("Error: cannot create artifact directory: ${OutDir}: $_")
+        return $artifacts.Count
+    }
+    $dirFull = [System.IO.Path]::GetFullPath($OutDir)
+    $failures = 0
+    foreach ($a in $artifacts) {
+        $name = "$($a.filename)"
+        if (-not (Test-SafeArtifactName $name)) {
+            $shown = $name -replace '[\x00-\x1f\x7f]', '?'
+            [Console]::Error.WriteLine("Warning: skipping artifact with unsafe filename: $shown")
+            $failures++
+            continue
+        }
+        $b64 = if ($a.content_base64) { "$($a.content_base64)" } else { "$($a.content)" }
+        if (-not $b64) {
+            [Console]::Error.WriteLine("Warning: skipping artifact $name with no content")
+            $failures++
+            continue
+        }
+        try {
+            $bytes = [System.Convert]::FromBase64String($b64)
+        } catch {
+            [Console]::Error.WriteLine("Error: invalid base64 content for artifact $name")
+            $failures++
+            continue
+        }
+        $target = Join-Path $dirFull $name
+        if (Test-UnLink $target) {
+            [Console]::Error.WriteLine("Error: refusing to write artifact through symlink: $target")
+            $failures++
+            continue
+        }
+        $tmp = Join-Path $dirFull (".un-artifact." + [System.IO.Path]::GetRandomFileName())
+        $fs = $null
+        try {
+            $opts = [System.IO.FileStreamOptions]::new()
+            $opts.Mode = [System.IO.FileMode]::CreateNew
+            $opts.Access = [System.IO.FileAccess]::Write
+            $opts.Share = [System.IO.FileShare]::None
+            if (-not $IsWindows) {
+                $opts.UnixCreateMode = [System.IO.UnixFileMode]"UserRead, UserWrite"
+            }
+            $fs = [System.IO.FileStream]::new($tmp, $opts)
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush($true)
+            $fs.Dispose()
+            $fs = $null
+            if (-not $IsWindows) {
+                [System.IO.File]::SetUnixFileMode($tmp, [System.IO.UnixFileMode]"UserRead, UserWrite, UserExecute")
+            }
+            [System.IO.File]::Move($tmp, $target, $true)
+            [Console]::Error.WriteLine("Saved: $target")
+        } catch {
+            if ($fs) { try { $fs.Dispose() } catch {} }
+            try { [System.IO.File]::Delete($tmp) } catch {}
+            [Console]::Error.WriteLine("Error: could not write artifact ${target}: $_")
+            $failures++
+        }
+    }
+    return $failures
+}
+
 function Invoke-Execute {
-    param($SourceFile, $EnvVars = @{}, $Network = $null, $Language = $null, $TargetOs = $script:TargetOs)
+    param($SourceFile, $EnvVars = @{}, $Network = $null, $Language = $null, $TargetOs = $script:TargetOs,
+          [switch]$Artifacts, [string]$OutputDir = $null)
+
+    # -o/--output DIR implies -a
+    if ($OutputDir) { $Artifacts = $true }
 
     if ($Language) {
         # -s LANGUAGE CODE: SourceFile holds the inline code
@@ -673,18 +772,47 @@ function Invoke-Execute {
     if ($Network) {
         $payload["network_mode"] = $Network
     }
+    if ($Artifacts) {
+        $payload["return_artifact"] = $true
+    }
 
     $body = $payload | ConvertTo-Json -Depth 10
     $result = Invoke-Api -Endpoint "/execute" -Method "POST" -Body $body
+    # HTTP 202 {"job_id","status":"pending"|"running"} without stdout: poll
+    # GET /jobs/:id until it finishes (exits 1 on timeout / bad job id).
+    $result = Resolve-ServiceExecResult $result
 
     if ($result.stdout) {
-        Write-Host "`e[34m$($result.stdout)`e[0m" -NoNewline
+        [Console]::Out.Write("$($result.stdout)")
     }
     if ($result.stderr) {
-        Write-Host "`e[31m$($result.stderr)`e[0m" -NoNewline
+        [Console]::Error.Write("$($result.stderr)")
     }
 
-    exit $result.exit_code
+    # Remote exit code: exit_code when present, else 1 for a failed / timeout /
+    # cancelled job or a response with no stdout (nothing was verified).
+    $names = @($result.PSObject.Properties.Name)
+    $rc = 0
+    if ($names -contains "exit_code" -and $null -ne $result.exit_code) {
+        $rc = [int]$result.exit_code
+    } elseif (@("failed", "timeout", "cancelled") -contains "$($result.status)") {
+        [Console]::Error.WriteLine("Error: job $($result.status)")
+        $rc = 1
+    } elseif (-not ($names -contains "stdout")) {
+        [Console]::Error.WriteLine("Error: unexpected execute response")
+        $rc = 1
+    }
+
+    # Save artifacts even when the run failed; remote exit code wins, then
+    # any artifact failure exits 1.
+    $artifactFailures = 0
+    if ($Artifacts) {
+        $dir = if ($OutputDir) { $OutputDir } else { "." }
+        $artifactFailures = Save-UnArtifacts -Result $result -OutDir $dir
+    }
+    if ($rc -ne 0) { exit $rc }
+    if ($artifactFailures -gt 0) { exit 1 }
+    exit 0
 }
 
 function Invoke-Session {
@@ -2324,6 +2452,10 @@ Usage: pwsh un.ps1 [options] <source_file>
 Commands:
   paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)
 
+Execute options:
+  -a, --artifacts     Return and save artifacts
+  -o, --output DIR    Artifact output directory (implies -a)
+
 Global options:
   --os OS             Target OS: linux (default) or freebsd (execute, session, service)
   --account N         Use account N from accounts.csv
@@ -2464,9 +2596,22 @@ if ($effectiveArgs[0] -eq "session") {
     $envVars = @{}
     $network = $null
     $inlineLanguage = $null
+    $artifacts = $false
+    $outputDir = $null
 
     for ($i = 0; $i -lt $effectiveArgs.Count; $i++) {
         switch ($effectiveArgs[$i]) {
+            "-a" { $artifacts = $true }
+            "--artifacts" { $artifacts = $true }
+            { $_ -eq "-o" -or $_ -eq "--output" } {
+                if (($i + 1) -ge $effectiveArgs.Count -or -not $effectiveArgs[$i+1]) {
+                    [Console]::Error.WriteLine("Error: $($effectiveArgs[$i]) requires a directory")
+                    exit 1
+                }
+                $outputDir = $effectiveArgs[$i+1]
+                $artifacts = $true
+                $i++
+            }
             "-e" {
                 $kv = $effectiveArgs[$i+1] -split "=", 2
                 $envVars[$kv[0]] = $kv[1]
@@ -2490,5 +2635,6 @@ if ($effectiveArgs[0] -eq "session") {
         exit 1
     }
 
-    Invoke-Execute -SourceFile $sourceFile -EnvVars $envVars -Network $network -Language $inlineLanguage
+    Invoke-Execute -SourceFile $sourceFile -EnvVars $envVars -Network $network -Language $inlineLanguage `
+        -Artifacts:$artifacts -OutputDir $outputDir
 }

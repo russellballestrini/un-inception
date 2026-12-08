@@ -87,6 +87,10 @@ BEGIN {
     # Target OS (--os): "" = API default (linux), else linux | freebsd
     TARGET_OS = ""
 
+    # Execute artifacts: -a/--artifacts, -o/--output DIR (-o implies -a)
+    RETURN_ARTIFACTS = 0
+    ARTIFACTS_DIR = "."
+
     # Every API curl runs through un_curl: its stdout is exactly curl's, except
     # on HTTP 402 / 429 (and a 403 whose body says credit is required:
     # error credit_required / out_of_credit / payment_required /
@@ -630,7 +634,7 @@ function execute(filename    , ext, language, code, line) {
     execute_code(language, code)
 }
 
-function execute_code(language, code    , api_key) {
+function execute_code(language, code    , api_key, rc, art_rc) {
     get_api_keys()
     api_key = GLOBAL_PUBLIC_KEY
 
@@ -638,7 +642,8 @@ function execute_code(language, code    , api_key) {
     escaped_code = escape_json(code)
 
     # Build JSON
-    json = "{\"language\":\"" escape_json(language) "\",\"code\":\"" escaped_code "\"" os_json(TARGET_OS) "}"
+    json = "{\"language\":\"" escape_json(language) "\",\"code\":\"" escaped_code "\"" os_json(TARGET_OS) \
+           (RETURN_ARTIFACTS ? ",\"return_artifact\":true" : "") "}"
 
     # Write to temp file
     tmp = body_file(json)
@@ -676,22 +681,104 @@ function execute_code(language, code    , api_key) {
         exit 1
     }
 
-    # Parse stdout from response (simple regex)
-    if (match(response, /"stdout":"(([^"\\]|\\.)*)"/, arr)) {
-        stdout = json_unescape(arr[1])
-        printf "%s%s%s", BLUE, stdout, RESET
-    }
+    # HTTP 202: {"job_id":...,"status":"pending"|"running"} without stdout.
+    # Poll GET /jobs/:id until it finishes (exits 1 on timeout / bad id).
+    response = service_exec_result(response)
 
-    # Parse stderr
-    if (match(response, /"stderr":"(([^"\\]|\\.)*)"/, arr)) {
-        stderr = json_unescape(arr[1])
-        printf "%s%s%s", RED, stderr, RESET > "/dev/stderr"
-    }
+    # stdout / stderr; rc = remote exit_code (1 for failed / unverifiable)
+    rc = print_exec_output(response)
 
-    # Parse exit code
-    if (match(response, /"exit_code":([0-9]+)/, arr)) {
-        exit arr[1]
+    # Save artifacts even when the run itself failed, then propagate the
+    # remote exit code first and artifact failures second.
+    art_rc = 0
+    if (RETURN_ARTIFACTS) art_rc = save_artifacts(response, ARTIFACTS_DIR)
+    if (rc != 0) exit rc
+    if (art_rc != 0) exit 1
+    exit 0
+}
+
+# Strict artifact basename: non-empty, not . / .., no leading -, no / or \,
+# no NUL / control chars. The <= 255 UTF-8 byte cap is checked in the shell
+# step (awk length() counts characters, not bytes).
+function safe_artifact_name(name) {
+    if (name == "" || name == "." || name == "..") return 0
+    if (substr(name, 1, 1) == "-") return 0
+    if (index(name, "/") || index(name, "\\")) return 0
+    if (name ~ /[\000-\037\177]/) return 0
+    return 1
+}
+
+# Split the top-level objects of response's "artifacts" array into objs[1..n]
+# (string-aware brace matching) and return n.
+function artifact_objects(response, objs    , n, i, len, c, depth, instr, start) {
+    n = 0
+    if (!match(response, /"artifacts"[ \t\r\n]*:[ \t\r\n]*\[/)) return 0
+    len = length(response)
+    depth = 0; instr = 0; start = 0
+    for (i = RSTART + RLENGTH; i <= len; i++) {
+        c = substr(response, i, 1)
+        if (instr) {
+            if (c == "\\") i++
+            else if (c == "\"") instr = 0
+            continue
+        }
+        if (c == "\"") instr = 1
+        else if (c == "{") { if (depth == 0) start = i; depth++ }
+        else if (c == "}") { depth--; if (depth == 0) objs[++n] = substr(response, start, i - start + 1) }
+        else if (c == "]" && depth == 0) break
     }
+    return n
+}
+
+# Write each result.artifacts entry into out_dir: strict basename, decode
+# content_base64 (falling back to content), refuse a symlink at the target,
+# O_EXCL mktemp in out_dir + rename, chmod 0700, "Saved: <path>" on stderr.
+# Returns the number of artifacts that failed (0 = all saved).
+function save_artifacts(response, out_dir    , objs, n, k, name, b64, target, bfile, cmd, r, failures) {
+    n = artifact_objects(response, objs)
+    if (n == 0) return 0
+    if (out_dir == "") out_dir = "."
+    if (system("[ -d " shq(out_dir) " ] || mkdir -p -- " shq(out_dir)) != 0) {
+        print RED "Error: cannot create artifact directory: " out_dir RESET > "/dev/stderr"
+        return n
+    }
+    failures = 0
+    for (k = 1; k <= n; k++) {
+        name = json_str_field(objs[k], "filename")
+        b64 = json_str_field(objs[k], "content_base64")
+        if (b64 == "") b64 = json_str_field(objs[k], "content")
+        if (!safe_artifact_name(name)) {
+            gsub(/[\000-\037\177]/, "?", name)
+            print YELLOW "Warning: skipping artifact with unsafe filename: " name RESET > "/dev/stderr"
+            failures++
+            continue
+        }
+        if (b64 == "") {
+            print YELLOW "Warning: skipping artifact " name " with no content" RESET > "/dev/stderr"
+            failures++
+            continue
+        }
+        target = out_dir "/" name
+        # base64 text goes through a private 0600 body file, never an argv
+        bfile = body_file(b64)
+        cmd = "n=" shq(name) "; t=" shq(target) "; " \
+              "[ \"$(printf %s \"$n\" | LC_ALL=C wc -c | tr -d ' ')\" -le 255 ] || exit 3; " \
+              "[ -L \"$t\" ] && exit 4; " \
+              "tmp=$(mktemp " shq(out_dir "/.un-artifact.XXXXXX") ") || exit 5; " \
+              "if base64 -d < " shq(bfile) " > \"$tmp\" 2>/dev/null && chmod 700 \"$tmp\" && mv -f \"$tmp\" \"$t\"; " \
+              "then exit 0; fi; rm -f \"$tmp\"; exit 5"
+        r = system(cmd)
+        body_rm(bfile)
+        if (r == 0) {
+            print "Saved: " target > "/dev/stderr"
+        } else {
+            if (r == 3) print YELLOW "Warning: skipping artifact with filename over 255 bytes" RESET > "/dev/stderr"
+            else if (r == 4) print RED "Error: refusing to write artifact through symlink: " target RESET > "/dev/stderr"
+            else print RED "Error: could not write artifact: " target RESET > "/dev/stderr"
+            failures++
+        }
+    }
+    return failures
 }
 
 function session_list(    timestamp, signature, sig_input, sig_cmd) {
@@ -1132,7 +1219,7 @@ function service_destroy(id    , timestamp, signature, sig_input, sig_cmd, endpo
         exit 1
     }
 
-    if (http_code != 200) {
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
         print RED "Error: HTTP " http_code RESET > "/dev/stderr"
         print response > "/dev/stderr"
         exit 1
@@ -1903,7 +1990,7 @@ function snapshot_delete(id    , timestamp, signature, sig_input, sig_cmd, endpo
         exit 1
     }
 
-    if (http_code != 200) {
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
         print RED "Error: HTTP " http_code RESET > "/dev/stderr"
         exit 1
     }
@@ -2046,7 +2133,7 @@ function image_delete(id    , timestamp, signature, sig_input, sig_cmd, endpoint
         exit 1
     }
 
-    if (http_code != 200) {
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
         print RED "Error: HTTP " http_code RESET > "/dev/stderr"
         exit 1
     }
@@ -2109,7 +2196,7 @@ function image_unlock(id    , endpoint, json, tmp, timestamp, signature, sig_inp
         exit 1
     }
 
-    if (http_code != 200) {
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
         print RED "Error: HTTP " http_code RESET > "/dev/stderr"
         exit 1
     }
@@ -3102,8 +3189,10 @@ function service_env_delete(id    , endpoint, timestamp, signature, sig_input, s
 }
 
 function show_help() {
-    print "Usage: awk -f un.awk [--os OS] <source_file>"
-    print "       awk -f un.awk [--os OS] -s LANGUAGE CODE"
+    print "Usage: awk -f un.awk [--os OS] [-a] [-o DIR] <source_file>"
+    print "       awk -f un.awk [--os OS] [-a] [-o DIR] -s LANGUAGE CODE"
+    print "         -a, --artifacts     return and save artifacts"
+    print "         -o, --output DIR    artifact output directory (implies -a)"
     print "       awk -f un.awk languages [--json]"
     print "       awk -f un.awk session --list"
     print "       awk -f un.awk session --kill ID"
@@ -3640,16 +3729,41 @@ END {
         exit 0
     }
 
+    # Execute flags: -a/--artifacts, -o/--output DIR (-o implies -a). Global
+    # -p/-k/--account were consumed above; drop them and keep positionals.
+    _np = 0
+    for (_xi = 1; _xi < ARGC; _xi++) {
+        if (ARGV[_xi] == "-a" || ARGV[_xi] == "--artifacts") {
+            RETURN_ARTIFACTS = 1
+        } else if (ARGV[_xi] == "-o" || ARGV[_xi] == "--output") {
+            if (_xi + 1 >= ARGC || ARGV[_xi + 1] == "") {
+                print RED "Error: " ARGV[_xi] " requires a directory" RESET > "/dev/stderr"
+                exit 1
+            }
+            ARTIFACTS_DIR = ARGV[++_xi]
+            RETURN_ARTIFACTS = 1
+        } else if ((ARGV[_xi] == "-p" || ARGV[_xi] == "-k" || ARGV[_xi] == "--account") && _xi + 1 < ARGC) {
+            _xi++
+        } else {
+            _pos[++_np] = ARGV[_xi]
+        }
+    }
+
     # Inline code: -s LANGUAGE CODE
-    if (ARGV[1] == "-s") {
-        if (ARGC < 4) {
+    if (_pos[1] == "-s") {
+        if (_np < 3) {
             print RED "Error: -s requires language and code" RESET > "/dev/stderr"
             exit 1
         }
-        execute_code(ARGV[2], ARGV[3])
+        execute_code(_pos[2], _pos[3])
         exit 0
     }
 
+    if (_np < 1) {
+        show_help()
+        exit 1
+    }
+
     # Default: execute file
-    execute(ARGV[1])
+    execute(_pos[1])
 }

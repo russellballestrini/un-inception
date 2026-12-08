@@ -146,6 +146,57 @@
        01  WS-OS-VAL           PIC X(256) VALUE SPACES.
        01  WS-OS-JSON          PIC X(32) VALUE SPACES.
        01  WS-OS-JQ            PIC X(32) VALUE SPACES.
+      *> Execute -a/--artifacts and -o/--output DIR (-o implies -a);
+      *> reach our execute script as UN_ARTIFACTS / UN_OUT_DIR
+       01  WS-ARTIFACTS        PIC X(1) VALUE "0".
+       01  WS-OUT-DIR          PIC X(1024) VALUE SPACES.
+      *> Artifact saver (POSIX sh). Usage:
+      *>   sh -c "$UNSB_SAVEART" _ RESULT_JSON_FILE OUT_DIR
+      *> Writes each .artifacts[] entry (content_base64, else content)
+      *> as OUT_DIR/<filename>. Filenames must be a plain basename: not
+      *> empty, ".", "..", no leading "-", no "/" or "\", no control
+      *> chars (0x00-0x1f, 0x7f), <= 255 UTF-8 bytes. Symlink (or dir)
+      *> targets are refused; each file lands via mktemp + mv, mode 0700,
+      *> "Saved: <path>" goes to stderr. Exits 1 if any artifact failed.
+       01  WS-SAVEART-SH       PIC X(2048)
+           VALUE "R=$1; O=${2:-.}; "
+           & "case ""$O"" in -*) O=""./$O"";; esac; "
+           & "N=$(jq -r '(.artifacts // []) | length' ""$R"" 2>/dev/null)"
+           & " || N=0; "
+           & "case ""$N"" in ''|*[!0-9]*) N=0;; esac; "
+           & "[ ""$N"" -gt 0 ] || exit 0; "
+           & "if [ ! -e ""$O"" ]; then mkdir -p -- ""$O"" || { echo "
+           & """Error: cannot create artifact directory: $O"" >&2; "
+           & "exit 1; }; elif [ ! -d ""$O"" ]; then echo ""Error: "
+           & "artifact output path is not a directory: $O"" >&2; "
+           & "exit 1; fi; F=0; I=0; "
+           & "while [ ""$I"" -lt ""$N"" ]; do "
+           & "V=$(jq -r --argjson i ""$I"" '.artifacts[$i].filename | "
+           & "if type == ""string"" and . != """" and . != ""."" and "
+           & ". != "".."" and (startswith(""-"") | not) and "
+           & "(utf8bytelength <= 255) and (explode | all(. > 31 and "
+           & ". != 127 and . != 47 and . != 92)) then ""ok:"" + . "
+           & "else ""bad"" end' ""$R"" 2>/dev/null); "
+           & "B=$(jq -r --argjson i ""$I"" '.artifacts[$i] | "
+           & ".content_base64 // .content // empty' ""$R"" 2>/dev/null); "
+           & "I=$((I + 1)); "
+           & "case ""$V"" in ok:*) FN=${V#ok:};; *) FN=;; esac; "
+           & "case ""$FN"" in ''|.|..|-*|*/*|*\\*) echo ""Warning: "
+           & "skipping artifact with unsafe filename"" >&2; "
+           & "F=$((F + 1)); continue;; esac; "
+           & "if [ -z ""$B"" ]; then echo ""Warning: skipping artifact "
+           & "$FN with no content"" >&2; F=$((F + 1)); continue; fi; "
+           & "T=""$O/$FN""; "
+           & "if [ -L ""$T"" ] || [ -d ""$T"" ]; then echo ""Error: "
+           & "refusing to write artifact through symlink or directory: "
+           & "$T"" >&2; F=$((F + 1)); continue; fi; "
+           & "TMP=$(mktemp ""$O/.un-artifact.XXXXXX"") || { "
+           & "F=$((F + 1)); continue; }; "
+           & "if printf '%s' ""$B"" | base64 -d > ""$TMP"" 2>/dev/null "
+           & "&& chmod 700 ""$TMP"" && mv -f -- ""$TMP"" ""$T""; then "
+           & "echo ""Saved: $T"" >&2; else rm -f -- ""$TMP""; "
+           & "echo ""Error: could not write artifact: $T"" >&2; "
+           & "F=$((F + 1)); fi; done; [ ""$F"" -eq 0 ]".
       *> Request signing helper (POSIX sh). Every request command pipes
       *> "ts:METHOD:path:body" into sh -c "$UNSB_HMAC", which prints the hex
       *> HMAC-SHA256 keyed by $UNSB_SK. GET-CREDENTIALS exports both: the
@@ -292,16 +343,25 @@
 
       *> Pre-scan: handle --account N and --os OS global flags before
       *> subcommand (--os is validated here, before any request)
+      *> -a/--artifacts and -o/--output DIR (execute) may come first too
            PERFORM UNTIL WS-ARG1 NOT = "--account"
                    AND WS-ARG1 NOT = "--os"
                    AND WS-ARG1(1:5) NOT = "--os="
-               IF WS-ARG1 = "--account"
-                   ACCEPT WS-ACCOUNT-STR FROM ARGUMENT-VALUE
-                   MOVE FUNCTION NUMVAL(WS-ACCOUNT-STR)
-                       TO WS-ACCOUNT-INDEX
-               ELSE
-                   PERFORM PARSE-OS-FLAG
-               END-IF
+                   AND WS-ARG1 NOT = "-a"
+                   AND WS-ARG1 NOT = "--artifacts"
+                   AND WS-ARG1 NOT = "-o"
+                   AND WS-ARG1 NOT = "--output"
+                   AND WS-ARG1(1:9) NOT = "--output="
+               EVALUATE TRUE
+                   WHEN WS-ARG1 = "--account"
+                       ACCEPT WS-ACCOUNT-STR FROM ARGUMENT-VALUE
+                       MOVE FUNCTION NUMVAL(WS-ACCOUNT-STR)
+                           TO WS-ACCOUNT-INDEX
+                   WHEN WS-ARG1 = "--os" OR WS-ARG1(1:5) = "--os="
+                       PERFORM PARSE-OS-FLAG
+                   WHEN OTHER
+                       PERFORM PARSE-ARTIFACT-FLAG
+               END-EVALUATE
                MOVE SPACES TO WS-ARG1
                ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
                    ON EXCEPTION MOVE SPACES TO WS-ARG1
@@ -498,6 +558,8 @@
            DISPLAY WS-REQ-SH UPON ENVIRONMENT-VALUE.
            DISPLAY "UNSB_HDR" UPON ENVIRONMENT-NAME.
            DISPLAY WS-HDR-SH UPON ENVIRONMENT-VALUE.
+           DISPLAY "UNSB_SAVEART" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-SAVEART-SH UPON ENVIRONMENT-VALUE.
       *> Public key for every Authorization header ("$UN_PK" in scripts)
            DISPLAY "UN_PK" UPON ENVIRONMENT-NAME.
            DISPLAY WS-PUBLIC-KEY UPON ENVIRONMENT-VALUE.
@@ -533,7 +595,46 @@
                DELIMITED BY SIZE INTO WS-OS-JQ
            END-STRING.
 
+       PARSE-ARTIFACT-FLAG.
+      *> -a/--artifacts, or -o/--output DIR / --output=DIR (implies -a)
+           IF WS-ARG1 = "-a" OR WS-ARG1 = "--artifacts"
+               MOVE "1" TO WS-ARTIFACTS
+           ELSE
+               IF WS-ARG1 = "-o" OR WS-ARG1 = "--output"
+                   MOVE SPACES TO WS-OUT-DIR
+                   ACCEPT WS-OUT-DIR FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-OUT-DIR
+                   END-ACCEPT
+               ELSE
+                   MOVE WS-ARG1(10:) TO WS-OUT-DIR
+               END-IF
+               IF WS-OUT-DIR = SPACES
+                   DISPLAY "Error: -o/--output requires a directory"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE "1" TO WS-ARTIFACTS
+           END-IF.
+
        HANDLE-EXECUTE.
+      *> Flags after our source file: -a/--artifacts, -o/--output DIR
+           MOVE SPACES TO WS-ARG1.
+           ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG1
+           END-ACCEPT.
+           PERFORM UNTIL WS-ARG1 = SPACES
+               IF WS-ARG1 = "-a" OR WS-ARG1 = "--artifacts"
+                   OR WS-ARG1 = "-o" OR WS-ARG1 = "--output"
+                   OR WS-ARG1(1:9) = "--output="
+                   PERFORM PARSE-ARTIFACT-FLAG
+               END-IF
+               MOVE SPACES TO WS-ARG1
+               ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG1
+               END-ACCEPT
+           END-PERFORM.
+
       *> Get credentials
            PERFORM GET-CREDENTIALS.
            IF WS-API-KEY = SPACES
@@ -766,7 +867,9 @@
            STRING "TS=$(date +%s); "
                "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
                "'{language: $l, code: .} + (if $os != """" then "
-               "{os: $os} else {} end)' < ""$UN_FILE"") || exit 1; "
+               "{os: $os} else {} end) + (if env.UN_ARTIFACTS == ""1"" "
+               "then {return_artifact: true} else {} end)' "
+               "< ""$UN_FILE"") || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/execute:$BODY"" | "
                "sh -c ""$UNSB_HMAC""); "
                "HF=$(mktemp) && RF=$(mktemp) && "
@@ -801,10 +904,43 @@
                "exit 1; fi; "
                "case ""$HTTP_CODE"" in 2??) ;; *) echo ""Error: HTTP "
                "$HTTP_CODE"" >&2; cat ""$RF"" >&2; exit 1;; esac; "
+      *> HTTP 202 {job_id} (pending/running, no stdout yet): poll
+      *> GET /jobs/ID with a 1,2,4,5,5.. s backoff until a terminal
+      *> status, giving up loudly after 600 s
+               "JID=$(jq -r 'if .stdout == null or .status == ""pending"" "
+               "or .status == ""running"" then .job_id // empty "
+               "else empty end' ""$RF""); "
+               "if [ -n ""$JID"" ]; then "
+               "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
+               "if [ -z ""$JID"" ] || [ ${#JID} -gt 128 ]; then "
+               "echo 'Error: server returned an invalid job id' >&2; "
+               "exit 1; fi; D=1; W=0; ST=; "
+               "while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); "
+               "D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/jobs/$JID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X GET ""$UN_API/jobs/$JID"") || continue; "
+               "ST=$(printf '%s\n' ""$R"" | jq -r '.status // empty'); "
+               "case ""$ST"" in completed|failed|timeout|cancelled) "
+               "printf '%s\n' ""$R"" > ""$RF""; break;; esac; done; "
+               "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
+               "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
+               "exit 1;; esac; fi; "
                "jq -r '.stdout // empty' ""$RF"" | "
                "sed 's/^/\x1b[34m/' | sed 's/$/\x1b[0m/'; "
                "jq -r '.stderr // empty' ""$RF"" | "
-               "sed 's/^/\x1b[31m/' | sed 's/$/\x1b[0m/' >&2"
+               "sed 's/^/\x1b[31m/' | sed 's/$/\x1b[0m/' >&2; "
+      *> Save artifacts even on a failed run, then exit with our remote
+      *> exit_code if non-zero, else 1 if any artifact failed
+               "AR=0; if [ ""$UN_ARTIFACTS"" = 1 ]; then "
+               "sh -c ""$UNSB_SAVEART"" _ ""$RF"" ""${UN_OUT_DIR:-.}"" "
+               "|| AR=1; fi; "
+               "EC=$(jq -r '.exit_code // 0' ""$RF"" 2>/dev/null); "
+               "case ""$EC"" in ''|*[!0-9-]*) EC=1;; esac; "
+               "if [ ""$EC"" -ne 0 ] 2>/dev/null; then "
+               "[ ""$EC"" -gt 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
+               "exit ""$EC""; fi; exit ""$AR"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -2748,6 +2884,10 @@
            DISPLAY WS-ENV-TARGET UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_FILE" UPON ENVIRONMENT-NAME.
            DISPLAY WS-FILENAME UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_ARTIFACTS" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-ARTIFACTS UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_OUT_DIR" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-OUT-DIR UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_LANG" UPON ENVIRONMENT-NAME.
            DISPLAY WS-LANGUAGE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_FILES" UPON ENVIRONMENT-NAME.
