@@ -2109,6 +2109,120 @@ let extract_field field json =
       Some (Str.matched_group 1 json)
     with Not_found -> None
 
+(* Decode standard base64 (whitespace ignored, "=" padding optional);
+   None on any other byte or a dangling 6-bit group. *)
+let base64_decode (s : string) : string option =
+  let value c = match c with
+    | 'A' .. 'Z' -> Some (Char.code c - 65)
+    | 'a' .. 'z' -> Some (Char.code c - 71)
+    | '0' .. '9' -> Some (Char.code c + 4)
+    | '+' -> Some 62
+    | '/' -> Some 63
+    | _ -> None in
+  let buf = Buffer.create (String.length s * 3 / 4 + 3) in
+  let acc = ref 0 and bits = ref 0 and count = ref 0 and padded = ref false in
+  let ok = ref true in
+  String.iter (fun c ->
+      if !ok then
+        match c with
+        | ' ' | '\t' | '\r' | '\n' -> ()
+        | '=' -> padded := true
+        | _ when !padded -> ok := false
+        | _ ->
+          (match value c with
+           | None -> ok := false
+           | Some v ->
+             incr count;
+             acc := ((!acc lsl 6) lor v) land 0xFFFFFF;
+             bits := !bits + 6;
+             if !bits >= 8 then begin
+               bits := !bits - 8;
+               Buffer.add_char buf (Char.chr ((!acc lsr !bits) land 0xFF))
+             end))
+    s;
+  if !ok && !count mod 4 <> 1 then Some (Buffer.contents buf) else None
+
+(* Strict basename for a server-supplied artifact filename: non-empty,
+   <= 255 bytes, not "." / "..", no leading "-", no "/" "\\" NUL or other
+   control bytes / DEL. *)
+let is_safe_artifact_filename name =
+  let n = String.length name in
+  let bad = ref false in
+  String.iter (fun c ->
+      if c = '/' || c = '\\' || Char.code c < 0x20 || Char.code c = 0x7f then bad := true)
+    name;
+  n > 0 && n <= 255 && name <> "." && name <> ".." && name.[0] <> '-' && not !bad
+
+(* Save execute-response artifacts into out_dir (default ".", created 0700).
+   Each file is written 0600 via write_private_file: symlinked targets are
+   refused and content lands in an O_EXCL temp renamed into place.
+   Returns our count of artifacts that were not saved. *)
+let save_artifacts response out_dir =
+  let artifacts =
+    match (try json_parse response with Json_error -> JNull) with
+    | JObj fields ->
+      (match List.assoc_opt "artifacts" fields with Some (JArr l) -> l | _ -> [])
+    | _ -> [] in
+  if artifacts = [] then 0
+  else begin
+    let dir = match out_dir with Some d when d <> "" -> d | _ -> "." in
+    let dir_ok =
+      match Unix.stat dir with
+      | { Unix.st_kind = Unix.S_DIR; _ } -> true
+      | _ ->
+        Printf.fprintf stderr "%sError: artifact output path is not a directory: %s%s\n" red dir reset;
+        false
+      | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+        (try Unix.mkdir dir 0o700; true
+         with Unix.Unix_error (e, _, _) ->
+           Printf.fprintf stderr "%sError: cannot create artifact directory %s: %s%s\n"
+             red dir (Unix.error_message e) reset;
+           false)
+      | exception Unix.Unix_error (e, _, _) ->
+        Printf.fprintf stderr "%sError: cannot access artifact directory %s: %s%s\n"
+          red dir (Unix.error_message e) reset;
+        false in
+    if not dir_ok then List.length artifacts
+    else
+      List.fold_left (fun failures art ->
+          let field k = match art with
+            | JObj f -> (match List.assoc_opt k f with Some (JStr v) -> Some v | _ -> None)
+            | _ -> None in
+          match field "filename" with
+          | Some name when is_safe_artifact_filename name ->
+            let encoded = match field "content_base64" with
+              | Some e -> Some e
+              | None -> field "content" in
+            (match encoded with
+             | None ->
+               Printf.fprintf stderr "Warning: skipping artifact %S with no content\n" name;
+               failures + 1
+             | Some e ->
+               match base64_decode e with
+               | None ->
+                 Printf.fprintf stderr "Warning: skipping artifact %S: invalid base64\n" name;
+                 failures + 1
+               | Some data ->
+                 let target = Filename.concat dir name in
+                 (try
+                    write_private_file ~mode:0o600 target data;
+                    Printf.fprintf stderr "Saved: %s\n" target;
+                    failures
+                  with Sys_error msg | Failure msg ->
+                    Printf.fprintf stderr "%sError: could not write artifact %s: %s%s\n"
+                      red target msg reset;
+                    failures + 1
+                     | Unix.Unix_error (err, _, _) ->
+                    Printf.fprintf stderr "%sError: could not write artifact %s: %s%s\n"
+                      red target (Unix.error_message err) reset;
+                    failures + 1))
+          | other ->
+            Printf.fprintf stderr "Warning: skipping artifact with unsafe filename %S\n"
+              (Option.value ~default:"<missing>" other);
+            failures + 1)
+        0 artifacts
+  end
+
 (* Execute command *)
 let execute_command file env_vars artifacts out_dir network vcpu =
   let api_key = get_api_key () in
@@ -2143,10 +2257,13 @@ let execute_command file env_vars artifacts out_dir network vcpu =
    | Some s -> Printf.fprintf stderr "%s%s%s" red (unescape_json s) reset
    | None -> ());
   let exit_code = match extract_field "exit_code" response with
-    | Some s -> int_of_string s
+    | Some s -> Option.value ~default:0 (int_of_string_opt (String.trim s))
     | None -> 0
   in
-  exit exit_code
+  let artifact_failures = if artifacts then save_artifacts response out_dir else 0 in
+  flush stdout;
+  if exit_code <> 0 then exit exit_code;
+  exit (if artifact_failures > 0 then 1 else 0)
 
 (* Drop CR, LF and every other control byte (< 0x20, 0x7f) so a header value
    written to a -H @file can never add extra headers. *)

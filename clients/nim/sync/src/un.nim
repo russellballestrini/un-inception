@@ -761,10 +761,22 @@ proc cmdServiceEnv(action, target: string, envs: seq[string], envFile, publicKey
       stderr.writeLine(RED & "Error: service env export requires service ID" & RESET)
       quit(1)
     let response = serviceEnvExport(target, publicKey, secretKey)
-    let content = extractJsonField(response, "content")
+    # Decode with std/json so every escape (\\, \n, \r, \t, \", \uXXXX) is
+    # handled in a single pass; chained .replace() calls corrupt literal "\\n".
+    # API returns the vault under "env"; "content" is a legacy fallback.
+    var content = ""
+    try:
+      let node = parseJson(response)
+      if node.kind == JObject:
+        for key in ["env", "content"]:
+          if node.hasKey(key) and node[key].kind == JString and node[key].getStr() != "":
+            content = node[key].getStr()
+            break
+    except CatchableError:
+      stderr.writeLine(RED & "Error: invalid JSON from env export" & RESET)
+      quit(1)
     if content != "":
-      var output = content.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
-      stdout.write(output)
+      stdout.write(content)
   of "delete":
     if target == "":
       stderr.writeLine(RED & "Error: service env delete requires service ID" & RESET)

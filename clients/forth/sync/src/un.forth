@@ -750,7 +750,7 @@ variable sa-fid
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/env/export:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/env/export\" --un-auth | jq -r '.content // empty'" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/env/export\" --un-auth | jq -r '.env // .content // empty'" r@ write-line throw
     r> close-file throw
     script-run
 ;

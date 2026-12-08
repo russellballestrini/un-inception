@@ -374,5 +374,45 @@ if [ -n "$r_hits" ]; then
     fail=1
 fi
 
+# ---------------------------------------------------------------------------
+# Wave 32 regression gates (SDK sources under clients/ only, comment lines skipped).
+# ---------------------------------------------------------------------------
+CLIENT_FILES=$(echo "$FILES" | grep -E '^clients/')
+
+# echo appends a newline, so "echo ... | jq -Rs" smuggles a trailing "\n" into
+# our JSON string: base64 content, filenames and commands come out wrong and
+# our API answers HTTP 400. Use: printf '%s' "$x" | jq -Rs .
+echo_hits=$([ -n "$CLIENT_FILES" ] && grep -nHE -- 'echo[[:space:]].*\|[[:space:]]*jq[[:space:]]+-Rs' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$echo_hits" ]; then
+    echo "FAIL: \"echo ... | jq -Rs\" adds a trailing newline to our JSON string; use printf '%s' \"\$x\" | jq -Rs ."
+    echo "$echo_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# POST /services/:id/env/export answers {"env": ...}; a bare
+# jq -r '.content // empty' prints nothing. Check .env first. The jq filter may
+# sit up to 3 lines after its /env/export route (COBOL / Fortran split strings).
+envx_hits=$([ -n "$CLIENT_FILES" ] && awk '
+    FNR == 1 { last = -100 }
+    $0 ~ /\/env\/export/ { last = FNR }
+    FNR - last <= 3 && $0 ~ /jq[[:space:]]+-r[[:space:]]+["\047]\.content[[:space:]]*\/\/[[:space:]]*empty["\047]/ {
+        print FILENAME ":" FNR ":" $0
+    }' $CLIENT_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$envx_hits" ]; then
+    echo "FAIL: /env/export parsed with jq -r '.content // empty' (prints nothing); use '.env // .content // empty'"
+    echo "$envx_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Objective-C: POST /images (publish) and other job endpoints answer HTTP 202;
+# a "!= 200 && != 201" check turns every accepted job into an error.
+OBJC_FILES=$(echo "$FILES" | grep -E '^clients/objective-c/.*\.m$')
+objc_hits=$([ -n "$OBJC_FILES" ] && grep -nHE -- 'statusCode\]?[[:space:]]*!=[[:space:]]*200[[:space:]]*&&.*statusCode\]?[[:space:]]*!=[[:space:]]*201' $OBJC_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$objc_hits" ]; then
+    echo "FAIL: Objective-C status check \"!= 200 && != 201\" rejects HTTP 202; accept every 2xx (< 200 || >= 300)"
+    echo "$objc_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

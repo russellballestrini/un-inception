@@ -1408,7 +1408,7 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
     if (!is.null(shell)) payload$shell <- shell
     result <- api_request(paste0("/snapshots/", validate_resource_id(snapshot_id), "/clone"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
-    return(result$id %||% "")
+    return(result$service_id %||% result$session_id %||% result$id %||% "")
 }
 
 # =============================================================================
@@ -1466,7 +1466,7 @@ image_publish <- function(source_type, source_id, name = NULL, description = NUL
     if (!is.null(description)) payload$description <- description
     result <- api_request("/images", creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
-    return(result$id %||% "")
+    return(result$job_id %||% result$id %||% "")
 }
 
 #' Delete Image
@@ -1605,7 +1605,7 @@ image_spawn <- function(image_id, name = NULL, ports = NULL, bootstrap = NULL, n
     if (!is.null(network)) payload$network_mode <- network
     result <- api_request(paste0("/images/", validate_resource_id(image_id), "/spawn"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
-    return(result$id %||% "")
+    return(result$service_id %||% result$id %||% "")
 }
 
 #' Clone Image
@@ -2424,7 +2424,7 @@ cmd_session <- function(args) {
 
     cat(sprintf("%sCreating session...%s\n", YELLOW, RESET))
     result <- api_request("/sessions", public_key, secret_key, method = "POST", data = payload)
-    cat(sprintf("%sSession created: %s%s\n", GREEN, if (!is.null(result$id)) result$id else "N/A", RESET))
+    cat(sprintf("%sSession created: %s%s\n", GREEN, result$session_id %||% result$id %||% "N/A", RESET))
     cat(sprintf("%s(Interactive sessions require WebSocket - use un2 for full support)%s\n", YELLOW, RESET))
 }
 
@@ -2919,10 +2919,10 @@ cmd_snapshot <- function(args) {
 
         if (args$type == "session") {
             cat(sprintf("%sSession created from snapshot%s\n", GREEN, RESET))
-            cat(sprintf("Session ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
+            cat(sprintf("Session ID: %s\n", result$session_id %||% result$id %||% "N/A"))
         } else {
             cat(sprintf("%sService created from snapshot%s\n", GREEN, RESET))
-            cat(sprintf("Service ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
+            cat(sprintf("Service ID: %s\n", result$service_id %||% result$id %||% "N/A"))
         }
         return()
     }
@@ -3004,7 +3004,7 @@ cmd_image <- function(args) {
         }
         result <- api_request("/images", public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage published successfully%s\n", GREEN, RESET))
-        cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
+        cat(sprintf("Job ID: %s\n", result$job_id %||% result$id %||% "N/A"))
         return()
     }
 
@@ -3030,7 +3030,7 @@ cmd_image <- function(args) {
         }
         result <- api_request(paste0("/images/", validate_resource_id(args$image_spawn), "/spawn"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sService spawned from image%s\n", GREEN, RESET))
-        cat(sprintf("Service ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
+        cat(sprintf("Service ID: %s\n", result$service_id %||% result$id %||% "N/A"))
         return()
     }
 
@@ -3323,7 +3323,7 @@ cmd_service <- function(args) {
         }
 
         result <- api_request("/services", public_key, secret_key, method = "POST", data = payload)
-        cat(sprintf("%sService created: %s%s\n", GREEN, if (!is.null(result$id)) result$id else "N/A", RESET))
+        cat(sprintf("%sService created: %s%s\n", GREEN, result$service_id %||% result$id %||% "N/A", RESET))
         cat(sprintf("Name: %s\n", if (!is.null(result$name)) result$name else "N/A"))
         if (!is.null(result$url)) {
             cat(sprintf("URL: %s\n", result$url))
@@ -3331,7 +3331,7 @@ cmd_service <- function(args) {
 
         # Auto-set vault if -e or --env-file provided
         if ((!is.null(args$svc_envs) && length(args$svc_envs) > 0) || (!is.null(args$svc_env_file) && args$svc_env_file != "")) {
-            service_id <- result$id
+            service_id <- result$service_id %||% result$id
             if (!is.null(service_id)) {
                 env_content <- build_env_content(args$svc_envs, args$svc_env_file)
                 if (api_request_text(paste0("/services/", validate_resource_id(service_id), "/env"), public_key, secret_key, env_content)) {
