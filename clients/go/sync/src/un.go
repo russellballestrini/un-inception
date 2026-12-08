@@ -2036,7 +2036,7 @@ func TransferImage(creds *Credentials, imageID, toAPIKey string) (map[string]int
 	data := map[string]interface{}{
 		"to_api_key": toAPIKey,
 	}
-	return makeRequest("POST", fmt.Sprintf("/images/%s/transfer", id), creds, data)
+	return makeDestructiveRequest("POST", fmt.Sprintf("/images/%s/transfer", id), creds, data)
 }
 
 // SpawnFromImageOptions contains options for spawning a service from an image.

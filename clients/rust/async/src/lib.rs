@@ -678,6 +678,8 @@ pub struct ServiceCreateOptions {
     pub bootstrap_url: Option<String>,
     /// Whether to enable automatic unfreezing on incoming HTTP requests
     pub unfreeze_on_demand: Option<bool>,
+    /// Service type (e.g., "minecraft", "mumble", "teamspeak", "source", "tcp", "udp")
+    pub service_type: Option<String>,
     /// Target OS: "linux" (API default) or "freebsd"
     pub os: Option<String>,
 }
@@ -2209,6 +2211,7 @@ pub async fn session_snapshot(
 /// * `service_id` - Service ID to snapshot
 /// * `creds` - API credentials
 /// * `name` - Optional snapshot name
+/// * `hot` - If true, create a hot (live) snapshot
 ///
 /// # Returns
 /// Snapshot information
@@ -2216,11 +2219,12 @@ pub async fn service_snapshot(
     service_id: &str,
     creds: &Credentials,
     name: Option<&str>,
+    hot: bool,
 ) -> Result<Snapshot> {
     let sid = validate_path_segment(service_id, "service_id")?;
     let path = format!("/services/{}/snapshot", sid);
     let mut body = serde_json::json!({
-        "hot": false
+        "hot": hot
     });
 
     if let Some(n) = name {
@@ -2810,6 +2814,11 @@ pub async fn create_service(
         }
         if let Some(unfreeze_on_demand) = opts.unfreeze_on_demand {
             body["unfreeze_on_demand"] = serde_json::json!(unfreeze_on_demand);
+        }
+        if let Some(service_type) = opts.service_type {
+            if !service_type.is_empty() {
+                body["service_type"] = serde_json::json!(service_type);
+            }
         }
         with_os(&mut body, opts.os.as_deref())?;
     }
@@ -5263,7 +5272,7 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
     }
 
     if let Some(ref id) = opts.service_snapshot {
-        match service_snapshot(id, &creds, opts.snapshot_name.as_deref()).await {
+        match service_snapshot(id, &creds, opts.snapshot_name.as_deref(), opts.snapshot_hot).await {
             Ok(snapshot) => {
                 println!("Snapshot created: {}", snapshot.snapshot_id);
                 if !snapshot.name.is_empty() {
@@ -5311,6 +5320,7 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
             domains: opts.service_domains.as_ref().map(|d| {
                 d.split(',').map(|s| s.trim().to_string()).collect()
             }),
+            service_type: opts.service_type.clone(),
             os: opts.os.clone(),
             ..Default::default()
         };

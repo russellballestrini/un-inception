@@ -2177,10 +2177,10 @@ async function listImageTrusted(imageId, publicKey, secretKey) {
   return response.trusted_keys || response.trusted || [];
 }
 
-/** Transfer image ownership to another API key: POST /images/{id}/transfer. */
+/** Transfer image ownership to another API key: POST /images/{id}/transfer (may require sudo OTP, HTTP 428). */
 async function transferImage(imageId, toApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
+  return makeRequestWithSudo('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
 }
 
 /**

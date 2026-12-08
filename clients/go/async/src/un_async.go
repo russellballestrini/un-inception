@@ -3116,8 +3116,9 @@ func ListImageTrusted(creds *Credentials, imageID string) <-chan ImageResult {
 }
 
 // TransferImage transfers image ownership to another API key.
+// May require sudo OTP confirmation (HTTP 428).
 func TransferImage(creds *Credentials, imageID, toAPIKey string) <-chan ImageResult {
-	return imageRequestAsync(creds, imageID, "POST", "/transfer", map[string]interface{}{"to_api_key": toAPIKey}, false)
+	return imageRequestAsync(creds, imageID, "POST", "/transfer", map[string]interface{}{"to_api_key": toAPIKey}, true)
 }
 
 // SpawnFromImage creates a new service from an image.

@@ -988,7 +988,7 @@ class Unsandbox {
     ): array {
         $iid = self::validatePathSegment($imageId, 'imageId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/images/{$iid}/transfer", $publicKey, $secretKey, [
+        return $this->makeRequestWithSudo('POST', "/images/{$iid}/transfer", $publicKey, $secretKey, [
             'to_api_key' => $toApiKey,
         ]);
     }

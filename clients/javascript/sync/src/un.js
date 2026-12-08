@@ -2208,7 +2208,7 @@ async function listImageTrusted(imageId, publicKey, secretKey) {
  */
 async function transferImage(imageId, toApiKey, publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
-  return makeRequest('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
+  return makeRequestWithSudo('POST', `/images/${validatePathSegment(imageId, 'imageId')}/transfer`, publicKey, secretKey, { to_api_key: toApiKey });
 }
 
 /**

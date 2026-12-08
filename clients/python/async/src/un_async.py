@@ -3042,7 +3042,7 @@ async def transfer_image(
         Response dict with updated owner info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
+    return await _make_request_with_sudo("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
 
 
 async def spawn_from_image(

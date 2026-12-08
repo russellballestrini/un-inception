@@ -769,6 +769,8 @@ pub struct ServiceCreateOptions {
     pub unfreeze_on_demand: Option<bool>,
     /// Input files to upload (filename + base64-encoded content)
     pub input_files: Option<Vec<InputFile>>,
+    /// Service type (e.g., "minecraft", "mumble", "teamspeak", "source", "tcp", "udp")
+    pub service_type: Option<String>,
     /// Target OS: "linux" (API default) or "freebsd"
     pub os: Option<String>,
 }
@@ -2122,6 +2124,7 @@ pub fn session_snapshot(
 /// * `service_id` - Service ID to snapshot
 /// * `creds` - API credentials
 /// * `name` - Optional snapshot name
+/// * `hot` - If true, create a hot (live) snapshot
 ///
 /// # Returns
 /// Snapshot information
@@ -2129,11 +2132,12 @@ pub fn service_snapshot(
     service_id: &str,
     creds: &Credentials,
     name: Option<&str>,
+    hot: bool,
 ) -> Result<Snapshot> {
     let sid = validate_path_segment(service_id, "service_id")?;
     let path = format!("/services/{}/snapshot", sid);
     let mut body = serde_json::json!({
-        "hot": false
+        "hot": hot
     });
 
     if let Some(n) = name {
@@ -2505,7 +2509,7 @@ pub fn transfer_image(image_id: &str, to_api_key: &str, creds: &Credentials) -> 
     let body = serde_json::json!({
         "to_api_key": to_api_key
     });
-    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body))?;
+    let v: serde_json::Value = make_destructive_request("POST", &path, creds, Some(&body))?;
     parse_image_response(v)
 }
 
@@ -2881,6 +2885,11 @@ pub fn create_service(
         if let Some(input_files) = opts.input_files {
             if !input_files.is_empty() {
                 body["input_files"] = serde_json::json!(input_files);
+            }
+        }
+        if let Some(service_type) = opts.service_type {
+            if !service_type.is_empty() {
+                body["service_type"] = serde_json::json!(service_type);
             }
         }
         with_os(&mut body, opts.os.as_deref())?;
@@ -5380,7 +5389,7 @@ fn cmd_service(opts: &CliOptions) -> i32 {
     }
 
     if let Some(ref id) = opts.service_snapshot {
-        match service_snapshot(id, &creds, opts.snapshot_name.as_deref()) {
+        match service_snapshot(id, &creds, opts.snapshot_name.as_deref(), opts.snapshot_hot) {
             Ok(snapshot) => {
                 println!("Snapshot created: {}", snapshot.snapshot_id);
                 if !snapshot.name.is_empty() {
@@ -5431,6 +5440,7 @@ fn cmd_service(opts: &CliOptions) -> i32 {
             domains: opts.service_domains.as_ref().map(|d| {
                 d.split(',').map(|s| s.trim().to_string()).collect()
             }),
+            service_type: opts.service_type.clone(),
             input_files: service_input_files,
             os: opts.os.clone(),
             ..Default::default()

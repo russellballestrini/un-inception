@@ -896,7 +896,7 @@ module UnAsync
       Future.new do
         iid = validate_path_segment(image_id, 'image_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
+        make_request_with_sudo_sync('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
       end
     end
 

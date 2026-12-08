@@ -904,7 +904,7 @@ module Un
     def transfer_image(image_id, to_api_key, public_key: nil, secret_key: nil)
       iid = validate_path_segment(image_id, 'image_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
+      make_request_with_sudo('POST', "/images/#{iid}/transfer", pk, sk, { to_api_key: to_api_key })
     end
 
     # Spawn a new service from an image
