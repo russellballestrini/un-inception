@@ -1169,10 +1169,17 @@ func unfreezeSession(_ sessionId: String, publicKey: String? = nil, secretKey: S
 }
 
 /// Boost a session (increase resources)
-func boostSession(_ sessionId: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+func boostSession(_ sessionId: String, vcpu: Int? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sid)/boost", publicKey: pk, secretKey: sk, data: [:])
+    var data: [String: Any] = [:]
+    if let vcpu = vcpu {
+        guard (1...8).contains(vcpu) else {
+            throw UnsandboxError.invalidArgument("vcpu must be between 1 and 8 (got \(vcpu))")
+        }
+        data["vcpu"] = vcpu
+    }
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/boost", publicKey: pk, secretKey: sk, data: data)
 }
 
 /// Unboost a session (return to normal resources)
@@ -2091,6 +2098,7 @@ class CLIArgs {
     var networkMode: String = "zerotrust"
     var os: String?            // --os value as given (validated in main)
     var vcpu: Int = 1
+    var vcpuExplicit: Bool = false
     var yes: Bool = false
 
     // Session options
@@ -2224,7 +2232,10 @@ class CLIArgs {
                 os = String(arg.dropFirst(5))
             case "-v", "--vcpu":
                 i += 1
-                if i < args.count { vcpu = Int(args[i]) ?? 1 }
+                if i < args.count {
+                    vcpu = Int(args[i]) ?? 1
+                    vcpuExplicit = true
+                }
             case "-y", "--yes":
                 yes = true
             case "--json":
@@ -2533,7 +2544,7 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         _ = try unfreezeSession(unfreezeId, publicKey: pk, secretKey: sk)
         print("Session \(unfreezeId) unfrozen")
     } else if let boostId = args.boost {
-        _ = try boostSession(boostId, publicKey: pk, secretKey: sk)
+        _ = try boostSession(boostId, vcpu: args.vcpuExplicit ? args.vcpu : nil, publicKey: pk, secretKey: sk)
         print("Session \(boostId) boosted")
     } else if let unboostId = args.unboost {
         _ = try unboostSession(unboostId, publicKey: pk, secretKey: sk)

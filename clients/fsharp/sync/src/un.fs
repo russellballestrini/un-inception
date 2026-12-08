@@ -163,6 +163,8 @@ type Args = {
     mutable ServiceSleep: string option
     mutable ServiceWake: string option
     mutable ServiceDestroy: string option
+    mutable ServiceLock: string option
+    mutable ServiceUnlock: string option
     mutable ServiceExecute: string option
     mutable ServiceCommand: string option
     mutable ServiceDumpBootstrap: string option
@@ -179,6 +181,9 @@ type Args = {
     mutable SnapshotList: bool
     mutable SnapshotInfo: string option
     mutable SnapshotDelete: string option
+    mutable SnapshotLock: string option
+    mutable SnapshotUnlock: string option
+    mutable SnapshotRestore: string option
     mutable SnapshotClone: string option
     mutable SnapshotType: string option
     mutable SnapshotName: string option
@@ -2098,6 +2103,16 @@ let cmdSnapshot (args: Args) =
     elif args.SnapshotDelete.IsSome then
         let result = apiRequestWithSudo (sprintf "/snapshots/%s" (validatePathId args.SnapshotDelete.Value)) "DELETE" None publicKey secretKey
         printfn "%sSnapshot deleted: %s%s" green args.SnapshotDelete.Value reset
+    elif args.SnapshotLock.IsSome then
+        let result = apiRequest (sprintf "/snapshots/%s/lock" (validatePathId args.SnapshotLock.Value)) "POST" None publicKey secretKey
+        printfn "%sSnapshot locked: %s%s" green args.SnapshotLock.Value reset
+    elif args.SnapshotUnlock.IsSome then
+        let result = apiRequestWithSudo (sprintf "/snapshots/%s/unlock" (validatePathId args.SnapshotUnlock.Value)) "POST" None publicKey secretKey
+        printfn "%sSnapshot unlocked: %s%s" green args.SnapshotUnlock.Value reset
+    elif args.SnapshotRestore.IsSome then
+        let result = apiRequest (sprintf "/snapshots/%s/restore" (validatePathId args.SnapshotRestore.Value)) "POST" None publicKey secretKey
+        printfn "%sSnapshot restored: %s%s" green args.SnapshotRestore.Value reset
+        printfn "%s" (toJson (box result))
     elif args.SnapshotClone.IsSome then
         if args.SnapshotType.IsNone then
             eprintfn "%sError: --type required (session or service)%s" red reset
@@ -2114,7 +2129,7 @@ let cmdSnapshot (args: Args) =
         printfn "%sCreated from snapshot%s" green reset
         printfn "%s" (toJson (box result))
     else
-        eprintfn "%sError: Use --list, --info ID, --delete ID, or --clone ID --type TYPE%s" red reset
+        eprintfn "%sError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --restore ID, or --clone ID --type TYPE%s" red reset
         exit 1
 
 let cmdService (args: Args) =
@@ -2180,6 +2195,12 @@ let cmdService (args: Args) =
     elif args.ServiceDestroy.IsSome then
         let result = apiRequestWithSudo (sprintf "/services/%s" (validatePathId args.ServiceDestroy.Value)) "DELETE" None publicKey secretKey
         printfn "%sService destroyed: %s%s" green args.ServiceDestroy.Value reset
+    elif args.ServiceLock.IsSome then
+        let result = apiRequest (sprintf "/services/%s/lock" (validatePathId args.ServiceLock.Value)) "POST" None publicKey secretKey
+        printfn "%sService locked: %s%s" green args.ServiceLock.Value reset
+    elif args.ServiceUnlock.IsSome then
+        let result = apiRequestWithSudo (sprintf "/services/%s/unlock" (validatePathId args.ServiceUnlock.Value)) "POST" None publicKey secretKey
+        printfn "%sService unlocked: %s%s" green args.ServiceUnlock.Value reset
     elif args.ServiceResize.IsSome then
         if args.Vcpu <= 0 then
             eprintfn "%sError: --resize requires --vcpu N (1-8)%s" red reset
@@ -2382,6 +2403,8 @@ let parseArgs (argv: string[]) =
         ServiceSleep = None
         ServiceWake = None
         ServiceDestroy = None
+        ServiceLock = None
+        ServiceUnlock = None
         ServiceExecute = None
         ServiceCommand = None
         ServiceDumpBootstrap = None
@@ -2398,6 +2421,9 @@ let parseArgs (argv: string[]) =
         SnapshotList = false
         SnapshotInfo = None
         SnapshotDelete = None
+        SnapshotLock = None
+        SnapshotUnlock = None
+        SnapshotRestore = None
         SnapshotClone = None
         SnapshotType = None
         SnapshotName = None
@@ -2506,6 +2532,7 @@ let parseArgs (argv: string[]) =
             match args.Command with
             | Some "session" -> args.SessionRestore <- Some argv.[i]
             | Some "service" -> args.ServiceRestore <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotRestore <- Some argv.[i]
             | _ -> ()
         | "--from" ->
             i <- i + 1
@@ -2585,12 +2612,18 @@ let parseArgs (argv: string[]) =
             args.KeyOtp <- Some argv.[i]
         | "--lock" ->
             i <- i + 1
-            if args.Command = Some "image" then
-                args.ImageLock <- Some argv.[i]
+            match args.Command with
+            | Some "image" -> args.ImageLock <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotLock <- Some argv.[i]
+            | Some "service" -> args.ServiceLock <- Some argv.[i]
+            | _ -> ()
         | "--unlock" ->
             i <- i + 1
-            if args.Command = Some "image" then
-                args.ImageUnlock <- Some argv.[i]
+            match args.Command with
+            | Some "image" -> args.ImageUnlock <- Some argv.[i]
+            | Some "snapshot" -> args.SnapshotUnlock <- Some argv.[i]
+            | Some "service" -> args.ServiceUnlock <- Some argv.[i]
+            | _ -> ()
         | "--publish" ->
             i <- i + 1
             if args.Command = Some "image" then
@@ -2644,6 +2677,7 @@ let printHelp () =
     printfn "       un session [options]"
     printfn "       un service [options]"
     printfn "       un service env <action> <service_id> [options]"
+    printfn "       un snapshot [options]"
     printfn "       un image [options]"
     printfn "       un key [options]"
     printfn "       un languages [--json]"
@@ -2680,6 +2714,8 @@ let printHelp () =
     printfn "  --freeze ID       Freeze service"
     printfn "  --unfreeze ID     Unfreeze service"
     printfn "  --destroy ID      Destroy service"
+    printfn "  --lock ID         Lock service to prevent deletion"
+    printfn "  --unlock ID       Unlock service"
     printfn "  --resize ID       Resize service (requires --vcpu N)"
     printfn "  --set-unfreeze-on-demand ID true|false"
     printfn "                    Set unfreeze_on_demand for service"
@@ -2695,6 +2731,15 @@ let printHelp () =
     printfn "  env set ID        Set vault (use -e or --env-file)"
     printfn "  env export ID     Export vault contents"
     printfn "  env delete ID     Delete vault"
+    printfn ""
+    printfn "Snapshot options:"
+    printfn "  -l, --list            List all snapshots"
+    printfn "  --info ID             Get snapshot details"
+    printfn "  --delete ID           Delete a snapshot"
+    printfn "  --lock ID             Lock snapshot to prevent deletion"
+    printfn "  --unlock ID           Unlock snapshot"
+    printfn "  --restore ID          Restore snapshot"
+    printfn "  --clone ID            Clone snapshot (requires --type)"
     printfn ""
     printfn "Image options:"
     printfn "  -l, --list            List all images"

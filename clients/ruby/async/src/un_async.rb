@@ -1070,17 +1070,26 @@ module UnAsync
     # @param session_id [String] Session ID to boost
     # @param public_key [String, nil] Optional API key
     # @param secret_key [String, nil] Optional API secret
+    # @param vcpu [Integer, nil] Optional target vCPU count (1-8)
     # @return [Future<Hash>] Future resolving to response hash with boost confirmation
+    # @raise [ArgumentError] If vcpu is out of range (1-8)
     # @raise [CredentialsError] If no credentials found (on .value)
     # @raise [APIError] If API request fails (on .value)
     #
     # @example
     #     UnAsync.boost_session(session_id).value
-    def boost_session(session_id, public_key: nil, secret_key: nil)
+    def boost_session(session_id, public_key: nil, secret_key: nil, vcpu: nil)
+      payload = {}
+      unless vcpu.nil?
+        vcpu_int = vcpu.to_i
+        raise ArgumentError, "vcpu must be between 1 and 8 (got #{vcpu})" unless vcpu_int >= 1 && vcpu_int <= 8
+
+        payload[:vcpu] = vcpu_int
+      end
       Future.new do
         sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{sid}/boost", pk, sk, {})
+        make_request_sync('POST', "/sessions/#{sid}/boost", pk, sk, payload)
       end
     end
 
@@ -2612,6 +2621,7 @@ module UnAsync
         account_index: -1,
         network: 'zerotrust',
         vcpu: 1,
+        vcpu_set: false,
         yes: false,
         artifacts: false,
         output: nil
@@ -2666,7 +2676,7 @@ module UnAsync
     rescue APIError => e
       e.cli_lines.each { |l| $stderr.puts l }
       exit(EXIT_API_ERROR)
-    rescue OptionParser::InvalidOption, OptionParser::MissingArgument => e
+    rescue OptionParser::InvalidOption, OptionParser::MissingArgument, ArgumentError => e
       $stderr.puts "Error: #{e.message}"
       exit(EXIT_INVALID_ARGS)
     rescue Interrupt
@@ -3058,6 +3068,7 @@ module UnAsync
         end
         opts.on('-v', '--vcpu N', Integer, 'vCPU count (1-8)') do |v|
           options[:vcpu] = v
+          options[:vcpu_set] = true
         end
         opts.on('-y', '--yes', 'Skip confirmation prompts') do
           options[:yes] = true
@@ -3352,7 +3363,8 @@ module UnAsync
         unfreeze_session(session_opts[:unfreeze], **creds).value
         puts "Session #{session_opts[:unfreeze]} unfrozen"
       elsif session_opts[:boost]
-        boost_session(session_opts[:boost], **creds).value
+        boost_vcpu = options[:vcpu_set] ? options[:vcpu] : nil
+        boost_session(session_opts[:boost], vcpu: boost_vcpu, **creds).value
         puts "Session #{session_opts[:boost]} boosted"
       elsif session_opts[:unboost]
         unboost_session(session_opts[:unboost], **creds).value

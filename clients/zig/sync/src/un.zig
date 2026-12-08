@@ -1242,6 +1242,31 @@ pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
     return try makeApiRequestWithSudo(allocator, "POST", path, "", public_key, secret_key);
 }
 
+pub fn snapshotClone(allocator: std.mem.Allocator, snapshot_id: []const u8, clone_type: []const u8, name: ?[]const u8, shell: ?[]const u8, ports: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/clone", .{snapshot_id});
+    defer allocator.free(path);
+    var body = std.ArrayList(u8).init(allocator);
+    defer body.deinit();
+    try body.append('{');
+    const ct = if (clone_type.len > 0) clone_type else "session";
+    try appendJsonField(&body, false, "type", ct);
+    if (name) |n| {
+        if (n.len > 0) try appendJsonField(&body, true, "name", n);
+    }
+    if (shell) |s| {
+        if (s.len > 0) try appendJsonField(&body, true, "shell", s);
+    }
+    if (ports) |p| {
+        if (p.len > 0) {
+            try body.appendSlice(",\"ports\":");
+            if (!try writePortsJson(body.writer(), p)) return error.InvalidPorts;
+        }
+    }
+    try body.append('}');
+    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
+}
+
 pub fn snapshotSession(allocator: std.mem.Allocator, session_id: []const u8, name: ?[]const u8, hot: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/snapshot", .{session_id});
@@ -2602,6 +2627,7 @@ pub fn main() !u8 {
         std.debug.print("       {s} session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]\n", .{args[0]});
         std.debug.print("       {s} service [options]\n", .{args[0]});
         std.debug.print("       {s} service env <action> <service_id> [options]\n", .{args[0]});
+        std.debug.print("       {s} snapshot [options]\n", .{args[0]});
         std.debug.print("       {s} image [options]\n", .{args[0]});
         std.debug.print("       {s} key [--buy-credit]   (buy credit)\n", .{args[0]});
         std.debug.print("       {s} key --rotate [--otp CODE]\n", .{args[0]});
@@ -2611,6 +2637,14 @@ pub fn main() !u8 {
         std.debug.print("  service env set <id>      Set vault (-e KEY=VAL or --env-file FILE)\n", .{});
         std.debug.print("  service env export <id>   Export vault contents\n", .{});
         std.debug.print("  service env delete <id>   Delete vault\n", .{});
+        std.debug.print("\nSnapshot commands:\n", .{});
+        std.debug.print("  snapshot --list           List all snapshots\n", .{});
+        std.debug.print("  snapshot --info ID        Get snapshot details\n", .{});
+        std.debug.print("  snapshot --delete ID      Delete a snapshot\n", .{});
+        std.debug.print("  snapshot --lock ID        Lock snapshot to prevent deletion\n", .{});
+        std.debug.print("  snapshot --unlock ID      Unlock snapshot\n", .{});
+        std.debug.print("  snapshot --restore ID     Restore a snapshot\n", .{});
+        std.debug.print("  snapshot --clone ID [--type session|service] [--name NAME] [--shell SHELL] [--ports PORTS]\n", .{});
         std.debug.print("\nImage commands:\n", .{});
         std.debug.print("  image --list              List all images\n", .{});
         std.debug.print("  image --owned             List images you own\n", .{});
@@ -3538,9 +3572,16 @@ pub fn main() !u8 {
             var body = std.ArrayList(u8).init(allocator);
             defer body.deinit();
             try body.append('{');
-            try appendJsonField(&body, false, "name", name orelse "");
+            var has_field = false;
+            if (name) |n| {
+                if (n.len > 0) {
+                    try appendJsonField(&body, false, "name", n);
+                    has_field = true;
+                }
+            }
             if (ports) |p| {
-                try body.appendSlice(",\"ports\":");
+                if (has_field) try body.append(',');
+                try body.appendSlice("\"ports\":");
                 if (!try writePortsJson(body.writer(), p)) {
                     std.debug.print("{s}Error: invalid --ports (comma-separated integers 1-65535): {s}{s}\n", .{ RED, p, RESET });
                     return 1;
@@ -3555,14 +3596,172 @@ pub fn main() !u8 {
             var body = std.ArrayList(u8).init(allocator);
             defer body.deinit();
             try body.append('{');
-            try appendJsonField(&body, false, "name", name orelse "");
-            if (description) |d| try appendJsonField(&body, true, "description", d);
+            var has_field = false;
+            if (name) |n| {
+                if (n.len > 0) {
+                    try appendJsonField(&body, false, "name", n);
+                    has_field = true;
+                }
+            }
+            if (description) |d| try appendJsonField(&body, has_field, "description", d);
             try body.append('}');
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/clone", .{clone_id});
             defer allocator.free(path);
             if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
         } else {
             std.debug.print("{s}Error: No image action specified. Use --list, --info, --delete, --publish, etc.{s}\n", .{ RED, RESET });
+            return 1;
+        }
+        return 0;
+    }
+
+    // Handle snapshot command
+    if (mem.eql(u8, args[1], "snapshot")) {
+        var list = false;
+        var info: ?[]const u8 = null;
+        var delete: ?[]const u8 = null;
+        var lock: ?[]const u8 = null;
+        var unlock: ?[]const u8 = null;
+        var restore: ?[]const u8 = null;
+        var clone: ?[]const u8 = null;
+        var clone_type: ?[]const u8 = null;
+        var name: ?[]const u8 = null;
+        var shell: ?[]const u8 = null;
+        var ports: ?[]const u8 = null;
+        var show_help = false;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (mem.eql(u8, args[i], "--list") or mem.eql(u8, args[i], "-l")) {
+                list = true;
+            } else if (mem.eql(u8, args[i], "--help") or mem.eql(u8, args[i], "-h")) {
+                show_help = true;
+            } else if (mem.eql(u8, args[i], "--info") and i + 1 < args.len) {
+                i += 1;
+                info = args[i];
+            } else if (mem.eql(u8, args[i], "--delete") and i + 1 < args.len) {
+                i += 1;
+                delete = args[i];
+            } else if (mem.eql(u8, args[i], "--lock") and i + 1 < args.len) {
+                i += 1;
+                lock = args[i];
+            } else if (mem.eql(u8, args[i], "--unlock") and i + 1 < args.len) {
+                i += 1;
+                unlock = args[i];
+            } else if (mem.eql(u8, args[i], "--restore") and i + 1 < args.len) {
+                i += 1;
+                restore = args[i];
+            } else if (mem.eql(u8, args[i], "--clone") and i + 1 < args.len) {
+                i += 1;
+                clone = args[i];
+            } else if (mem.eql(u8, args[i], "--type") and i + 1 < args.len) {
+                i += 1;
+                clone_type = args[i];
+            } else if (mem.eql(u8, args[i], "--name") and i + 1 < args.len) {
+                i += 1;
+                name = args[i];
+            } else if (mem.eql(u8, args[i], "--shell") and i + 1 < args.len) {
+                i += 1;
+                shell = args[i];
+            } else if (mem.eql(u8, args[i], "--ports") and i + 1 < args.len) {
+                i += 1;
+                ports = args[i];
+            } else if ((mem.eql(u8, args[i], "-k") or mem.eql(u8, args[i], "--key")) and i + 1 < args.len) {
+                i += 1;
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
+            } else if ((mem.eql(u8, args[i], "-p") or mem.eql(u8, args[i], "--account")) and i + 1 < args.len) {
+                i += 1;
+            }
+        }
+
+        if (show_help) {
+            std.debug.print("Usage: {s} snapshot [options]\n", .{args[0]});
+            std.debug.print("  -l, --list               List all snapshots\n", .{});
+            std.debug.print("  --info ID                Get snapshot details\n", .{});
+            std.debug.print("  --delete ID              Delete a snapshot\n", .{});
+            std.debug.print("  --lock ID                Lock snapshot to prevent deletion\n", .{});
+            std.debug.print("  --unlock ID              Unlock snapshot\n", .{});
+            std.debug.print("  --restore ID             Restore a snapshot\n", .{});
+            std.debug.print("  --clone ID [--type session|service] [--name NAME] [--shell SHELL] [--ports PORTS]\n", .{});
+            return 0;
+        }
+
+        for ([_]?[]const u8{ info, delete, lock, unlock, restore, clone }) |maybe_id| {
+            if (maybe_id) |id| {
+                if (!validPathId(id)) {
+                    std.debug.print("{s}Error: invalid resource ID: {s}{s}\n", .{ RED, id, RESET });
+                    return 1;
+                }
+            }
+        }
+
+        if (list) {
+            if (!try cliCall(allocator, "GET", "/snapshots", "", public_key, secret_key)) return 1;
+        } else if (info) |inf| {
+            if (!cliRequirePathId(inf)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}", .{inf});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
+        } else if (delete) |del_id| {
+            if (!cliRequirePathId(del_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}", .{del_id});
+            defer allocator.free(path);
+            const success_msg = try std.fmt.allocPrint(allocator, "Snapshot deleted: {s}", .{del_id});
+            defer allocator.free(success_msg);
+            if (!try execDestructiveCurl(allocator, "DELETE", path, "", public_key, secret_key, success_msg)) return 1;
+        } else if (lock) |lock_id| {
+            if (!cliRequirePathId(lock_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/lock", .{lock_id});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "POST", path, "", public_key, secret_key)) orelse return 1;
+            allocator.free(resp);
+            std.debug.print("{s}Snapshot locked: {s}{s}\n", .{ GREEN, lock_id, RESET });
+        } else if (unlock) |unlock_id| {
+            if (!cliRequirePathId(unlock_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/unlock", .{unlock_id});
+            defer allocator.free(path);
+            const success_msg = try std.fmt.allocPrint(allocator, "Snapshot unlocked: {s}", .{unlock_id});
+            defer allocator.free(success_msg);
+            if (!try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg)) return 1;
+        } else if (restore) |restore_id| {
+            if (!cliRequirePathId(restore_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/restore", .{restore_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
+        } else if (clone) |clone_id| {
+            if (!cliRequirePathId(clone_id)) return 1;
+            const ct = clone_type orelse "session";
+            if (!mem.eql(u8, ct, "session") and !mem.eql(u8, ct, "service")) {
+                std.debug.print("{s}Error: --type must be 'session' or 'service', got: {s}{s}\n", .{ RED, ct, RESET });
+                return 1;
+            }
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "type", ct);
+            if (name) |n| {
+                if (n.len > 0) try appendJsonField(&body, true, "name", n);
+            }
+            if (shell) |s| {
+                if (s.len > 0) try appendJsonField(&body, true, "shell", s);
+            }
+            if (ports) |p| {
+                if (p.len > 0) {
+                    try body.appendSlice(",\"ports\":");
+                    if (!try writePortsJson(body.writer(), p)) {
+                        std.debug.print("{s}Error: invalid --ports (comma-separated integers 1-65535): {s}{s}\n", .{ RED, p, RESET });
+                        return 1;
+                    }
+                }
+            }
+            try body.append('}');
+            const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/clone", .{clone_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
+        } else {
+            std.debug.print("{s}Error: No snapshot action specified. Use --list, --info, --delete, --lock, --unlock, --restore, or --clone.{s}\n", .{ RED, RESET });
             return 1;
         }
         return 0;

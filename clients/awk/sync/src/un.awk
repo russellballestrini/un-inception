@@ -1037,6 +1037,11 @@ function service_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpoi
         exit 1
     }
 
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
+        print RED "Error: HTTP " http_code RESET > "/dev/stderr"
+        exit 1
+    }
+
     print GREEN "Service unlocked: " id RESET
 }
 

@@ -207,7 +207,15 @@ void CmdSession(Args args)
 
     if (args.SessionBoost != null)
     {
-        ApiRequest($"/sessions/{Unsandbox.ValidatePathSegment(args.SessionBoost)}/boost", HttpMethod.Post, null, publicKey, secretKey);
+        if (args.VcpuSpecified && (args.Vcpu < 1 || args.Vcpu > 8))
+        {
+            Console.Error.WriteLine($"{RED}Error: --vcpu must be between 1 and 8{RESET}");
+            Environment.Exit(1);
+        }
+        var boostPayload = args.Vcpu > 0
+            ? new Dictionary<string, object> { ["vcpu"] = args.Vcpu }
+            : new Dictionary<string, object>();
+        ApiRequest($"/sessions/{Unsandbox.ValidatePathSegment(args.SessionBoost)}/boost", HttpMethod.Post, boostPayload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Session boosted: {args.SessionBoost}{RESET}");
         return;
     }
@@ -789,6 +797,25 @@ void CmdService(Args args)
     if (args.ServiceRedeploy != null)
     {
         var payload = new Dictionary<string, object>();
+        if (args.ServiceBootstrap != null)
+            payload["bootstrap"] = args.ServiceBootstrap;
+        if (args.ServiceBootstrapFile != null)
+        {
+            if (!File.Exists(args.ServiceBootstrapFile))
+            {
+                Console.Error.WriteLine($"{RED}Error: Bootstrap file not found: {args.ServiceBootstrapFile}{RESET}");
+                Environment.Exit(1);
+            }
+            try
+            {
+                payload["bootstrap_content"] = File.ReadAllText(args.ServiceBootstrapFile, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"{RED}Error: cannot read bootstrap file {args.ServiceBootstrapFile}: {ex.Message}{RESET}");
+                Environment.Exit(1);
+            }
+        }
         if (args.Files.Count > 0)
         {
             var inputFiles = new List<Dictionary<string, string>>();
@@ -803,7 +830,7 @@ void CmdService(Args args)
             }
             payload["input_files"] = inputFiles;
         }
-        ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceRedeploy)}/redeploy", HttpMethod.Post, payload.Count > 0 ? payload : null, publicKey, secretKey);
+        ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceRedeploy)}/redeploy", HttpMethod.Post, payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service redeploying: {args.ServiceRedeploy}{RESET}");
         return;
     }
@@ -1508,10 +1535,18 @@ Args ParseArgs(string[] args)
         else if (arg == "-n" || arg == "--network") result.Network = args[++i];
         else if (arg == "--os") result.Os = Unsandbox.NormalizeOs(i + 1 < args.Length ? args[++i] : "");
         else if (arg.StartsWith("--os=")) result.Os = Unsandbox.NormalizeOs(arg[5..]);
-        else if (arg == "-v" || arg == "--vcpu") result.Vcpu = int.Parse(args[++i]);
+        else if (arg == "-v" || arg == "--vcpu")
+        {
+            result.VcpuSpecified = true;
+            if (i + 1 >= args.Length || !int.TryParse(args[++i], out result.Vcpu))
+            {
+                Console.Error.WriteLine($"{RED}Error: --vcpu must be an integer between 1 and 8{RESET}");
+                Environment.Exit(1);
+            }
+        }
         else if (arg == "-e" || arg == "--env") result.Env.Add(args[++i]);
         else if (arg == "--env-file") result.EnvFile = args[++i];
-        else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
+        else if (arg == "-f" || arg == "--file" || arg == "--files") result.Files.Add(args[++i]);
         else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
         else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
         {
@@ -3165,6 +3200,7 @@ class Args
     public string? Command, SourceFile, ApiKey, Network, OutputDir;
     public string? Os;  // --os, normalized: null (omitted), "linux" or "freebsd"
     public int Vcpu;
+    public bool VcpuSpecified;
     public List<string> Env = new(), Files = new();
     public bool Artifacts, SessionList, ServiceList;
     public string? SessionShell, SessionKill;

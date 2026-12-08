@@ -1518,10 +1518,13 @@ contains
         write(*, '(A)') '  --freeze ID     Freeze service'
         write(*, '(A)') '  --unfreeze ID   Unfreeze service'
         write(*, '(A)') '  --destroy ID    Destroy service'
+        write(*, '(A)') '  --lock ID       Lock service'
+        write(*, '(A)') '  --unlock ID     Unlock service'
         write(*, '(A)') '  --redeploy ID   Redeploy service (re-run bootstrap)'
         write(*, '(A)') '  --resize ID     Resize service (with -v N)'
         write(*, '(A)') '  --domains D1,D2 Custom domains (with --name)'
-        write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script (with --name)'
+        write(*, '(A)') '  --bootstrap CMD Bootstrap command (with --name or --redeploy)'
+        write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
         write(*, '(A)') ''
         write(*, '(A)') 'Vault commands:'
@@ -1945,6 +1948,7 @@ contains
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
         character(len=1024) :: boot_file
+        character(len=4096) :: bootstrap
         character(len=256) :: snap_name
         integer :: i, stat, resize_vcpu, boot_unit
         logical :: list_mode, hot_mode
@@ -1953,6 +1957,7 @@ contains
         hot_mode = .false.
         svc_domains = ''
         boot_file = ''
+        bootstrap = ''
         snap_name = ''
         operation = ''
         service_id = ''
@@ -1994,6 +1999,11 @@ contains
             else if (trim(arg) == '--domains') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, svc_domains)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--bootstrap') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, bootstrap)
                     i = i + 1
                 end if
             else if (trim(arg) == '--bootstrap-file') then
@@ -2080,6 +2090,18 @@ contains
                     call get_arg(i+1, service_id)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--lock') then
+                operation = 'lock'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--unlock') then
+                operation = 'unlock'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                end if
             else if (trim(arg) == '--redeploy') then
                 operation = 'redeploy'
                 if (i+1 <= arg_count()) then
@@ -2161,6 +2183,7 @@ contains
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_DOMAINS', trim(svc_domains))
         call set_env('UN_BOOT_FILE', trim(boot_file))
+        call set_env('UN_BOOT', trim(bootstrap))
         call set_env('UN_SNAP_NAME', trim(snap_name))
         if (hot_mode) then
             call set_env('UN_HOT', 'true')
@@ -2270,8 +2293,13 @@ contains
                 'printf "\033[32m%s\033[0m\n" "Service unfreezing: $UN_ID"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'redeploy' .and. len_trim(service_id) > 0) then
-            write(full_cmd, '(20A)') &
-                'BODY="{}"; TS=$(date +%s); ', &
+            write(full_cmd, '(30A)') &
+                'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
+                '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
+                'BODY=$(jq -cn --arg b "$UN_BOOT" --arg bc "$BC" ', &
+                '''{} + (if $b != "" then {bootstrap: $b} else {} end) + ', &
+                '(if $bc != "" then {bootstrap_content: $bc} else {} end)'') || exit 1; ', &
+                'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services/$UN_ID/redeploy:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
                 'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/redeploy" ', &
@@ -2319,6 +2347,44 @@ contains
                 'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
                 'printf "\033[32m%s\033[0m\n" "Service destroyed: $UN_ID"; ', &
                 'else printf "\033[31m%s\033[0m\n" "Error: HTTP $HTTP_CODE" >&2; echo "$BODY" >&2; exit 1; fi'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'lock' .and. len_trim(service_id) > 0) then
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/services/$UN_ID/lock:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/lock" ', &
+                ') || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Service locked: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (trim(operation) == 'unlock' .and. len_trim(service_id) > 0) then
+            write(full_cmd, '(50A)') &
+                'TS=$(date +%s); BODY="{}"; ', &
+                'SIG=$(printf %s "$TS:POST:/services/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'HF=$(mktemp) || exit 1; ' // &
+                    'RESP=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_HDR" | ' // &
+                    'curl -s --connect-timeout 30 --max-time 120 -K - ' // &
+                        '-D "$HF" -w "\n%{http_code}" -X POST "$UN_API/services/$UN_ID/unlock" ', &
+                '-H "Content-Type: application/json" -d {}); ', &
+                'HTTP_CODE=$(echo "$RESP" | tail -n1); ', &
+                'RESPBODY=$(echo "$RESP" | sed ''$d''); ', &
+                'printf %s "$RESPBODY" | sh -c "$UNSB_PAYERR" _ "$HTTP_CODE" "$HF"; PE=$?; ', &
+                'rm -f "$HF"; [ "$PE" -eq 0 ] || exit 1; ', &
+                'if [ "$HTTP_CODE" = "428" ]; then ', &
+                'CHALLENGE_ID=$(echo "$RESPBODY" | jq -r ".challenge_id // empty"); ', &
+                'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
+                'if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; ' // &
+                    're-run interactively" >&2; exit 1; fi; ' // &
+                    'echo -n "Enter OTP: " >&2; read OTP; ', &
+                'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
+                'TS2=$(date +%s); ', &
+                'SIG2=$(printf %s "$TS2:POST:/services/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" UNSB_OTP="$OTP" UNSB_CH="$CHALLENGE_ID" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/unlock" ', &
+                '-H "Content-Type: application/json" -d {}) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Service unlocked: $UN_ID"; ', &
+                'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ', &
+                'printf "\033[32m%s\033[0m\n" "Service unlocked: $UN_ID"; ', &
+                'else printf "\033[31m%s\033[0m\n" "Error: HTTP $HTTP_CODE" >&2; echo "$RESPBODY" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'resize' .and. len_trim(service_id) > 0) then
             if (resize_vcpu < 1 .or. resize_vcpu > 8) then
@@ -2440,10 +2506,11 @@ contains
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
                 'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
-                '--arg bc "$BC" --arg t "$UN_STYPE" --arg v "$UN_VCPU" ''{name: $n} + ', &
+                '--arg b "$UN_BOOT" --arg bc "$BC" --arg t "$UN_STYPE" --arg v "$UN_VCPU" ''{name: $n} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
                 '(if $t != "" then {service_type: $t} else {} end) + ', &
                 '(if $v != "" then {vcpu: ($v | tonumber)} else {} end) + ', &
+                '(if $b != "" then {bootstrap: $b} else {} end) + ', &
                 '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | ', &
                 'map(ltrimstr(" ") | rtrimstr(" ")) | map(select(. != "")))} else {} end)'') ', &
@@ -2481,8 +2548,8 @@ contains
             call run_cli(full_cmd)
         else
             write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, ' // &
-                '--redeploy, --resize, --execute, --snapshot, --set-unfreeze-on-demand, ' // &
-                '--dump-bootstrap, --name, or env'
+                '--lock, --unlock, --redeploy, --resize, --execute, --snapshot, ' // &
+                '--set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
             stop 1
         end if
     end subroutine handle_service

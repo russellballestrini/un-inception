@@ -1401,6 +1401,22 @@ NSString* UNDetectLanguage(NSString* filename) {
 - (NSDictionary*)redeployService:(NSString*)serviceId bootstrap:(NSString*)bootstrap;
 
 /**
+ * Lock a service to prevent deletion (POST /services/:id/lock).
+ *
+ * @param serviceId Service ID to lock
+ * @return Response dictionary
+ */
+- (NSDictionary*)serviceLock:(NSString*)serviceId;
+
+/**
+ * Unlock a service (POST /services/:id/unlock).
+ *
+ * @param serviceId Service ID to unlock
+ * @return Response dictionary
+ */
+- (NSDictionary*)serviceUnlock:(NSString*)serviceId;
+
+/**
  * Execute a shell command inside a running service (POST /services/:id/execute).
  * Polls GET /jobs/:id if the server returns HTTP 202 / job_id.
  *
@@ -1795,6 +1811,20 @@ NSString* UNDetectLanguage(NSString* filename) {
     NSMutableDictionary* payload = [NSMutableDictionary dictionary];
     if (bootstrap) [payload setObject:bootstrap forKey:@"bootstrap"];
     return [self apiRequest:endpoint method:@"POST" data:payload];
+}
+
+- (NSDictionary*)serviceLock:(NSString*)serviceId {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/lock", serviceId];
+    return [self apiRequest:endpoint method:@"POST" data:[NSDictionary dictionary]];
+}
+
+- (NSDictionary*)serviceUnlock:(NSString*)serviceId {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/unlock", serviceId];
+    return [self apiRequest:endpoint method:@"POST" data:[NSDictionary dictionary]];
 }
 
 - (NSDictionary*)serviceExecute:(NSString*)serviceId command:(NSString*)command {
@@ -2604,6 +2634,8 @@ void cmdService(NSArray* args) {
     NSString* sleepId = nil;
     NSString* wakeId = nil;
     NSString* destroyId = nil;
+    NSString* lockId = nil;
+    NSString* unlockId = nil;
     NSString* resizeId = nil;
     NSString* redeployId = nil;
     NSString* executeId = nil;
@@ -2681,6 +2713,10 @@ void cmdService(NSArray* args) {
                 wakeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--destroy"] && i + 1 < [args count]) {
                 destroyId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--lock"] && i + 1 < [args count]) {
+                lockId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--unlock"] && i + 1 < [args count]) {
+                unlockId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--resize"] && i + 1 < [args count]) {
                 resizeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--redeploy"] && i + 1 < [args count]) {
@@ -2818,6 +2854,37 @@ void cmdService(NSArray* args) {
             }
         } else if (statusCode >= 200 && statusCode < 300) {
             printf("%sService destroyed: %s%s\n", [GREEN UTF8String], [destroyId UTF8String], [RESET UTF8String]);
+        } else {
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
+            exit(1);
+        }
+        return;
+    }
+
+    if (lockId) {
+        UNRequirePathId(lockId);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/lock", lockId];
+        apiRequestCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey);
+        printf("%sService locked: %s%s\n", [GREEN UTF8String], [lockId UTF8String], [RESET UTF8String]);
+        return;
+    }
+
+    if (unlockId) {
+        UNRequirePathId(unlockId);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/unlock", unlockId];
+        NSInteger statusCode = 0;
+        NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey, &statusCode);
+
+        if (statusCode == 428) {
+            if (handleSudoChallenge(response, @"POST", endpoint, @"{}", publicKey, secretKey)) {
+                printf("%sService unlocked: %s%s\n", [GREEN UTF8String], [unlockId UTF8String], [RESET UTF8String]);
+            } else {
+                exit(1);
+            }
+        } else if (statusCode >= 200 && statusCode < 300) {
+            printf("%sService unlocked: %s%s\n", [GREEN UTF8String], [unlockId UTF8String], [RESET UTF8String]);
         } else {
             if (!UNPrintErrorHint(statusCode, response, nil)) {
                 fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
@@ -4416,6 +4483,8 @@ void showHelp(void) {
     printf("  --freeze ID     Freeze service\n");
     printf("  --unfreeze ID   Unfreeze service\n");
     printf("  --destroy ID    Destroy service\n");
+    printf("  --lock ID       Lock service to prevent deletion\n");
+    printf("  --unlock ID     Unlock service\n");
     printf("  --name NAME     Create service with name\n");
     printf("  --ports PORTS   Comma-separated ports\n");
     printf("  --bootstrap CMD Bootstrap command\n\n");

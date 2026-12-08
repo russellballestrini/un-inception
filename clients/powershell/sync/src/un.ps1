@@ -539,6 +539,18 @@ function Invoke-ServiceRedeploy {
     return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/redeploy" -Method "POST" -Body $body
 }
 
+function Invoke-ServiceLock {
+    param($ServiceId)
+
+    return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/lock" -Method "POST" -Body "{}"
+}
+
+function Invoke-ServiceUnlock {
+    param($ServiceId)
+
+    return Invoke-ApiWithSudo -Endpoint "/services/$(Assert-PathId $ServiceId)/unlock" -Method "POST" -Body "{}"
+}
+
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
@@ -1941,6 +1953,30 @@ function Invoke-Service {
         return
     }
 
+    if ($CmdArgs -contains "--lock") {
+        $idx = [array]::IndexOf($CmdArgs, "--lock")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --lock requires a service ID"
+            exit 1
+        }
+        $serviceId = $CmdArgs[$idx + 1]
+        Invoke-ServiceLock -ServiceId $serviceId | Out-Null
+        Write-Host "`e[32mService locked: $serviceId`e[0m"
+        return
+    }
+
+    if ($CmdArgs -contains "--unlock") {
+        $idx = [array]::IndexOf($CmdArgs, "--unlock")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --unlock requires a service ID"
+            exit 1
+        }
+        $serviceId = $CmdArgs[$idx + 1]
+        Invoke-ServiceUnlock -ServiceId $serviceId | Out-Null
+        Write-Host "`e[32mService unlocked: $serviceId`e[0m"
+        return
+    }
+
     if ($CmdArgs -contains "--redeploy") {
         $idx = [array]::IndexOf($CmdArgs, "--redeploy")
         if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
@@ -2676,6 +2712,8 @@ Service options:
   --freeze ID          Freeze service
   --unfreeze ID        Unfreeze service
   --destroy ID         Destroy service
+  --lock ID            Lock service to prevent deletion
+  --unlock ID          Unlock service
   --redeploy ID        Redeploy service (re-run bootstrap; optional --bootstrap CMD)
   --resize ID          Resize service (requires --vcpu or -v)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand

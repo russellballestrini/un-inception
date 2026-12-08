@@ -1663,11 +1663,31 @@ public class UnsandboxAsync {
         String secretKey,
         String name
     ) {
+        return serviceSnapshot(serviceId, publicKey, secretKey, name, false);
+    }
+
+    /**
+     * Create a snapshot of a service.
+     *
+     * @param serviceId Service ID to snapshot
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @param name Optional snapshot name
+     * @param hot If true, take a live (hot) snapshot without stopping the service
+     * @return CompletableFuture containing Snapshot ID
+     */
+    public static CompletableFuture<String> serviceSnapshot(
+        String serviceId,
+        String publicKey,
+        String secretKey,
+        String name,
+        boolean hot
+    ) {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("hot", false);
+        data.put("hot", hot);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
@@ -1898,10 +1918,28 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        return boostSession(sessionId, 2, publicKey, secretKey);
+    }
+
+    /**
+     * Boost a session's resources (increase vCPU and memory).
+     *
+     * @param sessionId Session ID to boost
+     * @param vcpu Target vCPU count (1-8)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture containing response map with boost confirmation
+     */
+    public static CompletableFuture<Map<String, Object>> boostSession(
+        String sessionId,
+        int vcpu,
+        String publicKey,
+        String secretKey
+    ) {
         String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("vcpu", 2);
+        data.put("vcpu", vcpu);
         return makeRequest("POST", "/sessions/" + sid + "/boost", creds[0], creds[1], data);
     }
 
@@ -2463,9 +2501,59 @@ public class UnsandboxAsync {
         String publicKey,
         String secretKey
     ) {
+        return redeployService(serviceId, null, null, null, publicKey, secretKey);
+    }
+
+    /**
+     * Redeploy a service (re-run bootstrap script) with optional input files.
+     *
+     * @param serviceId Service ID to redeploy
+     * @param inputFiles Optional list of maps with "filename" and "content" (base64-encoded)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture containing response map with redeploy confirmation
+     */
+    public static CompletableFuture<Map<String, Object>> redeployService(
+        String serviceId,
+        List<Map<String, String>> inputFiles,
+        String publicKey,
+        String secretKey
+    ) {
+        return redeployService(serviceId, null, null, inputFiles, publicKey, secretKey);
+    }
+
+    /**
+     * Redeploy a service (re-run bootstrap script) with optional bootstrap and input files.
+     *
+     * @param serviceId Service ID to redeploy
+     * @param bootstrap Optional bootstrap command or inline script
+     * @param bootstrapContent Optional bootstrap file content (UTF-8)
+     * @param inputFiles Optional list of maps with "filename" and "content" (base64-encoded)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return CompletableFuture containing response map with redeploy confirmation
+     */
+    public static CompletableFuture<Map<String, Object>> redeployService(
+        String serviceId,
+        String bootstrap,
+        String bootstrapContent,
+        List<Map<String, String>> inputFiles,
+        String publicKey,
+        String secretKey
+    ) {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/services/" + sid + "/redeploy", creds[0], creds[1], new LinkedHashMap<>());
+        Map<String, Object> data = new LinkedHashMap<>();
+        if (bootstrap != null && !bootstrap.isEmpty()) {
+            data.put("bootstrap", bootstrap);
+        }
+        if (bootstrapContent != null && !bootstrapContent.isEmpty()) {
+            data.put("bootstrap_content", bootstrapContent);
+        }
+        if (inputFiles != null && !inputFiles.isEmpty()) {
+            data.put("input_files", inputFiles);
+        }
+        return makeRequest("POST", "/services/" + sid + "/redeploy", creds[0], creds[1], data);
     }
 
     /**
@@ -3809,8 +3897,17 @@ public class UnsandboxAsync {
                 showHelp = true;
                 i++;
             } else if (!positionalArgs.isEmpty() && SUBCOMMANDS.contains(positionalArgs.get(0))) {
-                // After a subcommand, its options belong to its handler (CLI_SPEC.md)
-                positionalArgs.add(arg);
+                // After a subcommand, its options belong to its handler (CLI_SPEC.md);
+                // service also takes -f/--file, which feeds input_files.
+                if (positionalArgs.get(0).equals("service") && (arg.equals("-f") || arg.equals("--file"))) {
+                    if (i + 1 >= args.length) {
+                        System.err.println("Error: -f/--file requires an argument");
+                        System.exit(2);
+                    }
+                    files.add(args[++i]);
+                } else {
+                    positionalArgs.add(arg);
+                }
                 i++;
             } else if (arg.equals("-s") || arg.equals("--shell")) {
                 if (i + 1 >= args.length) {
@@ -3928,7 +4025,7 @@ public class UnsandboxAsync {
                     handleSession(positionalArgs, publicKey, secretKey, networkMode, vcpu, language, targetOs);
                     break;
                 case "service":
-                    handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, targetOs);
+                    handleService(positionalArgs, publicKey, secretKey, networkMode, vcpu, envVars, files, targetOs);
                     break;
                 case "snapshot":
                     handleSnapshot(positionalArgs, publicKey, secretKey);
@@ -4328,6 +4425,7 @@ public class UnsandboxAsync {
         String unfreezeId = null;
         String boostId = null;
         String unboostId = null;
+        String vcpuArg = null;
         String snapshotId = null;
         String snapshotName = null;
         boolean hot = false;
@@ -4382,6 +4480,13 @@ public class UnsandboxAsync {
                 }
                 unboostId = args.get(++i);
                 i++;
+            } else if (arg.equals("-v") || arg.equals("--vcpu")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -v/--vcpu requires an argument");
+                    System.exit(2);
+                }
+                vcpuArg = args.get(++i);
+                i++;
             } else if (arg.equals("--snapshot")) {
                 if (i + 1 >= args.size()) {
                     System.err.println("Error: --snapshot requires an ID");
@@ -4434,7 +4539,19 @@ public class UnsandboxAsync {
             unfreezeSession(unfreezeId, publicKey, secretKey).get();
             System.out.println("Session unfrozen: " + unfreezeId);
         } else if (boostId != null) {
-            boostSession(boostId, publicKey, secretKey).get();
+            int boostVcpu = (vcpu != 1) ? vcpu : 2;
+            if (vcpuArg != null) {
+                try {
+                    boostVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    boostVcpu = 0;
+                }
+            }
+            if (boostVcpu < 1 || boostVcpu > 8) {
+                System.err.println("Error: --vcpu must be between 1 and 8");
+                System.exit(1);
+            }
+            boostSession(boostId, boostVcpu, publicKey, secretKey).get();
             System.out.println("Session boosted: " + boostId);
         } else if (unboostId != null) {
             unboostSession(unboostId, publicKey, secretKey).get();
@@ -4446,8 +4563,21 @@ public class UnsandboxAsync {
             // Create new session
             Map<String, Object> opts = new LinkedHashMap<>();
             opts.put("network_mode", networkMode);
-            if (vcpu > 1) {
-                opts.put("vcpu", vcpu);
+            int createVcpu = vcpu;
+            if (vcpuArg != null) {
+                try {
+                    createVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+                if (createVcpu < 1 || createVcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+            }
+            if (createVcpu > 1) {
+                opts.put("vcpu", createVcpu);
             }
             if (useTmux) {
                 opts.put("multiplexer", "tmux");
@@ -4471,6 +4601,7 @@ public class UnsandboxAsync {
         String networkMode,
         int vcpu,
         List<String> envVars,
+        List<String> files,
         String targetOs
     ) throws Exception {
         // Check for "env" subcommand
@@ -4499,6 +4630,8 @@ public class UnsandboxAsync {
         String resizeId = null;
         String vcpuArg = null;
         String snapshotId = null;
+        String snapshotName = null;
+        boolean hot = false;
         String domains = null;
         String setDomainsId = null;
         String addDomainId = null;
@@ -4630,6 +4763,16 @@ public class UnsandboxAsync {
                 }
                 snapshotId = args.get(++i);
                 i++;
+            } else if (arg.equals("--snapshot-name")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --snapshot-name requires a name");
+                    System.exit(2);
+                }
+                snapshotName = args.get(++i);
+                i++;
+            } else if (arg.equals("--hot")) {
+                hot = true;
+                i++;
             } else if (arg.equals("--domains")) {
                 if (i + 1 >= args.size()) {
                     System.err.println("Error: --domains requires a value");
@@ -4740,10 +4883,20 @@ public class UnsandboxAsync {
             resizeService(resizeId, resizeVcpu, publicKey, secretKey).join();
             System.out.println("Service resized: " + resizeId + " (" + resizeVcpu + " vCPU)");
         } else if (redeployId != null) {
-            redeployService(redeployId, publicKey, secretKey).get();
+            List<Map<String, String>> inputFiles = buildInputFiles(files);
+            String bootstrapContent = null;
+            if (bootstrapFile != null) {
+                try {
+                    bootstrapContent = new String(Files.readAllBytes(Paths.get(bootstrapFile)), StandardCharsets.UTF_8);
+                } catch (IOException | java.nio.file.InvalidPathException e) {
+                    System.err.println("Error: cannot read bootstrap file " + bootstrapFile + ": " + e.getMessage());
+                    System.exit(1);
+                }
+            }
+            redeployService(redeployId, bootstrap, bootstrapContent, inputFiles, publicKey, secretKey).get();
             System.out.println("Service redeployed: " + redeployId);
         } else if (snapshotId != null) {
-            String snapId = serviceSnapshot(snapshotId, publicKey, secretKey, null).get();
+            String snapId = serviceSnapshot(snapshotId, publicKey, secretKey, snapshotName, hot).get();
             System.out.println("Snapshot created: " + snapId);
         } else if (name != null) {
             // Create new service

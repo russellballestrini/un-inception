@@ -1372,6 +1372,18 @@ class Un
             {
                 payload["bootstrap"] = args.ServiceBootstrap;
             }
+            if (args.ServiceBootstrapFile != null)
+            {
+                try
+                {
+                    payload["bootstrap_content"] = File.ReadAllText(args.ServiceBootstrapFile, Encoding.UTF8);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"{RED}Error: cannot read bootstrap file {args.ServiceBootstrapFile}: {ex.Message}{RESET}");
+                    Environment.Exit(1);
+                }
+            }
             if (args.Files.Count > 0)
             {
                 var inputFiles = new List<Dictionary<string, string>>();

@@ -1652,6 +1652,7 @@ async def boost_session(
     session_id: str,
     public_key: Optional[str] = None,
     secret_key: Optional[str] = None,
+    vcpu: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Boost a session (increase resources).
@@ -1660,17 +1661,23 @@ async def boost_session(
         session_id: Session ID to boost
         public_key: Optional API key
         secret_key: Optional API secret
+        vcpu: Optional target vCPU count (1-8)
 
     Returns:
         Response dict with boost confirmation
 
     Raises:
         aiohttp.ClientError: Network errors
-        ValueError: Invalid response format
+        ValueError: Invalid vcpu or response format
         CredentialsError: Missing credentials
     """
+    payload: Dict[str, Any] = {}
+    if vcpu is not None:
+        if isinstance(vcpu, bool) or not isinstance(vcpu, int) or vcpu < 1 or vcpu > 8:
+            raise ValueError("vcpu must be between 1 and 8")
+        payload["vcpu"] = vcpu
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/boost", public_key, secret_key, {})
+    return await _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/boost", public_key, secret_key, payload)
 
 
 async def unboost_session(
@@ -3829,7 +3836,7 @@ Examples:
                         help="API secret key")
     parser.add_argument("-n", "--network", choices=["zerotrust", "semitrusted"],
                         default="zerotrust", help="Network mode (default: zerotrust)")
-    parser.add_argument("-v", "--vcpu", type=int, default=1, choices=range(1, 9),
+    parser.add_argument("-v", "--vcpu", type=int, default=None, choices=range(1, 9),
                         metavar="N", help="vCPU count (1-8, default: 1)")
     parser.add_argument("-y", "--yes", action="store_true",
                         help="Skip confirmation prompts")
@@ -3881,6 +3888,9 @@ Examples:
     session_parser.add_argument("--os", type=str.lower, choices=OS_CHOICES, metavar="OS",
                                 default=argparse.SUPPRESS,
                                 help="Target OS: linux (default) or freebsd")
+    session_parser.add_argument("-v", "--vcpu", type=int, choices=range(1, 9),
+                                default=argparse.SUPPRESS, metavar="N",
+                                help="vCPU count (1-8)")
 
     # Service subcommand
     service_parser = subparsers.add_parser("service", help="Manage persistent services")
@@ -4389,7 +4399,7 @@ async def _handle_session_command(args, public_key: str, secret_key: str):
         result = await unfreeze_session(args.unfreeze, public_key, secret_key)
         print(f"Session {args.unfreeze} unfrozen")
     elif args.boost:
-        result = await boost_session(args.boost, public_key, secret_key)
+        result = await boost_session(args.boost, public_key, secret_key, vcpu=getattr(args, "vcpu", None))
         print(f"Session {args.boost} boosted")
     elif args.unboost:
         result = await unboost_session(args.unboost, public_key, secret_key)

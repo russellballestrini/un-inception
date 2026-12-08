@@ -727,6 +727,54 @@ service_destroy(ServiceId) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service lock
+service_lock(ServiceId) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'BODY="{}"; ',
+        'MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/lock:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'curl -s -X POST "$UN_API/services/$UN_ID/lock" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && ',
+        'echo -e "\\x1b[32mService locked: $UN_ID\\x1b[0m"'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Service unlock
+service_unlock(ServiceId) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'BODY="{}"; ',
+        'MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/unlock:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/services/$UN_ID/unlock" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY"); ',
+        'HTTP_CODE=$(echo "$RESP" | tail -n1); ',
+        'RESP_BODY=$(echo "$RESP" | sed \'$d\'); ',
+        'if [ "$HTTP_CODE" = "428" ]; then ',
+        'CHALLENGE_ID=$(echo "$RESP_BODY" | jq -r \'.challenge_id // empty\'); ',
+        'echo -e "\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m" >&2; ',
+        'if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; re-run interactively" >&2; exit 1; fi; ',
+        'echo -n "Enter OTP: " >&2; read OTP; ',
+        'if [ -z "$OTP" ]; then echo -e "\\x1b[31mError: Operation cancelled\\x1b[0m" >&2; exit 1; fi; ',
+        'TS2=$(date +%s); ',
+        'MSG2="$TS2:POST:/services/$UN_ID/unlock:$BODY"; ',
+        'SIG2=$(hmac "$UN_SK" "$MSG2"); ',
+        'RESP2=$(UNSB_TS="$TS2" UNSB_SIG="$SIG2" curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/services/$UN_ID/unlock" ',
+        '-H "Content-Type: application/json" --un-auth --un-sudo "$OTP" "$CHALLENGE_ID" --un-body "$BODY"); ',
+        'HTTP2=$(echo "$RESP2" | tail -n1); ',
+        'if [ "$HTTP2" = "200" ] || [ "$HTTP2" = "204" ]; then echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m"; ',
+        'else echo "$RESP2" | sed \'$d\' | jq . 2>/dev/null || echo "$RESP2" | sed \'$d\'; exit 1; fi; ',
+        'elif [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then ',
+        'echo -e "\\x1b[32mService unlocked: $UN_ID\\x1b[0m"; ',
+        'else echo "$RESP_BODY" | jq . 2>/dev/null || echo "$RESP_BODY"; exit 1; fi'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service resize
 service_resize(ServiceId, Vcpu) :-
     get_secret_key(SecretKey),
@@ -1374,7 +1422,7 @@ parse_service_args([], Name, Ports, Bootstrap, BootstrapFile, ServiceType, Input
 parse_service_args([], _, _, _, _, _, InputFiles, _, _, Action, InputFiles) :-
     (   Action = list
     ->  service_list
-    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --execute, --resize, --name, or env\n'),
+    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --name, or env\n'),
         halt(1)
     ).
 parse_service_args(['--list'|_], _, _, _, _, _, _, _, _, _, _) :- !, service_list.
@@ -1384,6 +1432,8 @@ parse_service_args(['--logs', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, 
 parse_service_args(['--freeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_sleep(ServiceId).
 parse_service_args(['--unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_wake(ServiceId).
 parse_service_args(['--destroy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_destroy(ServiceId)).
+parse_service_args(['--lock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_lock(ServiceId)).
+parse_service_args(['--unlock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_unlock(ServiceId)).
 parse_service_args(['--redeploy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_redeploy(ServiceId).
 parse_service_args(['--resize', ServiceId, '--vcpu', VcpuAtom|_], _, _, _, _, _, _, _, _, _, _) :-
     atom_number(VcpuAtom, Vcpu),

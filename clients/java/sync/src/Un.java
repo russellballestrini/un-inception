@@ -1647,11 +1647,34 @@ public class Un {
         String secretKey,
         String name
     ) throws IOException {
+        return serviceSnapshot(serviceId, publicKey, secretKey, name, false);
+    }
+
+    /**
+     * Create a snapshot of a service.
+     *
+     * @param serviceId Service ID to snapshot
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @param name Optional snapshot name
+     * @param hot If true, take a live (hot) snapshot without stopping the service
+     * @return Snapshot ID
+     * @throws IOException on network errors
+     * @throws CredentialsException if credentials cannot be found
+     * @throws ApiException if API returns an error
+     */
+    public static String serviceSnapshot(
+        String serviceId,
+        String publicKey,
+        String secretKey,
+        String name,
+        boolean hot
+    ) throws IOException {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("hot", false);
+        data.put("hot", hot);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
@@ -1906,10 +1929,31 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return boostSession(sessionId, 2, publicKey, secretKey);
+    }
+
+    /**
+     * Boost a session's resources (increase vCPU and memory).
+     *
+     * @param sessionId Session ID to boost
+     * @param vcpu Target vCPU count (1-8)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return Response map with boost confirmation
+     * @throws IOException on network errors
+     * @throws CredentialsException if credentials cannot be found
+     * @throws ApiException if API returns an error
+     */
+    public static Map<String, Object> boostSession(
+        String sessionId,
+        int vcpu,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("vcpu", 2);
+        data.put("vcpu", vcpu);
         return makeRequest("POST", "/sessions/" + sid + "/boost", creds[0], creds[1], data);
     }
 
@@ -2583,7 +2627,7 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
-        return redeployService(serviceId, null, publicKey, secretKey);
+        return redeployService(serviceId, null, null, null, publicKey, secretKey);
     }
 
     /**
@@ -2604,9 +2648,40 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return redeployService(serviceId, null, null, inputFiles, publicKey, secretKey);
+    }
+
+    /**
+     * Redeploy a service (re-run bootstrap script) with optional bootstrap and input files.
+     *
+     * @param serviceId Service ID to redeploy
+     * @param bootstrap Optional bootstrap command or inline script
+     * @param bootstrapContent Optional bootstrap file content (UTF-8)
+     * @param inputFiles Optional list of maps with "filename" and "content" (base64-encoded)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return Response map with redeploy confirmation
+     * @throws IOException on network errors
+     * @throws CredentialsException if credentials cannot be found
+     * @throws ApiException if API returns an error
+     */
+    public static Map<String, Object> redeployService(
+        String serviceId,
+        String bootstrap,
+        String bootstrapContent,
+        List<Map<String, String>> inputFiles,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
+        if (bootstrap != null && !bootstrap.isEmpty()) {
+            data.put("bootstrap", bootstrap);
+        }
+        if (bootstrapContent != null && !bootstrapContent.isEmpty()) {
+            data.put("bootstrap_content", bootstrapContent);
+        }
         if (inputFiles != null && !inputFiles.isEmpty()) {
             data.put("input_files", inputFiles);
         }
@@ -4657,6 +4732,7 @@ public class Un {
         String unfreezeId = null;
         String boostId = null;
         String unboostId = null;
+        String vcpuArg = null;
         String snapshotId = null;
         String snapshotName = null;
         boolean hot = false;
@@ -4711,6 +4787,13 @@ public class Un {
                 }
                 unboostId = args.get(++i);
                 i++;
+            } else if (arg.equals("-v") || arg.equals("--vcpu")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -v/--vcpu requires an argument");
+                    System.exit(2);
+                }
+                vcpuArg = args.get(++i);
+                i++;
             } else if (arg.equals("--snapshot")) {
                 if (i + 1 >= args.size()) {
                     System.err.println("Error: --snapshot requires an ID");
@@ -4763,7 +4846,19 @@ public class Un {
             unfreezeSession(unfreezeId, publicKey, secretKey);
             System.out.println("Session unfrozen: " + unfreezeId);
         } else if (boostId != null) {
-            boostSession(boostId, publicKey, secretKey);
+            int boostVcpu = (vcpu != 1) ? vcpu : 2;
+            if (vcpuArg != null) {
+                try {
+                    boostVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    boostVcpu = 0;
+                }
+            }
+            if (boostVcpu < 1 || boostVcpu > 8) {
+                System.err.println("Error: --vcpu must be between 1 and 8");
+                System.exit(1);
+            }
+            boostSession(boostId, boostVcpu, publicKey, secretKey);
             System.out.println("Session boosted: " + boostId);
         } else if (unboostId != null) {
             unboostSession(unboostId, publicKey, secretKey);
@@ -4775,8 +4870,21 @@ public class Un {
             // Create new session
             Map<String, Object> opts = new LinkedHashMap<>();
             opts.put("network_mode", networkMode);
-            if (vcpu > 1) {
-                opts.put("vcpu", vcpu);
+            int createVcpu = vcpu;
+            if (vcpuArg != null) {
+                try {
+                    createVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+                if (createVcpu < 1 || createVcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+            }
+            if (createVcpu > 1) {
+                opts.put("vcpu", createVcpu);
             }
             if (useTmux) {
                 opts.put("multiplexer", "tmux");
@@ -4829,6 +4937,8 @@ public class Un {
         String resizeId = null;
         String vcpuArg = null;
         String snapshotId = null;
+        String snapshotName = null;
+        boolean hot = false;
         String domains = null;
         String addDomainId = null;
         String removeDomainId = null;
@@ -4959,6 +5069,16 @@ public class Un {
                     System.exit(2);
                 }
                 snapshotId = args.get(++i);
+                i++;
+            } else if (arg.equals("--snapshot-name")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --snapshot-name requires a name");
+                    System.exit(2);
+                }
+                snapshotName = args.get(++i);
+                i++;
+            } else if (arg.equals("--hot")) {
+                hot = true;
                 i++;
             } else if (arg.equals("--domains")) {
                 if (i + 1 >= args.size()) {
@@ -5094,10 +5214,19 @@ public class Un {
         } else if (redeployId != null) {
             // Build input_files from -f args
             List<Map<String, String>> inputFiles = buildInputFiles(files);
-            redeployService(redeployId, inputFiles, publicKey, secretKey);
+            String bootstrapContent = null;
+            if (bootstrapFile != null) {
+                try {
+                    bootstrapContent = new String(Files.readAllBytes(Paths.get(bootstrapFile)), StandardCharsets.UTF_8);
+                } catch (IOException | java.nio.file.InvalidPathException e) {
+                    System.err.println("Error: cannot read bootstrap file " + bootstrapFile + ": " + e.getMessage());
+                    System.exit(1);
+                }
+            }
+            redeployService(redeployId, bootstrap, bootstrapContent, inputFiles, publicKey, secretKey);
             System.out.println("Service redeployed: " + redeployId);
         } else if (snapshotId != null) {
-            String snapId = serviceSnapshot(snapshotId, publicKey, secretKey, null);
+            String snapId = serviceSnapshot(snapshotId, publicKey, secretKey, snapshotName, hot);
             System.out.println("Snapshot created: " + snapId);
         } else if (name != null) {
             // Build input_files from -f args

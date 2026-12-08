@@ -854,6 +854,72 @@ variable pa-i
     script-run
 ;
 
+\ Service lock
+: service-lock ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/lock:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" curl -s -X POST \"$UN_API/services/$SERVICE_ID/lock\" --un-auth >/dev/null && printf '\\033[32mService locked: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Service unlock
+: service-unlock ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/unlock:{}\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/services/$SERVICE_ID/unlock\" --un-auth -H 'Content-Type: application/json' -d '{}')" r@ write-line throw
+    s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
+    s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
+    s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
+    s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
+    s\"   read OTP" r@ write-line throw
+    s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw
+    s\"   TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\"   MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/unlock:{}\"" r@ write-line throw
+    s\"   SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\"   RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/services/$SERVICE_ID/unlock\" --un-auth -H 'Content-Type: application/json' --un-sudo \"$OTP\" \"$CHALLENGE_ID\" -d '{}')" r@ write-line throw
+    s\"   HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ \"$HTTP_CODE\" = \"200\" ]; then" r@ write-line throw
+    s\"   printf '\\033[32mService unlocked: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    2drop
+    s\" else" r@ write-line throw
+    s\"   echo -e \"\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m\" >&2" r@ write-line throw
+    s\"   echo \"$BODY\" >&2" r@ write-line throw
+    s\"   exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
+    r> close-file throw
+    script-run
+;
+
 \ Service resize
 : service-resize ( service-id-addr service-id-len vcpu-addr vcpu-len -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1585,7 +1651,7 @@ variable rot-len
 \ Handle service subcommand
 : handle-service ( -- )
     argc @ 3 < if
-        s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, or --destroy" type cr
+        s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, or --unlock" type cr
         1 (bye)
     then
 
@@ -1656,6 +1722,26 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-destroy
+        last-rc @ (bye)
+    then
+
+    2dup s\" --lock" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --lock requires service ID" type cr
+            1 (bye)
+        then
+        3 sarg service-lock
+        last-rc @ (bye)
+    then
+
+    2dup s\" --unlock" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --unlock requires service ID" type cr
+            1 (bye)
+        then
+        3 sarg service-unlock
         last-rc @ (bye)
     then
 
@@ -1818,7 +1904,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --lock, --unlock, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 

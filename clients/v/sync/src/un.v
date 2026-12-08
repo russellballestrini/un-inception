@@ -1538,11 +1538,11 @@ fn cmd_session(list bool, kill string, boost string, unboost string, shell strin
 	println(exec_curl_body(cmd, json))
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, lock_id string, unlock_id string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([info, logs, tail, sleep, wake, destroy, resize, redeploy, execute, dump_bootstrap,
-		set_unfreeze_on_demand_id])
+	require_path_ids([info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute,
+		dump_bootstrap, set_unfreeze_on_demand_id])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/services', '', secret_key)
@@ -1595,6 +1595,26 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			println('${green}Service destroyed: ${destroy}${reset}')
 		} else if status != 428 {
 			eprintln('${red}Error: Failed to destroy service${reset}')
+			exit(1)
+		}
+		return
+	}
+
+	if lock_id != '' {
+		sig_prefix := signed_shell_prefix('POST', '/services/${lock_id}/lock', '', secret_key)
+		cmd := sig_prefix + curl_base('POST', '/services/' + lock_id + '/lock', pub_key)
+		exec_curl(cmd)
+		println('${green}Service locked: ${lock_id}${reset}')
+		return
+	}
+
+	if unlock_id != '' {
+		endpoint := '/services/${unlock_id}/unlock'
+		status := exec_curl_post_with_sudo(endpoint, '{}', pub_key, secret_key)
+		if status >= 200 && status < 300 {
+			println('${green}Service unlocked: ${unlock_id}${reset}')
+		} else if status != 428 {
+			eprintln('${red}Error: Failed to unlock service${reset}')
 			exit(1)
 		}
 		return
@@ -2539,11 +2559,14 @@ fn cmd_image(list bool, list_filter string, info string, delete string, lock_id 
 	}
 
 	if spawn_id != '' {
-		mut json := '{"name":"${escape_json(name)}"'
-		if ports != '' {
-			json += ',"ports":[${json_ports(ports)}]'
+		mut fields := []string{}
+		if name != '' {
+			fields << '"name":"${escape_json(name)}"'
 		}
-		json += '}'
+		if ports != '' {
+			fields << '"ports":[${json_ports(ports)}]'
+		}
+		json := '{' + fields.join(',') + '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${spawn_id}/spawn', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + spawn_id + '/spawn', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
@@ -3252,6 +3275,8 @@ fn main() {
 		mut sleep := ''
 		mut wake := ''
 		mut destroy := ''
+		mut lock_id := ''
+		mut unlock_id := ''
 		mut resize := ''
 		mut redeploy := ''
 		mut execute := ''
@@ -3331,6 +3356,14 @@ fn main() {
 					i++
 					destroy = args[i]
 				}
+				'--lock' {
+					i++
+					lock_id = args[i]
+				}
+				'--unlock' {
+					i++
+					unlock_id = args[i]
+				}
 				'--resize' {
 					i++
 					resize = args[i]
@@ -3408,7 +3441,7 @@ fn main() {
 			return
 		}
 
-		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
+		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, lock_id, unlock_id, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
 			vcpu, target_os, input_files, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
 		return
 	}

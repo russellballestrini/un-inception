@@ -2785,6 +2785,39 @@ pub fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<Session
     parse_session_response(v, session_id)
 }
 
+/// Boost a session's resources with an optional target vCPU count (1-8).
+///
+/// Memory is derived from vCPU: vcpu * 2048MB.
+///
+/// # Arguments
+/// * `session_id` - Session ID to boost
+/// * `vcpu` - Optional target vCPU count (1-8); omits `vcpu` from body when `None`
+/// * `creds` - API credentials
+///
+/// # Returns
+/// Updated Session information
+pub fn boost_session_with_vcpu(
+    session_id: &str,
+    vcpu: Option<u32>,
+    creds: &Credentials,
+) -> Result<Session> {
+    let path = format!("/sessions/{}/boost", validate_path_segment(session_id, "session_id")?);
+    let body = match vcpu {
+        Some(n) => {
+            if !(1..=8).contains(&n) {
+                return Err(UnsandboxError::InvalidInput {
+                    label: "vcpu",
+                    value: format!("{} (must be between 1 and 8)", n),
+                });
+            }
+            serde_json::json!({ "vcpu": n })
+        }
+        None => serde_json::json!({}),
+    };
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body))?;
+    parse_session_response(v, session_id)
+}
+
 /// Boost a session's resources (increase vCPU and memory).
 ///
 /// Memory is derived from vCPU: vcpu * 2048MB.
@@ -2796,10 +2829,7 @@ pub fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<Session
 /// # Returns
 /// Updated Session information
 pub fn boost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
-    let path = format!("/sessions/{}/boost", validate_path_segment(session_id, "session_id")?);
-    let body = serde_json::json!({});
-    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body))?;
-    parse_session_response(v, session_id)
+    boost_session_with_vcpu(session_id, None, creds)
 }
 
 /// Remove boost from a session (return to base resources).
@@ -3238,6 +3268,45 @@ pub fn export_service_env(service_id: &str, creds: &Credentials) -> Result<Strin
     Ok(response.env)
 }
 
+/// Redeploy a service with optional bootstrap command/URL, bootstrap content, and input files.
+///
+/// # Arguments
+/// * `service_id` - Service ID to redeploy
+/// * `bootstrap` - Optional bootstrap command or URL
+/// * `bootstrap_content` - Optional bootstrap script content
+/// * `input_files` - Optional files to upload (filename + base64-encoded content)
+/// * `creds` - API credentials
+///
+/// # Returns
+/// Updated Service information
+pub fn redeploy_service_with_options(
+    service_id: &str,
+    bootstrap: Option<&str>,
+    bootstrap_content: Option<&str>,
+    input_files: Option<&[InputFile]>,
+    creds: &Credentials,
+) -> Result<Service> {
+    let path = format!("/services/{}/redeploy", validate_path_segment(service_id, "service_id")?);
+    let mut body = serde_json::json!({});
+    if let Some(b) = bootstrap {
+        if !b.is_empty() {
+            body["bootstrap"] = serde_json::json!(b);
+        }
+    }
+    if let Some(bc) = bootstrap_content {
+        if !bc.is_empty() {
+            body["bootstrap_content"] = serde_json::json!(bc);
+        }
+    }
+    if let Some(files) = input_files {
+        if !files.is_empty() {
+            body["input_files"] = serde_json::json!(files);
+        }
+    }
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body))?;
+    parse_service_response(v, service_id)
+}
+
 /// Redeploy a service with a new bootstrap script.
 ///
 /// # Arguments
@@ -3252,14 +3321,7 @@ pub fn redeploy_service(
     creds: &Credentials,
     input_files: Option<Vec<InputFile>>,
 ) -> Result<Service> {
-    let path = format!("/services/{}/redeploy", validate_path_segment(service_id, "service_id")?);
-    let mut body = serde_json::json!({});
-    if let Some(files) = input_files {
-        if !files.is_empty() {
-            body["input_files"] = serde_json::json!(files);
-        }
-    }
-    make_request("POST", &path, creds, Some(&body))
+    redeploy_service_with_options(service_id, None, None, input_files.as_deref(), creds)
 }
 
 /// Resize a service by changing its vCPU count.
@@ -5157,7 +5219,7 @@ fn cmd_session(opts: &CliOptions) -> i32 {
     }
 
     if let Some(ref id) = opts.session_boost {
-        match boost_session(id, &creds) {
+        match boost_session_with_vcpu(id, opts.vcpu, &creds) {
             Ok(session) => {
                 println!("Session {} boosted.", session.session_id);
                 return EXIT_SUCCESS;
@@ -5428,9 +5490,26 @@ fn cmd_service(opts: &CliOptions) -> i32 {
     }
 
     if let Some(ref id) = opts.service_redeploy {
+        let bootstrap_content = if let Some(ref file) = opts.service_bootstrap_file {
+            match fs::read_to_string(file) {
+                Ok(content) => Some(content),
+                Err(e) => {
+                    eprintln!("Error: Cannot read bootstrap file '{}': {}", file, e);
+                    return EXIT_ERROR;
+                }
+            }
+        } else {
+            None
+        };
         // Build input_files from -f args
         let service_input_files = build_input_files(&opts.files);
-        match redeploy_service(id, &creds, service_input_files) {
+        match redeploy_service_with_options(
+            id,
+            opts.service_bootstrap.as_deref(),
+            bootstrap_content.as_deref(),
+            service_input_files.as_deref(),
+            &creds,
+        ) {
             Ok(service) => {
                 println!("Service {} redeployed.", service.service_id);
                 return EXIT_SUCCESS;

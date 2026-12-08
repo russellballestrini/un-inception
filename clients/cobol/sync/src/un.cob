@@ -825,6 +825,12 @@
            ELSE IF WS-ARG2 = "--destroy"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-DESTROY
+           ELSE IF WS-ARG2 = "--lock"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM SERVICE-LOCK
+           ELSE IF WS-ARG2 = "--unlock"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM SERVICE-UNLOCK
            ELSE IF WS-ARG2 = "--redeploy"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-REDEPLOY
@@ -866,9 +872,10 @@
                PERFORM SERVICE-CREATE
            ELSE
                DISPLAY "Error: Use --list, --info, --logs, "
-                   "--freeze, --unfreeze, --destroy, --snapshot, "
-                   "--redeploy, --execute, --dump-bootstrap, "
-                   "--resize, --set-unfreeze-on-demand, --name, or env"
+                   "--freeze, --unfreeze, --destroy, --lock, --unlock, "
+                   "--snapshot, --redeploy, --execute, "
+                   "--dump-bootstrap, --resize, "
+                   "--set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
            END-IF.
@@ -1303,6 +1310,71 @@
                "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
                "echo ""$BODY"" | jq . 2>/dev/null || "
                "echo ""$BODY""; exit 1; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-LOCK.
+           STRING "TS=$(date +%s); "
+               "BODY='{}'; "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/lock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_ID/lock"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Service locked: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-UNLOCK.
+           STRING "HF=$(mktemp) || exit 1; trap 'rm -f ""$HF""' EXIT; TS=$(date +%s); "
+               "BODY='{}'; "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "RESP=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_HDR"" | "
+               "curl -s --connect-timeout 30 --max-time 120 -K - "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
+               """$UN_API/services/$UN_ID/unlock"" "
+               "-H 'Content-Type: application/json' "
+               "-d {}); "
+               "HTTP_CODE=$(echo ""$RESP"" | tail -n1); "
+               "RESP_BODY=$(echo ""$RESP"" | sed '$d'); "
+               "if [ ""$HTTP_CODE"" = ""428"" ]; then "
+               "CHALLENGE_ID=$(echo ""$RESP_BODY"" | jq -r '.challenge_id // empty'); "
+               "printf '\033[33m%s\033[0m\n' 'Confirmation required. Check your email "
+               "for a one-time code.' >&2; "
+               "if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin "
+               "is not a terminal; re-run interactively' >&2; exit 1; fi; "
+               "echo -n 'Enter OTP: ' >&2; read OTP; "
+               "if [ -z ""$OTP"" ]; then "
+               "printf '\033[31m%s\033[0m\n' 'Error: Operation cancelled' >&2; "
+               "exit 1; fi; "
+               "TS2=$(date +%s); "
+               "SIG2=$(printf %s ""$TS2:POST:/services/$UN_ID/unlock:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "RESP2=$(UNSB_TS=""$TS2"" UNSB_SIG=""$SIG2"" UNSB_OTP=""$OTP"" "
+               "UNSB_CH=""$CHALLENGE_ID"" sh -c ""$UNSB_HDR"" | "
+               "curl -s --connect-timeout 30 --max-time 120 -K - "
+               "-D ""$HF"" -w '\n%{http_code}' -X POST "
+               """$UN_API/services/$UN_ID/unlock"" "
+               "-H 'Content-Type: application/json' "
+               "-d {}); "
+               "HTTP_CODE2=$(echo ""$RESP2"" | tail -n1); "
+               "if [ ""$HTTP_CODE2"" = ""200"" ] || "
+               "[ ""$HTTP_CODE2"" = ""204"" ]; then "
+               "printf '\033[32m%s\033[0m\n' ""Service unlocked: $UN_ID""; "
+               "else echo ""$RESP2"" | sed '$d' | "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE2"" ""$HF"" || exit 1; "
+               "echo ""$RESP2"" | sed '$d' | jq . 2>/dev/null || "
+               "echo ""$RESP2"" | sed '$d'; exit 1; fi; "
+               "elif [ ""$HTTP_CODE"" = ""200"" ] || "
+               "[ ""$HTTP_CODE"" = ""204"" ]; then "
+               "printf '\033[32m%s\033[0m\n' ""Service unlocked: $UN_ID""; "
+               "else printf %s ""$RESP_BODY"" | "
+               "sh -c ""$UNSB_PAYERR"" _ ""$HTTP_CODE"" ""$HF"" || exit 1; "
+               "echo ""$RESP_BODY"" | jq . 2>/dev/null || "
+               "echo ""$RESP_BODY""; exit 1; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 

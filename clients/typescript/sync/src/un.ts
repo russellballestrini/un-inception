@@ -298,6 +298,8 @@ interface Args {
   sleep: string | null;
   wake: string | null;
   destroy: string | null;
+  serviceLock: string | null;
+  serviceUnlock: string | null;
   resize: string | null;
   execute: string | null;
   command_arg: string | null;
@@ -1204,6 +1206,16 @@ async function cmdSession(args: Args): Promise<void> {
   console.log(`${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}`);
 }
 
+export async function serviceLock(serviceId: string, publicKey: string | null = null, secretKey: string | null = null, account: number | null = null): Promise<any> {
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/services/${validatePathSegment(serviceId)}/lock`, "POST", {}, keys);
+}
+
+export async function serviceUnlock(serviceId: string, publicKey: string | null = null, secretKey: string | null = null, account: number | null = null): Promise<any> {
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequestWithSudo(`/services/${validatePathSegment(serviceId)}/unlock`, "POST", {}, keys);
+}
+
 async function cmdService(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
@@ -1264,6 +1276,18 @@ async function cmdService(args: Args): Promise<void> {
   if (args.destroy) {
     await apiRequestWithSudo(`/services/${validatePathSegment(args.destroy)}`, "DELETE", null, keys);
     console.log(`${GREEN}Service destroyed: ${args.destroy}${RESET}`);
+    return;
+  }
+
+  if (args.serviceLock) {
+    await apiRequest(`/services/${validatePathSegment(args.serviceLock)}/lock`, "POST", {}, keys);
+    console.log(`${GREEN}Service locked: ${args.serviceLock}${RESET}`);
+    return;
+  }
+
+  if (args.serviceUnlock) {
+    await apiRequestWithSudo(`/services/${validatePathSegment(args.serviceUnlock)}/unlock`, "POST", {}, keys);
+    console.log(`${GREEN}Service unlocked: ${args.serviceUnlock}${RESET}`);
     return;
   }
 
@@ -2541,6 +2565,8 @@ function parseArgs(argv: string[]): Args {
     sleep: null,
     wake: null,
     destroy: null,
+    serviceLock: null,
+    serviceUnlock: null,
     resize: null,
     execute: null,
     command_arg: null,
@@ -2714,6 +2740,8 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--lock') {
       if (args.command === 'snapshot') {
         args.snapshotLock = requireArg(argv, i++, arg);
+      } else if (args.command === 'service') {
+        args.serviceLock = requireArg(argv, i++, arg);
       } else {
         args.imageLock = requireArg(argv, i++, arg);
       }
@@ -2721,6 +2749,8 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--unlock') {
       if (args.command === 'snapshot') {
         args.snapshotUnlock = requireArg(argv, i++, arg);
+      } else if (args.command === 'service') {
+        args.serviceUnlock = requireArg(argv, i++, arg);
       } else {
         args.imageUnlock = requireArg(argv, i++, arg);
       }
@@ -2934,6 +2964,8 @@ Service options:
   --freeze ID       Freeze service
   --unfreeze ID        Unfreeze service
   --destroy ID     Destroy service
+  --lock ID        Lock service to prevent deletion
+  --unlock ID      Unlock service
   --resize ID      Resize service (requires -v)
   --redeploy ID    Re-run bootstrap (with optional --bootstrap, --bootstrap-file, -f)
   --execute ID     Execute command in service

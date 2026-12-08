@@ -1724,5 +1724,174 @@ if [ -n "$w42_forth_hits" ]; then
     fail=1
 fi
 
+# Wave 43-1: every primary SDK must expose /services/.../lock, /services/.../unlock,
+# /snapshots/.../lock, /snapshots/.../unlock, and /snapshots/.../clone.
+w43_route_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    for pat in '/services/.*/lock' '/services/.*/unlock' '/snapshots/.*/lock' '/snapshots/.*/unlock' '/snapshots/.*/clone'; do
+        grep -qE "$pat" "$f" 2>/dev/null || miss="${miss:+$miss, }$pat"
+    done
+    if [ -n "$miss" ]; then
+        w43_route_missing="$w43_route_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w43_route_missing" ]; then
+    echo "FAIL: primary SDK sources missing lock/unlock/snapshot-clone route parity"
+    printf '%s' "$w43_route_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 43-2: every non-comment /boost (excluding /unboost) across primary SDKs
+# must reference vcpu within [-15, +8] non-comment lines and never hardcode put("vcpu", 2).
+w43_boost_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    res=$(awk '
+        function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|\/\*|#|;|--|\(\*|\*|%|\\|!|\{-|\*>|'"'"')/ }
+        {
+            if (iscomment($0)) next
+            N[++n] = $0; LN[n] = NR
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (N[i] ~ /\/boost/ && N[i] !~ /\/unboost/) {
+                    ok = 0
+                    lo = (i - 15 > 1 ? i - 15 : 1)
+                    hi = (i + 8 < n ? i + 8 : n)
+                    for (j = lo; j <= hi; j++) {
+                        if (N[j] ~ /vcpu/) { ok = 1; break }
+                    }
+                    if (!ok) print FILENAME ":" LN[i] ":" N[i]
+                }
+            }
+        }' "$f" 2>/dev/null)
+    [ -n "$res" ] && w43_boost_hits="$w43_boost_hits$res
+"
+done
+w43_hardcode=$(grep -nHE 'put\("vcpu",[[:space:]]*2\)' $w35_sdk_files 2>/dev/null \
+    | grep -vE -- "$COMMENT_LINE_PAT" || true)
+[ -n "$w43_hardcode" ] && w43_boost_hits="$w43_boost_hits$w43_hardcode
+"
+if [ -n "$w43_boost_hits" ]; then
+    echo "FAIL: session /boost ignores vcpu or hardcodes put(\"vcpu\", 2)"
+    printf '%s' "$w43_boost_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 43-3: Java serviceSnapshot accepts boolean hot and CLI redeployId forwards
+# bootstrap; .NET/C# CLI ServiceRedeploy forwards ServiceBootstrapFile; Rust
+# redeploy_service uses parse_service_response and CLI forwards service_bootstrap;
+# Fortran redeploy does not hardcode BODY="{}".
+w43_redeploy_hits=""
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    awk '
+        /serviceSnapshot\(/ && $0 !~ /^[[:space:]]*(\/\/|\*)/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) on = 0
+        }' "$jf" 2>/dev/null | grep -qE 'boolean[[:space:]]+hot' \
+        || w43_redeploy_hits="$w43_redeploy_hits$jf: serviceSnapshot missing boolean hot parameter
+"
+    awk '
+        !on && /if \(redeployId != null\)/ { on = 1; sub(/^[[:space:]]*\}/, "") }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ((seen && d <= 0) || ++n > 120) exit
+        }' "$jf" 2>/dev/null | grep -qF 'bootstrap' \
+        || w43_redeploy_hits="$w43_redeploy_hits$jf: CLI redeployId never references bootstrap
+"
+done
+for cs in clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs clients/csharp/sync/src/Un.cs; do
+    [ -f "$cs" ] || continue
+    w39_brace_body "$cs" 'if \(args\.ServiceRedeploy != null\)' | grep -qF 'ServiceBootstrapFile' \
+        || w43_redeploy_hits="$w43_redeploy_hits$cs: CLI ServiceRedeploy never references ServiceBootstrapFile
+"
+done
+for rs in clients/rust/sync/src/lib.rs clients/rust/async/src/lib.rs; do
+    [ -f "$rs" ] || continue
+    awk '
+        /^pub (async )?fn redeploy_service(_with_options)?\(/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) on = 0
+        }' "$rs" 2>/dev/null | grep -qF 'parse_service_response' \
+        || w43_redeploy_hits="$w43_redeploy_hits$rs: redeploy_service does not call parse_service_response
+"
+    w39_brace_body "$rs" 'opts\.service_redeploy[[:space:]]*\{' | grep -qF 'service_bootstrap' \
+        || w43_redeploy_hits="$w43_redeploy_hits$rs: CLI service_redeploy never references service_bootstrap
+"
+done
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    awk '
+        /trim\(operation\) == '\''redeploy'\''/ { on = 1; print; next }
+        on && /^[[:space:]]*(else if \(|end if)/ { exit }
+        on { print }' clients/fortran/sync/src/un.f90 2>/dev/null \
+        | grep -vE '^[[:space:]]*!' | grep -qF 'BODY="{}"' \
+        && w43_redeploy_hits="${w43_redeploy_hits}clients/fortran/sync/src/un.f90: redeploy hardcodes BODY=\"{}\"
+"
+fi
+if [ -n "$w43_redeploy_hits" ]; then
+    echo "FAIL: Java/C#/.NET/Rust/Fortran snapshot hot or service redeploy bootstrap regression"
+    printf '%s' "$w43_redeploy_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 43-4: V image --spawn and Zig image --spawn/--clone must not emit
+# unconditional empty "name":"" JSON fields.
+w43_name_hits=""
+if [ -f clients/v/sync/src/un.v ]; then
+    w39_brace_body clients/v/sync/src/un.v 'if spawn_id != '\'''\''[[:space:]]*\{' \
+        | grep -qF '{"name":"${escape_json(name)}"' \
+        && w43_name_hits="${w43_name_hits}clients/v/sync/src/un.v: spawn_id unconditionally emits {\"name\":\"\${escape_json(name)}\"
+"
+fi
+if [ -f clients/zig/sync/src/un.zig ]; then
+    res=$(grep -nHF 'appendJsonField(&body, false, "name", name orelse "")' clients/zig/sync/src/un.zig 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w43_name_hits="$w43_name_hits$res
+"
+fi
+if [ -n "$w43_name_hits" ]; then
+    echo "FAIL: V or Zig unconditionally emits empty \"name\":\"\" in image spawn/clone"
+    printf '%s' "$w43_name_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 43-5: AWK service_unlock must check non-2xx HTTP status (http_code + 0 < 200).
+w43_awk_hits=""
+if [ -f "$awk_src" ]; then
+    w39_brace_body "$awk_src" '^function service_unlock\(' | grep -qF 'http_code + 0 < 200' \
+        || w43_awk_hits="$awk_src: service_unlock missing non-2xx http_code + 0 < 200 check
+"
+fi
+if [ -n "$w43_awk_hits" ]; then
+    echo "FAIL: AWK service_unlock ignores non-2xx HTTP status"
+    printf '%s' "$w43_awk_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 43-6: Zig CLI must expose the snapshot subcommand.
+w43_zig_hits=""
+if [ -f clients/zig/sync/src/un.zig ]; then
+    grep -qF 'mem.eql(u8, args[1], "snapshot")' clients/zig/sync/src/un.zig 2>/dev/null \
+        || w43_zig_hits="clients/zig/sync/src/un.zig: missing CLI snapshot subcommand
+"
+fi
+if [ -n "$w43_zig_hits" ]; then
+    echo "FAIL: Zig CLI missing snapshot subcommand"
+    printf '%s' "$w43_zig_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"
