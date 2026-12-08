@@ -902,13 +902,20 @@ string waitForJob(string jobId, string publicKey, string secretKey) {
     import core.thread : Thread;
     import core.time : msecs;
     int[7] pollDelays = [300, 450, 700, 900, 650, 1600, 2000];
+    import core.time : seconds, MonoTime;
     int delayIdx = 0;
+    auto deadline = MonoTime.currTime + 600.seconds;
 
     while (true) {
+        if (MonoTime.currTime >= deadline) {
+            stderr.writefln("%sError: timed out waiting for job %s after 600 seconds%s", RED, jobId, RESET);
+            return format(`{"error":"timed out waiting for job %s after 600 seconds","job_id":"%s","status":"timeout"}`,
+                          escapeJson(jobId), escapeJson(jobId));
+        }
         string result = getJob(jobId, publicKey, secretKey);
-        import std.algorithm : canFind;
-        if (result.canFind(`"status":"completed"`) || result.canFind(`"status":"failed"`) ||
-            result.canFind(`"status":"timeout"`) || result.canFind(`"status":"cancelled"`)) {
+        string st;
+        try { st = jStr(parseJSON(result), "status"); } catch (Exception) {}
+        if (st == "completed" || st == "failed" || st == "timeout" || st == "cancelled") {
             return result;
         }
         Thread.sleep(msecs(pollDelays[delayIdx % 7]));
@@ -1019,11 +1026,26 @@ string serviceGet(string serviceId, string publicKey, string secretKey) {
     return execCurl(cmd);
 }
 
-string serviceCreate(string name, string ports, string bootstrap, string network, string publicKey, string secretKey, string os = "") {
+// Comma-separated custom domains ("a.com, b.com") as a JSON string array.
+string domainsJson(string domains) {
+    string arr = "[";
+    bool first = true;
+    foreach (d; domains.split(",")) {
+        string t = d.strip;
+        if (t.empty) continue;
+        if (!first) arr ~= ",";
+        arr ~= format(`"%s"`, escapeJson(t));
+        first = false;
+    }
+    return arr ~ "]";
+}
+
+string serviceCreate(string name, string ports, string bootstrap, string network, string publicKey, string secretKey, string os = "", string domains = "") {
     string body_ = format(`{"name":"%s"`, escapeJson(name));
     if (!ports.empty) body_ ~= `,"ports":` ~ portsJson(ports);
     if (!bootstrap.empty) body_ ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
     if (!network.empty) body_ ~= format(`,"network_mode":"%s"`, escapeJson(network));
+    if (!domains.empty) body_ ~= `,"custom_domains":` ~ domainsJson(domains);
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/services", body_, publicKey, secretKey);
@@ -1972,10 +1994,13 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputD
         int failures = saveArtifacts(artSrc, outputDir);
         if (failures > 0) {
             stderr.writefln("%sError: %d artifact(s) could not be saved%s", RED, failures, RESET);
-            exit(exitCode != 0 ? exitCode : 1);
+            exit((exitCode >= 1 && exitCode <= 255) ? exitCode : 1);
         }
     }
-    if (exitCode != 0) exit(exitCode);
+    if (exitCode != 0) {
+        int finalCode = (exitCode >= 1 && exitCode <= 255) ? exitCode : 1;
+        exit(finalCode);
+    }
 }
 
 void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey) {
@@ -2008,7 +2033,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey) {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "") {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2132,9 +2157,9 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
             string err = jStr(root, "error");
             stderr.writefln("%sError: service execute job %s%s%s", RED, status,
                             err.empty ? "" : ": " ~ err, RESET);
-            exit(code != 0 ? cast(int) code : 1);
+            exit((code >= 1 && code <= 255) ? cast(int) code : 1);
         }
-        if (code != 0) exit(cast(int) code);
+        if (code != 0) exit((code >= 1 && code <= 255) ? cast(int) code : 1);
         return;
     }
 
@@ -2206,6 +2231,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
             }
         }
         if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
+        if (!domains.empty) json ~= `,"custom_domains":` ~ domainsJson(domains);
         if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
         json ~= osJsonField(g_targetOs);
         if (createUnfreezeOnDemand) json ~= `,"unfreeze_on_demand":true`;
@@ -3032,6 +3058,7 @@ int main(string[] args) {
         string[] svcEnvs;
         string svcEnvFile;
         string envAction, envTarget;
+        string domains;
 
         // Check for env subcommand
         if (args.length > 2 && args[2] == "env") {
@@ -3050,6 +3077,7 @@ int main(string[] args) {
         for (size_t i = 2; i < args.length; i++) {
             if (args[i] == "--name" && i+1 < args.length) name = args[++i];
             else if (args[i] == "--ports" && i+1 < args.length) ports = args[++i];
+            else if (args[i] == "--domains" && i+1 < args.length) domains = args[++i];
             else if (args[i] == "--bootstrap" && i+1 < args.length) bootstrap = args[++i];
             else if (args[i] == "--bootstrap-file" && i+1 < args.length) bootstrapFile = args[++i];
             else if (args[i] == "--type" && i+1 < args.length) type = args[++i];
@@ -3078,7 +3106,7 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains);
         return 0;
     }
 

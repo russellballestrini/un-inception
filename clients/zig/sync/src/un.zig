@@ -777,6 +777,42 @@ fn cliRequirePathId(id: []const u8) bool {
 }
 
 /// Append `"key":"<escaped value>"` (with a leading comma when `comma`).
+// Comma-separated custom domains ("a.com, b.com") as a JSON string array.
+fn writeDomainsJson(writer: anytype, csv: []const u8) !void {
+    try writer.writeByte('[');
+    var first = true;
+    var it = mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const d = mem.trim(u8, raw, " \t\r\n");
+        if (d.len == 0) continue;
+        if (!first) try writer.writeByte(',');
+        try writer.writeByte('"');
+        try writeJsonEscaped(writer, d);
+        try writer.writeByte('"');
+        first = false;
+    }
+    try writer.writeByte(']');
+}
+
+// Body for POST /sessions/:id/snapshot and /services/:id/snapshot;
+// hot = live snapshot without freezing. Caller frees.
+fn snapshotBody(allocator: std.mem.Allocator, name: ?[]const u8, hot: bool) ![]u8 {
+    var body = std.ArrayList(u8).init(allocator);
+    errdefer body.deinit();
+    try body.append('{');
+    var comma = false;
+    if (name) |n| {
+        try appendJsonField(&body, false, "name", n);
+        comma = true;
+    }
+    if (hot) {
+        if (comma) try body.append(',');
+        try body.appendSlice("\"hot\":true");
+    }
+    try body.append('}');
+    return body.toOwnedSlice();
+}
+
 fn appendJsonField(list: *std.ArrayList(u8), comma: bool, key: []const u8, value: []const u8) !void {
     const writer = list.writer();
     if (comma) try writer.writeByte(',');
@@ -836,18 +872,25 @@ pub fn getJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []co
 pub fn waitForJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const poll_delays = [_]u64{ 300, 450, 700, 900, 650, 1600, 2000 };
     var delay_idx: usize = 0;
+    const deadline_ms: i64 = std.time.milliTimestamp() + 600 * std.time.ms_per_s;
 
     while (true) {
+        if (std.time.milliTimestamp() >= deadline_ms) {
+            std.debug.print("{s}Error: timed out waiting for job {s} after 600 seconds{s}\n", .{ RED, job_id, RESET });
+            return error.JobTimeout;
+        }
         const result = try getJob(allocator, job_id, public_key, secret_key);
 
-        // Check for terminal states
-        if (mem.indexOf(u8, result, "\"status\":\"completed\"") != null or
-            mem.indexOf(u8, result, "\"status\":\"failed\"") != null or
-            mem.indexOf(u8, result, "\"status\":\"timeout\"") != null or
-            mem.indexOf(u8, result, "\"status\":\"cancelled\"") != null)
-        {
-            return result;
-        }
+        // Check for terminal states on the parsed top-level "status"
+        // (whitespace-safe, never fooled by "status" text inside stdout).
+        var terminal = false;
+        if (std.json.parseFromSlice(std.json.Value, allocator, result, .{})) |parsed| {
+            defer parsed.deinit();
+            const status = jsonStr(parsed.value, "status") orelse "";
+            terminal = mem.eql(u8, status, "completed") or mem.eql(u8, status, "failed") or
+                mem.eql(u8, status, "timeout") or mem.eql(u8, status, "cancelled");
+        } else |_| {}
+        if (terminal) return result;
 
         allocator.free(result);
         std.time.sleep(poll_delays[delay_idx] * std.time.ns_per_ms);
@@ -1197,6 +1240,24 @@ pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/unlock", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequestWithSudo(allocator, "POST", path, "", public_key, secret_key);
+}
+
+pub fn snapshotSession(allocator: std.mem.Allocator, session_id: []const u8, name: ?[]const u8, hot: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/snapshot", .{session_id});
+    defer allocator.free(path);
+    const body = try snapshotBody(allocator, name, hot);
+    defer allocator.free(body);
+    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+}
+
+pub fn snapshotService(allocator: std.mem.Allocator, service_id: []const u8, name: ?[]const u8, hot: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}/snapshot", .{service_id});
+    defer allocator.free(path);
+    const body = try snapshotBody(allocator, name, hot);
+    defer allocator.free(body);
+    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
 }
 
 // Image functions
@@ -2611,12 +2672,23 @@ pub fn main() !u8 {
         var list = false;
         var kill: ?[]const u8 = null;
         var shell: ?[]const u8 = null;
+        var snapshot_id: ?[]const u8 = null;
+        var snapshot_name: ?[]const u8 = null;
+        var snapshot_hot = false;
         var input_files = std.ArrayList([]const u8).init(allocator);
         defer input_files.deinit();
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (mem.eql(u8, args[i], "--list")) {
                 list = true;
+            } else if (mem.eql(u8, args[i], "--snapshot") and i + 1 < args.len) {
+                i += 1;
+                snapshot_id = args[i];
+            } else if (mem.eql(u8, args[i], "--snapshot-name") and i + 1 < args.len) {
+                i += 1;
+                snapshot_name = args[i];
+            } else if (mem.eql(u8, args[i], "--hot")) {
+                snapshot_hot = true;
             } else if (mem.eql(u8, args[i], "--kill") and i + 1 < args.len) {
                 i += 1;
                 kill = args[i];
@@ -2637,6 +2709,17 @@ pub fn main() !u8 {
                 };
                 try input_files.append(file);
             }
+        }
+
+        if (snapshot_id) |sid| {
+            // --hot takes a live snapshot without freezing the session
+            if (!cliRequirePathId(sid)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/snapshot", .{sid});
+            defer allocator.free(path);
+            const body = try snapshotBody(allocator, snapshot_name, snapshot_hot);
+            defer allocator.free(body);
+            if (!try cliCall(allocator, "POST", path, body, public_key, secret_key)) return 1;
+            return 0;
         }
 
         if (list) {
@@ -2687,10 +2770,25 @@ pub fn main() !u8 {
         var svc_env_file: ?[]const u8 = null;
         var env_action: ?[]const u8 = null;
         var env_target: ?[]const u8 = null;
+        var domains: ?[]const u8 = null;
+        var snapshot_id: ?[]const u8 = null;
+        var snapshot_name: ?[]const u8 = null;
+        var snapshot_hot = false;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (mem.eql(u8, args[i], "--list")) {
                 list = true;
+            } else if (mem.eql(u8, args[i], "--domains") and i + 1 < args.len) {
+                i += 1;
+                domains = args[i];
+            } else if (mem.eql(u8, args[i], "--snapshot") and i + 1 < args.len) {
+                i += 1;
+                snapshot_id = args[i];
+            } else if (mem.eql(u8, args[i], "--snapshot-name") and i + 1 < args.len) {
+                i += 1;
+                snapshot_name = args[i];
+            } else if (mem.eql(u8, args[i], "--hot")) {
+                snapshot_hot = true;
             } else if (mem.eql(u8, args[i], "env") and i + 2 < args.len) {
                 // service env <action> <service_id>
                 i += 1;
@@ -2767,6 +2865,17 @@ pub fn main() !u8 {
             if (env_target) |target| {
                 return try cmdServiceEnv(allocator, action, target, svc_envs, svc_env_file, public_key, secret_key);
             }
+        }
+
+        if (snapshot_id) |sid| {
+            // --hot takes a live snapshot without freezing the service
+            if (!cliRequirePathId(sid)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/snapshot", .{sid});
+            defer allocator.free(path);
+            const body = try snapshotBody(allocator, snapshot_name, snapshot_hot);
+            defer allocator.free(body);
+            if (!try cliCall(allocator, "POST", path, body, public_key, secret_key)) return 1;
+            return 0;
         }
 
         if (list) {
@@ -2963,6 +3072,10 @@ pub fn main() !u8 {
                     }
                 }
                 try writer.writeAll("\"");
+            }
+            if (domains) |d| {
+                try writer.writeAll(",\"custom_domains\":");
+                try writeDomainsJson(writer, d);
             }
             if (unfreeze_on_demand) {
                 try writer.writeAll(",\"unfreeze_on_demand\":true");

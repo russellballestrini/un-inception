@@ -1532,7 +1532,68 @@ NSString* UNDetectLanguage(NSString* filename) {
         [payload setObject:os forKey:@"os"];
     }
 
-    return [self apiRequest:@"/execute" method:@"POST" data:payload];
+    NSDictionary* result = [self apiRequest:@"/execute" method:@"POST" data:payload];
+    if (![result isKindOfClass:[NSDictionary class]]) return result;
+
+    // POST /execute may answer 202 with only {job_id, status}: poll
+    // GET /jobs/:id (bounded to 600s) until our job reaches a terminal state.
+    id jobIdObj = [result objectForKey:@"job_id"];
+    id statusObj = [result objectForKey:@"status"];
+    NSString* initialStatus = [statusObj isKindOfClass:[NSString class]] ? statusObj : nil;
+    BOOL nonTerminal = [initialStatus isEqualToString:@"pending"] ||
+                       [initialStatus isEqualToString:@"running"] ||
+                       [initialStatus isEqualToString:@"queued"];
+    id stdoutObj = [result objectForKey:@"stdout"];
+    BOOL noStdout = (stdoutObj == nil || stdoutObj == [NSNull null]);
+    if ([jobIdObj isKindOfClass:[NSString class]] && ![result objectForKey:@"status_code"] &&
+        (noStdout || nonTerminal)) {
+        NSString* jobId = jobIdObj;
+        NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
+        NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:600.0];
+        int poll = 0;
+        int rateLimitHits = 0;
+        NSDictionary* jobResult = nil;
+        while (YES) {
+            if ([deadline timeIntervalSinceNow] <= 0) {
+                fprintf(stderr, "Error: timed out waiting for job %s after 600 seconds\n", [jobId UTF8String]);
+                return [NSDictionary dictionaryWithObjectsAndKeys:
+                    [NSString stringWithFormat:@"Timed out waiting for job %@ after 600 seconds", jobId], @"error",
+                    jobId, @"job_id", nil];
+            }
+            int delayIdx = MIN(poll, UN_POLL_DELAYS_COUNT - 1);
+            usleep(UN_POLL_DELAYS[delayIdx] * 1000);
+            poll++;
+            NSDictionary* r = [self getJob:jobId];
+            if ([[r objectForKey:@"rate_limited"] boolValue]) {
+                if (++rateLimitHits > 10) return r;
+                NSInteger secs = [r objectForKey:@"retry_after_s"] ? [[r objectForKey:@"retry_after_s"] integerValue]
+                                                                   : (2L << MIN(rateLimitHits - 1, 5));
+                sleep((unsigned)MIN(60L, MAX(1L, (long)secs)));
+                continue;
+            }
+            rateLimitHits = 0;
+            if ([r objectForKey:@"status_code"]) return r;  // non-429 HTTP error: report it
+            id st = [r objectForKey:@"status"];
+            if ([st isKindOfClass:[NSString class]] && [terminalStates containsObject:st]) {
+                jobResult = r;
+                break;
+            }
+        }
+        result = jobResult;
+    }
+
+    // GET /jobs/:id nests program output under "result": lift it to the top.
+    id topStdout = [result objectForKey:@"stdout"];
+    id nested = [result objectForKey:@"result"];
+    if ((topStdout == nil || topStdout == [NSNull null]) && [nested isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary* flat = [NSMutableDictionary dictionaryWithDictionary:result];
+        for (id key in (NSDictionary*)nested) {
+            if ([key isEqual:@"status"] && [flat objectForKey:@"status"]) continue;
+            [flat setObject:[(NSDictionary*)nested objectForKey:key] forKey:key];
+        }
+        result = flat;
+    }
+    return result;
 }
 
 - (NSDictionary*)executeAsync:(NSString*)language code:(NSString*)code options:(NSDictionary*)options {
@@ -2522,9 +2583,13 @@ void cmdService(NSArray* args) {
 
     if (logsId) {
         UNRequirePathId(logsId);
-        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs", logsId];
+        // all=true returns the full log; HMAC signs the path without "?query".
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/logs?all=true", logsId];
         NSDictionary* result = apiRequestCLI(endpoint, @"GET", nil, publicKey, secretKey);
-        printf("%s", [[result objectForKey:@"log"] UTF8String]);
+        id logObj = [result objectForKey:@"log"];
+        if (![logObj isKindOfClass:[NSString class]]) logObj = [result objectForKey:@"logs"];
+        NSString* logText = [logObj isKindOfClass:[NSString class]] ? logObj : @"";
+        printf("%s", [logText UTF8String]);
         return;
     }
 
