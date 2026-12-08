@@ -1893,5 +1893,161 @@ if [ -n "$w43_zig_hits" ]; then
     fail=1
 fi
 
+# Wave 44-1: zero retired "bootstrap_url" wire key across primary SDKs, and
+# Java Un.java spawnFromImage guards data.put("name", name) with if (name != null.
+w44_burl_hits=$(grep -nHE '(data|body|payload)\[[[:space:]]*["'\'']bootstrap_url["'\''][[:space:]]*\][[:space:]]*=|\.put\([[:space:]]*"bootstrap_url"[[:space:]]*,' \
+    $w35_sdk_files 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -f clients/java/sync/src/Un.java ]; then
+    w44_java_spawn=$(w39_brace_body clients/java/sync/src/Un.java 'public static Map<String, Object> spawnFromImage\(')
+    printf '%s\n' "$w44_java_spawn" | grep -qE 'if[[:space:]]*\([[:space:]]*name[[:space:]]*!=[[:space:]]*null' \
+        || w44_burl_hits="${w44_burl_hits:+$w44_burl_hits
+}clients/java/sync/src/Un.java: spawnFromImage does not guard data.put(\"name\", name) with if (name != null"
+fi
+if [ -n "$w44_burl_hits" ]; then
+    echo "FAIL: retired \"bootstrap_url\" wire key or unguarded Un.java spawnFromImage name"
+    printf '%s\n' "$w44_burl_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 44-2: all 51 primary SDKs must expose --hot, --freeze, --unfreeze, --logs.
+w44_flag_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    for tok in '--hot' '--freeze' '--unfreeze' '--logs'; do
+        grep -qF -- "$tok" "$f" 2>/dev/null || miss="${miss:+$miss, }$tok"
+    done
+    if [ -n "$miss" ]; then
+        w44_flag_missing="$w44_flag_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w44_flag_missing" ]; then
+    echo "FAIL: primary SDK sources missing --hot / --freeze / --unfreeze / --logs CLI parity"
+    printf '%s' "$w44_flag_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 44-3: Swift serviceSnapshot must not hardcode "hot": false and CLI must
+# pass hot:; PHP sync & async CLI serviceSnapshot must pass ['hot'].
+w44_snap_hits=""
+if [ -f clients/swift/sync/src/un.swift ]; then
+    w39_brace_body clients/swift/sync/src/un.swift '^func serviceSnapshot\(' \
+        | grep -qE '"hot"[[:space:]]*:[[:space:]]*false' \
+        && w44_snap_hits="${w44_snap_hits}clients/swift/sync/src/un.swift: serviceSnapshot hardcodes \"hot\": false
+"
+    grep -E 'serviceSnapshot\([[:space:]]*snapshotId,' clients/swift/sync/src/un.swift 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" | grep -qF 'hot:' \
+        || w44_snap_hits="${w44_snap_hits}clients/swift/sync/src/un.swift: CLI serviceSnapshot(snapshotId, ...) does not pass hot:
+"
+fi
+for pf in clients/php/sync/src/un.php clients/php/async/src/UnsandboxAsync.php; do
+    [ -f "$pf" ] || continue
+    w39_brace_body "$pf" "if \\(\\\$serviceOpts\\['snapshot'\\]\\)" \
+        | grep -qF "['hot']" \
+        || w44_snap_hits="$w44_snap_hits$pf: CLI serviceSnapshot does not pass ['hot']
+"
+done
+if [ -n "$w44_snap_hits" ]; then
+    echo "FAIL: Swift or PHP CLI serviceSnapshot drops hot option"
+    printf '%s' "$w44_snap_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 44-4: PHP sync & async redeployService and CLI redeploy must reference
+# 'bootstrap'; Forth : service-redeploy and Prolog service_redeploy( must not
+# hardcode BODY='{}'.
+w44_redeploy_hits=""
+for pf in clients/php/sync/src/un.php clients/php/async/src/UnsandboxAsync.php; do
+    [ -f "$pf" ] || continue
+    w39_brace_body "$pf" 'public function redeployService\(' | grep -qF "'bootstrap'" \
+        || w44_redeploy_hits="$w44_redeploy_hits$pf: redeployService never references 'bootstrap'
+"
+    w39_brace_body "$pf" "if \\(\\\$serviceOpts\\['redeploy'\\]\\)" | grep -qF "'bootstrap'" \
+        || w44_redeploy_hits="$w44_redeploy_hits$pf: CLI redeploy never references 'bootstrap'
+"
+done
+if [ -f "$forth_src" ]; then
+    w44_forth_rd=$(awk '
+        /^: service-redeploy([[:space:]]|$)/ { on = 1 }
+        on { print }
+        on && /^[[:space:]]*;[[:space:]]*$/ { exit }
+    ' "$forth_src" 2>/dev/null | grep -vE '^[[:space:]]*\\')
+    if printf '%s\n' "$w44_forth_rd" | grep -qE 's\\" BODY='\''\{\}'\''"' \
+        || ! printf '%s\n' "$w44_forth_rd" | grep -qi 'bootstrap'; then
+        w44_redeploy_hits="$w44_redeploy_hits$forth_src: service-redeploy hardcodes BODY='{}'
+"
+    fi
+fi
+prolog_src=clients/prolog/sync/src/un.pro
+if [ -f "$prolog_src" ]; then
+    w44_prolog_rd=$(awk '
+        /^service_redeploy\(/ { on = 1; print; next }
+        on && /^[^[:space:]]/ { on = 0 }
+        on { print }
+    ' "$prolog_src" 2>/dev/null | grep -vE '^[[:space:]]*%')
+    if printf '%s\n' "$w44_prolog_rd" | grep -qE "'BODY=\\\\?'\\{\\}\\\\?';[[:space:]]*TIMESTAMP=" \
+        || ! printf '%s\n' "$w44_prolog_rd" | grep -qi 'bootstrap'; then
+        w44_redeploy_hits="$w44_redeploy_hits$prolog_src: service_redeploy hardcodes BODY='{}'
+"
+    fi
+fi
+if [ -n "$w44_redeploy_hits" ]; then
+    echo "FAIL: PHP/Forth/Prolog service redeploy drops bootstrap or hardcodes BODY='{}'"
+    printf '%s' "$w44_redeploy_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 44-5: AWK snapshot_unlock checks non-2xx HTTP status and CLI service
+# --resize accepts "--vcpu".
+w44_awk_hits=""
+if [ -f "$awk_src" ]; then
+    w39_brace_body "$awk_src" '^function snapshot_unlock\(' | grep -qF 'http_code + 0 < 200' \
+        || w44_awk_hits="$w44_awk_hits$awk_src: snapshot_unlock missing non-2xx http_code + 0 < 200 check
+"
+    awk '
+        !on && /ARGV\[2\] == "--resize"/ { on = 1; print; next }
+        on && /^[[:space:]]*\}[[:space:]]*else([[:space:]]|$)/ && d == 0 { exit }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d < 0 || ++n > 60) exit
+        }' "$awk_src" 2>/dev/null | grep -qF '"--vcpu"' \
+        || w44_awk_hits="$w44_awk_hits$awk_src: CLI service --resize does not accept \"--vcpu\"
+"
+fi
+if [ -n "$w44_awk_hits" ]; then
+    echo "FAIL: AWK snapshot_unlock non-2xx check or service --resize --vcpu missing"
+    printf '%s' "$w44_awk_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 44-6: Zig service --name emits "vcpu" and Bash cmd_session handles --vcpu.
+w44_zig_bash_hits=""
+if [ -f clients/zig/sync/src/un.zig ]; then
+    awk '
+        !on && /else if \(name\) \|n\| \{/ { on = 1; print; next }
+        on && /^[[:space:]]*\}([[:space:]]*else([[:space:]]|$)|[[:space:]]*$)/ && d == 0 { exit }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d < 0 || ++n > 160) exit
+        }' clients/zig/sync/src/un.zig 2>/dev/null | grep -qE '\\?"vcpu\\?"' \
+        || w44_zig_bash_hits="${w44_zig_bash_hits}clients/zig/sync/src/un.zig: service --name never emits \"vcpu\"
+"
+fi
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w39_brace_body clients/bash/sync/src/un.sh '^cmd_session\(\)' | grep -qF -- '--vcpu' \
+        || w44_zig_bash_hits="${w44_zig_bash_hits}clients/bash/sync/src/un.sh: cmd_session does not handle --vcpu
+"
+fi
+if [ -n "$w44_zig_bash_hits" ]; then
+    echo "FAIL: Zig service --name missing \"vcpu\" or Bash cmd_session missing --vcpu"
+    printf '%s' "$w44_zig_bash_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

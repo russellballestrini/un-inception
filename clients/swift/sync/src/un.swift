@@ -1419,10 +1419,10 @@ func sessionSnapshot(_ sessionId: String, name: String? = nil, ephemeral: Bool =
 }
 
 /// Create a snapshot of a service
-func serviceSnapshot(_ serviceId: String, name: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> String {
+func serviceSnapshot(_ serviceId: String, name: String? = nil, hot: Bool = false, publicKey: String? = nil, secretKey: String? = nil) throws -> String {
     let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    var data: [String: Any] = ["hot": false]
+    var data: [String: Any] = ["hot": hot]
     if let name = name {
         data["name"] = name
     }
@@ -2632,7 +2632,7 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         let svcExit = clampExitCode(rc, status: result["status"] as? String)
         if svcExit != 0 { exit(svcExit) }
     } else if let snapshotId = args.snapshot {
-        let snapId = try serviceSnapshot(snapshotId, name: args.snapshotName, publicKey: pk, secretKey: sk)
+        let snapId = try serviceSnapshot(snapshotId, name: args.snapshotName, hot: args.hot, publicKey: pk, secretKey: sk)
         print("Snapshot created: \(snapId)")
     } else if let name = args.name {
         // Create new service

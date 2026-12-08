@@ -1472,7 +1472,7 @@ function session_create(shell, network, vcpu, input_files    , json, tmp, timest
     print response
 }
 
-function service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files, unfreeze_on_demand    , json, tmp, timestamp, signature, sig_input, sig_cmd, boot_content, line, input_files_json, response, domain_arr, n_dom, i) {
+function service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files, unfreeze_on_demand, vcpu, network    , json, tmp, timestamp, signature, sig_input, sig_cmd, boot_content, line, input_files_json, response, domain_arr, n_dom, i) {
     get_api_keys()
 
     # Build JSON payload
@@ -1529,6 +1529,14 @@ function service_create(name, ports, domains, service_type, bootstrap, bootstrap
     # Add unfreeze_on_demand if provided
     if (unfreeze_on_demand != "") {
         json = json ",\"unfreeze_on_demand\":" (unfreeze_on_demand ? "true" : "false")
+    }
+
+    if (vcpu != "") {
+        json = json ",\"vcpu\":" vcpu_int(vcpu)
+    }
+
+    if (network != "") {
+        json = json ",\"network_mode\":\"" escape_json(network) "\""
     }
 
     json = json "}"
@@ -2100,6 +2108,11 @@ function snapshot_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpo
         if (handle_sudo_challenge(response, "POST", endpoint, "{}")) {
             return
         }
+        exit 1
+    }
+
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
+        print RED "Error: HTTP " http_code RESET > "/dev/stderr"
         exit 1
     }
 
@@ -3693,15 +3706,58 @@ END {
     if (ARGV[1] == "service") {
         if (ARGC >= 3 && ARGV[2] == "--list") {
             service_list()
+        } else if (ARGC >= 4 && ARGV[2] == "--info") {
+            service_get(ARGV[3])
         } else if (ARGC >= 4 && ARGV[2] == "--destroy") {
             service_destroy(ARGV[3])
+        } else if (ARGC >= 4 && ARGV[2] == "--freeze") {
+            service_freeze(ARGV[3])
+        } else if (ARGC >= 4 && ARGV[2] == "--unfreeze") {
+            service_unfreeze(ARGV[3])
+        } else if (ARGC >= 4 && ARGV[2] == "--lock") {
+            service_lock(ARGV[3])
+        } else if (ARGC >= 4 && ARGV[2] == "--unlock") {
+            service_unlock(ARGV[3])
+        } else if (ARGC >= 4 && ARGV[2] == "--redeploy") {
+            redeploy_id = ARGV[3]
+            redeploy_bootstrap = ""
+            i = 4
+            while (i < ARGC) {
+                if (ARGV[i] == "--bootstrap" && i + 1 < ARGC) {
+                    redeploy_bootstrap = ARGV[i + 1]
+                    i += 2
+                } else {
+                    i++
+                }
+            }
+            service_redeploy(redeploy_id, redeploy_bootstrap)
+        } else if (ARGC >= 4 && ARGV[2] == "--logs") {
+            logs_id = ARGV[3]
+            logs_lines = ""
+            i = 4
+            while (i < ARGC) {
+                if (ARGV[i] == "--all") {
+                    logs_lines = ""
+                    i++
+                } else if (ARGV[i] == "--lines" && i + 1 < ARGC) {
+                    if (ARGV[i + 1] !~ /^[0-9]+$/) {
+                        print RED "Error: --lines requires a positive integer" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    logs_lines = ARGV[i + 1]
+                    i += 2
+                } else {
+                    i++
+                }
+            }
+            service_logs(logs_id, logs_lines)
         } else if (ARGC >= 4 && ARGV[2] == "--resize") {
-            # Parse -v for vcpu
+            # Parse -v/--vcpu for vcpu
             resize_id = ARGV[3]
             resize_vcpu = ""
             i = 4
             while (i < ARGC) {
-                if (ARGV[i] == "-v" && i + 1 < ARGC) {
+                if ((ARGV[i] == "-v" || ARGV[i] == "--vcpu") && i + 1 < ARGC) {
                     resize_vcpu = ARGV[i + 1]
                     i += 2
                 } else {
@@ -3818,6 +3874,9 @@ END {
             input_files = ""
             env_vars = ""
             env_file = ""
+            unfreeze_on_demand = ""
+            svc_vcpu = ""
+            svc_network = ""
 
             i = (ARGV[2] == "--create") ? 3 : 2
             while (i < ARGC) {
@@ -3850,6 +3909,15 @@ END {
                 } else if (ARGV[i] == "--env-file" && i + 1 < ARGC) {
                     env_file = ARGV[i + 1]
                     i += 2
+                } else if ((ARGV[i] == "-v" || ARGV[i] == "--vcpu") && i + 1 < ARGC) {
+                    svc_vcpu = ARGV[i + 1]
+                    i += 2
+                } else if ((ARGV[i] == "-n" || ARGV[i] == "--network") && i + 1 < ARGC) {
+                    svc_network = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--unfreeze-on-demand") {
+                    unfreeze_on_demand = 1
+                    i++
                 } else {
                     i++
                 }
@@ -3860,7 +3928,7 @@ END {
                 exit 1
             }
 
-            service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files)
+            service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files, unfreeze_on_demand, svc_vcpu, svc_network)
 
             # Auto-set vault if env vars were provided
             env_content = build_env_content(env_vars, env_file)

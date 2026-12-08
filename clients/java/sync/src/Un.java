@@ -2219,11 +2219,7 @@ public class Un {
             data.put("ports", portList);
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
-            if (bootstrap.startsWith("http://") || bootstrap.startsWith("https://")) {
-                data.put("bootstrap_url", bootstrap);
-            } else {
-                data.put("bootstrap", bootstrap);
-            }
+            data.put("bootstrap", bootstrap);
         }
         if (bootstrapContent != null) {
             data.put("bootstrap_content", bootstrapContent);
@@ -3466,7 +3462,9 @@ public class Un {
         String iid = validatePathSegment(imageId, "imageId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("name", name);
+        if (name != null && !name.isEmpty()) {
+            data.put("name", name);
+        }
         if (ports != null && !ports.isEmpty()) {
             List<Integer> portList = new ArrayList<>();
             for (String p : ports.split(",")) {
@@ -3479,11 +3477,7 @@ public class Un {
             data.put("ports", portList);
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
-            if (bootstrap.startsWith("http://") || bootstrap.startsWith("https://")) {
-                data.put("bootstrap_url", bootstrap);
-            } else {
-                data.put("bootstrap", bootstrap);
-            }
+            data.put("bootstrap", bootstrap);
         }
         if (networkMode != null && !networkMode.isEmpty()) {
             data.put("network_mode", networkMode);

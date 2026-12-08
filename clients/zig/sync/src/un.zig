@@ -2837,6 +2837,15 @@ pub fn main() !u8 {
         var bootstrap: ?[]const u8 = null;
         var bootstrap_file: ?[]const u8 = null;
         var info: ?[]const u8 = null;
+        var destroy: ?[]const u8 = null;
+        var freeze: ?[]const u8 = null;
+        var unfreeze: ?[]const u8 = null;
+        var lock: ?[]const u8 = null;
+        var unlock: ?[]const u8 = null;
+        var redeploy: ?[]const u8 = null;
+        var logs: ?[]const u8 = null;
+        var logs_all = false;
+        var network: ?[]const u8 = null;
         var execute_id: ?[]const u8 = null;
         var command: ?[]const u8 = null;
         var dump_bootstrap: ?[]const u8 = null;
@@ -2896,6 +2905,32 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--info") and i + 1 < args.len) {
                 i += 1;
                 info = args[i];
+            } else if (mem.eql(u8, args[i], "--destroy") and i + 1 < args.len) {
+                i += 1;
+                destroy = args[i];
+            } else if (mem.eql(u8, args[i], "--freeze") and i + 1 < args.len) {
+                i += 1;
+                freeze = args[i];
+            } else if (mem.eql(u8, args[i], "--unfreeze") and i + 1 < args.len) {
+                i += 1;
+                unfreeze = args[i];
+            } else if (mem.eql(u8, args[i], "--lock") and i + 1 < args.len) {
+                i += 1;
+                lock = args[i];
+            } else if (mem.eql(u8, args[i], "--unlock") and i + 1 < args.len) {
+                i += 1;
+                unlock = args[i];
+            } else if (mem.eql(u8, args[i], "--redeploy") and i + 1 < args.len) {
+                i += 1;
+                redeploy = args[i];
+            } else if (mem.eql(u8, args[i], "--logs") and i + 1 < args.len) {
+                i += 1;
+                logs = args[i];
+            } else if (mem.eql(u8, args[i], "--all")) {
+                logs_all = true;
+            } else if ((mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) and i + 1 < args.len) {
+                i += 1;
+                network = args[i];
             } else if (mem.eql(u8, args[i], "--execute") and i + 1 < args.len) {
                 i += 1;
                 execute_id = args[i];
@@ -2966,6 +3001,65 @@ pub fn main() !u8 {
         } else if (info) |inf| {
             if (!cliRequirePathId(inf)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{inf});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
+        } else if (destroy) |del_id| {
+            if (!cliRequirePathId(del_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{del_id});
+            defer allocator.free(path);
+            const success_msg = try std.fmt.allocPrint(allocator, "Service destroyed: {s}", .{del_id});
+            defer allocator.free(success_msg);
+            if (!try execDestructiveCurl(allocator, "DELETE", path, "", public_key, secret_key, success_msg)) return 1;
+        } else if (freeze) |frz_id| {
+            if (!cliRequirePathId(frz_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/freeze", .{frz_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
+        } else if (unfreeze) |unfrz_id| {
+            if (!cliRequirePathId(unfrz_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/unfreeze", .{unfrz_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
+        } else if (lock) |lock_id| {
+            if (!cliRequirePathId(lock_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/lock", .{lock_id});
+            defer allocator.free(path);
+            if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
+        } else if (unlock) |unlock_id| {
+            if (!cliRequirePathId(unlock_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/unlock", .{unlock_id});
+            defer allocator.free(path);
+            const success_msg = try std.fmt.allocPrint(allocator, "Service unlocked: {s}", .{unlock_id});
+            defer allocator.free(success_msg);
+            if (!try execDestructiveCurl(allocator, "POST", path, "", public_key, secret_key, success_msg)) return 1;
+        } else if (redeploy) |redeploy_id| {
+            if (!cliRequirePathId(redeploy_id)) return 1;
+            const path = try std.fmt.allocPrint(allocator, "/services/{s}/redeploy", .{redeploy_id});
+            defer allocator.free(path);
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            var has_field = false;
+            if (bootstrap) |b| {
+                try appendJsonField(&body, false, "bootstrap", b);
+                has_field = true;
+            }
+            if (bootstrap_file) |bf| {
+                const boot_content = fs.cwd().readFileAlloc(allocator, bf, 10 * 1024 * 1024) catch |err| {
+                    std.debug.print("\x1b[31mError: Bootstrap file not found: {s} ({})\x1b[0m\n", .{ bf, err });
+                    return 1;
+                };
+                defer allocator.free(boot_content);
+                try appendJsonField(&body, has_field, "bootstrap_content", boot_content);
+            }
+            try body.append('}');
+            if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
+        } else if (logs) |logs_id| {
+            if (!cliRequirePathId(logs_id)) return 1;
+            const path = if (logs_all)
+                try std.fmt.allocPrint(allocator, "/services/{s}/logs?all=true", .{logs_id})
+            else
+                try std.fmt.allocPrint(allocator, "/services/{s}/logs", .{logs_id});
             defer allocator.free(path);
             if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
         } else if (execute_id) |exec_id| {
@@ -3143,22 +3237,20 @@ pub fn main() !u8 {
                 };
                 defer allocator.free(boot_content);
                 try writer.writeAll(",\"bootstrap_content\":\"");
-                // Escape JSON
-                for (boot_content) |c| {
-                    switch (c) {
-                        '"' => try writer.writeAll("\\\""),
-                        '\\' => try writer.writeAll("\\\\"),
-                        '\n' => try writer.writeAll("\\n"),
-                        '\r' => try writer.writeAll("\\r"),
-                        '\t' => try writer.writeAll("\\t"),
-                        else => try writer.writeByte(c),
-                    }
-                }
+                try writeJsonEscaped(writer, boot_content);
                 try writer.writeAll("\"");
             }
             if (domains) |d| {
                 try writer.writeAll(",\"custom_domains\":");
                 try writeDomainsJson(writer, d);
+            }
+            if (vcpu > 0) {
+                try writer.print(",\"vcpu\":{d}", .{vcpu});
+            }
+            if (network) |net| {
+                try writer.writeAll(",\"network_mode\":\"");
+                try writeJsonEscaped(writer, net);
+                try writer.writeAll("\"");
             }
             if (unfreeze_on_demand) {
                 try writer.writeAll(",\"unfreeze_on_demand\":true");

@@ -2957,8 +2957,17 @@ pub fn create_service(
         if let Some(domains) = opts.domains {
             body["custom_domains"] = serde_json::json!(domains);
         }
+        if bootstrap.is_empty() {
+            if let Some(opt_bootstrap) = opts.bootstrap {
+                if !opt_bootstrap.is_empty() {
+                    body["bootstrap"] = serde_json::json!(opt_bootstrap);
+                }
+            }
+        }
         if let Some(bootstrap_url) = opts.bootstrap_url {
-            body["bootstrap_url"] = serde_json::json!(bootstrap_url);
+            if !bootstrap_url.is_empty() {
+                body["bootstrap"] = serde_json::json!(bootstrap_url);
+            }
         }
         if let Some(unfreeze_on_demand) = opts.unfreeze_on_demand {
             body["unfreeze_on_demand"] = serde_json::json!(unfreeze_on_demand);

@@ -2003,7 +2003,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputD
     }
 }
 
-void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey) {
+void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey, string snapshot = "", string snapshotName = "", bool hot = false) {
     if (list) {
         string authHeaders = buildAuthHeaders("GET", "/sessions", "", publicKey, secretKey);
         string cmd = format(`curl -s -X GET %s %s`, shellQuote(API_BASE ~ "/sessions"), authHeaders);
@@ -2015,6 +2015,11 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
         string path = format("/sessions/%s", pathId(kill));
         if (!execDestructiveCurl("DELETE", path, "", publicKey, secretKey,
                                  format("Session terminated: %s", kill))) exit(1);
+        return;
+    }
+
+    if (!snapshot.empty) {
+        writeln(snapshotSession(snapshot, snapshotName, hot, publicKey, secretKey));
         return;
     }
 
@@ -2033,7 +2038,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     writeln(execCurl(cmd));
 }
 
-void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "") {
+void cmdService(string name, string ports, string bootstrap, string bootstrapFile, string type, bool list, string info, string logs, string tail, string sleep, string wake, string destroy, string resize, int resizeVcpu, string execute, string command, string dumpBootstrap, string dumpFile, string unfreezeOnDemand, bool unfreezeOnDemandEnabled, bool createUnfreezeOnDemand, string network, int vcpu, string[] inputFiles, string[] svcEnvs, string svcEnvFile, string envAction, string envTarget, string publicKey, string secretKey, string domains = "", string snapshot = "", string snapshotName = "", bool hot = false) {
     // Handle env subcommand
     if (!envAction.empty) {
         cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey);
@@ -2100,6 +2105,11 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
     if (!destroy.empty) {
         string path = format("/services/%s", pathId(destroy));
         execDestructiveCurl("DELETE", path, "", publicKey, secretKey, format("Service destroyed: %s", destroy));
+        return;
+    }
+
+    if (!snapshot.empty) {
+        writeln(snapshotService(snapshot, snapshotName, hot, publicKey, secretKey));
         return;
     }
 
@@ -2992,7 +3002,7 @@ int main(string[] args) {
     if (args.length < 2) {
         stderr.writefln("Usage: %s [options] <source_file>", args[0]);
         stderr.writefln("       %s languages [--json]", args[0]);
-        stderr.writefln("       %s session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]", args[0]);
+        stderr.writefln("       %s session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name NAME] [--hot]]", args[0]);
         stderr.writefln("       %s service [options]", args[0]);
         stderr.writefln("       %s service env <action> <service_id> [options]", args[0]);
         stderr.writefln("       %s image [options]", args[0]);
@@ -3026,6 +3036,8 @@ int main(string[] args) {
         bool list = false;
         string kill, shell, network;
         string boost, unboost;
+        string snapshot, snapshotName;
+        bool hot = false;
         int vcpu = 0;
         bool vcpuSet = false;
         bool tmux = false, screen = false;
@@ -3048,6 +3060,21 @@ int main(string[] args) {
                 }
                 unboost = args[++i];
             }
+            else if (args[i] == "--snapshot") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --snapshot requires a session ID%s", RED, RESET);
+                    return 1;
+                }
+                snapshot = args[++i];
+            }
+            else if (args[i] == "--snapshot-name") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --snapshot-name requires a name%s", RED, RESET);
+                    return 1;
+                }
+                snapshotName = args[++i];
+            }
+            else if (args[i] == "--hot") hot = true;
             else if (args[i] == "--shell" && i+1 < args.length) shell = args[++i];
             else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
             else if (args[i] == "-v" || args[i] == "--vcpu") {
@@ -3088,7 +3115,7 @@ int main(string[] args) {
             return 0;
         }
 
-        cmdSession(list, kill, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey);
+        cmdSession(list, kill, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey, snapshot, snapshotName, hot);
         return 0;
     }
 
@@ -3105,6 +3132,8 @@ int main(string[] args) {
         string svcEnvFile;
         string envAction, envTarget;
         string domains;
+        string snapshot, snapshotName;
+        bool hot = false;
 
         // Check for env subcommand
         if (args.length > 2 && args[2] == "env") {
@@ -3134,6 +3163,21 @@ int main(string[] args) {
             else if (args[i] == "--freeze" && i+1 < args.length) sleep = args[++i];
             else if (args[i] == "--unfreeze" && i+1 < args.length) wake = args[++i];
             else if (args[i] == "--destroy" && i+1 < args.length) destroy = args[++i];
+            else if (args[i] == "--snapshot") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --snapshot requires a service ID%s", RED, RESET);
+                    return 1;
+                }
+                snapshot = args[++i];
+            }
+            else if (args[i] == "--snapshot-name") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --snapshot-name requires a name%s", RED, RESET);
+                    return 1;
+                }
+                snapshotName = args[++i];
+            }
+            else if (args[i] == "--hot") hot = true;
             else if (args[i] == "--resize" && i+1 < args.length) resize = args[++i];
             else if (args[i] == "--vcpu" && i+1 < args.length) resizeVcpu = to!int(args[++i]);
             else if (args[i] == "--execute" && i+1 < args.length) execute = args[++i];
@@ -3152,7 +3196,7 @@ int main(string[] args) {
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
-        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains);
+        cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains, snapshot, snapshotName, hot);
         return 0;
     }
 

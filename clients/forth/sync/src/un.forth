@@ -952,7 +952,7 @@ variable pa-i
     script-run
 ;
 
-\ Service redeploy (re-run bootstrap in place)
+\ Service redeploy (re-run bootstrap in place, optional --bootstrap / --bootstrap-file)
 : service-redeploy ( addr len -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
     script-begin >r
@@ -965,11 +965,36 @@ variable pa-i
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" BODY='{}'" r@ write-line throw
+    s\" BOOTSTRAP=''; BOOTSTRAP_FILE=''" r@ write-line throw
+    4 r@ write-set-args
+    s\" while [ $# -gt 0 ]; do" r@ write-line throw
+    s\"   case \"$1\" in" r@ write-line throw
+    s\"     --bootstrap)" r@ write-line throw
+    s\"       if [ $# -lt 2 ]; then echo 'Error: --bootstrap requires a value' >&2; exit 1; fi" r@ write-line throw
+    s\"       shift; BOOTSTRAP=$1 ;;" r@ write-line throw
+    s\"     --bootstrap=*) BOOTSTRAP=${1#--bootstrap=} ;;" r@ write-line throw
+    s\"     --bootstrap-file)" r@ write-line throw
+    s\"       if [ $# -lt 2 ]; then echo 'Error: --bootstrap-file requires a path' >&2; exit 1; fi" r@ write-line throw
+    s\"       shift; BOOTSTRAP_FILE=$1 ;;" r@ write-line throw
+    s\"     --bootstrap-file=*) BOOTSTRAP_FILE=${1#--bootstrap-file=} ;;" r@ write-line throw
+    s\"   esac" r@ write-line throw
+    s\"   shift" r@ write-line throw
+    s\" done" r@ write-line throw
+    s\" BODY=$(jq -cn --arg b \"$BOOTSTRAP\" 'if $b != \"\" then {bootstrap: $b} else {} end') || exit 1" r@ write-line throw
+    s\" if [ -n \"$BOOTSTRAP_FILE\" ]; then" r@ write-line throw
+    s\"   [ ! -f \"$BOOTSTRAP_FILE\" ] && printf '\\033[31mError: Bootstrap file not found: %s\\033[0m\\n' \"$BOOTSTRAP_FILE\" >&2 && exit 1" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --rawfile bc \"$BOOTSTRAP_FILE\" '. + {bootstrap_content: $bc}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/redeploy:$BODY\"" r@ write-line throw
-    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/redeploy\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && printf '\\033[32mService redeployed: %s\\033[0m\\n' \"$SERVICE_ID\"" r@ write-line throw
+    s\" SIGNATURE=$(printf '%s' \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -w '\\n%{http_code}' -X POST \"$UN_API/services/$SERVICE_ID/redeploy\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit $?" r@ write-line throw
+    s\" HTTP_CODE=$(printf '%s\\n' \"$RESP\" | tail -n1)" r@ write-line throw
+    s\" RESP_BODY=$(printf '%s\\n' \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in" r@ write-line throw
+    s\"   2[0-9][0-9]) printf '\\033[32mService redeployed: %s\\033[0m\\n' \"$SERVICE_ID\" ;;" r@ write-line throw
+    s\"   *) printf '\\033[31mError: HTTP %s\\033[0m\\n' \"$HTTP_CODE\" >&2; [ -n \"$RESP_BODY\" ] && printf '%s\\n' \"$RESP_BODY\" >&2; exit 1 ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
     2drop
     r> close-file throw
     script-run

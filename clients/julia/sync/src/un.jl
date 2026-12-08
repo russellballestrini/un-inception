@@ -871,6 +871,18 @@ function cmd_session(args)
         return
     end
 
+    if args["snapshot"] !== nothing
+        snap_name = args["snapshot-name"]
+        hot = args["hot"] == true
+        snap_id = snapshot_session(String(args["snapshot"]);
+            name=snap_name === nothing ? nothing : String(snap_name),
+            hot=hot,
+            public_key=public_key,
+            secret_key=secret_key)
+        println("$(GREEN)Snapshot created: $(snap_id)$(RESET)")
+        return
+    end
+
     # Create new session
     payload = with_os!(Dict{String,Any}("shell" => "bash"), TARGET_OS[])
 
@@ -963,6 +975,18 @@ function cmd_service(args)
     if args["destroy"] !== nothing
         api_request_with_sudo("/services/$(validate_resource_id(args["destroy"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Service destroyed: $(args["destroy"])$(RESET)")
+        return
+    end
+
+    if args["snapshot"] !== nothing
+        snap_name = args["snapshot-name"]
+        hot = args["hot"] == true
+        snap_id = snapshot_service(String(args["snapshot"]);
+            name=snap_name === nothing ? nothing : String(snap_name),
+            hot=hot,
+            public_key=public_key,
+            secret_key=secret_key)
+        println("$(GREEN)Snapshot created: $(snap_id)$(RESET)")
         return
     end
 
@@ -1709,6 +1733,13 @@ function main()
             help = "Boost session vCPU (1-8, default 2; combine with --vcpu/-v)"
         "--unboost"
             help = "Remove session vCPU boost"
+        "--snapshot"
+            help = "Create snapshot of session"
+        "--snapshot-name"
+            help = "Name for snapshot"
+        "--hot"
+            help = "Take live snapshot without freezing"
+            action = :store_true
         "--vcpu", "-v"
             help = "vCPU count (1-8)"
             arg_type = Int
@@ -1769,6 +1800,13 @@ function main()
             help = "Unfreeze service"
         "--destroy"
             help = "Destroy service"
+        "--snapshot"
+            help = "Create snapshot of service"
+        "--snapshot-name"
+            help = "Name for snapshot"
+        "--hot"
+            help = "Take live snapshot without freezing"
+            action = :store_true
         "--resize"
             help = "Resize service (requires --vcpu N)"
         "--unfreeze-on-demand"
@@ -2924,7 +2962,7 @@ function snapshot_session(session_id::String;
     end
 
     result = api_request("/sessions/$(validate_resource_id(session_id))/snapshot", pk, sk, method="POST", data=payload)
-    return get(result, "id", "")
+    return get(result, "id", get(result, "snapshot_id", ""))
 end
 
 """
@@ -2952,7 +2990,7 @@ function snapshot_service(service_id::String;
     end
 
     result = api_request("/services/$(validate_resource_id(service_id))/snapshot", pk, sk, method="POST", data=payload)
-    return get(result, "id", "")
+    return get(result, "id", get(result, "snapshot_id", ""))
 end
 
 """

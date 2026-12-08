@@ -1614,7 +1614,7 @@ class Unsandbox {
      * @param string $serviceId Service ID
      * @param string|null $publicKey Optional API key
      * @param string|null $secretKey Optional API secret
-     * @param array $opts Optional parameters: 'input_files'
+     * @param array $opts Optional parameters: 'input_files', 'bootstrap', 'bootstrap_content'
      * @return array Response array with redeploy confirmation
      * @throws CredentialsException Missing credentials
      * @throws ApiException API request failed
@@ -1625,6 +1625,12 @@ class Unsandbox {
         $data = [];
         if (isset($opts['input_files'])) {
             $data['input_files'] = $opts['input_files'];
+        }
+        if (isset($opts['bootstrap']) && $opts['bootstrap'] !== '') {
+            $data['bootstrap'] = $opts['bootstrap'];
+        }
+        if (isset($opts['bootstrap_content']) && $opts['bootstrap_content'] !== '') {
+            $data['bootstrap_content'] = $opts['bootstrap_content'];
         }
         return $this->makeRequest('POST', "/services/{$sid}/redeploy", $publicKey, $secretKey, $data);
     }
@@ -3842,13 +3848,28 @@ HELP;
             if (!empty($inputFiles)) {
                 $redeployOpts['input_files'] = $inputFiles;
             }
+            if ($serviceOpts['bootstrap'] !== null && $serviceOpts['bootstrap'] !== '') {
+                $redeployOpts['bootstrap'] = $serviceOpts['bootstrap'];
+            }
+            if ($serviceOpts['bootstrap_file'] !== null && $serviceOpts['bootstrap_file'] !== '') {
+                if (!file_exists($serviceOpts['bootstrap_file'])) {
+                    $this->cliError("Bootstrap file not found: " . $serviceOpts['bootstrap_file']);
+                    exit(1);
+                }
+                $content = @file_get_contents($serviceOpts['bootstrap_file']);
+                if ($content === false) {
+                    $this->cliError("Failed to read bootstrap file: " . $serviceOpts['bootstrap_file']);
+                    exit(1);
+                }
+                $redeployOpts['bootstrap_content'] = $content;
+            }
             $result = $this->redeployService($serviceOpts['redeploy'], null, null, $redeployOpts);
             echo "Service redeploying: " . $serviceOpts['redeploy'] . "\n";
             return;
         }
 
         if ($serviceOpts['snapshot']) {
-            $snapshotId = $this->serviceSnapshot($serviceOpts['snapshot'], null, null, $serviceOpts['snapshot_name']);
+            $snapshotId = $this->serviceSnapshot($serviceOpts['snapshot'], null, null, $serviceOpts['snapshot_name'], $serviceOpts['hot']);
             echo "Snapshot created: {$snapshotId}\n";
             return;
         }
@@ -3978,6 +3999,7 @@ HELP;
             'execute_cmd' => null,
             'snapshot' => null,
             'snapshot_name' => null,
+            'hot' => false,
             'unfreeze_on_demand' => false,
             'set_unfreeze_on_demand' => null,
             'set_unfreeze_on_demand_enabled' => null,
@@ -4052,6 +4074,8 @@ HELP;
             } elseif ($arg === '--snapshot-name') {
                 $i++;
                 $opts['snapshot_name'] = $args[$i] ?? null;
+            } elseif ($arg === '--hot') {
+                $opts['hot'] = true;
             } elseif ($arg === '--unfreeze-on-demand') {
                 $opts['unfreeze_on_demand'] = true;
             } elseif ($arg === '--set-unfreeze-on-demand') {

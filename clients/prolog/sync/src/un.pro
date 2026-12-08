@@ -785,13 +785,36 @@ service_resize(ServiceId, Vcpu) :-
         [Vcpu, Vcpu, Ram]),
     signed_shell(SecretKey, Cmd, 0).
 
-% Service redeploy (re-run bootstrap in place)
+% Service redeploy (re-run bootstrap in place, optional --bootstrap / --bootstrap-file)
 service_redeploy(ServiceId) :-
+    service_redeploy(ServiceId, '', '').
+
+service_redeploy(ServiceId, Bootstrap, BootstrapFile) :-
     get_secret_key(SecretKey),
-    set_path_id(ServiceId),
-    format(atom(Cmd),
-        'BODY=\'{}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/redeploy:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/redeploy" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mService redeployed: $UN_ID\\x1b[0m"',
-        []),
+    (   BootstrapFile \= '', \+ exists_file(BootstrapFile)
+    ->  format(user_error, 'Error: Bootstrap file not found: ~w~n', [BootstrapFile]),
+        halt(1)
+    ;   true
+    ),
+    un_env(['UN_ID'=ServiceId, 'UN_BOOTSTRAP'=Bootstrap, 'UN_BOOTSTRAP_FILE'=BootstrapFile]),
+    atomic_list_concat([
+        'BODY=$(jq -cn \'if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end\') || exit 1; ',
+        'if [ -n "$UN_BOOTSTRAP_FILE" ]; then ',
+        'BODY=$(printf %s "$BODY" | jq -c --rawfile bc "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $bc}\') || exit 1; ',
+        'fi; ',
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/redeploy:$BODY"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/services/$UN_ID/redeploy" ',
+        '-H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) echo -e "\\x1b[32mService redeployed: $UN_ID\\x1b[0m" ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
     signed_shell(SecretKey, Cmd, 0).
 
 % Service set unfreeze on demand
@@ -1412,6 +1435,26 @@ parse_env_args(['--env-file', EnvFileVal|Rest], Envs, _, EnvsOut, EnvFileOut) :-
 parse_env_args([_|Rest], Envs, EnvFile, EnvsOut, EnvFileOut) :-
     parse_env_args(Rest, Envs, EnvFile, EnvsOut, EnvFileOut).
 
+% Parse optional --bootstrap / --bootstrap-file flags after --redeploy ID
+parse_redeploy_opts([], Bootstrap, BootstrapFile, Bootstrap, BootstrapFile).
+parse_redeploy_opts(['--bootstrap', Val|Rest], _, BootstrapFile, BootstrapOut, BootstrapFileOut) :- !,
+    parse_redeploy_opts(Rest, Val, BootstrapFile, BootstrapOut, BootstrapFileOut).
+parse_redeploy_opts(['--bootstrap'], _, _, _, _) :- !,
+    write(user_error, 'Error: --bootstrap requires a value\n'),
+    halt(1).
+parse_redeploy_opts(['--bootstrap-file', Val|Rest], Bootstrap, _, BootstrapOut, BootstrapFileOut) :- !,
+    parse_redeploy_opts(Rest, Bootstrap, Val, BootstrapOut, BootstrapFileOut).
+parse_redeploy_opts(['--bootstrap-file'], _, _, _, _) :- !,
+    write(user_error, 'Error: --bootstrap-file requires a path\n'),
+    halt(1).
+parse_redeploy_opts([Arg|Rest], Bootstrap, BootstrapFile, BootstrapOut, BootstrapFileOut) :-
+    (   atom(Arg), atom_concat('--bootstrap=', BVal, Arg)
+    ->  parse_redeploy_opts(Rest, BVal, BootstrapFile, BootstrapOut, BootstrapFileOut)
+    ;   atom(Arg), atom_concat('--bootstrap-file=', BFVal, Arg)
+    ->  parse_redeploy_opts(Rest, Bootstrap, BFVal, BootstrapOut, BootstrapFileOut)
+    ;   parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, BootstrapOut, BootstrapFileOut)
+    ).
+
 % Parse service arguments
 parse_service_args([], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, create, InputFiles) :-
     (   Name \= ''
@@ -1434,7 +1477,12 @@ parse_service_args(['--unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :-
 parse_service_args(['--destroy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_destroy(ServiceId)).
 parse_service_args(['--lock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_lock(ServiceId)).
 parse_service_args(['--unlock', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_unlock(ServiceId)).
-parse_service_args(['--redeploy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_redeploy(ServiceId).
+parse_service_args(['--redeploy', ServiceId|Rest], _, _, Bootstrap, BootstrapFile, _, _, _, _, _, _) :- !,
+    parse_redeploy_opts(Rest, Bootstrap, BootstrapFile, FinalBootstrap, FinalBootstrapFile),
+    or_halt(service_redeploy(ServiceId, FinalBootstrap, FinalBootstrapFile)).
+parse_service_args(['--redeploy'], _, _, _, _, _, _, _, _, _, _) :- !,
+    write(user_error, 'Error: --redeploy requires service ID\n'),
+    halt(1).
 parse_service_args(['--resize', ServiceId, '--vcpu', VcpuAtom|_], _, _, _, _, _, _, _, _, _, _) :-
     atom_number(VcpuAtom, Vcpu),
     !,

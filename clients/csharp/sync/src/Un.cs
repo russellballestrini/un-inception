@@ -347,6 +347,15 @@ class Un
             return;
         }
 
+        if (args.SessionSnapshot != null)
+        {
+            var snapPayload = new Dictionary<string, object> { ["hot"] = args.SnapshotHot };
+            if (args.SnapshotName != null) snapPayload["name"] = args.SnapshotName;
+            var snapResult = ApiRequest($"/sessions/{Un.Seg(args.SessionSnapshot)}/snapshot", "POST", snapPayload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Snapshot created: {IdFrom(snapResult, "snapshot_id", "id")}{RESET}");
+            return;
+        }
+
         var payload = new Dictionary<string, object>
         {
             ["shell"] = args.SessionShell ?? "bash"
@@ -1349,6 +1358,29 @@ class Un
         {
             ApiRequestWithSudo($"/services/{Un.Seg(args.ServiceDestroy)}", "DELETE", null, publicKey, secretKey);
             Console.WriteLine($"{GREEN}Service destroyed: {args.ServiceDestroy}{RESET}");
+            return;
+        }
+
+        if (args.ServiceSnapshot != null)
+        {
+            var snapPayload = new Dictionary<string, object> { ["hot"] = args.SnapshotHot };
+            if (args.SnapshotName != null) snapPayload["name"] = args.SnapshotName;
+            var snapResult = ApiRequest($"/services/{Un.Seg(args.ServiceSnapshot)}/snapshot", "POST", snapPayload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Snapshot created: {IdFrom(snapResult, "snapshot_id", "id")}{RESET}");
+            return;
+        }
+
+        if (args.ServiceLock != null)
+        {
+            ApiRequest($"/services/{Un.Seg(args.ServiceLock)}/lock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Service locked: {args.ServiceLock}{RESET}");
+            return;
+        }
+
+        if (args.ServiceUnlock != null)
+        {
+            ApiRequestWithSudo($"/services/{Un.Seg(args.ServiceUnlock)}/unlock", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Service unlocked: {args.ServiceUnlock}{RESET}");
             return;
         }
 
@@ -2378,6 +2410,7 @@ class Un
         public string SessionKill = null;
         public string SessionBoost = null;
         public string SessionUnboost = null;
+        public string SessionSnapshot = null;
         public bool ServiceList = false;
         public string ServiceName = null;
         public string ServicePorts = null;
@@ -2402,6 +2435,11 @@ class Un
         public bool ServiceShowFreezePageEnabled = true;
         public bool ServiceCreateUnfreezeOnDemand = false;
         public string ServiceRedeploy = null;
+        public string ServiceSnapshot = null;
+        public string ServiceLock = null;
+        public string ServiceUnlock = null;
+        public string SnapshotName = null;
+        public bool SnapshotHot = false;
         public string EnvFile = null;
         public string EnvAction = null;
         public string EnvTarget = null;
@@ -2550,13 +2588,36 @@ class Un
                 var val = args[++i];
                 if (result.Command == "snapshot") result.SnapshotLock = val;
                 else if (result.Command == "image") result.ImageLock = val;
+                else if (result.Command == "service") result.ServiceLock = val;
             }
             else if (arg == "--unlock")
             {
                 var val = args[++i];
                 if (result.Command == "snapshot") result.SnapshotUnlock = val;
                 else if (result.Command == "image") result.ImageUnlock = val;
+                else if (result.Command == "service") result.ServiceUnlock = val;
             }
+            else if (arg == "--snapshot")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"{RED}Error: --snapshot requires an ID{RESET}");
+                    Environment.Exit(1);
+                }
+                var val = args[++i];
+                if (result.Command == "session") result.SessionSnapshot = val;
+                else if (result.Command == "service") result.ServiceSnapshot = val;
+            }
+            else if (arg == "--snapshot-name")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"{RED}Error: --snapshot-name requires a name{RESET}");
+                    Environment.Exit(1);
+                }
+                result.SnapshotName = args[++i];
+            }
+            else if (arg == "--hot") result.SnapshotHot = true;
             else if (arg == "--clone")
             {
                 var val = args[++i];

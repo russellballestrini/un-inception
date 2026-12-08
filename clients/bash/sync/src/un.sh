@@ -1984,6 +1984,7 @@ cmd_session() {
     local target=""
     local snapshot_name=""
     local hot="false"
+    local vcpu=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1997,6 +1998,7 @@ cmd_session() {
             --unfreeze) action="unfreeze"; target="$2"; shift ;;
             --boost) action="boost"; target="$2"; shift ;;
             --unboost) action="unboost"; target="$2"; shift ;;
+            -v|--vcpu) vcpu="$2"; shift ;;
             *) ;;
         esac
         shift
@@ -2024,7 +2026,7 @@ cmd_session() {
             echo -e "${GREEN}Session unfreezing: $target${RESET}"
             ;;
         boost)
-            session_boost "$target"
+            session_boost "$target" ${vcpu:+"$vcpu"}
             echo -e "${GREEN}Session boosted: $target${RESET}"
             ;;
         unboost)

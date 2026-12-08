@@ -2129,11 +2129,7 @@ public class UnsandboxAsync {
             data.put("ports", portList);
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
-            if (bootstrap.startsWith("http://") || bootstrap.startsWith("https://")) {
-                data.put("bootstrap_url", bootstrap);
-            } else {
-                data.put("bootstrap", bootstrap);
-            }
+            data.put("bootstrap", bootstrap);
         }
         if (bootstrapContent != null) {
             data.put("bootstrap_content", bootstrapContent);

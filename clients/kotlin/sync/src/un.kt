@@ -241,6 +241,7 @@ data class Args(
     var sessionKill: String? = null,
     var sessionBoost: String? = null,
     var sessionUnboost: String? = null,
+    var sessionSnapshot: String? = null,
     var serviceList: Boolean = false,
     var serviceName: String? = null,
     var servicePorts: String? = null,
@@ -254,6 +255,9 @@ data class Args(
     var serviceSleep: String? = null,
     var serviceWake: String? = null,
     var serviceDestroy: String? = null,
+    var serviceSnapshot: String? = null,
+    var snapshotName: String? = null,
+    var snapshotHot: Boolean = false,
     var serviceExecute: String? = null,
     var serviceCommand: String? = null,
     var serviceDumpBootstrap: String? = null,
@@ -497,6 +501,12 @@ fun cmdSession(args: Args) {
         return
     }
 
+    if (args.sessionSnapshot != null) {
+        val snapId = snapshotSession(args.sessionSnapshot!!, args.snapshotName, args.snapshotHot, publicKey, secretKey)
+        println("${GREEN}Snapshot created: ${snapId ?: "N/A"}${RESET}")
+        return
+    }
+
     val payload = mutableMapOf<String, Any>(
         "shell" to (args.sessionShell ?: "bash")
     )
@@ -597,6 +607,12 @@ fun cmdService(args: Args) {
     if (args.serviceDestroy != null) {
         apiRequestDestructive("/services/${pathSeg(args.serviceDestroy)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Service destroyed: ${args.serviceDestroy}${RESET}")
+        return
+    }
+
+    if (args.serviceSnapshot != null) {
+        val snapId = snapshotService(args.serviceSnapshot!!, args.snapshotName, args.snapshotHot, publicKey, secretKey)
+        println("${GREEN}Snapshot created: ${snapId ?: "N/A"}${RESET}")
         return
     }
 
@@ -2068,6 +2084,25 @@ fun parseArgs(args: Array<String>): Args {
                 }
                 result.sessionUnboost = args[++i]
             }
+            "--snapshot" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --snapshot requires an ID${RESET}")
+                    exitProcess(1)
+                }
+                val id = args[++i]
+                when (result.command) {
+                    "session" -> result.sessionSnapshot = id
+                    "service" -> result.serviceSnapshot = id
+                }
+            }
+            "--snapshot-name" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --snapshot-name requires a name${RESET}")
+                    exitProcess(1)
+                }
+                result.snapshotName = args[++i]
+            }
+            "--hot" -> result.snapshotHot = true
             "--name" -> {
                 when (result.command) {
                     "image" -> result.imageName = args[++i]
