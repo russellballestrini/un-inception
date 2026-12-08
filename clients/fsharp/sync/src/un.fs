@@ -691,8 +691,20 @@ let firstOf (result: Map<string, obj>) (keys: string list) : string option =
         | Some v when not (isNull v) && v.ToString() <> "" -> Some (v.ToString())
         | _ -> None)
 
+// Job payloads may nest stdout/stderr/exit_code under "result": when our raw
+// body has no top-level stdout and "result" is an object, its fields win.
+let unwrapJobResult (raw: string) (job: Map<string, obj>) : Map<string, obj> =
+    if (jsonTopRaw raw "stdout").IsSome then job
+    else
+        match jsonTopRaw raw "result" with
+        | Some r when r.StartsWith("{") ->
+            parseJson r |> Map.fold (fun acc k v -> Map.add k v acc) job
+        | _ -> job
+
 // POST /services/:id/execute may answer 202 with only a job_id; poll
 // GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+// Bounded by a 600s deadline and a poll cap: a job that never finishes is a
+// loud failure, never a hang.
 let awaitServiceExecJob (result: Map<string, obj>) (publicKey: string) (secretKey: string) : Map<string, obj> =
     if result.ContainsKey "stdout" then result
     else
@@ -702,14 +714,21 @@ let awaitServiceExecJob (result: Map<string, obj>) (publicKey: string) (secretKe
             let jobPath = sprintf "/jobs/%s" (validatePathId jobId)
             let pollDelays = [| 300; 450; 700; 900; 650; 1600; 2000 |]
             let terminal = set [ "completed"; "failed"; "timeout"; "cancelled" ]
+            let maxPolls = 900
+            let deadline = TimeSpan.FromSeconds(600.0)
+            let clock = System.Diagnostics.Stopwatch.StartNew()
             let mutable pollCount = 0
             let mutable finished : Map<string, obj> option = None
             while finished.IsNone do
+                if pollCount >= maxPolls || clock.Elapsed >= deadline then
+                    eprintfn "%sError: job %s did not finish within %.0fs (%d polls)%s" red jobId clock.Elapsed.TotalSeconds pollCount reset
+                    exit 1
                 System.Threading.Thread.Sleep(pollDelays.[min pollCount (pollDelays.Length - 1)])
                 pollCount <- pollCount + 1
-                let job = apiRequest jobPath "GET" None publicKey secretKey
+                let jobRaw = apiRequestRaw jobPath "GET" None publicKey secretKey
+                let job = parseJson jobRaw
                 match firstOf job ["status"] with
-                | Some status when terminal.Contains status -> finished <- Some job
+                | Some status when terminal.Contains status -> finished <- Some (unwrapJobResult jobRaw job)
                 | _ -> ()
             finished.Value
 

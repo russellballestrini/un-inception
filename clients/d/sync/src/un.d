@@ -1778,6 +1778,42 @@ JSONValue pollServiceJob(string jobId, string publicKey, string secretKey) {
     }
 }
 
+// Resolve an execute-style response: parse it, poll HTTP 202 {"job_id":...}
+// (no stdout) to a terminal job, and pick our output object (nested
+// "result" when top-level stdout is absent). Sets status and a clamped
+// exit code (1..255 for any non-zero remote code; 1 on failed/timeout/
+// cancelled jobs without a code). Exits on an unparseable response.
+JSONValue resolveServiceExec(string result, string publicKey, string secretKey,
+                             out JSONValue root, out string status, out int code) {
+    try { root = parseJSON(result); } catch (Exception) {}
+    if (root.type == JSONType.object && !jStr(root, "job_id").empty &&
+        ("stdout" in root.object) is null) {
+        root = pollServiceJob(jStr(root, "job_id"), publicKey, secretKey);
+    }
+    if (root.type != JSONType.object) {
+        stderr.writefln("%sError: unexpected response: %s%s", RED, result, RESET);
+        exit(1);
+    }
+    JSONValue out_ = root;
+    if (("stdout" in root.object) is null && ("result" in root.object) !is null &&
+        root.object["result"].type == JSONType.object) out_ = root.object["result"];
+
+    status = jStr(root, "status");
+    long raw = 0;
+    foreach (src; [out_, root]) {
+        if (src.type != JSONType.object) continue;
+        auto ec = "exit_code" in src.object;
+        if (ec is null) continue;
+        if (ec.type == JSONType.integer) { raw = ec.integer; break; }
+        if (ec.type == JSONType.uinteger) { raw = cast(long) ec.uinteger; break; }
+    }
+    if (raw == 0) code = 0;
+    else if (raw >= 1 && raw <= 255) code = cast(int) raw;
+    else code = 1;
+    if (code == 0 && (status == "failed" || status == "timeout" || status == "cancelled")) code = 1;
+    return out_;
+}
+
 // Strict basename check for a server-supplied artifact filename: non-empty,
 // at most 255 bytes, not "." or "..", no leading "-", no "/" or "\\", and no
 // control bytes (< 0x20) or DEL (0x7F).
@@ -1912,17 +1948,34 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string outputD
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute"), authHeaders, bodyFile(json));
     string result = execCurl(cmd);
 
-    writeln(result);
+    JSONValue root;
+    string status;
+    int exitCode;
+    JSONValue out_ = resolveServiceExec(result, publicKey, secretKey, root, status, exitCode);
+    write(jStr(out_, "stdout"));
+    stdout.flush();
+    stderr.write(jStr(out_, "stderr"));
+    stderr.flush();
+
+    if (status == "failed" || status == "timeout" || status == "cancelled") {
+        string err = jStr(root, "error");
+        stderr.writefln("%sError: execute job %s%s%s", RED, status,
+                        err.empty ? "" : ": " ~ err, RESET);
+    }
 
     if (artifacts) {
-        JSONValue root;
-        try { root = parseJSON(result); } catch (Exception) {}
-        int failures = saveArtifacts(root, outputDir);
+        // Artifacts may sit at top level or nested under "result".
+        JSONValue artSrc = root;
+        auto top = "artifacts" in root.object;
+        if ((top is null || top.type != JSONType.array) && out_.type == JSONType.object &&
+            ("artifacts" in out_.object) !is null) artSrc = out_;
+        int failures = saveArtifacts(artSrc, outputDir);
         if (failures > 0) {
             stderr.writefln("%sError: %d artifact(s) could not be saved%s", RED, failures, RESET);
-            exit(1);
+            exit(exitCode != 0 ? exitCode : 1);
         }
     }
+    if (exitCode != 0) exit(exitCode);
 }
 
 void cmdSession(bool list, string kill, string shell, string network, int vcpu, bool tmux, bool screen, string[] inputFiles, string publicKey, string secretKey) {

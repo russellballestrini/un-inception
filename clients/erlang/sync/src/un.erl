@@ -104,7 +104,16 @@ execute(Language, Code) ->
 execute(Language, Code, Opts) ->
     Json = build_execute_json_full(Language, Code, Opts),
     Response = api_post("/execute", Json, Opts),
-    parse_result(Response).
+    %% HTTP 202: job_id without stdout means our job is still running; poll it
+    %% to a terminal state instead of returning an empty fake success.
+    Data = json_map(Response),
+    JobId = extract_json_field(Response, "job_id"),
+    Pending = JobId =/= "" andalso not maps:is_key("stdout", Data)
+        andalso not is_map(maps:get("result", Data, undefined)),
+    case Pending of
+        true -> wait_job(JobId, Opts);
+        false -> parse_result(Response)
+    end.
 
 %% @doc Execute code asynchronously, returning a job ID.
 execute_async(Language, Code) ->
@@ -1265,7 +1274,7 @@ execute_command(Args) ->
 run_execute(Language, Code, Opts) ->
     WantArtifacts = maps:get(artifacts, Opts, false),
     ApiKey = get_api_key(),
-    TmpFile = write_temp_file(build_json(Language, Code, WantArtifacts)),
+    TmpFile = write_temp_file(build_json(Language, Code, WantArtifacts, Opts)),
     Response = try curl_post(ApiKey, "/execute", TmpFile)
                after file:delete(TmpFile)
                end,
@@ -1302,7 +1311,8 @@ put_text(_Dev, _S) ->
 
 %% A 202 answer carries job_id and no stdout: poll GET /jobs/:id until
 %% completed / failed / timeout / cancelled. Never an empty success.
-execute_await(ApiKey, Data) ->
+execute_await(ApiKey, Data0) ->
+    Data = unwrap_job_result(Data0),
     JobId = maps:get("job_id", Data, undefined),
     case is_list(JobId) andalso JobId =/= "" andalso not maps:is_key("stdout", Data) of
         true -> poll_execute_job(ApiKey, job_path_id(JobId), 0);
@@ -1323,9 +1333,19 @@ poll_execute_job(ApiKey, JobId, Polls) ->
     timer:sleep(lists:nth(min(Polls, length(Delays) - 1) + 1, Delays)),
     Data = json_map(curl_get(ApiKey, "/jobs/" ++ JobId)),
     case maps:get("status", Data, undefined) of
-        S when S == "completed"; S == "failed"; S == "timeout"; S == "cancelled" -> Data;
+        S when S == "completed"; S == "failed"; S == "timeout"; S == "cancelled" -> unwrap_job_result(Data);
         _ -> poll_execute_job(ApiKey, JobId, Polls + 1)
     end.
+
+%% Job payloads may nest stdout/stderr/exit_code/artifacts under "result":
+%% merge that map over our top level when top-level stdout is absent.
+unwrap_job_result(Data) when is_map(Data) ->
+    case {maps:is_key("stdout", Data), maps:get("result", Data, undefined)} of
+        {false, R} when is_map(R) -> maps:merge(Data, R);
+        _ -> Data
+    end;
+unwrap_job_result(Data) ->
+    Data.
 
 %% Remote exit_code; failed / timeout / cancelled is never 0.
 remote_exit_code(Data) ->
@@ -3179,9 +3199,45 @@ build_json(Language, Code) ->
     build_json(Language, Code, false).
 
 build_json(Language, Code, WantArtifacts) ->
+    build_json(Language, Code, WantArtifacts, #{}).
+
+%% Opts carries CLI -e/-f/-F/-n/-v: env [{K,V}], input_files [{Path, KeepPath}],
+%% network "zerotrust"|"semitrusted", vcpu 1..8.
+build_json(Language, Code, WantArtifacts, Opts) ->
     Artifact = case WantArtifacts of true -> ",\"return_artifact\":true"; false -> "" end,
+    EnvJson = case maps:get(env, Opts, []) of
+        [] -> "";
+        Env -> ",\"env\":{" ++ string:join([
+                   "\"" ++ escape_json(K) ++ "\":\"" ++ escape_json(V) ++ "\"" || {K, V} <- Env], ",") ++ "}"
+    end,
+    FilesJson = exec_input_files_json(maps:get(input_files, Opts, [])),
+    NetworkJson = case maps:get(network, Opts, undefined) of
+        undefined -> "";
+        N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
+    end,
+    VcpuJson = case maps:get(vcpu, Opts, undefined) of
+        undefined -> "";
+        V -> ",\"vcpu\":" ++ integer_to_list(V)
+    end,
     "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\""
-        ++ Artifact ++ cli_os_json() ++ "}".
+        ++ EnvJson ++ FilesJson ++ NetworkJson ++ VcpuJson ++ Artifact ++ cli_os_json() ++ "}".
+
+%% -f keeps only our basename (lands in /tmp/), -F keeps our relative path.
+%% An unreadable input file is a hard error, never a silently empty upload.
+exec_input_files_json([]) -> "";
+exec_input_files_json(Files) ->
+    FileJsons = lists:map(fun({Path, KeepPath}) ->
+        case file:read_file(Path) of
+            {ok, Content} ->
+                Name = case KeepPath of true -> Path; false -> filename:basename(Path) end,
+                "{\"filename\":\"" ++ escape_json(Name) ++ "\",\"content\":\""
+                    ++ base64:encode_to_string(Content) ++ "\"}";
+            {error, Reason} ->
+                io:format(standard_error, "Error: Failed to read input file '~ts': ~p~n", [Path, Reason]),
+                halt(1)
+        end
+    end, Files),
+    ",\"input_files\":[" ++ string:join(FileJsons, ",") ++ "]".
 
 read_and_base64(Filepath) ->
     case file:read_file(Filepath) of
@@ -3435,6 +3491,39 @@ parse_exec_args(["--output=" ++ Dir | Rest], Opts) when Dir =/= "" ->
     parse_exec_args(Rest, Opts#{artifacts => true, out_dir => Dir});
 parse_exec_args([Flag | _], _Opts) when Flag == "-o"; Flag == "--output"; Flag == "--output=" ->
     io:format(standard_error, "Error: ~s requires a directory~n", [Flag]),
+    halt(2);
+parse_exec_args([Flag, Val | Rest], Opts) when (Flag == "-e" orelse Flag == "--env") ->
+    case string:split(Val, "=") of
+        [K, V] when K =/= "" ->
+            parse_exec_args(Rest, Opts#{env => maps:get(env, Opts, []) ++ [{K, V}]});
+        _ ->
+            io:format(standard_error, "Error: Invalid env format '~ts' (expected KEY=VAL)~n", [Val]),
+            halt(2)
+    end;
+parse_exec_args([Flag, Path | Rest], Opts) when (Flag == "-f" orelse Flag == "--file") ->
+    parse_exec_args(Rest, Opts#{input_files => maps:get(input_files, Opts, []) ++ [{Path, false}]});
+parse_exec_args([Flag, Path | Rest], Opts) when (Flag == "-F" orelse Flag == "--file-path") ->
+    parse_exec_args(Rest, Opts#{input_files => maps:get(input_files, Opts, []) ++ [{Path, true}]});
+parse_exec_args([Flag, Mode | Rest], Opts) when (Flag == "-n" orelse Flag == "--network") ->
+    case Mode of
+        M when M == "zerotrust"; M == "semitrusted" ->
+            parse_exec_args(Rest, Opts#{network => M});
+        _ ->
+            io:format(standard_error, "Error: ~s must be zerotrust or semitrusted~n", [Flag]),
+            halt(2)
+    end;
+parse_exec_args([Flag, VcpuStr | Rest], Opts) when (Flag == "-v" orelse Flag == "--vcpu") ->
+    case catch list_to_integer(VcpuStr) of
+        N when is_integer(N), N >= 1, N =< 8 ->
+            parse_exec_args(Rest, Opts#{vcpu => N});
+        _ ->
+            io:format(standard_error, "Error: ~s must be an integer between 1 and 8~n", [Flag]),
+            halt(2)
+    end;
+parse_exec_args([Flag], _Opts) when Flag == "-e"; Flag == "--env"; Flag == "-f"; Flag == "--file";
+                                    Flag == "-F"; Flag == "--file-path"; Flag == "-n"; Flag == "--network";
+                                    Flag == "-v"; Flag == "--vcpu" ->
+    io:format(standard_error, "Error: ~s requires a value~n", [Flag]),
     halt(2);
 parse_exec_args([Arg | Rest], Opts) ->
     case Arg of

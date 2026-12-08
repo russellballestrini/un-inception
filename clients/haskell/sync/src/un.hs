@@ -1399,29 +1399,92 @@ executeCommand opts = do
   let json = "{\"language\":\"" ++ escapeJSON lang ++ "\",\"code\":\"" ++ escapeJSON code ++ "\""
              ++ envJSON ++ filesJSON ++ artifactsJSON ++ networkJSON ++ vcpuJSON ++ osJSON ++ "}"
 
-  -- Call API
-  (exitCode, stdout, stderr) <- curlPost apiKey (apiBase ++ "/execute") json
+  -- Call API (curlPost fails loudly on non-2xx; also check curl's own exit)
+  (curlExit, resp, curlErr) <- curlPost apiKey (apiBase ++ "/execute") json
+  when (curlExit /= ExitSuccess) $ do
+    hPutStrLn stderr $ red ++ "Error: POST /execute failed"
+      ++ (if null curlErr then "" else ": " ++ curlErr) ++ reset
+    exitFailure
 
-  -- Print output
-  unless (null stdout) $ putStr $ blue ++ stdout ++ reset
-  unless (null stderr) $ putStr $ red ++ stderr ++ reset
+  -- HTTP 202: accepted as a background job (job_id, no stdout) -> poll it
+  let parsed = parseLogJson resp
+  (result, jobFailed) <- case parsed of
+    Just top | Just jid <- jsonObjStr "job_id" top
+             , Nothing <- jsonObjField "stdout" (unwrapJobResult top) -> do
+        polled <- pollServiceJobRaw apiKey jid
+        case polled of
+          Left err -> do
+            hPutStrLn stderr $ red ++ "Error: " ++ err ++ reset
+            exitFailure
+          Right (job, _) -> do
+            let jobStatus = maybe "" id (jsonObjStr "status" job)
+            when (jobStatus /= "completed") $
+              hPutStrLn stderr $ red ++ "Error: job " ++ jid ++ " ended with status " ++ jobStatus ++ reset
+            return (unwrapJobResult job, jobStatus /= "completed")
+    Just top -> return (unwrapJobResult top, False)
+    Nothing -> do
+      hPutStrLn stderr $ red ++ "Error: unparseable response from /execute" ++ reset
+      unless (null resp) $ hPutStrLn stderr (take 2000 resp)
+      exitFailure
+
+  -- Print output: stdout to stdout, stderr to stderr
+  let outText = maybe "" id (jsonObjStr "stdout" result)
+      errText = maybe "" id (jsonObjStr "stderr" result)
+  unless (null outText) $ putStr $ blue ++ outText ++ reset
+  unless (null errText) $ hPutStr stderr $ red ++ errText ++ reset
 
   -- Save returned artifacts (count failures; any failure means non-zero exit)
   artifactFailures <- if wantArtifacts
-    then saveArtifacts (responseArtifacts stdout) (exOutDir opts)
+    then saveArtifacts (jsonArtifacts result) (exOutDir opts)
     else return 0
 
-  -- Parse exit code from response
-  let responseExitCode = parseExitCode stdout
-  exitWith $ if responseExitCode /= 0 then ExitFailure responseExitCode
-             else if artifactFailures > 0 then ExitFailure 1
-             else ExitSuccess
+  -- Remote exit code (clamped to 1..255 when non-zero)
+  let remoteCode = maybe 0 id (jsonObjField "exit_code" result >>= ljInt)
+      finalCode
+        | remoteCode /= 0 = clampExitCode remoteCode
+        | jobFailed || artifactFailures > 0 = 1
+        | otherwise = 0
+  exitWith $ if finalCode == 0 then ExitSuccess else ExitFailure finalCode
 
--- | Artifact objects from an execute response ("artifacts":[{...}, ...])
+-- | Artifact objects from an execute response ("artifacts":[{...}, ...]),
+-- falling back to a nested "result" object.
 responseArtifacts :: String -> [LogJson]
-responseArtifacts resp = case parseLogJson resp >>= jsonObjField "artifacts" of
+responseArtifacts resp = maybe [] (jsonArtifacts . unwrapJobResult) (parseLogJson resp)
+
+-- | Artifact objects of an (already unwrapped) result object
+jsonArtifacts :: LogJson -> [LogJson]
+jsonArtifacts v = case jsonObjField "artifacts" v of
   Just (LJArr items) -> items
   _ -> []
+
+-- | Job bodies may nest output under "result": when top-level "stdout" is
+-- absent and "result" is an object, lift stdout/stderr/exit_code/artifacts
+-- from it (top-level keys win).
+unwrapJobResult :: LogJson -> LogJson
+unwrapJobResult top@(LJObj kvs) = case lookup "result" kvs of
+  Just (LJObj inner) | Nothing <- lookup "stdout" kvs ->
+    LJObj (kvs ++ [ (k, v) | k <- ["stdout", "stderr", "exit_code", "artifacts"]
+                          , Nothing <- [lookup k kvs]
+                          , Just v <- [lookup k inner] ])
+  _ -> top
+unwrapJobResult v = v
+
+-- | Integer value of a JSON number (accepts "3", "-1", "3.0")
+ljInt :: LogJson -> Maybe Int
+ljInt (LJNum n) = case reads n :: [(Int, String)] of
+  [(c, "")] -> Just c
+  _ -> case reads n :: [(Double, String)] of
+    [(d, "")] -> Just (truncate d)
+    _ -> Nothing
+ljInt _ = Nothing
+
+-- | Clamp a non-zero process exit code into 1..255 (0 stays 0)
+clampExitCode :: Int -> Int
+clampExitCode c
+  | c == 0 = 0
+  | c < 1 = 1
+  | c > 255 = 255
+  | otherwise = c
 
 -- | Strict basename check for a server-supplied artifact filename: non-empty,
 -- at most 255 UTF-8 bytes, not "." or "..", no leading "-", no "/" or "\\",
@@ -1571,7 +1634,7 @@ serviceCommand opts = do
       let json = "{\"command\":\"" ++ escapeJSON cmd ++ "\"}"
       (_, resp, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
       let parsed = parseLogJson resp
-      case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+      case (parsed >>= jsonObjStr "job_id", fmap unwrapJobResult parsed >>= jsonObjField "stdout") of
         -- Accepted as a background job: poll it until it finishes
         (Just jid, Nothing) -> do
           polled <- pollServiceJob apiKey jid
@@ -1579,16 +1642,15 @@ serviceCommand opts = do
             Left err -> do
               hPutStrLn stderr $ red ++ "Error: " ++ err ++ reset
               exitFailure
-            Right job -> do
-              let jobOut = maybe "" id (jsonObjStr "stdout" job)
+            Right rawJob -> do
+              let job = unwrapJobResult rawJob
+                  jobOut = maybe "" id (jsonObjStr "stdout" job)
                   jobErr = maybe "" id (jsonObjStr "stderr" job)
                   jobStatus = maybe "" id (jsonObjStr "status" job)
                   jobCode = case jsonObjField "exit_code" job of
-                    Just (LJNum n) -> case reads n :: [(Int, String)] of
-                      [(c, "")] -> c
-                      _ -> 1
+                    Just v -> maybe 1 id (ljInt v)
                     _ -> if jobStatus == "completed" then 0 else 1
-                  finalCode = if jobCode /= 0 then jobCode
+                  finalCode = if jobCode /= 0 then clampExitCode jobCode
                               else if jobStatus == "completed" then 0
                               else 1
               unless (null jobOut) $ putStr $ blue ++ jobOut ++ reset
@@ -1596,13 +1658,22 @@ serviceCommand opts = do
               when (jobStatus /= "completed") $
                 hPutStrLn stderr $ red ++ "Error: job " ++ jid ++ " ended with status " ++ jobStatus ++ reset
               exitWith $ if finalCode == 0 then ExitSuccess else ExitFailure finalCode
-        _ -> unless (null resp) $ putStr $ blue ++ resp ++ reset
+        _ -> case fmap unwrapJobResult parsed of
+          -- Synchronous result (possibly nested under "result")
+          Just job | Just _ <- jsonObjField "stdout" job -> do
+            let jobOut = maybe "" id (jsonObjStr "stdout" job)
+                jobErr = maybe "" id (jsonObjStr "stderr" job)
+                jobCode = maybe 0 id (jsonObjField "exit_code" job >>= ljInt)
+            unless (null jobOut) $ putStr $ blue ++ jobOut ++ reset
+            unless (null jobErr) $ hPutStr stderr $ red ++ jobErr ++ reset
+            when (jobCode /= 0) $ exitWith (ExitFailure (clampExitCode jobCode))
+          _ -> unless (null resp) $ putStr $ blue ++ resp ++ reset
     ServiceDumpBootstrap sid maybeFile -> do
       hPutStrLn stderr $ "Fetching bootstrap script from " ++ sid ++ "..."
       let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
       (_, resp, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
       let parsed = parseLogJson resp
-      bootstrapScript <- case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+      bootstrapScript <- case (parsed >>= jsonObjStr "job_id", fmap unwrapJobResult parsed >>= jsonObjField "stdout") of
         -- HTTP 202: accepted as a background job, so poll it until terminal
         (Just jid, Nothing) -> do
           polled <- pollServiceJob apiKey jid
@@ -1616,8 +1687,10 @@ serviceCommand opts = do
                 hPutStrLn stderr $ red ++ "Error: bootstrap fetch job " ++ jid
                   ++ " ended with status " ++ jobStatus ++ reset
                 exitFailure
-              return (jsonObjStr "stdout" job)
-        _ -> return (extractJsonString resp "stdout")
+              return (jsonObjStr "stdout" (unwrapJobResult job))
+        _ -> return $ case fmap unwrapJobResult parsed >>= jsonObjStr "stdout" of
+          Just out -> Just out
+          Nothing -> extractJsonString resp "stdout"
       case bootstrapScript of
         Just script | not (null script) -> do
           case maybeFile of
