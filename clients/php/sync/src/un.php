@@ -290,11 +290,13 @@ class Unsandbox {
      * @throws CredentialsException Missing credentials
      * @throws ApiException API request failed
      */
-    public function executeCode(string $language, string $code, ?string $publicKey = null, ?string $secretKey = null, ?string $os = null): array {
+    public function executeCode(string $language, string $code, ?string $publicKey = null, ?string $secretKey = null, ?string $os = null, array $extra = []): array {
         $data = ['language' => $language, 'code' => $code];
         if ($os !== null) {
             $data['os'] = self::normalizeOs($os);
         }
+        // Extra request fields (e.g. return_artifact) never override language/code
+        $data = $data + $extra;
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
         $response = $this->makeRequest(
@@ -337,7 +339,7 @@ class Unsandbox {
 
         $response = $this->makeRequest(
             'POST',
-            '/execute',
+            '/execute/async',
             $publicKey,
             $secretKey,
             $data
@@ -509,15 +511,16 @@ class Unsandbox {
         ?string $name = null,
         bool $ephemeral = false
     ): string {
+        $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        $data = ['session_id' => $sessionId, 'hot' => $ephemeral];
+        $data = ['hot' => $ephemeral];
         if ($name !== null) {
             $data['name'] = $name;
         }
 
-        $response = $this->makeRequest('POST', '/snapshots', $publicKey, $secretKey, $data);
-        return $response['snapshot_id'] ?? '';
+        $response = $this->makeRequest('POST', "/sessions/{$sid}/snapshot", $publicKey, $secretKey, $data);
+        return (string)($response['id'] ?? $response['snapshot_id'] ?? '');
     }
 
     /**
@@ -527,6 +530,7 @@ class Unsandbox {
      * @param string|null $publicKey Optional API key
      * @param string|null $secretKey Optional API secret
      * @param string|null $name Optional snapshot name
+     * @param bool $hot If true, take a hot (live) snapshot without stopping the service
      * @return string Snapshot ID
      * @throws CredentialsException Missing credentials
      * @throws ApiException API request failed
@@ -535,17 +539,19 @@ class Unsandbox {
         string $serviceId,
         ?string $publicKey = null,
         ?string $secretKey = null,
-        ?string $name = null
+        ?string $name = null,
+        bool $hot = false
     ): string {
+        $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
 
-        $data = ['service_id' => $serviceId];
+        $data = ['hot' => $hot];
         if ($name !== null) {
             $data['name'] = $name;
         }
 
-        $response = $this->makeRequest('POST', '/snapshots', $publicKey, $secretKey, $data);
-        return $response['snapshot_id'] ?? '';
+        $response = $this->makeRequest('POST', "/services/{$sid}/snapshot", $publicKey, $secretKey, $data);
+        return (string)($response['id'] ?? $response['snapshot_id'] ?? '');
     }
 
     /**
@@ -1995,6 +2001,130 @@ class Unsandbox {
         return rawurlencode($value);
     }
 
+    /**
+     * Check that an artifact filename returned by the API is a safe basename.
+     *
+     * Rejects empty names, names over 255 bytes, '.', '..', any '..' sequence,
+     * path separators ('/' or '\'), a leading '-', and NUL/control bytes.
+     */
+    public static function isSafeArtifactFilename($name): bool {
+        if (!is_string($name) || $name === '' || strlen($name) > 255) {
+            return false;
+        }
+        if ($name === '.' || $name === '..' || strpos($name, '..') !== false) {
+            return false;
+        }
+        if (strpbrk($name, "/\\") !== false || $name[0] === '-') {
+            return false;
+        }
+        if (preg_match('/[\x00-\x1F\x7F]/', $name)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Save execute-response artifacts ({filename, content_base64} or
+     * {filename, content}, base64 encoded) into $outputDir.
+     *
+     * Unsafe filenames are skipped with a warning on stderr. The output
+     * directory is created with mode 0700 when missing and refused when it is
+     * a symlink. Each file is written to an exclusively created temp file in
+     * the same directory and renamed into place; symlink destinations are
+     * refused.
+     *
+     * @return int Number of artifacts saved
+     */
+    public static function saveArtifacts($artifacts, string $outputDir = '.'): int {
+        if (!is_array($artifacts) || $artifacts === []) {
+            return 0;
+        }
+        if ($outputDir === '') {
+            $outputDir = '.';
+        }
+        if (is_link($outputDir)) {
+            fwrite(STDERR, "Error: refusing to save artifacts: output directory is a symlink: {$outputDir}\n");
+            return 0;
+        }
+        if (!file_exists($outputDir)) {
+            if (!@mkdir($outputDir, 0700, true) && !is_dir($outputDir)) {
+                fwrite(STDERR, "Error: cannot create output directory: {$outputDir}\n");
+                return 0;
+            }
+        } elseif (!is_dir($outputDir)) {
+            fwrite(STDERR, "Error: output path is not a directory: {$outputDir}\n");
+            return 0;
+        }
+
+        $saved = 0;
+        foreach ($artifacts as $artifact) {
+            if (!is_array($artifact)) {
+                fwrite(STDERR, "Warning: skipping malformed artifact entry\n");
+                continue;
+            }
+            $name = $artifact['filename'] ?? null;
+            if (!self::isSafeArtifactFilename($name)) {
+                fwrite(STDERR, "Warning: skipping artifact with unsafe filename: " . json_encode($name) . "\n");
+                continue;
+            }
+            $encoded = null;
+            if (isset($artifact['content_base64']) && is_string($artifact['content_base64'])) {
+                $encoded = $artifact['content_base64'];
+            } elseif (isset($artifact['content']) && is_string($artifact['content'])) {
+                $encoded = $artifact['content'];
+            }
+            $content = $encoded === null ? false : base64_decode($encoded, true);
+            if ($content === false) {
+                fwrite(STDERR, "Warning: skipping artifact with missing or invalid content: {$name}\n");
+                continue;
+            }
+
+            $target = $outputDir . DIRECTORY_SEPARATOR . $name;
+            clearstatcache(true, $target);
+            if (is_link($target)) {
+                fwrite(STDERR, "Warning: skipping artifact, destination is a symlink: {$target}\n");
+                continue;
+            }
+            if (file_exists($target) && !is_file($target)) {
+                fwrite(STDERR, "Warning: skipping artifact, destination is not a regular file: {$target}\n");
+                continue;
+            }
+
+            $tmp = null;
+            $fh = false;
+            for ($attempt = 0; $attempt < 8 && $fh === false; $attempt++) {
+                $tmp = $outputDir . DIRECTORY_SEPARATOR . '.un-artifact-' . bin2hex(random_bytes(8)) . '.tmp';
+                $fh = @fopen($tmp, 'xb');
+            }
+            if ($fh === false) {
+                fwrite(STDERR, "Warning: cannot create temp file for artifact: {$name}\n");
+                continue;
+            }
+            @chmod($tmp, 0600);
+            $written = fwrite($fh, $content);
+            $closed = fclose($fh);
+            if ($written !== strlen($content) || !$closed) {
+                @unlink($tmp);
+                fwrite(STDERR, "Warning: failed to write artifact: {$name}\n");
+                continue;
+            }
+            clearstatcache(true, $target);
+            if (is_link($target)) {
+                @unlink($tmp);
+                fwrite(STDERR, "Warning: skipping artifact, destination is a symlink: {$target}\n");
+                continue;
+            }
+            if (!@rename($tmp, $target)) {
+                @unlink($tmp);
+                fwrite(STDERR, "Warning: failed to save artifact: {$target}\n");
+                continue;
+            }
+            fwrite(STDERR, "Saved artifact: {$target}\n");
+            $saved++;
+        }
+        return $saved;
+    }
+
     private static function logsPath(string $source, bool $stream = false): string {
         if ($source === '') {
             return '/logs/all' . ($stream ? '/stream' : '');
@@ -3357,7 +3487,10 @@ HELP;
             }
         }
 
-        $result = $this->executeCode($language, $code, null, null, $opts['os']);
+        // -o DIR implies -a: ask the API to return artifacts
+        $wantArtifacts = !empty($opts['artifacts']) || $opts['output'] !== null;
+        $extra = $wantArtifacts ? ['return_artifact' => true] : [];
+        $result = $this->executeCode($language, $code, null, null, $opts['os'], $extra);
 
         // Output result
         if (isset($result['stdout'])) {
@@ -3370,6 +3503,15 @@ HELP;
         echo "Exit code: " . ($result['exit_code'] ?? 0) . "\n";
         if (isset($result['execution_time'])) {
             echo "Execution time: " . $result['execution_time'] . "ms\n";
+        }
+
+        if ($wantArtifacts) {
+            $artifacts = $result['artifacts'] ?? [];
+            if (is_array($artifacts) && $artifacts !== []) {
+                self::saveArtifacts($artifacts, $opts['output'] ?? '.');
+            } else {
+                fwrite(STDERR, "No artifacts returned\n");
+            }
         }
 
         exit($result['exit_code'] ?? 0);
