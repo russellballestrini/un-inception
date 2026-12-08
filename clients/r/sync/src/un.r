@@ -2412,6 +2412,23 @@ cmd_session <- function(args) {
         return()
     }
 
+    if (!is.null(args$boost)) {
+        vcpu <- if (!is.null(args$vcpu)) args$vcpu else 2L
+        if (is.na(vcpu) || vcpu < 1L || vcpu > 8L) {
+            cat(sprintf("%sError: vCPU must be between 1 and 8%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        session_boost(args$boost, vcpu, public_key = public_key, secret_key = secret_key)
+        cat(sprintf("%sSession boosted: %s%s\n", GREEN, args$boost, RESET))
+        return()
+    }
+
+    if (!is.null(args$unboost)) {
+        session_unboost(args$unboost, public_key = public_key, secret_key = secret_key)
+        cat(sprintf("%sSession unboosted: %s%s\n", GREEN, args$unboost, RESET))
+        return()
+    }
+
     if (!is.null(args$snapshot_id)) {
         payload <- list()
         if (!is.null(args$snapshot_name)) {
@@ -2441,6 +2458,10 @@ cmd_session <- function(args) {
 
     if (!is.null(args$network)) {
         payload$network_mode <- args$network
+    }
+
+    if (!is.null(args$vcpu)) {
+        payload$vcpu <- args$vcpu
     }
 
     # Add input files
@@ -3475,6 +3496,8 @@ parse_args <- function() {
         bootstrap = NULL,
         bootstrap_file = NULL,
         vcpu = NULL,
+        boost = NULL,
+        unboost = NULL,
         buy_credit = FALSE,
         svc_envs = NULL,
         svc_env_file = NULL,
@@ -3600,6 +3623,22 @@ parse_args <- function() {
             i <- i + 1
             result$kill <- args[i]
             i <- i + 1
+        } else if (arg == "--boost") {
+            i <- i + 1
+            if (i > length(args)) {
+                cat(sprintf("%sError: --boost requires a session ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$boost <- args[i]
+            i <- i + 1
+        } else if (arg == "--unboost") {
+            i <- i + 1
+            if (i > length(args)) {
+                cat(sprintf("%sError: --unboost requires a session ID%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$unboost <- args[i]
+            i <- i + 1
         } else if (arg == "--info") {
             i <- i + 1
             if (!is.null(result$command) && result$command == "image") {
@@ -3687,7 +3726,16 @@ parse_args <- function() {
             i <- i + 1
         } else if (arg %in% c("-v", "--vcpu")) {
             i <- i + 1
-            result$vcpu <- as.integer(args[i])
+            if (i > length(args) || !grepl("^[0-9]+$", args[i])) {
+                cat(sprintf("%sError: %s requires an integer 1-8%s\n", RED, arg, RESET), file = stderr())
+                quit(status = 1)
+            }
+            val <- suppressWarnings(as.integer(args[i]))
+            if (is.na(val) || val < 1L || val > 8L) {
+                cat(sprintf("%sError: %s requires an integer 1-8, got: %s%s\n", RED, arg, args[i], RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$vcpu <- val
             i <- i + 1
         } else if (arg == "--snapshot") {
             i <- i + 1
@@ -3804,7 +3852,7 @@ parse_args <- function() {
         } else {
             cat(sprintf("Unknown option: %s\n", arg), file = stderr())
             cat("Usage: un.r [options] <source_file>\n", file = stderr())
-            cat("       un.r session [options]\n", file = stderr())
+            cat("       un.r session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]\n", file = stderr())
             cat("       un.r service [options]\n", file = stderr())
             cat("       un.r service env <action> <service_id> [options]\n", file = stderr())
             cat("       un.r snapshot [options]\n", file = stderr())
@@ -3851,7 +3899,7 @@ main <- function() {
     } else {
         cat("Usage: un.r [options] <source_file>\n", file = stderr())
         cat("       un.r -s <language> '<code>'\n", file = stderr())
-        cat("       un.r session [options]\n", file = stderr())
+        cat("       un.r session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]\n", file = stderr())
         cat("       un.r service [options]\n", file = stderr())
         cat("       un.r service env <action> <service_id> [options]\n", file = stderr())
         cat("       un.r snapshot [options]\n", file = stderr())

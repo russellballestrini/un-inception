@@ -7920,7 +7920,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
             return output;  // Caller must free
         }
 
-        if (status && (strcmp(status, "failed") == 0 || strcmp(status, "cancelled") == 0)) {
+        if (status && (strcmp(status, "failed") == 0 || strcmp(status, "cancelled") == 0 || strcmp(status, "timeout") == 0)) {
             free(status);
             free(job_response.data);
             free(job_id);

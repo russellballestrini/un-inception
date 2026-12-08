@@ -1086,7 +1086,8 @@ function Un.session_create(opts)
     if opts.network then body.network_mode = opts.network end
     if opts.vcpu then body.vcpu = opts.vcpu end
     if opts.input_files then body.input_files = opts.input_files end
-    if opts.persistence then body.persistence = opts.persistence end
+    local mux = opts.multiplexer or opts.persistence
+    if mux then body.multiplexer = mux end
     if not with_os(body, opts) then return nil end
     return Un.api_request("POST", "/sessions", body, opts)
 end
@@ -2290,6 +2291,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         i = 2
         local action = nil
         local target = nil
+        local vcpu = nil
         local snap = {}
 
         while i <= #args do
@@ -2320,6 +2322,24 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "unfreeze"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--boost" then
+                action = "boost"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--unboost" then
+                action = "unboost"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "-v" or args[i] == "--vcpu" then
+                local flag = args[i]
+                i = i + 1
+                local raw = args[i]
+                local n = raw and tonumber(raw)
+                if not n or n ~= math.floor(n) or n < 1 or n > 8 then
+                    io.stderr:write(RED .. "Error: " .. flag .. " requires an integer 1-8, got: " .. tostring(raw) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                vcpu = n
             end
             i = i + 1
         end
@@ -2350,6 +2370,28 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         elseif action == "unfreeze" then
             Un.session_unfreeze(target)
             print(GREEN .. "Session unfreezing: " .. target .. RESET)
+        elseif action == "boost" then
+            if not target or target == "" then
+                io.stderr:write(RED .. "Error: --boost requires a session ID" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.session_boost(target, vcpu or 2)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "boost failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Session boosted: " .. target .. RESET)
+        elseif action == "unboost" then
+            if not target or target == "" then
+                io.stderr:write(RED .. "Error: --unboost requires a session ID" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result = Un.session_unboost(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "unboost failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Session unboosted: " .. target .. RESET)
         elseif action == "snapshot" then
             local result = Un.snapshot_session(target, snap)
             if not result then
@@ -2359,7 +2401,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Snapshot created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]")
+            print("Usage: lua un.lua session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name N] [--hot]")
         end
     elseif cmd == "service" then
         i = 2

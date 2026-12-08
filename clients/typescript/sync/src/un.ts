@@ -1177,8 +1177,8 @@ async function cmdSession(args: Args): Promise<void> {
   const payload: any = { shell: args.shell || "bash" };
   if (args.network) payload.network_mode = args.network;
   if (args.vcpu) payload.vcpu = args.vcpu;
-  if (args.tmux) payload.persistence = "tmux";
-  if (args.screen) payload.persistence = "screen";
+  if (args.tmux) payload.multiplexer = "tmux";
+  if (args.screen) payload.multiplexer = "screen";
   if (args.audit) payload.audit = true;
   if (args.os) payload.os = args.os;
 

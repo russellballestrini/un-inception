@@ -1121,8 +1121,8 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
   if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
-  if tmux: json.add(""","persistence":"tmux"""")
-  if screen: json.add(""","persistence":"screen"""")
+  if tmux: json.add(""","multiplexer":"tmux"""")
+  if screen: json.add(""","multiplexer":"screen"""")
   json.add(buildInputFilesJson(inputFiles))
   json.add("}")
 

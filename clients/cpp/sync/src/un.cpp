@@ -2605,8 +2605,8 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
     if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
     if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
-    if (tmux) json << ",\"persistence\":\"tmux\"";
-    if (screen) json << ",\"persistence\":\"screen\"";
+    if (tmux) json << ",\"multiplexer\":\"tmux\"";
+    if (screen) json << ",\"multiplexer\":\"screen\"";
 
     // Input files
     if (!files.empty()) {
@@ -3788,7 +3788,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) {
         cerr << "Usage: " << argv[0] << " [options] <source_file>" << endl;
         cerr << "       " << argv[0] << " languages [--json]" << endl;
-        cerr << "       " << argv[0] << " session [options]" << endl;
+        cerr << "       " << argv[0] << " session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]" << endl;
         cerr << "       " << argv[0] << " service [options]" << endl;
         cerr << "       " << argv[0] << " image [options]" << endl;
         cerr << "       " << argv[0] << " key [options]" << endl;
@@ -3856,7 +3856,9 @@ int main(int argc, char* argv[]) {
     if (cmd_type == "session") {
         bool list = false;
         string kill, shell, network;
+        string boost_id, unboost_id;
         int vcpu = 0;
+        bool vcpu_set = false;
         bool tmux = false, screen = false;
         vector<string> files;
         string snapshot_id, snapshot_name;
@@ -3869,10 +3871,43 @@ int main(int argc, char* argv[]) {
             else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
             else if (arg == "--hot") snapshot_hot = true;
             else if (arg == "--kill" && i+1 < argc) kill = argv[++i];
+            else if (arg == "--boost") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --boost requires a session ID" << RESET << endl;
+                    return 1;
+                }
+                boost_id = argv[++i];
+            }
+            else if (arg == "--unboost") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: --unboost requires a session ID" << RESET << endl;
+                    return 1;
+                }
+                unboost_id = argv[++i];
+            }
             else if (arg == "--shell" && i+1 < argc) shell = argv[++i];
             else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
             else if (arg == "-n" && i+1 < argc) network = argv[++i];
-            else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
+            else if (arg == "-v" || arg == "--vcpu") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
+                    return 1;
+                }
+                string val = argv[++i];
+                try {
+                    size_t pos = 0;
+                    int parsed = stoi(val, &pos);
+                    if (pos != val.size() || parsed < 1 || parsed > 8) {
+                        cerr << RED << "Error: " << arg << " requires an integer 1-8, got: " << val << RESET << endl;
+                        return 1;
+                    }
+                    vcpu = parsed;
+                    vcpu_set = true;
+                } catch (...) {
+                    cerr << RED << "Error: " << arg << " requires an integer 1-8, got: " << val << RESET << endl;
+                    return 1;
+                }
+            }
             else if (arg == "--tmux") tmux = true;
             else if (arg == "--screen") screen = true;
             else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
@@ -3882,6 +3917,23 @@ int main(int argc, char* argv[]) {
         if (!snapshot_id.empty()) {
             // --hot takes a live snapshot without freezing the session
             string result = snapshot_session(snapshot_id, snapshot_name, snapshot_hot, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        if (!boost_id.empty()) {
+            require_path_id(boost_id);
+            int boost_vcpu = vcpu_set ? vcpu : 2;
+            string result = session_boost(boost_id, boost_vcpu, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        if (!unboost_id.empty()) {
+            require_path_id(unboost_id);
+            string result = session_unboost(unboost_id, public_key, secret_key);
             cout << result << endl;
             string err;
             return json_object_string(result, "error", err) ? 1 : 0;
