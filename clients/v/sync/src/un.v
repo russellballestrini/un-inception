@@ -1357,7 +1357,7 @@ struct ServiceExecResult {
 }
 
 fn parse_service_exec(body string) ServiceExecResult {
-	mut res := vjson.decode[ServiceExecResult](body) or {
+	res := vjson.decode[ServiceExecResult](body) or {
 		ServiceExecResult{
 			job_id:    extract_json_string(body, 'job_id')
 			status:    extract_json_string(body, 'status')
@@ -1367,16 +1367,15 @@ fn parse_service_exec(body string) ServiceExecResult {
 			err:       extract_json_string(body, 'error')
 		}
 	}
-	if res.stdout == '' && res.result.stdout != '' {
-		res.stdout = res.result.stdout
+	return ServiceExecResult{
+		job_id:    res.job_id
+		status:    res.status
+		stdout:    if res.stdout != '' { res.stdout } else { res.result.stdout }
+		stderr:    if res.stderr != '' { res.stderr } else { res.result.stderr }
+		exit_code: if res.exit_code != 0 { res.exit_code } else { res.result.exit_code }
+		err:       res.err
+		result:    res.result
 	}
-	if res.stderr == '' && res.result.stderr != '' {
-		res.stderr = res.result.stderr
-	}
-	if res.exit_code == 0 && res.result.exit_code != 0 {
-		res.exit_code = res.result.exit_code
-	}
-	return res
 }
 
 fn is_safe_job_id(id string) bool {
