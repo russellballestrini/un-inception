@@ -59,7 +59,7 @@ import System.Process (readProcessWithExitCode, createProcess, proc, CreateProce
 import System.IO (hPutStrLn, hPutStr, hFlush, stderr, stdout, stdin, hIsTerminalDevice, openTempFile, hClose, Handle, hGetLine, hIsEOF, hSetEncoding, mkTextEncoding)
 import System.Directory (createDirectoryIfMissing, removeFile, getTemporaryDirectory)
 import Data.List (isPrefixOf, isSuffixOf, intercalate, stripPrefix)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, catMaybes)
 import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
@@ -273,6 +273,7 @@ data SessionOpts = SessionOpts
 
 data SessionAction = SessionList | SessionKill String | SessionCreate
                    | SessionSnapshot String | SessionRestore String
+                   | SessionBoost String | SessionUnboost String
 
 data ServiceOpts = ServiceOpts
   { svcAction :: ServiceAction
@@ -415,6 +416,8 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
     parseSessionArgs [] opts = opts
     parseSessionArgs ("--list":rest) opts = parseSessionArgs rest opts { sessAction = SessionList }
     parseSessionArgs ("--kill":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionKill id }
+    parseSessionArgs ("--boost":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionBoost id }
+    parseSessionArgs ("--unboost":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionUnboost id }
     parseSessionArgs ("--snapshot":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionSnapshot id }
     parseSessionArgs ("--restore":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionRestore id }
     parseSessionArgs ("--shell":sh:rest) opts = parseSessionArgs rest opts { sessShell = Just sh }
@@ -423,10 +426,13 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
     parseSessionArgs ("--from":f:rest) opts = parseSessionArgs rest opts { sessSnapshotFrom = Just f }
     parseSessionArgs ("--hot":rest) opts = parseSessionArgs rest opts { sessHot = True }
     parseSessionArgs ("-n":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
-    parseSessionArgs ("-v":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (read v) }
-    parseSessionArgs ("--vcpu":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (read v) }
+    parseSessionArgs ("-v":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
+    parseSessionArgs ("--vcpu":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
     parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [f] }
     parseSessionArgs (_:rest) opts = parseSessionArgs rest opts
+    parseVcpu s = case reads s of
+      [(n, "")] -> n
+      _ -> -1
 
 parseService :: [String] -> IO ServiceOpts
 parseService args = return $ parseServiceArgs args defaultServiceOpts
@@ -1013,11 +1019,13 @@ imageTransfer imageId toApiKey = do
 imageSpawn :: String -> Maybe String -> Maybe String -> Maybe String -> Maybe String -> IO (Maybe String)
 imageSpawn imageId name ports bootstrap network = do
   apiKey <- getApiKey
-  let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") name
-  let portsJson = maybe "" (\p -> (if null nameJson then "" else ",") ++ "\"ports\":[" ++ portsCsv p ++ "]") ports
-  let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
-  let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
-  let json = "{" ++ nameJson ++ portsJson ++ bootstrapJson ++ networkJson ++ "}"
+  let fields = catMaybes
+        [ fmap (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") name
+        , fmap (\p -> "\"ports\":[" ++ portsCsv p ++ "]") ports
+        , fmap (\b -> "\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
+        , fmap (\n -> "\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
+        ]
+  let json = "{" ++ intercalate "," fields ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/spawn") json
   return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "service_id")
 
@@ -1320,6 +1328,12 @@ printHelp = do
   putStrLn "  env export ID        Export vault contents"
   putStrLn "  env delete ID        Delete vault"
   putStrLn ""
+  putStrLn "Session options:"
+  putStrLn "  --list               List active sessions"
+  putStrLn "  --kill ID            Terminate a session"
+  putStrLn "  --boost ID           Boost session vCPU (optional -v/--vcpu N, default 2, 1-8)"
+  putStrLn "  --unboost ID         Reset session to default resources"
+  putStrLn ""
   putStrLn "Session snapshot options:"
   putStrLn "  --snapshot ID        Create snapshot of session"
   putStrLn "  --restore ID         Restore session from snapshot"
@@ -1574,6 +1588,17 @@ sessionCommand opts = do
     SessionKill sid -> do
       (_, stdout, _) <- curlDelete apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid)
       putStrLn $ green ++ "Session terminated: " ++ sid ++ reset
+    SessionBoost sid -> do
+      let vcpu = maybe 2 id (sessVcpu opts)
+      when (vcpu < 1 || vcpu > 8) $ do
+        hPutStrLn stderr $ red ++ "Error: --vcpu must be between 1 and 8" ++ reset
+        exitFailure
+      let json = "{\"vcpu\":" ++ show vcpu ++ "}"
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid ++ "/boost") json
+      putStrLn $ green ++ "Session boosted to " ++ show vcpu ++ " vCPU: " ++ sid ++ reset
+    SessionUnboost sid -> do
+      (_, _, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid ++ "/unboost") "{}"
+      putStrLn $ green ++ "Session unboosted: " ++ sid ++ reset
     SessionSnapshot sid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") (sessSnapshotName opts)
       let hotJSON = if sessHot opts then "\"hot\":true" else "\"hot\":false"

@@ -1886,11 +1886,13 @@ let image_transfer ?public_key ?secret_key image_id to_api_key =
 
 (** Spawn a service from an image *)
 let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?network () =
-  let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "" in
-  let ports_json = match ports with Some p -> Printf.sprintf "%s\"ports\":[%s]" (if name_json <> "" then "," else "") (validate_ports p) | None -> "" in
-  let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
-  let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
+  let fields = List.filter (fun s -> s <> "") [
+    (match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "");
+    (match ports with Some p -> Printf.sprintf "\"ports\":[%s]" (validate_ports p) | None -> "");
+    (match bootstrap with Some b -> Printf.sprintf "\"bootstrap\":\"%s\"" (escape_json b) | None -> "");
+    (match network with Some n -> Printf.sprintf "\"network_mode\":\"%s\"" (escape_json n) | None -> "")
+  ] in
+  let json = "{" ^ String.concat "," fields ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" (validate_resource_id image_id)) json in
   extract_id response "service_id"
 
@@ -2850,6 +2852,28 @@ let session_command action shell network vcpu input_files =
      | None ->
        Printf.fprintf stderr "Error: --kill requires session ID\n";
        exit 1)
+  | "boost" ->
+    (match shell with
+     | Some sid ->
+       let v = match vcpu with Some n -> n | None -> 2 in
+       if v < 1 || v > 8 then begin
+         Printf.fprintf stderr "%sError: --vcpu must be between 1 and 8%s\n" red reset;
+         exit 1
+       end;
+       let json = Printf.sprintf "{\"vcpu\":%d}" v in
+       let _ = curl_post api_key ("/sessions/" ^ cli_resource_id sid ^ "/boost") json in
+       Printf.printf "%sSession boosted to %d vCPU: %s%s\n" green v sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --boost requires session ID\n";
+       exit 1)
+  | "unboost" ->
+    (match shell with
+     | Some sid ->
+       let _ = curl_post api_key ("/sessions/" ^ cli_resource_id sid ^ "/unboost") "{}" in
+       Printf.printf "%sSession unboosted: %s%s\n" green sid reset
+     | None ->
+       Printf.fprintf stderr "Error: --unboost requires session ID\n";
+       exit 1)
   | "create" ->
     let sh = match shell with Some s -> s | None -> "bash" in
     let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
@@ -3661,6 +3685,7 @@ let main () =
     Printf.printf "Global options:\n";
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
+    Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID\n";
     Printf.printf "Service options: --name, --ports, --domains, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
@@ -3698,9 +3723,22 @@ let main () =
       | "--hot" :: rest -> cli_snapshot_hot := true; parse_session action shell network vcpu rest
       | "--list" :: rest -> parse_session "list" shell network vcpu rest
       | "--kill" :: id :: rest -> parse_session "kill" (Some id) network vcpu rest
+      | "--boost" :: id :: rest -> parse_session "boost" (Some id) network vcpu rest
+      | "--boost" :: [] ->
+        Printf.fprintf stderr "Error: --boost requires session ID\n";
+        exit 1
+      | "--unboost" :: id :: rest -> parse_session "unboost" (Some id) network vcpu rest
+      | "--unboost" :: [] ->
+        Printf.fprintf stderr "Error: --unboost requires session ID\n";
+        exit 1
       | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu rest
       | "-n" :: net :: rest -> parse_session action shell (Some net) vcpu rest
-      | "-v" :: v :: rest -> parse_session action shell network (Some (int_of_string v)) rest
+      | ("-v" | "--vcpu") :: v :: rest ->
+        let n = (try int_of_string v with Failure _ -> -1) in
+        parse_session action shell network (Some n) rest
+      | ("-v" | "--vcpu") :: [] ->
+        Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
+        exit 1
       | "-f" :: _ :: rest -> parse_session action shell network vcpu rest (* skip -f, already parsed *)
       | arg :: rest ->
         if String.length arg > 0 && arg.[0] = '-' then begin

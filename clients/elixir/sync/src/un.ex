@@ -979,11 +979,16 @@ defmodule Un do
     bootstrap = Keyword.get(opts, :bootstrap)
     network = Keyword.get(opts, :network)
 
-    name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
-    ports_json = if ports, do: "#{if name, do: ",", else: ""}\"ports\":[#{ports_json_list(ports)}]", else: ""
-    bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    json = "{#{name_json}#{ports_json}#{bootstrap_json}#{network_json}}"
+    fields =
+      [
+        if(name, do: "\"name\":\"#{escape_json(name)}\""),
+        if(ports, do: "\"ports\":[#{ports_json_list(ports)}]"),
+        if(bootstrap, do: "\"bootstrap\":\"#{escape_json(bootstrap)}\""),
+        if(network, do: "\"network_mode\":\"#{escape_json(network)}\"")
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    json = "{#{Enum.join(fields, ",")}}"
     response = api_post("/images/#{validate_resource_id!(image_id)}/spawn", json, opts)
     extract_json_value(response, "service_id") || extract_json_value(response, "id")
   end
@@ -1758,6 +1763,7 @@ defmodule Un do
     IO.puts("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
     IO.puts("")
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
+    IO.puts("Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
     IO.puts("Service options: --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
@@ -2032,6 +2038,24 @@ defmodule Un do
     IO.puts("#{@green}Session terminated: #{session_id}#{@reset}")
   end
 
+  defp session_command(["--boost", session_id | rest]) do
+    cli_session_boost(session_id, get_opt(rest, "--vcpu", "-v", nil))
+  end
+
+  defp session_command(["--boost"]) do
+    IO.puts(:stderr, "#{@red}Error: --boost requires session ID#{@reset}")
+    System.halt(1)
+  end
+
+  defp session_command(["--unboost", session_id | _]) do
+    cli_session_unboost(session_id)
+  end
+
+  defp session_command(["--unboost"]) do
+    IO.puts(:stderr, "#{@red}Error: --unboost requires session ID#{@reset}")
+    System.halt(1)
+  end
+
   defp session_command(["--snapshot", session_id | rest]) do
     api_key = get_api_key()
     name = get_opt(rest, "--snapshot-name", nil, nil)
@@ -2054,22 +2078,59 @@ defmodule Un do
 
   defp session_command(args) do
     validate_session_args(args)
+    boost_id = get_opt(args, "--boost", nil, nil)
+    unboost_id = get_opt(args, "--unboost", nil, nil)
+    vcpu = get_opt(args, "--vcpu", "-v", nil)
+
+    cond do
+      not is_nil(boost_id) ->
+        cli_session_boost(boost_id, vcpu)
+
+      not is_nil(unboost_id) ->
+        cli_session_unboost(unboost_id)
+
+      true ->
+        api_key = get_api_key()
+        shell = get_opt(args, "--shell", "-s", "bash")
+        network = get_opt(args, "-n", nil, nil)
+        input_files = get_all_opts(args, "-f")
+
+        network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
+        vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
+        input_files_json = build_input_files_json(input_files)
+
+        os_json = os_json(Process.get(:target_os))
+
+        json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
+        response = curl_post(api_key, "/sessions", json)
+        IO.puts("#{@yellow}Session created (WebSocket required)#{@reset}")
+        IO.puts(response)
+    end
+  end
+
+  defp cli_session_boost(session_id, vcpu_raw) do
+    vcpu_int =
+      if is_nil(vcpu_raw) do
+        2
+      else
+        v = cli_vcpu(vcpu_raw)
+        if v < 1 or v > 8 do
+          IO.puts(:stderr, "#{@red}Error: --vcpu must be between 1 and 8#{@reset}")
+          System.halt(1)
+        end
+        v
+      end
+
     api_key = get_api_key()
-    shell = get_opt(args, "--shell", "-s", "bash")
-    network = get_opt(args, "-n", nil, nil)
-    vcpu = get_opt(args, "-v", nil, nil)
-    input_files = get_all_opts(args, "-f")
+    json = "{\"vcpu\":#{vcpu_int}}"
+    curl_post(api_key, "/sessions/#{cli_resource_id(session_id)}/boost", json)
+    IO.puts("#{@green}Session boosted to #{vcpu_int} vCPU: #{session_id}#{@reset}")
+  end
 
-    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
-    input_files_json = build_input_files_json(input_files)
-
-    os_json = os_json(Process.get(:target_os))
-
-    json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
-    response = curl_post(api_key, "/sessions", json)
-    IO.puts("#{@yellow}Session created (WebSocket required)#{@reset}")
-    IO.puts(response)
+  defp cli_session_unboost(session_id) do
+    api_key = get_api_key()
+    curl_post(api_key, "/sessions/#{cli_resource_id(session_id)}/unboost", "{}")
+    IO.puts("#{@green}Session unboosted: #{session_id}#{@reset}")
   end
 
   defp validate_session_args([]), do: :ok
@@ -2078,6 +2139,9 @@ defmodule Un do
   defp validate_session_args(["-f", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-n", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-v", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--vcpu", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--boost", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--unboost", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--snapshot", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--restore", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--from", _ | rest]), do: validate_session_args(rest)

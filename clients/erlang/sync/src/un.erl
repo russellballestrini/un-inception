@@ -692,11 +692,13 @@ image_spawn(ImageId, Opts) ->
     Ports = maps:get(ports, Opts, undefined),
     Bootstrap = maps:get(bootstrap, Opts, undefined),
     Network = maps:get(network, Opts, undefined),
-    NameJson = case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"" end,
-    PortsJson = case Ports of undefined -> ""; P -> (if Name =/= undefined -> ","; true -> "" end) ++ "\"ports\":[" ++ ports_json_list(P) ++ "]" end,
-    BootstrapJson = case Bootstrap of undefined -> ""; B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
-    NetworkJson = case Network of undefined -> ""; Nn -> ",\"network_mode\":\"" ++ escape_json(Nn) ++ "\"" end,
-    Json = "{" ++ NameJson ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ "}",
+    Fields = [F || F <- [
+        case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"" end,
+        case Ports of undefined -> ""; P -> "\"ports\":[" ++ ports_json_list(P) ++ "]" end,
+        case Bootstrap of undefined -> ""; B -> "\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
+        case Network of undefined -> ""; Nn -> "\"network_mode\":\"" ++ escape_json(Nn) ++ "\"" end
+    ], F =/= ""],
+    Json = "{" ++ string:join(Fields, ",") ++ "}",
     Response = api_post("/images/" ++ rid(ImageId) ++ "/spawn", Json, Opts),
     json_id_field(Response, "service_id").
 
@@ -1200,6 +1202,7 @@ dispatch([]) ->
     io:format("~nGlobal options:~n"),
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
+    io:format("Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
     halt(1);
 
 dispatch(["session" | Rest]) ->
@@ -1509,6 +1512,30 @@ session_command(["--kill", SessionId | _]) ->
     _ = curl_delete(ApiKey, "/sessions/" ++ rid(SessionId)),
     io:format("\033[32mSession terminated: ~s\033[0m~n", [SessionId]);
 
+session_command(["--boost", SessionId | Rest]) ->
+    Vcpu = parse_boost_vcpu(Rest, 2),
+    ApiKey = get_api_key(),
+    Json = "{\"vcpu\":" ++ integer_to_list(Vcpu) ++ "}",
+    TmpFile = write_temp_file(Json),
+    _ = curl_post(ApiKey, "/sessions/" ++ rid(SessionId) ++ "/boost", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mSession boosted to ~B vCPU: ~s\033[0m~n", [Vcpu, SessionId]);
+
+session_command(["--boost"]) ->
+    io:format(standard_error, "\033[31mError: --boost requires session ID\033[0m~n", []),
+    halt(1);
+
+session_command(["--unboost", SessionId | _]) ->
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file("{}"),
+    _ = curl_post(ApiKey, "/sessions/" ++ rid(SessionId) ++ "/unboost", TmpFile),
+    file:delete(TmpFile),
+    io:format("\033[32mSession unboosted: ~s\033[0m~n", [SessionId]);
+
+session_command(["--unboost"]) ->
+    io:format(standard_error, "\033[31mError: --unboost requires session ID\033[0m~n", []),
+    halt(1);
+
 %% Session snapshot commands
 session_command(["--snapshot", SessionId | Rest]) ->
     ApiKey = get_api_key(),
@@ -1549,6 +1576,9 @@ validate_session_args(["-s", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-f", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-n", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-v", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--vcpu", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--boost", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--unboost", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--snapshot", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--restore", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--from", _ | Rest]) -> validate_session_args(Rest);
@@ -1563,6 +1593,25 @@ validate_session_args([Arg | _]) ->
         _ ->
             validate_session_args([])
     end.
+
+parse_boost_vcpu([], Default) -> Default;
+parse_boost_vcpu([Flag, VcpuStr | Rest], _Default) when Flag =:= "--vcpu"; Flag =:= "-v" ->
+    Vcpu = try list_to_integer(VcpuStr) catch _:_ ->
+        io:format(standard_error, "\033[31mError: --vcpu must be an integer between 1 and 8\033[0m~n", []),
+        halt(1)
+    end,
+    if
+        Vcpu < 1 orelse Vcpu > 8 ->
+            io:format(standard_error, "\033[31mError: --vcpu must be between 1 and 8\033[0m~n", []),
+            halt(1);
+        true ->
+            parse_boost_vcpu(Rest, Vcpu)
+    end;
+parse_boost_vcpu([Flag], _Default) when Flag =:= "--vcpu"; Flag =:= "-v" ->
+    io:format(standard_error, "\033[31mError: ~s requires a value (1-8)\033[0m~n", [Flag]),
+    halt(1);
+parse_boost_vcpu([_ | Rest], Default) ->
+    parse_boost_vcpu(Rest, Default).
 
 get_snapshot_name([]) -> undefined;
 get_snapshot_name(["--snapshot-name", Name | _]) -> Name;

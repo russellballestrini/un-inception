@@ -1100,6 +1100,18 @@
       :kill (do
               (curl-delete api-key (str "/sessions/" (validate-resource-id! sid)))
               (println (str green "Session terminated: " sid reset)))
+      :boost (let [v (if (nil? vcpu) 2 vcpu)]
+               (if (or (not (integer? v)) (< v 1) (> v 8))
+                 (do
+                   (binding [*out* *err*]
+                     (println (str red "Error: --vcpu must be between 1 and 8" reset)))
+                   (System/exit 1))
+                 (let [json (str "{\"vcpu\":" (validate-vcpu! v) "}")]
+                   (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/boost") json)
+                   (println (str green "Session boosted to " v " vCPU: " sid reset)))))
+      :unboost (do
+                 (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unboost") "{}")
+                 (println (str green "Session unboosted: " sid reset)))
       :create (let [sh (or shell "bash")
                     network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
                     vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
@@ -2249,7 +2261,7 @@
                    (do (println "Usage: un.clj [options] <source_file>")
                        (println "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
                        (println "       un.clj languages [--json]")
-                       (println "       un.clj session [options]")
+                       (println "       un.clj session [options]  (--list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID)")
                        (println "       un.clj service [options]")
                        (println "       un.clj service env <action> <service_id>")
                        (println "       un.clj image [options]")
@@ -2395,6 +2407,24 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :kill (second args) session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
+      (and (= mode :session) (= (first args) "--boost"))
+      (if (< (count args) 2)
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --boost requires session ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :boost (second args) session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :session) (= (first args) "--unboost"))
+      (if (< (count args) 2)
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --unboost requires session ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :unboost (second args) session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
       (and (= mode :session) (or (= (first args) "--shell") (= (first args) "-s")))
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id (second args) session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
@@ -2516,8 +2546,11 @@
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       (#{"-v" "--vcpu"} (first args))
-      (recur (rest (rest args)) file env-vars artifacts out-dir network (Integer/parseInt (second args)) session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
+      (let [parsed-vcpu (if (>= (count args) 2)
+                          (try (Integer/parseInt (second args)) (catch Exception _ -1))
+                          -1)]
+        (recur (rest (rest args)) file env-vars artifacts out-dir network parsed-vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       ;; Source file
       (and (= mode :execute) (not (.startsWith (first args) "-")) (nil? file))
@@ -2529,7 +2562,7 @@
       (do
         (println (str red "Unknown option: " (first args) reset) *err*)
         (println "Usage: un.clj session [options]")
-        (println "Options: --list, --kill ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v VCPU")
+        (println "Options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU")
         (System/exit 1))
 
       :else
