@@ -2528,7 +2528,15 @@ module UnAsync
         rate_limited = 0
         status = response['status']
 
-        return response if %w[completed failed timeout cancelled].include?(status)
+        if %w[completed failed timeout cancelled].include?(status)
+          # Terminal jobs may nest stdout/stderr/exit_code under "result":
+          # flatten it, keeping top-level status/job_id.
+          if !response.key?('stdout') && response['result'].is_a?(Hash)
+            nested = response['result'].reject { |k, _| %w[status job_id].include?(k.to_s) }
+            response = response.merge(nested)
+          end
+          return response
+        end
 
         # Still running, continue polling
       end
@@ -3203,8 +3211,9 @@ module UnAsync
       exit(1) if failures.positive?
 
       # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
-      # wraps to a false success).
+      # wraps to a false success); a failed/timed-out/cancelled job never exits 0.
       rc = result['exit_code'].to_i
+      exit(1) if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
       exit(rc.between?(1, 255) ? rc : 1) if rc != 0
     end
 
@@ -3603,6 +3612,7 @@ module UnAsync
         # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
         # wraps to a false success), matching CLI execute.
         rc = result['exit_code'].to_i
+        exit(1) if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
         exit(rc.between?(1, 255) ? rc : 1) if rc != 0
       elsif service_opts[:snapshot]
         snapshot_id = service_snapshot(
@@ -4197,22 +4207,92 @@ module UnAsync
       return cli_key_rotate(options) if options[:rotate]
       return cli_key_buy_credit(options) if options[:buy_credit]
 
-      creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
-
-      begin
-        result = validate_keys(**creds).value
-        puts "Valid: #{result['valid']}"
-        puts "Account: #{result['account'] || result['account_id']}" if result['account'] || result['account_id']
-        puts "Email: #{result['email']}" if result['email']
-        puts "Plan: #{result['plan']}" if result['plan']
-        puts "Credits: #{result['credits']}" if result['credits']
+      # `un key` output per CLI_SPEC.md: no public key in the payload, so print
+      # the one we signed with; expiry comes from valid_through (ms).
+      pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
+      code = 200
+      api_err = nil
+      result = begin
+        make_request_sync('POST', '/keys/validate', pk, sk, nil)
       rescue APIError => e
-        if e.status_code == 401 || (e.status_code == 403 && !e.credit_required?)
-          puts 'Valid: false'
-          puts "Error: #{e.message}"
-          exit(EXIT_AUTH_ERROR)
+        raise if e.status_code.nil? || e.status_code.zero?
+        code = e.status_code
+        api_err = e
+        begin
+          JSON.parse(e.response_body.to_s)
+        rescue JSON::ParserError
+          {}
         end
-        raise
+      end
+      result = {} unless result.is_a?(Hash)
+
+      if code == 200
+        state = result['status'] || (result['valid'] ? 'active' : 'invalid')
+        reason = "status #{state}"
+      elsif code == 401
+        reason = (result['error'] || 'unauthorized').to_s
+        state = case reason
+                when ':expired', 'expired' then 'expired'
+                when ':suspended', 'suspended' then 'suspended'
+                else 'invalid'
+                end
+      elsif api_err && (api_err.credit_required? || api_err.rate_limited?)
+        api_err.cli_lines.each { |l| $stderr.puts l }
+        exit(EXIT_API_ERROR)
+      else
+        $stderr.puts "Error: HTTP #{code} #{result['message'] || result['error']}"
+        exit(EXIT_API_ERROR)
+      end
+
+      if state != 'active'
+        case state
+        when 'expired'
+          puts 'Expired'
+          puts "Public Key: #{pk}"
+          puts "To buy credit: Visit #{buy_credit_url(pk, PORTAL_BASE)}"
+        when 'suspended'
+          puts 'Suspended'
+          puts "Public Key: #{pk}"
+        else
+          puts 'Invalid'
+          puts "Public Key: #{pk}"
+          puts "Reason: #{reason}"
+        end
+        exit(EXIT_AUTH_ERROR)
+      end
+
+      expires = 'N/A'
+      remaining = 'N/A'
+      if result['valid_through'].is_a?(Numeric)
+        secs = (result['valid_through'] / 1000).floor
+        expires = Time.at(secs).utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+        left = secs - Time.now.to_i
+        remaining = left <= 0 ? 'expired' : "#{left / 86_400}d #{left % 86_400 / 3600}h #{left % 3600 / 60}m"
+      end
+      puts 'Valid'
+      puts "Public Key: #{pk}"
+      billing = key_billing(result)
+      puts "Billing: #{billing}"
+      puts "Concurrency: #{result['concurrency'].nil? ? 'N/A' : result['concurrency']}"
+      puts "Credit: $#{result['credit_balance_usd']}" if billing == 'credit' && !result['credit_balance_usd'].nil?
+      puts "Status: #{result['status'] || 'N/A'}"
+      puts "Expires: #{expires}"
+      puts "Time Remaining: #{remaining}"
+    end
+
+    # Billing from a /keys/validate payload: "billing" when set, else derived
+    # from the deprecated "tier" (-1 free, 0 demo, other credit), else N/A.
+    def key_billing(result)
+      billing = result['billing']
+      return billing if billing.is_a?(String) && !billing.empty?
+
+      tier = result['tier']
+      return 'N/A' unless tier.is_a?(Numeric)
+
+      case tier
+      when -1 then 'free'
+      when 0 then 'demo'
+      else 'credit'
       end
     end
 

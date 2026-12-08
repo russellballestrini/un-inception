@@ -435,6 +435,13 @@ class UnsandboxAsync {
                 $status = $response['status'] ?? null;
 
                 if (in_array($status, ['completed', 'failed', 'timeout', 'cancelled'], true)) {
+                    // Terminal jobs may nest stdout/stderr/exit_code under "result":
+                    // flatten it, keeping top-level status/job_id.
+                    if (!array_key_exists('stdout', $response) && isset($response['result']) && is_array($response['result'])) {
+                        $nested = $response['result'];
+                        unset($nested['status'], $nested['job_id']);
+                        $response = array_merge($response, $nested);
+                    }
                     return $response;
                 }
 
@@ -3438,7 +3445,22 @@ HELP;
             }
         }
 
-        exit($result['exit_code'] ?? 0);
+        exit(self::clampExitCode($result));
+    }
+
+    /**
+     * Process exit code for a finished job: a failed/timed-out/cancelled job never
+     * exits 0, and non-zero codes outside 1..255 become 1.
+     */
+    private static function clampExitCode(array $result): int {
+        $rc = isset($result['exit_code']) && is_numeric($result['exit_code']) ? (int)$result['exit_code'] : 0;
+        if ($rc === 0 && in_array($result['status'] ?? null, ['failed', 'timeout', 'cancelled'], true)) {
+            return 1;
+        }
+        if ($rc === 0) {
+            return 0;
+        }
+        return ($rc >= 1 && $rc <= 255) ? $rc : 1;
     }
 
     /**
@@ -3687,7 +3709,7 @@ HELP;
             if (isset($result['stderr']) && !empty($result['stderr'])) {
                 fwrite(STDERR, $result['stderr']);
             }
-            exit($result['exit_code'] ?? 0);
+            exit(self::clampExitCode($result));
         }
 
         if ($serviceOpts['redeploy']) {
@@ -4484,18 +4506,94 @@ HELP;
      * @param array $opts Global options
      */
     private function cliHandleKey(array $opts): void {
-        $result = $this->validateKeys()->wait();
-        echo "API Key Valid: " . ($result['valid'] ? 'yes' : 'no') . "\n";
-        if (isset($result['account_id'])) {
-            echo "Account ID: " . $result['account_id'] . "\n";
+        // `un key` output per CLI_SPEC.md: no public key in the payload, so print
+        // the one we signed with; expiry comes from valid_through (ms).
+        [$pk, $sk] = $this->resolveCredentials(null, null);
+        $code = 200;
+        $keyErr = null;
+        try {
+            $result = $this->makeRequest('POST', '/keys/validate', $pk, $sk, null)->wait();
+        } catch (\Throwable $e) {
+            $keyErr = self::toApiException($e);
+            if ($keyErr->getStatus() === 0) {
+                fwrite(STDERR, "Error: " . $keyErr->getMessage() . "\n");
+                exit(1);
+            }
+            $code = $keyErr->getStatus();
+            $result = $keyErr->getResponse() ?? [];
         }
-        if (isset($result['email'])) {
-            echo "Email: " . $result['email'] . "\n";
+        if (!is_array($result)) {
+            $result = [];
         }
-        if (($result['status'] ?? null) === 'expired' || !empty($result['expired'])) {
-            [$pk] = $this->resolveCredentials(null, null);
-            echo "To buy credit: Visit " . self::buyCreditUrl($pk) . "\n";
+
+        if ($code === 200) {
+            $state = $result['status'] ?? (!empty($result['valid']) ? 'active' : 'invalid');
+            $reason = "status {$state}";
+        } elseif ($code === 401) {
+            $reason = (string)($result['error'] ?? 'unauthorized');
+            $map = [':expired' => 'expired', 'expired' => 'expired', ':suspended' => 'suspended', 'suspended' => 'suspended'];
+            $state = $map[$reason] ?? 'invalid';
+        } else {
+            fwrite(STDERR, "Error: HTTP {$code} " . ($result['message'] ?? $result['error'] ?? '') . "\n");
+            if ($keyErr !== null) {
+                foreach ($keyErr->hintLines() as $line) {
+                    fwrite(STDERR, $line . "\n");
+                }
+            }
+            exit(4);
         }
+
+        if ($state !== 'active') {
+            if ($state === 'expired') {
+                echo "Expired\n";
+                echo "Public Key: {$pk}\n";
+                echo "To buy credit: Visit " . self::buyCreditUrl($pk, self::portalBase()) . "\n";
+            } elseif ($state === 'suspended') {
+                echo "Suspended\n";
+                echo "Public Key: {$pk}\n";
+            } else {
+                echo "Invalid\n";
+                echo "Public Key: {$pk}\n";
+                echo "Reason: {$reason}\n";
+            }
+            exit(3);
+        }
+
+        $expires = 'N/A';
+        $remaining = 'N/A';
+        if (isset($result['valid_through']) && is_numeric($result['valid_through'])) {
+            $secs = intdiv((int)$result['valid_through'], 1000);
+            $expires = gmdate('Y-m-d\\TH:i:s\\Z', $secs);
+            $left = $secs - time();
+            $remaining = $left <= 0 ? 'expired'
+                : intdiv($left, 86400) . 'd ' . intdiv($left % 86400, 3600) . 'h ' . intdiv($left % 3600, 60) . 'm';
+        }
+        echo "Valid\n";
+        echo "Public Key: {$pk}\n";
+        $billing = self::keyBilling($result);
+        echo "Billing: {$billing}\n";
+        echo "Concurrency: " . (isset($result['concurrency']) ? $result['concurrency'] : 'N/A') . "\n";
+        if ($billing === 'credit' && isset($result['credit_balance_usd'])) {
+            echo "Credit: \$" . $result['credit_balance_usd'] . "\n";
+        }
+        echo "Status: " . ($result['status'] ?? 'N/A') . "\n";
+        echo "Expires: {$expires}\n";
+        echo "Time Remaining: {$remaining}\n";
+    }
+
+    /**
+     * Billing from a /keys/validate payload: "billing" when set, else derived from
+     * the deprecated "tier" (-1 free, 0 demo, other credit), else "N/A".
+     */
+    private static function keyBilling(array $result): string {
+        if (isset($result['billing']) && is_string($result['billing']) && $result['billing'] !== '') {
+            return $result['billing'];
+        }
+        if (isset($result['tier']) && is_numeric($result['tier'])) {
+            $tier = (int)$result['tier'];
+            return $tier === -1 ? 'free' : ($tier === 0 ? 'demo' : 'credit');
+        }
+        return 'N/A';
     }
 
     /**

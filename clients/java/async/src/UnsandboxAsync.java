@@ -1510,6 +1510,19 @@ public class UnsandboxAsync {
                         String status = statusObj.toString();
                         if ("completed".equals(status) || "failed".equals(status) ||
                             "timeout".equals(status) || "cancelled".equals(status)) {
+                            // Terminal jobs may nest stdout/stderr/exit_code under "result":
+                            // flatten into a shallow copy, keeping top-level status/job_id.
+                            if (!response.containsKey("stdout") && response.get("result") instanceof Map) {
+                                Map<String, Object> flat = new HashMap<>(response);
+                                for (Map.Entry<?, ?> e : ((Map<?, ?>) response.get("result")).entrySet()) {
+                                    String k = String.valueOf(e.getKey());
+                                    if (!"status".equals(k) && !"job_id".equals(k)) {
+                                        flat.put(k, e.getValue());
+                                    }
+                                }
+                                result.complete(flat);
+                                return;
+                            }
                             result.complete(response);
                             return;
                         }
@@ -4119,16 +4132,24 @@ public class UnsandboxAsync {
             artifactFailures = saveArtifacts(result.get("artifacts"), artifactDir);
         }
 
-        // Exit with the code's exit code
-        if (exitCode != null && exitCode instanceof Number) {
-            int code_exit = ((Number) exitCode).intValue();
-            if (code_exit != 0) {
-                System.exit(code_exit);
-            }
+        // Exit with the code's exit code; a failed/timed-out/cancelled job never exits 0
+        int rc = exitCode instanceof Number ? ((Number) exitCode).intValue() : 0;
+        if (rc == 0 && isFailedJobStatus(result.get("status"))) {
+            rc = 1;
+        }
+        if (rc != 0) {
+            int finalCode = (rc == 0) ? 0 : ((rc >= 1 && rc <= 255) ? rc : 1);
+            System.exit(finalCode);
         }
         if (artifactFailures > 0) {
             System.exit(1);
         }
+    }
+
+    /** True for terminal job statuses that must never exit 0. */
+    private static boolean isFailedJobStatus(Object status) {
+        String st = status != null ? status.toString() : "";
+        return st.equals("failed") || st.equals("timeout") || st.equals("cancelled");
     }
 
     private static List<Map<String, String>> buildInputFiles(List<String> filePaths) throws IOException {
@@ -4628,11 +4649,13 @@ public class UnsandboxAsync {
                 System.err.print(stderr);
             }
             Object exitCode = result.get("exit_code");
-            if (exitCode instanceof Number) {
-                int rc = ((Number) exitCode).intValue();
-                if (rc != 0) {
-                    System.exit(rc);
-                }
+            int rc = exitCode instanceof Number ? ((Number) exitCode).intValue() : 0;
+            if (rc == 0 && isFailedJobStatus(result.get("status"))) {
+                rc = 1;
+            }
+            if (rc != 0) {
+                int finalCode = (rc == 0) ? 0 : ((rc >= 1 && rc <= 255) ? rc : 1);
+                System.exit(finalCode);
             }
         } else if (redeployId != null) {
             redeployService(redeployId, publicKey, secretKey).get();
@@ -5064,21 +5087,94 @@ public class UnsandboxAsync {
     }
 
     private static void handleKey(String publicKey, String secretKey) throws Exception {
-        Map<String, Object> result;
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        publicKey = creds[0];
+        secretKey = creds[1];
+        Object[] resp;
         try {
-            result = validateKeys(publicKey, secretKey).get();
-        } catch (ExecutionException e) {
-            ApiException api = findApiException(e);
-            if (api == null || !(api.isCreditRequired() || api.isRateLimited())) throw e;
-            // 402/403 credit and 429 limits surface our API message, top-up URL, Retry-After hint
-            System.err.println(api.formatHint().replaceFirst("^Error: ", "Error: HTTP " + api.getStatusCode() + " "));
+            resp = signedPost(publicKey, secretKey, "/keys/validate", "", null, null);
+        } catch (IOException e) {
+            System.err.println("Error: " + e.getMessage());
+            System.exit(1);
+            return;
+        }
+        int code = (Integer) resp[0];
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) resp[1];
+        String state;
+        String reason;
+        if (code == 200) {
+            Object st = data.get("status");
+            state = st != null ? st.toString() : (Boolean.TRUE.equals(data.get("valid")) ? "active" : "invalid");
+            reason = "status " + state;
+        } else if (code == 401) {
+            Object err = data.get("error");
+            reason = err != null ? err.toString() : "unauthorized";
+            if (reason.equals(":expired") || reason.equals("expired")) {
+                state = "expired";
+            } else if (reason.equals(":suspended") || reason.equals("suspended")) {
+                state = "suspended";
+            } else {
+                state = "invalid";
+            }
+        } else {
+            // 402/403 credit and 429 limits surface our API message, top-up URL, retry hint
+            System.err.println(formatErrorHint(code, extractApiMessage(data), extractUpgradeUrl(data),
+                extractRetryAfter((String) resp[2], data)).replaceFirst("^Error: ", "Error: HTTP " + code + " "));
             System.exit(4);
             return;
         }
-        printMap(result);
-        if ("expired".equals(String.valueOf(result.get("status")))) {
-            System.out.println("To buy credit: Visit " + buyCreditUrl(buyCreditPublicKey(publicKey, secretKey)));
+        if (state.equals("expired")) {
+            System.out.println("Expired");
+            System.out.println("Public Key: " + publicKey);
+            System.out.println("To buy credit: Visit " + buyCreditUrl(publicKey));
+            System.exit(3);
+        } else if (state.equals("suspended")) {
+            System.out.println("Suspended");
+            System.out.println("Public Key: " + publicKey);
+            System.exit(3);
+        } else if (!state.equals("active")) {
+            System.out.println("Invalid");
+            System.out.println("Public Key: " + publicKey);
+            System.out.println("Reason: " + reason);
+            System.exit(3);
         }
+        Object status = data.get("status");
+        // Billing (ticket #155): "billing", else derived from deprecated "tier".
+        String billing = "N/A";
+        Object b = data.get("billing");
+        Object tier = data.get("tier");
+        if (b instanceof String && !((String) b).isEmpty()) {
+            billing = (String) b;
+        } else if (tier instanceof Number) {
+            long t = ((Number) tier).longValue();
+            billing = t == -1 ? "free" : t == 0 ? "demo" : "credit";
+        }
+        Object conc = data.get("concurrency");
+        String concurrency = conc instanceof Number ? String.valueOf(((Number) conc).longValue())
+            : conc != null ? conc.toString() : "N/A";
+        Object creditUsd = data.get("credit_balance_usd");
+        String expires = "N/A";
+        String remaining = "N/A";
+        Object vt = data.get("valid_through");
+        if (vt instanceof Number) {
+            long secs = ((Number) vt).longValue() / 1000;
+            expires = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
+                .withZone(java.time.ZoneOffset.UTC).format(java.time.Instant.ofEpochSecond(secs));
+            long left = secs - System.currentTimeMillis() / 1000;
+            remaining = left <= 0 ? "expired"
+                : (left / 86400) + "d " + (left % 86400 / 3600) + "h " + (left % 3600 / 60) + "m";
+        }
+        System.out.println("Valid");
+        System.out.println("Public Key: " + publicKey);
+        System.out.println("Billing: " + billing);
+        System.out.println("Concurrency: " + concurrency);
+        if (billing.equals("credit") && creditUsd != null) {
+            System.out.println("Credit: $" + creditUsd);
+        }
+        System.out.println("Status: " + (status != null ? status.toString() : "N/A"));
+        System.out.println("Expires: " + expires);
+        System.out.println("Time Remaining: " + remaining);
     }
 
     /**

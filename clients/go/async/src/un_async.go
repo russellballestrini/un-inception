@@ -901,7 +901,7 @@ func GetJob(creds *Credentials, jobID string) <-chan JobResult {
 //
 // Polling delays (ms): [300, 450, 700, 900, 650, 1600, 2000, ...]
 // Cumulative: 300, 750, 1450, 2350, 3000, 4600, 6600ms+
-//
+// timeout: Maximum time to wait (<= 0 = default 600s; polling is always bounded)
 // timeout: Maximum time to wait (0 = no timeout, wait indefinitely)
 func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan JobResult {
 	resultChan := make(chan JobResult, 1)
@@ -918,14 +918,15 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 		pollCount := 0
 		rateLimited := 0
 		var extraWait time.Duration
-		var deadline time.Time
-		if timeout > 0 {
-			deadline = time.Now().Add(timeout)
+		// timeout <= 0 means "use our default": polling is always bounded
+		if timeout <= 0 {
+			timeout = 600 * time.Second
 		}
+		deadline := time.Now().Add(timeout)
 
 		for {
 			// Check timeout
-			if timeout > 0 && time.Now().After(deadline) {
+			if time.Now().After(deadline) {
 				resultChan <- JobResult{Err: fmt.Errorf("timeout waiting for job %s", jobID)}
 				return
 			}
@@ -964,6 +965,23 @@ func WaitForJob(creds *Credentials, jobID string, timeout time.Duration) <-chan 
 
 			if status, ok := response["status"].(string); ok {
 				if status == "completed" || status == "failed" || status == "timeout" || status == "cancelled" {
+					// Terminal jobs may nest stdout/stderr/exit_code under
+					// "result": flatten it, keeping top-level status/job_id.
+					if _, hasStdout := response["stdout"]; !hasStdout {
+						if nested, ok := response["result"].(map[string]interface{}); ok {
+							flat := make(map[string]interface{}, len(response)+len(nested))
+							for k, v := range response {
+								flat[k] = v
+							}
+							for k, v := range nested {
+								if k == "status" || k == "job_id" {
+									continue
+								}
+								flat[k] = v
+							}
+							response = flat
+						}
+					}
 					resultChan <- JobResult{Data: response}
 					return
 				}
@@ -3764,10 +3782,18 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 		fmt.Printf("Execution time: %dms\n", int(execTime))
 	}
 
-	if exitCode, ok := result.Data["exit_code"].(float64); ok && exitCode != 0 {
-		return int(exitCode)
+	rc := 0
+	if exitCode, ok := result.Data["exit_code"].(float64); ok {
+		rc = int(exitCode)
 	}
-	return ExitSuccess
+	// A failed/timed-out/cancelled job never exits 0
+	if st, _ := result.Data["status"].(string); rc == 0 && (st == "failed" || st == "timeout" || st == "cancelled") {
+		rc = 1
+	}
+	if rc != 0 && (rc < 1 || rc > 255) {
+		rc = 1
+	}
+	return rc
 }
 
 // runSession handles the session command
@@ -4943,17 +4969,120 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 
 // runKey handles the key command
 func runKey(creds *Credentials) int {
-	resultChan := ValidateKeys(creds)
-	result := <-resultChan
-	if result.Err != nil {
-		return cliErrorFrom(result.Err, ExitAuthError)
+	result, status, body, err := makeRequestWithSudo("POST", "/keys/validate", creds, nil, "", "")
+	if err != nil && status == 0 {
+		return cliErrorFrom(err, ExitGeneralError)
+	}
+	state, reason := "", ""
+	switch {
+	case status >= 200 && status < 300:
+		if result == nil {
+			if err != nil {
+				return cliErrorFrom(err, ExitAPIError)
+			}
+			return cliError("empty or null response from /keys/validate", ExitAPIError)
+		}
+		if st, ok := result["status"].(string); ok {
+			state = st
+		} else if v, _ := result["valid"].(bool); v {
+			state = "active"
+		} else {
+			state = "invalid"
+		}
+		reason = "status " + state
+	case status == 401:
+		var eb map[string]interface{}
+		_ = json.Unmarshal(body, &eb)
+		reason, _ = eb["error"].(string)
+		if reason == "" {
+			reason = "unauthorized"
+		}
+		switch reason {
+		case ":expired", "expired":
+			state = "expired"
+		case ":suspended", "suspended":
+			state = "suspended"
+		default:
+			state = "invalid"
+		}
+	default:
+		if hint := apiErrorHint(err); hint != "" {
+			fmt.Fprint(os.Stderr, hint)
+			return ExitAPIError
+		}
+		msg := strings.TrimSpace(string(body))
+		var eb map[string]interface{}
+		if json.Unmarshal(body, &eb) == nil {
+			if m, ok := eb["error"].(string); ok {
+				msg = m
+			} else if m, ok := eb["message"].(string); ok {
+				msg = m
+			}
+		}
+		return cliError(fmt.Sprintf("HTTP %d %s", status, msg), ExitAPIError)
 	}
 
-	fmt.Println("API key is valid")
-	if account, ok := result.Data["account"].(map[string]interface{}); ok {
-		jsonOut, _ := json.MarshalIndent(account, "", "  ")
-		fmt.Println(string(jsonOut))
+	pk := creds.PublicKey
+	switch state {
+	case "active":
+	case "expired":
+		fmt.Println("Expired")
+		fmt.Printf("Public Key: %s\n", pk)
+		fmt.Println("To buy credit: Visit " + BuyCreditURL(pk))
+		return ExitAuthError
+	case "suspended":
+		fmt.Println("Suspended")
+		fmt.Printf("Public Key: %s\n", pk)
+		return ExitAuthError
+	default:
+		fmt.Println("Invalid")
+		fmt.Printf("Public Key: %s\n", pk)
+		fmt.Printf("Reason: %s\n", reason)
+		return ExitAuthError
 	}
+
+	// Billing (ticket #155): billing, else derived from deprecated tier
+	// (-1 free, 0 demo, other credit). Tier itself is never printed.
+	billing, concurrency, statusStr, expires, remaining := "N/A", "N/A", "N/A", "N/A", "N/A"
+	if b, ok := result["billing"].(string); ok && b != "" {
+		billing = b
+	} else if t, ok := result["tier"].(float64); ok {
+		switch int64(t) {
+		case -1:
+			billing = "free"
+		case 0:
+			billing = "demo"
+		default:
+			billing = "credit"
+		}
+	}
+	if c, ok := result["concurrency"].(float64); ok {
+		concurrency = strconv.FormatInt(int64(c), 10)
+	}
+	credit, hasCredit := result["credit_balance_usd"].(string)
+	if st, ok := result["status"].(string); ok {
+		statusStr = st
+	}
+	if vt, ok := result["valid_through"].(float64); ok {
+		secs := int64(vt) / 1000
+		expires = time.Unix(secs, 0).UTC().Format("2006-01-02T15:04:05Z")
+		left := secs - time.Now().Unix()
+		if left <= 0 {
+			remaining = "expired"
+		} else {
+			remaining = fmt.Sprintf("%dd %dh %dm", left/86400, left%86400/3600, left%3600/60)
+		}
+	}
+	fmt.Println("Valid")
+	fmt.Printf("Public Key: %s\n", pk)
+	fmt.Printf("Billing: %s\n", billing)
+	fmt.Printf("Concurrency: %s\n", concurrency)
+	if billing == "credit" && hasCredit {
+		fmt.Printf("Credit: $%s\n", credit)
+	}
+	fmt.Printf("Status: %s\n", statusStr)
+	fmt.Printf("Expires: %s\n", expires)
+	fmt.Printf("Time Remaining: %s\n", remaining)
 	return ExitSuccess
 }
 

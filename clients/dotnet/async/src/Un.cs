@@ -195,7 +195,11 @@ async Task CmdExecuteAsync(Args args)
 
     var exitCode = result.TryGetValue("exit_code", out var ec) && ec is JsonElement ecEl ? ecEl.GetInt32() : 0;
     if (artifactErrors > 0 && exitCode == 0) exitCode = 1;
-    Environment.Exit(exitCode);
+    // A failed/timed-out/cancelled job never exits 0, even when exit_code is missing or 0
+    var terminalStatus = result.TryGetValue("status", out var stObj) && stObj is JsonElement stEl && stEl.ValueKind == JsonValueKind.String ? stEl.GetString() : null;
+    if (exitCode == 0 && terminalStatus is "failed" or "timeout" or "cancelled") exitCode = 1;
+    int finalExit = (exitCode == 0) ? 0 : ((exitCode >= 1 && exitCode <= 255) ? exitCode : 1);
+    Environment.Exit(finalExit);
 }
 
 async Task CmdSessionAsync(Args args)
@@ -291,45 +295,95 @@ async Task CmdKeyAsync(Args args)
         return;
     }
 
-    var result = await ApiRequestAsync("/keys/validate", HttpMethod.Post, null, publicKey, secretKey);
-
-    if (!result.TryGetValue("valid", out var validObj) || validObj is not JsonElement validEl)
+    int code;
+    JsonElement result;
+    try
     {
-        Console.Error.WriteLine($"{RED}Error: Invalid response from server{RESET}");
+        (code, result, _, _) = await SignedPostRawAsync(publicKey, secretKey ?? "", "/keys/validate", "", null, null);
+    }
+    catch (HttpRequestException ex)
+    {
+        Console.Error.WriteLine($"{RED}Error: {ex.Message}{RESET}");
         Environment.Exit(1);
+        return;
     }
 
-    var isValid = validEl.GetBoolean();
-    var isExpired = result.TryGetValue("expired", out var expObj) && expObj is JsonElement expEl && expEl.GetBoolean();
-
-    if (isValid && !isExpired)
+    string state, reason;
+    if (code == 200)
     {
-        Console.WriteLine($"{GREEN}Valid{RESET}");
-        Console.WriteLine($"Public Key: {publicKey}");
-        // Billing (ticket #155): "billing" wins; else derive from deprecated "tier".
-        string billing = "N/A";
-        if (result.TryGetValue("billing", out var b) && b is JsonElement bEl && bEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(bEl.GetString()))
-            billing = bEl.GetString()!;
-        else if (result.TryGetValue("tier", out var tier) && tier is JsonElement tierEl && tierEl.ValueKind == JsonValueKind.Number)
-            billing = tierEl.GetDouble() == -1 ? "free" : tierEl.GetDouble() == 0 ? "demo" : "credit";
-        Console.WriteLine($"Billing: {billing}");
-        Console.WriteLine(result.TryGetValue("concurrency", out var c) && c is JsonElement cEl && cEl.ValueKind == JsonValueKind.Number
-            ? $"Concurrency: {cEl}" : "Concurrency: N/A");
-        if (billing == "credit" && result.TryGetValue("credit_balance_usd", out var cr) && cr is JsonElement crEl && crEl.ValueKind == JsonValueKind.String)
-            Console.WriteLine($"Credit: ${crEl.GetString()}");
-        if (result.TryGetValue("expires_at", out var exp) && exp is JsonElement expAtEl) Console.WriteLine($"Expires: {expAtEl.GetString()}");
+        state = JsonField(result, "status") ?? (result.TryGetProperty("valid", out var v) && v.ValueKind == JsonValueKind.True ? "active" : "invalid");
+        reason = $"status {state}";
     }
-    else if (isExpired)
+    else if (code == 401)
     {
-        Console.WriteLine($"{RED}Expired{RESET}");
-        Console.WriteLine($"Public Key: {publicKey}");
-        if (result.TryGetValue("expired_at", out var expAt) && expAt is JsonElement expAtEl) Console.WriteLine($"Expired: {expAtEl.GetString()}");
-        Console.WriteLine($"{YELLOW}To buy credit: Visit {BuyCreditUrl(publicKey)}{RESET}");
+        reason = JsonField(result, "error") ?? "unauthorized";
+        state = reason is ":expired" or "expired" ? "expired" : reason is ":suspended" or "suspended" ? "suspended" : "invalid";
     }
     else
     {
-        Console.WriteLine($"{RED}Invalid{RESET}");
+        var msg = JsonField(result, "error") ?? JsonField(result, "message");
+        Console.Error.WriteLine($"{RED}Error: HTTP {code}{(msg != null ? " " + msg : "")}{RESET}");
+        Environment.Exit(4);
+        return;
     }
+
+    if (state == "expired")
+    {
+        Console.WriteLine($"{RED}Expired{RESET}");
+        Console.WriteLine($"Public Key: {publicKey}");
+        Console.WriteLine($"{YELLOW}To buy credit: Visit {BuyCreditUrl(publicKey)}{RESET}");
+        Environment.Exit(3);
+    }
+    else if (state == "suspended")
+    {
+        Console.WriteLine($"{RED}Suspended{RESET}");
+        Console.WriteLine($"Public Key: {publicKey}");
+        Environment.Exit(3);
+    }
+    else if (state != "active")
+    {
+        Console.WriteLine($"{RED}Invalid{RESET}");
+        Console.WriteLine($"Public Key: {publicKey}");
+        Console.WriteLine($"Reason: {reason}");
+        Environment.Exit(3);
+    }
+
+    string expires = "N/A", remaining = "N/A";
+    if (result.TryGetProperty("valid_through", out var vt) && vt.ValueKind == JsonValueKind.Number)
+    {
+        long secs = (long)vt.GetDouble() / 1000;
+        expires = DateTimeOffset.FromUnixTimeSeconds(secs).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        long left = secs - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        remaining = left <= 0 ? "expired" : $"{left / 86400}d {left % 86400 / 3600}h {left % 3600 / 60}m";
+    }
+
+    Console.WriteLine($"{GREEN}Valid{RESET}");
+    Console.WriteLine($"Public Key: {publicKey}");
+    var billing = KeyBilling(result);
+    Console.WriteLine($"Billing: {billing}");
+    Console.WriteLine($"Concurrency: {JsonField(result, "concurrency") ?? "N/A"}");
+    var creditUsd = JsonField(result, "credit_balance_usd");
+    if (billing == "credit" && creditUsd != null) Console.WriteLine($"Credit: ${creditUsd}");
+    Console.WriteLine($"Status: {JsonField(result, "status") ?? "N/A"}");
+    Console.WriteLine($"Expires: {expires}");
+    Console.WriteLine($"Time Remaining: {remaining}");
+}
+
+// Billing from a /keys/validate payload: "billing" when set, else derived from
+// the deprecated "tier" (-1 free, 0 demo, other credit), else "N/A".
+string KeyBilling(JsonElement data)
+{
+    if (data.ValueKind == JsonValueKind.Object)
+    {
+        if (data.TryGetProperty("billing", out var b) && b.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(b.GetString()))
+            return b.GetString()!;
+        if (data.TryGetProperty("tier", out var t) && t.ValueKind == JsonValueKind.Number)
+        {
+            var tier = t.GetDouble();
+            return tier == -1 ? "free" : tier == 0 ? "demo" : "credit";
+        }
+    }
+    return "N/A";
 }
 
 // The accounts.csv the CLI's credentials came from, or null (env vars / legacy key).
@@ -1533,7 +1587,17 @@ Args ParseArgs(string[] args)
         else if (arg == "--env-file") result.EnvFile = args[++i];
         else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
         else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
-        else if (arg == "-o" || arg == "--output-dir") result.OutputDir = args[++i];
+        else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
+        {
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"Error: {arg} requires a directory argument");
+                Environment.Exit(1);
+            }
+            result.OutputDir = args[++i];
+            // -o DIR implies -a: ask the API to return artifacts
+            result.Artifacts = true;
+        }
         else if (arg == "-l" || arg == "--list")
         {
             if (result.Command == "session") result.SessionList = true;
