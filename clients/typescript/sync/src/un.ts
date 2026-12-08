@@ -1060,7 +1060,12 @@ async function cmdExecute(args: Args): Promise<void> {
   if (args.vcpu) payload.vcpu = args.vcpu;
   if (args.os) payload.os = args.os;
 
-  const result = await apiRequest("/execute", "POST", payload, keys);
+  let result = await apiRequest("/execute", "POST", payload, keys);
+  // POST /execute may return 202 {"job_id", "status": "pending"|"running"}; poll until terminal
+  if (result && typeof result === 'object' && result.stdout === undefined && result.job_id !== undefined &&
+      (result.status === undefined || result.status === 'pending' || result.status === 'running')) {
+    result = await waitServiceExecuteJob(result.job_id, keys);
+  }
 
   if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
   if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
@@ -1192,13 +1197,13 @@ async function cmdService(args: Args): Promise<void> {
   }
 
   if (args.logs) {
-    const result = await apiRequest(`/services/${validatePathSegment(args.logs)}/logs`, "GET", null, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.logs)}/logs?all=true`, "GET", null, keys);
     console.log(result.log || result.logs || "");
     return;
   }
 
   if (args.tail) {
-    const result = await apiRequest(`/services/${validatePathSegment(args.tail)}/logs?lines=9000`, "GET", null, keys);
+    const result = await apiRequest(`/services/${validatePathSegment(args.tail)}/logs`, "GET", null, keys);
     console.log(result.log || result.logs || "");
     return;
   }
@@ -1288,6 +1293,8 @@ async function cmdService(args: Args): Promise<void> {
     }
     if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
     if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
+    const rc = Number(result && result.exit_code);
+    if (Number.isFinite(rc) && rc !== 0) process.exit(rc);
     return;
   }
 

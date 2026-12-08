@@ -675,7 +675,7 @@ void CmdService(Args args)
             foreach (var s in serviceList)
             {
                 var ports = s.TryGetProperty("ports", out var p) ? string.Join(",", p.EnumerateArray().Select(x => x.GetInt32())) : "";
-                var domains = s.TryGetProperty("domains", out var d) ? string.Join(",", d.EnumerateArray().Select(x => x.GetString())) : "";
+                var domains = (s.TryGetProperty("custom_domains", out var d) && d.ValueKind == JsonValueKind.Array) || (s.TryGetProperty("domains", out d) && d.ValueKind == JsonValueKind.Array) ? string.Join(",", d.EnumerateArray().Select(x => x.GetString())) : "";
                 Console.WriteLine($"{GetStr(s, "id"),-20} {GetStr(s, "name"),-15} {GetStr(s, "status"),-10} {ports,-15} {domains}");
             }
         }
@@ -691,14 +691,14 @@ void CmdService(Args args)
 
     if (args.ServiceLogs != null)
     {
-        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceLogs)}/logs", HttpMethod.Get, null, publicKey, secretKey);
+        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceLogs)}/logs?all=true", HttpMethod.Get, null, publicKey, secretKey);
         if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
 
     if (args.ServiceTail != null)
     {
-        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceTail)}/logs?all=true", HttpMethod.Get, null, publicKey, secretKey);
+        var result = ApiRequest($"/services/{Unsandbox.ValidatePathSegment(args.ServiceTail)}/logs", HttpMethod.Get, null, publicKey, secretKey);
         if ((result.TryGetValue("log", out var logs) || result.TryGetValue("logs", out logs)) && logs is JsonElement logsEl) Console.WriteLine(logsEl.GetString());
         return;
     }
@@ -811,6 +811,8 @@ void CmdService(Args args)
         result = Unsandbox.AwaitServiceExecJob(result, jobPath => ApiRequest(jobPath, HttpMethod.Get, null, publicKey, secretKey));
         if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl) Console.Write($"{BLUE}{stdoutEl.GetString()}{RESET}");
         if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl) Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
+        var svcExit = result.TryGetValue("exit_code", out var svcEc) && svcEc is JsonElement svcEcEl && svcEcEl.ValueKind == JsonValueKind.Number && svcEcEl.TryGetInt32(out var svcRc) ? svcRc : 0;
+        if (svcExit != 0) Environment.Exit(svcExit);
         return;
     }
 

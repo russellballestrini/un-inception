@@ -3481,7 +3481,7 @@ HELP;
             if (file_exists($filepath)) {
                 $content = file_get_contents($filepath);
                 $inputFiles[] = [
-                    'name' => basename($filepath),
+                    'filename' => basename($filepath),
                     'content' => base64_encode($content),
                 ];
             }
@@ -3490,7 +3490,7 @@ HELP;
             if (file_exists($filepath)) {
                 $content = file_get_contents($filepath);
                 $inputFiles[] = [
-                    'name' => $filepath,
+                    'filename' => $filepath,
                     'content' => base64_encode($content),
                     'preserve_path' => true,
                 ];
@@ -3500,6 +3500,14 @@ HELP;
         // -o DIR implies -a: ask the API to return artifacts
         $wantArtifacts = !empty($opts['artifacts']) || $opts['output'] !== null;
         $extra = $wantArtifacts ? ['return_artifact' => true] : [];
+        // Merge CLI execute flags into the /execute payload
+        $extra = $extra + $requestOpts;
+        if (!empty($envVars)) {
+            $extra['env'] = $envVars;
+        }
+        if (!empty($inputFiles)) {
+            $extra['input_files'] = $inputFiles;
+        }
         $result = $this->executeCode($language, $code, null, null, $opts['os'], $extra);
 
         // Output result
@@ -3721,13 +3729,13 @@ HELP;
 
         if ($serviceOpts['logs']) {
             $logs = $this->getServiceLogs($serviceOpts['logs'], true);
-            echo $logs['logs'] ?? '';
+            echo $logs['log'] ?? $logs['logs'] ?? '';
             return;
         }
 
         if ($serviceOpts['tail']) {
             $logs = $this->getServiceLogs($serviceOpts['tail'], false);
-            echo $logs['logs'] ?? '';
+            echo $logs['log'] ?? $logs['logs'] ?? '';
             return;
         }
 

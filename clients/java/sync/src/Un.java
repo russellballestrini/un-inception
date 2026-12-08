@@ -1292,6 +1292,27 @@ public class Un {
         String secretKey,
         String targetOs
     ) throws IOException {
+        return executeCode(language, code, publicKey, secretKey, targetOs, null);
+    }
+
+    /**
+     * Execute code synchronously with extra request fields merged into the
+     * POST /execute payload (e.g. network_mode, vcpu, env, input_files,
+     * return_artifact). Reserved keys (language, code, os) are not overridden.
+     *
+     * @param targetOs Target OS: "linux" or "freebsd" (null = omitted, API default linux)
+     * @param extra Optional additional payload fields (null = none)
+     * @throws IllegalArgumentException if targetOs is not linux or freebsd (no request is made)
+     * @see #executeCode(String, String, String, String)
+     */
+    public static Map<String, Object> executeCode(
+        String language,
+        String code,
+        String publicKey,
+        String secretKey,
+        String targetOs,
+        Map<String, Object> extra
+    ) throws IOException {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
         publicKey = creds[0];
@@ -1302,6 +1323,16 @@ public class Un {
         data.put("code", code);
         if (os != null) {
             data.put("os", os);
+        }
+        if (extra != null) {
+            for (Map.Entry<String, Object> entry : extra.entrySet()) {
+                String key = entry.getKey();
+                if (key == null || entry.getValue() == null
+                    || key.equals("language") || key.equals("code") || key.equals("os")) {
+                    continue;
+                }
+                data.put(key, entry.getValue());
+            }
         }
 
         Map<String, Object> response = makeRequest("POST", "/execute", publicKey, secretKey, data);
@@ -2066,6 +2097,27 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return createService(name, ports, bootstrap, unfreezeOnDemand, inputFiles, targetOs,
+            (List<String>) null, publicKey, secretKey);
+    }
+
+    /**
+     * Create a new service with custom domains.
+     *
+     * @param customDomains Optional list of custom domain names (null/empty = omit)
+     * @see #createService(String, String, String, boolean, List, String, String, String)
+     */
+    public static Map<String, Object> createService(
+        String name,
+        String ports,
+        String bootstrap,
+        boolean unfreezeOnDemand,
+        List<Map<String, String>> inputFiles,
+        String targetOs,
+        List<String> customDomains,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
 
@@ -2096,11 +2148,45 @@ public class Un {
         if (inputFiles != null && !inputFiles.isEmpty()) {
             data.put("input_files", inputFiles);
         }
+        if (customDomains != null && !customDomains.isEmpty()) {
+            data.put("custom_domains", new ArrayList<Object>(customDomains));
+        }
         if (os != null) {
             data.put("os", os);
         }
 
         return makeRequest("POST", "/services", creds[0], creds[1], data);
+    }
+
+    /**
+     * Update a service's custom domains (PUT /services/:id/domains).
+     *
+     * @param serviceId Service ID to update
+     * @param domains Domain names
+     * @param action "custom_domains" (replace), "add" (merge), or "remove" (subtract)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return Response map with updated custom_domains
+     * @throws IOException on network errors
+     * @throws CredentialsException if credentials cannot be found
+     * @throws ApiException if API returns an error
+     */
+    public static Map<String, Object> updateServiceDomains(
+        String serviceId,
+        List<String> domains,
+        String action,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
+        String key = (action == null || action.isEmpty()) ? "custom_domains" : action;
+        if (!key.equals("custom_domains") && !key.equals("add") && !key.equals("remove")) {
+            throw new IllegalArgumentException("action must be custom_domains, add, or remove");
+        }
+        String[] creds = resolveCredentials(publicKey, secretKey);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put(key, domains != null ? new ArrayList<Object>(domains) : new ArrayList<Object>());
+        return makeRequest("PUT", "/services/" + sid + "/domains", creds[0], creds[1], data);
     }
 
     /**
@@ -2822,11 +2908,57 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return cloneSnapshot(snapshotId, null, name, null, null, publicKey, secretKey);
+    }
+
+    /**
+     * Clone a snapshot into a new session or service.
+     *
+     * @param snapshotId Snapshot ID to clone
+     * @param type Clone target type: "session" or "service" (null = API default)
+     * @param name Name for the clone (null = omit)
+     * @param ports Comma-separated ports for a service clone (null = omit)
+     * @param shell Shell for a session clone (null = omit)
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return Response map containing the new session_id / service_id
+     * @throws IOException on network errors
+     * @throws CredentialsException if credentials cannot be found
+     * @throws ApiException if API returns an error
+     */
+    public static Map<String, Object> cloneSnapshot(
+        String snapshotId,
+        String type,
+        String name,
+        String ports,
+        String shell,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String sid = validatePathSegment(snapshotId, "snapshotId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
+        if (type != null && !type.isEmpty()) {
+            data.put("type", type);
+        }
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
+        }
+        if (ports != null && !ports.isEmpty()) {
+            List<Integer> portList = new ArrayList<>();
+            for (String p : ports.split(",")) {
+                try {
+                    portList.add(Integer.parseInt(p.trim()));
+                } catch (NumberFormatException e) {
+                    // Skip invalid port
+                }
+            }
+            if (!portList.isEmpty()) {
+                data.put("ports", portList);
+            }
+        }
+        if (shell != null && !shell.isEmpty()) {
+            data.put("shell", shell);
         }
         return makeRequest("POST", "/snapshots/" + sid + "/clone", creds[0], creds[1], data);
     }
@@ -3930,6 +4062,8 @@ public class Un {
         List<String> files = new ArrayList<>();
         List<String> positionalArgs = new ArrayList<>();
         boolean showHelp = false;
+        boolean wantArtifacts = false;
+        String artifactDir = null;
         boolean rotateKey = false;
         boolean buyCreditKey = false;
         String otpCode = null;
@@ -4035,6 +4169,17 @@ public class Un {
                 }
                 files.add(args[++i]);
                 i++;
+            } else if (arg.equals("-a") || arg.equals("--artifacts")) {
+                wantArtifacts = true;
+                i++;
+            } else if (arg.equals("-o") || arg.equals("--output")) {
+                if (i + 1 >= args.length) {
+                    System.err.println("Error: -o/--output requires a directory");
+                    System.exit(2);
+                }
+                artifactDir = args[++i];
+                wantArtifacts = true;
+                i++;
             } else if (arg.equals("--otp") && !positionalArgs.isEmpty() && positionalArgs.get(0).equals("key")) {
                 if (i + 1 >= args.length) {
                     System.err.println("Error: --otp requires an argument");
@@ -4103,7 +4248,8 @@ public class Un {
                 break;
             default:
                 // Default: execute code
-                handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, targetOs);
+                handleExecute(positionalArgs, publicKey, secretKey, language, networkMode, vcpu, envVars, files, targetOs,
+                    wantArtifacts, artifactDir);
                 break;
         }
     }
@@ -4133,6 +4279,8 @@ public class Un {
         System.out.println("  -n, --network MODE    Network: zerotrust or semitrusted");
         System.out.println("  --os OS               Target OS: linux (default) or freebsd (execute, session, service)");
         System.out.println("  -v, --vcpu N          vCPU count (1-8)");
+        System.out.println("  -a, --artifacts       Return and save compiled artifacts");
+        System.out.println("  -o, --output DIR      Artifact output directory (implies -a)");
         System.out.println("  -h, --help            Show help");
         System.out.println();
         System.out.println("Session Options:");
@@ -4153,6 +4301,10 @@ public class Un {
         System.out.println("  --name NAME           Service name (creates new)");
         System.out.println("  --ports PORTS         Comma-separated ports");
         System.out.println("  --bootstrap CMD       Bootstrap command");
+        System.out.println("  --domains DOMAINS     Custom domains (comma-separated)");
+        System.out.println("  --add-domain ID       Add domains (requires --domains)");
+        System.out.println("  --remove-domain ID    Remove domains (requires --domains)");
+        System.out.println("  --set-domains ID      Replace all domains (requires --domains)");
         System.out.println("  --info ID             Get service details");
         System.out.println("  --logs ID             Get all logs");
         System.out.println("  --freeze ID           Pause service");
@@ -4213,7 +4365,9 @@ public class Un {
         int vcpu,
         List<String> envVars,
         List<String> files,
-        String targetOs
+        String targetOs,
+        boolean wantArtifacts,
+        String artifactDir
     ) throws Exception {
         String codeOrFile = args.get(0);
         String code;
@@ -4236,7 +4390,44 @@ public class Un {
             }
         }
 
-        Map<String, Object> result = executeCode(language, code, publicKey, secretKey, targetOs);
+        // Forward CLI flags into the POST /execute payload
+        Map<String, Object> extra = new LinkedHashMap<>();
+        if (networkMode != null && !networkMode.isEmpty()) {
+            extra.put("network_mode", networkMode);
+        }
+        if (vcpu > 1) {
+            extra.put("vcpu", vcpu);
+        }
+        if (envVars != null && !envVars.isEmpty()) {
+            Map<String, Object> envMap = new LinkedHashMap<>();
+            for (String kv : envVars) {
+                int eq = kv.indexOf('=');
+                if (eq <= 0) {
+                    System.err.println("Error: -e/--env expects KEY=VALUE, got: " + kv);
+                    System.exit(2);
+                }
+                envMap.put(kv.substring(0, eq), kv.substring(eq + 1));
+            }
+            extra.put("env", envMap);
+        }
+        if (files != null && !files.isEmpty()) {
+            List<Map<String, String>> inputFiles;
+            try {
+                inputFiles = buildInputFiles(files);
+            } catch (IOException e) {
+                System.err.println("Error: cannot read input file: " + e.getMessage());
+                System.exit(1);
+                return;
+            }
+            if (inputFiles != null && !inputFiles.isEmpty()) {
+                extra.put("input_files", inputFiles);
+            }
+        }
+        if (wantArtifacts) {
+            extra.put("return_artifact", Boolean.TRUE);
+        }
+
+        Map<String, Object> result = executeCode(language, code, publicKey, secretKey, targetOs, extra);
 
         // Print output
         Object stdout = result.get("stdout");
@@ -4258,6 +4449,11 @@ public class Un {
             System.out.println("Execution time: " + executionTime + "ms");
         }
 
+        int artifactFailures = 0;
+        if (wantArtifacts) {
+            artifactFailures = saveArtifacts(result.get("artifacts"), artifactDir);
+        }
+
         // Exit with the code's exit code
         if (exitCode != null && exitCode instanceof Number) {
             int code_exit = ((Number) exitCode).intValue();
@@ -4265,6 +4461,129 @@ public class Un {
                 System.exit(code_exit);
             }
         }
+        if (artifactFailures > 0) {
+            System.exit(1);
+        }
+    }
+
+    /**
+     * Strict basename check for a server-supplied artifact filename: non-empty,
+     * at most 255 UTF-8 bytes, not "." or "..", no leading "-", no "/" or "\\",
+     * and no NUL/control characters or DEL.
+     */
+    private static boolean isSafeArtifactFilename(Object nameObj) {
+        if (!(nameObj instanceof String)) {
+            return false;
+        }
+        String name = (String) nameObj;
+        if (name.isEmpty() || name.equals(".") || name.equals("..") || name.startsWith("-")) {
+            return false;
+        }
+        if (name.getBytes(StandardCharsets.UTF_8).length > 255) {
+            return false;
+        }
+        for (int k = 0; k < name.length(); k++) {
+            char c = name.charAt(k);
+            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Write execute-response artifacts into outDir (created if missing).
+     * Unsafe filenames are skipped, a symlink at our target path is refused,
+     * and each file is written to a temp file then moved into place.
+     *
+     * @return count of artifacts not saved
+     */
+    private static int saveArtifacts(Object artifactsObj, String outDir) {
+        if (!(artifactsObj instanceof List)) {
+            return 0;
+        }
+        List<?> artifacts = (List<?>) artifactsObj;
+        if (artifacts.isEmpty()) {
+            return 0;
+        }
+        Path directory = Paths.get(outDir != null && !outDir.isEmpty() ? outDir : ".");
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createDirectories(directory);
+            } catch (IOException e) {
+                System.err.println("Error: cannot create artifact directory " + directory + ": " + e.getMessage());
+                return artifacts.size();
+            }
+        } else if (!Files.isDirectory(directory)) {
+            System.err.println("Error: artifact output path is not a directory: " + directory);
+            return artifacts.size();
+        }
+
+        int failures = 0;
+        for (Object item : artifacts) {
+            if (!(item instanceof Map)) {
+                System.err.println("Warning: skipping malformed artifact entry");
+                failures++;
+                continue;
+            }
+            Map<?, ?> artifact = (Map<?, ?>) item;
+            Object filenameObj = artifact.get("filename");
+            if (!isSafeArtifactFilename(filenameObj)) {
+                System.err.println("Warning: skipping artifact with unsafe filename " + filenameObj);
+                failures++;
+                continue;
+            }
+            String filename = (String) filenameObj;
+            Object encodedObj = artifact.get("content_base64");
+            if (!(encodedObj instanceof String)) {
+                encodedObj = artifact.get("content");
+            }
+            if (!(encodedObj instanceof String)) {
+                System.err.println("Warning: skipping artifact " + filename + " with no content");
+                failures++;
+                continue;
+            }
+            byte[] data;
+            try {
+                data = Base64.getMimeDecoder().decode((String) encodedObj);
+            } catch (IllegalArgumentException e) {
+                System.err.println("Warning: skipping artifact " + filename + ": invalid base64 (" + e.getMessage() + ")");
+                failures++;
+                continue;
+            }
+
+            Path target = directory.resolve(filename);
+            Path tmp = null;
+            try {
+                if (Files.isSymbolicLink(target)) {
+                    throw new IOException("refusing to write through symlink");
+                }
+                tmp = Files.createTempFile(directory, ".un-artifact.", ".tmp");
+                Files.write(tmp, data);
+                try {
+                    Files.move(tmp, target,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                tmp = null;
+                target.toFile().setExecutable(true, true);
+                System.err.println("Saved: " + target);
+            } catch (IOException e) {
+                System.err.println("Error: could not write artifact " + target + ": " + e.getMessage());
+                failures++;
+            } finally {
+                if (tmp != null) {
+                    try {
+                        Files.deleteIfExists(tmp);
+                    } catch (IOException ignored) {
+                        // best effort cleanup
+                    }
+                }
+            }
+        }
+        return failures;
     }
 
     private static void handleSession(
@@ -4452,6 +4771,10 @@ public class Un {
         String executeCmd = null;
         String redeployId = null;
         String snapshotId = null;
+        String domains = null;
+        String addDomainId = null;
+        String removeDomainId = null;
+        String setDomainsId = null;
 
         int i = 1; // Skip "service" command
         while (i < args.size()) {
@@ -4551,12 +4874,56 @@ public class Un {
                 }
                 snapshotId = args.get(++i);
                 i++;
+            } else if (arg.equals("--domains")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --domains requires a value");
+                    System.exit(2);
+                }
+                domains = args.get(++i);
+                i++;
+            } else if (arg.equals("--add-domain")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --add-domain requires an ID");
+                    System.exit(2);
+                }
+                addDomainId = args.get(++i);
+                i++;
+            } else if (arg.equals("--remove-domain")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --remove-domain requires an ID");
+                    System.exit(2);
+                }
+                removeDomainId = args.get(++i);
+                i++;
+            } else if (arg.equals("--set-domains")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --set-domains requires an ID");
+                    System.exit(2);
+                }
+                setDomainsId = args.get(++i);
+                i++;
             } else {
                 i++;
             }
         }
 
-        if (list) {
+        List<String> domainList = parseDomainList(domains);
+        String domainsTargetId = addDomainId != null ? addDomainId
+            : (removeDomainId != null ? removeDomainId : setDomainsId);
+
+        if (domainsTargetId != null) {
+            String flag = addDomainId != null ? "--add-domain"
+                : (removeDomainId != null ? "--remove-domain" : "--set-domains");
+            String action = addDomainId != null ? "add"
+                : (removeDomainId != null ? "remove" : "custom_domains");
+            if (domainList.isEmpty()) {
+                System.err.println("Error: --domains required with " + flag);
+                System.exit(2);
+            }
+            Map<String, Object> result = updateServiceDomains(domainsTargetId, domainList, action, publicKey, secretKey);
+            System.out.println("Domains updated for " + domainsTargetId);
+            System.out.println("Domains: " + formatDomains(result));
+        } else if (list) {
             List<Map<String, Object>> services = listServices(publicKey, secretKey);
             printServiceList(services);
         } else if (infoId != null) {
@@ -4564,7 +4931,11 @@ public class Un {
             printMap(service);
         } else if (logsId != null) {
             Map<String, Object> logs = getServiceLogs(logsId, true, publicKey, secretKey);
-            Object content = logs.get("logs");
+            // Real API returns {"log": ...} (singular); fall back to "logs".
+            Object content = logs.get("log");
+            if (content == null) {
+                content = logs.get("logs");
+            }
             if (content != null) {
                 System.out.println(content);
             }
@@ -4593,6 +4964,22 @@ public class Un {
             if (stderr != null && !stderr.toString().isEmpty()) {
                 System.err.print(stderr);
             }
+            Object svcExit = result.get("exit_code");
+            int svcRc = 0;
+            if (svcExit instanceof Number) {
+                svcRc = ((Number) svcExit).intValue();
+            } else if (svcExit != null) {
+                try {
+                    svcRc = Integer.parseInt(svcExit.toString().trim());
+                } catch (NumberFormatException e) {
+                    svcRc = 0;
+                }
+            }
+            if (svcRc != 0) {
+                System.out.flush();
+                System.err.flush();
+                System.exit(svcRc);
+            }
         } else if (redeployId != null) {
             // Build input_files from -f args
             List<Map<String, String>> inputFiles = buildInputFiles(files);
@@ -4604,13 +4991,57 @@ public class Un {
         } else if (name != null) {
             // Build input_files from -f args
             List<Map<String, String>> inputFiles = buildInputFiles(files);
-            Map<String, Object> result = createService(name, ports, bootstrap, false, inputFiles, targetOs, publicKey, secretKey);
+            Map<String, Object> result = createService(name, ports, bootstrap, false, inputFiles, targetOs,
+                domainList.isEmpty() ? null : domainList, publicKey, secretKey);
             System.out.println("Service created:");
             printMap(result);
         } else {
             System.err.println("Error: No service action specified. Use --list, --name, --info, etc.");
             System.exit(2);
         }
+    }
+
+    /** Split a comma-separated --domains value into trimmed, non-empty entries. */
+    private static List<String> parseDomainList(String domains) {
+        List<String> out = new ArrayList<>();
+        if (domains == null) {
+            return out;
+        }
+        for (String d : domains.split(",")) {
+            String t = d.trim();
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    /** Render custom_domains (falling back to domains) from a service map. */
+    private static String formatDomains(Map<String, Object> service) {
+        if (service == null) {
+            return "";
+        }
+        Object val = service.get("custom_domains");
+        if (val == null) {
+            val = service.get("domains");
+        }
+        if (val == null) {
+            return "";
+        }
+        if (val instanceof List) {
+            StringBuilder sb = new StringBuilder();
+            for (Object d : (List<?>) val) {
+                if (d == null) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(",");
+                }
+                sb.append(d.toString());
+            }
+            return sb.toString();
+        }
+        return val.toString();
     }
 
     /**
@@ -4680,8 +5111,21 @@ public class Un {
                 break;
             case "export":
                 Map<String, Object> exported = exportServiceEnv(serviceId, publicKey, secretKey);
+                // Real API returns {"env": "KEY=VAL\n..."}; older shapes used
+                // "content" or a JSON object of key/value pairs.
                 Object envData = exported.get("env");
-                if (envData instanceof Map) {
+                if (envData == null) {
+                    envData = exported.get("content");
+                }
+                if (envData instanceof String) {
+                    String envText = (String) envData;
+                    if (!envText.isEmpty()) {
+                        System.out.print(envText);
+                        if (!envText.endsWith("\n")) {
+                            System.out.println();
+                        }
+                    }
+                } else if (envData instanceof Map) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> envMap = (Map<String, Object>) envData;
                     for (Map.Entry<String, Object> entry : envMap.entrySet()) {
@@ -4715,6 +5159,7 @@ public class Un {
         String cloneName = null;
         String cloneType = null;
         String clonePorts = null;
+        String cloneShell = null;
 
         int i = 1; // Skip "snapshot" command
         while (i < args.size()) {
@@ -4778,6 +5223,13 @@ public class Un {
                 }
                 clonePorts = args.get(++i);
                 i++;
+            } else if (arg.equals("--shell")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --shell requires a value");
+                    System.exit(2);
+                }
+                cloneShell = args.get(++i);
+                i++;
             } else {
                 i++;
             }
@@ -4808,7 +5260,7 @@ public class Un {
             unlockSnapshot(unlockId, publicKey, secretKey);
             System.out.println("Snapshot unlocked: " + unlockId);
         } else if (cloneId != null) {
-            Map<String, Object> result = cloneSnapshot(cloneId, cloneName, publicKey, secretKey);
+            Map<String, Object> result = cloneSnapshot(cloneId, cloneType, cloneName, clonePorts, cloneShell, publicKey, secretKey);
             System.out.println("Snapshot cloned:");
             printMap(result);
         } else {
@@ -5438,13 +5890,14 @@ public class Un {
     }
 
     private static void printServiceList(List<Map<String, Object>> services) {
-        System.out.printf("%-40s %-20s %-10s %-20s%n", "ID", "NAME", "STATUS", "CREATED");
+        System.out.printf("%-40s %-20s %-10s %-20s %s%n", "ID", "NAME", "STATUS", "CREATED", "DOMAINS");
         for (Map<String, Object> service : services) {
             String id = getStr(service, "id", "service_id");
             String name = getStr(service, "name", "");
             String status = getStr(service, "state", "status");
             String created = getStr(service, "created_at", "created");
-            System.out.printf("%-40s %-20s %-10s %-20s%n", id, name, status, created);
+            String domains = formatDomains(service);
+            System.out.printf("%-40s %-20s %-10s %-20s %s%n", id, name, status, created, domains);
         }
     }
 

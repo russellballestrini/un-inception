@@ -1355,7 +1355,13 @@ func redeployService(_ serviceId: String, bootstrap: String? = nil, publicKey: S
 func executeInService(_ serviceId: String, command: String, timeout: Int = 30000, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/services/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["command": command, "timeout": timeout])
+    let response = try makeRequest(method: "POST", path: "/services/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["command": command, "timeout": timeout])
+    // POST /services/:id/execute returns 202 {"job_id": ...}; poll until terminal
+    // so library callers get our final stdout/stderr/exit_code, not a raw job stub.
+    if response["stdout"] == nil, let jobId = response["job_id"] as? String {
+        return try waitForJob(jobId, publicKey: pk, secretKey: sk)
+    }
+    return response
 }
 
 // MARK: - Snapshot Functions
@@ -2567,19 +2573,19 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         _ = try redeployService(redeployId, bootstrap: bootstrapContent, publicKey: pk, secretKey: sk)
         print("Service \(redeployId) redeployed")
     } else if let (serviceId, command) = args.execute {
+        // executeInService polls our job_id until terminal
         let result = try executeInService(serviceId, command: command, publicKey: pk, secretKey: sk)
-        if let jobId = result["job_id"] as? String {
-            let jobResult = try waitForJob(jobId, publicKey: pk, secretKey: sk)
-            let stdout = jobResult["stdout"] as? String ?? ""
-            let stderr_out = jobResult["stderr"] as? String ?? ""
-            if !stdout.isEmpty { print(stdout, terminator: "") }
-            if !stderr_out.isEmpty { fputs(stderr_out, stderr) }
-        } else {
-            let stdout = result["stdout"] as? String ?? ""
-            let stderr_out = result["stderr"] as? String ?? ""
-            if !stdout.isEmpty { print(stdout, terminator: "") }
-            if !stderr_out.isEmpty { fputs(stderr_out, stderr) }
+        let stdout = result["stdout"] as? String ?? ""
+        let stderr_out = result["stderr"] as? String ?? ""
+        if !stdout.isEmpty { print(stdout, terminator: "") }
+        if !stderr_out.isEmpty { fputs(stderr_out, stderr) }
+        if let status = result["status"] as? String,
+           ["failed", "timeout", "cancelled"].contains(status) {
+            fputs("Error: service execute job \(status)\n", stderr)
+            exit(1)
         }
+        let rc = (result["exit_code"] as? Int) ?? Int((result["exit_code"] as? Double) ?? 0)
+        if rc != 0 { exit(Int32(truncatingIfNeeded: rc)) }
     } else if let snapshotId = args.snapshot {
         let snapId = try serviceSnapshot(snapshotId, name: args.snapshotName, publicKey: pk, secretKey: sk)
         print("Snapshot created: \(snapId)")
