@@ -371,6 +371,23 @@
     (format t "  Windows: w32tm /resync~a~%" *reset*)
     (uiop:quit 1)))
 
+;; Resource ID validation: IDs are interpolated into URL paths, so only
+;; allow [A-Za-z0-9._-], 1-256 chars, and never "..".
+(defun validate-resource-id (id)
+  "Return ID if it is a safe URL path segment; otherwise print an error and exit 1."
+  (if (and (stringp id)
+           (plusp (length id))
+           (<= (length id) 256)
+           (not (search ".." id))
+           (every (lambda (c)
+                    (or (char<= #\A c #\Z) (char<= #\a c #\z) (char<= #\0 c #\9)
+                        (char= c #\.) (char= c #\_) (char= c #\-)))
+                  id))
+      id
+      (progn
+        (format *error-output* "~aError: invalid resource ID '~a' (allowed: A-Z a-z 0-9 . _ -, max 256 chars, no '..')~a~%" *red* id *reset*)
+        (uiop:quit 1))))
+
 (defun curl-post (api-key endpoint json-data)
   (let ((tmp-file (write-temp-file json-data)))
     (unwind-protect
@@ -556,18 +573,18 @@
     (format nil "~{~a~^~%~}" (nreverse lines))))
 
 (defun service-env-status (api-key service-id)
-  (format t "~a~%" (curl-get api-key (format nil "/services/~a/env" service-id))))
+  (format t "~a~%" (curl-get api-key (format nil "/services/~a/env" (validate-resource-id service-id)))))
 
 (defun service-env-set (api-key service-id content)
-  (format t "~a~%" (curl-put-text api-key (format nil "/services/~a/env" service-id) content)))
+  (format t "~a~%" (curl-put-text api-key (format nil "/services/~a/env" (validate-resource-id service-id)) content)))
 
 (defun service-env-export (api-key service-id)
-  (let* ((response (curl-post api-key (format nil "/services/~a/env/export" service-id) "{}"))
+  (let* ((response (curl-post api-key (format nil "/services/~a/env/export" (validate-resource-id service-id)) "{}"))
          (content (parse-json-field response "content")))
     (when content (format t "~a" content))))
 
 (defun service-env-delete (api-key service-id)
-  (curl-delete api-key (format nil "/services/~a/env" service-id))
+  (curl-delete api-key (format nil "/services/~a/env" (validate-resource-id service-id)))
   (format t "~aVault deleted: ~a~a~%" *green* service-id *reset*))
 
 (defparameter *account-index* nil)
@@ -754,7 +771,7 @@
       ((string= action "list")
        (format t "~a~%" (curl-get api-key "/sessions")))
       ((string= action "kill")
-       (curl-delete api-key (format nil "/sessions/~a" id))
+       (curl-delete api-key (format nil "/sessions/~a" (validate-resource-id id)))
        (format t "~aSession terminated: ~a~a~%" *green* id *reset*))
       (t
         (let* ((sh (or shell "bash"))
@@ -770,17 +787,17 @@
       ((string= action "list")
        (format t "~a~%" (curl-get api-key "/services")))
       ((string= action "info")
-       (format t "~a~%" (curl-get api-key (format nil "/services/~a" id))))
+       (format t "~a~%" (curl-get api-key (format nil "/services/~a" (validate-resource-id id)))))
       ((string= action "logs")
-       (format t "~a~%" (curl-get api-key (format nil "/services/~a/logs" id))))
+       (format t "~a~%" (curl-get api-key (format nil "/services/~a/logs" (validate-resource-id id)))))
       ((string= action "sleep")
-       (curl-post api-key (format nil "/services/~a/freeze" id) "{}")
+       (curl-post api-key (format nil "/services/~a/freeze" (validate-resource-id id)) "{}")
        (format t "~aService frozen: ~a~a~%" *green* id *reset*))
       ((string= action "wake")
-       (curl-post api-key (format nil "/services/~a/unfreeze" id) "{}")
+       (curl-post api-key (format nil "/services/~a/unfreeze" (validate-resource-id id)) "{}")
        (format t "~aService unfreezing: ~a~a~%" *green* id *reset*))
       ((string= action "destroy")
-       (let ((result (curl-delete-with-sudo api-key (format nil "/services/~a" id))))
+       (let ((result (curl-delete-with-sudo api-key (format nil "/services/~a" (validate-resource-id id)))))
          (if (first result)
              (format t "~aService destroyed: ~a~a~%" *green* id *reset*)
              (progn
@@ -791,10 +808,15 @@
            (progn
              (format *error-output* "~aError: --resize requires --vcpu N (1-8)~a~%" *red* *reset*)
              (uiop:quit 1))
-           (let* ((vcpu (parse-integer service-type))
+           (let* ((vcpu (let ((v (parse-integer service-type :junk-allowed t)))
+                          (if (and (integerp v) (plusp v))
+                              v
+                              (progn
+                                (format *error-output* "~aError: invalid vcpu '~a' (expected a positive integer)~a~%" *red* service-type *reset*)
+                                (uiop:quit 1)))))
                   (ram (* vcpu 2))
                   (json (format nil "{\"vcpu\":~a}" vcpu)))
-             (curl-patch api-key (format nil "/services/~a" id) json)
+             (curl-patch api-key (format nil "/services/~a" (validate-resource-id id)) json)
              (format t "~aService resized to ~a vCPU, ~a GB RAM~a~%" *green* vcpu ram *reset*))))
       ((string= action "unfreeze-on-demand")
        (if (or (null service-type) (string= service-type ""))
@@ -803,12 +825,12 @@
              (uiop:quit 1))
            (let* ((enabled (string= service-type "true"))
                   (json (format nil "{\"unfreeze_on_demand\":~a}" (if enabled "true" "false"))))
-             (curl-patch api-key (format nil "/services/~a" id) json)
+             (curl-patch api-key (format nil "/services/~a" (validate-resource-id id)) json)
              (format t "~aService unfreeze_on_demand set to ~a: ~a~a~%" *green* (if enabled "true" "false") id *reset*))))
       ((string= action "execute")
        (when (and id bootstrap)
          (let* ((json (format nil "{\"command\":\"~a\"}" (escape-json bootstrap)))
-                (response (curl-post api-key (format nil "/services/~a/execute" id) json))
+                (response (curl-post api-key (format nil "/services/~a/execute" (validate-resource-id id)) json))
                 (stdout-val (parse-json-field response "stdout")))
            (when stdout-val
              (format t "~a~a~a" *blue* stdout-val *reset*)))))
@@ -816,7 +838,7 @@
        (when id
          (format *error-output* "Fetching bootstrap script from ~a...~%" id)
          (let* ((json "{\"command\":\"cat /tmp/bootstrap.sh\"}")
-                (response (curl-post api-key (format nil "/services/~a/execute" id) json))
+                (response (curl-post api-key (format nil "/services/~a/execute" (validate-resource-id id)) json))
                 (stdout-val (parse-json-field response "stdout")))
            (if stdout-val
                (if service-type
@@ -1226,23 +1248,23 @@
 (defun image-grant-access (id trusted-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
-    (curl-post api-key (format nil "/images/~a/grant" id) json)
+    (curl-post api-key (format nil "/images/~a/grant" (validate-resource-id id)) json)
     (format t "~aAccess granted to: ~a~a~%" *green* trusted-key *reset*)))
 
 (defun image-revoke-access (id trusted-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
-    (curl-post api-key (format nil "/images/~a/revoke" id) json)
+    (curl-post api-key (format nil "/images/~a/revoke" (validate-resource-id id)) json)
     (format t "~aAccess revoked from: ~a~a~%" *green* trusted-key *reset*)))
 
 (defun image-list-trusted (id)
   (let ((api-key (get-api-key)))
-    (format t "~a~%" (curl-get api-key (format nil "/images/~a/trusted" id)))))
+    (format t "~a~%" (curl-get api-key (format nil "/images/~a/trusted" (validate-resource-id id))))))
 
 (defun image-transfer (id to-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
-    (curl-post api-key (format nil "/images/~a/transfer" id) json)
+    (curl-post api-key (format nil "/images/~a/transfer" (validate-resource-id id)) json)
     (format t "~aImage transferred to: ~a~a~%" *green* to-key *reset*)))
 
 ;; Snapshot functions
@@ -1252,7 +1274,7 @@
 
 (defun snapshot-info (id)
   (let ((api-key (get-api-key)))
-    (format t "~a~%" (curl-get api-key (format nil "/snapshots/~a" id)))))
+    (format t "~a~%" (curl-get api-key (format nil "/snapshots/~a" (validate-resource-id id))))))
 
 (defun snapshot-session (session-id name hot)
   (let* ((api-key (get-api-key))
@@ -1272,12 +1294,12 @@
 
 (defun snapshot-restore (id)
   (let ((api-key (get-api-key)))
-    (curl-post api-key (format nil "/snapshots/~a/restore" id) "{}")
+    (curl-post api-key (format nil "/snapshots/~a/restore" (validate-resource-id id)) "{}")
     (format t "~aSnapshot restored: ~a~a~%" *green* id *reset*)))
 
 (defun snapshot-delete (id)
   (let* ((api-key (get-api-key))
-         (result (curl-delete-with-sudo api-key (format nil "/snapshots/~a" id))))
+         (result (curl-delete-with-sudo api-key (format nil "/snapshots/~a" (validate-resource-id id)))))
     (if (first result)
         (format t "~aSnapshot deleted: ~a~a~%" *green* id *reset*)
         (progn
@@ -1286,12 +1308,12 @@
 
 (defun snapshot-lock (id)
   (let ((api-key (get-api-key)))
-    (curl-post api-key (format nil "/snapshots/~a/lock" id) "{}")
+    (curl-post api-key (format nil "/snapshots/~a/lock" (validate-resource-id id)) "{}")
     (format t "~aSnapshot locked: ~a~a~%" *green* id *reset*)))
 
 (defun snapshot-unlock (id)
   (let* ((api-key (get-api-key))
-         (result (curl-post-with-sudo api-key (format nil "/snapshots/~a/unlock" id) "{}")))
+         (result (curl-post-with-sudo api-key (format nil "/snapshots/~a/unlock" (validate-resource-id id)) "{}")))
     (if (first result)
         (format t "~aSnapshot unlocked: ~a~a~%" *green* id *reset*)
         (progn
@@ -1306,7 +1328,7 @@
          (shell-json (if shell (format nil ",\"shell\":\"~a\"" (escape-json shell)) ""))
          (json (format nil "{~a~a~a~a}" type-json name-json ports-json shell-json)))
     (format t "~aSnapshot cloned~a~%" *green* *reset*)
-    (format t "~a~%" (curl-post api-key (format nil "/snapshots/~a/clone" id) json))))
+    (format t "~a~%" (curl-post api-key (format nil "/snapshots/~a/clone" (validate-resource-id id)) json))))
 
 (defun snapshot-cmd (action id name ports shell hot)
   (cond
@@ -1325,24 +1347,27 @@
 ;; Session additional functions
 (defun session-info (id)
   (let ((api-key (get-api-key)))
-    (format t "~a~%" (curl-get api-key (format nil "/sessions/~a" id)))))
+    (format t "~a~%" (curl-get api-key (format nil "/sessions/~a" (validate-resource-id id))))))
 
 (defun session-boost (id vcpu)
+  (unless (and (integerp vcpu) (plusp vcpu))
+    (format *error-output* "~aError: invalid vcpu '~a' (expected a positive integer)~a~%" *red* vcpu *reset*)
+    (uiop:quit 1))
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"vcpu\":~a}" vcpu)))
-    (curl-patch api-key (format nil "/sessions/~a" id) json)
+         (json (format nil "{\"vcpu\":~d}" vcpu)))
+    (curl-post api-key (format nil "/sessions/~a/boost" (validate-resource-id id)) json)
     (format t "~aSession boosted to ~a vCPU~a~%" *green* vcpu *reset*)))
 
 (defun session-unboost (id)
   (let* ((api-key (get-api-key))
-         (json "{\"vcpu\":1}"))
-    (curl-patch api-key (format nil "/sessions/~a" id) json)
+         (json "{}"))
+    (curl-post api-key (format nil "/sessions/~a/unboost" (validate-resource-id id)) json)
     (format t "~aSession unboosted to 1 vCPU~a~%" *green* *reset*)))
 
 (defun session-execute (id command)
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"command\":\"~a\"}" (escape-json command)))
-         (response (curl-post api-key (format nil "/sessions/~a/execute" id) json))
+         (json (format nil "{\"language\":\"bash\",\"code\":\"~a\"}" (escape-json command)))
+         (response (curl-post api-key (format nil "/sessions/~a/execute" (validate-resource-id id)) json))
          (stdout-val (parse-json-field response "stdout")))
     (when stdout-val
       (format t "~a~a~a" *blue* stdout-val *reset*))))
@@ -1350,12 +1375,12 @@
 ;; Service additional functions
 (defun service-lock (id)
   (let ((api-key (get-api-key)))
-    (curl-post api-key (format nil "/services/~a/lock" id) "{}")
+    (curl-post api-key (format nil "/services/~a/lock" (validate-resource-id id)) "{}")
     (format t "~aService locked: ~a~a~%" *green* id *reset*)))
 
 (defun service-unlock (id)
   (let* ((api-key (get-api-key))
-         (result (curl-post-with-sudo api-key (format nil "/services/~a/unlock" id) "{}")))
+         (result (curl-post-with-sudo api-key (format nil "/services/~a/unlock" (validate-resource-id id)) "{}")))
     (if (first result)
         (format t "~aService unlocked: ~a~a~%" *green* id *reset*)
         (progn
@@ -1367,7 +1392,7 @@
          (json (if bootstrap
                    (format nil "{\"bootstrap\":\"~a\"}" (escape-json bootstrap))
                    "{}")))
-    (curl-post api-key (format nil "/services/~a/redeploy" id) json)
+    (curl-post api-key (format nil "/services/~a/redeploy" (validate-resource-id id)) json)
     (format t "~aService redeploying: ~a~a~%" *green* id *reset*)))
 
 ;; PaaS logs: GET {portal}/logs/{source}[/stream], HMAC over the path only.
@@ -1660,19 +1685,19 @@
       ((string= action "list")
        (format t "~a~%" (curl-get api-key "/images")))
       ((string= action "info")
-       (format t "~a~%" (curl-get api-key (format nil "/images/~a" id))))
+       (format t "~a~%" (curl-get api-key (format nil "/images/~a" (validate-resource-id id)))))
       ((string= action "delete")
-       (let ((result (curl-delete-with-sudo api-key (format nil "/images/~a" id))))
+       (let ((result (curl-delete-with-sudo api-key (format nil "/images/~a" (validate-resource-id id)))))
          (if (first result)
              (format t "~aImage deleted: ~a~a~%" *green* id *reset*)
              (progn
                (format *error-output* "~aError deleting image~a~%" *red* *reset*)
                (uiop:quit 1)))))
       ((string= action "lock")
-       (curl-post api-key (format nil "/images/~a/lock" id) "{}")
+       (curl-post api-key (format nil "/images/~a/lock" (validate-resource-id id)) "{}")
        (format t "~aImage locked: ~a~a~%" *green* id *reset*))
       ((string= action "unlock")
-       (let ((result (curl-post-with-sudo api-key (format nil "/images/~a/unlock" id) "{}")))
+       (let ((result (curl-post-with-sudo api-key (format nil "/images/~a/unlock" (validate-resource-id id)) "{}")))
          (if (first result)
              (format t "~aImage unlocked: ~a~a~%" *green* id *reset*)
              (progn
@@ -1694,7 +1719,7 @@
              (format *error-output* "~aError: --visibility requires MODE (private, unlisted, or public)~a~%" *red* *reset*)
              (uiop:quit 1))
            (let ((json (format nil "{\"visibility\":\"~a\"}" (escape-json visibility-mode))))
-             (curl-post api-key (format nil "/images/~a/visibility" id) json)
+             (curl-post api-key (format nil "/images/~a/visibility" (validate-resource-id id)) json)
              (format t "~aImage visibility set to ~a: ~a~a~%" *green* visibility-mode id *reset*))))
       ((string= action "spawn")
        (let* ((name-json (if name (format nil "\"name\":\"~a\"" (escape-json name)) ""))
@@ -1705,13 +1730,13 @@
                         (ports ports-json)
                         (t "")))
               (json (format nil "{~a}" content))
-              (response (curl-post api-key (format nil "/images/~a/spawn" id) json)))
+              (response (curl-post api-key (format nil "/images/~a/spawn" (validate-resource-id id)) json)))
          (format t "~aService spawned from image~a~%" *green* *reset*)
          (format t "~a~%" response)))
       ((string= action "clone")
        (let* ((name-json (if name (format nil "\"name\":\"~a\"" (escape-json name)) ""))
               (json (format nil "{~a}" name-json))
-              (response (curl-post api-key (format nil "/images/~a/clone" id) json)))
+              (response (curl-post api-key (format nil "/images/~a/clone" (validate-resource-id id)) json)))
          (format t "~aImage cloned~a~%" *green* *reset*)
          (format t "~a~%" response)))
       (t

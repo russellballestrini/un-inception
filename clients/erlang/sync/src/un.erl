@@ -135,7 +135,7 @@ do_wait_job(JobId, PollDelays, PollCount, MaxPolls, Opts) ->
     Status = maps:get(status, Job, "unknown"),
     case lists:member(Status, ["completed", "failed", "timeout", "cancelled"]) of
         true ->
-            Response = api_get("/jobs/" ++ JobId, Opts),
+            Response = api_get("/jobs/" ++ rid(JobId), Opts),
             parse_result(Response);
         false ->
             do_wait_job(JobId, PollDelays, PollCount + 1, MaxPolls, Opts)
@@ -146,7 +146,7 @@ get_job(JobId) ->
     get_job(JobId, #{}).
 
 get_job(JobId, Opts) ->
-    Response = api_get("/jobs/" ++ JobId, Opts),
+    Response = api_get("/jobs/" ++ rid(JobId), Opts),
     #{
         id => JobId,
         status => case extract_json_field(Response, "status") of "" -> "unknown"; S -> S end,
@@ -160,7 +160,7 @@ cancel_job(JobId) ->
     cancel_job(JobId, #{}).
 
 cancel_job(JobId, Opts) ->
-    Response = api_delete("/jobs/" ++ JobId, Opts),
+    Response = api_delete("/jobs/" ++ rid(JobId), Opts),
     not_contains_error(Response).
 
 %% @doc List all active jobs.
@@ -196,7 +196,7 @@ session_list(Opts) -> api_get("/sessions", Opts).
 %% @doc Get session details.
 session_get(SessionId) -> session_get(SessionId, #{}).
 session_get(SessionId, Opts) ->
-    Response = api_get("/sessions/" ++ SessionId, Opts),
+    Response = api_get("/sessions/" ++ rid(SessionId), Opts),
     #{
         id => SessionId,
         status => case extract_json_field(Response, "status") of "" -> "unknown"; S -> S end,
@@ -222,39 +222,39 @@ session_create(Opts) ->
 %% @doc Destroy a session.
 session_destroy(SessionId) -> session_destroy(SessionId, #{}).
 session_destroy(SessionId, Opts) ->
-    Response = api_delete("/sessions/" ++ SessionId, Opts),
+    Response = api_delete("/sessions/" ++ rid(SessionId), Opts),
     not_contains_error(Response).
 
 %% @doc Freeze a session.
 session_freeze(SessionId) -> session_freeze(SessionId, #{}).
 session_freeze(SessionId, Opts) ->
-    Response = api_post("/sessions/" ++ SessionId ++ "/freeze", "{}", Opts),
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/freeze", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Unfreeze a session.
 session_unfreeze(SessionId) -> session_unfreeze(SessionId, #{}).
 session_unfreeze(SessionId, Opts) ->
-    Response = api_post("/sessions/" ++ SessionId ++ "/unfreeze", "{}", Opts),
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/unfreeze", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Boost session resources.
 session_boost(SessionId, Vcpu) -> session_boost(SessionId, Vcpu, #{}).
 session_boost(SessionId, Vcpu, Opts) ->
     Json = "{\"vcpu\":" ++ integer_to_list(Vcpu) ++ "}",
-    Response = api_patch("/sessions/" ++ SessionId, Json, Opts),
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/boost", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Unboost session.
 session_unboost(SessionId) -> session_unboost(SessionId, #{}).
 session_unboost(SessionId, Opts) ->
-    Response = api_patch("/sessions/" ++ SessionId, "{\"vcpu\":1}", Opts),
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/unboost", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Execute a command in a session.
 session_execute(SessionId, Command) -> session_execute(SessionId, Command, #{}).
 session_execute(SessionId, Command, Opts) ->
-    Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"}",
-    Response = api_post("/sessions/" ++ SessionId ++ "/execute", Json, Opts),
+    Json = "{\"language\":\"bash\",\"code\":\"" ++ escape_json(Command) ++ "\"}",
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/execute", Json, Opts),
     parse_result(Response).
 
 %% ============================================================================
@@ -268,7 +268,7 @@ service_list(Opts) -> api_get("/services", Opts).
 %% @doc Get service details.
 service_get(ServiceId) -> service_get(ServiceId, #{}).
 service_get(ServiceId, Opts) ->
-    Response = api_get("/services/" ++ ServiceId, Opts),
+    Response = api_get("/services/" ++ rid(ServiceId), Opts),
     #{
         id => ServiceId,
         name => extract_json_field(Response, "name"),
@@ -300,31 +300,31 @@ service_create(Name, Opts) ->
 %% @doc Destroy a service.
 service_destroy(ServiceId) -> service_destroy(ServiceId, #{}).
 service_destroy(ServiceId, Opts) ->
-    Response = api_delete("/services/" ++ ServiceId, Opts),
+    Response = api_delete("/services/" ++ rid(ServiceId), Opts),
     not_contains_error(Response).
 
 %% @doc Freeze a service.
 service_freeze(ServiceId) -> service_freeze(ServiceId, #{}).
 service_freeze(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ ServiceId ++ "/freeze", "{}", Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/freeze", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Unfreeze a service.
 service_unfreeze(ServiceId) -> service_unfreeze(ServiceId, #{}).
 service_unfreeze(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ ServiceId ++ "/unfreeze", "{}", Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/unfreeze", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Lock a service.
 service_lock(ServiceId) -> service_lock(ServiceId, #{}).
 service_lock(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ ServiceId ++ "/lock", "{}", Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/lock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Unlock a service.
 service_unlock(ServiceId) -> service_unlock(ServiceId, #{}).
 service_unlock(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ ServiceId ++ "/unlock", "{}", Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/unlock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Set unfreeze-on-demand for a service.
@@ -332,7 +332,7 @@ service_set_unfreeze_on_demand(ServiceId, Enabled) -> service_set_unfreeze_on_de
 service_set_unfreeze_on_demand(ServiceId, Enabled, Opts) ->
     EnabledStr = if Enabled -> "true"; true -> "false" end,
     Json = "{\"unfreeze_on_demand\":" ++ EnabledStr ++ "}",
-    Response = api_patch("/services/" ++ ServiceId, Json, Opts),
+    Response = api_patch("/services/" ++ rid(ServiceId), Json, Opts),
     not_contains_error(Response).
 
 %% @doc Redeploy a service.
@@ -341,14 +341,14 @@ service_redeploy(ServiceId, Bootstrap) -> service_redeploy(ServiceId, Bootstrap,
 service_redeploy(ServiceId, Bootstrap, Opts) ->
     BootstrapJson = case Bootstrap of undefined -> ""; B -> "\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
     Json = "{" ++ BootstrapJson ++ "}",
-    Response = api_post("/services/" ++ ServiceId ++ "/redeploy", Json, Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/redeploy", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Get service logs.
 service_logs(ServiceId) -> service_logs(ServiceId, #{}).
 service_logs(ServiceId, Opts) ->
     AllLogs = maps:get(all_logs, Opts, false),
-    Endpoint = if AllLogs -> "/services/" ++ ServiceId ++ "/logs?all=true"; true -> "/services/" ++ ServiceId ++ "/logs" end,
+    Endpoint = if AllLogs -> "/services/" ++ rid(ServiceId) ++ "/logs?all=true"; true -> "/services/" ++ rid(ServiceId) ++ "/logs" end,
     api_get(Endpoint, Opts).
 
 %% @doc Execute a command in a service.
@@ -357,36 +357,36 @@ service_execute(ServiceId, Command, Opts) ->
     TimeoutMs = maps:get(timeout_ms, Opts, undefined),
     TimeoutJson = case TimeoutMs of undefined -> ""; T -> ",\"timeout_ms\":" ++ integer_to_list(T) end,
     Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"" ++ TimeoutJson ++ "}",
-    Response = api_post("/services/" ++ ServiceId ++ "/execute", Json, Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/execute", Json, Opts),
     parse_result(Response).
 
 %% @doc Get service environment vault.
 service_env_get(ServiceId) -> service_env_get(ServiceId, #{}).
 service_env_get(ServiceId, Opts) ->
-    api_get("/services/" ++ ServiceId ++ "/env", Opts).
+    api_get("/services/" ++ rid(ServiceId) ++ "/env", Opts).
 
 %% @doc Set service environment vault.
 service_env_set(ServiceId, EnvContent) -> service_env_set(ServiceId, EnvContent, #{}).
 service_env_set(ServiceId, EnvContent, Opts) ->
-    api_put_text("/services/" ++ ServiceId ++ "/env", EnvContent, Opts).
+    api_put_text("/services/" ++ rid(ServiceId) ++ "/env", EnvContent, Opts).
 
 %% @doc Delete service environment vault.
 service_env_delete(ServiceId) -> service_env_delete(ServiceId, #{}).
 service_env_delete(ServiceId, Opts) ->
-    Response = api_delete("/services/" ++ ServiceId ++ "/env", Opts),
+    Response = api_delete("/services/" ++ rid(ServiceId) ++ "/env", Opts),
     not_contains_error(Response).
 
 %% @doc Export service environment vault.
 service_env_export(ServiceId) -> service_env_export(ServiceId, #{}).
 service_env_export(ServiceId, Opts) ->
-    Response = api_post("/services/" ++ ServiceId ++ "/env/export", "{}", Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/env/export", "{}", Opts),
     extract_json_field(Response, "content").
 
 %% @doc Resize a service.
 service_resize(ServiceId, Vcpu) -> service_resize(ServiceId, Vcpu, #{}).
 service_resize(ServiceId, Vcpu, Opts) ->
     Json = "{\"vcpu\":" ++ integer_to_list(Vcpu) ++ "}",
-    Response = api_patch("/services/" ++ ServiceId, Json, Opts),
+    Response = api_patch("/services/" ++ rid(ServiceId), Json, Opts),
     not_contains_error(Response).
 
 %% ============================================================================
@@ -400,7 +400,7 @@ snapshot_list(Opts) -> api_get("/snapshots", Opts).
 %% @doc Get snapshot details.
 snapshot_get(SnapshotId) -> snapshot_get(SnapshotId, #{}).
 snapshot_get(SnapshotId, Opts) ->
-    Response = api_get("/snapshots/" ++ SnapshotId, Opts),
+    Response = api_get("/snapshots/" ++ rid(SnapshotId), Opts),
     #{
         id => SnapshotId,
         name => extract_json_field(Response, "name"),
@@ -420,7 +420,7 @@ snapshot_session(SessionId, Opts) ->
     NameJson = case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"," end,
     HotJson = if Hot -> "\"hot\":true"; true -> "\"hot\":false" end,
     Json = "{" ++ NameJson ++ HotJson ++ "}",
-    Response = api_post("/sessions/" ++ SessionId ++ "/snapshot", Json, Opts),
+    Response = api_post("/sessions/" ++ rid(SessionId) ++ "/snapshot", Json, Opts),
     extract_json_field(Response, "id").
 
 %% @doc Create a snapshot of a service.
@@ -431,31 +431,31 @@ snapshot_service(ServiceId, Opts) ->
     NameJson = case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"," end,
     HotJson = if Hot -> "\"hot\":true"; true -> "\"hot\":false" end,
     Json = "{" ++ NameJson ++ HotJson ++ "}",
-    Response = api_post("/services/" ++ ServiceId ++ "/snapshot", Json, Opts),
+    Response = api_post("/services/" ++ rid(ServiceId) ++ "/snapshot", Json, Opts),
     extract_json_field(Response, "id").
 
 %% @doc Restore from a snapshot.
 snapshot_restore(SnapshotId) -> snapshot_restore(SnapshotId, #{}).
 snapshot_restore(SnapshotId, Opts) ->
-    Response = api_post("/snapshots/" ++ SnapshotId ++ "/restore", "{}", Opts),
+    Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/restore", "{}", Opts),
     extract_json_field(Response, "id").
 
 %% @doc Delete a snapshot.
 snapshot_delete(SnapshotId) -> snapshot_delete(SnapshotId, #{}).
 snapshot_delete(SnapshotId, Opts) ->
-    Response = api_delete("/snapshots/" ++ SnapshotId, Opts),
+    Response = api_delete("/snapshots/" ++ rid(SnapshotId), Opts),
     not_contains_error(Response).
 
 %% @doc Lock a snapshot.
 snapshot_lock(SnapshotId) -> snapshot_lock(SnapshotId, #{}).
 snapshot_lock(SnapshotId, Opts) ->
-    Response = api_post("/snapshots/" ++ SnapshotId ++ "/lock", "{}", Opts),
+    Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/lock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Unlock a snapshot.
 snapshot_unlock(SnapshotId) -> snapshot_unlock(SnapshotId, #{}).
 snapshot_unlock(SnapshotId, Opts) ->
-    Response = api_post("/snapshots/" ++ SnapshotId ++ "/unlock", "{}", Opts),
+    Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/unlock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Clone a snapshot to create a new session or service.
@@ -469,7 +469,7 @@ snapshot_clone(SnapshotId, Opts) ->
     PortsJson = case Ports of undefined -> ""; P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]" end,
     ShellJson = case Shell of undefined -> ""; S -> ",\"shell\":\"" ++ escape_json(S) ++ "\"" end,
     Json = "{" ++ TypeJson ++ NameJson ++ PortsJson ++ ShellJson ++ "}",
-    Response = api_post("/snapshots/" ++ SnapshotId ++ "/clone", Json, Opts),
+    Response = api_post("/snapshots/" ++ rid(SnapshotId) ++ "/clone", Json, Opts),
     extract_json_field(Response, "id").
 
 %% ============================================================================
@@ -484,15 +484,15 @@ image_list(Opts) ->
         undefined -> "/images";
         "" -> "/images";
         <<>> -> "/images";
-        F when is_binary(F) -> "/images/" ++ binary_to_list(F);
-        F -> "/images/" ++ F
+        F when is_binary(F) -> "/images/" ++ rid(binary_to_list(F));
+        F -> "/images/" ++ rid(F)
     end,
     api_get(Endpoint, Opts).
 
 %% @doc Get image details.
 image_get(ImageId) -> image_get(ImageId, #{}).
 image_get(ImageId, Opts) ->
-    Response = api_get("/images/" ++ ImageId, Opts),
+    Response = api_get("/images/" ++ rid(ImageId), Opts),
     #{
         id => ImageId,
         name => extract_json_field(Response, "name"),
@@ -519,53 +519,53 @@ image_publish(SourceType, SourceId, Opts) ->
 %% @doc Delete an image.
 image_delete(ImageId) -> image_delete(ImageId, #{}).
 image_delete(ImageId, Opts) ->
-    Response = api_delete("/images/" ++ ImageId, Opts),
+    Response = api_delete("/images/" ++ rid(ImageId), Opts),
     not_contains_error(Response).
 
 %% @doc Lock an image.
 image_lock(ImageId) -> image_lock(ImageId, #{}).
 image_lock(ImageId, Opts) ->
-    Response = api_post("/images/" ++ ImageId ++ "/lock", "{}", Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/lock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Unlock an image.
 image_unlock(ImageId) -> image_unlock(ImageId, #{}).
 image_unlock(ImageId, Opts) ->
-    Response = api_post("/images/" ++ ImageId ++ "/unlock", "{}", Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/unlock", "{}", Opts),
     not_contains_error(Response).
 
 %% @doc Set image visibility.
 image_set_visibility(ImageId, Visibility) -> image_set_visibility(ImageId, Visibility, #{}).
 image_set_visibility(ImageId, Visibility, Opts) ->
     Json = "{\"visibility\":\"" ++ escape_json(Visibility) ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/visibility", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/visibility", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Grant access to an image.
 image_grant_access(ImageId, TrustedApiKey) -> image_grant_access(ImageId, TrustedApiKey, #{}).
 image_grant_access(ImageId, TrustedApiKey, Opts) ->
     Json = "{\"api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/grant", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/grant", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Revoke access to an image.
 image_revoke_access(ImageId, TrustedApiKey) -> image_revoke_access(ImageId, TrustedApiKey, #{}).
 image_revoke_access(ImageId, TrustedApiKey, Opts) ->
     Json = "{\"api_key\":\"" ++ escape_json(TrustedApiKey) ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/revoke", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/revoke", Json, Opts),
     not_contains_error(Response).
 
 %% @doc List trusted API keys for an image.
 image_list_trusted(ImageId) -> image_list_trusted(ImageId, #{}).
 image_list_trusted(ImageId, Opts) ->
-    Response = api_get("/images/" ++ ImageId ++ "/trusted", Opts),
+    Response = api_get("/images/" ++ rid(ImageId) ++ "/trusted", Opts),
     extract_json_array(Response, "trusted_keys").
 
 %% @doc Transfer image ownership.
 image_transfer(ImageId, ToApiKey) -> image_transfer(ImageId, ToApiKey, #{}).
 image_transfer(ImageId, ToApiKey, Opts) ->
     Json = "{\"to_api_key\":\"" ++ escape_json(ToApiKey) ++ "\"}",
-    Response = api_post("/images/" ++ ImageId ++ "/transfer", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/transfer", Json, Opts),
     not_contains_error(Response).
 
 %% @doc Spawn a service from an image.
@@ -580,7 +580,7 @@ image_spawn(ImageId, Opts) ->
     BootstrapJson = case Bootstrap of undefined -> ""; B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
     NetworkJson = case Network of undefined -> ""; Nn -> ",\"network_mode\":\"" ++ escape_json(Nn) ++ "\"" end,
     Json = "{" ++ NameJson ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ "}",
-    Response = api_post("/images/" ++ ImageId ++ "/spawn", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/spawn", Json, Opts),
     extract_json_field(Response, "id").
 
 %% @doc Clone an image.
@@ -591,7 +591,7 @@ image_clone(ImageId, Opts) ->
     NameJson = case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"" end,
     DescJson = case Description of undefined -> ""; D -> (if Name =/= undefined -> ","; true -> "" end) ++ "\"description\":\"" ++ escape_json(D) ++ "\"" end,
     Json = "{" ++ NameJson ++ DescJson ++ "}",
-    Response = api_post("/images/" ++ ImageId ++ "/clone", Json, Opts),
+    Response = api_post("/images/" ++ rid(ImageId) ++ "/clone", Json, Opts),
     extract_json_field(Response, "id").
 
 %% ============================================================================
@@ -958,6 +958,35 @@ normalize_os(Value) ->
 os_json(undefined) -> "";
 os_json(Os) -> ",\"os\":\"" ++ normalize_os(Os) ++ "\"".
 
+%% @doc Validate a resource ID (job/session/service/snapshot/image) before it
+%% is interpolated into a URL path. Rejects empty, >256 chars, "..", and any
+%% character outside [A-Za-z0-9._-] (blocks / \\ ? # % whitespace control).
+%% Errors with {invalid_resource_id, Id}; returns the ID as a string.
+validate_resource_id(Id) when is_binary(Id) ->
+    validate_resource_id(binary_to_list(Id));
+validate_resource_id(Id) when is_list(Id) ->
+    Valid = Id =/= []
+        andalso length(Id) =< 256
+        andalso string:find(Id, "..") =:= nomatch
+        andalso lists:all(fun valid_id_char/1, Id),
+    case Valid of
+        true -> Id;
+        false -> erlang:error({invalid_resource_id, Id})
+    end;
+validate_resource_id(Id) ->
+    erlang:error({invalid_resource_id, Id}).
+
+valid_id_char(C) when C >= $A, C =< $Z -> true;
+valid_id_char(C) when C >= $a, C =< $z -> true;
+valid_id_char(C) when C >= $0, C =< $9 -> true;
+valid_id_char($.) -> true;
+valid_id_char($_) -> true;
+valid_id_char($-) -> true;
+valid_id_char(_) -> false.
+
+%% Short alias used at URL-path interpolation sites.
+rid(Id) -> validate_resource_id(Id).
+
 parse_result(Response) ->
     ExitCode = case extract_json_number(Response, "exit_code") of 0 -> 0; N when is_integer(N) -> N; _ -> 0 end,
     #{
@@ -995,6 +1024,9 @@ main(RawArgs) ->
     catch
         error:{unsandbox_api_error, ApiErr} ->
             print_api_error(ApiErr),
+            halt(1);
+        error:{invalid_resource_id, BadId} ->
+            io:format(standard_error, "\033[31mError: invalid resource ID ~p (allowed: [A-Za-z0-9._-], 1-256 chars, no '..')\033[0m~n", [BadId]),
             halt(1)
     end.
 
@@ -1131,7 +1163,7 @@ session_command(["--list" | _]) ->
 
 session_command(["--kill", SessionId | _]) ->
     ApiKey = get_api_key(),
-    _ = curl_delete(ApiKey, "/sessions/" ++ SessionId),
+    _ = curl_delete(ApiKey, "/sessions/" ++ rid(SessionId)),
     io:format("\033[32mSession terminated: ~s\033[0m~n", [SessionId]);
 
 %% Session snapshot commands
@@ -1141,7 +1173,7 @@ session_command(["--snapshot", SessionId | Rest]) ->
     Hot = has_hot_flag(Rest),
     Json = build_snapshot_json(Name, Hot),
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/sessions/" ++ SessionId ++ "/snapshot", TmpFile),
+    Response = curl_post(ApiKey, "/sessions/" ++ rid(SessionId) ++ "/snapshot", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mSnapshot created\033[0m~n"),
     io:format("~s~n", [Response]);
@@ -1150,7 +1182,7 @@ session_command(["--restore", SnapshotId | _Rest]) ->
     % --restore takes snapshot ID directly, calls /snapshots/:id/restore
     ApiKey = get_api_key(),
     TmpFile = write_temp_file("{}"),
-    Response = curl_post(ApiKey, "/snapshots/" ++ SnapshotId ++ "/restore", TmpFile),
+    Response = curl_post(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/restore", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mSession restored from snapshot\033[0m~n"),
     io:format("~s~n", [Response]);
@@ -1214,31 +1246,31 @@ service_command(["--list" | _]) ->
 
 service_command(["--info", ServiceId | _]) ->
     ApiKey = get_api_key(),
-    Response = curl_get(ApiKey, "/services/" ++ ServiceId),
+    Response = curl_get(ApiKey, "/services/" ++ rid(ServiceId)),
     io:format("~s~n", [Response]);
 
 service_command(["--logs", ServiceId | _]) ->
     ApiKey = get_api_key(),
-    Response = curl_get(ApiKey, "/services/" ++ ServiceId ++ "/logs"),
+    Response = curl_get(ApiKey, "/services/" ++ rid(ServiceId) ++ "/logs"),
     io:format("~s~n", [Response]);
 
 service_command(["--freeze", ServiceId | _]) ->
     ApiKey = get_api_key(),
     TmpFile = write_temp_file("{}"),
-    _ = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/freeze", TmpFile),
+    _ = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/freeze", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService frozen: ~s\033[0m~n", [ServiceId]);
 
 service_command(["--unfreeze", ServiceId | _]) ->
     ApiKey = get_api_key(),
     TmpFile = write_temp_file("{}"),
-    _ = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/unfreeze", TmpFile),
+    _ = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/unfreeze", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService unfreezing: ~s\033[0m~n", [ServiceId]);
 
 service_command(["--destroy", ServiceId | _]) ->
     ApiKey = get_api_key(),
-    case curl_delete_with_sudo(ApiKey, "/services/" ++ ServiceId) of
+    case curl_delete_with_sudo(ApiKey, "/services/" ++ rid(ServiceId)) of
         {ok, _, _} ->
             io:format("\033[32mService destroyed: ~s\033[0m~n", [ServiceId]);
         {ok, _} ->
@@ -1263,7 +1295,7 @@ service_command(["--execute", ServiceId, "--command", Command | _]) ->
     ApiKey = get_api_key(),
     Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"}",
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/execute", TmpFile),
+    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
     case extract_json_field(Response, "stdout") of
         "" -> ok;
@@ -1275,7 +1307,7 @@ service_command(["--dump-bootstrap", ServiceId, File | _]) ->
     io:format(standard_error, "Fetching bootstrap script from ~s...~n", [ServiceId]),
     Json = "{\"command\":\"cat /tmp/bootstrap.sh\"}",
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/execute", TmpFile),
+    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
     case extract_json_field(Response, "stdout") of
         "" ->
@@ -1296,7 +1328,7 @@ service_command(["--dump-bootstrap", ServiceId | _]) ->
     io:format(standard_error, "Fetching bootstrap script from ~s...~n", [ServiceId]),
     Json = "{\"command\":\"cat /tmp/bootstrap.sh\"}",
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/execute", TmpFile),
+    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
     case extract_json_field(Response, "stdout") of
         "" ->
@@ -1313,7 +1345,7 @@ service_command(["--snapshot", ServiceId | Rest]) ->
     Hot = has_hot_flag(Rest),
     Json = build_snapshot_json(Name, Hot),
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/services/" ++ ServiceId ++ "/snapshot", TmpFile),
+    Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/snapshot", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mSnapshot created\033[0m~n"),
     io:format("~s~n", [Response]);
@@ -1322,7 +1354,7 @@ service_command(["--restore", SnapshotId | _Rest]) ->
     % --restore takes snapshot ID directly, calls /snapshots/:id/restore
     ApiKey = get_api_key(),
     TmpFile = write_temp_file("{}"),
-    Response = curl_post(ApiKey, "/snapshots/" ++ SnapshotId ++ "/restore", TmpFile),
+    Response = curl_post(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/restore", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService restored from snapshot\033[0m~n"),
     io:format("~s~n", [Response]);
@@ -1423,12 +1455,12 @@ snapshot_command(["-l" | _]) ->
 
 snapshot_command(["--info", SnapshotId | _]) ->
     ApiKey = get_api_key(),
-    Response = curl_get(ApiKey, "/snapshots/" ++ SnapshotId),
+    Response = curl_get(ApiKey, "/snapshots/" ++ rid(SnapshotId)),
     io:format("~s~n", [Response]);
 
 snapshot_command(["--delete", SnapshotId | _]) ->
     ApiKey = get_api_key(),
-    case curl_delete_with_sudo(ApiKey, "/snapshots/" ++ SnapshotId) of
+    case curl_delete_with_sudo(ApiKey, "/snapshots/" ++ rid(SnapshotId)) of
         {ok, _, _} ->
             io:format("\033[32mSnapshot deleted: ~s\033[0m~n", [SnapshotId]);
         {ok, _} ->
@@ -1448,7 +1480,7 @@ snapshot_command(["--clone", SnapshotId | Rest]) ->
     Ports = get_clone_ports(Rest),
     Json = build_clone_json(Type, Name, Shell, Ports),
     TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/snapshots/" ++ SnapshotId ++ "/clone", TmpFile),
+    Response = curl_post(ApiKey, "/snapshots/" ++ rid(SnapshotId) ++ "/clone", TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mCreated from snapshot\033[0m~n"),
     io:format("~s~n", [Response]);
@@ -1503,13 +1535,13 @@ image_command(["-l" | _]) ->
 
 image_command(["--info", ImageId | _]) ->
     {PublicKey, SecretKey} = get_api_keys(),
-    Result = api_request("/images/" ++ ImageId, "GET", "", PublicKey, SecretKey),
+    Result = api_request("/images/" ++ rid(ImageId), "GET", "", PublicKey, SecretKey),
     io:format("~s~n", [Result]),
     halt(0);
 
 image_command(["--delete", ImageId | _]) ->
     ApiKey = get_api_key(),
-    case curl_delete_with_sudo(ApiKey, "/images/" ++ ImageId) of
+    case curl_delete_with_sudo(ApiKey, "/images/" ++ rid(ImageId)) of
         {ok, _, _} ->
             io:format("\033[32mImage deleted: ~s\033[0m~n", [ImageId]),
             halt(0);
@@ -1525,13 +1557,13 @@ image_command(["--delete", ImageId | _]) ->
 
 image_command(["--lock", ImageId | _]) ->
     {PublicKey, SecretKey} = get_api_keys(),
-    api_request("/images/" ++ ImageId ++ "/lock", "POST", "", PublicKey, SecretKey),
+    api_request("/images/" ++ rid(ImageId) ++ "/lock", "POST", "", PublicKey, SecretKey),
     io:format("\033[32mImage locked: ~s\033[0m~n", [ImageId]),
     halt(0);
 
 image_command(["--unlock", ImageId | _]) ->
     ApiKey = get_api_key(),
-    case curl_post_with_sudo(ApiKey, "/images/" ++ ImageId ++ "/unlock", "{}") of
+    case curl_post_with_sudo(ApiKey, "/images/" ++ rid(ImageId) ++ "/unlock", "{}") of
         {ok, _, _} ->
             io:format("\033[32mImage unlocked: ~s\033[0m~n", [ImageId]),
             halt(0);
@@ -1564,7 +1596,7 @@ image_command(["--publish", SourceId | Rest]) ->
 image_command(["--visibility", ImageId, Mode | _]) ->
     {PublicKey, SecretKey} = get_api_keys(),
     Payload = "{\"visibility\":\"" ++ escape_json(Mode) ++ "\"}",
-    api_request("/images/" ++ ImageId ++ "/visibility", "POST", Payload, PublicKey, SecretKey),
+    api_request("/images/" ++ rid(ImageId) ++ "/visibility", "POST", Payload, PublicKey, SecretKey),
     io:format("\033[32mImage visibility set to ~s\033[0m~n", [Mode]),
     halt(0);
 
@@ -1573,7 +1605,7 @@ image_command(["--spawn", ImageId | Rest]) ->
     Name = get_image_name(Rest),
     Ports = get_image_ports(Rest),
     Payload = build_spawn_json(Name, Ports),
-    Result = api_request("/images/" ++ ImageId ++ "/spawn", "POST", Payload, PublicKey, SecretKey),
+    Result = api_request("/images/" ++ rid(ImageId) ++ "/spawn", "POST", Payload, PublicKey, SecretKey),
     io:format("\033[32mService spawned from image\033[0m~n"),
     io:format("~s~n", [Result]),
     halt(0);
@@ -1585,7 +1617,7 @@ image_command(["--clone", ImageId | Rest]) ->
         undefined -> "{}";
         N -> "{\"name\":\"" ++ escape_json(N) ++ "\"}"
     end,
-    Result = api_request("/images/" ++ ImageId ++ "/clone", "POST", Payload, PublicKey, SecretKey),
+    Result = api_request("/images/" ++ rid(ImageId) ++ "/clone", "POST", Payload, PublicKey, SecretKey),
     io:format("\033[32mImage cloned\033[0m~n"),
     io:format("~s~n", [Result]),
     halt(0);
@@ -2850,18 +2882,18 @@ build_env_content(EnvVars, EnvFile) ->
 
 service_env_status(ServiceId) ->
     ApiKey = get_api_key(),
-    Endpoint = "/services/" ++ ServiceId ++ "/env",
+    Endpoint = "/services/" ++ rid(ServiceId) ++ "/env",
     Response = curl_get(ApiKey, Endpoint),
     io:format("~s~n", [Response]).
 
 cli_service_env_set(ServiceId, Content) ->
-    Endpoint = "/services/" ++ ServiceId ++ "/env",
+    Endpoint = "/services/" ++ rid(ServiceId) ++ "/env",
     Response = curl_put_text(Endpoint, Content),
     io:format("~s~n", [Response]).
 
 cli_service_env_export(ServiceId) ->
     ApiKey = get_api_key(),
-    Endpoint = "/services/" ++ ServiceId ++ "/env/export",
+    Endpoint = "/services/" ++ rid(ServiceId) ++ "/env/export",
     TmpFile = write_temp_file("{}"),
     Response = curl_post(ApiKey, Endpoint, TmpFile),
     file:delete(TmpFile),
@@ -2872,7 +2904,7 @@ cli_service_env_export(ServiceId) ->
 
 cli_service_env_delete(ServiceId) ->
     ApiKey = get_api_key(),
-    _ = curl_delete(ApiKey, "/services/" ++ ServiceId ++ "/env"),
+    _ = curl_delete(ApiKey, "/services/" ++ rid(ServiceId) ++ "/env"),
     io:format("\033[32mVault deleted: ~s\033[0m~n", [ServiceId]).
 
 cli_service_resize(ServiceId, VcpuStr) ->
@@ -2886,7 +2918,7 @@ cli_service_resize(ServiceId, VcpuStr) ->
     end,
     Json = "{\"vcpu\":" ++ integer_to_list(Vcpu) ++ "}",
     TmpFile = write_temp_file(Json),
-    _ = curl_patch(ApiKey, "/services/" ++ ServiceId, TmpFile),
+    _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
     file:delete(TmpFile),
     Ram = Vcpu * 2,
     io:format("\033[32mService resized to ~B vCPU, ~B GB RAM\033[0m~n", [Vcpu, Ram]).
@@ -2902,7 +2934,7 @@ cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr) ->
     end,
     Json = "{\"unfreeze_on_demand\":" ++ Enabled ++ "}",
     TmpFile = write_temp_file(Json),
-    _ = curl_patch(ApiKey, "/services/" ++ ServiceId, TmpFile),
+    _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
     file:delete(TmpFile),
     io:format("\033[32mService unfreeze_on_demand set to ~s: ~s\033[0m~n", [Enabled, ServiceId]).
 

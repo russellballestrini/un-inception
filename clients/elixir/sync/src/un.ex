@@ -278,7 +278,7 @@ defmodule Un do
     job = get_job(job_id, opts)
     case job.status do
       status when status in ["completed", "failed", "timeout", "cancelled"] ->
-        response = api_get("/jobs/#{job_id}", opts)
+        response = api_get("/jobs/#{validate_resource_id!(job_id)}", opts)
         parse_result(response)
       _ ->
         do_wait_job(job_id, poll_delays, poll_count + 1, max_polls, opts)
@@ -290,7 +290,7 @@ defmodule Un do
   """
   @spec get_job(String.t(), keyword()) :: job()
   def get_job(job_id, opts \\ []) do
-    response = api_get("/jobs/#{job_id}", opts)
+    response = api_get("/jobs/#{validate_resource_id!(job_id)}", opts)
     %{
       id: job_id,
       status: extract_json_value(response, "status") || "unknown",
@@ -305,7 +305,7 @@ defmodule Un do
   """
   @spec cancel_job(String.t(), keyword()) :: boolean()
   def cancel_job(job_id, opts \\ []) do
-    response = api_delete("/jobs/#{job_id}", opts)
+    response = api_delete("/jobs/#{validate_resource_id!(job_id)}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -348,7 +348,7 @@ defmodule Un do
   """
   @spec session_get(String.t(), keyword()) :: session()
   def session_get(session_id, opts \\ []) do
-    response = api_get("/sessions/#{session_id}", opts)
+    response = api_get("/sessions/#{validate_resource_id!(session_id)}", opts)
     %{
       id: session_id,
       status: extract_json_value(response, "status") || "unknown",
@@ -377,7 +377,7 @@ defmodule Un do
     input_files = Keyword.get(opts, :input_files, [])
 
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
+    vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Keyword.get(opts, :os))
@@ -400,7 +400,7 @@ defmodule Un do
   """
   @spec session_destroy(String.t(), keyword()) :: boolean()
   def session_destroy(session_id, opts \\ []) do
-    response = api_delete("/sessions/#{session_id}", opts)
+    response = api_delete("/sessions/#{validate_resource_id!(session_id)}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -409,7 +409,7 @@ defmodule Un do
   """
   @spec session_freeze(String.t(), keyword()) :: boolean()
   def session_freeze(session_id, opts \\ []) do
-    response = api_post("/sessions/#{session_id}/freeze", "{}", opts)
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/freeze", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -418,7 +418,7 @@ defmodule Un do
   """
   @spec session_unfreeze(String.t(), keyword()) :: boolean()
   def session_unfreeze(session_id, opts \\ []) do
-    response = api_post("/sessions/#{session_id}/unfreeze", "{}", opts)
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/unfreeze", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -427,8 +427,8 @@ defmodule Un do
   """
   @spec session_boost(String.t(), integer(), keyword()) :: boolean()
   def session_boost(session_id, vcpu, opts \\ []) do
-    json = "{\"vcpu\":#{vcpu}}"
-    response = api_patch("/sessions/#{session_id}", json, opts)
+    json = "{\"vcpu\":#{validate_vcpu!(vcpu)}}"
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/boost", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -437,8 +437,7 @@ defmodule Un do
   """
   @spec session_unboost(String.t(), keyword()) :: boolean()
   def session_unboost(session_id, opts \\ []) do
-    json = "{\"vcpu\":1}"
-    response = api_patch("/sessions/#{session_id}", json, opts)
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/unboost", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -447,8 +446,8 @@ defmodule Un do
   """
   @spec session_execute(String.t(), String.t(), keyword()) :: result()
   def session_execute(session_id, command, opts \\ []) do
-    json = "{\"command\":\"#{escape_json(command)}\"}"
-    response = api_post("/sessions/#{session_id}/execute", json, opts)
+    json = "{\"language\":\"bash\",\"code\":\"#{escape_json(command)}\"}"
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/execute", json, opts)
     parse_result(response)
   end
 
@@ -467,7 +466,7 @@ defmodule Un do
   """
   @spec service_get(String.t(), keyword()) :: service()
   def service_get(service_id, opts \\ []) do
-    response = api_get("/services/#{service_id}", opts)
+    response = api_get("/services/#{validate_resource_id!(service_id)}", opts)
     %{
       id: service_id,
       name: extract_json_value(response, "name") || "",
@@ -506,7 +505,7 @@ defmodule Un do
     domains_json = if domains, do: ",\"domains\":\"#{escape_json(domains)}\"", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
+    vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Keyword.get(opts, :os))
@@ -521,7 +520,7 @@ defmodule Un do
   """
   @spec service_destroy(String.t(), keyword()) :: boolean()
   def service_destroy(service_id, opts \\ []) do
-    response = api_delete("/services/#{service_id}", opts)
+    response = api_delete("/services/#{validate_resource_id!(service_id)}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -530,7 +529,7 @@ defmodule Un do
   """
   @spec service_freeze(String.t(), keyword()) :: boolean()
   def service_freeze(service_id, opts \\ []) do
-    response = api_post("/services/#{service_id}/freeze", "{}", opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/freeze", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -539,7 +538,7 @@ defmodule Un do
   """
   @spec service_unfreeze(String.t(), keyword()) :: boolean()
   def service_unfreeze(service_id, opts \\ []) do
-    response = api_post("/services/#{service_id}/unfreeze", "{}", opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/unfreeze", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -548,7 +547,7 @@ defmodule Un do
   """
   @spec service_lock(String.t(), keyword()) :: boolean()
   def service_lock(service_id, opts \\ []) do
-    response = api_post("/services/#{service_id}/lock", "{}", opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/lock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -557,7 +556,7 @@ defmodule Un do
   """
   @spec service_unlock(String.t(), keyword()) :: boolean()
   def service_unlock(service_id, opts \\ []) do
-    response = api_post("/services/#{service_id}/unlock", "{}", opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/unlock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -567,7 +566,7 @@ defmodule Un do
   @spec service_set_unfreeze_on_demand(String.t(), boolean(), keyword()) :: boolean()
   def service_set_unfreeze_on_demand(service_id, enabled, opts \\ []) do
     json = "{\"unfreeze_on_demand\":#{enabled}}"
-    response = api_patch("/services/#{service_id}", json, opts)
+    response = api_patch("/services/#{validate_resource_id!(service_id)}", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -578,7 +577,7 @@ defmodule Un do
   def service_redeploy(service_id, bootstrap \\ nil, opts \\ []) do
     bootstrap_json = if bootstrap, do: "\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     json = "{#{bootstrap_json}}"
-    response = api_post("/services/#{service_id}/redeploy", json, opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/redeploy", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -588,7 +587,7 @@ defmodule Un do
   @spec service_logs(String.t(), keyword()) :: String.t()
   def service_logs(service_id, opts \\ []) do
     all_logs = Keyword.get(opts, :all_logs, false)
-    endpoint = if all_logs, do: "/services/#{service_id}/logs?all=true", else: "/services/#{service_id}/logs"
+    endpoint = if all_logs, do: "/services/#{validate_resource_id!(service_id)}/logs?all=true", else: "/services/#{validate_resource_id!(service_id)}/logs"
     api_get(endpoint, opts)
   end
 
@@ -600,7 +599,7 @@ defmodule Un do
     timeout_ms = Keyword.get(opts, :timeout_ms)
     timeout_json = if timeout_ms, do: ",\"timeout_ms\":#{timeout_ms}", else: ""
     json = "{\"command\":\"#{escape_json(command)}\"#{timeout_json}}"
-    response = api_post("/services/#{service_id}/execute", json, opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/execute", json, opts)
     parse_result(response)
   end
 
@@ -609,7 +608,7 @@ defmodule Un do
   """
   @spec service_env_get(String.t(), keyword()) :: String.t()
   def service_env_get(service_id, opts \\ []) do
-    api_get("/services/#{service_id}/env", opts)
+    api_get("/services/#{validate_resource_id!(service_id)}/env", opts)
   end
 
   @doc """
@@ -617,7 +616,7 @@ defmodule Un do
   """
   @spec service_env_set(String.t(), String.t(), keyword()) :: boolean()
   def service_env_set(service_id, env_content, opts \\ []) do
-    api_put_text("/services/#{service_id}/env", env_content, opts)
+    api_put_text("/services/#{validate_resource_id!(service_id)}/env", env_content, opts)
   end
 
   @doc """
@@ -625,7 +624,7 @@ defmodule Un do
   """
   @spec service_env_delete(String.t(), keyword()) :: boolean()
   def service_env_delete(service_id, opts \\ []) do
-    response = api_delete("/services/#{service_id}/env", opts)
+    response = api_delete("/services/#{validate_resource_id!(service_id)}/env", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -634,7 +633,7 @@ defmodule Un do
   """
   @spec service_env_export(String.t(), keyword()) :: String.t()
   def service_env_export(service_id, opts \\ []) do
-    response = api_post("/services/#{service_id}/env/export", "{}", opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/env/export", "{}", opts)
     extract_json_value(response, "content") || ""
   end
 
@@ -643,8 +642,8 @@ defmodule Un do
   """
   @spec service_resize(String.t(), integer(), keyword()) :: boolean()
   def service_resize(service_id, vcpu, opts \\ []) do
-    json = "{\"vcpu\":#{vcpu}}"
-    response = api_patch("/services/#{service_id}", json, opts)
+    json = "{\"vcpu\":#{validate_vcpu!(vcpu)}}"
+    response = api_patch("/services/#{validate_resource_id!(service_id)}", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -663,7 +662,7 @@ defmodule Un do
   """
   @spec snapshot_get(String.t(), keyword()) :: snapshot()
   def snapshot_get(snapshot_id, opts \\ []) do
-    response = api_get("/snapshots/#{snapshot_id}", opts)
+    response = api_get("/snapshots/#{validate_resource_id!(snapshot_id)}", opts)
     %{
       id: snapshot_id,
       name: extract_json_value(response, "name"),
@@ -685,7 +684,7 @@ defmodule Un do
     hot = Keyword.get(opts, :hot, false)
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\",", else: ""
     json = "{#{name_json}\"hot\":#{hot}}"
-    response = api_post("/sessions/#{session_id}/snapshot", json, opts)
+    response = api_post("/sessions/#{validate_resource_id!(session_id)}/snapshot", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -698,7 +697,7 @@ defmodule Un do
     hot = Keyword.get(opts, :hot, false)
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\",", else: ""
     json = "{#{name_json}\"hot\":#{hot}}"
-    response = api_post("/services/#{service_id}/snapshot", json, opts)
+    response = api_post("/services/#{validate_resource_id!(service_id)}/snapshot", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -707,7 +706,7 @@ defmodule Un do
   """
   @spec snapshot_restore(String.t(), keyword()) :: String.t() | nil
   def snapshot_restore(snapshot_id, opts \\ []) do
-    response = api_post("/snapshots/#{snapshot_id}/restore", "{}", opts)
+    response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/restore", "{}", opts)
     extract_json_value(response, "id")
   end
 
@@ -716,7 +715,7 @@ defmodule Un do
   """
   @spec snapshot_delete(String.t(), keyword()) :: boolean()
   def snapshot_delete(snapshot_id, opts \\ []) do
-    response = api_delete("/snapshots/#{snapshot_id}", opts)
+    response = api_delete("/snapshots/#{validate_resource_id!(snapshot_id)}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -725,7 +724,7 @@ defmodule Un do
   """
   @spec snapshot_lock(String.t(), keyword()) :: boolean()
   def snapshot_lock(snapshot_id, opts \\ []) do
-    response = api_post("/snapshots/#{snapshot_id}/lock", "{}", opts)
+    response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/lock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -734,7 +733,7 @@ defmodule Un do
   """
   @spec snapshot_unlock(String.t(), keyword()) :: boolean()
   def snapshot_unlock(snapshot_id, opts \\ []) do
-    response = api_post("/snapshots/#{snapshot_id}/unlock", "{}", opts)
+    response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/unlock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -759,7 +758,7 @@ defmodule Un do
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     shell_json = if shell, do: ",\"shell\":\"#{escape_json(shell)}\"", else: ""
     json = "{#{type_json}#{name_json}#{ports_json}#{shell_json}}"
-    response = api_post("/snapshots/#{snapshot_id}/clone", json, opts)
+    response = api_post("/snapshots/#{validate_resource_id!(snapshot_id)}/clone", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -788,7 +787,7 @@ defmodule Un do
   """
   @spec image_get(String.t(), keyword()) :: image()
   def image_get(image_id, opts \\ []) do
-    response = api_get("/images/#{image_id}", opts)
+    response = api_get("/images/#{validate_resource_id!(image_id)}", opts)
     %{
       id: image_id,
       name: extract_json_value(response, "name"),
@@ -825,7 +824,7 @@ defmodule Un do
   """
   @spec image_delete(String.t(), keyword()) :: boolean()
   def image_delete(image_id, opts \\ []) do
-    response = api_delete("/images/#{image_id}", opts)
+    response = api_delete("/images/#{validate_resource_id!(image_id)}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -834,7 +833,7 @@ defmodule Un do
   """
   @spec image_lock(String.t(), keyword()) :: boolean()
   def image_lock(image_id, opts \\ []) do
-    response = api_post("/images/#{image_id}/lock", "{}", opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/lock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -843,7 +842,7 @@ defmodule Un do
   """
   @spec image_unlock(String.t(), keyword()) :: boolean()
   def image_unlock(image_id, opts \\ []) do
-    response = api_post("/images/#{image_id}/unlock", "{}", opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/unlock", "{}", opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -853,7 +852,7 @@ defmodule Un do
   @spec image_set_visibility(String.t(), String.t(), keyword()) :: boolean()
   def image_set_visibility(image_id, visibility, opts \\ []) do
     json = "{\"visibility\":\"#{escape_json(visibility)}\"}"
-    response = api_post("/images/#{image_id}/visibility", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/visibility", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -863,7 +862,7 @@ defmodule Un do
   @spec image_grant_access(String.t(), String.t(), keyword()) :: boolean()
   def image_grant_access(image_id, trusted_api_key, opts \\ []) do
     json = "{\"api_key\":\"#{escape_json(trusted_api_key)}\"}"
-    response = api_post("/images/#{image_id}/grant", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/grant", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -873,7 +872,7 @@ defmodule Un do
   @spec image_revoke_access(String.t(), String.t(), keyword()) :: boolean()
   def image_revoke_access(image_id, trusted_api_key, opts \\ []) do
     json = "{\"api_key\":\"#{escape_json(trusted_api_key)}\"}"
-    response = api_post("/images/#{image_id}/revoke", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/revoke", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -882,7 +881,7 @@ defmodule Un do
   """
   @spec image_list_trusted(String.t(), keyword()) :: [String.t()]
   def image_list_trusted(image_id, opts \\ []) do
-    response = api_get("/images/#{image_id}/trusted", opts)
+    response = api_get("/images/#{validate_resource_id!(image_id)}/trusted", opts)
     extract_json_array(response, "trusted_keys")
   end
 
@@ -892,7 +891,7 @@ defmodule Un do
   @spec image_transfer(String.t(), String.t(), keyword()) :: boolean()
   def image_transfer(image_id, to_api_key, opts \\ []) do
     json = "{\"to_api_key\":\"#{escape_json(to_api_key)}\"}"
-    response = api_post("/images/#{image_id}/transfer", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/transfer", json, opts)
     not String.contains?(response, "\"error\"")
   end
 
@@ -917,7 +916,7 @@ defmodule Un do
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     json = "{#{name_json}#{ports_json}#{bootstrap_json}#{network_json}}"
-    response = api_post("/images/#{image_id}/spawn", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/spawn", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -935,7 +934,7 @@ defmodule Un do
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
     desc_json = if description, do: "#{if name, do: ",", else: ""}\"description\":\"#{escape_json(description)}\"", else: ""
     json = "{#{name_json}#{desc_json}}"
-    response = api_post("/images/#{image_id}/clone", json, opts)
+    response = api_post("/images/#{validate_resource_id!(image_id)}/clone", json, opts)
     extract_json_value(response, "id")
   end
 
@@ -1431,7 +1430,7 @@ defmodule Un do
     return_artifacts = Keyword.get(opts, :return_artifacts, false)
 
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
+    vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
     ttl_json = if ttl, do: ",\"ttl\":#{ttl}", else: ""
     env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{escape_json(k)}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
     input_files_json = build_input_files_json(input_files)
@@ -1439,6 +1438,50 @@ defmodule Un do
     os_json = os_json(Keyword.get(opts, :os))
 
     "{\"language\":\"#{escape_json(language)}\",\"code\":\"#{escape_json(code)}\"#{network_json}#{vcpu_json}#{ttl_json}#{env_json}#{input_files_json}#{artifacts_json}#{os_json}}"
+  end
+
+  @doc """
+  Validate a resource ID (job, session, service, snapshot, image) before it is
+  interpolated into a URL path. Rejects empty IDs, IDs over 256 characters, IDs
+  containing "..", and any character outside [A-Za-z0-9._-].
+  Returns the ID unchanged; raises ArgumentError otherwise.
+  """
+  @spec validate_resource_id!(String.t()) :: String.t()
+  def validate_resource_id!(id) when is_binary(id) do
+    cond do
+      id == "" -> raise ArgumentError, "invalid resource id: empty"
+      byte_size(id) > 256 -> raise ArgumentError, "invalid resource id: longer than 256 characters"
+      String.contains?(id, "..") -> raise ArgumentError, "invalid resource id #{inspect(id)}: contains '..'"
+      not Regex.match?(~r/\A[A-Za-z0-9._-]+\z/, id) -> raise ArgumentError, "invalid resource id #{inspect(id)}: only [A-Za-z0-9._-] allowed"
+      true -> id
+    end
+  end
+
+  def validate_resource_id!(id), do: raise(ArgumentError, "invalid resource id #{inspect(id)}: expected a string")
+
+  @doc """
+  Validate that vcpu is a positive integer. Returns it unchanged; raises ArgumentError otherwise.
+  """
+  @spec validate_vcpu!(pos_integer()) :: pos_integer()
+  def validate_vcpu!(vcpu) when is_integer(vcpu) and vcpu > 0, do: vcpu
+  def validate_vcpu!(vcpu), do: raise(ArgumentError, "invalid vcpu #{inspect(vcpu)} (expected a positive integer)")
+
+  # CLI wrappers: print a clean error and exit 1 instead of raising
+  defp cli_resource_id(id) do
+    validate_resource_id!(id)
+  rescue
+    e in ArgumentError ->
+      IO.puts(:stderr, "#{@red}Error: #{Exception.message(e)}#{@reset}")
+      System.halt(1)
+  end
+
+  defp cli_vcpu(value) do
+    case Integer.parse(to_string(value)) do
+      {n, ""} when n > 0 -> n
+      _ ->
+        IO.puts(:stderr, "#{@red}Error: invalid vcpu '#{value}' (expected a positive integer)#{@reset}")
+        System.halt(1)
+    end
   end
 
   @doc """
@@ -1620,7 +1663,7 @@ defmodule Un do
 
   defp session_command(["--kill", session_id | _]) do
     api_key = get_api_key()
-    curl_delete(api_key, "/sessions/#{session_id}")
+    curl_delete(api_key, "/sessions/#{cli_resource_id(session_id)}")
     IO.puts("#{@green}Session terminated: #{session_id}#{@reset}")
   end
 
@@ -1631,7 +1674,7 @@ defmodule Un do
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
     hot_json = if hot, do: ",\"hot\":true", else: ""
     json = "{#{String.slice(name_json <> hot_json, 1..-1)}}"
-    response = curl_post(api_key, "/sessions/#{session_id}/snapshot", json)
+    response = curl_post(api_key, "/sessions/#{cli_resource_id(session_id)}/snapshot", json)
     IO.puts("#{@green}Snapshot created#{@reset}")
     IO.puts(response)
   end
@@ -1639,7 +1682,7 @@ defmodule Un do
   defp session_command(["--restore", snapshot_id | _rest]) do
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     api_key = get_api_key()
-    response = curl_post(api_key, "/snapshots/#{snapshot_id}/restore", "{}")
+    response = curl_post(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/restore", "{}")
     IO.puts("#{@green}Session restored from snapshot#{@reset}")
     IO.puts(response)
   end
@@ -1653,7 +1696,7 @@ defmodule Un do
     input_files = get_all_opts(args, "-f")
 
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
+    vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Process.get(:target_os))
@@ -1694,31 +1737,31 @@ defmodule Un do
 
   defp service_command(["--info", service_id | _]) do
     api_key = get_api_key()
-    response = curl_get(api_key, "/services/#{service_id}")
+    response = curl_get(api_key, "/services/#{cli_resource_id(service_id)}")
     IO.puts(response)
   end
 
   defp service_command(["--logs", service_id | _]) do
     api_key = get_api_key()
-    response = curl_get(api_key, "/services/#{service_id}/logs")
+    response = curl_get(api_key, "/services/#{cli_resource_id(service_id)}/logs")
     IO.puts(response)
   end
 
   defp service_command(["--freeze", service_id | _]) do
     api_key = get_api_key()
-    curl_post(api_key, "/services/#{service_id}/freeze", "{}")
+    curl_post(api_key, "/services/#{cli_resource_id(service_id)}/freeze", "{}")
     IO.puts("#{@green}Service frozen: #{service_id}#{@reset}")
   end
 
   defp service_command(["--unfreeze", service_id | _]) do
     api_key = get_api_key()
-    curl_post(api_key, "/services/#{service_id}/unfreeze", "{}")
+    curl_post(api_key, "/services/#{cli_resource_id(service_id)}/unfreeze", "{}")
     IO.puts("#{@green}Service unfreezing: #{service_id}#{@reset}")
   end
 
   defp service_command(["--destroy", service_id | _]) do
     api_key = get_api_key()
-    case curl_delete_with_sudo(api_key, "/services/#{service_id}") do
+    case curl_delete_with_sudo(api_key, "/services/#{cli_resource_id(service_id)}") do
       {:ok, _, _} ->
         IO.puts("#{@green}Service destroyed: #{service_id}#{@reset}")
       {:ok, _} ->
@@ -1739,7 +1782,7 @@ defmodule Un do
       System.halt(1)
     end
 
-    vcpu_int = String.to_integer(vcpu)
+    vcpu_int = cli_vcpu(vcpu)
 
     if vcpu_int < 1 or vcpu_int > 8 do
       IO.puts(:stderr, "#{@red}Error: --vcpu must be between 1 and 8#{@reset}")
@@ -1748,7 +1791,7 @@ defmodule Un do
 
     api_key = get_api_key()
     json = "{\"vcpu\":#{vcpu_int}}"
-    curl_patch(api_key, "/services/#{service_id}", json)
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", json)
     ram = vcpu_int * 2
     IO.puts("#{@green}Service resized to #{vcpu_int} vCPU, #{ram} GB RAM#{@reset}")
   end
@@ -1757,7 +1800,7 @@ defmodule Un do
     api_key = get_api_key()
     enabled_bool = String.downcase(enabled) in ["true", "1", "yes", "on"]
     json = "{\"unfreeze_on_demand\":#{enabled_bool}}"
-    curl_patch(api_key, "/services/#{service_id}", json)
+    curl_patch(api_key, "/services/#{cli_resource_id(service_id)}", json)
     IO.puts("#{@green}Service unfreeze_on_demand set to #{enabled_bool}: #{service_id}#{@reset}")
   end
 
@@ -1768,7 +1811,7 @@ defmodule Un do
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
     hot_json = if hot, do: ",\"hot\":true", else: ""
     json = "{#{String.slice(name_json <> hot_json, 1..-1)}}"
-    response = curl_post(api_key, "/services/#{service_id}/snapshot", json)
+    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/snapshot", json)
     IO.puts("#{@green}Snapshot created#{@reset}")
     IO.puts(response)
   end
@@ -1776,7 +1819,7 @@ defmodule Un do
   defp service_command(["--restore", snapshot_id | _rest]) do
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     api_key = get_api_key()
-    response = curl_post(api_key, "/snapshots/#{snapshot_id}/restore", "{}")
+    response = curl_post(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/restore", "{}")
     IO.puts("#{@green}Service restored from snapshot#{@reset}")
     IO.puts(response)
   end
@@ -1784,7 +1827,7 @@ defmodule Un do
   defp service_command(["--execute", service_id, "--command", command | _]) do
     api_key = get_api_key()
     json = "{\"command\":\"#{escape_json(command)}\"}"
-    response = curl_post(api_key, "/services/#{service_id}/execute", json)
+    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
 
     case extract_json_value(response, "stdout") do
       nil -> :ok
@@ -1796,7 +1839,7 @@ defmodule Un do
     api_key = get_api_key()
     IO.puts(:stderr, "Fetching bootstrap script from #{service_id}...")
     json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-    response = curl_post(api_key, "/services/#{service_id}/execute", json)
+    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
 
     case extract_json_value(response, "stdout") do
       nil ->
@@ -1818,7 +1861,7 @@ defmodule Un do
     api_key = get_api_key()
     IO.puts(:stderr, "Fetching bootstrap script from #{service_id}...")
     json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-    response = curl_post(api_key, "/services/#{service_id}/execute", json)
+    response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
 
     case extract_json_value(response, "stdout") do
       nil ->
@@ -1911,7 +1954,7 @@ defmodule Un do
       ""
     end
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
-    vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
+    vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
     type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -1949,13 +1992,13 @@ defmodule Un do
 
   defp snapshot_command(["--info", snapshot_id | _]) do
     api_key = get_api_key()
-    response = curl_get(api_key, "/snapshots/#{snapshot_id}")
+    response = curl_get(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}")
     IO.puts(response)
   end
 
   defp snapshot_command(["--delete", snapshot_id | _]) do
     api_key = get_api_key()
-    case curl_delete_with_sudo(api_key, "/snapshots/#{snapshot_id}") do
+    case curl_delete_with_sudo(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}") do
       {:ok, _, _} ->
         IO.puts("#{@green}Snapshot deleted: #{snapshot_id}#{@reset}")
       {:ok, _} ->
@@ -1986,7 +2029,7 @@ defmodule Un do
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     json = "{#{type_json}#{name_json}#{shell_json}#{ports_json}}"
 
-    response = curl_post(api_key, "/snapshots/#{snapshot_id}/clone", json)
+    response = curl_post(api_key, "/snapshots/#{cli_resource_id(snapshot_id)}/clone", json)
     IO.puts("#{@green}Created from snapshot#{@reset}")
     IO.puts(response)
   end
@@ -2009,13 +2052,13 @@ defmodule Un do
 
   defp image_command(["--info", image_id | _]) do
     api_key = get_api_key()
-    response = curl_get(api_key, "/images/#{image_id}")
+    response = curl_get(api_key, "/images/#{cli_resource_id(image_id)}")
     IO.puts(response)
   end
 
   defp image_command(["--delete", image_id | _]) do
     api_key = get_api_key()
-    case curl_delete_with_sudo(api_key, "/images/#{image_id}") do
+    case curl_delete_with_sudo(api_key, "/images/#{cli_resource_id(image_id)}") do
       {:ok, _, _} ->
         IO.puts("#{@green}Image deleted: #{image_id}#{@reset}")
       {:ok, _} ->
@@ -2030,13 +2073,13 @@ defmodule Un do
 
   defp image_command(["--lock", image_id | _]) do
     api_key = get_api_key()
-    curl_post(api_key, "/images/#{image_id}/lock", "{}")
+    curl_post(api_key, "/images/#{cli_resource_id(image_id)}/lock", "{}")
     IO.puts("#{@green}Image locked: #{image_id}#{@reset}")
   end
 
   defp image_command(["--unlock", image_id | _]) do
     api_key = get_api_key()
-    case curl_post_with_sudo(api_key, "/images/#{image_id}/unlock", "{}") do
+    case curl_post_with_sudo(api_key, "/images/#{cli_resource_id(image_id)}/unlock", "{}") do
       {:ok, _, _} ->
         IO.puts("#{@green}Image unlocked: #{image_id}#{@reset}")
       {:ok, _} ->
@@ -2067,7 +2110,7 @@ defmodule Un do
   defp image_command(["--visibility", image_id, mode | _]) do
     api_key = get_api_key()
     json = "{\"visibility\":\"#{escape_json(mode)}\"}"
-    curl_post(api_key, "/images/#{image_id}/visibility", json)
+    curl_post(api_key, "/images/#{cli_resource_id(image_id)}/visibility", json)
     IO.puts("#{@green}Image visibility set to #{mode}#{@reset}")
   end
 
@@ -2079,7 +2122,7 @@ defmodule Un do
     ports_json = if ports, do: "\"ports\":[#{ports_json_list(ports)}]", else: ""
     parts = [name_json, ports_json] |> Enum.filter(&(&1 != "")) |> Enum.join(",")
     json = "{#{parts}}"
-    response = curl_post(api_key, "/images/#{image_id}/spawn", json)
+    response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/spawn", json)
     IO.puts("#{@green}Service spawned from image#{@reset}")
     IO.puts(response)
   end
@@ -2088,7 +2131,7 @@ defmodule Un do
     api_key = get_api_key()
     name = get_opt(rest, "--name", nil, nil)
     json = if name, do: "{\"name\":\"#{escape_json(name)}\"}", else: "{}"
-    response = curl_post(api_key, "/images/#{image_id}/clone", json)
+    response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/clone", json)
     IO.puts("#{@green}Image cloned#{@reset}")
     IO.puts(response)
   end
@@ -3042,7 +3085,7 @@ defmodule Un do
 
   defp service_env_status(service_id) do
     api_key = get_api_key()
-    curl_get(api_key, "/services/#{service_id}/env")
+    curl_get(api_key, "/services/#{cli_resource_id(service_id)}/env")
   end
 
   defp cli_service_env_set(service_id, env_content) do
@@ -3050,18 +3093,18 @@ defmodule Un do
       IO.puts(:stderr, "#{@red}Error: Env content exceeds maximum size of 64KB#{@reset}")
       false
     else
-      curl_put_text("/services/#{service_id}/env", env_content)
+      curl_put_text("/services/#{cli_resource_id(service_id)}/env", env_content)
     end
   end
 
   defp cli_service_env_export(service_id) do
     api_key = get_api_key()
-    curl_post(api_key, "/services/#{service_id}/env/export", "{}")
+    curl_post(api_key, "/services/#{cli_resource_id(service_id)}/env/export", "{}")
   end
 
   defp cli_service_env_delete(service_id) do
     api_key = get_api_key()
-    curl_delete(api_key, "/services/#{service_id}/env")
+    curl_delete(api_key, "/services/#{cli_resource_id(service_id)}/env")
     true
   end
 

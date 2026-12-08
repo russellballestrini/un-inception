@@ -538,6 +538,20 @@ api_request_text <- function(endpoint, public_key, secret_key, body) {
 # Library API Functions
 # =============================================================================
 
+# Validate a resource ID (job/session/service/snapshot/image) before it is
+# interpolated into a URL path: non-empty, at most 256 chars, only
+# [A-Za-z0-9._-], and never "..". Blocks /, \, ?, #, %, whitespace, controls.
+validate_resource_id <- function(id) {
+    ok <- is.character(id) && length(id) == 1 && !is.na(id) &&
+          nchar(id) >= 1 && nchar(id) <= 256 &&
+          grepl("^[A-Za-z0-9._-]+$", id) && !grepl("..", id, fixed = TRUE)
+    if (!ok) {
+        stop(sprintf("invalid resource ID '%s' (expected 1-256 chars of [A-Za-z0-9._-], no '..')",
+                     paste(as.character(id), collapse = " ")), call. = FALSE)
+    }
+    id
+}
+
 #' Normalize Target OS
 #'
 #' @param value Target OS name, case-insensitive
@@ -648,7 +662,7 @@ execute_async <- function(code, language, env = NULL, input_files = NULL,
 #' }
 get_job <- function(job_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/jobs/", job_id), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/jobs/", validate_resource_id(job_id)), creds$public_key, creds$secret_key)
     return(result)
 }
 
@@ -705,7 +719,7 @@ wait <- function(job_id, poll_interval = 1, max_wait = 300,
 #' }
 cancel_job <- function(job_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/jobs/", job_id), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/jobs/", validate_resource_id(job_id)), creds$public_key, creds$secret_key,
                           method = "DELETE")
     return(result)
 }
@@ -843,7 +857,7 @@ session_list <- function(public_key = NULL, secret_key = NULL) {
 #' @export
 session_get <- function(session_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/sessions/", session_id), creds$public_key, creds$secret_key))
+    return(api_request(paste0("/sessions/", validate_resource_id(session_id)), creds$public_key, creds$secret_key))
 }
 
 #' Create Session
@@ -873,7 +887,7 @@ session_create <- function(shell = "bash", network = "zerotrust",
 #' @export
 session_destroy <- function(session_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/sessions/", session_id), creds$public_key, creds$secret_key,
+    api_request(paste0("/sessions/", validate_resource_id(session_id)), creds$public_key, creds$secret_key,
                 method = "DELETE")
     return(TRUE)
 }
@@ -887,7 +901,7 @@ session_destroy <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @export
 session_freeze <- function(session_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/sessions/", session_id, "/freeze"), creds$public_key, creds$secret_key,
+    api_request(paste0("/sessions/", validate_resource_id(session_id), "/freeze"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -901,7 +915,7 @@ session_freeze <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @export
 session_unfreeze <- function(session_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/sessions/", session_id, "/unfreeze"), creds$public_key, creds$secret_key,
+    api_request(paste0("/sessions/", validate_resource_id(session_id), "/unfreeze"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -916,8 +930,8 @@ session_unfreeze <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @export
 session_boost <- function(session_id, vcpu, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/sessions/", session_id), creds$public_key, creds$secret_key,
-                method = "PATCH", data = list(vcpu = vcpu))
+    api_request(paste0("/sessions/", validate_resource_id(session_id), "/boost"), creds$public_key, creds$secret_key,
+                method = "POST", data = list(vcpu = vcpu))
     return(TRUE)
 }
 
@@ -930,8 +944,9 @@ session_boost <- function(session_id, vcpu, public_key = NULL, secret_key = NULL
 #' @export
 session_unboost <- function(session_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/sessions/", session_id), creds$public_key, creds$secret_key,
-                method = "PATCH", data = list(vcpu = 1))
+    # An empty list() is sent (and signed) as the object {}
+    api_request(paste0("/sessions/", validate_resource_id(session_id), "/unboost"), creds$public_key, creds$secret_key,
+                method = "POST", data = list())
     return(TRUE)
 }
 
@@ -945,8 +960,8 @@ session_unboost <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @export
 session_execute <- function(session_id, command, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/sessions/", session_id, "/execute"), creds$public_key, creds$secret_key,
-                       method = "POST", data = list(command = command)))
+    return(api_request(paste0("/sessions/", validate_resource_id(session_id), "/execute"), creds$public_key, creds$secret_key,
+                       method = "POST", data = list(language = "bash", code = command)))
 }
 
 # =============================================================================
@@ -974,7 +989,7 @@ service_list <- function(public_key = NULL, secret_key = NULL) {
 #' @export
 service_get <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/services/", service_id), creds$public_key, creds$secret_key))
+    return(api_request(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key))
 }
 
 #' Create Service
@@ -1011,7 +1026,7 @@ service_create <- function(name, ports = NULL, domains = NULL, bootstrap = NULL,
 #' @export
 service_destroy <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/services/", service_id), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key,
                           method = "DELETE")
     return(TRUE)
 }
@@ -1025,7 +1040,7 @@ service_destroy <- function(service_id, public_key = NULL, secret_key = NULL) {
 #' @export
 service_freeze <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id, "/freeze"), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id), "/freeze"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -1039,7 +1054,7 @@ service_freeze <- function(service_id, public_key = NULL, secret_key = NULL) {
 #' @export
 service_unfreeze <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id, "/unfreeze"), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id), "/unfreeze"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -1053,7 +1068,7 @@ service_unfreeze <- function(service_id, public_key = NULL, secret_key = NULL) {
 #' @export
 service_lock <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id, "/lock"), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id), "/lock"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -1067,7 +1082,7 @@ service_lock <- function(service_id, public_key = NULL, secret_key = NULL) {
 #' @export
 service_unlock <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/services/", service_id, "/unlock"), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/services/", validate_resource_id(service_id), "/unlock"), creds$public_key, creds$secret_key,
                           method = "POST", data = list())
     return(TRUE)
 }
@@ -1082,7 +1097,7 @@ service_unlock <- function(service_id, public_key = NULL, secret_key = NULL) {
 #' @export
 service_set_unfreeze_on_demand <- function(service_id, enabled, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key,
                 method = "PATCH", data = list(unfreeze_on_demand = enabled))
     return(TRUE)
 }
@@ -1098,7 +1113,7 @@ service_set_unfreeze_on_demand <- function(service_id, enabled, public_key = NUL
 service_redeploy <- function(service_id, bootstrap = NULL, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     payload <- if (!is.null(bootstrap)) list(bootstrap = bootstrap) else list()
-    api_request(paste0("/services/", service_id, "/redeploy"), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id), "/redeploy"), creds$public_key, creds$secret_key,
                 method = "POST", data = payload)
     return(TRUE)
 }
@@ -1113,8 +1128,8 @@ service_redeploy <- function(service_id, bootstrap = NULL, public_key = NULL, se
 #' @export
 service_logs <- function(service_id, all_logs = FALSE, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    endpoint <- if (all_logs) paste0("/services/", service_id, "/logs?all=true")
-                else paste0("/services/", service_id, "/logs")
+    endpoint <- if (all_logs) paste0("/services/", validate_resource_id(service_id), "/logs?all=true")
+                else paste0("/services/", validate_resource_id(service_id), "/logs")
     result <- api_request(endpoint, creds$public_key, creds$secret_key)
     return(result$logs %||% "")
 }
@@ -1131,7 +1146,7 @@ service_logs <- function(service_id, all_logs = FALSE, public_key = NULL, secret
 service_execute <- function(service_id, command, timeout_ms = 30000,
                             public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/services/", service_id, "/execute"), creds$public_key, creds$secret_key,
+    return(api_request(paste0("/services/", validate_resource_id(service_id), "/execute"), creds$public_key, creds$secret_key,
                        method = "POST", data = list(command = command, timeout_ms = timeout_ms)))
 }
 
@@ -1144,7 +1159,7 @@ service_execute <- function(service_id, command, timeout_ms = 30000,
 #' @export
 service_env_get <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/services/", service_id, "/env"), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/env"), creds$public_key, creds$secret_key)
     return(result$env %||% "")
 }
 
@@ -1159,7 +1174,7 @@ service_env_get <- function(service_id, public_key = NULL, secret_key = NULL) {
 service_env_set <- function(service_id, env_content, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     # PUT /services/{id}/env takes the .env text as text/plain
-    return(api_request_text(paste0("/services/", service_id, "/env"), creds$public_key, creds$secret_key,
+    return(api_request_text(paste0("/services/", validate_resource_id(service_id), "/env"), creds$public_key, creds$secret_key,
                             env_content))
 }
 
@@ -1172,7 +1187,7 @@ service_env_set <- function(service_id, env_content, public_key = NULL, secret_k
 #' @export
 service_env_delete <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id, "/env"), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id), "/env"), creds$public_key, creds$secret_key,
                 method = "DELETE")
     return(TRUE)
 }
@@ -1186,7 +1201,7 @@ service_env_delete <- function(service_id, public_key = NULL, secret_key = NULL)
 #' @export
 service_env_export <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/services/", service_id, "/env/export"), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/env/export"), creds$public_key, creds$secret_key)
     return(result$export %||% "")
 }
 
@@ -1200,7 +1215,7 @@ service_env_export <- function(service_id, public_key = NULL, secret_key = NULL)
 #' @export
 service_resize <- function(service_id, vcpu, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/services/", service_id), creds$public_key, creds$secret_key,
+    api_request(paste0("/services/", validate_resource_id(service_id)), creds$public_key, creds$secret_key,
                 method = "PATCH", data = list(vcpu = vcpu))
     return(TRUE)
 }
@@ -1230,7 +1245,7 @@ snapshot_list <- function(public_key = NULL, secret_key = NULL) {
 #' @export
 snapshot_get <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/snapshots/", snapshot_id), creds$public_key, creds$secret_key))
+    return(api_request(paste0("/snapshots/", validate_resource_id(snapshot_id)), creds$public_key, creds$secret_key))
 }
 
 #' Snapshot Session
@@ -1248,7 +1263,7 @@ snapshot_session <- function(session_id, name = NULL, hot = FALSE,
     payload <- list()
     if (!is.null(name)) payload$name <- name
     if (hot) payload$hot <- TRUE
-    result <- api_request(paste0("/sessions/", session_id, "/snapshot"), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/sessions/", validate_resource_id(session_id), "/snapshot"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -1268,7 +1283,7 @@ snapshot_service <- function(service_id, name = NULL, hot = FALSE,
     payload <- list()
     if (!is.null(name)) payload$name <- name
     if (hot) payload$hot <- TRUE
-    result <- api_request(paste0("/services/", service_id, "/snapshot"), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/services/", validate_resource_id(service_id), "/snapshot"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -1282,7 +1297,7 @@ snapshot_service <- function(service_id, name = NULL, hot = FALSE,
 #' @export
 snapshot_restore <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/snapshots/", snapshot_id, "/restore"), creds$public_key, creds$secret_key,
+    api_request(paste0("/snapshots/", validate_resource_id(snapshot_id), "/restore"), creds$public_key, creds$secret_key,
                 method = "POST", data = list())
     return(TRUE)
 }
@@ -1296,7 +1311,7 @@ snapshot_restore <- function(snapshot_id, public_key = NULL, secret_key = NULL) 
 #' @export
 snapshot_delete <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/snapshots/", snapshot_id), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/snapshots/", validate_resource_id(snapshot_id)), creds$public_key, creds$secret_key,
                           method = "DELETE")
     return(TRUE)
 }
@@ -1310,7 +1325,7 @@ snapshot_delete <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
 #' @export
 snapshot_lock <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/snapshots/", snapshot_id, "/lock"), creds$public_key, creds$secret_key,
+    api_request(paste0("/snapshots/", validate_resource_id(snapshot_id), "/lock"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -1324,7 +1339,7 @@ snapshot_lock <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
 #' @export
 snapshot_unlock <- function(snapshot_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/snapshots/", snapshot_id, "/unlock"), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/snapshots/", validate_resource_id(snapshot_id), "/unlock"), creds$public_key, creds$secret_key,
                           method = "POST", data = list())
     return(TRUE)
 }
@@ -1347,7 +1362,7 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
     if (!is.null(name)) payload$name <- name
     if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
     if (!is.null(shell)) payload$shell <- shell
-    result <- api_request(paste0("/snapshots/", snapshot_id, "/clone"), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/snapshots/", validate_resource_id(snapshot_id), "/clone"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -1365,7 +1380,7 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
 #' @export
 image_list <- function(filter = NULL, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    endpoint <- if (!is.null(filter) && nzchar(filter)) paste0("/images/", filter) else "/images"
+    endpoint <- if (!is.null(filter) && nzchar(filter)) paste0("/images/", validate_resource_id(filter)) else "/images"
     result <- api_request(endpoint, creds$public_key, creds$secret_key)
     return(result$images %||% list())
 }
@@ -1379,7 +1394,7 @@ image_list <- function(filter = NULL, public_key = NULL, secret_key = NULL) {
 #' @export
 image_get <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/images/", image_id), creds$public_key, creds$secret_key))
+    return(api_request(paste0("/images/", validate_resource_id(image_id)), creds$public_key, creds$secret_key))
 }
 
 #' Publish Image
@@ -1412,7 +1427,7 @@ image_publish <- function(source_type, source_id, name = NULL, description = NUL
 #' @export
 image_delete <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/images/", image_id), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/images/", validate_resource_id(image_id)), creds$public_key, creds$secret_key,
                           method = "DELETE")
     return(TRUE)
 }
@@ -1426,7 +1441,7 @@ image_delete <- function(image_id, public_key = NULL, secret_key = NULL) {
 #' @export
 image_lock <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/lock"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", validate_resource_id(image_id), "/lock"), creds$public_key, creds$secret_key,
                 method = "POST")
     return(TRUE)
 }
@@ -1440,7 +1455,7 @@ image_lock <- function(image_id, public_key = NULL, secret_key = NULL) {
 #' @export
 image_unlock <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request_with_sudo(paste0("/images/", image_id, "/unlock"), creds$public_key, creds$secret_key,
+    api_request_with_sudo(paste0("/images/", validate_resource_id(image_id), "/unlock"), creds$public_key, creds$secret_key,
                           method = "POST", data = list())
     return(TRUE)
 }
@@ -1455,7 +1470,7 @@ image_unlock <- function(image_id, public_key = NULL, secret_key = NULL) {
 #' @export
 image_set_visibility <- function(image_id, visibility, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/visibility"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", validate_resource_id(image_id), "/visibility"), creds$public_key, creds$secret_key,
                 method = "POST", data = list(visibility = visibility))
     return(TRUE)
 }
@@ -1470,7 +1485,7 @@ image_set_visibility <- function(image_id, visibility, public_key = NULL, secret
 #' @export
 image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/grant"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", validate_resource_id(image_id), "/grant"), creds$public_key, creds$secret_key,
                 method = "POST", data = list(api_key = trusted_api_key))
     return(TRUE)
 }
@@ -1485,7 +1500,7 @@ image_grant_access <- function(image_id, trusted_api_key, public_key = NULL, sec
 #' @export
 image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/revoke"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", validate_resource_id(image_id), "/revoke"), creds$public_key, creds$secret_key,
                 method = "POST", data = list(api_key = trusted_api_key))
     return(TRUE)
 }
@@ -1499,7 +1514,7 @@ image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, se
 #' @export
 image_list_trusted <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    result <- api_request(paste0("/images/", image_id, "/trusted"), creds$public_key, creds$secret_key)
+    result <- api_request(paste0("/images/", validate_resource_id(image_id), "/trusted"), creds$public_key, creds$secret_key)
     return(result$trusted_keys %||% list())
 }
 
@@ -1513,7 +1528,7 @@ image_list_trusted <- function(image_id, public_key = NULL, secret_key = NULL) {
 #' @export
 image_transfer <- function(image_id, to_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", image_id, "/transfer"), creds$public_key, creds$secret_key,
+    api_request(paste0("/images/", validate_resource_id(image_id), "/transfer"), creds$public_key, creds$secret_key,
                 method = "POST", data = list(to_api_key = to_api_key))
     return(TRUE)
 }
@@ -1537,7 +1552,7 @@ image_spawn <- function(image_id, name = NULL, ports = NULL, bootstrap = NULL, n
     if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
     if (!is.null(network)) payload$network <- network
-    result <- api_request(paste0("/images/", image_id, "/spawn"), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/images/", validate_resource_id(image_id), "/spawn"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -1557,7 +1572,7 @@ image_clone <- function(image_id, name = NULL, description = NULL,
     payload <- list()
     if (!is.null(name)) payload$name <- name
     if (!is.null(description)) payload$description <- description
-    result <- api_request(paste0("/images/", image_id, "/clone"), creds$public_key, creds$secret_key,
+    result <- api_request(paste0("/images/", validate_resource_id(image_id), "/clone"), creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result$id %||% "")
 }
@@ -2102,7 +2117,7 @@ cmd_service_env <- function(args) {
             cat(sprintf("%sError: service env status requires service ID%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        result <- api_request(paste0("/services/", target, "/env"), public_key, secret_key)
+        result <- api_request(paste0("/services/", validate_resource_id(target), "/env"), public_key, secret_key)
         if (!is.null(result$has_vault) && result$has_vault) {
             cat(sprintf("%sVault: configured%s\n", GREEN, RESET))
             if (!is.null(result$env_count)) {
@@ -2131,7 +2146,7 @@ cmd_service_env <- function(args) {
             cat(sprintf("%sError: Env content exceeds maximum size of 64KB%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        if (api_request_text(paste0("/services/", target, "/env"), public_key, secret_key, env_content)) {
+        if (api_request_text(paste0("/services/", validate_resource_id(target), "/env"), public_key, secret_key, env_content)) {
             cat(sprintf("%sVault updated for service %s%s\n", GREEN, target, RESET))
         } else {
             cat(sprintf("%sError: Failed to update vault%s\n", RED, RESET), file = stderr())
@@ -2145,7 +2160,7 @@ cmd_service_env <- function(args) {
             cat(sprintf("%sError: service env export requires service ID%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        result <- api_request(paste0("/services/", target, "/env/export"), public_key, secret_key, method = "POST", data = list())
+        result <- api_request(paste0("/services/", validate_resource_id(target), "/env/export"), public_key, secret_key, method = "POST", data = list())
         if (!is.null(result$content)) {
             cat(result$content)
         }
@@ -2157,7 +2172,7 @@ cmd_service_env <- function(args) {
             cat(sprintf("%sError: service env delete requires service ID%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        result <- api_request(paste0("/services/", target, "/env"), public_key, secret_key, method = "DELETE")
+        result <- api_request(paste0("/services/", validate_resource_id(target), "/env"), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sVault deleted for service %s%s\n", GREEN, target, RESET))
         return()
     }
@@ -2300,7 +2315,7 @@ cmd_session <- function(args) {
     }
 
     if (!is.null(args$kill)) {
-        result <- api_request(paste0("/sessions/", args$kill), public_key, secret_key, method = "DELETE")
+        result <- api_request(paste0("/sessions/", validate_resource_id(args$kill)), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sSession terminated: %s%s\n", GREEN, args$kill, RESET))
         return()
     }
@@ -2315,7 +2330,7 @@ cmd_session <- function(args) {
         }
 
         cat(sprintf("%sCreating snapshot of session %s...%s\n", YELLOW, args$snapshot_id, RESET), file = stderr())
-        result <- api_request(paste0("/sessions/", args$snapshot_id, "/snapshot"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/sessions/", validate_resource_id(args$snapshot_id), "/snapshot"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sSnapshot created successfully%s\n", GREEN, RESET))
         cat(sprintf("Snapshot ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()
@@ -2324,7 +2339,7 @@ cmd_session <- function(args) {
     if (!is.null(args$restore_id)) {
         # --restore takes snapshot ID directly, calls /snapshots/:id/restore
         cat(sprintf("%sRestoring from snapshot %s...%s\n", YELLOW, args$restore_id, RESET), file = stderr())
-        result <- api_request(paste0("/snapshots/", args$restore_id, "/restore"), public_key, secret_key, method = "POST", data = list())
+        result <- api_request(paste0("/snapshots/", validate_resource_id(args$restore_id), "/restore"), public_key, secret_key, method = "POST", data = list())
         cat(sprintf("%sSession restored from snapshot%s\n", GREEN, RESET))
         return()
     }
@@ -2809,7 +2824,7 @@ cmd_snapshot <- function(args) {
     }
 
     if (!is.null(args$info)) {
-        result <- api_request(paste0("/snapshots/", args$info), public_key, secret_key)
+        result <- api_request(paste0("/snapshots/", validate_resource_id(args$info)), public_key, secret_key)
         cat(sprintf("%sSnapshot Details%s\n\n", BLUE, RESET))
         cat(sprintf("Snapshot ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         cat(sprintf("Name: %s\n", if (!is.null(result$name)) result$name else "-"))
@@ -2821,7 +2836,7 @@ cmd_snapshot <- function(args) {
     }
 
     if (!is.null(args$delete)) {
-        result <- api_request_with_sudo(paste0("/snapshots/", args$delete), public_key, secret_key, method = "DELETE")
+        result <- api_request_with_sudo(paste0("/snapshots/", validate_resource_id(args$delete)), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sSnapshot deleted successfully%s\n", GREEN, RESET))
         return()
     }
@@ -2848,7 +2863,7 @@ cmd_snapshot <- function(args) {
             payload$ports <- ports_vec
         }
 
-        result <- api_request(paste0("/snapshots/", args$clone, "/clone"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/snapshots/", validate_resource_id(args$clone), "/clone"), public_key, secret_key, method = "POST", data = payload)
 
         if (args$type == "session") {
             cat(sprintf("%sSession created from snapshot%s\n", GREEN, RESET))
@@ -2888,7 +2903,7 @@ cmd_image <- function(args) {
     }
 
     if (!is.null(args$image_info)) {
-        result <- api_request(paste0("/images/", args$image_info), public_key, secret_key)
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_info)), public_key, secret_key)
         cat(sprintf("%sImage Details%s\n\n", BLUE, RESET))
         cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         cat(sprintf("Name: %s\n", if (!is.null(result$name)) result$name else "-"))
@@ -2898,19 +2913,19 @@ cmd_image <- function(args) {
     }
 
     if (!is.null(args$image_delete)) {
-        result <- api_request_with_sudo(paste0("/images/", args$image_delete), public_key, secret_key, method = "DELETE")
+        result <- api_request_with_sudo(paste0("/images/", validate_resource_id(args$image_delete)), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sImage deleted successfully%s\n", GREEN, RESET))
         return()
     }
 
     if (!is.null(args$image_lock)) {
-        result <- api_request(paste0("/images/", args$image_lock, "/lock"), public_key, secret_key, method = "POST", data = list())
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_lock), "/lock"), public_key, secret_key, method = "POST", data = list())
         cat(sprintf("%sImage locked successfully%s\n", GREEN, RESET))
         return()
     }
 
     if (!is.null(args$image_unlock)) {
-        result <- api_request_with_sudo(paste0("/images/", args$image_unlock, "/unlock"), public_key, secret_key, method = "POST", data = list())
+        result <- api_request_with_sudo(paste0("/images/", validate_resource_id(args$image_unlock), "/unlock"), public_key, secret_key, method = "POST", data = list())
         cat(sprintf("%sImage unlocked successfully%s\n", GREEN, RESET))
         return()
     }
@@ -2936,7 +2951,7 @@ cmd_image <- function(args) {
             quit(status = 1)
         }
         payload <- list(visibility = args$visibility_mode)
-        result <- api_request(paste0("/images/", args$image_visibility, "/visibility"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_visibility), "/visibility"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage visibility set to %s%s\n", GREEN, args$visibility_mode, RESET))
         return()
     }
@@ -2950,7 +2965,7 @@ cmd_image <- function(args) {
             ports_vec <- as.integer(strsplit(args$ports, ",")[[1]])
             payload$ports <- ports_vec
         }
-        result <- api_request(paste0("/images/", args$image_spawn, "/spawn"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_spawn), "/spawn"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sService spawned from image%s\n", GREEN, RESET))
         cat(sprintf("Service ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()
@@ -2961,7 +2976,7 @@ cmd_image <- function(args) {
         if (!is.null(args$name)) {
             payload$name <- args$name
         }
-        result <- api_request(paste0("/images/", args$image_clone, "/clone"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_clone), "/clone"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage cloned successfully%s\n", GREEN, RESET))
         cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()
@@ -3003,31 +3018,31 @@ cmd_service <- function(args) {
     }
 
     if (!is.null(args$info)) {
-        result <- api_request(paste0("/services/", args$info), public_key, secret_key)
+        result <- api_request(paste0("/services/", validate_resource_id(args$info)), public_key, secret_key)
         cat(toJSON(result, pretty = TRUE, auto_unbox = TRUE), "\n")
         return()
     }
 
     if (!is.null(args$logs)) {
-        result <- api_request(paste0("/services/", args$logs, "/logs"), public_key, secret_key)
+        result <- api_request(paste0("/services/", validate_resource_id(args$logs), "/logs"), public_key, secret_key)
         cat(if (!is.null(result$logs)) result$logs else "", "\n")
         return()
     }
 
     if (!is.null(args$sleep)) {
-        result <- api_request(paste0("/services/", args$sleep, "/freeze"), public_key, secret_key, method = "POST")
+        result <- api_request(paste0("/services/", validate_resource_id(args$sleep), "/freeze"), public_key, secret_key, method = "POST")
         cat(sprintf("%sService frozen: %s%s\n", GREEN, args$sleep, RESET))
         return()
     }
 
     if (!is.null(args$wake)) {
-        result <- api_request(paste0("/services/", args$wake, "/unfreeze"), public_key, secret_key, method = "POST")
+        result <- api_request(paste0("/services/", validate_resource_id(args$wake), "/unfreeze"), public_key, secret_key, method = "POST")
         cat(sprintf("%sService unfreezing: %s%s\n", GREEN, args$wake, RESET))
         return()
     }
 
     if (!is.null(args$destroy)) {
-        result <- api_request_with_sudo(paste0("/services/", args$destroy), public_key, secret_key, method = "DELETE")
+        result <- api_request_with_sudo(paste0("/services/", validate_resource_id(args$destroy)), public_key, secret_key, method = "DELETE")
         cat(sprintf("%sService destroyed: %s%s\n", GREEN, args$destroy, RESET))
         return()
     }
@@ -3038,7 +3053,7 @@ cmd_service <- function(args) {
             quit(status = 1)
         }
         payload <- list(vcpu = args$vcpu)
-        result <- api_request(paste0("/services/", args$resize), public_key, secret_key, method = "PATCH", data = payload)
+        result <- api_request(paste0("/services/", validate_resource_id(args$resize)), public_key, secret_key, method = "PATCH", data = payload)
         ram <- args$vcpu * 2
         cat(sprintf("%sService resized to %d vCPU, %d GB RAM%s\n", GREEN, args$vcpu, ram, RESET))
         return()
@@ -3051,7 +3066,7 @@ cmd_service <- function(args) {
         }
         enabled <- args$set_unfreeze_on_demand_val %in% c("true", "1")
         payload <- list(unfreeze_on_demand = enabled)
-        result <- api_request(paste0("/services/", args$set_unfreeze_on_demand), public_key, secret_key, method = "PATCH", data = payload)
+        result <- api_request(paste0("/services/", validate_resource_id(args$set_unfreeze_on_demand)), public_key, secret_key, method = "PATCH", data = payload)
         status_msg <- if (enabled) "enabled" else "disabled"
         cat(sprintf("%sUnfreeze-on-demand %s for service: %s%s\n", GREEN, status_msg, args$set_unfreeze_on_demand, RESET))
         return()
@@ -3067,7 +3082,7 @@ cmd_service <- function(args) {
         }
 
         cat(sprintf("%sCreating snapshot of service %s...%s\n", YELLOW, args$snapshot_svc, RESET), file = stderr())
-        result <- api_request(paste0("/services/", args$snapshot_svc, "/snapshot"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/services/", validate_resource_id(args$snapshot_svc), "/snapshot"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sSnapshot created successfully%s\n", GREEN, RESET))
         cat(sprintf("Snapshot ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()
@@ -3076,7 +3091,7 @@ cmd_service <- function(args) {
     if (!is.null(args$restore_svc)) {
         # --restore takes snapshot ID directly, calls /snapshots/:id/restore
         cat(sprintf("%sRestoring from snapshot %s...%s\n", YELLOW, args$restore_svc, RESET), file = stderr())
-        result <- api_request(paste0("/snapshots/", args$restore_svc, "/restore"), public_key, secret_key, method = "POST", data = list())
+        result <- api_request(paste0("/snapshots/", validate_resource_id(args$restore_svc), "/restore"), public_key, secret_key, method = "POST", data = list())
         cat(sprintf("%sService restored from snapshot%s\n", GREEN, RESET))
         return()
     }
@@ -3084,7 +3099,7 @@ cmd_service <- function(args) {
     if (!is.null(args$dump_bootstrap)) {
         cat(sprintf("Fetching bootstrap script from %s...\n", args$dump_bootstrap), file = stderr())
         payload <- list(command = "cat /tmp/bootstrap.sh")
-        result <- api_request(paste0("/services/", args$dump_bootstrap, "/execute"), public_key, secret_key, method = "POST", data = payload)
+        result <- api_request(paste0("/services/", validate_resource_id(args$dump_bootstrap), "/execute"), public_key, secret_key, method = "POST", data = payload)
 
         if (!is.null(result$stdout) && result$stdout != "") {
             bootstrap <- result$stdout
@@ -3182,7 +3197,7 @@ cmd_service <- function(args) {
             service_id <- result$id
             if (!is.null(service_id)) {
                 env_content <- build_env_content(args$svc_envs, args$svc_env_file)
-                if (api_request_text(paste0("/services/", service_id, "/env"), public_key, secret_key, env_content)) {
+                if (api_request_text(paste0("/services/", validate_resource_id(service_id), "/env"), public_key, secret_key, env_content)) {
                     cat(sprintf("%sVault configured for service %s%s\n", GREEN, service_id, RESET))
                 } else {
                     cat(sprintf("%sWarning: Failed to set vault%s\n", YELLOW, RESET), file = stderr())

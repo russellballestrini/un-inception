@@ -100,6 +100,23 @@ function normalize_os(value::AbstractString)::String
     throw(ArgumentError("invalid os '$value' (expected linux or freebsd)"))
 end
 
+"""
+    validate_resource_id(id) -> String
+
+Resource ID (job, session, service, snapshot, image) safe to place in a URL
+path segment: non-empty, at most 256 chars, only [A-Za-z0-9._-], and no "..".
+Returns our ID unchanged; throws ArgumentError otherwise.
+"""
+function validate_resource_id(id)::String
+    id isa AbstractString || throw(ArgumentError("invalid resource id: expected a string"))
+    sid = String(id)
+    if isempty(sid) || length(sid) > 256 || occursin("..", sid) ||
+       !occursin(r"^[A-Za-z0-9._-]+$", sid)
+        throw(ArgumentError("invalid resource id '$(escape_string(sid))' (expected 1-256 chars of [A-Za-z0-9._-], no '..')"))
+    end
+    return sid
+end
+
 # Add "os" to a request payload when a target OS is given
 function with_os!(payload::Dict, os)
     if os !== nothing
@@ -536,7 +553,7 @@ function build_env_content(envs::Vector{String}, env_file::Union{String,Nothing}
 end
 
 function service_env_status(service_id::String, public_key::String, secret_key::String)
-    return api_request("/services/$service_id/env", public_key, secret_key)
+    return api_request("/services/$(validate_resource_id(service_id))/env", public_key, secret_key)
 end
 
 function service_env_set(service_id::String, env_content::String, public_key::String, secret_key::String)::Bool
@@ -544,16 +561,16 @@ function service_env_set(service_id::String, env_content::String, public_key::St
         println(stderr, "$(RED)Error: Env content exceeds maximum size of 64KB$(RESET)")
         return false
     end
-    return api_request_text("/services/$service_id/env", public_key, secret_key, env_content)
+    return api_request_text("/services/$(validate_resource_id(service_id))/env", public_key, secret_key, env_content)
 end
 
 function service_env_export(service_id::String, public_key::String, secret_key::String)
-    return api_request("/services/$service_id/env/export", public_key, secret_key, method="POST", data=Dict())
+    return api_request("/services/$(validate_resource_id(service_id))/env/export", public_key, secret_key, method="POST", data=Dict())
 end
 
 function service_env_delete(service_id::String, public_key::String, secret_key::String)::Bool
     try
-        api_request("/services/$service_id/env", public_key, secret_key, method="DELETE")
+        api_request("/services/$(validate_resource_id(service_id))/env", public_key, secret_key, method="DELETE")
         return true
     catch e
         e isa UnsandboxAPIError && rethrow()
@@ -761,7 +778,7 @@ function cmd_session(args)
     end
 
     if args["kill"] !== nothing
-        api_request("/sessions/$(args["kill"])", public_key, secret_key, method="DELETE")
+        api_request("/sessions/$(validate_resource_id(args["kill"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Session terminated: $(args["kill"])$(RESET)")
         return
     end
@@ -828,31 +845,31 @@ function cmd_service(args)
     end
 
     if args["info"] !== nothing
-        result = api_request("/services/$(args["info"])", public_key, secret_key)
+        result = api_request("/services/$(validate_resource_id(args["info"]))", public_key, secret_key)
         println(JSON.json(result, 2))
         return
     end
 
     if args["logs"] !== nothing
-        result = api_request("/services/$(args["logs"])/logs", public_key, secret_key)
+        result = api_request("/services/$(validate_resource_id(args["logs"]))/logs", public_key, secret_key)
         println(get(result, "logs", ""))
         return
     end
 
     if args["sleep"] !== nothing
-        api_request("/services/$(args["sleep"])/freeze", public_key, secret_key, method="POST")
+        api_request("/services/$(validate_resource_id(args["sleep"]))/freeze", public_key, secret_key, method="POST")
         println("$(GREEN)Service frozen: $(args["sleep"])$(RESET)")
         return
     end
 
     if args["wake"] !== nothing
-        api_request("/services/$(args["wake"])/unfreeze", public_key, secret_key, method="POST")
+        api_request("/services/$(validate_resource_id(args["wake"]))/unfreeze", public_key, secret_key, method="POST")
         println("$(GREEN)Service unfreezing: $(args["wake"])$(RESET)")
         return
     end
 
     if args["destroy"] !== nothing
-        api_request_with_sudo("/services/$(args["destroy"])", public_key, secret_key, method="DELETE")
+        api_request_with_sudo("/services/$(validate_resource_id(args["destroy"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Service destroyed: $(args["destroy"])$(RESET)")
         return
     end
@@ -863,7 +880,7 @@ function cmd_service(args)
             println(stderr, "$(RED)Error: --resize requires --vcpu N (1-8)$(RESET)")
             exit(1)
         end
-        api_request_patch("/services/$(args["resize"])", public_key, secret_key, data=Dict("vcpu" => vcpu))
+        api_request_patch("/services/$(validate_resource_id(args["resize"]))", public_key, secret_key, data=Dict("vcpu" => vcpu))
         ram = vcpu * 2
         println("$(GREEN)Service resized to $(vcpu) vCPU, $(ram) GB RAM$(RESET)")
         return
@@ -875,7 +892,7 @@ function cmd_service(args)
             println(stderr, "$(RED)Error: --unfreeze-on-demand requires true or false$(RESET)")
             exit(1)
         end
-        api_request_patch("/services/$(args["unfreeze-on-demand"])", public_key, secret_key, data=Dict("unfreeze_on_demand" => enabled))
+        api_request_patch("/services/$(validate_resource_id(args["unfreeze-on-demand"]))", public_key, secret_key, data=Dict("unfreeze_on_demand" => enabled))
         println("$(GREEN)Service unfreeze_on_demand set to $(enabled): $(args["unfreeze-on-demand"])$(RESET)")
         return
     end
@@ -883,7 +900,7 @@ function cmd_service(args)
     if args["dump-bootstrap"] !== nothing
         println(stderr, "Fetching bootstrap script from $(args["dump-bootstrap"])...")
         payload = Dict("command" => "cat /tmp/bootstrap.sh")
-        result = api_request("/services/$(args["dump-bootstrap"])/execute", public_key, secret_key, method="POST", data=payload)
+        result = api_request("/services/$(validate_resource_id(args["dump-bootstrap"]))/execute", public_key, secret_key, method="POST", data=payload)
 
         if haskey(result, "stdout") && !isempty(result["stdout"])
             bootstrap = result["stdout"]
@@ -1764,25 +1781,25 @@ function cmd_image(args)
     end
 
     if args["info"] !== nothing
-        result = api_request("/images/$(args["info"])", public_key, secret_key)
+        result = api_request("/images/$(validate_resource_id(args["info"]))", public_key, secret_key)
         println(JSON.json(result, 2))
         return
     end
 
     if args["delete"] !== nothing
-        api_request_with_sudo("/images/$(args["delete"])", public_key, secret_key, method="DELETE")
+        api_request_with_sudo("/images/$(validate_resource_id(args["delete"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Image deleted: $(args["delete"])$(RESET)")
         return
     end
 
     if args["lock"] !== nothing
-        api_request("/images/$(args["lock"])/lock", public_key, secret_key, method="POST")
+        api_request("/images/$(validate_resource_id(args["lock"]))/lock", public_key, secret_key, method="POST")
         println("$(GREEN)Image locked: $(args["lock"])$(RESET)")
         return
     end
 
     if args["unlock"] !== nothing
-        api_request_with_sudo("/images/$(args["unlock"])/unlock", public_key, secret_key, method="POST", data=Dict())
+        api_request_with_sudo("/images/$(validate_resource_id(args["unlock"]))/unlock", public_key, secret_key, method="POST", data=Dict())
         println("$(GREEN)Image unlocked: $(args["unlock"])$(RESET)")
         return
     end
@@ -1810,7 +1827,7 @@ function cmd_image(args)
             exit(1)
         end
         payload = Dict("visibility" => mode)
-        api_request("/images/$(args["visibility"])/visibility", public_key, secret_key, method="POST", data=payload)
+        api_request("/images/$(validate_resource_id(args["visibility"]))/visibility", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Image visibility set to $(mode): $(args["visibility"])$(RESET)")
         return
     end
@@ -1824,7 +1841,7 @@ function cmd_image(args)
             ports = [parse(Int, strip(p)) for p in split(args["ports"], ',')]
             payload["ports"] = ports
         end
-        result = api_request("/images/$(args["spawn"])/spawn", public_key, secret_key, method="POST", data=payload)
+        result = api_request("/images/$(validate_resource_id(args["spawn"]))/spawn", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Service spawned from image$(RESET)")
         println(JSON.json(result, 2))
         return
@@ -1835,7 +1852,7 @@ function cmd_image(args)
         if args["name"] !== nothing
             payload["name"] = args["name"]
         end
-        result = api_request("/images/$(args["clone"])/clone", public_key, secret_key, method="POST", data=payload)
+        result = api_request("/images/$(validate_resource_id(args["clone"]))/clone", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Image cloned$(RESET)")
         println(JSON.json(result, 2))
         return
@@ -1868,31 +1885,31 @@ function cmd_snapshot(args)
     end
 
     if args["info"] !== nothing
-        result = api_request("/snapshots/$(args["info"])", public_key, secret_key)
+        result = api_request("/snapshots/$(validate_resource_id(args["info"]))", public_key, secret_key)
         println(JSON.json(result, 2))
         return
     end
 
     if args["delete"] !== nothing
-        api_request_with_sudo("/snapshots/$(args["delete"])", public_key, secret_key, method="DELETE")
+        api_request_with_sudo("/snapshots/$(validate_resource_id(args["delete"]))", public_key, secret_key, method="DELETE")
         println("$(GREEN)Snapshot deleted: $(args["delete"])$(RESET)")
         return
     end
 
     if args["lock"] !== nothing
-        api_request("/snapshots/$(args["lock"])/lock", public_key, secret_key, method="POST")
+        api_request("/snapshots/$(validate_resource_id(args["lock"]))/lock", public_key, secret_key, method="POST")
         println("$(GREEN)Snapshot locked: $(args["lock"])$(RESET)")
         return
     end
 
     if args["unlock"] !== nothing
-        api_request_with_sudo("/snapshots/$(args["unlock"])/unlock", public_key, secret_key, method="POST", data=Dict())
+        api_request_with_sudo("/snapshots/$(validate_resource_id(args["unlock"]))/unlock", public_key, secret_key, method="POST", data=Dict())
         println("$(GREEN)Snapshot unlocked: $(args["unlock"])$(RESET)")
         return
     end
 
     if args["restore"] !== nothing
-        api_request("/snapshots/$(args["restore"])/restore", public_key, secret_key, method="POST", data=Dict())
+        api_request("/snapshots/$(validate_resource_id(args["restore"]))/restore", public_key, secret_key, method="POST", data=Dict())
         println("$(GREEN)Snapshot restored: $(args["restore"])$(RESET)")
         return
     end
@@ -1914,7 +1931,7 @@ function cmd_snapshot(args)
             ports = [parse(Int, strip(p)) for p in split(args["ports"], ',')]
             payload["ports"] = ports
         end
-        result = api_request("/snapshots/$(args["clone"])/clone", public_key, secret_key, method="POST", data=payload)
+        result = api_request("/snapshots/$(validate_resource_id(args["clone"]))/clone", public_key, secret_key, method="POST", data=payload)
         println("$(GREEN)Cloned from snapshot$(RESET)")
         println(JSON.json(result, 2))
         return
@@ -2053,7 +2070,7 @@ function get_job(job_id::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/jobs/$job_id", pk, sk)
+    return api_request("/jobs/$(validate_resource_id(job_id))", pk, sk)
 end
 
 """
@@ -2070,7 +2087,7 @@ function cancel_job(job_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/jobs/$job_id", pk, sk, method="DELETE")
+    api_request("/jobs/$(validate_resource_id(job_id))", pk, sk, method="DELETE")
     return true
 end
 
@@ -2145,7 +2162,7 @@ function session_get(session_id::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/sessions/$session_id", pk, sk)
+    return api_request("/sessions/$(validate_resource_id(session_id))", pk, sk)
 end
 
 """
@@ -2187,7 +2204,7 @@ function session_destroy(session_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/sessions/$session_id", pk, sk, method="DELETE")
+    api_request("/sessions/$(validate_resource_id(session_id))", pk, sk, method="DELETE")
     return true
 end
 
@@ -2205,7 +2222,7 @@ function session_freeze(session_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/sessions/$session_id/freeze", pk, sk, method="POST")
+    api_request("/sessions/$(validate_resource_id(session_id))/freeze", pk, sk, method="POST")
     return true
 end
 
@@ -2223,7 +2240,7 @@ function session_unfreeze(session_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/sessions/$session_id/unfreeze", pk, sk, method="POST")
+    api_request("/sessions/$(validate_resource_id(session_id))/unfreeze", pk, sk, method="POST")
     return true
 end
 
@@ -2241,7 +2258,7 @@ function session_boost(session_id::String, vcpu::Int;
         get_api_keys(nothing)
     end
 
-    api_request_patch("/sessions/$session_id", pk, sk, data=Dict("vcpu" => vcpu))
+    api_request("/sessions/$(validate_resource_id(session_id))/boost", pk, sk, method="POST", data=Dict("vcpu" => vcpu))
     return true
 end
 
@@ -2259,7 +2276,7 @@ function session_unboost(session_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_patch("/sessions/$session_id", pk, sk, data=Dict("vcpu" => 1))
+    api_request("/sessions/$(validate_resource_id(session_id))/unboost", pk, sk, method="POST", data=Dict())
     return true
 end
 
@@ -2277,7 +2294,7 @@ function session_execute(session_id::String, command::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/sessions/$session_id/execute", pk, sk, method="POST", data=Dict("command" => command))
+    return api_request("/sessions/$(validate_resource_id(session_id))/execute", pk, sk, method="POST", data=Dict("language" => "bash", "code" => command))
 end
 
 """
@@ -2312,7 +2329,7 @@ function service_get(service_id::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/services/$service_id", pk, sk)
+    return api_request("/services/$(validate_resource_id(service_id))", pk, sk)
 end
 
 """
@@ -2365,7 +2382,7 @@ function service_destroy(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/services/$service_id", pk, sk, method="DELETE")
+    api_request_with_sudo("/services/$(validate_resource_id(service_id))", pk, sk, method="DELETE")
     return true
 end
 
@@ -2383,7 +2400,7 @@ function service_freeze(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/services/$service_id/freeze", pk, sk, method="POST")
+    api_request("/services/$(validate_resource_id(service_id))/freeze", pk, sk, method="POST")
     return true
 end
 
@@ -2401,7 +2418,7 @@ function service_unfreeze(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/services/$service_id/unfreeze", pk, sk, method="POST")
+    api_request("/services/$(validate_resource_id(service_id))/unfreeze", pk, sk, method="POST")
     return true
 end
 
@@ -2419,7 +2436,7 @@ function service_lock(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/services/$service_id/lock", pk, sk, method="POST")
+    api_request("/services/$(validate_resource_id(service_id))/lock", pk, sk, method="POST")
     return true
 end
 
@@ -2437,7 +2454,7 @@ function service_unlock(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/services/$service_id/unlock", pk, sk, method="POST", data=Dict())
+    api_request_with_sudo("/services/$(validate_resource_id(service_id))/unlock", pk, sk, method="POST", data=Dict())
     return true
 end
 
@@ -2455,7 +2472,7 @@ function service_set_unfreeze_on_demand(service_id::String, enabled::Bool;
         get_api_keys(nothing)
     end
 
-    api_request_patch("/services/$service_id", pk, sk, data=Dict("unfreeze_on_demand" => enabled))
+    api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("unfreeze_on_demand" => enabled))
     return true
 end
 
@@ -2475,7 +2492,7 @@ function service_redeploy(service_id::String;
     end
 
     payload = bootstrap !== nothing ? Dict("bootstrap" => bootstrap) : Dict()
-    api_request("/services/$service_id/redeploy", pk, sk, method="POST", data=payload)
+    api_request("/services/$(validate_resource_id(service_id))/redeploy", pk, sk, method="POST", data=payload)
     return true
 end
 
@@ -2494,7 +2511,7 @@ function service_logs(service_id::String;
         get_api_keys(nothing)
     end
 
-    endpoint = all_logs ? "/services/$service_id/logs?all=true" : "/services/$service_id/logs"
+    endpoint = all_logs ? "/services/$(validate_resource_id(service_id))/logs?all=true" : "/services/$(validate_resource_id(service_id))/logs"
     result = api_request(endpoint, pk, sk)
     return get(result, "logs", "")
 end
@@ -2514,7 +2531,7 @@ function service_execute(service_id::String, command::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/services/$service_id/execute", pk, sk, method="POST",
+    return api_request("/services/$(validate_resource_id(service_id))/execute", pk, sk, method="POST",
                        data=Dict("command" => command, "timeout_ms" => timeout_ms))
 end
 
@@ -2532,7 +2549,7 @@ function service_resize(service_id::String, vcpu::Int;
         get_api_keys(nothing)
     end
 
-    api_request_patch("/services/$service_id", pk, sk, data=Dict("vcpu" => vcpu))
+    api_request_patch("/services/$(validate_resource_id(service_id))", pk, sk, data=Dict("vcpu" => vcpu))
     return true
 end
 
@@ -2550,7 +2567,7 @@ function service_env_get(service_id::String;
         get_api_keys(nothing)
     end
 
-    result = api_request("/services/$service_id/env", pk, sk)
+    result = api_request("/services/$(validate_resource_id(service_id))/env", pk, sk)
     return get(result, "env", "")
 end
 
@@ -2569,7 +2586,7 @@ function service_env_set(service_id::String, env_content::String;
     end
 
     # PUT /services/{id}/env takes the .env text as text/plain
-    return api_request_text("/services/$service_id/env", pk, sk, env_content)
+    return api_request_text("/services/$(validate_resource_id(service_id))/env", pk, sk, env_content)
 end
 
 """
@@ -2586,7 +2603,7 @@ function service_env_delete(service_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/services/$service_id/env", pk, sk, method="DELETE")
+    api_request("/services/$(validate_resource_id(service_id))/env", pk, sk, method="DELETE")
     return true
 end
 
@@ -2604,7 +2621,7 @@ function service_env_export(service_id::String;
         get_api_keys(nothing)
     end
 
-    result = api_request("/services/$service_id/env/export", pk, sk)
+    result = api_request("/services/$(validate_resource_id(service_id))/env/export", pk, sk)
     return get(result, "export", "")
 end
 
@@ -2640,7 +2657,7 @@ function snapshot_get(snapshot_id::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/snapshots/$snapshot_id", pk, sk)
+    return api_request("/snapshots/$(validate_resource_id(snapshot_id))", pk, sk)
 end
 
 """
@@ -2667,7 +2684,7 @@ function snapshot_session(session_id::String;
         payload["hot"] = true
     end
 
-    result = api_request("/sessions/$session_id/snapshot", pk, sk, method="POST", data=payload)
+    result = api_request("/sessions/$(validate_resource_id(session_id))/snapshot", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 
@@ -2695,7 +2712,7 @@ function snapshot_service(service_id::String;
         payload["hot"] = true
     end
 
-    result = api_request("/services/$service_id/snapshot", pk, sk, method="POST", data=payload)
+    result = api_request("/services/$(validate_resource_id(service_id))/snapshot", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 
@@ -2713,7 +2730,7 @@ function snapshot_restore(snapshot_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/snapshots/$snapshot_id/restore", pk, sk, method="POST", data=Dict())
+    api_request("/snapshots/$(validate_resource_id(snapshot_id))/restore", pk, sk, method="POST", data=Dict())
     return true
 end
 
@@ -2731,7 +2748,7 @@ function snapshot_delete(snapshot_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/snapshots/$snapshot_id", pk, sk, method="DELETE")
+    api_request_with_sudo("/snapshots/$(validate_resource_id(snapshot_id))", pk, sk, method="DELETE")
     return true
 end
 
@@ -2749,7 +2766,7 @@ function snapshot_lock(snapshot_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/snapshots/$snapshot_id/lock", pk, sk, method="POST")
+    api_request("/snapshots/$(validate_resource_id(snapshot_id))/lock", pk, sk, method="POST")
     return true
 end
 
@@ -2767,7 +2784,7 @@ function snapshot_unlock(snapshot_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/snapshots/$snapshot_id/unlock", pk, sk, method="POST", data=Dict())
+    api_request_with_sudo("/snapshots/$(validate_resource_id(snapshot_id))/unlock", pk, sk, method="POST", data=Dict())
     return true
 end
 
@@ -2799,7 +2816,7 @@ function snapshot_clone(snapshot_id::String, clone_type::String;
         payload["shell"] = shell
     end
 
-    result = api_request("/snapshots/$snapshot_id/clone", pk, sk, method="POST", data=payload)
+    result = api_request("/snapshots/$(validate_resource_id(snapshot_id))/clone", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 
@@ -2837,7 +2854,7 @@ function image_get(image_id::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/images/$image_id", pk, sk)
+    return api_request("/images/$(validate_resource_id(image_id))", pk, sk)
 end
 
 """
@@ -2882,7 +2899,7 @@ function image_delete(image_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/images/$image_id", pk, sk, method="DELETE")
+    api_request_with_sudo("/images/$(validate_resource_id(image_id))", pk, sk, method="DELETE")
     return true
 end
 
@@ -2900,7 +2917,7 @@ function image_lock(image_id::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/lock", pk, sk, method="POST")
+    api_request("/images/$(validate_resource_id(image_id))/lock", pk, sk, method="POST")
     return true
 end
 
@@ -2918,7 +2935,7 @@ function image_unlock(image_id::String;
         get_api_keys(nothing)
     end
 
-    api_request_with_sudo("/images/$image_id/unlock", pk, sk, method="POST", data=Dict())
+    api_request_with_sudo("/images/$(validate_resource_id(image_id))/unlock", pk, sk, method="POST", data=Dict())
     return true
 end
 
@@ -2936,7 +2953,7 @@ function image_set_visibility(image_id::String, visibility::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/visibility", pk, sk, method="POST", data=Dict("visibility" => visibility))
+    api_request("/images/$(validate_resource_id(image_id))/visibility", pk, sk, method="POST", data=Dict("visibility" => visibility))
     return true
 end
 
@@ -2954,7 +2971,7 @@ function image_grant_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/grant", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
+    api_request("/images/$(validate_resource_id(image_id))/grant", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
     return true
 end
 
@@ -2972,7 +2989,7 @@ function image_revoke_access(image_id::String, trusted_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/revoke", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
+    api_request("/images/$(validate_resource_id(image_id))/revoke", pk, sk, method="POST", data=Dict("api_key" => trusted_api_key))
     return true
 end
 
@@ -2990,7 +3007,7 @@ function image_list_trusted(image_id::String;
         get_api_keys(nothing)
     end
 
-    result = api_request("/images/$image_id/trusted", pk, sk)
+    result = api_request("/images/$(validate_resource_id(image_id))/trusted", pk, sk)
     return get(result, "trusted_keys", [])
 end
 
@@ -3008,7 +3025,7 @@ function image_transfer(image_id::String, to_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$image_id/transfer", pk, sk, method="POST", data=Dict("to_api_key" => to_api_key))
+    api_request("/images/$(validate_resource_id(image_id))/transfer", pk, sk, method="POST", data=Dict("to_api_key" => to_api_key))
     return true
 end
 
@@ -3044,7 +3061,7 @@ function image_spawn(image_id::String;
         payload["network_mode"] = network
     end
 
-    result = api_request("/images/$image_id/spawn", pk, sk, method="POST", data=payload)
+    result = api_request("/images/$(validate_resource_id(image_id))/spawn", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 
@@ -3072,7 +3089,7 @@ function image_clone(image_id::String;
         payload["description"] = description
     end
 
-    result = api_request("/images/$image_id/clone", pk, sk, method="POST", data=payload)
+    result = api_request("/images/$(validate_resource_id(image_id))/clone", pk, sk, method="POST", data=payload)
     return get(result, "id", "")
 end
 
@@ -3489,6 +3506,10 @@ if abspath(PROGRAM_FILE) == @__FILE__
     try
         main()
     catch e
+        if e isa ArgumentError
+            println(stderr, "Error: $(e.msg)")
+            exit(1)
+        end
         e isa UnsandboxAPIError || rethrow()
         print_api_error(e)
         exit(1)
