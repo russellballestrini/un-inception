@@ -108,6 +108,25 @@ proc escapeJson(s: string): string =
       result.add("\\u00" & toHex(ord(c), 2).toLowerAscii())
     else: result.add(c)
 
+proc portsCsv(ports: string): string =
+  ## Ports go into JSON unquoted, so every CSV token must be an integer
+  ## 1..65535; anything else exits 1 before a request body is built.
+  var nums: seq[string] = @[]
+  for raw in ports.split(','):
+    let tok = raw.strip()
+    var ok = tok.len >= 1 and tok.len <= 5 and tok.allCharsInSet({'0'..'9'})
+    if ok:
+      let n = parseInt(tok)
+      ok = n >= 1 and n <= 65535
+      if ok: nums.add($n)
+    if not ok:
+      stderr.writeLine(RED & "Error: invalid --ports value (expected comma-separated integers 1-65535)" & RESET)
+      quit(1)
+  if nums.len == 0:
+    stderr.writeLine(RED & "Error: invalid --ports value (expected comma-separated integers 1-65535)" & RESET)
+    quit(1)
+  result = nums.join(",")
+
 proc base64EncodeFile(filename: string): string =
   ## Base64-encode a file in-process (no shell, no base64 subprocess).
   try:
@@ -123,7 +142,7 @@ proc buildInputFilesJson(files: seq[string]): string =
   for f in files:
     let basename = extractFilename(f)
     let content = base64EncodeFile(f)
-    entries.add(fmt"""{{"filename":"{basename}","content":"{content}"}}""")
+    entries.add(fmt"""{{"filename":"{escapeJson(basename)}","content":"{content}"}}""")
   result = fmt""","input_files":[{entries.join(",")}]"""
 
 # SHA-256 / HMAC-SHA256 computed in-process (FIPS 180-4, RFC 2104). Never shell
@@ -747,7 +766,7 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
     quit(1)
 
   let code = readFile(sourceFile)
-  var json = fmt"""{{"language":"{lang}","code":"{escapeJson(code)}""""
+  var json = fmt"""{{"language":"{escapeJson(lang)}","code":"{escapeJson(code)}""""
 
   if envs.len > 0:
     json.add(""","env":{""")
@@ -759,9 +778,9 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
     json.add("}")
 
   if artifacts: json.add(""","return_artifacts":true""")
-  if network != "": json.add(fmt""","network":"{network}"""")
+  if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
-  if targetOs != "": json.add(fmt""","os":"{targetOs}"""")
+  if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   json.add("}")
 
   let authHeaders = buildAuthHeaders("POST", "/execute", json, publicKey, secretKey)
@@ -859,10 +878,10 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
     return
 
   let shellName = if shell != "": shell else: "bash"
-  var json = fmt"""{{"shell":"{shellName}""""
-  if network != "": json.add(fmt""","network":"{network}"""")
+  var json = fmt"""{{"shell":"{escapeJson(shellName)}""""
+  if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
-  if targetOs != "": json.add(fmt""","os":"{targetOs}"""")
+  if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   if tmux: json.add(""","persistence":"tmux"""")
   if screen: json.add(""","persistence":"screen"""")
   json.add(buildInputFilesJson(inputFiles))
@@ -1084,8 +1103,8 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     return
 
   if name != "":
-    var json = fmt"""{{"name":"{name}""""
-    if ports != "": json.add(fmt""","ports":[{ports}]""")
+    var json = fmt"""{{"name":"{escapeJson(name)}""""
+    if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
     if bootstrap != "":
       json.add(fmt""","bootstrap":"{escapeJson(bootstrap)}"""")
     if bootstrapFile != "":
@@ -1095,10 +1114,10 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
       else:
         stderr.writeLine(RED & "Error: Bootstrap file not found: " & bootstrapFile & RESET)
         quit(1)
-    if serviceType != "": json.add(fmt""","service_type":"{serviceType}"""")
-    if network != "": json.add(fmt""","network":"{network}"""")
+    if serviceType != "": json.add(fmt""","service_type":"{escapeJson(serviceType)}"""")
+    if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
     if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
-    if targetOs != "": json.add(fmt""","os":"{targetOs}"""")
+    if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
     if unfreezeOnDemand: json.add(""","unfreeze_on_demand":true""")
     json.add(buildInputFilesJson(inputFiles))
     json.add("}")
@@ -1313,7 +1332,7 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     var json = "{"
     var hasContent = false
     if name != "":
-      json.add(fmt""""name":"{name}"""")
+      json.add(fmt""""name":"{escapeJson(name)}"""")
       hasContent = true
     if hot:
       if hasContent: json.add(",")
@@ -1331,7 +1350,7 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     var json = "{"
     var hasContent = false
     if name != "":
-      json.add(fmt""""name":"{name}"""")
+      json.add(fmt""""name":"{escapeJson(name)}"""")
       hasContent = true
     if hot:
       if hasContent: json.add(",")
@@ -1384,9 +1403,9 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
 
   if cloneId != "":
     let cloneTypeName = if cloneType != "": cloneType else: "session"
-    var json = fmt"""{{"clone_type":"{cloneTypeName}""""
-    if name != "": json.add(fmt""","name":"{name}"""")
-    if ports != "": json.add(fmt""","ports":[{ports}]""")
+    var json = fmt"""{{"clone_type":"{escapeJson(cloneTypeName)}""""
+    if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
+    if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
     json.add("}")
     let path = fmt"/snapshots/{cloneId}/clone"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
@@ -1735,8 +1754,8 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     if sourceType == "":
       stderr.writeLine(RED & "Error: --publish requires --source-type (service or snapshot)" & RESET)
       quit(1)
-    var json = fmt"""{{"source_type":"{sourceType}","source_id":"{publishId}"""""
-    if name != "": json.add(fmt""","name":"{name}"""")
+    var json = fmt"""{{"source_type":"{escapeJson(sourceType)}","source_id":"{escapeJson(publishId)}"""""
+    if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
     json.add("}")
     let authHeaders = buildAuthHeaders("POST", "/images", json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/images")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
@@ -1746,7 +1765,7 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     return
 
   if visibilityId != "" and visibilityMode != "":
-    let json = fmt"""{{"visibility":"{visibilityMode}"}}"""
+    let json = fmt"""{{"visibility":"{escapeJson(visibilityMode)}"}}"""
     let path = fmt"/images/{visibilityId}/visibility"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & visibilityId & "/visibility")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
@@ -1758,11 +1777,11 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     var json = "{"
     var hasContent = false
     if name != "":
-      json.add(fmt""""name":"{name}"""")
+      json.add(fmt""""name":"{escapeJson(name)}"""")
       hasContent = true
     if ports != "":
       if hasContent: json.add(",")
-      json.add(fmt""""ports":[{ports}]""")
+      json.add(fmt""""ports":[{portsCsv(ports)}]""")
     json.add("}")
     let path = fmt"/images/{spawnId}/spawn"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
@@ -1775,7 +1794,7 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
   if cloneId != "":
     var json = "{"
     if name != "":
-      json.add(fmt""""name":"{name}"""")
+      json.add(fmt""""name":"{escapeJson(name)}"""")
     json.add("}")
     let path = fmt"/images/{cloneId}/clone"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
@@ -1820,7 +1839,7 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     if toKey == "":
       stderr.writeLine(RED & "Error: --transfer requires --to-key" & RESET)
       quit(1)
-    let json = fmt"""{{"to_api_key":"{toKey}"}}"""
+    let json = fmt"""{{"to_api_key":"{escapeJson(toKey)}"}}"""
     let path = fmt"/images/{transferId}/transfer"
     let status = execCurlPostWithSudo(path, json, publicKey, secretKey)
     if status >= 200 and status < 300:

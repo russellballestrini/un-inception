@@ -107,6 +107,23 @@
         ((< (char-code c) #x20) (format out "\\u~4,'0x" (char-code c)))
         (t (write-char c out))))))
 
+(defun ports-csv (ports)
+  "Ports go into JSON unquoted, so every CSV token must be an integer 1..65535.
+   Anything else exits 1 with a message before any request is built."
+  (let* ((tokens (mapcar (lambda (tok) (string-trim '(#\Space #\Tab) tok))
+                         (uiop:split-string ports :separator '(#\,))))
+         (nums (mapcar (lambda (tok)
+                         (and (<= 1 (length tok) 5)
+                              (every #'digit-char-p tok)
+                              (let ((n (parse-integer tok)))
+                                (and (<= 1 n 65535) n))))
+                       tokens)))
+    (if (and tokens (every #'identity nums))
+        (format nil "~{~d~^,~}" nums)
+        (progn
+          (format *error-output* "~aError: invalid --ports value (expected comma-separated integers 1-65535)~a~%" *red* *reset*)
+          (uiop:quit 1)))))
+
 (defun read-file (filename)
   (with-open-file (stream filename)
     (let ((contents (make-string (file-length stream))))
@@ -396,6 +413,9 @@
 (defun handle-sudo-challenge (response-data public-key secret-key method endpoint body)
   "Handle 428 sudo OTP challenge - prompts user for OTP and retries"
   (let ((challenge-id (parse-json-field response-data "challenge_id")))
+    (unless (stdin-tty-p)
+      (format *error-output* "~aError: confirmation required but stdin is not a terminal; re-run interactively~a~%" *red* *reset*)
+      (uiop:quit 1))
     (format *error-output* "~aConfirmation required. Check your email for a one-time code.~a~%" *yellow* *reset*)
     (format *error-output* "Enter OTP: ")
     (force-output *error-output*)
@@ -716,7 +736,7 @@
       (t
         (let* ((sh (or shell "bash"))
                (input-files-json (build-input-files-json input-files))
-               (json (format nil "{\"shell\":\"~a\"~a~a}" sh (os-json) input-files-json))
+               (json (format nil "{\"shell\":\"~a\"~a~a}" (escape-json sh) (os-json) input-files-json))
                (response (curl-post api-key "/sessions" json)))
           (format t "~aSession created (WebSocket required)~a~%" *yellow* *reset*)
           (format t "~a~%" response))))))
@@ -800,7 +820,7 @@
        (service-env-delete api-key id))
       ;; Create service
       ((and (string= action "create") name)
-       (let* ((ports-json (if ports (format nil ",\"ports\":[~a]" ports) ""))
+       (let* ((ports-json (if ports (format nil ",\"ports\":[~a]" (ports-csv ports)) ""))
               (bootstrap-json (if bootstrap (format nil ",\"bootstrap\":\"~a\"" (escape-json bootstrap)) ""))
               (bootstrap-content-json (if bootstrap-file
                                           (format nil ",\"bootstrap_content\":\"~a\"" (escape-json (read-file bootstrap-file)))
@@ -1201,7 +1221,7 @@
 
 (defun image-transfer (id to-key)
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"to_api_key\":\"~a\"}" to-key)))
+         (json (format nil "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
     (curl-post api-key (format nil "/images/~a/transfer" id) json)
     (format t "~aImage transferred to: ~a~a~%" *green* to-key *reset*)))
 
@@ -1218,7 +1238,7 @@
   (let* ((api-key (get-api-key))
          (name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
          (hot-json (if hot ",\"hot\":true" ""))
-         (json (format nil "{\"session_id\":\"~a\"~a~a}" session-id name-json hot-json)))
+         (json (format nil "{\"session_id\":\"~a\"~a~a}" (escape-json session-id) name-json hot-json)))
     (format t "~aSnapshot created~a~%" *green* *reset*)
     (format t "~a~%" (curl-post api-key "/snapshots" json))))
 
@@ -1226,7 +1246,7 @@
   (let* ((api-key (get-api-key))
          (name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
          (hot-json (if hot ",\"hot\":true" ""))
-         (json (format nil "{\"service_id\":\"~a\"~a~a}" service-id name-json hot-json)))
+         (json (format nil "{\"service_id\":\"~a\"~a~a}" (escape-json service-id) name-json hot-json)))
     (format t "~aSnapshot created~a~%" *green* *reset*)
     (format t "~a~%" (curl-post api-key "/snapshots" json))))
 
@@ -1260,10 +1280,10 @@
 
 (defun snapshot-clone (id clone-type name ports shell)
   (let* ((api-key (get-api-key))
-         (type-json (format nil "\"clone_type\":\"~a\"" clone-type))
+         (type-json (format nil "\"clone_type\":\"~a\"" (escape-json clone-type)))
          (name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
-         (ports-json (if ports (format nil ",\"ports\":[~a]" ports) ""))
-         (shell-json (if shell (format nil ",\"shell\":\"~a\"" shell) ""))
+         (ports-json (if ports (format nil ",\"ports\":[~a]" (ports-csv ports)) ""))
+         (shell-json (if shell (format nil ",\"shell\":\"~a\"" (escape-json shell)) ""))
          (json (format nil "{~a~a~a~a}" type-json name-json ports-json shell-json)))
     (format t "~aSnapshot cloned~a~%" *green* *reset*)
     (format t "~a~%" (curl-post api-key (format nil "/snapshots/~a/clone" id) json))))
@@ -1644,7 +1664,7 @@
              (format *error-output* "~aError: --source-type required (service or snapshot)~a~%" *red* *reset*)
              (uiop:quit 1))
            (let* ((name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
-                  (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" source-type id name-json))
+                  (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" (escape-json source-type) (escape-json id) name-json))
                   (response (curl-post api-key "/images" json)))
              (format t "~aImage published~a~%" *green* *reset*)
              (format t "~a~%" response))))
@@ -1653,12 +1673,12 @@
            (progn
              (format *error-output* "~aError: --visibility requires MODE (private, unlisted, or public)~a~%" *red* *reset*)
              (uiop:quit 1))
-           (let ((json (format nil "{\"visibility\":\"~a\"}" visibility-mode)))
+           (let ((json (format nil "{\"visibility\":\"~a\"}" (escape-json visibility-mode))))
              (curl-post api-key (format nil "/images/~a/visibility" id) json)
              (format t "~aImage visibility set to ~a: ~a~a~%" *green* visibility-mode id *reset*))))
       ((string= action "spawn")
        (let* ((name-json (if name (format nil "\"name\":\"~a\"" (escape-json name)) ""))
-              (ports-json (if ports (format nil "\"ports\":[~a]" ports) ""))
+              (ports-json (if ports (format nil "\"ports\":[~a]" (ports-csv ports)) ""))
               (content (cond
                         ((and name ports) (format nil "~a,~a" name-json ports-json))
                         (name name-json)
