@@ -348,7 +348,7 @@ hmac_prelude(Prelude) :-
     '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
     '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }',
     'un_exec_resolve() { local r=$1 j st ts sig d=1 n=0',
-    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and ((has("stdout") | not) or .status == "pending" or .status == "running") then .job_id else empty end\' 2>/dev/null)',
+    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and (((has("stdout") or ((.result | type) == "object" and (.result | has("stdout")))) | not) or .status == "pending" or .status == "running") then .job_id else empty end\' 2>/dev/null)',
     '  if [ -z "$j" ]; then printf %s "$r"; return 0; fi',
     '  case $j in *[!A-Za-z0-9_-]*) echo "Error: invalid job_id in execute response" >&2; return 1 ;; esac',
     '  [ ${#j} -le 256 ] || { echo "Error: invalid job_id in execute response" >&2; return 1; }',
@@ -532,19 +532,19 @@ execute_source(Language, Filename) :-
     'RESP=$(cat "$RF")',
     'if echo "$RESP" | grep -qi "timestamp" && echo "$RESP" | grep -Eqi "(401|expired|invalid)"; then echo -e "\\x1b[31mError: Request timestamp expired (must be within 5 minutes of server time)\\x1b[0m" >&2; echo -e "\\x1b[33mYour computer\'s clock may have drifted.\\x1b[0m" >&2; echo "Check your system time and sync with NTP if needed:" >&2; echo "  Linux:   sudo ntpdate -s time.nist.gov" >&2; echo "  macOS:   sudo sntp -sS time.apple.com" >&2; echo "  Windows: w32tm /resync\\x1b[0m" >&2; rm -f "$RF"; exit 1; fi',
     'RESP=$(un_exec_resolve "$RESP") || exit 1; printf %s "$RESP" > "$RF" || exit 1',
-    'jq -r ".stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2',
-    'EC=$(jq -r \'if (.exit_code | type) == "number" then .exit_code elif .error then 1 else 0 end\' "$RF" 2>/dev/null); case $EC in \'\'|*[!0-9]*) EC=1 ;; esac',
+    'jq -r ".stdout // .result.stdout // empty" "$RF" | sed "s/^/\\x1b[34m/" | sed "s/$/\\x1b[0m/"; jq -r ".stderr // .result.stderr // empty" "$RF" | sed "s/^/\\x1b[31m/" | sed "s/$/\\x1b[0m/" >&2',
+    'EC=$(jq -r \'(.exit_code // .result.exit_code) as $c | if ($c | type) == "number" then $c elif .error then 1 else 0 end\' "$RF" 2>/dev/null); case $EC in \'\'|*[!0-9]*) EC=1 ;; esac',
     'AF=0; OD=${UN_OUT_DIR:-.}',
     'if [ "${UN_ARTIFACTS:-0}" = 1 ]; then',
-    '  N=$(jq -r \'(.artifacts // []) | length\' "$RF" 2>/dev/null); case $N in \'\'|*[!0-9]*) N=0 ;; esac',
+    '  N=$(jq -r \'(.artifacts // .result.artifacts // []) | length\' "$RF" 2>/dev/null); case $N in \'\'|*[!0-9]*) N=0 ;; esac',
     '  if [ "$N" -gt 0 ]; then',
     '    if [ ! -e "$OD" ] && ! mkdir -p -- "$OD"; then echo "Error: cannot create artifact directory: $OD" >&2; AF=1; N=0',
     '    elif [ ! -d "$OD" ]; then echo "Error: artifact output path is not a directory: $OD" >&2; AF=1; N=0; fi',
     '  fi',
     '  I=0',
     '  while [ "$I" -lt "$N" ]; do',
-    '    AN=$(jq -r --argjson i "$I" \'.artifacts[$i].filename | if type == "string" and (explode | all(. >= 32 and . != 127)) and (contains("/") | not) and (contains("\\\\") | not) then . else "" end\' "$RF" 2>/dev/null)',
-    '    AB=$(jq -r --argjson i "$I" \'.artifacts[$i] | .content_base64 // .content // empty\' "$RF" 2>/dev/null)',
+    '    AN=$(jq -r --argjson i "$I" \'(.artifacts // .result.artifacts)[$i].filename | if type == "string" and (explode | all(. >= 32 and . != 127)) and (contains("/") | not) and (contains("\\\\") | not) then . else "" end\' "$RF" 2>/dev/null)',
+    '    AB=$(jq -r --argjson i "$I" \'(.artifacts // .result.artifacts)[$i] | .content_base64 // .content // empty\' "$RF" 2>/dev/null)',
     '    I=$((I + 1))',
     '    AL=$(printf %s "$AN" | LC_ALL=C wc -c | tr -d \' \')',
     '    case $AN in \'\'|.|..|-*) AL=256 ;; esac',
@@ -767,11 +767,11 @@ service_dump_bootstrap(ServiceId, DumpFile) :-
     (   DumpFile = ''
     ->  % No file specified, print to stdout
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // .result.stdout // empty"); if [ -n "$STDOUT" ]; then echo "$STDOUT"; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
             [])
     ;   % File specified, save to file
         format(atom(Cmd),
-            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); if [ -n "$STDOUT" ]; then if [ -L "$UN_DUMP_FILE" ]; then echo "Error: refusing to write through symlink: $UN_DUMP_FILE" >&2; exit 1; fi; t=$(umask 077; mktemp "$(dirname -- "$UN_DUMP_FILE")/.un-dump.XXXXXX") || exit 1; if chmod 700 -- "$t" && printf \'%s\\n\' "$STDOUT" > "$t" && mv -f -- "$t" "$UN_DUMP_FILE"; then echo "Bootstrap saved to $UN_DUMP_FILE"; else rm -f -- "$t"; exit 1; fi; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
+            'echo "Fetching bootstrap script from $UN_ID..." >&2; BODY=\'{"command":"cat /tmp/bootstrap.sh"}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY"); RESP=$(un_exec_resolve "$RESP") || exit 1; STDOUT=$(echo "$RESP" | jq -r ".stdout // .result.stdout // empty"); if [ -n "$STDOUT" ]; then if [ -L "$UN_DUMP_FILE" ]; then echo "Error: refusing to write through symlink: $UN_DUMP_FILE" >&2; exit 1; fi; t=$(umask 077; mktemp "$(dirname -- "$UN_DUMP_FILE")/.un-dump.XXXXXX") || exit 1; if chmod 700 -- "$t" && printf \'%s\\n\' "$STDOUT" > "$t" && mv -f -- "$t" "$UN_DUMP_FILE"; then echo "Bootstrap saved to $UN_DUMP_FILE"; else rm -f -- "$t"; exit 1; fi; else echo -e "\\x1b[31mError: Failed to fetch bootstrap\\x1b[0m" >&2; exit 1; fi',
             [])
     ),
     signed_shell(SecretKey, Cmd, 0).

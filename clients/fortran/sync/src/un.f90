@@ -230,17 +230,19 @@ module unsandbox_sdk
     ! stderr. Exits 1 if any artifact failed.
     character(len=*), parameter :: SAVEART_SH = &
         'R=$1; O=${2:-.}; case "$O" in -*) O="./$O";; esac; ' // &
-        'N=$(jq -r ''(.artifacts // []) | length'' "$R" 2>/dev/null) || N=0; ' // &
+        'N=$(jq -r ''(.artifacts // .result.artifacts // []) | length'' "$R" 2>/dev/null) || N=0; ' // &
         'case "$N" in ''''|*[!0-9]*) N=0;; esac; [ "$N" -gt 0 ] || exit 0; ' // &
         'if [ ! -e "$O" ]; then mkdir -p -- "$O" || ' // &
         '{ echo "Error: cannot create artifact directory: $O" >&2; exit 1; }; ' // &
         'elif [ ! -d "$O" ]; then echo "Error: artifact output path is not a directory: $O" >&2; exit 1; fi; ' // &
         'F=0; I=0; while [ "$I" -lt "$N" ]; do ' // &
-        'V=$(jq -r --argjson i "$I" ''.artifacts[$i].filename | if type == "string" and . != "" and ' // &
+        'V=$(jq -r --argjson i "$I" ''(.artifacts // .result.artifacts)[$i].filename | ' // &
+        'if type == "string" and . != "" and ' // &
         '. != "." and . != ".." and (startswith("-") | not) and (utf8bytelength <= 255) and ' // &
         '(explode | all(. > 31 and . != 127 and . != 47 and . != 92)) then "ok:" + . else "bad" end'' ' // &
         '"$R" 2>/dev/null); ' // &
-        'B=$(jq -r --argjson i "$I" ''.artifacts[$i] | .content_base64 // .content // empty'' "$R" 2>/dev/null); ' // &
+        'B=$(jq -r --argjson i "$I" ''(.artifacts // .result.artifacts)[$i] | ' // &
+        '.content_base64 // .content // empty'' "$R" 2>/dev/null); ' // &
         'I=$((I + 1)); case "$V" in ok:*) FN=${V#ok:};; *) FN=;; esac; ' // &
         'case "$FN" in ''''|.|..|-*|*/*|*\\*) echo "Warning: skipping artifact with unsafe filename" >&2; ' // &
         'F=$((F + 1)); continue;; esac; ' // &
@@ -913,9 +915,9 @@ contains
             'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/execute" ', &
             '-H "Content-Type: application/json" ', &
             '--data-binary @-) || exit 1; ', &
-            'echo "$RESP" | jq -r ".stdout // empty"; ', &
-            'echo "$RESP" | jq -r ".stderr // empty" >&2; ', &
-            'echo "$RESP" | jq -r ".exit_code // 0"'
+            'echo "$RESP" | jq -r ".stdout // .result.stdout // empty"; ', &
+            'echo "$RESP" | jq -r ".stderr // .result.stderr // empty" >&2; ', &
+            'echo "$RESP" | jq -r ".exit_code // .result.exit_code // 0"'
 
         call execute_command_line(trim(cmd), wait=.true., exitstat=status)
         result%success = (status == 0)
@@ -1058,8 +1060,8 @@ contains
             'STATUS=$(echo "$RESP" | jq -r ".status // empty"); ', &
             'case "$STATUS" in ', &
             'completed|failed|timeout|cancelled) ', &
-            'echo "$RESP" | jq -r ".stdout // empty"; ', &
-            'echo "$RESP" | jq -r ".stderr // empty" >&2; ', &
+            'echo "$RESP" | jq -r ".stdout // .result.stdout // empty"; ', &
+            'echo "$RESP" | jq -r ".stderr // .result.stderr // empty" >&2; ', &
             'exit 0;; ', &
             'esac; ', &
             'done; ', &
@@ -1606,7 +1608,8 @@ contains
             'printf "%s\033[0m\n" "  Windows: w32tm /resync" >&2; ' // &
             'exit 1; fi; ' // &
             'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ' // &
-            'JID=$(jq -r ''if .stdout == null or .status == "pending" or .status == "running" ' // &
+            'JID=$(jq -r ''if (.stdout // .result.stdout) == null or .status == "pending" ' // &
+            'or .status == "running" ' // &
             'then .job_id // empty else empty end'' "$BF"); ' // &
             'if [ -n "$JID" ]; then ' // &
             'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ' // &
@@ -1621,13 +1624,13 @@ contains
             'case "$ST" in completed|failed|timeout|cancelled) printf "%s\n" "$R" > "$BF"; break;; esac; done; ' // &
             'case "$ST" in completed|failed|timeout|cancelled) ;; ' // &
             '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ' // &
-            'jq -r ".stdout // empty" "$BF" | ' // &
+            'jq -r ".stdout // .result.stdout // empty" "$BF" | ' // &
             'sed "s/^/\x1b[34m/" | sed "s/$/\x1b[0m/"; ' // &
-            'jq -r ".stderr // empty" "$BF" | ' // &
+            'jq -r ".stderr // .result.stderr // empty" "$BF" | ' // &
             'sed "s/^/\x1b[31m/" | sed "s/$/\x1b[0m/" >&2; ' // &
             'AR=0; if [ "$UN_ARTIFACTS" = 1 ]; then ' // &
             'sh -c "$UNSB_SAVEART" _ "$BF" "${UN_OUT_DIR:-.}" || AR=1; fi; ' // &
-            'EC=$(jq -r ".exit_code // 0" "$BF" 2>/dev/null); ' // &
+            'EC=$(jq -r ".exit_code // .result.exit_code // 0" "$BF" 2>/dev/null); ' // &
             'case "$EC" in ''''|*[!0-9-]*) EC=1;; esac; ' // &
             'if [ "$EC" -ne 0 ] 2>/dev/null; then [ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi; ' // &
             'exit "$AR"'
@@ -2064,7 +2067,8 @@ contains
                 'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/execute" ', &
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; ', &
-                'JID=$(printf "%s\n" "$RESP" | jq -r "select(.stdout == null) | .job_id // empty"); ', &
+                'JID=$(printf "%s\n" "$RESP" | ', &
+                'jq -r "select((.stdout // .result.stdout) == null) | .job_id // empty"); ', &
                 'if [ -n "$JID" ]; then ', &
                 'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ', &
                 'if [ -z "$JID" ] || [ ${#JID} -gt 128 ]; then ', &
@@ -2078,9 +2082,9 @@ contains
                 'case "$ST" in completed|failed|timeout|cancelled) RESP=$R; break;; esac; done; ', &
                 'case "$ST" in completed|failed|timeout|cancelled) ;; ', &
                 '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ', &
-                'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // 0"); ', &
+                'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // .result.exit_code // 0"); ', &
                 'if [ "$EC" != 0 ]; then echo "Error: Failed to fetch bootstrap (exit $EC)" >&2; exit 1; fi; ', &
-                'STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); ', &
+                'STDOUT=$(echo "$RESP" | jq -r ".stdout // .result.stdout // empty"); ', &
                 'if [ -n "$STDOUT" ]; then ', &
                 'if [ -n "$UN_ARG" ]; then ', &
                 'if [ -L "$UN_ARG" ]; then echo "Error: refusing to write through symlink: $UN_ARG" >&2; exit 1; fi; ', &

@@ -161,7 +161,8 @@
        01  WS-SAVEART-SH       PIC X(2048)
            VALUE "R=$1; O=${2:-.}; "
            & "case ""$O"" in -*) O=""./$O"";; esac; "
-           & "N=$(jq -r '(.artifacts // []) | length' ""$R"" 2>/dev/null)"
+           & "N=$(jq -r '(.artifacts // .result.artifacts // []) | "
+           & "length' ""$R"" 2>/dev/null)"
            & " || N=0; "
            & "case ""$N"" in ''|*[!0-9]*) N=0;; esac; "
            & "[ ""$N"" -gt 0 ] || exit 0; "
@@ -171,13 +172,15 @@
            & "artifact output path is not a directory: $O"" >&2; "
            & "exit 1; fi; F=0; I=0; "
            & "while [ ""$I"" -lt ""$N"" ]; do "
-           & "V=$(jq -r --argjson i ""$I"" '.artifacts[$i].filename | "
+           & "V=$(jq -r --argjson i ""$I"" '(.artifacts // "
+           & ".result.artifacts)[$i].filename | "
            & "if type == ""string"" and . != """" and . != ""."" and "
            & ". != "".."" and (startswith(""-"") | not) and "
            & "(utf8bytelength <= 255) and (explode | all(. > 31 and "
            & ". != 127 and . != 47 and . != 92)) then ""ok:"" + . "
            & "else ""bad"" end' ""$R"" 2>/dev/null); "
-           & "B=$(jq -r --argjson i ""$I"" '.artifacts[$i] | "
+           & "B=$(jq -r --argjson i ""$I"" '(.artifacts // "
+           & ".result.artifacts)[$i] | "
            & ".content_base64 // .content // empty' ""$R"" 2>/dev/null); "
            & "I=$((I + 1)); "
            & "case ""$V"" in ok:*) FN=${V#ok:};; *) FN=;; esac; "
@@ -907,7 +910,8 @@
       *> HTTP 202 {job_id} (pending/running, no stdout yet): poll
       *> GET /jobs/ID with a 1,2,4,5,5.. s backoff until a terminal
       *> status, giving up loudly after 600 s
-               "JID=$(jq -r 'if .stdout == null or .status == ""pending"" "
+               "JID=$(jq -r 'if (.stdout // .result.stdout) == null or "
+               ".status == ""pending"" "
                "or .status == ""running"" then .job_id // empty "
                "else empty end' ""$RF""); "
                "if [ -n ""$JID"" ]; then "
@@ -927,16 +931,17 @@
                "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
                "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
                "exit 1;; esac; fi; "
-               "jq -r '.stdout // empty' ""$RF"" | "
+               "jq -r '.stdout // .result.stdout // empty' ""$RF"" | "
                "sed 's/^/\x1b[34m/' | sed 's/$/\x1b[0m/'; "
-               "jq -r '.stderr // empty' ""$RF"" | "
+               "jq -r '.stderr // .result.stderr // empty' ""$RF"" | "
                "sed 's/^/\x1b[31m/' | sed 's/$/\x1b[0m/' >&2; "
       *> Save artifacts even on a failed run, then exit with our remote
       *> exit_code if non-zero, else 1 if any artifact failed
                "AR=0; if [ ""$UN_ARTIFACTS"" = 1 ]; then "
                "sh -c ""$UNSB_SAVEART"" _ ""$RF"" ""${UN_OUT_DIR:-.}"" "
                "|| AR=1; fi; "
-               "EC=$(jq -r '.exit_code // 0' ""$RF"" 2>/dev/null); "
+               "EC=$(jq -r '.exit_code // .result.exit_code // 0' ""$RF"" "
+               "2>/dev/null); "
                "case ""$EC"" in ''|*[!0-9-]*) EC=1;; esac; "
                "if [ ""$EC"" -ne 0 ] 2>/dev/null; then "
                "[ ""$EC"" -gt 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
@@ -1150,8 +1155,8 @@
       *> An async run answers HTTP 202 {job_id} with no stdout: poll
       *> GET /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s
       *> backoff until a terminal status, giving up loudly after 600 s
-               "JID=$(printf '%s\n' ""$RESP"" | jq -r 'select(.stdout == "
-               "null) | .job_id // empty'); "
+               "JID=$(printf '%s\n' ""$RESP"" | jq -r 'select((.stdout // "
+               ".result.stdout) == null) | .job_id // empty'); "
                "if [ -n ""$JID"" ]; then "
                "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
                "if [ -z ""$JID"" ] || [ ${#JID} -gt 128 ]; then "
@@ -1169,10 +1174,12 @@
                "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
                "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
                "exit 1;; esac; fi; "
-               "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // 0'); "
+               "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // "
+               ".result.exit_code // 0'); "
                "if [ ""$EC"" != 0 ]; then echo ""Error: Failed to fetch "
                "bootstrap (exit $EC)"" >&2; exit 1; fi; "
-               "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // empty'); "
+               "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // "
+               ".result.stdout // empty'); "
                "if [ -n ""$STDOUT"" ]; then "
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.

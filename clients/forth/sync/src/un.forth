@@ -499,7 +499,7 @@ variable pa-i
     \ HTTP 202 {job_id} (pending / running, or no stdout yet): poll GET
     \ /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff until a
     \ terminal status, giving up loudly after 600 s
-    s\" JID=$(jq -r 'select(((.job_id // \"\") | tostring) != \"\" and (.stdout == null or .status == \"pending\" or .status == \"running\")) | .job_id' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\" JID=$(jq -r 'select(((.job_id // \"\") | tostring) != \"\" and ((.stdout // .result.stdout) == null or .status == \"pending\" or .status == \"running\")) | .job_id' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
     s\" if [ -n \"$JID\" ]; then" r@ write-line throw
     s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
     s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
@@ -514,20 +514,20 @@ variable pa-i
     s\"   done" r@ write-line throw
     s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" jq -r '.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
-    s\" jq -r '.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
-    s\" EC=$(jq -r 'if (.exit_code | type) == \"number\" then .exit_code elif .error then 1 else 0 end' \"$RESP_FILE\" 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
+    s\" jq -r '.stdout // .result.stdout // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[34m/' | sed 's/$/\\x1b[0m/'" r@ write-line throw
+    s\" jq -r '.stderr // .result.stderr // empty' \"$RESP_FILE\" | sed 's/^/\\x1b[31m/' | sed 's/$/\\x1b[0m/' >&2" r@ write-line throw
+    s\" EC=$(jq -r '(.exit_code // .result.exit_code) as $c | if ($c | type) == \"number\" then $c elif .error then 1 else 0 end' \"$RESP_FILE\" 2>/dev/null); case $EC in ''|*[!0-9]*) EC=1 ;; esac" r@ write-line throw
     s\" AF=0" r@ write-line throw
     s\" if [ \"$UN_ARTIFACTS\" = 1 ]; then" r@ write-line throw
-    s\"   N=$(jq -r '(.artifacts // []) | length' \"$RESP_FILE\" 2>/dev/null); case $N in ''|*[!0-9]*) N=0 ;; esac" r@ write-line throw
+    s\"   N=$(jq -r '(.artifacts // .result.artifacts // []) | length' \"$RESP_FILE\" 2>/dev/null); case $N in ''|*[!0-9]*) N=0 ;; esac" r@ write-line throw
     s\"   if [ \"$N\" -gt 0 ]; then" r@ write-line throw
     s\"     if [ ! -e \"$OUT_DIR\" ] && ! mkdir -p -- \"$OUT_DIR\"; then echo \"Error: cannot create artifact directory: $OUT_DIR\" >&2; AF=1; N=0" r@ write-line throw
     s\"     elif [ ! -d \"$OUT_DIR\" ]; then echo \"Error: artifact output path is not a directory: $OUT_DIR\" >&2; AF=1; N=0; fi" r@ write-line throw
     s\"   fi" r@ write-line throw
     s\"   I=0" r@ write-line throw
     s\"   while [ \"$I\" -lt \"$N\" ]; do" r@ write-line throw
-    s\"     AN=$(jq -r --argjson i \"$I\" '.artifacts[$i].filename | if type == \"string\" and (explode | all(. >= 32 and . != 127)) and (contains(\"/\") | not) and (contains(\"\\\\\") | not) then . else \"\" end' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
-    s\"     AB=$(jq -r --argjson i \"$I\" '.artifacts[$i] | .content_base64 // .content // empty' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\"     AN=$(jq -r --argjson i \"$I\" '(.artifacts // .result.artifacts)[$i].filename | if type == \"string\" and (explode | all(. >= 32 and . != 127)) and (contains(\"/\") | not) and (contains(\"\\\\\") | not) then . else \"\" end' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\"     AB=$(jq -r --argjson i \"$I\" '(.artifacts // .result.artifacts)[$i] | .content_base64 // .content // empty' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
     s\"     I=$((I + 1))" r@ write-line throw
     s\"     AL=$(printf '%s' \"$AN\" | LC_ALL=C wc -c | tr -d ' ')" r@ write-line throw
     s\"     case $AN in ''|.|..|-*) AL=256 ;; esac" r@ write-line throw
@@ -896,7 +896,7 @@ variable pa-i
     \ An async run answers HTTP 202 {job_id} with no stdout: poll GET
     \ /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff until a
     \ terminal status, giving up loudly after 600 s
-    s\" JID=$(printf '%s\\n' \"$RESP\" | jq -r 'select(.stdout == null) | .job_id // empty' 2>/dev/null)" r@ write-line throw
+    s\" JID=$(printf '%s\\n' \"$RESP\" | jq -r 'select((.stdout // .result.stdout) == null) | .job_id // empty' 2>/dev/null)" r@ write-line throw
     s\" if [ -n \"$JID\" ]; then" r@ write-line throw
     s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
     s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
@@ -911,9 +911,9 @@ variable pa-i
     s\"   done" r@ write-line throw
     s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
     s\" fi" r@ write-line throw
-    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // 0' 2>/dev/null)" r@ write-line throw
+    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // .result.exit_code // 0' 2>/dev/null)" r@ write-line throw
     s\" if [ \"$EC\" != 0 ]; then echo \"Error: Failed to fetch bootstrap (exit $EC)\" >&2; exit 1; fi" r@ write-line throw
-    s\" STDOUT=$(echo \"$RESP\" | jq -r '.stdout // empty')" r@ write-line throw
+    s\" STDOUT=$(echo \"$RESP\" | jq -r '.stdout // .result.stdout // empty')" r@ write-line throw
     s\" if [ -n \"$STDOUT\" ]; then" r@ write-line throw
     2dup 0 0 d= if
         \ No file specified, print to stdout

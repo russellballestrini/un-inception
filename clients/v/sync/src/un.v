@@ -1191,7 +1191,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string
 		artifact_failures = save_artifacts(body, out_dir)
 	}
 	if res.exit_code != 0 {
-		exit(res.exit_code)
+		exit(clamp_exit_code(res.exit_code))
 	}
 	if res.status in ['failed', 'timeout', 'cancelled'] {
 		eprintln('${red}Error: job ${res.status}${reset}')
@@ -1210,8 +1210,23 @@ struct ArtifactEntry {
 	content_base64 string
 }
 
+// Some API responses (job polling, service execute) nest the run payload
+// under "result"; we fall back to it when top-level fields are absent.
+struct ServiceExecInner {
+	stdout    string
+	stderr    string
+	exit_code int
+	artifacts []ArtifactEntry
+}
+
 struct ArtifactsResult {
 	artifacts []ArtifactEntry
+	result    ServiceExecInner
+}
+
+// Clamp a remote exit code into 1..255 so e.g. 256 cannot wrap to 0.
+fn clamp_exit_code(code int) int {
+	return if code > 0 && code < 256 { code } else { 1 }
 }
 
 // Strict basename rules for a server-supplied artifact filename: returns ''
@@ -1274,22 +1289,23 @@ fn save_artifacts(response string, out_dir string) int {
 		eprintln('${red}Error: cannot parse artifacts from response${reset}')
 		return 1
 	}
-	if res.artifacts.len == 0 {
+	arts := if res.artifacts.len > 0 { res.artifacts } else { res.result.artifacts }
+	if arts.len == 0 {
 		return 0
 	}
 	dir := if out_dir == '' { '.' } else { out_dir }
 	if !os.is_dir(dir) {
 		if os.exists(dir) || os.is_link(dir) {
 			eprintln('${red}Error: artifact output path is not a directory: ${dir}${reset}')
-			return res.artifacts.len
+			return arts.len
 		}
 		os.mkdir_all(dir) or {
 			eprintln('${red}Error: cannot create artifact directory ${dir}: ${err}${reset}')
-			return res.artifacts.len
+			return arts.len
 		}
 	}
 	mut failures := 0
-	for art in res.artifacts {
+	for art in arts {
 		name := if art.filename != '' { art.filename } else { art.name }
 		why := artifact_name_error(name)
 		if why != '' {
@@ -1337,10 +1353,11 @@ struct ServiceExecResult {
 	stderr    string
 	exit_code int
 	err       string @[json: 'error']
+	result    ServiceExecInner
 }
 
 fn parse_service_exec(body string) ServiceExecResult {
-	return vjson.decode[ServiceExecResult](body) or {
+	mut res := vjson.decode[ServiceExecResult](body) or {
 		ServiceExecResult{
 			job_id:    extract_json_string(body, 'job_id')
 			status:    extract_json_string(body, 'status')
@@ -1350,6 +1367,16 @@ fn parse_service_exec(body string) ServiceExecResult {
 			err:       extract_json_string(body, 'error')
 		}
 	}
+	if res.stdout == '' && res.result.stdout != '' {
+		res.stdout = res.result.stdout
+	}
+	if res.stderr == '' && res.result.stderr != '' {
+		res.stderr = res.result.stderr
+	}
+	if res.exit_code == 0 && res.result.exit_code != 0 {
+		res.exit_code = res.result.exit_code
+	}
+	return res
 }
 
 fn is_safe_job_id(id string) bool {
@@ -1565,7 +1592,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			eprint(res.stderr)
 		}
 		if res.exit_code != 0 {
-			exit(res.exit_code)
+			exit(clamp_exit_code(res.exit_code))
 		}
 		if res.status in ['failed', 'timeout', 'cancelled'] {
 			eprintln('${red}Error: job ${res.status}${reset}')

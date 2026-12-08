@@ -353,15 +353,94 @@ pub struct JobStatus {
     /// Combined output (available when completed)
     #[serde(default)]
     pub output: String,
+    /// Standard output (available when completed)
+    #[serde(default, deserialize_with = "null_default")]
+    pub stdout: String,
+    /// Standard error (available when completed)
+    #[serde(default, deserialize_with = "null_default")]
+    pub stderr: String,
     /// Exit code (available when completed)
     #[serde(default)]
     pub exit_code: i32,
     /// Execution time in milliseconds
-    #[serde(default)]
+    #[serde(default, alias = "total_time_ms")]
     pub execution_time_ms: u64,
     /// Created timestamp
     #[serde(default)]
     pub created_at: String,
+    /// Run payload some endpoints nest under `result` instead of top-level
+    #[serde(default, deserialize_with = "lenient_job_result")]
+    pub result: Option<JobResultPayload>,
+}
+
+/// Nested `result` object of a job response (`output`, `stdout`, `stderr`,
+/// `exit_code`, `execution_time_ms` / `total_time_ms`). Every field tolerates
+/// being missing or `null`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobResultPayload {
+    /// Combined output
+    #[serde(default, deserialize_with = "null_default")]
+    pub output: String,
+    /// Standard output
+    #[serde(default, deserialize_with = "null_default")]
+    pub stdout: String,
+    /// Standard error
+    #[serde(default, deserialize_with = "null_default")]
+    pub stderr: String,
+    /// Exit code
+    #[serde(default, deserialize_with = "null_default")]
+    pub exit_code: i32,
+    /// Execution time in milliseconds
+    #[serde(default, alias = "total_time_ms", deserialize_with = "null_default")]
+    pub execution_time_ms: u64,
+}
+
+/// Deserialize a job's nested `result`: an object becomes
+/// `Some(JobResultPayload)`; `null`, a missing field, any other JSON type, or
+/// an object whose fields have unexpected types becomes `None` instead of
+/// failing the whole job response.
+fn lenient_job_result<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<JobResultPayload>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value(v).ok(),
+        _ => None,
+    })
+}
+
+impl JobStatus {
+    /// Coalesce top-level fields with our nested `result` payload into an
+    /// [`ExecuteResult`] (same output rules as a direct `/execute` answer).
+    fn into_execute_result(self) -> ExecuteResult {
+        let inner = self.result.unwrap_or_default();
+        let pick = |top: String, nested: String| if top.is_empty() { nested } else { top };
+        let stdout = pick(self.stdout, inner.stdout);
+        let stderr = pick(self.stderr, inner.stderr);
+        let output = if !self.output.is_empty() {
+            self.output
+        } else if !inner.output.is_empty() {
+            inner.output
+        } else {
+            format!("{}{}", stdout, stderr)
+        };
+        let exit_code = if self.exit_code != 0 { self.exit_code } else { inner.exit_code };
+        let execution_time_ms = if self.execution_time_ms != 0 {
+            self.execution_time_ms
+        } else {
+            inner.execution_time_ms
+        };
+        ExecuteResult {
+            job_id: self.job_id,
+            status: self.status,
+            output,
+            exit_code,
+            execution_time_ms,
+        }
+    }
 }
 
 /// Job summary from /jobs list endpoint
@@ -1843,7 +1922,11 @@ fn write_artifact_file(dir: &std::path::Path, name: &str, data: &[u8]) -> std::i
 /// Unsafe or undecodable entries are skipped with a stderr warning.
 /// Returns false when any artifact could not be saved.
 fn save_artifacts(response: &serde_json::Value, out_dir: Option<&str>) -> bool {
-    let artifacts = match response.get("artifacts").and_then(|a| a.as_array()) {
+    let artifacts = match response
+        .get("artifacts")
+        .and_then(|a| a.as_array())
+        .or_else(|| response.get("result").and_then(|r| r.get("artifacts")).and_then(|a| a.as_array()))
+    {
         Some(a) if !a.is_empty() => a,
         _ => return true,
     };
@@ -1999,13 +2082,7 @@ pub async fn wait_for_job(
 
         match status.status.as_str() {
             "completed" | "failed" | "timeout" | "cancelled" => {
-                return Ok(ExecuteResult {
-                    job_id: status.job_id,
-                    status: status.status,
-                    output: status.output,
-                    exit_code: status.exit_code,
-                    execution_time_ms: status.execution_time_ms,
-                });
+                return Ok(status.into_execute_result());
             }
             _ => continue, // Still running, continue polling
         }
@@ -5142,7 +5219,13 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
         match execute_in_service(id, &cmd, &creds).await {
             Ok(result) => {
                 print!("{}", result.output);
-                return if result.exit_code == 0 { EXIT_SUCCESS } else { EXIT_ERROR };
+                // Propagate our remote exit code, clamped to 1..255 so e.g.
+                // 256 cannot wrap to 0 at process exit.
+                return match result.exit_code {
+                    0 => EXIT_SUCCESS,
+                    code if (1..=255).contains(&code) => code,
+                    _ => EXIT_ERROR,
+                };
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
