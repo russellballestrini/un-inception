@@ -997,7 +997,7 @@ async function cmdExecute(args: Args): Promise<void> {
         const content = fs.readFileSync(filepath);
         return {
           filename: path.basename(filepath),
-          content_base64: content.toString('base64')
+          content: content.toString('base64')
         };
       } catch (e) {
         console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
@@ -1006,7 +1006,7 @@ async function cmdExecute(args: Args): Promise<void> {
     });
   }
 
-  if (args.artifacts) payload.return_artifacts = true;
+  if (args.artifacts) payload.return_artifact = true;
   if (args.network) payload.network_mode = args.network;
   if (args.vcpu) payload.vcpu = args.vcpu;
   if (args.os) payload.os = args.os;
@@ -1094,7 +1094,7 @@ async function cmdSession(args: Args): Promise<void> {
         const content = fs.readFileSync(filepath);
         return {
           filename: path.basename(filepath),
-          content_base64: content.toString('base64')
+          content: content.toString('base64')
         };
       } catch (e) {
         console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
@@ -1217,7 +1217,7 @@ async function cmdService(args: Args): Promise<void> {
           const content = fs.readFileSync(filepath);
           return {
             filename: path.basename(filepath),
-            content_base64: content.toString('base64')
+            content: content.toString('base64')
           };
         } catch (e) {
           console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
@@ -1268,7 +1268,7 @@ async function cmdService(args: Args): Promise<void> {
   if (args.name) {
     const payload: any = { name: args.name };
     if (args.ports) payload.ports = args.ports.split(',').map(p => parseInt(p.trim()));
-    if (args.domains) payload.domains = args.domains.split(',');
+    if (args.domains) payload.custom_domains = args.domains.split(',');
     if (args.type) payload.service_type = args.type;
     if (args.bootstrap) {
       payload.bootstrap = args.bootstrap;
@@ -1287,7 +1287,7 @@ async function cmdService(args: Args): Promise<void> {
           const content = fs.readFileSync(filepath);
           return {
             filename: path.basename(filepath),
-            content_base64: content.toString('base64')
+            content: content.toString('base64')
           };
         } catch (e) {
           console.error(`${RED}Error: Input file not found: ${filepath}${RESET}`);
@@ -1507,6 +1507,10 @@ async function cmdImage(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
   if (args.list || args.imageFilter) {
+    if (args.imageFilter && !['owned', 'shared', 'public'].includes(args.imageFilter)) {
+      console.error(`${RED}Error: invalid image filter (expected owned, shared, or public)${RESET}`);
+      process.exit(1);
+    }
     const listPath = args.imageFilter ? `/images/${args.imageFilter}` : "/images";
     const result = await apiRequest(listPath, "GET", null, keys);
     const images = result.images || [];

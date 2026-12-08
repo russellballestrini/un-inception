@@ -2311,7 +2311,7 @@ pub async fn create_service(
             body["vcpu"] = serde_json::json!(vcpu);
         }
         if let Some(domains) = opts.domains {
-            body["domains"] = serde_json::json!(domains);
+            body["custom_domains"] = serde_json::json!(domains);
         }
         if let Some(bootstrap_url) = opts.bootstrap_url {
             body["bootstrap_url"] = serde_json::json!(bootstrap_url);
@@ -2362,7 +2362,7 @@ pub async fn update_service(
         body.insert("ports".to_string(), serde_json::json!(ports));
     }
     if let Some(domains) = opts.domains {
-        body.insert("domains".to_string(), serde_json::json!(domains));
+        body.insert("custom_domains".to_string(), serde_json::json!(domains));
     }
     if let Some(vcpu) = opts.vcpu {
         body.insert("vcpu".to_string(), serde_json::json!(vcpu));

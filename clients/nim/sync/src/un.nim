@@ -787,7 +787,7 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
         json.add(fmt""""{parts[0]}":"{escapeJson(parts[1])}"""")
     json.add("}")
 
-  if artifacts: json.add(""","return_artifacts":true""")
+  if artifacts: json.add(""","return_artifact":true""")
   if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")

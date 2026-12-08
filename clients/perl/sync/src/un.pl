@@ -444,7 +444,7 @@ sub execute {
     };
     $body->{env} = $opts{env} if $opts{env};
     $body->{input_files} = $opts{input_files} if $opts{input_files};
-    $body->{return_artifacts} = JSON::PP::true if $opts{return_artifacts};
+    $body->{return_artifact} = JSON::PP::true if $opts{return_artifact};
     _with_os($body, %opts) or return undef;
     delete $opts{os};
     return api_request('POST', '/execute', $body, %opts);
@@ -649,7 +649,7 @@ sub service_create {
     my (%opts) = @_;
     my $body = { name => $opts{name} };
     $body->{ports} = $opts{ports} if $opts{ports};
-    $body->{domains} = $opts{domains} if $opts{domains};
+    $body->{custom_domains} = $opts{domains} if $opts{domains};
     $body->{bootstrap} = $opts{bootstrap} if $opts{bootstrap};
     $body->{bootstrap_content} = $opts{bootstrap_content} if $opts{bootstrap_content};
     $body->{network} = $opts{network} if $opts{network};
@@ -1310,7 +1310,7 @@ sub build_input_files {
         close $f;
         push @input_files, {
             filename => basename($filepath),
-            content_base64 => encode_base64($content, '')
+            content => encode_base64($content, '')
         };
     }
     return \@input_files;
@@ -1377,7 +1377,7 @@ sub cmd_execute {
         $opts{input_files} = build_input_files(@{$options->{files}});
     }
 
-    $opts{return_artifacts} = 1 if $options->{artifacts};
+    $opts{return_artifact} = 1 if $options->{artifacts};
 
     my $result = Un::execute($language, $code, %opts);
 

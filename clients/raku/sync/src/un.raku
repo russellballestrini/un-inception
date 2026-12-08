@@ -935,11 +935,14 @@ sub execute(
         my @files;
         for @input-files -> %f {
             if %f<content_base64>:exists {
-                @files.push(%f);
+                @files.push({
+                    filename => %f<filename>,
+                    content => %f<content_base64>
+                });
             } elsif %f<content>:exists {
                 @files.push({
                     filename => %f<filename>,
-                    content_base64 => %f<content>.encode.base64
+                    content => %f<content>.encode.base64
                 });
             } else {
                 @files.push(%f);
@@ -985,11 +988,14 @@ sub execute-async(
         my @files;
         for @input-files -> %f {
             if %f<content_base64>:exists {
-                @files.push(%f);
+                @files.push({
+                    filename => %f<filename>,
+                    content => %f<content_base64>
+                });
             } elsif %f<content>:exists {
                 @files.push({
                     filename => %f<filename>,
-                    content_base64 => %f<content>.encode.base64
+                    content => %f<content>.encode.base64
                 });
             } else {
                 @files.push(%f);
@@ -1356,13 +1362,13 @@ sub service-logs(Str $service-id, Bool :$all = False, Str :$public-key, Str :$se
     my $endpoint = "/services/{path-id($service-id)}/logs";
     $endpoint ~= "?all=true" if $all;
     my %result = api-request($endpoint, 'GET', :$public-key, :$secret-key);
-    return %result<logs> // '';
+    return %result<log> // '';
 }
 
 #| Execute command in a service
 sub service-execute(Str $service-id, Str $command, Int :$timeout-ms, Str :$public-key, Str :$secret-key) returns Hash is export {
     my %payload = command => $command;
-    %payload<timeout_ms> = $timeout-ms if $timeout-ms;
+    %payload<timeout> = $timeout-ms if $timeout-ms;
     return api-request("/services/{path-id($service-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
 }
 
@@ -2066,14 +2072,14 @@ sub cmd-execute(@args, Int :$account-index = -1) {
             my $content = $filepath.IO.slurp(:bin);
             @files.push({
                 filename => $filepath.IO.basename,
-                content_base64 => $content.encode('latin1').decode('latin1').encode.base64
+                content => $content.encode('latin1').decode('latin1').encode.base64
             });
         }
         %payload<input_files> = @files;
     }
 
     # Add options
-    %payload<return_artifacts> = True if $artifacts;
+    %payload<return_artifact> = True if $artifacts;
     %payload<network_mode> = $network if $network;
     %payload<vcpu> = $vcpu if $vcpu > 0;
 
@@ -2195,7 +2201,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
             my $content = $filepath.IO.slurp(:bin);
             @files.push({
                 filename => $filepath.IO.basename,
-                content_base64 => $content.encode('latin1').decode('latin1').encode.base64
+                content => $content.encode('latin1').decode('latin1').encode.base64
             });
         }
         %payload<input_files> = @files;
@@ -2330,7 +2336,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
 
     if $logs-id {
         my %result = api-request("/services/{cli-path-id($logs-id)}/logs", 'GET', :$public-key, :$secret-key);
-        say %result<logs>;
+        say %result<log>;
         return;
     }
 
@@ -2425,7 +2431,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 my $content = $filepath.IO.slurp(:bin);
                 @files.push({
                     filename => $filepath.IO.basename,
-                    content_base64 => $content.encode('latin1').decode('latin1').encode.base64
+                    content => $content.encode('latin1').decode('latin1').encode.base64
                 });
             }
             %payload<input_files> = @files;
