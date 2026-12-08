@@ -2241,8 +2241,23 @@ void cmdSession(NSArray* args) {
     if (killId) {
         UNRequirePathId(killId);
         NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@", killId];
-        apiRequestCLI(endpoint, @"DELETE", nil, publicKey, secretKey);
-        printf("%sSession terminated: %s%s\n", [GREEN UTF8String], [killId UTF8String], [RESET UTF8String]);
+        NSInteger statusCode = 0;
+        NSDictionary* response = apiRequestWithStatusCLI(endpoint, @"DELETE", nil, publicKey, secretKey, &statusCode);
+
+        if (statusCode == 428) {
+            if (handleSudoChallenge(response, @"DELETE", endpoint, nil, publicKey, secretKey)) {
+                printf("%sSession terminated: %s%s\n", [GREEN UTF8String], [killId UTF8String], [RESET UTF8String]);
+            } else {
+                exit(1);
+            }
+        } else if (statusCode >= 200 && statusCode < 300) {
+            printf("%sSession terminated: %s%s\n", [GREEN UTF8String], [killId UTF8String], [RESET UTF8String]);
+        } else {
+            if (!UNPrintErrorHint(statusCode, response, nil)) {
+                fprintf(stderr, "%sError: HTTP %ld%s\n", [RED UTF8String], (long)statusCode, [RESET UTF8String]);
+            }
+            exit(1);
+        }
         return;
     }
 
@@ -2426,7 +2441,14 @@ void cmdService(NSArray* args) {
                 NSDictionary* s;
                 while ((s = [sEnum nextObject]) != nil) {
                     NSArray* portArray = [s objectForKey:@"ports"];
-                    NSArray* domainArray = [s objectForKey:@"domains"];
+                    // Prefer custom_domains; fall back to legacy domains
+                    id customDomains = [s objectForKey:@"custom_domains"];
+                    NSArray* domainArray = ([customDomains isKindOfClass:[NSArray class]] && [(NSArray*)customDomains count] > 0)
+                        ? (NSArray*)customDomains : nil;
+                    if (!domainArray) {
+                        id legacyDomains = [s objectForKey:@"domains"];
+                        domainArray = [legacyDomains isKindOfClass:[NSArray class]] ? (NSArray*)legacyDomains : nil;
+                    }
                     NSString* portStr = [portArray componentsJoinedByString:@","];
                     NSString* domainStr = [domainArray componentsJoinedByString:@","];
                     printf("%-20s %-15s %-10s %-15s %s\n",

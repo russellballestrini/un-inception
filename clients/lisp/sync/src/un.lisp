@@ -347,8 +347,32 @@
                         (ceiling-seconds (json-get json "retry_after"))))))
       (error 'unsandbox-api-error :status status :message msg :url url :retry-after retry))))
 
-(defun run-curl (args)
-  "Run curl (never following redirects); signals unsandbox-api-error on 402/credit-403/429."
+(defun check-api-http-status (status body)
+  "Signal unsandbox-api-error on any non-2xx HTTP status, including status 0
+   (network failure / no response). Clock-drift 401s keep their NTP hint."
+  (unless (and (integerp status) (<= 200 status 299))
+    (when (and (eql status 401) body)
+      (check-clock-drift body))
+    (let* ((json (json-parse (or body "")))
+           (nonempty (lambda (v) (and (stringp v) (plusp (length v)) v)))
+           (detail (or (funcall nonempty (json-get json "message"))
+                       (funcall nonempty (json-get json "error"))
+                       (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or body ""))))
+                         (and (plusp (length trimmed))
+                              (subseq trimmed 0 (min 500 (length trimmed)))))))
+           (msg (if (eql status 0)
+                    "HTTP 0: no response from server (network error or timeout)"
+                    (if detail
+                        (format nil "HTTP ~a: ~a" status detail)
+                        (format nil "HTTP ~a" status)))))
+      (error 'unsandbox-api-error :status (or status 0) :message msg))))
+
+(defun run-curl (args &key (check-status t))
+  "Run curl (never following redirects); signals unsandbox-api-error on 402/credit-403/429.
+   With CHECK-STATUS (our default) any other non-2xx status -- including 0 for
+   a network failure -- also signals unsandbox-api-error. Status-inspecting
+   callers (428 sudo, /keys/validate, key rotation, logs) pass :check-status nil
+   and parse the -w status code themselves."
   (let* ((hdr-file (make-private-temp-path "hdr"))
          (output
            (unwind-protect
@@ -365,7 +389,9 @@
                                            while line do (format out "~a~%" line))
                                      (uiop:wait-process process)))))
                      (let ((hdr (parse-curl-headers (or (ignore-errors (read-file hdr-file)) ""))))
-                       (check-api-http-error (car hdr) (cdr hdr) output))
+                       (check-api-http-error (car hdr) (cdr hdr) output)
+                       (when check-status
+                         (check-api-http-status (car hdr) output)))
                      output)))
              (when (probe-file hdr-file) (delete-file hdr-file)))))
     output))
@@ -492,7 +518,7 @@
                                         sudo-headers
                                         content-headers
                                         body-args))
-                      (response (run-curl all-args))
+                      (response (run-curl all-args :check-status nil))
                       (parsed (parse-response-with-status response))
                       (resp-body (car parsed))
                       (http-code (cdr parsed)))
@@ -511,7 +537,7 @@
            (base-args (append (list "curl" "-s" "-w" "\\n%{http_code}" "-X" "DELETE"
                                    (format nil "~a~a" *api-base* endpoint))
                              auth-headers))
-           (response (run-curl base-args))
+           (response (run-curl base-args :check-status nil))
            (parsed (parse-response-with-status response))
            (body (car parsed))
            (http-code (cdr parsed)))
@@ -531,7 +557,7 @@
                                           "-H" "Content-Type: application/json")
                                     auth-headers
                                     (list "--data-binary" (format nil "@~a" tmp-file))))
-                  (response (run-curl base-args))
+                  (response (run-curl base-args :check-status nil))
                   (parsed (parse-response-with-status response))
                   (body (car parsed))
                   (http-code (cdr parsed)))
@@ -995,7 +1021,8 @@
                     (run-curl (append (list "curl" "-s" "-w" "\\n%{http_code}" "-X" "POST"
                                             (format nil "~a/keys/validate" *api-base*)
                                             "-H" "Content-Type: application/json")
-                                      (build-auth-headers public-key secret-key "POST" "/keys/validate" "")))))
+                                      (build-auth-headers public-key secret-key "POST" "/keys/validate" ""))
+                              :check-status nil)))
            (response (car result))
            (code (cdr result))
            (state nil)
@@ -1196,7 +1223,8 @@
                                         "-H" "Content-Type: application/json")
                                   auth-headers
                                   sudo-headers
-                                  (list "--data-binary" (format nil "@~a" body-file)))))
+                                  (list "--data-binary" (format nil "@~a" body-file)))
+                          :check-status nil))
              (unsandbox-api-error (e)
                (values (cons "" (api-error-status e)) e))))
       (delete-temp-file body-file))))
@@ -1569,8 +1597,9 @@
                                       *yellow* bad *job-poll-max-bad-responses* response *reset*)
                               nil)))
                     (unsandbox-api-error (e)
-                      ;; 429 is transient: back off and retry; anything else is fatal
-                      (unless (eql (api-error-status e) 429)
+                      ;; 429 / 0 / 5xx gateway errors are transient: back off and retry;
+                      ;; anything else is fatal
+                      (unless (member (api-error-status e) '(0 429 500 502 503 504))
                         (error e))
                       (incf bad)
                       (let ((ra (api-error-retry-after e)))
@@ -1677,7 +1706,7 @@
          (url (logs-query (format nil "~a~a" *portal-base* path)
                           (list (cons "lines" (princ-to-string lines)) (cons "since" since)
                                 (cons "grep" grep-pattern) (cons "level" level))))
-         (out (run-curl (logs-curl-args public-key secret-key path url nil)))
+         (out (run-curl (logs-curl-args public-key secret-key path url nil) :check-status nil))
          (mark (search (format nil "~%__UN_HTTP__") out))
          (body (if mark (subseq out 0 mark) out))
          (code (or (and mark (ignore-errors (parse-integer (string-trim '(#\Space #\Newline #\Return) (subseq out (+ mark 12)))))) 0)))

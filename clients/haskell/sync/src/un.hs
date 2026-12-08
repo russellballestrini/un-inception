@@ -767,9 +767,10 @@ serviceLock serviceId = do
 -- | Unlock a service
 serviceUnlock :: String -> IO Bool
 serviceUnlock serviceId = do
-  apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/unlock") "{}"
-  return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
+  result <- curlPostWithSudo "" (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/unlock") "{}"
+  case result of
+    SudoSuccess _ -> return True
+    _ -> return False
 
 -- | Set unfreeze-on-demand for a service
 serviceSetUnfreezeOnDemand :: String -> Bool -> IO Bool
@@ -805,7 +806,15 @@ serviceExecute serviceId command = do
   apiKey <- getApiKey
   let json = "{\"command\":\"" ++ escapeJSON command ++ "\"}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/execute") json
-  return stdout
+  let parsed = parseLogJson stdout
+  case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+    -- HTTP 202: handed off to a background job; poll GET /jobs/:id to terminal
+    (Just jid, Nothing) -> do
+      polled <- pollServiceJobRaw apiKey jid
+      case polled of
+        Left err -> ioError (userError ("serviceExecute: " ++ err))
+        Right (_, raw) -> return raw
+    _ -> return stdout
 
 -- | Resize a service
 serviceResize :: String -> Int -> IO Bool
@@ -874,9 +883,10 @@ snapshotLock snapshotId = do
 -- | Unlock a snapshot
 snapshotUnlock :: String -> IO Bool
 snapshotUnlock snapshotId = do
-  apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/unlock") "{}"
-  return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
+  result <- curlPostWithSudo "" (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/unlock") "{}"
+  case result of
+    SudoSuccess _ -> return True
+    _ -> return False
 
 -- | Clone a snapshot to create a new session or service
 snapshotClone :: String -> String -> Maybe String -> Maybe String -> Maybe String -> IO (Maybe String)
@@ -1008,7 +1018,9 @@ imageClone imageId name description = do
 validateKeys :: IO String
 validateKeys = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/keys/validate") "{}"
+  -- Raw POST: an invalid/expired key answers non-2xx with a JSON body our
+  -- callers inspect, so this must not fail on status.
+  (_, _, stdout, _) <- curlPostRaw (apiBase ++ "/keys/validate") "{}"
   return stdout
 
 -- ============================================================================
@@ -1744,7 +1756,13 @@ serviceCommand opts = do
 -- terminal status. Gives up loudly (Left) after ~10 minutes; never reports
 -- success for a job we could not observe finishing.
 pollServiceJob :: String -> String -> IO (Either String LogJson)
-pollServiceJob apiKey jid
+pollServiceJob apiKey jid = fmap (fmap fst) (pollServiceJobRaw apiKey jid)
+
+-- | pollServiceJob, also returning our raw terminal job body (library
+-- serviceExecute hands it back verbatim). Transient failures (no response,
+-- 5xx) are retried until our deadline; any other non-2xx fails (Left).
+pollServiceJobRaw :: String -> String -> IO (Either String (LogJson, String))
+pollServiceJobRaw _apiKey jid
   | null jid || length jid > 128 || not (all isJobIdChar jid) =
       return $ Left ("invalid job_id in response: " ++ show jid)
   | otherwise = go 0 1
@@ -1753,17 +1771,23 @@ pollServiceJob apiKey jid
                     || (c >= '0' && c <= '9') || c == '_' || c == '-'
     terminalStates = ["completed", "failed", "timeout", "cancelled"]
     maxWaitSecs = 600 :: Int
-    go :: Int -> Int -> IO (Either String LogJson)
+    go :: Int -> Int -> IO (Either String (LogJson, String))
     go waited delay
       | waited >= maxWaitSecs =
           return $ Left ("job " ++ jid ++ " did not finish within " ++ show maxWaitSecs ++ "s")
       | otherwise = do
           threadDelay (delay * 1000000)
-          (ec, resp, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jid)
+          (ec, status, resp, _) <- curlGetRaw (apiBase ++ "/jobs/" ++ validateResourceId jid)
           let parsed = parseLogJson resp
-          case (ec, parsed, parsed >>= jsonObjStr "status") of
-            (ExitSuccess, Just job, Just st) | st `elem` terminalStates -> return (Right job)
-            _ -> go (waited + delay) (min 5 (delay + 1))
+              next = go (waited + delay) (min 5 (delay + 1))
+          if status == 0 || status >= 500
+            then next  -- transient: retry until our deadline
+            else if status < 200 || status >= 300
+              then return $ Left ("HTTP " ++ show status ++ " polling job " ++ jid
+                                  ++ (if null resp then "" else ": " ++ take 2000 resp))
+              else case (ec, parsed, parsed >>= jsonObjStr "status") of
+                (ExitSuccess, Just job, Just st) | st `elem` terminalStates -> return (Right (job, resp))
+                _ -> next
 
 -- Check for clock drift error
 checkClockDriftError :: String -> IO ()
@@ -1920,66 +1944,115 @@ curlRunWithInput input args = do
   checkHttpLimits status body (BSC.unpack hdrs)
   return (exitCode, status, body, err)
 
--- HTTP helpers using curl
-curlPost :: String -> String -> String -> IO (ExitCode, String, String)
-curlPost apiKey url body = do
+-- | Fail loudly on any non-2xx HTTP status, including 0 (no HTTP response:
+-- curl could not connect, timed out, etc.). Throws ApiError carrying our
+-- status and a message naming our method, path and API error/body, so our
+-- CLI prints it and exits non-zero and library callers can catch it.
+-- (402 / credit-403 / 429 were already thrown by checkHttpLimits.)
+checkHttpStatus :: String -> String -> ExitCode -> Int -> String -> String -> IO ()
+checkHttpStatus method path ec status body err =
+  unless (status >= 200 && status < 300) $ throwIO ApiError
+    { apiErrorStatus = status
+    , apiErrorMessage = msg
+    , apiErrorUrl = Nothing
+    , apiErrorRetryAfter = Nothing
+    }
+  where
+    trimmed :: String -> String
+    trimmed = reverse . dropWhile (`elem` " \t\r\n") . reverse . dropWhile (`elem` " \t\r\n")
+    curlInfo = case ec of
+      ExitFailure n -> " (curl exit " ++ show n ++ ")"
+                       ++ (if null (trimmed err) then "" else ": " ++ trimmed err)
+      ExitSuccess -> ""
+    apiMsg = case [ v | k <- ["error", "message"], Just v <- [extractJsonString body k]
+                      , any (`notElem` " \t\r\n") v ] of
+      (v:_) -> v
+      [] -> take 2000 (trimmed body)
+    msg
+      | status == 0 = "no HTTP response for " ++ method ++ " " ++ path ++ curlInfo
+      | null apiMsg = "HTTP " ++ show status ++ " from " ++ method ++ " " ++ path
+      | otherwise = "HTTP " ++ show status ++ " from " ++ method ++ " " ++ path ++ ": " ++ apiMsg
+
+-- | Signed POST that returns our raw (curl exit, HTTP status, body, stderr)
+-- without failing on non-2xx. Used by status-inspecting callers such as
+-- /keys/validate; everything else goes through curlPost.
+curlPostRaw :: String -> String -> IO (ExitCode, Int, String, String)
+curlPostRaw url body = do
   (publicKey, secretKey) <- getApiKeys
   -- Extract path from URL
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "POST" path body
-  (exitCode, _, out, err) <- curlRunWithInput body
+  r@(_, _, out, _) <- curlRunWithInput body
     ([ "-X", "POST"
      , url
      , "-H", "Content-Type: application/json"
      ] ++ authHeaders ++ ["--data-binary", "@-"])
   -- Check for clock drift error
   checkClockDriftError out
-  return (exitCode, out, err)
+  return r
 
-curlGet :: String -> String -> IO (ExitCode, String, String)
-curlGet apiKey url = do
+-- | Signed GET returning our raw status without failing on non-2xx (job
+-- polling retries transient 0 / 5xx itself).
+curlGetRaw :: String -> IO (ExitCode, Int, String, String)
+curlGetRaw url = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "GET" path ""
-  (exitCode, _, out, err) <- curlRun ([ url ] ++ authHeaders)
+  r@(_, _, out, _) <- curlRun ([ url ] ++ authHeaders)
   -- Check for clock drift error
   checkClockDriftError out
+  return r
+
+-- HTTP helpers using curl: each fails loudly (ApiError) on non-2xx / no response
+curlPost :: String -> String -> String -> IO (ExitCode, String, String)
+curlPost _apiKey url body = do
+  (exitCode, status, out, err) <- curlPostRaw url body
+  checkHttpStatus "POST" (drop (length apiBase) url) exitCode status out err
+  return (exitCode, out, err)
+
+curlGet :: String -> String -> IO (ExitCode, String, String)
+curlGet _apiKey url = do
+  (exitCode, status, out, err) <- curlGetRaw url
+  checkHttpStatus "GET" (drop (length apiBase) url) exitCode status out err
   return (exitCode, out, err)
 
 curlDelete :: String -> String -> IO (ExitCode, String, String)
-curlDelete apiKey url = do
+curlDelete _apiKey url = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "DELETE" path ""
-  (exitCode, _, out, err) <- curlRun ([ "-X", "DELETE", url ] ++ authHeaders)
+  (exitCode, status, out, err) <- curlRun ([ "-X", "DELETE", url ] ++ authHeaders)
   -- Check for clock drift error
   checkClockDriftError out
+  checkHttpStatus "DELETE" path exitCode status out err
   return (exitCode, out, err)
 
 curlPatch :: String -> String -> String -> IO (ExitCode, String, String)
-curlPatch apiKey url body = do
+curlPatch _apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PATCH" path body
-  (exitCode, _, out, err) <- curlRunWithInput body
+  (exitCode, status, out, err) <- curlRunWithInput body
     ([ "-X", "PATCH"
      , url
      , "-H", "Content-Type: application/json"
      ] ++ authHeaders ++ ["--data-binary", "@-"])
   checkClockDriftError out
+  checkHttpStatus "PATCH" path exitCode status out err
   return (exitCode, out, err)
 
 curlPut :: String -> String -> String -> IO (ExitCode, String, String)
-curlPut apiKey url body = do
+curlPut _apiKey url body = do
   (publicKey, secretKey) <- getApiKeys
   let path = drop (length apiBase) url
   authHeaders <- buildAuthHeaders publicKey secretKey "PUT" path body
-  (exitCode, _, out, err) <- curlRunWithInput body
+  (exitCode, status, out, err) <- curlRunWithInput body
     ([ "-X", "PUT"
      , url
      , "-H", "Content-Type: text/plain"
      ] ++ authHeaders ++ ["--data-binary", "@-"])
   checkClockDriftError out
+  checkHttpStatus "PUT" path exitCode status out err
   return (exitCode, out, err)
 
 -- Result type for sudo challenge operations
@@ -2028,12 +2101,20 @@ handleSudoChallenge response method endpoint body = do
             _ -> [apiBase ++ endpoint]
 
       let stdinBody = if method == "POST" then body else ""
-      (exitCode, _, retryStdout, _) <-
+      (exitCode, retryStatus, retryStdout, _) <-
         curlRunWithInput stdinBody (baseArgs ++ authHeaders ++ sudoArgs)
 
-      if exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
+      if exitCode == ExitSuccess && retryStatus >= 200 && retryStatus < 300
+           && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') retryStdout)
         then return $ SudoSuccess retryStdout
-        else return $ SudoError retryStdout
+        else return $ SudoError (sudoHttpError method endpoint retryStatus retryStdout)
+
+-- | Message for a non-2xx (or no-response) sudo-route result
+sudoHttpError :: String -> String -> Int -> String -> String
+sudoHttpError method path status body
+  | status == 0 = "no HTTP response for " ++ method ++ " " ++ path
+  | null body = "HTTP " ++ show status ++ " from " ++ method ++ " " ++ path
+  | otherwise = "HTTP " ++ show status ++ " from " ++ method ++ " " ++ path ++ ": " ++ take 2000 body
 
 -- Curl DELETE with 428 handling
 curlDeleteWithSudo :: String -> String -> IO SudoResult
@@ -2048,7 +2129,9 @@ curlDeleteWithSudo apiKey url = do
 
   if httpCode == 428
     then handleSudoChallenge body "DELETE" path ""
-    else return $ SudoSuccess body
+    else if httpCode >= 200 && httpCode < 300
+      then return $ SudoSuccess body
+      else return $ SudoError (sudoHttpError "DELETE" path httpCode body)
 
 -- Curl POST with 428 handling
 curlPostWithSudo :: String -> String -> String -> IO SudoResult
@@ -2067,7 +2150,9 @@ curlPostWithSudo apiKey url body = do
 
   if httpCode == 428
     then handleSudoChallenge bodyStr "POST" path body
-    else return $ SudoSuccess bodyStr
+    else if httpCode >= 200 && httpCode < 300
+      then return $ SudoSuccess bodyStr
+      else return $ SudoError (sudoHttpError "POST" path httpCode bodyStr)
 
 -- Vault helper functions
 maxEnvContentSize :: Int

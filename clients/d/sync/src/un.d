@@ -658,7 +658,15 @@ CurlResult curlCapture(string cmd, bool reportAndExit = true) {
 string execCurl(string cmd) {
     // Capture status + headers for API curl calls that don't already set -w.
     bool trackStatus = cmd.startsWith("curl ") && !cmd.canFind(" -w ");
-    string output = trackStatus ? curlCapture(cmd).body : runShell(cmd).output;
+    string output;
+    int status = 200;
+    if (trackStatus) {
+        auto r = curlCapture(cmd);
+        output = r.body;
+        status = r.status;
+    } else {
+        output = runShell(cmd).output;
+    }
 
     // Check for timestamp authentication errors
     import std.algorithm : canFind;
@@ -673,6 +681,17 @@ string execCurl(string cmd) {
         exit(1);
     }
 
+    // Fail loudly on any non-2xx (status 0 = no HTTP response at all).
+    if (status < 200 || status >= 300) {
+        if (status == 0) {
+            stderr.writefln("%sError: request failed (no HTTP response from server)%s", RED, RESET);
+        } else {
+            stderr.writefln("%sError: HTTP %d%s", RED, status, RESET);
+        }
+        if (!output.strip().empty) stderr.writeln(output.strip());
+        exit(1);
+    }
+
     return output;
 }
 
@@ -681,7 +700,8 @@ CurlResult execCurlWithStatus(string cmd) {
 }
 
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries request
-bool handleSudoChallenge(string method, string path, string bodyContent, string publicKey, string secretKey, string response) {
+bool handleSudoChallenge(string method, string path, string bodyContent, string publicKey, string secretKey, string response,
+                         string* outResponse = null) {
     // Extract challenge_id from response
     string challengeId = extractJsonField(response, "challenge_id");
 
@@ -729,6 +749,7 @@ bool handleSudoChallenge(string method, string path, string bodyContent, string 
     }
 
     auto retryResult = execCurlWithStatus(cmd);
+    if (outResponse !is null) *outResponse = retryResult.body;
 
     if (retryResult.status >= 200 && retryResult.status < 300) {
         writefln("%sOperation completed successfully%s", GREEN, RESET);
@@ -747,7 +768,8 @@ bool handleSudoChallenge(string method, string path, string bodyContent, string 
 }
 
 // Execute a destructive operation that may require sudo OTP confirmation
-bool execDestructiveCurl(string method, string path, string bodyContent, string publicKey, string secretKey, string successMsg) {
+bool execDestructiveCurl(string method, string path, string bodyContent, string publicKey, string secretKey, string successMsg,
+                         string* outResponse = null) {
     string authHeaders = buildAuthHeaders(method, path, bodyContent, publicKey, secretKey);
 
     string cmd;
@@ -762,10 +784,16 @@ bool execDestructiveCurl(string method, string path, string bodyContent, string 
     }
 
     auto result = execCurlWithStatus(cmd);
+    if (outResponse !is null) *outResponse = result.body;
 
     // Handle 428 sudo challenge
     if (result.status == 428) {
-        return handleSudoChallenge(method, path, bodyContent, publicKey, secretKey, result.body);
+        return handleSudoChallenge(method, path, bodyContent, publicKey, secretKey, result.body, outResponse);
+    }
+
+    if (result.status == 0) {
+        stderr.writefln("%sError: request failed (no HTTP response from server)%s", RED, RESET);
+        return false;
     }
 
     if (result.status >= 200 && result.status < 300) {
@@ -782,6 +810,15 @@ bool execDestructiveCurl(string method, string path, string bodyContent, string 
         if (!result.body.empty) stderr.writeln(result.body);
     }
     return false;
+}
+
+// Library form of execDestructiveCurl: handles 428 sudo OTP, returns our
+// final response body on 2xx, and exits non-zero (error already on stderr)
+// on any other status.
+string libDestructiveCurl(string method, string path, string publicKey, string secretKey) {
+    string response;
+    if (!execDestructiveCurl(method, path, "", publicKey, secretKey, "", &response)) exit(1);
+    return response;
 }
 
 bool execCurlPut(string endpoint, string body, string publicKey, string secretKey) {
@@ -928,9 +965,7 @@ string sessionCreate(string shell, string network, string publicKey, string secr
 
 string sessionDestroy(string sessionId, string publicKey, string secretKey) {
     string path = format("/sessions/%s", pathId(sessionId));
-    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("DELETE", path, publicKey, secretKey);
 }
 
 string sessionFreeze(string sessionId, string publicKey, string secretKey) {
@@ -998,9 +1033,7 @@ string serviceCreate(string name, string ports, string bootstrap, string network
 
 string serviceDestroy(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s", pathId(serviceId));
-    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("DELETE", path, publicKey, secretKey);
 }
 
 string serviceFreeze(string serviceId, string publicKey, string secretKey) {
@@ -1026,9 +1059,7 @@ string serviceLock(string serviceId, string publicKey, string secretKey) {
 
 string serviceUnlock(string serviceId, string publicKey, string secretKey) {
     string path = format("/services/%s/unlock", pathId(serviceId));
-    string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("POST", path, publicKey, secretKey);
 }
 
 string serviceRedeploy(string serviceId, string bootstrap, string publicKey, string secretKey) {
@@ -1053,7 +1084,15 @@ string serviceExecute(string serviceId, string command, int timeoutMs, string pu
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
-    return execCurl(cmd);
+    string result = execCurl(cmd);
+    // HTTP 202 {"job_id": ...} without stdout: poll GET /jobs/:id until terminal.
+    JSONValue root;
+    try { root = parseJSON(result); } catch (Exception) { return result; }
+    if (root.type == JSONType.object && !jStr(root, "job_id").empty &&
+        ("stdout" in root.object) is null) {
+        return pollServiceJob(jStr(root, "job_id"), publicKey, secretKey).toString();
+    }
+    return result;
 }
 
 string serviceResize(string serviceId, int vcpu, string publicKey, string secretKey) {
@@ -1108,9 +1147,7 @@ string snapshotRestore(string snapshotId, string publicKey, string secretKey) {
 
 string snapshotDelete(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s", pathId(snapshotId));
-    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("DELETE", path, publicKey, secretKey);
 }
 
 string snapshotLock(string snapshotId, string publicKey, string secretKey) {
@@ -1122,9 +1159,7 @@ string snapshotLock(string snapshotId, string publicKey, string secretKey) {
 
 string snapshotUnlock(string snapshotId, string publicKey, string secretKey) {
     string path = format("/snapshots/%s/unlock", pathId(snapshotId));
-    string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("POST", path, publicKey, secretKey);
 }
 
 string snapshotClone(string snapshotId, string cloneType, string name, string ports, string shell, string publicKey, string secretKey) {
@@ -1166,9 +1201,7 @@ string imagePublish(string sourceType, string sourceId, string name, string desc
 
 string imageDelete(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s", pathId(imageId));
-    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("DELETE", path, publicKey, secretKey);
 }
 
 string imageLock(string imageId, string publicKey, string secretKey) {
@@ -1180,9 +1213,7 @@ string imageLock(string imageId, string publicKey, string secretKey) {
 
 string imageUnlock(string imageId, string publicKey, string secretKey) {
     string path = format("/images/%s/unlock", pathId(imageId));
-    string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
-    return execCurl(cmd);
+    return libDestructiveCurl("POST", path, publicKey, secretKey);
 }
 
 string imageSetVisibility(string imageId, string visibility, string publicKey, string secretKey) {
@@ -1567,7 +1598,9 @@ int cmdPaasLogs(string[] args, string publicKey, string secretKey) {
 string validateKeysFn(string publicKey, string secretKey) {
     string authHeaders = buildAuthHeaders("POST", "/keys/validate", "", publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ "/keys/validate"), authHeaders);
-    return execCurl(cmd);
+    // Status-inspecting caller: return our body for any status (401/403 mean
+    // invalid keys); 402 / 429 / credit-403 still exit via curlCapture.
+    return curlCapture(cmd).body;
 }
 
 // Utility functions
@@ -1902,10 +1935,8 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
 
     if (!kill.empty) {
         string path = format("/sessions/%s", pathId(kill));
-        string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
-        string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ "/sessions/" ~ kill), authHeaders);
-        execCurl(cmd);
-        writefln("%sSession terminated: %s%s", GREEN, kill, RESET);
+        if (!execDestructiveCurl("DELETE", path, "", publicKey, secretKey,
+                                 format("Session terminated: %s", kill))) exit(1);
         return;
     }
 

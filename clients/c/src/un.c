@@ -5624,7 +5624,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
         return NULL;
     }
 
-    if (http_code != 200 && http_code != 201) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error(http_code, response.data);
         free(response.data);
         return NULL;
@@ -7683,7 +7683,7 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    if (http_code != 202) {
+    if (http_code != 200 && http_code != 202) {
         print_http_error(http_code, response.data);
         free(response.data);
         return 1;
@@ -7691,12 +7691,19 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
 
     // Extract job_id from response
     char *job_id = extract_json_string(response.data, "job_id");
-    free(response.data);
 
     if (!job_id) {
+        // Synchronous result (200, or 202 with inline stdout): print directly
+        if (strstr(response.data, "\"stdout\"") || http_code == 200) {
+            int sync_ret = parse_and_print_response(response.data, 0, NULL, NULL);
+            free(response.data);
+            return sync_ret;
+        }
+        free(response.data);
         fprintf(stderr, "Error: No job_id in response\n");
         return 1;
     }
+    free(response.data);
 
     fprintf(stderr, "job %s\n", job_id);
 
@@ -7785,7 +7792,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK || http_code != 202) {
+    if (res != CURLE_OK || (http_code != 200 && http_code != 202)) {
         if (res != CURLE_OK) {
             fprintf(stderr, "Error: %s\n", curl_easy_strerror(res));
         } else {
@@ -7796,9 +7803,14 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     }
 
     char *job_id = extract_json_string(response.data, "job_id");
-    free(response.data);
 
-    if (!job_id) return NULL;
+    if (!job_id) {
+        // Synchronous result (200, or 202 with inline stdout): no polling needed
+        char *inline_out = extract_json_string(response.data, "stdout");
+        free(response.data);
+        return inline_out;
+    }
+    free(response.data);
     if (!is_safe_path_segment(job_id)) {
         fprintf(stderr, "Error: server returned an invalid job id\n");
         free(job_id);
@@ -8409,7 +8421,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
         return 1;
     }
 
-    if (http_code != 200 && http_code != 201) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, " failed\n");
         print_http_error(http_code, response.data);
         free(response.data);
@@ -8514,7 +8526,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
         return 1;
     }
 
-    if (http_code != 200 && http_code != 201) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, " failed\n");
         print_http_error(http_code, response.data);
         free(response.data);
@@ -8700,7 +8712,7 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
         return 1;
     }
 
-    if (http_code != 200 && http_code != 201) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, " failed\n");
         print_http_error(http_code, response.data);
         free(response.data);
@@ -12804,7 +12816,7 @@ unsandbox_session_t *unsandbox_session_create(
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK || (http_code != 200 && http_code != 201)) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         set_last_error("Failed to create session: HTTP %ld", http_code);
         free(response.data);
         return NULL;
@@ -13659,7 +13671,7 @@ char *unsandbox_snapshot_session(
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK || (http_code != 200 && http_code != 201)) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         set_last_error("Failed to create snapshot: HTTP %ld", http_code);
         free(response.data);
         return NULL;
@@ -13753,7 +13765,7 @@ char *unsandbox_snapshot_service(
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK || (http_code != 200 && http_code != 201)) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         set_last_error("Failed to create snapshot: HTTP %ld", http_code);
         free(response.data);
         return NULL;
@@ -13857,7 +13869,7 @@ char *unsandbox_snapshot_clone(
     curl_easy_cleanup(curl);
     free_credentials(creds);
 
-    if (res != CURLE_OK || (http_code != 200 && http_code != 201)) {
+    if (res != CURLE_OK || http_code < 200 || http_code >= 300) {
         set_last_error("Failed to clone snapshot: HTTP %ld", http_code);
         free(response.data);
         return NULL;
