@@ -45,6 +45,7 @@
 
 import os
 import crypto.hmac
+import crypto.rand
 import crypto.sha256
 import encoding.base64
 import net.http
@@ -148,6 +149,62 @@ fn detect_language(filename string) !string {
 		return lang
 	}
 	return error('Cannot detect language from file extension')
+}
+
+// Resource IDs are interpolated into URL paths (/jobs/ID, /sessions/ID,
+// /services/ID, /snapshots/ID, /images/ID). Reject anything that could
+// escape its path segment: empty, over 256 chars, "..", or any byte
+// outside [A-Za-z0-9._-].
+fn validate_path_id(id string) !string {
+	if id.len == 0 {
+		return error('resource ID must not be empty')
+	}
+	if id.len > 256 {
+		return error('resource ID longer than 256 characters')
+	}
+	if id.contains('..') {
+		return error('resource ID must not contain ".."')
+	}
+	for c in id {
+		ok := c.is_letter() || c.is_digit() || c == `.` || c == `_` || c == `-`
+		if !ok {
+			return error('resource ID contains invalid character (allowed: A-Z a-z 0-9 . _ -)')
+		}
+	}
+	return id
+}
+
+// Validate every non-empty ID; print a clean error and exit(1) on the first bad one.
+fn require_path_ids(ids []string) {
+	for id in ids {
+		if id == '' {
+			continue
+		}
+		validate_path_id(id) or {
+			eprintln('${red}Error: invalid resource ID: ${err}${reset}')
+			exit(1)
+		}
+	}
+}
+
+// Create a fresh private (0700) directory under the system temp dir, named
+// with a CSPRNG nonce. os.mkdir (not mkdir_all) fails if the name already
+// exists, so a pre-planted dir/symlink is never reused; we retry on
+// collision and give up cleanly after 16 attempts.
+fn make_private_temp_dir(prefix string) !string {
+	base := os.temp_dir()
+	for _ in 0 .. 16 {
+		nonce := rand.bytes(16) or { return error('cannot read random bytes: ${err}') }
+		dir := os.join_path(base, '${prefix}_${nonce.hex()}')
+		os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
+			if os.exists(dir) || os.is_link(dir) {
+				continue
+			}
+			return error('cannot create temp dir ${dir}: ${err}')
+		}
+		return dir
+	}
+	return error('cannot create unique temp dir after 16 attempts')
 }
 
 fn escape_json(s string) string {
@@ -425,8 +482,7 @@ fn curl_cfg_quote(s string) string {
 // written to a 0600 file in our private temp dir and handed to curl with -K,
 // so secrets never appear on curl's argv (visible in ps / /proc).
 fn curl_capture_cfg(cmd string, body string, cfg string) CurlResponse {
-	dir := os.join_path(os.temp_dir(), 'un_v_${os.getpid()}_${time.now().unix_nano()}')
-	os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
+	dir := make_private_temp_dir('un_v') or {
 		eprintln('Error: cannot create temp dir: ${err}')
 		return CurlResponse{
 			exit_code: 1
@@ -694,6 +750,7 @@ fn exec_curl_put(endpoint string, body string, public_key string, secret_key str
 }
 
 fn service_env_set(service_id string, content string, public_key string, secret_key string) bool {
+	require_path_ids([service_id])
 	endpoint := '/services/${service_id}/env'
 	return exec_curl_put(endpoint, content, public_key, secret_key)
 }
@@ -701,6 +758,7 @@ fn service_env_set(service_id string, content string, public_key string, secret_
 fn cmd_service_env(action string, target string, svc_envs []string, svc_env_file string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
+	require_path_ids([target])
 
 	match action {
 		'status' {
@@ -985,6 +1043,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 fn cmd_session(list bool, kill string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
+	require_path_ids([kill])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/sessions', '', secret_key)
@@ -1030,6 +1089,8 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
+	require_path_ids([info, logs, tail, sleep, wake, destroy, resize, execute, dump_bootstrap,
+		set_unfreeze_on_demand_id])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/services', '', secret_key)
@@ -1281,6 +1342,7 @@ fn get_secret_key() string {
 fn cmd_snapshot(list bool, info string, session string, service string, restore string, delete string, lock_id string, unlock_id string, clone string, clone_type string, name string, ports string, hot bool, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
+	require_path_ids([info, session, service, restore, delete, lock_id, unlock_id, clone])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/snapshots', '', secret_key)
@@ -1653,8 +1715,7 @@ fn stream_paas_logs(source string, grep string, level string, pub_key string, se
 	// Auth headers go in a 0600 -K config inside a private 0700 dir (never
 	// on curl's argv); our config is unlinked as soon as curl has read it and
 	// our whole dir is removed on return.
-	dir := os.join_path(os.temp_dir(), 'un_v_logs_${os.getpid()}_${time.now().unix_nano()}')
-	os.mkdir(dir, os.MkdirParams{ mode: 0o700 }) or {
+	dir := make_private_temp_dir('un_v_logs') or {
 		eprintln('Error: cannot create temp dir: ${err}')
 		return 1
 	}
@@ -1893,13 +1954,17 @@ fn cmd_version() {
 	println('Portal: ${portal_base}')
 }
 
-fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id string, publish string, source_type string, visibility_id string, visibility_mode string, spawn_id string, clone string, name string, ports string, grant string, revoke string, trusted string, trusted_key string, transfer string, to_key string, api_key string) {
+fn cmd_image(list bool, list_filter string, info string, delete string, lock_id string, unlock_id string, publish string, source_type string, visibility_id string, visibility_mode string, spawn_id string, clone string, name string, ports string, grant string, revoke string, trusted string, trusted_key string, transfer string, to_key string, description string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
+	require_path_ids([info, delete, lock_id, unlock_id, visibility_id, spawn_id, clone, grant,
+		revoke, trusted, transfer])
 
 	if list {
-		sig_prefix := signed_shell_prefix('GET', '/images', '', secret_key)
-		cmd := sig_prefix + curl_base('GET', '/images', pub_key)
+		// --owned / --shared / --public narrow our listing to /images/{filter}.
+		list_path := if list_filter != '' { '/images/${list_filter}' } else { '/images' }
+		sig_prefix := signed_shell_prefix('GET', list_path, '', secret_key)
+		cmd := sig_prefix + curl_base('GET', list_path, pub_key)
 		println(exec_curl(cmd))
 		return
 	}
@@ -1952,6 +2017,9 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 		if name != '' {
 			json += ',"name":"${escape_json(name)}"'
 		}
+		if description != '' {
+			json += ',"description":"${escape_json(description)}"'
+		}
 		json += '}'
 		sig_prefix := signed_shell_prefix('POST', '/images', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
@@ -1987,11 +2055,14 @@ fn cmd_image(list bool, info string, delete string, lock_id string, unlock_id st
 	}
 
 	if clone != '' {
-		mut json := '{'
+		mut fields := []string{}
 		if name != '' {
-			json += '"name":"${escape_json(name)}"'
+			fields << '"name":"${escape_json(name)}"'
 		}
-		json += '}'
+		if description != '' {
+			fields << '"description":"${escape_json(description)}"'
+		}
+		json := '{' + fields.join(',') + '}'
 		sig_prefix := signed_shell_prefix('POST', '/images/${clone}/clone', json, secret_key)
 		cmd := sig_prefix + curl_base('POST', '/images/' + clone + '/clone', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		result := exec_curl_body(cmd, json)
@@ -2569,6 +2640,9 @@ fn main() {
 		eprintln('')
 		eprintln('Image commands:')
 		eprintln('  image --list              List all images')
+		eprintln('  image --owned             List images we own')
+		eprintln('  image --shared            List images shared with us')
+		eprintln('  image --public            List public images')
 		eprintln('  image --info ID           Get image details')
 		eprintln('  image --delete ID         Delete an image')
 		eprintln('  image --lock ID           Lock image to prevent deletion')
@@ -2577,6 +2651,7 @@ fn main() {
 		eprintln('  image --visibility ID MODE  Set visibility (private/unlisted/public)')
 		eprintln('  image --spawn ID --name NAME  Spawn service from image')
 		eprintln('  image --clone ID --name NAME  Clone an image')
+		eprintln('  --description TEXT        Description for published or cloned image')
 		exit(1)
 	}
 
@@ -2888,11 +2963,31 @@ fn main() {
 		mut trusted_key := ''
 		mut transfer := ''
 		mut to_key := ''
+		mut list_filter := ''
+		mut description := ''
 
 		mut i := 2
 		for i < args.len {
 			match args[i] {
 				'--list', '-l' { list = true }
+				'--owned' {
+					list = true
+					list_filter = 'owned'
+				}
+				'--shared' {
+					list = true
+					list_filter = 'shared'
+				}
+				'--public' {
+					list = true
+					list_filter = 'public'
+				}
+				'--description' {
+					i++
+					if i < args.len {
+						description = args[i]
+					}
+				}
 				'--info' {
 					i++
 					info = args[i]
@@ -2977,7 +3072,7 @@ fn main() {
 			i++
 		}
 
-		cmd_image(list, info, delete, lock_id, unlock_id, publish, source_type, visibility_id, visibility_mode, spawn_id, clone, name, ports, grant, revoke, trusted, trusted_key, transfer, to_key, api_key)
+		cmd_image(list, list_filter, info, delete, lock_id, unlock_id, publish, source_type, visibility_id, visibility_mode, spawn_id, clone, name, ports, grant, revoke, trusted, trusted_key, transfer, to_key, description, api_key)
 		return
 	}
 

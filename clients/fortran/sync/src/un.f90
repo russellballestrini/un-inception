@@ -115,6 +115,8 @@ module unsandbox_sdk
     public :: detect_language
     public :: api_base_url
     public :: set_env
+    public :: valid_path_id
+    public :: validate_path_id
     public :: normalize_os
 
     ! API configuration
@@ -331,6 +333,49 @@ contains
 
         rc = c_setenv(trim(name) // c_null_char, value // c_null_char, 1_c_int)
     end subroutine set_env
+
+    !--------------------------------------------------------------------------
+    ! Function: valid_path_id
+    ! Description: True when id is safe to splice into a URL path segment
+    !              (/jobs/ID, /sessions/ID, /services/ID, /snapshots/ID,
+    !              /images/ID): 1..256 chars of [A-Za-z0-9._-], no "..".
+    !--------------------------------------------------------------------------
+    logical function valid_path_id(id)
+        character(len=*), intent(in) :: id
+        integer :: k, n
+        character :: c
+
+        valid_path_id = .false.
+        n = len_trim(id)
+        if (n < 1 .or. n > 256) return
+        if (index(id(1:n), '..') > 0) return
+        do k = 1, n
+            c = id(k:k)
+            if (.not. ((c >= 'A' .and. c <= 'Z') .or. (c >= 'a' .and. c <= 'z') .or. &
+                       (c >= '0' .and. c <= '9') .or. c == '.' .or. c == '_' .or. c == '-')) return
+        end do
+        valid_path_id = .true.
+    end function valid_path_id
+
+    !--------------------------------------------------------------------------
+    ! Subroutine: validate_path_id
+    ! Description: CLI guard: print a clean error and exit 1 when id is not a
+    !              valid path segment (see valid_path_id).
+    !--------------------------------------------------------------------------
+    subroutine validate_path_id(id, what)
+        character(len=*), intent(in) :: id, what
+        integer :: n
+
+        if (valid_path_id(id)) return
+        n = min(len_trim(id), 64)
+        if (n > 0) then
+            write(0, '(5A)') 'Error: invalid ', trim(what), ' ID: "', id(1:n), &
+                '" (1-256 chars of A-Z a-z 0-9 . _ -, no "..")'
+        else
+            write(0, '(3A)') 'Error: invalid ', trim(what), ' ID: empty'
+        end if
+        stop 1
+    end subroutine validate_path_id
 
     !--------------------------------------------------------------------------
     ! Subroutine: export_request_env
@@ -898,6 +943,11 @@ contains
         info%job_id = job_id
 
         call export_request_env(self%public_key)
+        if (.not. valid_path_id(job_id)) then
+            write(0, '(A)') 'Error: invalid job ID (1-256 chars of A-Z a-z 0-9 . _ -, no "..")'
+            status = 1
+            return
+        end if
         call set_env('UN_JOB_ID', trim(job_id))
         write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
@@ -935,6 +985,12 @@ contains
         status = 0
 
         call export_request_env(self%public_key)
+        if (.not. valid_path_id(job_id)) then
+            write(0, '(A)') 'Error: invalid job ID (1-256 chars of A-Z a-z 0-9 . _ -, no "..")'
+            status = 1
+            result%success = .false.
+            return
+        end if
         call set_env('UN_JOB_ID', trim(job_id))
 
         ! Use shell loop for polling with exponential backoff
@@ -977,6 +1033,11 @@ contains
         character(len=4096) :: cmd
 
         call export_request_env(self%public_key)
+        if (.not. valid_path_id(job_id)) then
+            write(0, '(A)') 'Error: invalid job ID (1-256 chars of A-Z a-z 0-9 . _ -, no "..")'
+            status = 1
+            return
+        end if
         call set_env('UN_JOB_ID', trim(job_id))
         write(cmd, '(40A)') &
             'TS=$(date +%s); ', &
@@ -1352,6 +1413,7 @@ contains
         write(*, '(A)') '  --unlock ID         Unlock image'
         write(*, '(A)') '  --publish ID        Publish (requires --source-type)'
         write(*, '(A)') '  --source-type TYPE  Source: service or snapshot'
+        write(*, '(A)') '  --description TEXT  Description for --publish'
         write(*, '(A)') '  --visibility ID MODE  Set: private/unlisted/public'
         write(*, '(A)') '  --spawn ID          Spawn service from image'
         write(*, '(A)') '  --clone ID          Clone an image'
@@ -1455,7 +1517,8 @@ contains
 
     subroutine handle_session()
         character(len=8192) :: full_cmd
-        character(len=256) :: arg, session_id
+        character(len=256) :: arg
+        character(len=1024) :: session_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: public_key, secret_key, input_files
         integer :: i, stat
         logical :: list_mode, kill_mode
@@ -1505,6 +1568,7 @@ contains
         end if
 
         ! Ids, -f paths and os reach our scripts through the environment
+        if (len_trim(session_id) > 0) call validate_path_id(session_id, 'session')
         call set_env('UN_ID', trim(session_id))
         call set_env('UN_FILES', trim(input_files))
         call set_env('UN_OS', trim(target_os))
@@ -1550,7 +1614,8 @@ contains
 
     subroutine handle_service()
         character(len=8192) :: full_cmd
-        character(len=256) :: arg, service_id, operation, service_type, service_name
+        character(len=256) :: arg, operation, service_type, service_name
+        character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: input_files, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         integer :: i, stat, resize_vcpu
@@ -1693,6 +1758,8 @@ contains
 
         ! Every user-supplied value reaches our scripts through the
         ! environment and is referenced there double-quoted ("$UN_ID")
+        if (len_trim(service_id) > 0) call validate_path_id(service_id, 'service')
+        if (len_trim(env_action) > 0) call validate_path_id(env_target, 'service')
         call set_env('UN_ID', trim(service_id))
         call set_env('UN_TARGET', trim(env_target))
         call set_env('UN_ENVS', trim(svc_envs))
@@ -1892,6 +1959,7 @@ contains
                 '--data-binary @-) || exit 1; ', &
                 'SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); ', &
                 'if [ -n "$SVC_ID" ]; then ', &
+                'case "$SVC_ID" in *[!A-Za-z0-9._-]*|*..*) echo "Error: invalid service ID in response" >&2; exit 1;; esac; ', &
                 'printf "\033[32m%s\033[0m\n" "$SVC_ID created"; ', &
                 'ENV_CONTENT=""; ', &
                 'ENV_LINES="$UN_ENVS"; ', &
@@ -1921,7 +1989,8 @@ contains
 
     subroutine handle_snapshot()
         character(len=8192) :: full_cmd
-        character(len=256) :: arg, snapshot_id, operation, clone_type, name, ports, shell
+        character(len=256) :: arg, operation, clone_type, name, ports, shell
+        character(len=1024) :: snapshot_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: public_key, secret_key
         integer :: i, stat
         logical :: list_mode
@@ -1996,6 +2065,7 @@ contains
         end if
 
         ! Every user-supplied value reaches our scripts via the environment
+        if (len_trim(snapshot_id) > 0) call validate_path_id(snapshot_id, 'snapshot')
         call set_env('UN_ID', trim(snapshot_id))
         call set_env('UN_TYPE', trim(clone_type))
         call set_env('UN_NAME', trim(name))
@@ -2121,13 +2191,16 @@ contains
 
     subroutine handle_image()
         character(len=8192) :: full_cmd
-        character(len=256) :: arg, image_id, operation, source_type, name, ports, visibility_mode
+        character(len=256) :: arg, operation, source_type, name, ports, visibility_mode
+        character(len=1024) :: image_id   ! wide enough to catch > 256-char IDs
+        character(len=2048) :: description
         character(len=256) :: image_filter, access_key
         character(len=1024) :: public_key, secret_key
         integer :: i, stat
         logical :: list_mode
 
         image_id = ''
+        description = ''
         operation = ''
         source_type = ''
         name = ''
@@ -2179,6 +2252,10 @@ contains
                 if (i < arg_count()) then
                     call get_arg(i+1, source_type)
                 end if
+            else if (trim(arg) == '--description') then
+                if (i < arg_count()) then
+                    call get_arg(i+1, description)
+                end if
             else if (trim(arg) == '--visibility') then
                 operation = 'visibility'
                 if (i < arg_count()) then
@@ -2225,7 +2302,9 @@ contains
         end do
 
         ! Every user-supplied value reaches our scripts via the environment
+        if (len_trim(image_id) > 0) call validate_path_id(image_id, 'image')
         call set_env('UN_ID', trim(image_id))
+        call set_env('UN_DESC', trim(description))
         call set_env('UN_SRC_TYPE', trim(source_type))
         call set_env('UN_NAME', trim(name))
         call set_env('UN_PORTS', trim(ports))
@@ -2321,7 +2400,8 @@ contains
             end if
             write(full_cmd, '(25A)') &
                 'BODY=$(jq -cn --arg t "$UN_SRC_TYPE" --arg i "$UN_ID" --arg n "$UN_NAME" ', &
-                '''{source_type: $t, source_id: $i} + (if $n != "" then {name: $n} else {} end)'') ', &
+                '''{source_type: $t, source_id: $i} + (if $n != "" then {name: $n} else {} end) + ', &
+                '(env.UN_DESC as $d | if $d != "" then {description: $d} else {} end)'') ', &
                 '|| exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/images:$BODY" | sh -c "$UNSB_HMAC"); ', &
