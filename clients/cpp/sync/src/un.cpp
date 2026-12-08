@@ -3843,7 +3843,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--clone" && i+1 < argc) clone = argv[++i];
             else if (arg == "--name" && i+1 < argc) name = argv[++i];
             else if (arg == "--ports" && i+1 < argc) ports = argv[++i];
-            else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
@@ -3887,7 +3887,7 @@ int main(int argc, char* argv[]) {
             }
             else if (arg == "--shell" && i+1 < argc) shell = argv[++i];
             else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
-            else if (arg == "-n" && i+1 < argc) network = argv[++i];
+            else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
             else if (arg == "-v" || arg == "--vcpu") {
                 if (i+1 >= argc) {
                     cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
@@ -3910,7 +3910,7 @@ int main(int argc, char* argv[]) {
             }
             else if (arg == "--tmux") tmux = true;
             else if (arg == "--screen") screen = true;
-            else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
@@ -3993,7 +3993,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--redeploy" && i+1 < argc) redeploy = argv[++i];
             else if (arg == "--dump-bootstrap" && i+1 < argc) dump_bootstrap = argv[++i];
             else if (arg == "--dump-file" && i+1 < argc) dump_file = argv[++i];
-            else if (arg == "-n" && i+1 < argc) network = argv[++i];
+            else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
             else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
             else if (arg == "--set-unfreeze-on-demand" && i+1 < argc) set_unfreeze_on_demand_id = argv[++i];
             else if (arg == "--enabled" && i+1 < argc) {
@@ -4004,7 +4004,7 @@ int main(int argc, char* argv[]) {
                 string val = argv[++i];
                 unfreeze_on_demand = (val == "true") ? 1 : 0;
             }
-            else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
@@ -4030,7 +4030,7 @@ int main(int argc, char* argv[]) {
             if (arg == "--buy-credit") buy_credit = true;
             else if (arg == "--rotate") rotate = true;
             else if (arg == "--otp" && i+1 < argc) otp = argv[++i];
-            else if (arg == "-k" && i+1 < argc) { public_key = argv[++i]; creds_csv_path.clear(); }
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) { public_key = kv; creds_csv_path.clear(); } }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
@@ -4045,7 +4045,7 @@ int main(int argc, char* argv[]) {
         for (int i = 2; i < argc; i++) {
             string arg = argv[i];
             if (arg == "--json") json_output = true;
-            else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
+            else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         }
 
@@ -4077,9 +4077,9 @@ int main(int argc, char* argv[]) {
             out_dir = dir;
             artifacts = true;  // -o/--output implies -a
         }
-        else if (arg == "-n" && i+1 < argc) network = argv[++i];
+        else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
         else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
-        else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
+        else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
         else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         else if (arg[0] == '-') {
             cerr << RED << "Unknown option: " << arg << RESET << endl;

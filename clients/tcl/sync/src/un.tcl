@@ -948,7 +948,19 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""} {vcpu ""} {env_pairs ""} {env_file_content ""}} {
+    # Read a file and return a JSON object {"filename":..., "content":<base64>}
+    proc encode_input_file {path {keep_path 0}} {
+        set fh [open $path rb]
+        set raw [read $fh]
+        close $fh
+        set fname [expr {$keep_path ? $path : [file tail $path]}]
+        set b64 [string map {"\n" "" "\r" ""} [binary encode base64 $raw]]
+        return [::json::write object \
+            filename [::json::write string $fname] \
+            content [::json::write string $b64]]
+    }
+
+    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""} {vcpu ""} {env_pairs ""} {env_file_content ""} {network_mode ""} {input_files ""}} {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
@@ -998,6 +1010,22 @@ namespace eval Un {
         if {$env_file_content ne ""} {
             set body [string range [string trimright $body] 0 end-1]
             append body ",\"env_file\":[::json::write string $env_file_content]\}"
+        }
+        if {$network_mode ne ""} {
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"network_mode\":[::json::write string $network_mode]\}"
+        }
+        if {[llength $input_files] > 0} {
+            set file_items {}
+            foreach item $input_files {
+                if {[string index [string trimleft $item] 0] eq "\{"} {
+                    lappend file_items $item
+                } else {
+                    lappend file_items [encode_input_file $item]
+                }
+            }
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"input_files\":[::json::write array {*}$file_items]\}"
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -1887,6 +1915,8 @@ Requires a partner API key with log access enabled."
         set env_pairs [dict create]
         set env_file ""
         set env_file_content ""
+        set network_mode ""
+        set input_files {}
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1943,6 +1973,27 @@ Requires a partner API key with log access enabled."
                     }
                     incr i
                     set env_file [lindex $args $i]
+                }
+                -n - --network {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires a network mode${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set network_mode [lindex $args $i]
+                }
+                -f {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: -f requires a file path${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set fpath [lindex $args $i]
+                    if {[catch {encode_input_file $fpath} encoded]} {
+                        puts stderr "${RED}Error: Failed to read input file '$fpath': $encoded${RESET}"
+                        exit 1
+                    }
+                    lappend input_files $encoded
                 }
                 --name { incr i; set name [lindex $args $i] }
                 --ports { incr i; set ports [lindex $args $i] }
@@ -2071,11 +2122,11 @@ Requires a partner API key with log access enabled."
                         puts stderr "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}"
                         exit 1
                     }
-                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content $svc_vcpu $env_pairs $env_file_content]
+                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content $svc_vcpu $env_pairs $env_file_content $network_mode $input_files]
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }
@@ -2568,22 +2619,11 @@ Environment:
                         dict set exec_env [string range $val 0 [expr {$eq - 1}]] [string range $val [expr {$eq + 1}] end]
                     }
                     -f - --file - -F - --file-path {
-                        if {[catch {
-                            set fh [open $val rb]
-                            set raw [read $fh]
-                            close $fh
-                        } err]} {
-                            puts stderr "${RED}Error: Failed to read input file '$val': $err${RESET}"
+                        if {[catch {encode_input_file $val [expr {$a in {-F --file-path}}]} encoded]} {
+                            puts stderr "${RED}Error: Failed to read input file '$val': $encoded${RESET}"
                             exit 1
                         }
-                        if {$a in {-F --file-path}} {
-                            set fname $val
-                        } else {
-                            set fname [file tail $val]
-                        }
-                        lappend exec_files [::json::write object \
-                            filename [::json::write string $fname] \
-                            content [::json::write string [binary encode base64 $raw]]]
+                        lappend exec_files $encoded
                     }
                     -n - --network { set exec_network $val }
                     -v - --vcpu {

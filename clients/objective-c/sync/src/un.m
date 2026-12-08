@@ -2291,7 +2291,7 @@ void cmdExecute(NSArray* args) {
                 }
             } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
-            } else if ([arg isEqualToString:@"-a"]) {
+            } else if ([arg isEqualToString:@"-a"] || [arg isEqualToString:@"--artifacts"]) {
                 artifacts = YES;
             } else if ([arg isEqualToString:@"-o"] || [arg isEqualToString:@"--output"] || [arg isEqualToString:@"--output-dir"]) {
                 if (i + 1 >= [args count]) {
@@ -2301,9 +2301,9 @@ void cmdExecute(NSArray* args) {
                 outputDir = [args objectAtIndex:++i];
                 /* -o DIR implies -a: ask the API to return artifacts */
                 artifacts = YES;
-            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
                 vcpu = [[args objectAtIndex:++i] intValue];
             } else if (![arg hasPrefix:@"-"]) {
                 sourceFile = arg;
@@ -2499,7 +2499,7 @@ void cmdSession(NSArray* args) {
                 shell = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
-            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
             } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
                 vcpu = [[args objectAtIndex:++i] intValue];
@@ -2746,7 +2746,7 @@ void cmdService(NSArray* args) {
                 [envVars addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"--env-file"] && i + 1 < [args count]) {
                 envFile = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
             } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
                 vcpu = [[args objectAtIndex:++i] intValue];

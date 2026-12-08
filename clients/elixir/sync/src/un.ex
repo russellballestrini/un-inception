@@ -2092,7 +2092,7 @@ defmodule Un do
       true ->
         api_key = get_api_key()
         shell = get_opt(args, "--shell", "-s", "bash")
-        network = get_opt(args, "-n", nil, nil)
+        network = get_opt(args, "--network", "-n", nil)
         input_files = get_all_opts(args, "-f")
 
         network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
@@ -2138,6 +2138,7 @@ defmodule Un do
   defp validate_session_args(["-s", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-f", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-n", _ | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--network", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["-v", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--vcpu", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--boost", _ | rest]), do: validate_session_args(rest)
@@ -2369,8 +2370,8 @@ defmodule Un do
     domains = get_opt(args, "--domains", nil, nil)
     bootstrap = get_opt(args, "--bootstrap", nil, nil)
     bootstrap_file = get_opt(args, "--bootstrap-file", nil, nil)
-    network = get_opt(args, "-n", nil, nil)
-    vcpu = get_opt(args, "-v", nil, nil)
+    network = get_opt(args, "--network", "-n", nil)
+    vcpu = get_opt(args, "--vcpu", "-v", nil)
     service_type = get_opt(args, "--type", nil, nil)
     input_files = get_all_opts(args, "-f")
     envs = get_all_opts(args, "-e")
@@ -3743,14 +3744,14 @@ defmodule Un do
   defp parse_exec_args(["-f", path | rest], file, opts),
     do: parse_exec_args(rest, file, %{opts | input_files: [path | opts.input_files]})
 
-  defp parse_exec_args(["-n", mode | rest], file, opts),
+  defp parse_exec_args([flag, mode | rest], file, opts) when flag in ["-n", "--network"],
     do: parse_exec_args(rest, file, Map.put(opts, :network, mode))
 
-  defp parse_exec_args(["-v", n | rest], file, opts),
+  defp parse_exec_args([flag, n | rest], file, opts) when flag in ["-v", "--vcpu"],
     do: parse_exec_args(rest, file, Map.put(opts, :vcpu, cli_vcpu(n)))
 
   defp parse_exec_args([flag | _rest], _file, _opts)
-       when flag in ["-s", "-o", "--output", "-e", "-f", "-n", "-v"] do
+       when flag in ["-s", "-o", "--output", "-e", "-f", "-n", "--network", "-v", "--vcpu"] do
     IO.puts(:stderr, "Error: #{flag} requires a value")
     System.halt(1)
   end

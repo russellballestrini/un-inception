@@ -1561,9 +1561,19 @@ session_command(Args) ->
     validate_session_args(Args),
     ApiKey = get_api_key(),
     Shell = get_shell_opt(Args, "bash"),
+    Network = get_network_opt(Args),
+    Vcpu = get_vcpu_opt(Args),
+    NetworkJson = case Network of
+        undefined -> "";
+        N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
+    end,
+    VcpuJson = case Vcpu of
+        undefined -> "";
+        V -> ",\"vcpu\":" ++ integer_to_list(V)
+    end,
     InputFiles = get_input_files(Args),
     InputFilesJson = build_input_files_json(InputFiles),
-    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ InputFilesJson ++ cli_os_json() ++ "}",
+    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ InputFilesJson ++ cli_os_json() ++ "}",
     TmpFile = write_temp_file(Json),
     Response = curl_post(ApiKey, "/sessions", TmpFile),
     file:delete(TmpFile),
@@ -1575,6 +1585,7 @@ validate_session_args(["--shell", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-s", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-f", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-n", _ | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--network", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-v", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--vcpu", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--boost", _ | Rest]) -> validate_session_args(Rest);
@@ -1797,6 +1808,8 @@ service_command(Args) ->
             Ports = get_service_ports(Args),
             Bootstrap = get_service_bootstrap(Args),
             BootstrapFile = get_service_bootstrap_file(Args),
+            Network = get_network_opt(Args),
+            Vcpu = get_vcpu_opt(Args),
             Type = get_service_type(Args),
             InputFiles = get_input_files(Args),
             EnvVars = get_env_vars(Args),
@@ -1821,13 +1834,21 @@ service_command(Args) ->
                             halt(1)
                     end
             end,
+            NetworkJson = case Network of
+                undefined -> "";
+                N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\""
+            end,
+            VcpuJson = case Vcpu of
+                undefined -> "";
+                V -> ",\"vcpu\":" ++ integer_to_list(V)
+            end,
             TypeJson = case Type of
                 undefined -> "";
                 T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
             end,
             InputFilesJson = build_input_files_json(InputFiles),
             DomainsJson = domains_json(get_service_domains(Args)),
-            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ TypeJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
+            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ NetworkJson ++ VcpuJson ++ TypeJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
             TmpFile = write_temp_file(Json),
             Response = curl_post(ApiKey, "/services", TmpFile),
             file:delete(TmpFile),
@@ -3608,6 +3629,29 @@ get_shell_opt([], Default) -> Default;
 get_shell_opt(["--shell", Shell | _], _) -> Shell;
 get_shell_opt(["-s", Shell | _], _) -> Shell;
 get_shell_opt([_ | Rest], Default) -> get_shell_opt(Rest, Default).
+
+get_network_opt([]) -> undefined;
+get_network_opt(["--network", Network | _]) -> Network;
+get_network_opt(["-n", Network | _]) -> Network;
+get_network_opt([_ | Rest]) -> get_network_opt(Rest).
+
+get_vcpu_opt([]) -> undefined;
+get_vcpu_opt([Flag, VcpuStr | _]) when Flag =:= "--vcpu"; Flag =:= "-v" ->
+    Vcpu = try list_to_integer(VcpuStr) catch _:_ ->
+        io:format(standard_error, "\033[31mError: --vcpu must be an integer between 1 and 8\033[0m~n", []),
+        halt(1)
+    end,
+    if
+        Vcpu < 1 orelse Vcpu > 8 ->
+            io:format(standard_error, "\033[31mError: --vcpu must be between 1 and 8\033[0m~n", []),
+            halt(1);
+        true ->
+            Vcpu
+    end;
+get_vcpu_opt([Flag]) when Flag =:= "--vcpu"; Flag =:= "-v" ->
+    io:format(standard_error, "\033[31mError: ~s requires a value (1-8)\033[0m~n", [Flag]),
+    halt(1);
+get_vcpu_opt([_ | Rest]) -> get_vcpu_opt(Rest).
 
 get_service_name([]) -> undefined;
 get_service_name(["--name", Name | _]) -> Name;

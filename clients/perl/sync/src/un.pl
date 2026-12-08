@@ -2381,7 +2381,7 @@ sub main {
             push @{$options{env}}, $ARGV[++$i];
         } elsif ($arg eq '-f') {
             push @{$options{files}}, $ARGV[++$i];
-        } elsif ($arg eq '-a') {
+        } elsif ($arg eq '-a' || $arg eq '--artifacts') {
             $options{artifacts} = 1;
         } elsif ($arg eq '-o' || $arg eq '--output') {
             $options{output_dir} = $ARGV[++$i];

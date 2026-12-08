@@ -2634,5 +2634,348 @@ if [ -n "$w47_w6_hits" ]; then
     fail=1
 fi
 
+# Wave 48-1: all 51 primary SDKs expose word-bounded --artifacts and --network.
+w48_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in --artifacts --network; do
+        grep -qE -- "(^|[^A-Za-z0-9_-])${tok}([^A-Za-z0-9_-]|$)" "$f" 2>/dev/null \
+            || w48_parity_missing="$w48_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w48_parity_missing" ]; then
+    echo "FAIL: primary SDK missing --artifacts or --network"
+    printf '%s' "$w48_parity_missing" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 48-2: zero unguarded -k -> publicKey / public_key overwrites in Nim, D, and C++.
+w48_k_hits=""
+if [ -f clients/nim/sync/src/un.nim ]; then
+    w48_nim_k=$(awk '
+        /^[[:space:]]*#/ { next }
+        in_k {
+            if ($0 !~ /^[[:space:]]*$/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= base_ind) { in_k = 0; if_ind = -1 }
+                else {
+                    if (if_ind >= 0 && cur <= if_ind) if_ind = -1
+                    if ($0 ~ /^[[:space:]]*if[[:space:]]/) {
+                        if (if_ind < 0) if_ind = cur
+                        next
+                    }
+                    if (if_ind < 0 && $0 ~ /publicKey[[:space:]]*=/ && $0 !~ /(^|[^A-Za-z0-9_])if[[:space:]]/) {
+                        print FILENAME ":" NR ": unguarded -k publicKey overwrite"
+                    }
+                }
+            }
+        }
+        /^[[:space:]]*of[[:space:]].*"-k".*:/ {
+            tail = $0; sub(/^[^:]*:/, "", tail); sub(/#.*$/, "", tail)
+            if (tail ~ /[^[:space:]]/) {
+                if (tail ~ /publicKey[[:space:]]*=/ && tail !~ /(^|[^A-Za-z0-9_])if[[:space:]]/) {
+                    print FILENAME ":" NR ": unguarded -k publicKey overwrite"
+                }
+            } else {
+                in_k = 1
+                base_ind = match($0, /[^[:space:]]/) - 1
+                if_ind = -1
+            }
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null)
+    [ -n "$w48_nim_k" ] && w48_k_hits="${w48_k_hits}${w48_nim_k}
+"
+fi
+for kf in clients/d/sync/src/un.d clients/cpp/sync/src/un.cpp; do
+    [ -f "$kf" ] || continue
+    w48_c_k=$(awk '
+        /^[[:space:]]*\/\// { next }
+        in_single {
+            in_single = 0
+            if ($0 ~ /(publicKey|public_key)[[:space:]]*=/ && $0 !~ /if[[:space:]]*\(/) {
+                print FILENAME ":" NR ": unguarded -k publicKey/public_key overwrite"
+            }
+            next
+        }
+        in_block {
+            line = $0; sub(/\/\/.*$/, "", line)
+            t = line; o = gsub(/\{/, "", t); t = line; c = gsub(/\}/, "", t)
+            if (d == 1 && !prev_if && line ~ /(publicKey|public_key)[[:space:]]*=/ && line !~ /if[[:space:]]*\(/) {
+                print FILENAME ":" NR ": unguarded -k publicKey/public_key overwrite"
+            }
+            prev_if = (d == 1 && line ~ /if[[:space:]]*\(/ && line !~ /[{;][[:space:]]*$/)
+            d += o - c
+            if (d <= 0) { in_block = 0; prev_if = 0 }
+            next
+        }
+        /==[[:space:]]*"-k"/ {
+            line = $0; sub(/\/\/.*$/, "", line)
+            pos = index(line, "(")
+            if (pos > 0) {
+                pd = 0; endp = 0
+                for (k = pos; k <= length(line); k++) {
+                    ch = substr(line, k, 1)
+                    if (ch == "(") pd++
+                    else if (ch == ")") { pd--; if (pd == 0) { endp = k; break } }
+                }
+                if (endp > 0) {
+                    tail = substr(line, endp + 1)
+                    if (tail ~ /(publicKey|public_key)[[:space:]]*=/ && tail !~ /if[[:space:]]*\(/) {
+                        print FILENAME ":" NR ": unguarded -k publicKey/public_key overwrite"
+                    }
+                    t = tail; o = gsub(/\{/, "", t); t = tail; c = gsub(/\}/, "", t)
+                    if (o > c) { in_block = 1; d = o - c; prev_if = 0 }
+                    else if (o == 0 && tail !~ /[^[:space:]]/) { in_single = 1 }
+                }
+            }
+        }
+    ' "$kf" 2>/dev/null)
+    [ -n "$w48_c_k" ] && w48_k_hits="${w48_k_hits}${w48_c_k}
+"
+done
+if [ -n "$w48_k_hits" ]; then
+    echo "FAIL: unguarded -k -> publicKey/public_key overwrite in Nim, D, or C++"
+    printf '%s' "$w48_k_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 48-3: Nim has no split of "--vcpu": resizeVcpu, --dump-bootstrap uses
+# jobOutStr(res, "stdout"), and redeploy calls buildInputFilesJson.
+w48_nim_hits=""
+if [ -f clients/nim/sync/src/un.nim ]; then
+    w48_nim_split=$(awk '
+        /^[[:space:]]*#/ { next }
+        in_v {
+            if ($0 !~ /^[[:space:]]*$/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= base_ind) { in_v = 0 }
+                else if ($0 ~ /resizeVcpu/) {
+                    print FILENAME ":" NR ": split of \"--vcpu\": resizeVcpu"
+                }
+            }
+        }
+        /^[[:space:]]*of[[:space:]]+"--vcpu"[[:space:]]*:/ {
+            tail = $0; sub(/^[^:]*:/, "", tail); sub(/#.*$/, "", tail)
+            if (tail ~ /resizeVcpu/) {
+                print FILENAME ":" NR ": split of \"--vcpu\": resizeVcpu"
+            } else if (tail !~ /[^[:space:]]/) {
+                in_v = 1; base_ind = match($0, /[^[:space:]]/) - 1
+            }
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null)
+    [ -n "$w48_nim_split" ] && w48_nim_hits="${w48_nim_hits}${w48_nim_split}
+"
+    awk '
+        /^[[:space:]]*if dumpBootstrap != "":/ { on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next }
+        on {
+            if ($0 !~ /^[[:space:]]*(#|$)/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= ind) exit
+            }
+            print
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' \
+        | grep -qE 'jobOutStr\([^,]+,[[:space:]]*"stdout"[[:space:]]*\)' \
+        || w48_nim_hits="${w48_nim_hits}clients/nim/sync/src/un.nim: --dump-bootstrap does not use jobOutStr(res, \"stdout\")
+"
+    awk '
+        /^[[:space:]]*if redeploy != "":/ { on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next }
+        on {
+            if ($0 !~ /^[[:space:]]*(#|$)/) {
+                cur = match($0, /[^[:space:]]/) - 1
+                if (cur <= ind) exit
+            }
+            print
+        }
+    ' clients/nim/sync/src/un.nim 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' \
+        | grep -qF 'buildInputFilesJson' \
+        || w48_nim_hits="${w48_nim_hits}clients/nim/sync/src/un.nim: redeploy does not call buildInputFilesJson
+"
+fi
+if [ -n "$w48_nim_hits" ]; then
+    echo "FAIL: Nim --vcpu split, --dump-bootstrap jobOutStr, or redeploy buildInputFilesJson regression"
+    printf '%s' "$w48_nim_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 48-4: Elixir accepts --network & --vcpu in parse_exec_args and service;
+# Erlang emits network_mode & vcpu in session_command and service_command;
+# Clojure writes unknown-option error with binding [*out* *err*].
+w48_fp_hits=""
+if [ -f "$ex_src" ]; then
+    w48_ex_exec=$(awk '
+        /^[[:space:]]*defp?[[:space:]]+parse_exec_args\(/ { on = 1 }
+        on && /^[[:space:]]*defp?[[:space:]]+/ && !/parse_exec_args\(/ { exit }
+        on { print }
+    ' "$ex_src" 2>/dev/null | grep -vE '^[[:space:]]*#')
+    for tok in '"--network"' '"--vcpu"'; do
+        printf '%s\n' "$w48_ex_exec" | grep -qF -- "$tok" \
+            || w48_fp_hits="$w48_fp_hits$ex_src: parse_exec_args does not accept $tok
+"
+    done
+    w48_ex_svc=$(awk '
+        /^[[:space:]]*defp?[[:space:]]+service_command\([a-z_][a-z0-9_]*/ { on = 1; print; next }
+        on && /^[[:space:]]*defp?[[:space:]]+/ { exit }
+        on { print }
+    ' "$ex_src" 2>/dev/null | grep -vE '^[[:space:]]*#')
+    for tok in '"--network"' '"--vcpu"'; do
+        printf '%s\n' "$w48_ex_svc" | grep -qF -- "$tok" \
+            || w48_fp_hits="$w48_fp_hits$ex_src: service_command does not accept $tok
+"
+    done
+fi
+if [ -f "$erl_src" ]; then
+    w48_erl_sess=$(w39_indent_body "$erl_src" '^session_command\([A-Z][A-Za-z0-9_]*\)' | grep -vE '^[[:space:]]*%')
+    printf '%s\n' "$w48_erl_sess" | grep -qiE 'network_mode|network_json' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: session_command never emits network_mode
+"
+    printf '%s\n' "$w48_erl_sess" | grep -qi 'vcpu' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: session_command never emits vcpu
+"
+    w48_erl_svc=$(w39_indent_body "$erl_src" '^service_command\([A-Z][A-Za-z0-9_]*\)' | grep -vE '^[[:space:]]*%')
+    printf '%s\n' "$w48_erl_svc" | grep -qiE 'network_mode|network_json' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: service_command never emits network_mode
+"
+    printf '%s\n' "$w48_erl_svc" | grep -qi 'vcpu' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: service_command never emits vcpu
+"
+    grep -vE '^[[:space:]]*%' "$erl_src" 2>/dev/null | grep -qF 'network_mode' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: never emits network_mode
+"
+    grep -vE '^[[:space:]]*%' "$erl_src" 2>/dev/null | grep -qE '\\?"vcpu\\?"' \
+        || w48_fp_hits="$w48_fp_hits$erl_src: never emits \"vcpu\"
+"
+fi
+if [ -f "$clj_src" ]; then
+    w48_clj_unk=$(awk '
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*;/) continue
+                if (L[i] ~ /"Unknown option:/) {
+                    found = 1
+                    if (L[i] ~ /\(println[[:space:]].*\*err\*/) {
+                        print FILENAME ":" i ": println passes *err* as argument"
+                        continue
+                    }
+                    ok = 0
+                    lo = (i > 4 ? i - 4 : 1)
+                    hi = (i + 2 <= NR ? i + 2 : NR)
+                    for (j = lo; j <= hi; j++) {
+                        if (L[j] ~ /^[[:space:]]*;/) continue
+                        if (L[j] ~ /binding[[:space:]]*\[\*out\*[[:space:]]+\*err\*\]/) { ok = 1; break }
+                    }
+                    if (!ok) print FILENAME ":" i ": Unknown option error missing binding [*out* *err*]"
+                }
+            }
+            if (!found) print FILENAME ": Unknown option error block not found"
+        }
+    ' "$clj_src" 2>/dev/null)
+    [ -n "$w48_clj_unk" ] && w48_fp_hits="${w48_fp_hits}${w48_clj_unk}
+"
+fi
+if [ -n "$w48_fp_hits" ]; then
+    echo "FAIL: Elixir --network/--vcpu, Erlang network_mode/vcpu, or Clojure unknown-option stderr regression"
+    printf '%s' "$w48_fp_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 48-5: Forth service-create uses get-api-key 2drop and emits vcpu;
+# Prolog, Common Lisp, and Scheme emit vcpu in session & service create;
+# Tcl service_create emits network_mode and input_files.
+w48_u3_hits=""
+if [ -f "$forth_src" ]; then
+    w48_forth_sc=$(awk '
+        /^: service-create([[:space:]]|$)/ { on = 1 }
+        on { print }
+        on && /^[[:space:]]*;[[:space:]]*$/ { exit }
+    ' "$forth_src" 2>/dev/null | grep -vE '^[[:space:]]*\\')
+    printf '%s\n' "$w48_forth_sc" | grep -qE 'get-api-key[[:space:]]+2drop' \
+        || w48_u3_hits="$w48_u3_hits$forth_src: service-create missing get-api-key 2drop
+"
+    printf '%s\n' "$w48_forth_sc" | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$forth_src: service-create never emits vcpu
+"
+fi
+if [ -f "$prolog_src" ]; then
+    w39_indent_body "$prolog_src" '^session_create\(' | grep -vE '^[[:space:]]*%' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$prolog_src: session_create never emits vcpu
+"
+    { w39_indent_body "$prolog_src" '^service_body_cmd\('; w39_indent_body "$prolog_src" '^service_create\('; } \
+        | grep -vE '^[[:space:]]*%' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$prolog_src: service_create / service_body_cmd never emits vcpu
+"
+fi
+if [ -f "$lisp_src" ]; then
+    w39_indent_body "$lisp_src" '^\(defun session-cmd([[:space:]]|$)' | grep -vE '^[[:space:]]*;' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$lisp_src: session-cmd never emits vcpu
+"
+    awk '
+        /^\(defun service-cmd([[:space:]]|$)/ { in_sc = 1 }
+        in_sc && /\(string=[[:space:]]+action[[:space:]]+"create"\)/ { on = 1; print; next }
+        on && /^[^[:space:]]/ { exit }
+        on { print }
+    ' "$lisp_src" 2>/dev/null | grep -vE '^[[:space:]]*;' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$lisp_src: service-cmd create never emits vcpu
+"
+fi
+if [ -f "$scm_src" ]; then
+    w39_indent_body "$scm_src" '^\(define \(session-cmd([[:space:]]|$)' | grep -vE '^[[:space:]]*;' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$scm_src: session-cmd never emits vcpu
+"
+    awk '
+        /^\(define \(service-cmd([[:space:]]|$)/ { in_sc = 1 }
+        in_sc && /\(equal\?[[:space:]]+action[[:space:]]+"create"\)/ { on = 1; print; next }
+        on && /^[^[:space:]]/ { exit }
+        on { print }
+    ' "$scm_src" 2>/dev/null | grep -vE '^[[:space:]]*;' | grep -qi 'vcpu' \
+        || w48_u3_hits="$w48_u3_hits$scm_src: service-cmd create never emits vcpu
+"
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    w48_tcl_sc=$(awk '
+        /^[[:space:]]*proc service_create[[:space:]]/ { on = 1; print; next }
+        on && /^[[:space:]]*proc[[:space:]]/ { exit }
+        on { print }
+        on && /^    \}[[:space:]]*$/ { exit }
+    ' clients/tcl/sync/src/un.tcl 2>/dev/null | grep -vE '^[[:space:]]*#')
+    for tok in network_mode input_files; do
+        printf '%s\n' "$w48_tcl_sc" | grep -qF "$tok" \
+            || w48_u3_hits="${w48_u3_hits}clients/tcl/sync/src/un.tcl: service_create never emits $tok
+"
+    done
+fi
+if [ -n "$w48_u3_hits" ]; then
+    echo "FAIL: Forth/Prolog/Lisp/Scheme vcpu or Tcl service_create network_mode/input_files regression"
+    printf '%s' "$w48_u3_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 48-6: C destroy_service, service_env_delete, redeploy_service,
+# delete_snapshot, and restore_from_snapshot accept any 2xx HTTP status
+# (http_code < 200 || http_code >= 300, not http_code != 200).
+w48_c_hits=""
+if [ -f "$c_src" ]; then
+    for cfn in destroy_service service_env_delete redeploy_service delete_snapshot restore_from_snapshot; do
+        w48_c_body=$(w39_brace_body "$c_src" "^static int ${cfn}\\(" | grep -vE '^[[:space:]]*(//|\*)')
+        if printf '%s\n' "$w48_c_body" | grep -qE 'http_code[[:space:]]*!=[[:space:]]*200'; then
+            w48_c_hits="$w48_c_hits$c_src: ${cfn} rejects non-200 2xx (uses http_code != 200)
+"
+        fi
+        if ! printf '%s\n' "$w48_c_body" | grep -qE 'http_code[[:space:]]*<[[:space:]]*200[[:space:]]*\|\|[[:space:]]*http_code[[:space:]]*>=[[:space:]]*300|http_code[[:space:]]*>=[[:space:]]*300[[:space:]]*\|\|[[:space:]]*http_code[[:space:]]*<[[:space:]]*200|http_code[[:space:]]*>=[[:space:]]*200[[:space:]]*&&[[:space:]]*http_code[[:space:]]*<[[:space:]]*300'; then
+            w48_c_hits="$w48_c_hits$c_src: ${cfn} missing 2xx range check (http_code < 200 || http_code >= 300)
+"
+        fi
+    done
+fi
+if [ -n "$w48_c_hits" ]; then
+    echo "FAIL: C destroy/env_delete/redeploy/snapshot functions reject non-200 2xx status codes"
+    printf '%s' "$w48_c_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

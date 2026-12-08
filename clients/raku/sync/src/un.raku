@@ -2094,7 +2094,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 $i++;
                 @input-files.push(@args[$i]);
             }
-            when '-a' {
+            when '-a' | '--artifacts' {
                 $artifacts = True;
             }
             when '-o' | '--output' | '--output-dir' {

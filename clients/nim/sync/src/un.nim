@@ -1258,9 +1258,16 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
         let bootCode = readFile(bootstrapFile)
         if hasContent: json.add(",")
         json.add(fmt""""bootstrap_content":"{escapeJson(bootCode)}"""")
+        hasContent = true
       else:
         stderr.writeLine(RED & "Error: Bootstrap file not found: " & bootstrapFile & RESET)
         quit(1)
+    let inputFilesJson = buildInputFilesJson(inputFiles)
+    if inputFilesJson.len > 0:
+      if hasContent:
+        json.add(inputFilesJson)
+      else:
+        json.add(inputFilesJson[1 .. ^1])
     json.add("}")
     let path = fmt"/services/{pathId(redeploy)}/redeploy"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
@@ -1298,20 +1305,16 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     let response = execCurlBody(cmd, json)
     let res = resolveServiceExec(response, publicKey, secretKey)
 
-    if res.hasKey("stdout") and res["stdout"].kind == JString:
-      let bootstrapScript = res["stdout"].getStr()
-      if bootstrapScript.len > 0:
-        if dumpFile != "":
-          # Atomic, symlink-refusing, owner-only (0700: script stays executable).
-          if symlinkExists(dumpFile) or not writePrivateFile(dumpFile, bootstrapScript, 0o700):
-            stderr.writeLine(RED & "Error: Could not write to " & dumpFile & " (symlink or write failure)" & RESET)
-            quit(1)
-          echo "Bootstrap saved to " & dumpFile
-        else:
-          stdout.write(bootstrapScript)
+    let bootstrapScript = jobOutStr(res, "stdout")
+    if bootstrapScript.len > 0:
+      if dumpFile != "":
+        # Atomic, symlink-refusing, owner-only (0700: script stays executable).
+        if symlinkExists(dumpFile) or not writePrivateFile(dumpFile, bootstrapScript, 0o700):
+          stderr.writeLine(RED & "Error: Could not write to " & dumpFile & " (symlink or write failure)" & RESET)
+          quit(1)
+        echo "Bootstrap saved to " & dumpFile
       else:
-        stderr.writeLine(RED & "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" & RESET)
-        quit(1)
+        stdout.write(bootstrapScript)
     else:
       stderr.writeLine(RED & "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" & RESET)
       quit(1)
@@ -2435,7 +2438,10 @@ proc main() =
     while i < args.len:
       case args[i]
       of "--json": jsonOutput = true
-      of "-k": publicKey = args[i+1]; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       else: discard
       inc i
     cmdLanguages(jsonOutput, publicKey, secretKey)
@@ -2475,7 +2481,10 @@ proc main() =
       of "--trusted-key": trustedKey = args[i+1]; inc i
       of "--transfer": transferId = args[i+1]; inc i
       of "--to-key": toKey = args[i+1]; inc i
-      of "-k": publicKey = args[i+1]; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       else: discard
       inc i
     cmdImage(list, listFilter, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, description, publicKey, secretKey)
@@ -2502,7 +2511,10 @@ proc main() =
       of "--name": name = args[i+1]; inc i
       of "--ports": ports = args[i+1]; inc i
       of "--hot": hot = true
-      of "-k": publicKey = args[i+1]; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       else: discard
       inc i
     cmdSnapshot(list, infoId, sessionId, serviceId, restoreId, deleteId, lockId, unlockId, cloneId, cloneType, name, ports, hot, publicKey, secretKey)
@@ -2542,7 +2554,10 @@ proc main() =
         if i + 1 < args.len:
           otpFlag = args[i+1]
           inc i
-      of "-k": publicKey = args[i+1]; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       inc i
     if rotate:
       cmdKeyRotate(otpFlag, publicKey, secretKey, credsCsv)
@@ -2569,11 +2584,14 @@ proc main() =
       of "--execute": execute = args[i+1]; inc i
       of "--command": command = args[i+1]; inc i
       of "--shell": shell = args[i+1]; inc i
-      of "-n": network = args[i+1]; inc i
-      of "-v": vcpu = parseInt(args[i+1]); inc i
+      of "-n", "--network": network = args[i+1]; inc i
+      of "-v", "--vcpu": vcpu = parseInt(args[i+1]); inc i
       of "--tmux": tmux = true
       of "--screen": screen = true
-      of "-k": publicKey = args[i+1]; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       of "-f":
         let file = args[i+1]
         if fileExists(file):
@@ -2614,7 +2632,10 @@ proc main() =
         case args[i]
         of "-e": svcEnvs.add(args[i+1]); inc i
         of "--env-file": svcEnvFile = args[i+1]; inc i
-        of "-k": publicKey = args[i+1]; inc i
+        of "-k":
+          if i + 1 < args.len:
+            if secretKey == "": publicKey = args[i+1]
+            inc i
         else: discard
         inc i
       cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey)
@@ -2636,7 +2657,6 @@ proc main() =
       of "--unfreeze": wake = args[i+1]; inc i
       of "--destroy": destroy = args[i+1]; inc i
       of "--resize": resize = args[i+1]; inc i
-      of "--vcpu": resizeVcpu = parseInt(args[i+1]); inc i
       of "--execute": execute = args[i+1]; inc i
       of "--command": command = args[i+1]; inc i
       of "--dump-bootstrap": dumpBootstrap = args[i+1]; inc i
@@ -2644,9 +2664,12 @@ proc main() =
       of "--lock": lock = args[i+1]; inc i
       of "--unlock": unlock = args[i+1]; inc i
       of "--redeploy": redeploy = args[i+1]; inc i
-      of "-n": network = args[i+1]; inc i
-      of "-v": vcpu = parseInt(args[i+1]); inc i
-      of "-k": publicKey = args[i+1]; inc i
+      of "-n", "--network": network = args[i+1]; inc i
+      of "-v", "--vcpu": vcpu = parseInt(args[i+1]); resizeVcpu = vcpu; inc i
+      of "-k":
+        if i + 1 < args.len:
+          if secretKey == "": publicKey = args[i+1]
+          inc i
       of "-e": svcEnvs.add(args[i+1]); inc i
       of "--env-file": svcEnvFile = args[i+1]; inc i
       of "--unfreeze-on-demand": unfreezeOnDemand = true
@@ -2683,10 +2706,13 @@ proc main() =
         stderr.writeLine(RED & "Error: " & args[i] & " requires a directory" & RESET)
         quit(1)
       outDir = args[i+1]; artifacts = true; inc i
-    of "-n": network = args[i+1]; inc i
-    of "-v": vcpu = parseInt(args[i+1]); inc i
-    of "-k": publicKey = args[i+1]; inc i
-    of "-p": publicKey = args[i+1]; inc i
+    of "-n", "--network": network = args[i+1]; inc i
+    of "-v", "--vcpu": vcpu = parseInt(args[i+1]); inc i
+    of "-k":
+      if i + 1 < args.len:
+        if secretKey == "": publicKey = args[i+1]
+        inc i
+    of "-p": inc i  # already handled in pre-scan
     of "--account": inc i  # already handled in pre-scan
     else:
       if args[i].startsWith("-"):

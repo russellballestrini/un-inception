@@ -1304,7 +1304,20 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
          (loop (cdr in) out #t d)))
       (else (loop (cdr in) (cons (car in) out) want out-dir)))))
 
-(define (session-cmd action id shell input-files)
+(define (parse-vcpu-arg raw)
+  "Validate a --vcpu value (integer 1..8) and return it as an exact integer, or exit 1."
+  (let ((parsed (and (string? raw)
+                     (> (string-length raw) 0)
+                     (string-every (lambda (c) (and (char>=? c #\0) (char<=? c #\9))) raw)
+                     (string->number raw))))
+    (if (and (exact-integer? parsed) (>= parsed 1) (<= parsed 8))
+        parsed
+        (begin
+          (format (current-error-port) "~aError: --vcpu must be between 1 and 8~a\n" red reset)
+          (exit 1)))))
+
+(define (session-cmd action id shell input-files . rest)
+  (define vcpu (and (pair? rest) (car rest)))
   (let ((api-key (get-api-key)))
     (cond
       ((equal? action "list")
@@ -1315,8 +1328,9 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
        (format #t "~aSession terminated: ~a~a\n" green id reset))
       (else
         (let* ((sh (or shell "bash"))
+               (vcpu-json (if vcpu (format #f ",\"vcpu\":~a" vcpu) ""))
                (input-files-json (build-input-files-json input-files))
-               (json (format #f "{\"shell\":\"~a\"~a~a~a}" (escape-json sh) input-files-json (os-json) (network-json)))
+               (json (format #f "{\"shell\":\"~a\"~a~a~a~a}" (escape-json sh) input-files-json (os-json) (network-json) vcpu-json))
                (response (curl-post api-key "/sessions" json))
                (session-id (or (json-extract-string response "session_id")
                                (json-extract-string response "id"))))
@@ -1438,9 +1452,10 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
                                           (format #f ",\"bootstrap_content\":\"~a\"" (escape-json (read-file bootstrap-file)))
                                           ""))
               (type-json (if type (format #f ",\"service_type\":\"~a\"" (escape-json type)) ""))
+              (vcpu-json (if vcpu (format #f ",\"vcpu\":~a" vcpu) ""))
               (unfreeze-on-demand-json (if unfreeze-on-demand ",\"unfreeze_on_demand\":true" ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json (domains-json) input-files-json (os-json) (network-json)))
+              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json vcpu-json unfreeze-on-demand-json (domains-json) input-files-json (os-json) (network-json)))
               (response (curl-post api-key "/services" json))
               (service-id (or (json-extract-string response "service_id")
                               (json-extract-string response "id"))))
@@ -2590,25 +2605,34 @@ Any other filter is rejected with an error."
                   (exit 1))
                 (session-unboost (caddr args))))
            (else
-             ;; Parse session create options including -f
+             ;; Parse session create options including -f and -v/--vcpu
              (let* ((rest-args (cdr args))
                     (input-files (parse-input-files rest-args))
-                    (shell #f))
-               ;; Parse --shell option
+                    (shell #f)
+                    (vcpu #f))
+               ;; Parse --shell and -v/--vcpu options
                (let loop ((args rest-args))
                  (when (pair? args)
                    (cond
                      ((and (or (equal? (car args) "--shell") (equal? (car args) "-s")) (pair? (cdr args)))
                       (set! shell (cadr args))
                       (loop (cddr args)))
-                     ((equal? (car args) "-f")
-                      (loop (cdr args)))  ; skip -f, already parsed
+                     ((or (equal? (car args) "-v") (equal? (car args) "--vcpu"))
+                      (if (pair? (cdr args))
+                          (begin
+                            (set! vcpu (parse-vcpu-arg (cadr args)))
+                            (loop (cddr args)))
+                          (begin
+                            (format (current-error-port) "~aError: ~a requires a value (1-8)~a\n" red (car args) reset)
+                            (exit 1))))
+                     ((and (equal? (car args) "-f") (pair? (cdr args)))
+                      (loop (cddr args)))  ; skip -f and its value, already parsed
                      ((and (string? (car args)) (> (string-length (car args)) 0) (char=? (string-ref (car args) 0) #\-))
                       (format (current-error-port) "~aUnknown option: ~a~a\n" red (car args) reset)
                       (format (current-error-port) "Usage: un.scm session [options]\n")
                       (exit 1))
                      (else (loop (cdr args))))))
-               (session-cmd "create" #f shell input-files)))))
+               (session-cmd "create" #f shell input-files vcpu)))))
         ((equal? (car args) "service")
          (cond
            ((and (> (length args) 1) (equal? (cadr args) "--list"))
@@ -2678,13 +2702,14 @@ Any other filter is rejected with an error."
                     (else
                       (format (current-error-port) "~aUnknown env action: ~a~a\n" red env-action reset)
                       (exit 1))))))
-           ((and (> (length args) 2) (equal? (cadr args) "--name"))
-            (let* ((name (caddr args))
-                   (rest-args (cdddr args))
+           ((member "--name" (cdr args))
+            (let* ((rest-args (cdr args))
+                   (name #f)
                    (ports #f)
                    (bootstrap #f)
                    (bootstrap-file #f)
                    (type #f)
+                   (vcpu #f)
                    (env-vars '())
                    (env-file #f)
                    (unfreeze-on-demand-flag #f)
@@ -2693,6 +2718,9 @@ Any other filter is rejected with an error."
               (let loop ((args rest-args))
                 (when (pair? args)
                   (cond
+                    ((and (pair? (cdr args)) (equal? (car args) "--name"))
+                     (set! name (cadr args))
+                     (loop (cddr args)))
                     ((and (pair? (cdr args)) (equal? (car args) "--ports"))
                      (set! ports (cadr args))
                      (loop (cddr args)))
@@ -2708,6 +2736,14 @@ Any other filter is rejected with an error."
                     ((and (pair? (cdr args)) (equal? (car args) "--domains"))
                      (set! *service-domains* (cadr args))
                      (loop (cddr args)))
+                    ((or (equal? (car args) "-v") (equal? (car args) "--vcpu"))
+                     (if (pair? (cdr args))
+                         (begin
+                           (set! vcpu (parse-vcpu-arg (cadr args)))
+                           (loop (cddr args)))
+                         (begin
+                           (format (current-error-port) "~aError: ~a requires a value (1-8)~a\n" red (car args) reset)
+                           (exit 1))))
                     ((and (pair? (cdr args)) (equal? (car args) "-e"))
                      (set! env-vars (cons (cadr args) env-vars))
                      (loop (cddr args)))
@@ -2717,10 +2753,10 @@ Any other filter is rejected with an error."
                     ((equal? (car args) "--unfreeze-on-demand")
                      (set! unfreeze-on-demand-flag #t)
                      (loop (cdr args)))
-                    ((equal? (car args) "-f")
+                    ((and (equal? (car args) "-f") (pair? (cdr args)))
                      (loop (cddr args))) ; skip -f, already parsed
                     (else (loop (cdr args))))))
-              (service-cmd "create" #f name ports bootstrap bootstrap-file type input-files env-vars env-file #f unfreeze-on-demand-flag)))
+              (service-cmd "create" #f name ports bootstrap bootstrap-file type input-files (reverse env-vars) env-file vcpu unfreeze-on-demand-flag)))
            (else
              (display "Error: Invalid service command\n" (current-error-port))
              (exit 1))))

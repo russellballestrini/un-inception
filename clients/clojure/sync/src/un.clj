@@ -2533,7 +2533,7 @@
         (recur (rest (rest args)) file (conj env-vars [k v]) artifacts out-dir network vcpu
                session-action session-id session-shell session-input-files service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
-      (= (first args) "-a")
+      (#{"-a" "--artifacts"} (first args))
       (recur (rest args) file env-vars true out-dir network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
@@ -2541,7 +2541,7 @@
       (recur (rest (rest args)) file env-vars artifacts (second args) network vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
-      (= (first args) "-n")
+      (#{"-n" "--network"} (first args))
       (recur (rest (rest args)) file env-vars artifacts out-dir (second args) vcpu session-action session-id session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
@@ -2560,9 +2560,10 @@
       ;; Unknown option check
       (and (= mode :session) (.startsWith (first args) "-"))
       (do
-        (println (str red "Unknown option: " (first args) reset) *err*)
-        (println "Usage: un.clj session [options]")
-        (println "Options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU")
+        (binding [*out* *err*]
+          (println (str red "Unknown option: " (first args) reset))
+          (println "Usage: un.clj session [options]")
+          (println "Options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
         (System/exit 1))
 
       :else

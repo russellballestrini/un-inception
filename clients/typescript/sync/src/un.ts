@@ -2641,13 +2641,13 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '-f') {
       args.files.push(requireArg(argv, i++, arg));
       i++;
-    } else if (arg === '-a') {
+    } else if (arg === '-a' || arg === '--artifacts') {
       args.artifacts = true;
       i++;
     } else if (arg === '-o' || arg === '--output' || arg === '--output-dir') {
       args.outputDir = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '-n') {
+    } else if (arg === '-n' || arg === '--network') {
       args.network = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '-v' || arg === '--vcpu') {

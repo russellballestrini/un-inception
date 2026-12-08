@@ -3960,7 +3960,7 @@ pub fn main() !u8 {
             const arg = args[exec_i];
             const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
                 mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or
-                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
+                mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "--network") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
                 mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output") or mem.eql(u8, arg, "-f");
             if (takes_value) {
                 if (exec_i + 1 >= args.len) {
@@ -3976,7 +3976,7 @@ pub fn main() !u8 {
                         return 2;
                     }
                     try exec_envs.append(val);
-                } else if (mem.eql(u8, arg, "-n")) {
+                } else if (mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "--network")) {
                     network_mode = val;
                 } else if (mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu")) {
                     const n = std.fmt.parseInt(u32, val, 10) catch 0;
@@ -3996,7 +3996,7 @@ pub fn main() !u8 {
                     try exec_files.append(val);
                 }
                 // --account / -p / -k were consumed by our credential pre-scan
-            } else if (mem.eql(u8, arg, "-a")) {
+            } else if (mem.eql(u8, arg, "-a") or mem.eql(u8, arg, "--artifacts")) {
                 return_artifact = true;
             } else if (mem.startsWith(u8, arg, "-")) {
                 stderr.print("{s}Unknown option: {s}{s}\n", .{ RED, arg, RESET }) catch {};

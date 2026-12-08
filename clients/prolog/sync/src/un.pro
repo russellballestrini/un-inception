@@ -663,7 +663,7 @@ session_create(Shell, InputFiles) :-
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
+        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if (env.UN_VCPU // "") != "" then {vcpu: (env.UN_VCPU | tonumber)} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
         [FileArgs]),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -933,7 +933,7 @@ service_body_cmd(Cmd) :-
     ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
     ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
     ' + (if (env.UN_DOMAINS // "") != "" then {custom_domains: (env.UN_DOMAINS | split(",") | map(gsub(" "; "")) | map(select(. != "")))} else {} end)',
-    ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\') || exit 1;',
+    ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if (env.UN_VCPU // "") != "" then {vcpu: (env.UN_VCPU | tonumber)} else {} end)\') || exit 1;',
     ' if [ -n "$UN_BOOTSTRAP_FILE" ]; then BODY=$(printf %s "$BODY" | jq -c --rawfile b "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $b}\') || exit 1; fi;'
     ], Cmd).
 
@@ -1368,8 +1368,17 @@ handle_session(Args) :-
     append(_, ['--snapshot', SessionId|_], Args), !,
     or_halt(snapshot_create(sessions, SessionId, Args)).
 handle_session(Args) :-
+    setenv('UN_VCPU', ''),
     parse_session_args(Args, '', [], Shell, InputFiles),
     session_create(Shell, InputFiles).
+
+set_vcpu_env(VcpuAtom) :-
+    (   atom_number(VcpuAtom, Vcpu), integer(Vcpu), Vcpu >= 1, Vcpu =< 8
+    ->  format(atom(VcpuStr), '~d', [Vcpu]),
+        setenv('UN_VCPU', VcpuStr)
+    ;   write(user_error, '\x1b[31mError: vCPU must be between 1 and 8\x1b[0m\n'),
+        halt(1)
+    ).
 
 parse_boost_vcpu([], 0) :- !.
 parse_boost_vcpu([Flag], _) :-
@@ -1386,13 +1395,21 @@ parse_boost_vcpu([Flag, VcpuAtom|_], Vcpu) :-
 parse_boost_vcpu([_|Rest], Vcpu) :-
     parse_boost_vcpu(Rest, Vcpu).
 
-% Parse session arguments for -f and --shell
+% Parse session arguments for -f, -v/--vcpu, and --shell
 parse_session_args([], Shell, Files, Shell, Files).
-parse_session_args(['--shell', ShellVal|Rest], _, Files, Shell, InputFiles) :-
+parse_session_args(['--shell', ShellVal|Rest], _, Files, Shell, InputFiles) :- !,
     parse_session_args(Rest, ShellVal, Files, Shell, InputFiles).
-parse_session_args(['-s', ShellVal|Rest], _, Files, Shell, InputFiles) :-
+parse_session_args(['-s', ShellVal|Rest], _, Files, Shell, InputFiles) :- !,
     parse_session_args(Rest, ShellVal, Files, Shell, InputFiles).
-parse_session_args(['-f', FilePath|Rest], Shell, Files, ShellOut, InputFiles) :-
+parse_session_args([Flag], _, _, _, _) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    write(user_error, 'Error: --vcpu requires a value\n'),
+    halt(1).
+parse_session_args([Flag, VcpuAtom|Rest], Shell, Files, ShellOut, InputFiles) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    set_vcpu_env(VcpuAtom),
+    parse_session_args(Rest, Shell, Files, ShellOut, InputFiles).
+parse_session_args(['-f', FilePath|Rest], Shell, Files, ShellOut, InputFiles) :- !,
     (   exists_file(FilePath)
     ->  append(Files, [FilePath], NewFiles),
         parse_session_args(Rest, Shell, NewFiles, ShellOut, InputFiles)
@@ -1416,6 +1433,7 @@ handle_service(Args) :-
     append(_, ['--snapshot', ServiceId|_], Args), !,
     or_halt(snapshot_create(services, ServiceId, Args)).
 handle_service(Args) :-
+    setenv('UN_VCPU', ''),
     parse_service_args(Args, '', '', '', '', '', [], '', '', Action, InputFiles),
     execute_service_action(Action, InputFiles).
 
@@ -1546,6 +1564,14 @@ parse_service_args(['--bootstrap-file', BootstrapFileVal|Rest], Name, Ports, Boo
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFileVal, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--type', Type|Rest], Name, Ports, Bootstrap, BootstrapFile, _, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, Type, InputFiles, Envs, EnvFile, Action, InputFilesOut).
+parse_service_args([Flag], _, _, _, _, _, _, _, _, _, _) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    write(user_error, 'Error: --vcpu requires a value\n'),
+    halt(1).
+parse_service_args([Flag, VcpuAtom|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    set_vcpu_env(VcpuAtom),
+    parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
 parse_service_args(['-e', EnvVal|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     (   Envs \= ''
     ->  format(atom(NewEnvs), '~w\\n~w', [Envs, EnvVal])
@@ -1671,6 +1697,7 @@ main(Argv) :-
     % Parse -n / --network MODE (zerotrust | semitrusted); bash flows read UN_NETWORK
     strip_network_flag(ActualArgv1, ActualArgv, NetMode),
     setenv('UN_NETWORK', NetMode),
+    setenv('UN_VCPU', ''),
 
     % Check arguments
     (   ActualArgv = []

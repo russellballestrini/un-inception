@@ -3732,7 +3732,7 @@ let main () =
         Printf.fprintf stderr "Error: --unboost requires session ID\n";
         exit 1
       | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu rest
-      | "-n" :: net :: rest -> parse_session action shell (Some net) vcpu rest
+      | ("-n" | "--network") :: net :: rest -> parse_session action shell (Some net) vcpu rest
       | ("-v" | "--vcpu") :: v :: rest ->
         let n = (try int_of_string v with Failure _ -> -1) in
         parse_session action shell network (Some n) rest
@@ -3785,7 +3785,7 @@ let main () =
       | "--bootstrap" :: b :: rest -> parse_service action name ports (Some b) bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--bootstrap-file" :: f :: rest -> parse_service action name ports bootstrap (Some f) service_type network vcpu unfreeze_on_demand env_file rest
       | "--type" :: t :: rest -> parse_service action name ports bootstrap bootstrap_file (Some t) network vcpu unfreeze_on_demand env_file rest
-      | "-n" :: net :: rest -> parse_service action name ports bootstrap bootstrap_file service_type (Some net) vcpu unfreeze_on_demand env_file rest
+      | ("-n" | "--network") :: net :: rest -> parse_service action name ports bootstrap bootstrap_file service_type (Some net) vcpu unfreeze_on_demand env_file rest
       | "-v" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (int_of_string v)) unfreeze_on_demand env_file rest
       | "--env-file" :: f :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand (Some f) rest
       | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
@@ -3808,8 +3808,8 @@ let main () =
         with Not_found -> parse_execute file env_vars artifacts out_dir network vcpu rest)
       | ("-a" | "--artifacts") :: rest -> parse_execute file env_vars true out_dir network vcpu rest
       | ("-o" | "--output") :: dir :: rest -> parse_execute file env_vars true (Some dir) network vcpu rest
-      | "-n" :: net :: rest -> parse_execute file env_vars artifacts out_dir (Some net) vcpu rest
-      | "-v" :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (int_of_string v)) rest
+      | ("-n" | "--network") :: net :: rest -> parse_execute file env_vars artifacts out_dir (Some net) vcpu rest
+      | ("-v" | "--vcpu") :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (int_of_string v)) rest
       | arg :: rest ->
         if file = "" && not (String.get arg 0 = '-') then
           parse_execute arg env_vars artifacts out_dir network vcpu rest

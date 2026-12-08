@@ -3076,7 +3076,7 @@ int main(string[] args) {
             }
             else if (args[i] == "--hot") hot = true;
             else if (args[i] == "--shell" && i+1 < args.length) shell = args[++i];
-            else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
+            else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
             else if (args[i] == "-v" || args[i] == "--vcpu") {
                 string flag = args[i];
                 if (i + 1 >= args.length) {
@@ -3101,7 +3101,7 @@ int main(string[] args) {
             else if (args[i] == "--tmux") tmux = true;
             else if (args[i] == "--screen") screen = true;
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
-            else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
@@ -3142,7 +3142,7 @@ int main(string[] args) {
             for (size_t i = 5; i < args.length; i++) {
                 if (args[i] == "-e" && i+1 < args.length) svcEnvs ~= args[++i];
                 else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
-                else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+                else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
                 else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
             }
             cmdService(name, ports, bootstrap, bootstrapFile, type, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, unfreezeOnDemand, unfreezeOnDemandEnabled, createUnfreezeOnDemand, network, vcpu, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey);
@@ -3186,7 +3186,7 @@ int main(string[] args) {
             else if (args[i] == "--unfreeze-on-demand" && i+1 < args.length) unfreezeOnDemand = args[++i];
             else if (args[i] == "--unfreeze-on-demand-enabled" && i+1 < args.length) unfreezeOnDemandEnabled = args[++i] == "true";
             else if (args[i] == "--with-unfreeze-on-demand") createUnfreezeOnDemand = true;
-            else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
+            else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
             else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) {
                 vcpu = to!int(args[++i]);
                 resizeVcpu = vcpu;
@@ -3194,7 +3194,7 @@ int main(string[] args) {
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
             else if (args[i] == "-e" && i+1 < args.length) svcEnvs ~= args[++i];
             else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
-            else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
@@ -3211,7 +3211,7 @@ int main(string[] args) {
             if (args[i] == "--buy-credit") buyCredit = true;
             else if (args[i] == "--rotate") rotate = true;
             else if (args[i] == "--otp" && i+1 < args.length) otp = args[++i];
-            else if (args[i] == "-k" && i+1 < args.length) { publicKey = args[++i]; credsCsvPath = ""; }
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) { publicKey = kv; credsCsvPath = ""; } }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
@@ -3231,7 +3231,7 @@ int main(string[] args) {
 
         for (size_t i = 2; i < args.length; i++) {
             if (args[i] == "--json") jsonOutput = true;
-            else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
@@ -3284,7 +3284,7 @@ int main(string[] args) {
             else if (args[i] == "--clone" && i+1 < args.length) clone = args[++i];
             else if (args[i] == "--name" && i+1 < args.length) name = args[++i];
             else if (args[i] == "--ports" && i+1 < args.length) ports = args[++i];
-            else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+            else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         }
 
@@ -3307,11 +3307,11 @@ int main(string[] args) {
 
     for (size_t i = 1; i < args.length; i++) {
         if (args[i] == "-e" && i+1 < args.length) envs ~= args[++i];
-        else if (args[i] == "-a") artifacts = true;
+        else if (args[i] == "-a" || args[i] == "--artifacts") artifacts = true;
         else if ((args[i] == "-o" || args[i] == "--output") && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
-        else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
+        else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
         else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) vcpu = to!int(args[++i]);
-        else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
+        else if (args[i] == "-k" && i+1 < args.length) { string kv = args[++i]; if (secretKey.empty) publicKey = kv; }
         else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         else if (args[i].startsWith("-")) {
             stderr.writefln("%sUnknown option: %s%s", RED, args[i], RESET);

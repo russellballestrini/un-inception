@@ -1283,7 +1283,7 @@ variable pa-i
 
 \ Service create (requires --name, optional --ports, --domains, --type, --bootstrap, -f, -e, --env-file)
 : service-create ( -- )
-    get-api-key
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
     \ Parse arguments (simplified - in real implementation would iterate through args)
     \ For now, just create the curl command that will be constructed by bash
     script-begin >r
@@ -1292,7 +1292,7 @@ variable pa-i
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''; UOD=''" r@ write-line throw
+    s\" NAME=''; PORTS=''; DOMAINS=''; TYPE=''; BOOTSTRAP=''; BOOTSTRAP_FILE=''; INPUT_FILES=''; UOD=''; VCPU=''" r@ write-line throw
     s\" ENV_CONTENT=''; ENV_FILE=''" r@ write-line throw
     r@ write-network-init
     2 r@ write-set-args
@@ -1304,6 +1304,7 @@ variable pa-i
     s\"     --domains) shift; DOMAINS=${1-} ;;" r@ write-line throw
     s\"     --unfreeze-on-demand|--auto-unfreeze) UOD=true ;;" r@ write-line throw
     s\"     --type) shift; TYPE=${1-} ;;" r@ write-line throw
+    s\"     -v|--vcpu) shift; VCPU=${1-}; case \"$VCPU\" in [1-8]) ;; *) echo 'Error: --vcpu must be between 1 and 8' >&2; exit 1 ;; esac ;;" r@ write-line throw
     s\"     --bootstrap) shift; BOOTSTRAP=${1-} ;;" r@ write-line throw
     s\"     --bootstrap-file) shift; BOOTSTRAP_FILE=${1-} ;;" r@ write-line throw
     s\"     -e) shift; VAL=${1-}" r@ write-line throw
@@ -1341,6 +1342,9 @@ variable pa-i
     s\" fi" r@ write-line throw
     s\" if [ -n \"$INPUT_FILES\" ]; then" r@ write-line throw
     s\"   PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}')" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ -n \"$VCPU\" ]; then" r@ write-line throw
+    s\"   PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq -c --arg v \"$VCPU\" '. + {vcpu: ($v | tonumber)}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" PAYLOAD" r@ write-os
     s\" PAYLOAD" r@ write-network
@@ -1538,11 +1542,13 @@ variable rot-len
     r@ write-sk
     s\" UN_SHELL='bash'" r@ write-line throw
     s\" INPUT_FILES=''" r@ write-line throw
+    s\" VCPU=''" r@ write-line throw
     r@ write-network-init
     2 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
     s\"     --shell|-s) shift; UN_SHELL=${1-} ;;" r@ write-line throw
+    s\"     -v|--vcpu) shift; VCPU=${1-}; case \"$VCPU\" in [1-8]) ;; *) echo 'Error: --vcpu must be between 1 and 8' >&2; exit 1 ;; esac ;;" r@ write-line throw
     r@ write-network-case
     s\"     -f) shift; FILE=${1-}" r@ write-line throw
     s\"       if [ -f \"$FILE\" ]; then" r@ write-line throw
@@ -1559,6 +1565,9 @@ variable rot-len
     s\" BODY=$(jq -cn --arg s \"$UN_SHELL\" '{shell: $s}')" r@ write-line throw
     s\" if [ -n \"$INPUT_FILES\" ]; then" r@ write-line throw
     s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --argjson f \"[$INPUT_FILES]\" '. + {input_files: $f}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ -n \"$VCPU\" ]; then" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --arg v \"$VCPU\" '. + {vcpu: ($v | tonumber)}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" BODY" r@ write-os
     s\" BODY" r@ write-network
@@ -1664,6 +1673,11 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" -v" compare 0= >r 2dup s\" --vcpu" compare 0= r> or if
+        2drop session-create
+        last-rc @ (bye)
+    then
+
     \ Check if argument starts with '-'
     2dup drop c@ [char] - = if
         s\" Unknown option: " type type cr
@@ -1700,6 +1714,11 @@ variable rot-len
     then
 
     2dup s\" -n" compare 0= >r 2dup s\" --network" compare 0= r> or if
+        2drop service-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" -v" compare 0= >r 2dup s\" --vcpu" compare 0= r> or if
         2drop service-create
         last-rc @ (bye)
     then

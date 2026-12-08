@@ -426,6 +426,7 @@ parseSession args = return $ parseSessionArgs args defaultSessionOpts
     parseSessionArgs ("--from":f:rest) opts = parseSessionArgs rest opts { sessSnapshotFrom = Just f }
     parseSessionArgs ("--hot":rest) opts = parseSessionArgs rest opts { sessHot = True }
     parseSessionArgs ("-n":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
+    parseSessionArgs ("--network":net:rest) opts = parseSessionArgs rest opts { sessNetwork = Just net }
     parseSessionArgs ("-v":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
     parseSessionArgs ("--vcpu":v:rest) opts = parseSessionArgs rest opts { sessVcpu = Just (parseVcpu v) }
     parseSessionArgs ("-f":f:rest) opts = parseSessionArgs rest opts { sessFiles = sessFiles opts ++ [f] }
@@ -465,6 +466,7 @@ parseService args = return $ parseServiceArgs args defaultServiceOpts
     parseServiceArgs ("--from":f:rest) opts = parseServiceArgs rest opts { svcSnapshotFrom = Just f }
     parseServiceArgs ("--hot":rest) opts = parseServiceArgs rest opts { svcHot = True }
     parseServiceArgs ("-n":net:rest) opts = parseServiceArgs rest opts { svcNetwork = Just net }
+    parseServiceArgs ("--network":net:rest) opts = parseServiceArgs rest opts { svcNetwork = Just net }
     parseServiceArgs ("-v":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
     parseServiceArgs ("--vcpu":v:rest) opts = parseServiceArgs rest opts { svcVcpu = Just (read v) }
     parseServiceArgs ("-f":f:rest) opts = parseServiceArgs rest opts { svcFiles = svcFiles opts ++ [f] }
@@ -484,7 +486,7 @@ parseExecute args =
       exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
-    valueFlags = ["-e", "-f", "-o", "--output", "-n", "-v", "--vcpu"]
+    valueFlags = ["-e", "-f", "-o", "--output", "-n", "--network", "-v", "--vcpu"]
     parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
     parseExecArgs [flag] _
@@ -493,12 +495,12 @@ parseExecute args =
       | flag == "-e" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
       | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
       | flag == "-o" || flag == "--output" = parseExecArgs rest opts { exOutDir = Just val }
-      | flag == "-n" = parseExecArgs rest opts { exNetwork = Just val }
+      | flag == "-n" || flag == "--network" = parseExecArgs rest opts { exNetwork = Just val }
       | flag == "-v" || flag == "--vcpu" = case reads val :: [(Int, String)] of
           [(n, "")] | n >= 1 && n <= 8 -> parseExecArgs rest opts { exVcpu = Just n }
           _ -> Left (2, "Error: " ++ flag ++ " requires an integer 1-8, got: " ++ val)
     parseExecArgs (arg:rest) opts
-      | "-a" == arg = parseExecArgs rest opts { exArtifacts = True }
+      | "-a" == arg || arg == "--artifacts" = parseExecArgs rest opts { exArtifacts = True }
       | "-" `isPrefixOf` arg = Left (1, "Unknown option: " ++ arg)
       | null (exFile opts) = parseExecArgs rest opts { exFile = arg }
       | otherwise = parseExecArgs rest opts
