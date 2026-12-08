@@ -1250,6 +1250,12 @@ function detectLanguage(filename) {
     return null;
   }
 
+  // Compound extensions first (case-insensitive): ".deno.ts" and
+  // ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.deno.ts')) return 'deno';
+  if (lower.endsWith('.dotnet.cs')) return 'dotnet';
+
   const ext = filename.split('.').pop().toLowerCase();
   // A dot in a directory name ("pkg.d/run") is not an extension
   if (ext.includes('/') || ext.includes('\\')) return null;
@@ -3479,7 +3485,8 @@ async function handleImage(opts) {
     if (opts.name) pubOpts.name = opts.name;
     if (opts.description) pubOpts.description = opts.description;
     const result = await imagePublish(opts.sourceType, opts.publish, pubOpts);
-    console.log(`Image published: ${result.image_id || result.id}`);
+    // POST /images is async and returns job_id; fall back to id/image_id.
+    console.log(`Image published: ${result.job_id || result.id || result.image_id}`);
     return;
   }
 

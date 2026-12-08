@@ -1250,6 +1250,15 @@ public class UnsandboxAsync {
         if (filename == null || !filename.contains(".")) {
             return null;
         }
+        // Compound extensions first (case-insensitive): ".deno.ts" and
+        // ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".deno.ts")) {
+            return "deno";
+        }
+        if (lower.endsWith(".dotnet.cs")) {
+            return "dotnet";
+        }
         String ext = filename.substring(filename.lastIndexOf('.') + 1);
         // A dot in a directory name ("pkg.d/run") is not an extension
         if (ext.indexOf('/') >= 0) {

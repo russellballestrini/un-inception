@@ -431,6 +431,12 @@ module Un
     def detect_language(filename)
       return nil if filename.nil? || !filename.include?('.')
 
+      # Compound extensions first (case-insensitive): ".deno.ts" and
+      # ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+      lower = filename.downcase
+      return 'deno' if lower.end_with?('.deno.ts')
+      return 'dotnet' if lower.end_with?('.dotnet.cs')
+
       ext = filename.split('.').last.to_s
       # A dot in a directory name ("pkg.d/run") is not an extension
       return nil if ext.include?('/')

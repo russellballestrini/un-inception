@@ -1072,6 +1072,16 @@ func GetLanguages(creds *Credentials) <-chan LanguagesResult {
 //	DetectLanguage("main.go")    // -> "go"
 //	DetectLanguage("unknown")    // -> ""
 func DetectLanguage(filename string) string {
+	// Compound extensions first (case-insensitive): ".deno.ts" and
+	// ".dotnet.cs" select a runtime that plain ".ts"/".cs" would not.
+	lower := strings.ToLower(filename)
+	if strings.HasSuffix(lower, ".deno.ts") {
+		return "deno"
+	}
+	if strings.HasSuffix(lower, ".dotnet.cs") {
+		return "dotnet"
+	}
+
 	if !strings.Contains(filename, ".") {
 		return ""
 	}
@@ -4473,7 +4483,8 @@ func parseImageFlags(args []string, fs *imageFlags) {
 	}
 }
 
-// imageIDFrom returns our image_id (or id) from an API response.
+// imageIDFrom returns the first non-empty string among keys in an API
+// response (image_id, id, or publish's job_id).
 func imageIDFrom(data map[string]interface{}, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := data[k].(string); ok && v != "" {
@@ -4550,7 +4561,7 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		if result.Err != nil {
 			return cliErrorFrom(result.Err, ExitAPIError)
 		}
-		fmt.Printf("Image published: %s\n", imageIDFrom(result.Data, "image_id", "id"))
+		fmt.Printf("Image published: %s\n", imageIDFrom(result.Data, "job_id", "id", "image_id"))
 		return ExitSuccess
 
 	case fs.visibility != "":

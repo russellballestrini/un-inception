@@ -291,5 +291,83 @@ if [ -n "$lisp_hits" ]; then
     fail=1
 fi
 
+# ---------------------------------------------------------------------------
+# Wave 31 regression gates. Each one is scoped to a single language's files so
+# it cannot fire on another SDK, and skips comment lines.
+# ---------------------------------------------------------------------------
+
+# Erlang: crypto:mac/4 on a raw string list crashes (badarg) on any codepoint
+# above 255, so key and message must go through unicode:characters_to_binary
+# first. Accept our conversion inline or bound within 4 lines before the call.
+ERL_FILES=$(echo "$FILES" | grep -E '\.erl$')
+erl_hits=$([ -n "$ERL_FILES" ] && awk '
+    function flush(   i, j, ok) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] ~ /^[[:space:]]*%/ || L[i] !~ /crypto:mac[(]/) continue
+            ok = 0
+            for (j = i - 4; j <= i + 3; j++) if (j >= 1 && j <= n && L[j] ~ /unicode:characters_to_binary/) ok = 1
+            if (!ok) print F ":" i ":" L[i]
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' $ERL_FILES 2>/dev/null | sort -u)
+if [ -n "$erl_hits" ]; then
+    echo "FAIL: Erlang crypto:mac on raw strings (badarg on non-Latin-1); wrap key and message in unicode:characters_to_binary"
+    echo "$erl_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Tcl: ::sha2::hmac hashes each character's low byte, so a non-ASCII body signs
+# differently than our server computes. hmac_sign must convert key / message
+# with "encoding convertto utf-8" before hashing.
+TCL_FILES=$(echo "$FILES" | grep -E '\.tcl$')
+tcl_hits=$([ -n "$TCL_FILES" ] && awk '
+    function report() { if (inproc && !ok) print FILENAME ":" start ":" head; inproc = 0 }
+    FNR == 1 { inproc = 0 }
+    !inproc && $0 ~ /^[[:space:]]*proc[[:space:]]+([:A-Za-z_]*::)?hmac_sign[[:space:]]/ {
+        inproc = 1; ok = 0; start = FNR; head = $0; depth = 0
+    }
+    inproc {
+        if ($0 !~ /^[[:space:]]*#/ && $0 ~ /encoding[[:space:]]+convertto[[:space:]]+utf-8/) ok = 1
+        depth += gsub(/[{]/, "{") - gsub(/[}]/, "}")
+        if (depth <= 0) report()
+    }' $TCL_FILES 2>/dev/null | sort -u)
+if [ -n "$tcl_hits" ]; then
+    echo "FAIL: Tcl hmac_sign hashes unconverted strings; apply \"encoding convertto utf-8\" to key and message first"
+    echo "$tcl_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Lua: "" is truthy, so a signature initialized to "" and guarded by a bare
+# "if signature then" always sends empty X-Timestamp / X-Signature headers.
+# Guard with: if signature ~= "" then
+LUA_FILES=$(echo "$FILES" | grep -E '\.lua$')
+lua_hits=$([ -n "$LUA_FILES" ] && awk '
+    FNR == 1 { empty_at = 0 }
+    $0 ~ /^[[:space:]]*--/ { next }
+    $0 ~ /^[[:space:]]*local[[:space:]]+signature[[:space:]]*=[[:space:]]*(""|'"''"')[[:space:]]*(--.*)?$/ { empty_at = FNR; next }
+    $0 ~ /^[[:space:]]*(local[[:space:]]+)?signature[[:space:]]*=/ { next }
+    empty_at && FNR - empty_at <= 60 && $0 ~ /(^|[^A-Za-z0-9_.])if[[:space:]]+signature[[:space:]]+then/ {
+        print FILENAME ":" FNR ":" $0; empty_at = 0
+    }' $LUA_FILES 2>/dev/null | sort -u)
+if [ -n "$lua_hits" ]; then
+    echo "FAIL: Lua \"if signature then\" on an \"\"-initialized signature is always true; use: if signature ~= \"\" then"
+    echo "$lua_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# R: our API reads "network_mode"; a payload$network key is silently ignored,
+# so -n semitrusted never takes effect. (CLI arg tables like result$network
+# are not request payloads and never match.)
+R_FILES=$(echo "$FILES" | grep -E '\.[rR]$')
+r_hits=$([ -n "$R_FILES" ] && grep -nHE -- '(^|[^A-Za-z0-9_.])payload\$network[[:space:]]*(<-|<<-|=[^=])' $R_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$r_hits" ]; then
+    echo "FAIL: R payload\$network is not an API key; assign payload\$network_mode"
+    echo "$r_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"
