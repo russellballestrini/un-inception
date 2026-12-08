@@ -3179,7 +3179,6 @@ int main(string[] args) {
             }
             else if (args[i] == "--hot") hot = true;
             else if (args[i] == "--resize" && i+1 < args.length) resize = args[++i];
-            else if (args[i] == "--vcpu" && i+1 < args.length) resizeVcpu = to!int(args[++i]);
             else if (args[i] == "--execute" && i+1 < args.length) execute = args[++i];
             else if (args[i] == "--command" && i+1 < args.length) command = args[++i];
             else if (args[i] == "--dump-bootstrap" && i+1 < args.length) dumpBootstrap = args[++i];
@@ -3188,7 +3187,10 @@ int main(string[] args) {
             else if (args[i] == "--unfreeze-on-demand-enabled" && i+1 < args.length) unfreezeOnDemandEnabled = args[++i] == "true";
             else if (args[i] == "--with-unfreeze-on-demand") createUnfreezeOnDemand = true;
             else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
-            else if (args[i] == "-v" && i+1 < args.length) vcpu = to!int(args[++i]);
+            else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) {
+                vcpu = to!int(args[++i]);
+                resizeVcpu = vcpu;
+            }
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
             else if (args[i] == "-e" && i+1 < args.length) svcEnvs ~= args[++i];
             else if (args[i] == "--env-file" && i+1 < args.length) svcEnvFile = args[++i];
@@ -3308,7 +3310,7 @@ int main(string[] args) {
         else if (args[i] == "-a") artifacts = true;
         else if (args[i] == "-o" && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
-        else if (args[i] == "-v" && i+1 < args.length) vcpu = to!int(args[++i]);
+        else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) vcpu = to!int(args[++i]);
         else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
         else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
         else if (args[i].startsWith("-")) {

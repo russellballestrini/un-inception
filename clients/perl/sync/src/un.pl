@@ -2369,9 +2369,9 @@ sub main {
             $options{artifacts} = 1;
         } elsif ($arg eq '-o') {
             $options{output_dir} = $ARGV[++$i];
-        } elsif ($arg eq '-n') {
+        } elsif ($arg eq '-n' || $arg eq '--network') {
             $options{network} = $ARGV[++$i];
-        } elsif ($arg eq '-v') {
+        } elsif ($arg eq '-v' || $arg eq '--vcpu') {
             $options{vcpu} = int($ARGV[++$i]);
         } elsif ($arg eq '-s' || $arg eq '--shell') {
             $options{language} = $ARGV[++$i] if !$options{command};

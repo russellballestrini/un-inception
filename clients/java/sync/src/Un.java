@@ -2201,6 +2201,34 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return createService(name, ports, bootstrap, unfreezeOnDemand, inputFiles, targetOs,
+            customDomains, serviceType, bootstrapContent, null, null, null, publicKey, secretKey);
+    }
+
+    /**
+     * Create a new service with optional vCPU count, environment variables, and env file content.
+     *
+     * @param vcpu Optional vCPU count (1-8; null or <= 0 = omit)
+     * @param env Optional environment variables map (null/empty = omit)
+     * @param envFile Optional .env file content (sent as env_file; null/empty = omit)
+     * @see #createService(String, String, String, boolean, List, String, List, String, String, String, String)
+     */
+    public static Map<String, Object> createService(
+        String name,
+        String ports,
+        String bootstrap,
+        boolean unfreezeOnDemand,
+        List<Map<String, String>> inputFiles,
+        String targetOs,
+        List<String> customDomains,
+        String serviceType,
+        String bootstrapContent,
+        Integer vcpu,
+        Map<String, String> env,
+        String envFile,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
 
@@ -2238,6 +2266,15 @@ public class Un {
         }
         if (os != null) {
             data.put("os", os);
+        }
+        if (vcpu != null && vcpu > 0) {
+            data.put("vcpu", vcpu);
+        }
+        if (env != null && !env.isEmpty()) {
+            data.put("env", env);
+        }
+        if (envFile != null && !envFile.isEmpty()) {
+            data.put("env_file", envFile);
         }
 
         return makeRequest("POST", "/services", creds[0], creds[1], data);
@@ -4417,6 +4454,9 @@ public class Un {
         System.out.println("  --bootstrap CMD       Bootstrap command");
         System.out.println("  --bootstrap-file FILE Upload local file as bootstrap script");
         System.out.println("  --type TYPE           Service type (minecraft/mumble/teamspeak/source/tcp/udp)");
+        System.out.println("  -e, --env KEY=VAL     Set environment variable (repeatable)");
+        System.out.println("  --env-file FILE       Load .env file content into service");
+        System.out.println("  -v, --vcpu N          vCPU count (1-8)");
         System.out.println("  --domains DOMAINS     Custom domains (comma-separated)");
         System.out.println("  --add-domain ID       Add domains (requires --domains)");
         System.out.println("  --remove-domain ID    Remove domains (requires --domains)");
@@ -4937,6 +4977,19 @@ public class Un {
         String addDomainId = null;
         String removeDomainId = null;
         String setDomainsId = null;
+        Map<String, String> envMap = new LinkedHashMap<>();
+        String envFile = null;
+
+        if (envVars != null) {
+            for (String kv : envVars) {
+                int eq = kv.indexOf('=');
+                if (eq <= 0) {
+                    System.err.println("Error: -e/--env expects KEY=VALUE, got: " + kv);
+                    System.exit(2);
+                }
+                envMap.put(kv.substring(0, eq), kv.substring(eq + 1));
+            }
+        }
 
         int i = 1; // Skip "service" command
         while (i < args.size()) {
@@ -5056,6 +5109,45 @@ public class Un {
                     System.exit(2);
                 }
                 vcpuArg = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--vcpu=")) {
+                vcpuArg = arg.substring("--vcpu=".length());
+                i++;
+            } else if (arg.equals("-e") || arg.equals("--env")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -e/--env requires an argument");
+                    System.exit(2);
+                }
+                String kv = args.get(++i);
+                int eq = kv.indexOf('=');
+                if (eq <= 0) {
+                    System.err.println("Error: -e/--env expects KEY=VALUE, got: " + kv);
+                    System.exit(2);
+                }
+                envMap.put(kv.substring(0, eq), kv.substring(eq + 1));
+                i++;
+            } else if (arg.startsWith("--env=")) {
+                String kv = arg.substring("--env=".length());
+                int eq = kv.indexOf('=');
+                if (eq <= 0) {
+                    System.err.println("Error: -e/--env expects KEY=VALUE, got: " + kv);
+                    System.exit(2);
+                }
+                envMap.put(kv.substring(0, eq), kv.substring(eq + 1));
+                i++;
+            } else if (arg.equals("--env-file")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --env-file requires a value");
+                    System.exit(2);
+                }
+                envFile = args.get(++i);
+                i++;
+            } else if (arg.startsWith("--env-file=")) {
+                envFile = arg.substring("--env-file=".length());
+                if (envFile.isEmpty()) {
+                    System.err.println("Error: --env-file requires a value");
+                    System.exit(2);
+                }
                 i++;
             } else if (arg.equals("--snapshot")) {
                 if (i + 1 >= args.size()) {
@@ -5234,8 +5326,39 @@ public class Un {
                     System.exit(1);
                 }
             }
+            String envFileContent = null;
+            if (envFile != null) {
+                try {
+                    envFileContent = new String(Files.readAllBytes(Paths.get(envFile)), StandardCharsets.UTF_8);
+                } catch (IOException | java.nio.file.InvalidPathException e) {
+                    System.err.println("Error: cannot read env file " + envFile + ": " + e.getMessage());
+                    System.exit(1);
+                }
+            }
+            Integer createVcpu = null;
+            if (vcpuArg != null) {
+                int parsedVcpu = 0;
+                try {
+                    parsedVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    parsedVcpu = 0;
+                }
+                if (parsedVcpu < 1 || parsedVcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+                createVcpu = parsedVcpu;
+            } else if (vcpu != 1) {
+                if (vcpu < 1 || vcpu > 8) {
+                    System.err.println("Error: --vcpu must be between 1 and 8");
+                    System.exit(1);
+                }
+                createVcpu = vcpu;
+            }
             Map<String, Object> result = createService(name, ports, bootstrap, false, inputFiles, targetOs,
-                domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent, publicKey, secretKey);
+                domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent,
+                createVcpu, envMap.isEmpty() ? null : envMap, envFileContent,
+                publicKey, secretKey);
             System.out.println("Service created:");
             printMap(result);
         } else {

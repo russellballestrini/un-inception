@@ -2049,5 +2049,172 @@ if [ -n "$w44_zig_bash_hits" ]; then
     fail=1
 fi
 
+# Wave 45-1: all 51 primary SDKs must expose --env, --env-file, --shell.
+w45_flag_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    for tok in '--env' '--env-file' '--shell'; do
+        grep -qF -- "$tok" "$f" 2>/dev/null || miss="${miss:+$miss, }$tok"
+    done
+    if [ -n "$miss" ]; then
+        w45_flag_missing="$w45_flag_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w45_flag_missing" ]; then
+    echo "FAIL: primary SDK sources missing --env / --env-file / --shell CLI parity"
+    printf '%s' "$w45_flag_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 45-2: non-2xx HTTP failure gates in Bash (api_request + image_transfer
+# sudo), AWK (un_curl), Forth (curl-fn), and Prolog (hmac_prelude curl()).
+w45_http_hits=""
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w45_bash_req=$(w39_brace_body clients/bash/sync/src/un.sh '^api_request\(\)')
+    if ! printf '%s\n' "$w45_bash_req" | grep -qF 'http_code' \
+        || ! ( (printf '%s\n' "$w45_bash_req" | grep -qE '(-lt|<)[[:space:]]*200' \
+                && printf '%s\n' "$w45_bash_req" | grep -qE '(-ge|>=)[[:space:]]*300') \
+            || printf '%s\n' "$w45_bash_req" | grep -qE '2\[0-9\]\[0-9\]|2\?\?' ); then
+        w45_http_hits="${w45_http_hits}clients/bash/sync/src/un.sh: api_request missing non-2xx http_code (< 200 / >= 300) check
+"
+    fi
+    w39_brace_body clients/bash/sync/src/un.sh '^image_transfer\(\)' | grep -qF 'api_request_with_sudo' \
+        || w45_http_hits="${w45_http_hits}clients/bash/sync/src/un.sh: image_transfer does not use api_request_with_sudo
+"
+fi
+if [ -f "$awk_src" ]; then
+    awk '
+        !on && /CURL[[:space:]]*=[[:space:]]*"un_curl\(/ { on = 1 }
+        on { print }
+        on && /un_curl"/ { exit }
+    ' "$awk_src" 2>/dev/null | grep -qE '2\[0-9\]\[0-9\]|2\?\?' \
+        || w45_http_hits="$w45_http_hits$awk_src: un_curl missing non-2xx (2[0-9][0-9] / 2??) check
+"
+fi
+if [ -f "$forth_src" ]; then
+    awk '
+        /^: curl-fn([[:space:]]|$)/ { on = 1 }
+        on { print }
+        on && /^[[:space:]]*;[[:space:]]*$/ { exit }
+    ' "$forth_src" 2>/dev/null | grep -vE '^[[:space:]]*\\' | grep -qE '2\[0-9\]\[0-9\]|2\?\?' \
+        || w45_http_hits="$w45_http_hits$forth_src: curl-fn missing non-2xx (2[0-9][0-9] / 2??) check
+"
+fi
+if [ -f "$prolog_src" ]; then
+    awk '
+        /^hmac_prelude\(/ { in_p = 1 }
+        in_p && /curl\(\)[[:space:]]*\{/ { on = 1 }
+        on && /un_exec_resolve\(\)/ { exit }
+        on { print }
+        in_p && /^[^[:space:]%]/ && !/^hmac_prelude\(/ { exit }
+    ' "$prolog_src" 2>/dev/null | grep -vE '^[[:space:]]*%' | grep -qE '2\[0-9\]\[0-9\]|2\?\?' \
+        || w45_http_hits="$w45_http_hits$prolog_src: hmac_prelude curl() missing non-2xx (2[0-9][0-9] / 2??) check
+"
+fi
+if [ -n "$w45_http_hits" ]; then
+    echo "FAIL: Bash/AWK/Forth/Prolog missing non-2xx HTTP failure gate or image_transfer sudo"
+    printf '%s' "$w45_http_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 45-3: Lua CLI must not discard return values of destructive/lifecycle
+# Un.* calls via bare unguarded statements.
+w45_lua_hits=""
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w45_lua_hits=$(grep -nE '^[[:space:]]*Un\.(service_destroy|session_destroy|snapshot_delete|service_freeze|service_unfreeze|session_freeze|session_unfreeze|snapshot_restore)\(' clients/lua/sync/src/un.lua 2>/dev/null || true)
+fi
+if [ -n "$w45_lua_hits" ]; then
+    echo "FAIL: clients/lua/sync/src/un.lua has bare/unguarded Un.* lifecycle calls"
+    printf '%s\n' "$w45_lua_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 45-4: Java sync & async createService( must emit "vcpu", and Java async
+# createService( must emit "input_files".
+w45_java_hits=""
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    w45_java_cs=$(awk '
+        !on && /public static .* createService\(/ && $0 !~ /;[[:space:]]*$/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) { on = 0 }
+        }' "$jf" 2>/dev/null)
+    printf '%s\n' "$w45_java_cs" | grep -qF '"vcpu"' \
+        || w45_java_hits="$w45_java_hits$jf: createService( never emits \"vcpu\"
+"
+    if [ "$jf" = "clients/java/async/src/UnsandboxAsync.java" ]; then
+        printf '%s\n' "$w45_java_cs" | grep -qF '"input_files"' \
+            || w45_java_hits="$w45_java_hits$jf: createService( never emits \"input_files\"
+"
+    fi
+done
+if [ -n "$w45_java_hits" ]; then
+    echo "FAIL: Java createService( missing \"vcpu\" or \"input_files\""
+    printf '%s' "$w45_java_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 45-5: --vcpu CLI parsing in Raku (cmd-service), V (service parser),
+# Perl (no bare elsif ($arg eq '-v') {), and D (no split --vcpu -> resizeVcpu).
+w45_vcpu_hits=""
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w39_brace_body clients/raku/sync/src/un.raku '^sub cmd-service\(' \
+        | grep -qE "when[[:space:]].*'--vcpu'" \
+        || w45_vcpu_hits="${w45_vcpu_hits}clients/raku/sync/src/un.raku: cmd-service does not match '--vcpu'
+"
+fi
+if [ -f clients/v/sync/src/un.v ]; then
+    w39_brace_body clients/v/sync/src/un.v "if args\\[1\\] == 'service'" \
+        | grep -qF "'--vcpu'" \
+        || w45_vcpu_hits="${w45_vcpu_hits}clients/v/sync/src/un.v: service parser does not match '--vcpu'
+"
+fi
+if [ -f clients/perl/sync/src/un.pl ]; then
+    if grep -qE "elsif[[:space:]]*\([[:space:]]*\\\$arg[[:space:]]+eq[[:space:]]+'-v'[[:space:]]*\)[[:space:]]*\{" clients/perl/sync/src/un.pl 2>/dev/null; then
+        w45_vcpu_hits="${w45_vcpu_hits}clients/perl/sync/src/un.pl: bare elsif (\$arg eq '-v') { without '--vcpu'
+"
+    fi
+fi
+if [ -f clients/d/sync/src/un.d ]; then
+    if grep -qE 'args\[i\][[:space:]]*==[[:space:]]*"--vcpu".*resizeVcpu[[:space:]]*=' clients/d/sync/src/un.d 2>/dev/null; then
+        w45_vcpu_hits="${w45_vcpu_hits}clients/d/sync/src/un.d: split args[i] == \"--vcpu\" -> resizeVcpu =
+"
+    fi
+fi
+if [ -n "$w45_vcpu_hits" ]; then
+    echo "FAIL: Raku/V/Perl/D --vcpu CLI parsing incomplete or split"
+    printf '%s' "$w45_vcpu_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 45-6: Bash service_create() emits vcpu and Tcl service_create emits "vcpu".
+w45_sc_hits=""
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w39_brace_body clients/bash/sync/src/un.sh '^service_create\(\)' \
+        | grep -qE '\{[[:space:]]*vcpu[[:space:]]*:|"vcpu"' \
+        || w45_sc_hits="${w45_sc_hits}clients/bash/sync/src/un.sh: service_create() never emits vcpu
+"
+fi
+if [ -f clients/tcl/sync/src/un.tcl ]; then
+    awk '
+        /^[[:space:]]*proc service_create[[:space:]]/ { on = 1; print; next }
+        on && /^[[:space:]]*proc[[:space:]]/ { exit }
+        on { print }
+        on && /^    \}[[:space:]]*$/ { exit }
+    ' clients/tcl/sync/src/un.tcl 2>/dev/null | grep -qE '\\?"vcpu\\?"' \
+        || w45_sc_hits="${w45_sc_hits}clients/tcl/sync/src/un.tcl: service_create never emits \"vcpu\"
+"
+fi
+if [ -n "$w45_sc_hits" ]; then
+    echo "FAIL: Bash or Tcl service_create missing vcpu field"
+    printf '%s' "$w45_sc_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

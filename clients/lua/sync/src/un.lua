@@ -1147,6 +1147,8 @@ function Un.service_create(opts)
     if opts.service_type then body.service_type = opts.service_type end
     if opts.input_files then body.input_files = opts.input_files end
     if opts.unfreeze_on_demand then body.unfreeze_on_demand = true end
+    if opts.env and next(opts.env) ~= nil then body.env = opts.env end
+    if opts.env_file then body.env_file = opts.env_file end
     if not with_os(body, opts) then return nil end
     return Un.api_request("POST", "/services", body, opts)
 end
@@ -2292,11 +2294,27 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local action = nil
         local target = nil
         local vcpu = nil
+        local shell = nil
+        local network = nil
         local snap = {}
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
                 action = "list"
+            elseif args[i] == "--shell" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: --shell requires a shell name" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                shell = args[i]
+            elseif args[i] == "-n" or args[i] == "--network" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires a network mode" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                network = args[i]
             elseif args[i] == "--snapshot" then
                 action = "snapshot"
                 i = i + 1
@@ -2346,7 +2364,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
 
         if action == "list" then
             local result = Un.session_list()
-            if result and result.sessions then
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if result.sessions then
                 if #result.sessions == 0 then
                     print("No active sessions")
                 else
@@ -2360,15 +2382,31 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
         elseif action == "info" then
             local result = Un.session_get(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(json.encode(result))
         elseif action == "kill" then
-            Un.session_destroy(target)
+            local result = Un.session_destroy(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Session terminated: " .. target .. RESET)
         elseif action == "freeze" then
-            Un.session_freeze(target)
+            local result = Un.session_freeze(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Session frozen: " .. target .. RESET)
         elseif action == "unfreeze" then
-            Un.session_unfreeze(target)
+            local result = Un.session_unfreeze(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Session unfreezing: " .. target .. RESET)
         elseif action == "boost" then
             if not target or target == "" then
@@ -2400,8 +2438,16 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
             print(GREEN .. "Snapshot created" .. RESET)
             print(json.encode(result))
+        elseif shell then
+            local result = Un.session_create({ shell = shell, vcpu = vcpu, network = network, os = target_os })
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Session created" .. RESET)
+            print(json.encode(result))
         else
-            print("Usage: lua un.lua session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name N] [--hot]")
+            print("Usage: lua un.lua session --list|--shell SHELL [--vcpu N] [--network M]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name N] [--hot]")
         end
     elseif cmd == "service" then
         i = 2
@@ -2409,6 +2455,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local target = nil
         local exec_cmd = nil
         local create = {}
+        local env_map = {}
+        local has_env = false
         local snap = {}
 
         while i <= #args do
@@ -2501,13 +2549,51 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     io.stderr:write(RED .. "Error: --vcpu requires an integer (1-8)" .. RESET .. "\n")
                     os.exit(1)
                 end
+            elseif args[i] == "-n" or args[i] == "--network" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires a network mode" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                create.network = args[i]
+            elseif args[i] == "-e" or args[i] == "--env" then
+                if i + 1 > #args or not args[i + 1] then
+                    io.stderr:write(RED .. "Error: " .. args[i] .. " requires KEY=VAL" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                local pair = args[i]
+                local eq = pair:find("=", 1, true)
+                if not eq or eq < 2 then
+                    io.stderr:write(RED .. "Error: invalid env format '" .. tostring(pair) .. "' (expected KEY=VAL)" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                env_map[pair:sub(1, eq - 1)] = pair:sub(eq + 1)
+                has_env = true
+            elseif args[i] == "--env-file" then
+                if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
+                    io.stderr:write(RED .. "Error: --env-file requires a file path" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                i = i + 1
+                local fh = io.open(args[i], "rb")
+                if not fh then
+                    io.stderr:write(RED .. "Error: Env file not found: " .. tostring(args[i]) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                create.env_file = fh:read("*a")
+                fh:close()
             end
             i = i + 1
         end
 
         if action == "list" then
             local result = Un.service_list()
-            if result and result.services then
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if result.services then
                 if #result.services == 0 then
                     print("No services")
                 else
@@ -2523,19 +2609,39 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
         elseif action == "info" then
             local result = Un.service_get(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(json.encode(result))
         elseif action == "destroy" then
-            Un.service_destroy(target)
+            local result = Un.service_destroy(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Service destroyed: " .. target .. RESET)
         elseif action == "freeze" then
-            Un.service_freeze(target)
+            local result = Un.service_freeze(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Service frozen: " .. target .. RESET)
         elseif action == "unfreeze" then
-            Un.service_unfreeze(target)
+            local result = Un.service_unfreeze(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Service unfreezing: " .. target .. RESET)
         elseif action == "logs" then
             local result = Un.service_logs(target)
-            local log_out = result and (result.log or result.logs)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            local log_out = result.log or result.logs
             if log_out then
                 print(log_out)
             end
@@ -2592,6 +2698,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(json.encode(result))
         elseif create.name then
             create.os = target_os
+            if has_env then create.env = env_map end
             local result = Un.service_create(create)
             if not result then
                 io.stderr:write(RED .. "Error: " .. (Un.last_error() or "service create failed") .. RESET .. "\n")
@@ -2600,7 +2707,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
@@ -2629,7 +2736,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
 
         if action == "list" then
             local result = Un.snapshot_list()
-            if result and result.snapshots then
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if result.snapshots then
                 if #result.snapshots == 0 then
                     print("No snapshots")
                 else
@@ -2643,12 +2754,24 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
         elseif action == "info" then
             local result = Un.snapshot_get(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(json.encode(result))
         elseif action == "delete" then
-            Un.snapshot_delete(target)
+            local result = Un.snapshot_delete(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Snapshot deleted: " .. target .. RESET)
         elseif action == "restore" then
-            Un.snapshot_restore(target)
+            local result = Un.snapshot_restore(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+                os.exit(1)
+            end
             print(GREEN .. "Snapshot restored" .. RESET)
         else
             print("Usage: lua un.lua snapshot --list|--info ID|--delete ID|--restore ID")

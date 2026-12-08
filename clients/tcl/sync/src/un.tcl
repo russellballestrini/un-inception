@@ -948,15 +948,15 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""}} {
+    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""} {vcpu ""} {env_pairs ""} {env_file_content ""}} {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
-            set body [string trimright $body "\}"]
+            set body [string range [string trimright $body] 0 end-1]
             append body ",\"ports\":\[$ports\]\}"
         }
         if {$bootstrap ne ""} {
-            set body [string trimright $body "\}"]
+            set body [string range [string trimright $body] 0 end-1]
             append body ",\"bootstrap\":[::json::write string $bootstrap]\}"
         }
         # --domains a.com,b.com -> "custom_domains": ["a.com","b.com"]
@@ -966,16 +966,38 @@ namespace eval Un {
             if {$d ne ""} { lappend domain_items [::json::write string $d] }
         }
         if {[llength $domain_items] > 0} {
-            set body [string trimright $body "\}"]
+            set body [string range [string trimright $body] 0 end-1]
             append body ",\"custom_domains\":\[[join $domain_items ,]\]\}"
         }
         if {$service_type ne ""} {
-            set body [string trimright $body "\}"]
+            set body [string range [string trimright $body] 0 end-1]
             append body ",\"service_type\":[::json::write string $service_type]\}"
         }
         if {$bootstrap_content ne ""} {
-            set body [string trimright $body "\}"]
+            set body [string range [string trimright $body] 0 end-1]
             append body ",\"bootstrap_content\":[::json::write string $bootstrap_content]\}"
+        }
+        if {$vcpu ne ""} {
+            if {![string is integer -strict $vcpu] || $vcpu < 1 || $vcpu > 8} {
+                error "Invalid vcpu: must be an integer between 1 and 8"
+            }
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"vcpu\":$vcpu\}"
+        }
+        if {[llength $env_pairs] > 0} {
+            if {[llength $env_pairs] % 2 != 0} {
+                error "Invalid env_pairs: must be key value pairs"
+            }
+            set env_items {}
+            foreach {ek ev} $env_pairs {
+                lappend env_items "[::json::write string $ek]:[::json::write string $ev]"
+            }
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"env\":\{[join $env_items ,]\}\}"
+        }
+        if {$env_file_content ne ""} {
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"env_file\":[::json::write string $env_file_content]\}"
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -1732,17 +1754,35 @@ Requires a partner API key with log access enabled."
     }
 
     proc cmd_session {args} {
-        variable GREEN; variable RED; variable RESET
+        variable GREEN; variable RED; variable RESET; variable TARGET_OS
         set action ""
         set target ""
         set snap_name ""
         set hot false
         set vcpu ""
+        set shell ""
+        set network ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
+                --shell {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --shell requires a shell name${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set shell [lindex $args $i]
+                }
+                -n - --network {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires a network mode${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set network [lindex $args $i]
+                }
                 --snapshot { set action "snapshot"; incr i; set target [lindex $args $i] }
                 --snapshot-name { incr i; set snap_name [lindex $args $i] }
                 --hot { set hot true }
@@ -1817,8 +1857,14 @@ Requires a partner API key with log access enabled."
                 puts $result
             }
             default {
-                puts stderr "Usage: un.tcl session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
-                exit 1
+                if {$shell ne ""} {
+                    set result [session_create $shell $network $vcpu "" "" $TARGET_OS]
+                    puts "${GREEN}Session created${RESET}"
+                    puts $result
+                } else {
+                    puts stderr "Usage: un.tcl session --list|--shell SHELL \[--vcpu N\] \[--network M\]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
+                    exit 1
+                }
             }
         }
     }
@@ -1838,6 +1884,9 @@ Requires a partner API key with log access enabled."
         set hot false
         set svc_vcpu ""
         set exec_cmd ""
+        set env_pairs [dict create]
+        set env_file ""
+        set env_file_content ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1865,7 +1914,36 @@ Requires a partner API key with log access enabled."
                     set exec_cmd [lindex $args $i]
                 }
                 --resize { set action "resize"; incr i; set target [lindex $args $i] }
-                --vcpu - -v { incr i; set svc_vcpu [lindex $args $i] }
+                --vcpu - -v {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires an integer 1-8${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_vcpu [lindex $args $i]
+                }
+                -e - --env {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires KEY=VAL${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set pair [lindex $args $i]
+                    set eq [string first "=" $pair]
+                    if {$eq < 1} {
+                        puts stderr "${RED}Error: Invalid env format '$pair' (expected KEY=VAL)${RESET}"
+                        exit 1
+                    }
+                    dict set env_pairs [string range $pair 0 [expr {$eq - 1}]] [string range $pair [expr {$eq + 1}] end]
+                }
+                --env-file {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --env-file requires a file path${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set env_file [lindex $args $i]
+                }
                 --name { incr i; set name [lindex $args $i] }
                 --ports { incr i; set ports [lindex $args $i] }
                 --domains { incr i; set domains [lindex $args $i] }
@@ -1883,6 +1961,17 @@ Requires a partner API key with log access enabled."
                 close $fh
             } err]} {
                 puts stderr "${RED}Error: cannot read bootstrap file: $bootstrap_file${RESET}"
+                exit 1
+            }
+        }
+        if {$env_file ne ""} {
+            if {[catch {
+                set fh [open $env_file r]
+                fconfigure $fh -encoding utf-8
+                set env_file_content [read $fh]
+                close $fh
+            } err]} {
+                puts stderr "${RED}Error: cannot read env file: $env_file${RESET}"
                 exit 1
             }
         }
@@ -1978,11 +2067,15 @@ Requires a partner API key with log access enabled."
             }
             default {
                 if {$name ne ""} {
-                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content]
+                    if {$svc_vcpu ne "" && (![string is integer -strict $svc_vcpu] || $svc_vcpu < 1 || $svc_vcpu > 8)} {
+                        puts stderr "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}"
+                        exit 1
+                    }
+                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content $svc_vcpu $env_pairs $env_file_content]
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }

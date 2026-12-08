@@ -127,20 +127,21 @@ BEGIN {
     # "$_t/k", a 0600 curl -K config inside its private 0700 dir (control chars
     # stripped, \ and " escaped), and rm -rf's the dir when curl returns.
     CURL = "un_curl() { umask 077; _t=$(mktemp -d \"${TMPDIR:-/tmp}/un_awk_c.XXXXXXXX\") || return 1; " \
-           ": > \"$_t/k\" || { rm -rf \"$_t\"; return 1; }; _p=; " \
+           ": > \"$_t/k\" || { rm -rf \"$_t\"; return 1; }; _p=; _w=; " \
            "for _a do shift; if [ -n \"$_p\" ]; then _p=; case \"$_a\" in " \
            "Authorization:*|X-Timestamp:*|X-Signature:*|X-Sudo-*|authorization:*|x-timestamp:*|x-signature:*|x-sudo-*) " \
            "printf 'header = \"%s\"\\n' \"$(printf %s \"$_a\" | tr -d '\\000-\\037\\177' | sed 's/[\\\\\"]/\\\\&/g')\" >> \"$_t/k\";; " \
            "*) set -- \"$@\" -H \"$_a\";; esac; continue; fi; " \
-           "case \"$_a\" in -H|--header) _p=1;; *) set -- \"$@\" \"$_a\";; esac; done; " \
+           "case \"$_a\" in -H|--header) _p=1;; -w|--write-out|--write-out=*) _w=1; set -- \"$@\" \"$_a\";; *) set -- \"$@\" \"$_a\";; esac; done; " \
            "[ -z \"$_p\" ] || set -- \"$@\" -H; " \
            "curl --connect-timeout 30 --max-time \"${UN_CURL_TIMEOUT:-120}\" -K \"$_t/k\" \"$@\" -D \"$_t/h\" > \"$_t/b\"; _r=$?; " \
            "_c=$(grep '^HTTP/' \"$_t/h\" | tail -n 1 | cut -d ' ' -f 2 | tr -d '\\r'); " \
            "_e=; case \"$_c\" in 402|429) _e=1 ;; " \
            "403) grep -Eq '\"error\"[[:space:]]*:[[:space:]]*\"(credit_required|out_of_credit|payment_required|insufficient_credit)\"|\"(buy_credit_url|card_url|topup_url)\"' \"$_t/b\" && _e=1 ;; esac; " \
+           "if [ -z \"$_w\" ]; then if [ \"$_r\" -ne 0 ]; then _e=1; else case \"$_c\" in 2[0-9][0-9]) ;; *) _e=1 ;; esac; fi; fi; " \
            "if [ -n \"$_e\" ]; then " \
            "_ra=$(grep -i '^retry-after:' \"$_t/h\" | tail -n 1 | cut -d : -f 2- | tr -d ' \\r'); " \
-           "{ echo \"$_c\"; echo \"$_ra\"; cat \"$_t/b\"; } > " shq(HTTP_ERR_FILE) "; " \
+           "{ echo \"${_c:-0}\"; echo \"$_ra\"; cat \"$_t/b\"; } > " shq(HTTP_ERR_FILE) "; " \
            "else cat \"$_t/b\"; fi; rm -rf \"$_t\"; return $_r; }; un_curl"
 
     # Our CLI lives in END and reads ARGV itself; exit here so awk never tries
@@ -204,12 +205,16 @@ function json_num_field(body, key    , arr) {
     return ""
 }
 
-# Print a 402 / 429 / credit-403 error: API message, buy-credit URL (buy_credit_url,
-# fund.card_url, topup_url) and Retry-After / retry_after(_s), matching
-# print_http_error() in clients/c/src/un.c.
-function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
+# Print an HTTP error to stderr: 402 / 429 / credit-403 with API message,
+# buy-credit URL (buy_credit_url, fund.card_url, topup_url) and Retry-After /
+# retry_after(_s), 401+timestamp clock-drift hint, network failure (code 0),
+# or generic non-2xx HTTP status + body.
+function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url, trimmed) {
     err = json_str_field(body, "error")
     msg = json_str_field(body, "message")
+    url = json_str_field(body, "buy_credit_url")
+    if (url == "") url = json_str_field(body, "card_url")
+    if (url == "") url = json_str_field(body, "topup_url")
     if (code == 402) {
         if (err == "deep_freeze") print RED "Error: Account in deep freeze (HTTP 402)" RESET > "/dev/stderr"
         else if (err == "out_of_credit") print RED "Error: Out of credit (HTTP 402)" RESET > "/dev/stderr"
@@ -219,12 +224,12 @@ function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
         bal = json_num_field(body, "credit_balance_usd")
         if (bal == "") bal = json_num_field(body, "balance")
         if (bal != "") print "  Balance: $" bal > "/dev/stderr"
-    } else if (code == 403) {
+    } else if (code == 403 && (err == "credit_required" || err == "out_of_credit" || err == "payment_required" || err == "insufficient_credit" || url != "")) {
         if (err == "out_of_credit") print RED "Error: Out of credit (HTTP 403)" RESET > "/dev/stderr"
         else print RED "Error: Credit required (HTTP 403)" RESET > "/dev/stderr"
         if (msg != "") print "  " msg > "/dev/stderr"
         else if (err != "") print "  " err > "/dev/stderr"
-    } else {
+    } else if (code == 429) {
         if (msg != "") print RED "Error: Rate limit exceeded (HTTP 429): " msg RESET > "/dev/stderr"
         else if (err != "") print RED "Error: Rate limit exceeded (HTTP 429): " err RESET > "/dev/stderr"
         else print RED "Error: Too many requests (HTTP 429). Please wait and try again." RESET > "/dev/stderr"
@@ -232,10 +237,26 @@ function print_http_error(code, body, retry_hdr    , err, msg, bal, ra, url) {
         if (ra == "") ra = json_num_field(body, "retry_after_s")
         if (ra == "") ra = retry_hdr
         if (ra != "" && ra != "0") print "  Retry after " ra " seconds." > "/dev/stderr"
+    } else if (code == 401 && index(tolower(body), "timestamp") > 0) {
+        print RED "Error: Request timestamp expired (must be within 5 minutes of server time)" RESET > "/dev/stderr"
+        print YELLOW "Your computer's clock may have drifted." RESET > "/dev/stderr"
+        print "Check your system time and sync with NTP if needed:" > "/dev/stderr"
+        print "  Linux:   sudo ntpdate -s time.nist.gov" > "/dev/stderr"
+        print "  macOS:   sudo sntp -sS time.apple.com" > "/dev/stderr"
+        print "  Windows: w32tm /resync" > "/dev/stderr"
+        return
+    } else if (code == 0) {
+        print RED "Error: Network request failed" RESET > "/dev/stderr"
+        trimmed = body
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", trimmed)
+        if (trimmed != "") print trimmed > "/dev/stderr"
+        return
+    } else {
+        print RED "Error: HTTP " code RESET > "/dev/stderr"
+        trimmed = body
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", trimmed)
+        if (trimmed != "") print trimmed > "/dev/stderr"
     }
-    url = json_str_field(body, "buy_credit_url")
-    if (url == "") url = json_str_field(body, "card_url")
-    if (url == "") url = json_str_field(body, "topup_url")
     if (url != "") {
         print "  Buy credit: " url > "/dev/stderr"
         print "Hint: add credit with 'un key --buy-credit' or open " url > "/dev/stderr"

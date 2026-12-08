@@ -2103,11 +2103,11 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 $output-dir = @args[$i];
                 $artifacts = True;
             }
-            when '-n' {
+            when '-n' | '--network' {
                 $i++;
                 $network = @args[$i];
             }
-            when '-v' {
+            when '-v' | '--vcpu' {
                 $i++;
                 $vcpu = @args[$i].Int;
             }
@@ -2387,6 +2387,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $vcpu = 0;
     my $unfreeze-on-demand = False;
     my $domains = '';
+    my %env-map;
+    my $env-file-content;
     my @input-files;
 
     # Parse arguments
@@ -2468,13 +2470,41 @@ sub cmd-service(@args, Int :$account-index = -1) {
                 $i++;
                 $bootstrap-file = @args[$i];
             }
-            when '-n' {
+            when '-n' | '--network' {
                 $i++;
                 $network = @args[$i];
             }
-            when '-v' {
+            when '-v' | '--vcpu' {
                 $i++;
                 $vcpu = @args[$i].Int;
+            }
+            when '-e' | '--env' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: {@args[$i]} requires KEY=VAL{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                my $pair = @args[$i] // '';
+                my $eq = $pair.index('=');
+                if !$eq.defined || $eq < 1 {
+                    note "{$RED}Error: Invalid env format '$pair' (expected KEY=VAL){$RESET}";
+                    exit 1;
+                }
+                %env-map{$pair.substr(0, $eq)} = $pair.substr($eq + 1);
+            }
+            when '--env-file' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --env-file requires a file path{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                my $path = @args[$i] // '';
+                if $path ne '' && $path.IO.e && $path.IO.f {
+                    $env-file-content = $path.IO.slurp;
+                } else {
+                    note "{$RED}Error: Env file not found: $path{$RESET}";
+                    exit 1;
+                }
             }
             when '-f' {
                 $i++;
@@ -2493,8 +2523,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
         }
         say sprintf("%-20s %-15s %-10s %-15s %s", 'ID', 'Name', 'Status', 'Ports', 'Domains');
         for @services -> %s {
-            my $port-str = %s<ports>.join(',');
-            my $domain-str = %s<domains>.join(',');
+            my $port-str = (%s<ports> // []).join(',');
+            my $domain-str = (%s<custom_domains> // %s<domains> // []).join(',');
             say sprintf("%-20s %-15s %-10s %-15s %s",
                 %s<id>, %s<name>, %s<status>, $port-str, $domain-str);
         }
@@ -2635,6 +2665,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
         %payload<vcpu> = $vcpu if $vcpu > 0;
         %payload<unfreeze_on_demand> = True if $unfreeze-on-demand;
         %payload<custom_domains> = $domains.split(',').map(*.trim).grep(*.chars).Array if $domains;
+        %payload<env> = %env-map if %env-map;
+        %payload<env_file> = $env-file-content if $env-file-content.defined;
 
         # Add input files
         if @input-files {

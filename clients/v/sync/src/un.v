@@ -3405,11 +3405,19 @@ fn main() {
 						set_unfreeze_on_demand_enabled = args[i]
 					}
 				}
-				'-n' {
+				'-n', '--network' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --network requires a value${reset}')
+						exit(1)
+					}
 					i++
 					network = args[i]
 				}
-				'-v' {
+				'-v', '--vcpu' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --vcpu requires a value${reset}')
+						exit(1)
+					}
 					i++
 					vcpu = args[i].int()
 				}
@@ -3734,11 +3742,19 @@ fn main() {
 				out_dir = args[i]
 				artifacts = true
 			}
-			'-n' {
+			'-n', '--network' {
+				if i + 1 >= args.len {
+					eprintln('${red}Error: --network requires a value${reset}')
+					exit(1)
+				}
 				i++
 				network = args[i]
 			}
-			'-v' {
+			'-v', '--vcpu' {
+				if i + 1 >= args.len {
+					eprintln('${red}Error: --vcpu requires a value${reset}')
+					exit(1)
+				}
 				i++
 				vcpu = args[i].int()
 			}

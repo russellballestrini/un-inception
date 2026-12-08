@@ -404,7 +404,13 @@ api_request() {
     retry_hdr=$(_retry_after_from "$hdr_file")
     rm -f "$hdr_file"
 
-    if http_error_detail "$http_code" "$response_body" "$retry_hdr"; then
+    if ! [[ "$http_code" =~ ^[0-9]+$ ]] || [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+        if ! http_error_detail "$http_code" "$response_body" "$retry_hdr"; then
+            echo -e "${RED}Error: HTTP ${http_code:-0}${RESET}" >&2
+            if [ -n "$response_body" ]; then
+                printf '%s\n' "$response_body" >&2
+            fi
+        fi
         set_error "API error ($http_code)"
         return 1
     fi
@@ -510,8 +516,13 @@ api_request_with_sudo() {
     retry_hdr=$(_retry_after_from "$hdr_file")
     rm -f "$hdr_file"
 
-    if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-        http_error_detail "$http_code" "$response_body" "$retry_hdr" || true
+    if ! [[ "$http_code" =~ ^[0-9]+$ ]] || [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+        if ! http_error_detail "$http_code" "$response_body" "$retry_hdr"; then
+            echo -e "${RED}Error: HTTP ${http_code:-0}${RESET}" >&2
+            if [ -n "$response_body" ]; then
+                printf '%s\n' "$response_body" >&2
+            fi
+        fi
         set_error "API error ($http_code)"
         return 1
     fi
@@ -775,6 +786,9 @@ service_create() {
     local domains="${6:-}"
     # Optional service type (e.g. minecraft, mumble, teamspeak)
     local service_type="${7:-}"
+    local vcpu="${8:-}"
+    local env_vars="${9:-}"
+    local env_file="${10:-}"
 
     local body
     body=$(jq -n --arg name "$name" '{name: $name}')
@@ -794,6 +808,39 @@ service_create() {
     fi
     if [ -n "$service_type" ]; then
         body=$(echo "$body" | jq --arg t "$service_type" '. + {service_type: $t}')
+    fi
+    if [ -n "$vcpu" ]; then
+        if ! [[ "$vcpu" =~ ^[0-9]+$ ]] || [ "$vcpu" -lt 1 ] || [ "$vcpu" -gt 8 ]; then
+            set_error "Invalid vcpu: $vcpu"
+            echo -e "${RED}Error: --vcpu must be between 1 and 8, got: $vcpu${RESET}" >&2
+            return 1
+        fi
+        body=$(printf '%s' "$body" | jq --argjson vcpu "$vcpu" '. + {vcpu: $vcpu}')
+    fi
+    if [ -n "$env_vars" ]; then
+        local env_obj=""
+        if [[ "$env_vars" == \{* ]]; then
+            env_obj="$env_vars"
+        else
+            env_obj="{}"
+            local _env_line
+            while IFS= read -r _env_line || [ -n "$_env_line" ]; do
+                _env_line="${_env_line%$'\r'}"
+                [ -z "$_env_line" ] && continue
+                if [[ "$_env_line" != ?*=* ]]; then
+                    set_error "Invalid env format (expected KEY=VAL)"
+                    echo -e "${RED}Error: Invalid env format (expected KEY=VAL)${RESET}" >&2
+                    return 1
+                fi
+                env_obj=$(printf '%s' "$env_obj" | _UN_K="${_env_line%%=*}" _UN_V="${_env_line#*=}" jq -c '. + {(env._UN_K): env._UN_V}') || return 1
+            done <<< "$env_vars"
+        fi
+        body=$(printf '%s\n%s' "$body" "$env_obj" | jq -cs '.[0] + {env: .[1]}') || return 1
+    fi
+    if [ -n "$env_file" ]; then
+        local env_file_json
+        env_file_json=$(printf '%s' "$env_file" | jq -Rs .) || return 1
+        body=$(printf '%s\n%s' "$body" "$env_file_json" | jq -cs '.[0] + {env_file: .[1]}') || return 1
     fi
 
     api_request "POST" "/services" "$body"
@@ -1101,7 +1148,7 @@ image_transfer() {
     local to_key="$2"
     local body
     body=$(jq -n --arg k "$to_key" '{to_api_key: $k}') || return 1
-    api_request "POST" "/images/$image_id/transfer" "$body"
+    api_request_with_sudo "POST" "/images/$image_id/transfer" "$body"
 }
 
 image_spawn() {
@@ -1985,6 +2032,8 @@ cmd_session() {
     local snapshot_name=""
     local hot="false"
     local vcpu=""
+    local shell=""
+    local network=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1999,6 +2048,20 @@ cmd_session() {
             --boost) action="boost"; target="$2"; shift ;;
             --unboost) action="unboost"; target="$2"; shift ;;
             -v|--vcpu) vcpu="$2"; shift ;;
+            --shell)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: --shell requires a value${RESET}" >&2
+                    exit 1
+                fi
+                shell="$2"; shift
+                ;;
+            -n|--network)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: $1 requires a value${RESET}" >&2
+                    exit 1
+                fi
+                network="$2"; shift
+                ;;
             *) ;;
         esac
         shift
@@ -2040,8 +2103,18 @@ cmd_session() {
             echo "$result" | jq -r '"ID: \(.snapshot_id // .id)"'
             ;;
         *)
-            echo "Usage: bash un.sh session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID" >&2
-            exit 1
+            if [ -n "$shell" ]; then
+                if [ -n "$vcpu" ]; then
+                    _valid_vcpu "$vcpu" || exit 1
+                fi
+                local result
+                result=$(session_create "$shell" "$network" "$vcpu" "$TARGET_OS") || exit 1
+                echo -e "${GREEN}Session created${RESET}"
+                echo "$result" | jq -r '"ID: \(.session_id // .id)\nShell: \(.shell // empty)"'
+            else
+                echo "Usage: bash un.sh session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--shell SHELL" >&2
+                exit 1
+            fi
             ;;
     esac
 }
@@ -2059,6 +2132,8 @@ cmd_service() {
     local hot="false"
     local svc_vcpu=""
     local exec_cmd=""
+    local env_json=""
+    local env_file=""
     local -a files=()
 
     while [ $# -gt 0 ]; do
@@ -2091,6 +2166,22 @@ cmd_service() {
             --type) service_type="$2"; shift ;;
             --bootstrap) bootstrap="$2"; shift ;;
             --bootstrap-file) bootstrap_file="$2"; shift ;;
+            -e|--env)
+                if [ $# -lt 2 ] || [[ "$2" != ?*=* ]]; then
+                    echo -e "${RED}Error: Invalid env format '${2:-}' (expected KEY=VAL)${RESET}" >&2
+                    exit 1
+                fi
+                [ -z "$env_json" ] && env_json="{}"
+                env_json=$(printf '%s' "$env_json" | _UN_K="${2%%=*}" _UN_V="${2#*=}" jq -c '. + {(env._UN_K): env._UN_V}')
+                shift
+                ;;
+            --env-file)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: --env-file requires a file path${RESET}" >&2
+                    exit 1
+                fi
+                env_file="$2"; shift
+                ;;
             -f|--file) files+=("$2"); shift ;;
             *) ;;
         esac
@@ -2125,6 +2216,16 @@ cmd_service() {
             exit 1
         fi
         bootstrap=$(cat "$bootstrap_file")
+    fi
+
+    # Resolve env_file content if provided
+    local env_file_content=""
+    if [ -n "$env_file" ]; then
+        if [ ! -f "$env_file" ]; then
+            echo -e "${RED}Error: Env file not found: $env_file${RESET}" >&2
+            exit 1
+        fi
+        env_file_content=$(cat -- "$env_file")
     fi
 
     case "$action" in
@@ -2213,8 +2314,14 @@ cmd_service() {
             ;;
         *)
             if [ -n "$name" ]; then
+                if [ -n "$svc_vcpu" ]; then
+                    if ! [[ "$svc_vcpu" =~ ^[0-9]+$ ]] || [ "$svc_vcpu" -lt 1 ] || [ "$svc_vcpu" -gt 8 ]; then
+                        echo -e "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}" >&2
+                        exit 1
+                    fi
+                fi
                 local result
-                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains" "$service_type")
+                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains" "$service_type" "$svc_vcpu" "$env_json" "$env_file_content") || exit 1
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
@@ -2431,6 +2538,7 @@ Commands:
 
 Session options:
   --list        List all sessions
+  --shell SHELL Create session with shell
   --info ID     Get session details
   --kill ID     Terminate session
   --freeze ID   Freeze session
@@ -2459,6 +2567,9 @@ Service options:
   --type TYPE   Service type (e.g. minecraft, mumble)
   --bootstrap CMD       Bootstrap command
   --bootstrap-file FILE Bootstrap from file
+  -v, --vcpu N          vCPU count (1-8)
+  -e, --env KEY=VAL     Set environment variable (can repeat)
+  --env-file FILE       Load environment variables from file
   -f, --file FILE       Add input file (can repeat)
 
 Snapshot options:
