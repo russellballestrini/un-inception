@@ -720,12 +720,21 @@ namespace eval Un {
     # Execution Functions (8)
     # ============================================================================
 
-    proc execute {language code {network_mode "zerotrust"} {public_key ""} {secret_key ""} {target_os ""}} {
-        set body [::json::write object \
-            language [::json::write string $language] \
-            code [::json::write string $code] \
-            network_mode [::json::write string $network_mode] \
-            ttl 60]
+    proc execute {language code {network_mode "zerotrust"} {public_key ""} {secret_key ""} {target_os ""} {return_artifact 0}} {
+        if {$return_artifact} {
+            set body [::json::write object \
+                language [::json::write string $language] \
+                code [::json::write string $code] \
+                network_mode [::json::write string $network_mode] \
+                ttl 60 \
+                return_artifact true]
+        } else {
+            set body [::json::write object \
+                language [::json::write string $language] \
+                code [::json::write string $code] \
+                network_mode [::json::write string $network_mode] \
+                ttl 60]
+        }
         set body [with_os $body $target_os]
         return [api_request_json "/execute" "POST" $body $public_key $secret_key]
     }
@@ -1777,7 +1786,9 @@ Requires a partner API key with log access enabled."
             }
             logs {
                 set result [service_logs $target]
-                if {[dict exists $result logs]} {
+                if {[dict exists $result log]} {
+                    puts [dict get $result log]
+                } elseif {[dict exists $result logs]} {
                     puts [dict get $result logs]
                 }
             }
@@ -1985,7 +1996,82 @@ Requires a partner API key with log access enabled."
         }
     }
 
-    proc run_file {file} {
+    proc is_safe_artifact_name {name} {
+        if {$name eq "" || $name eq "." || $name eq ".."} { return 0 }
+        if {[string index $name 0] eq "-"} { return 0 }
+        if {[string first "/" $name] >= 0 || [string first "\\" $name] >= 0} { return 0 }
+        if {[regexp {[\x00-\x1f\x7f]} $name]} { return 0 }
+        if {[string length [encoding convertto utf-8 $name]] > 255} { return 0 }
+        return 1
+    }
+
+    proc save_artifacts {result out_dir} {
+        variable RED; variable YELLOW; variable RESET
+        if {![dict exists $result artifacts]} { return 0 }
+        set artifacts [dict get $result artifacts]
+        if {[llength $artifacts] == 0} { return 0 }
+        if {$out_dir eq ""} { set out_dir "." }
+        if {![file exists $out_dir]} {
+            if {[catch {file mkdir $out_dir} err]} {
+                puts stderr "${RED}Error: cannot create artifact directory $out_dir: $err${RESET}"
+                return [llength $artifacts]
+            }
+        } elseif {![file isdirectory $out_dir]} {
+            puts stderr "${RED}Error: artifact output path is not a directory: $out_dir${RESET}"
+            return [llength $artifacts]
+        }
+
+        set failures 0
+        foreach item $artifacts {
+            set fname ""
+            set b64 ""
+            if {![catch {dict exists $item filename}] && [dict exists $item filename]} {
+                set fname [dict get $item filename]
+            }
+            if {![is_safe_artifact_name $fname]} {
+                puts stderr "${YELLOW}Warning: skipping artifact with unsafe filename: $fname${RESET}"
+                incr failures
+                continue
+            }
+            if {[dict exists $item content_base64]} {
+                set b64 [dict get $item content_base64]
+            } elseif {[dict exists $item content]} {
+                set b64 [dict get $item content]
+            }
+            if {$b64 eq ""} {
+                puts stderr "${YELLOW}Warning: skipping artifact $fname with no content${RESET}"
+                incr failures
+                continue
+            }
+            if {[catch {binary decode base64 $b64} raw]} {
+                puts stderr "${YELLOW}Warning: skipping artifact $fname: invalid base64${RESET}"
+                incr failures
+                continue
+            }
+            set target [file join $out_dir $fname]
+            if {![catch {file lstat $target st}] && $st(type) eq "link"} {
+                puts stderr "${RED}Error: refusing to write artifact through symlink: $target${RESET}"
+                incr failures
+                continue
+            }
+            set tmp [file join $out_dir ".un-artifact.[pid].[clock clicks].tmp"]
+            if {[catch {
+                set fp [open $tmp wb]
+                puts -nonewline $fp $raw
+                close $fp
+                file rename -force -- $tmp $target
+                catch {file attributes $target -permissions 0755}
+                puts stderr "Saved: $target"
+            } err]} {
+                catch {file delete -force -- $tmp}
+                puts stderr "${RED}Error: could not write artifact $target: $err${RESET}"
+                incr failures
+            }
+        }
+        return $failures
+    }
+
+    proc run_file {file {want_artifacts 0} {out_dir "."}} {
         variable BLUE; variable RED; variable RESET
 
         if {![file exists $file]} {
@@ -2003,7 +2089,7 @@ Requires a partner API key with log access enabled."
             exit 1
         }
 
-        set result [execute $lang $code]
+        set result [execute $lang $code "zerotrust" "" "" "" $want_artifacts]
 
         if {[dict exists $result stdout]} {
             puts -nonewline "${BLUE}[dict get $result stdout]${RESET}"
@@ -2012,11 +2098,22 @@ Requires a partner API key with log access enabled."
             puts -nonewline stderr "${RED}[dict get $result stderr]${RESET}"
         }
 
+        set artifact_failures 0
+        if {$want_artifacts} {
+            set artifact_failures [save_artifacts $result $out_dir]
+        }
+
         set exit_code 0
         if {[dict exists $result exit_code]} {
             set exit_code [dict get $result exit_code]
         }
-        exit $exit_code
+        if {$exit_code != 0} {
+            exit $exit_code
+        }
+        if {$artifact_failures > 0} {
+            exit 1
+        }
+        exit 0
     }
 
     proc show_help {} {
@@ -2077,9 +2174,18 @@ Environment:
         set CLI_MODE 1
         variable BLUE; variable RED; variable RESET; variable ACCOUNT_INDEX; variable TARGET_OS
 
-        # Pre-scan for --account N and --os OS; strip them from argv before dispatch
+        # Pre-scan for --account N, --os OS, and execute -a/-o; strip them from argv before dispatch
         set filtered {}
+        set want_artifacts 0
+        set out_dir "."
+        set in_subcmd 0
         for {set i 0} {$i < [llength $argv]} {incr i} {
+            if {!$in_subcmd && [llength $filtered] > 0} {
+                set first0 [lindex $filtered 0]
+                if {$first0 in {languages key session service snapshot image paas}} {
+                    set in_subcmd 1
+                }
+            }
             set a [lindex $argv $i]
             if {$a eq "--account"} {
                 incr i
@@ -2099,6 +2205,15 @@ Environment:
                     puts stderr "${RED}Error: invalid --os '$os_value' (expected linux or freebsd)${RESET}"
                     exit 1
                 }
+            } elseif {!$in_subcmd && ($a eq "-a" || $a eq "--artifacts")} {
+                set want_artifacts 1
+            } elseif {!$in_subcmd && ($a eq "-o" || $a eq "--output")} {
+                if {$i + 1 >= [llength $argv]} {
+                    puts stderr "${RED}Error: $a requires a directory${RESET}"
+                    exit 1
+                }
+                incr i
+                set out_dir [lindex $argv $i]
             } else {
                 lappend filtered $a
             }
@@ -2128,21 +2243,31 @@ Environment:
                     puts stderr "${RED}Error: -s requires language and code${RESET}"
                     exit 1
                 }
-                set result [execute $lang $code]
+                set result [execute $lang $code "zerotrust" "" "" "" $want_artifacts]
                 if {[dict exists $result stdout]} {
                     puts -nonewline [dict get $result stdout]
                 }
                 if {[dict exists $result stderr]} {
                     puts -nonewline stderr [dict get $result stderr]
                 }
+                set artifact_failures 0
+                if {$want_artifacts} {
+                    set artifact_failures [save_artifacts $result $out_dir]
+                }
                 set exit_code 0
                 if {[dict exists $result exit_code]} {
                     set exit_code [dict get $result exit_code]
                 }
-                exit $exit_code
+                if {$exit_code != 0} {
+                    exit $exit_code
+                }
+                if {$artifact_failures > 0} {
+                    exit 1
+                }
+                exit 0
             }
             default {
-                run_file $first_arg
+                run_file $first_arg $want_artifacts $out_dir
             }
         }
     }

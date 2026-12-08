@@ -1026,8 +1026,21 @@ Future<void> cmdSession(Args args) async {
   }
 
   if (args.sessionKill != null) {
-    await apiRequestCurl('/sessions/${validatePathSegment(args.sessionKill)}', 'DELETE', null, publicKey, secretKey);
-    print('${green}Session terminated: ${args.sessionKill}$reset');
+    final endpoint = '/sessions/${validatePathSegment(args.sessionKill)}';
+    final (statusCode, responseBody) = await apiRequestCurlWithStatus(endpoint, 'DELETE', null, publicKey, secretKey);
+    if (statusCode == 428) {
+      if (await handleSudoChallenge(responseBody, endpoint, 'DELETE', null, publicKey, secretKey)) {
+        print('${green}Session terminated: ${args.sessionKill}$reset');
+      } else {
+        stderr.writeln('${red}Error: Failed to terminate session (OTP verification failed)$reset');
+        exit(1);
+      }
+    } else if (statusCode >= 200 && statusCode < 300) {
+      print('${green}Session terminated: ${args.sessionKill}$reset');
+    } else {
+      stderr.writeln('${red}Error: Failed to terminate session (HTTP $statusCode)$reset');
+      exit(1);
+    }
     return;
   }
 
@@ -1089,7 +1102,7 @@ Future<void> cmdService(Args args) async {
       for (final s in services) {
         final service = s as Map<String, dynamic>;
         final ports = (service['ports'] as List?)?.join(',') ?? '';
-        final domains = (service['domains'] as List?)?.join(',') ?? '';
+        final domains = ((service['custom_domains'] ?? service['domains']) as List?)?.join(',') ?? '';
         print('${(service['id'] ?? 'N/A').toString().padRight(20)} ${(service['name'] ?? 'N/A').toString().padRight(15)} ${(service['status'] ?? 'N/A').toString().padRight(10)} ${ports.padRight(15)} $domains');
       }
     }
@@ -1103,13 +1116,13 @@ Future<void> cmdService(Args args) async {
   }
 
   if (args.serviceLogs != null) {
-    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceLogs)}/logs', 'GET', null, publicKey, secretKey);
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceLogs)}/logs?all=true', 'GET', null, publicKey, secretKey);
     print(result['log'] ?? result['logs'] ?? '');
     return;
   }
 
   if (args.serviceTail != null) {
-    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceTail)}/logs?all=true', 'GET', null, publicKey, secretKey);
+    final result = await apiRequestCurl('/services/${validatePathSegment(args.serviceTail)}/logs', 'GET', null, publicKey, secretKey);
     print(result['log'] ?? result['logs'] ?? '');
     return;
   }
@@ -1186,6 +1199,11 @@ Future<void> cmdService(Args args) async {
     }
     if (stderrText != null && stderrText.isNotEmpty) {
       stderr.write('$red$stderrText$reset');
+    }
+    final exitCode = result['exit_code'];
+    if (exitCode is num && exitCode.toInt() != 0) {
+      final rc = exitCode.toInt();
+      exit(rc > 0 && rc < 256 ? rc : 1);
     }
     return;
   }
@@ -1510,9 +1528,22 @@ Future<void> imageListTrusted(String id, String publicKey, String? secretKey) as
 }
 
 Future<void> imageTransfer(String id, String toKey, String publicKey, String? secretKey) async {
-  final payload = {'to_api_key': toKey};
-  await apiRequestCurl('/images/${validatePathSegment(id)}/transfer', 'POST', jsonEncode(payload), publicKey, secretKey);
-  print('${green}Image $id transferred to $toKey$reset');
+  final endpoint = '/images/${validatePathSegment(id)}/transfer';
+  final body = jsonEncode({'to_api_key': toKey});
+  final (statusCode, responseBody) = await apiRequestCurlWithStatus(endpoint, 'POST', body, publicKey, secretKey);
+  if (statusCode == 428) {
+    if (await handleSudoChallenge(responseBody, endpoint, 'POST', body, publicKey, secretKey)) {
+      print('${green}Image $id transferred to $toKey$reset');
+    } else {
+      stderr.writeln('${red}Error: Failed to transfer image (OTP verification failed)$reset');
+      exit(1);
+    }
+  } else if (statusCode >= 200 && statusCode < 300) {
+    print('${green}Image $id transferred to $toKey$reset');
+  } else {
+    stderr.writeln('${red}Error: Failed to transfer image (HTTP $statusCode)$reset');
+    exit(1);
+  }
 }
 
 // Snapshot functions

@@ -1909,7 +1909,7 @@ def cmd_service(args)
       printf "%-20s %-15s %-10s %-15s %s\n", "ID", "Name", "Status", "Ports", "Domains"
       services.each do |s|
         ports = s["ports"]?.try(&.as_a?).try(&.map(&.as_i).join(',')) || ""
-        domains = s["domains"]?.try(&.as_a?).try(&.map(&.as_s).join(',')) || ""
+        domains = (s["custom_domains"]? || s["domains"]?).try(&.as_a?).try(&.map(&.as_s).join(',')) || ""
         printf "%-20s %-15s %-10s %-15s %s\n",
           s["id"]?.try(&.as_s?) || "N/A",
           s["name"]?.try(&.as_s?) || "N/A",
@@ -1945,7 +1945,8 @@ def cmd_service(args)
   end
 
   if unfreeze_on_demand_id = args[:unfreeze_on_demand]?.as?(String)
-    enabled = args[:unfreeze_on_demand_enabled]?.as?(Bool) || true
+    raw_enabled = args[:unfreeze_on_demand_enabled]?.as?(Bool)
+    enabled = raw_enabled.nil? ? true : raw_enabled
     payload = JSON.parse({unfreeze_on_demand: enabled}.to_json)
     api_request("/services/#{path_id(unfreeze_on_demand_id)}", public_key, secret_key, method: "PATCH", data: payload)
     status = enabled ? "enabled" : "disabled"
