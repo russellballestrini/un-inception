@@ -1383,7 +1383,7 @@ public class UnsandboxAsync {
             data.put("os", os);
         }
 
-        return makeRequest("POST", "/execute", pk, sk, data)
+        return makeRequest("POST", "/execute/async", pk, sk, data)
             .thenApply(response -> {
                 Object jobId = response.get("job_id");
                 return jobId != null ? jobId.toString() : null;
@@ -1582,18 +1582,19 @@ public class UnsandboxAsync {
         String name,
         boolean ephemeral
     ) {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("session_id", sessionId);
         data.put("hot", ephemeral);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
 
-        return makeRequest("POST", "/snapshots", creds[0], creds[1], data)
+        return makeRequest("POST", "/sessions/" + sid + "/snapshot", creds[0], creds[1], data)
             .thenApply(response -> {
-                Object snapshotId = response.get("snapshot_id");
+                Object snapshotId = response.get("id");
+                if (snapshotId == null) snapshotId = response.get("snapshot_id");
                 return snapshotId != null ? snapshotId.toString() : null;
             });
     }
@@ -1613,18 +1614,19 @@ public class UnsandboxAsync {
         String secretKey,
         String name
     ) {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("service_id", serviceId);
         data.put("hot", false);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
 
-        return makeRequest("POST", "/snapshots", creds[0], creds[1], data)
+        return makeRequest("POST", "/services/" + sid + "/snapshot", creds[0], creds[1], data)
             .thenApply(response -> {
-                Object snapshotId = response.get("snapshot_id");
+                Object snapshotId = response.get("id");
+                if (snapshotId == null) snapshotId = response.get("snapshot_id");
                 return snapshotId != null ? snapshotId.toString() : null;
             });
     }

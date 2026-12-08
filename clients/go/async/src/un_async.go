@@ -22,6 +22,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1118,7 +1119,7 @@ func SessionSnapshot(creds *Credentials, sessionID, name string, hot bool) <-cha
 			return
 		}
 
-		if snapshotID, ok := response["snapshot_id"].(string); ok {
+		if snapshotID, ok := snapshotIDFromResponse(response); ok {
 			resultChan <- SnapshotResult{SnapshotID: snapshotID}
 			return
 		}
@@ -1159,7 +1160,7 @@ func ServiceSnapshot(creds *Credentials, serviceID, name string) <-chan Snapshot
 			return
 		}
 
-		if snapshotID, ok := response["snapshot_id"].(string); ok {
+		if snapshotID, ok := snapshotIDFromResponse(response); ok {
 			resultChan <- SnapshotResult{SnapshotID: snapshotID}
 			return
 		}
@@ -3266,6 +3267,134 @@ func formatList(items []map[string]interface{}, fields []string) {
 	}
 }
 
+// snapshotIDFromResponse extracts the snapshot ID from a create-snapshot
+// response. The API returns "id"; "snapshot_id" is accepted as a fallback.
+func snapshotIDFromResponse(response map[string]interface{}) (string, bool) {
+	if id, ok := response["id"].(string); ok && id != "" {
+		return id, true
+	}
+	if id, ok := response["snapshot_id"].(string); ok && id != "" {
+		return id, true
+	}
+	return "", false
+}
+
+// normalizeSnapshotIDs copies "id" into "snapshot_id" for list display when
+// the API omits the legacy key.
+func normalizeSnapshotIDs(items []map[string]interface{}) {
+	for _, item := range items {
+		if _, ok := item["snapshot_id"]; !ok {
+			if id, ok := item["id"]; ok {
+				item["snapshot_id"] = id
+			}
+		}
+	}
+}
+
+// validateArtifactFilename enforces strict basename rules on server-supplied
+// artifact filenames before anything is written to disk.
+func validateArtifactFilename(name string) error {
+	if name == "" {
+		return fmt.Errorf("empty filename")
+	}
+	if len(name) > 255 {
+		return fmt.Errorf("filename longer than 255 bytes")
+	}
+	if name == "." || name == ".." || strings.Contains(name, "..") {
+		return fmt.Errorf("filename contains '..' or is a dot entry")
+	}
+	if strings.ContainsAny(name, "/\\") {
+		return fmt.Errorf("filename contains a path separator")
+	}
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf("filename starts with '-'")
+	}
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; c < 0x20 || c == 0x7f {
+			return fmt.Errorf("filename contains control bytes")
+		}
+	}
+	return nil
+}
+
+// saveArtifacts writes response artifacts into outDir, refusing unsafe
+// filenames and symlinked destinations. Returns the number of files saved.
+func saveArtifacts(result map[string]interface{}, outDir string) int {
+	raw, ok := result["artifacts"].([]interface{})
+	if !ok || len(raw) == 0 {
+		return 0
+	}
+	if outDir == "" {
+		outDir = "."
+	}
+	if err := os.MkdirAll(outDir, 0700); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: cannot create output directory %q: %v\n", outDir, err)
+		return 0
+	}
+	if fi, err := os.Lstat(outDir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "Warning: refusing output directory %q (not a real directory)\n", outDir)
+		return 0
+	}
+	saved := 0
+	for _, entry := range raw {
+		art, ok := entry.(map[string]interface{})
+		if !ok {
+			fmt.Fprintln(os.Stderr, "Warning: skipping malformed artifact entry")
+			continue
+		}
+		name, _ := art["filename"].(string)
+		if err := validateArtifactFilename(name); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: skipping unsafe artifact filename %q: %v\n", name, err)
+			continue
+		}
+		b64, ok := art["content_base64"].(string)
+		if !ok {
+			b64, ok = art["content"].(string)
+		}
+		if !ok {
+			fmt.Fprintf(os.Stderr, "Warning: skipping artifact %q: no content\n", name)
+			continue
+		}
+		content, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: skipping artifact %q: invalid base64: %v\n", name, err)
+			continue
+		}
+		dest := filepath.Join(outDir, name)
+		if fi, err := os.Lstat(dest); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				fmt.Fprintf(os.Stderr, "Warning: skipping artifact %q: destination is a symlink\n", name)
+				continue
+			}
+			if !fi.Mode().IsRegular() {
+				fmt.Fprintf(os.Stderr, "Warning: skipping artifact %q: destination is not a regular file\n", name)
+				continue
+			}
+		}
+		tmp, err := os.CreateTemp(outDir, ".un-artifact-*")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: skipping artifact %q: %v\n", name, err)
+			continue
+		}
+		tmpName := tmp.Name()
+		_, werr := tmp.Write(content)
+		cerr := tmp.Close()
+		if werr != nil || cerr != nil {
+			os.Remove(tmpName)
+			fmt.Fprintf(os.Stderr, "Warning: failed writing artifact %q\n", name)
+			continue
+		}
+		if err := os.Rename(tmpName, dest); err != nil {
+			os.Remove(tmpName)
+			fmt.Fprintf(os.Stderr, "Warning: failed saving artifact %q: %v\n", name, err)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "Saved artifact: %s\n", dest)
+		saved++
+	}
+	return saved
+}
+
 // readFileContents reads file contents for bootstrapping
 func readFileContents(path string) (string, error) {
 	data, err := os.ReadFile(path)
@@ -3358,6 +3487,11 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 		data["env"] = envMap
 	}
 
+	// -a/--artifacts or -o/--output DIR requests artifacts back
+	if opts.Artifacts || opts.OutputDir != "" {
+		data["return_artifact"] = true
+	}
+
 	// Execute asynchronously and wait for result
 	resultChan := executeRequest(creds, data)
 	result := <-resultChan
@@ -3371,6 +3505,11 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 	}
 	if stderr, ok := result.Data["stderr"].(string); ok && stderr != "" {
 		fmt.Fprint(os.Stderr, stderr)
+	}
+
+	// Save returned artifacts (strict filename validation, no symlinks)
+	if opts.Artifacts || opts.OutputDir != "" {
+		saveArtifacts(result.Data, opts.OutputDir)
 	}
 
 	// Print summary
@@ -4078,6 +4217,7 @@ func runSnapshot(creds *Credentials, args []string, opts *CLIOptions) int {
 		if result.Err != nil {
 			return cliErrorFrom(result.Err, ExitAPIError)
 		}
+		normalizeSnapshotIDs(result.Snapshots)
 		formatList(result.Snapshots, []string{"snapshot_id", "name", "type", "created_at"})
 		return ExitSuccess
 	}

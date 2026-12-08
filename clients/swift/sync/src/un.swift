@@ -927,13 +927,13 @@ func executeCodeWithOptions(
         data["env"] = env
     }
     if let files = files, !files.isEmpty {
-        data["files"] = files
+        data["input_files"] = files
     }
     if vcpu > 1 {
         data["vcpu"] = vcpu
     }
     if artifacts {
-        data["artifacts"] = true
+        data["return_artifact"] = true
     }
 
     let response = try makeRequest(method: "POST", path: "/execute", publicKey: pk, secretKey: sk, data: data)
@@ -958,7 +958,7 @@ func executeAsync(language: String, code: String, os: String? = nil, publicKey: 
     if let targetOS = targetOS {
         data["os"] = targetOS
     }
-    let response = try makeRequest(method: "POST", path: "/execute", publicKey: pk, secretKey: sk, data: data)
+    let response = try makeRequest(method: "POST", path: "/execute/async", publicKey: pk, secretKey: sk, data: data)
     return response["job_id"] as? String ?? ""
 }
 
@@ -1341,26 +1341,29 @@ func executeInService(_ serviceId: String, command: String, timeout: Int = 30000
 
 // MARK: - Snapshot Functions
 
-/// Create a snapshot of a session
+/// Create a snapshot of a session (POST /sessions/{id}/snapshot).
+/// `ephemeral` is sent as the API's `hot` flag (live snapshot without pausing).
 func sessionSnapshot(_ sessionId: String, name: String? = nil, ephemeral: Bool = false, publicKey: String? = nil, secretKey: String? = nil) throws -> String {
+    let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    var data: [String: Any] = ["session_id": sessionId, "ephemeral": ephemeral]
+    var data: [String: Any] = ["hot": ephemeral]
     if let name = name {
         data["name"] = name
     }
-    let response = try makeRequest(method: "POST", path: "/snapshots", publicKey: pk, secretKey: sk, data: data)
-    return response["snapshot_id"] as? String ?? ""
+    let response = try makeRequest(method: "POST", path: "/sessions/\(sid)/snapshot", publicKey: pk, secretKey: sk, data: data)
+    return (response["id"] as? String) ?? (response["snapshot_id"] as? String) ?? ""
 }
 
 /// Create a snapshot of a service
 func serviceSnapshot(_ serviceId: String, name: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> String {
+    let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    var data: [String: Any] = ["service_id": serviceId]
+    var data: [String: Any] = ["hot": false]
     if let name = name {
         data["name"] = name
     }
-    let response = try makeRequest(method: "POST", path: "/snapshots", publicKey: pk, secretKey: sk, data: data)
-    return response["snapshot_id"] as? String ?? ""
+    let response = try makeRequest(method: "POST", path: "/services/\(sid)/snapshot", publicKey: pk, secretKey: sk, data: data)
+    return (response["id"] as? String) ?? (response["snapshot_id"] as? String) ?? ""
 }
 
 /// List all snapshots
@@ -2417,7 +2420,7 @@ func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         env: envDict,
         networkMode: args.networkMode,
         vcpu: args.vcpu,
-        artifacts: args.artifacts,
+        artifacts: args.artifacts || args.output != nil,
         os: args.os,
         publicKey: pk,
         secretKey: sk
@@ -2438,6 +2441,10 @@ func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         if !stderr_out.hasSuffix("\n") {
             fputs("\n", stderr)
         }
+    }
+
+    if args.artifacts || args.output != nil {
+        saveArtifacts(result, outputDir: args.output ?? ".")
     }
 
     print("---")
@@ -2475,7 +2482,7 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         _ = try unboostSession(unboostId, publicKey: pk, secretKey: sk)
         print("Session \(unboostId) unboosted")
     } else if let snapshotId = args.snapshot {
-        let snapId = try sessionSnapshot(snapshotId, name: args.snapshotName, ephemeral: !args.hot, publicKey: pk, secretKey: sk)
+        let snapId = try sessionSnapshot(snapshotId, name: args.snapshotName, ephemeral: args.hot, publicKey: pk, secretKey: sk)
         print("Snapshot created: \(snapId)")
     } else {
         // Create new session
@@ -3177,6 +3184,11 @@ func readPrivateFile(_ path: String, maxBytes: Int = 1 << 20) -> String? {
 /// Atomically write data to path with mode 0600 using a random temp file opened with
 /// O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, refusing symlinks.
 func writePrivateFile(_ path: String, _ text: String) -> Bool {
+    return writePrivateBytes(path, Array(text.utf8))
+}
+
+/// Byte-level variant of writePrivateFile (same temp-file + O_EXCL | O_NOFOLLOW + rename).
+func writePrivateBytes(_ path: String, _ bytes: [UInt8]) -> Bool {
     if isSymlinkPath(path) {
         return false
     }
@@ -3186,7 +3198,6 @@ func writePrivateFile(_ path: String, _ text: String) -> Bool {
     let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     if fd < 0 { return false }
     fchmod(fd, 0o600)
-    let bytes = Array(text.utf8)
     var totalWritten = 0
     var writeOK = true
     bytes.withUnsafeBufferPointer { buf in
@@ -3206,6 +3217,75 @@ func writePrivateFile(_ path: String, _ text: String) -> Bool {
         return false
     }
     return true
+}
+
+/// Validate an artifact filename returned by the API as a strict basename.
+/// Rejects empty, > 255 bytes, ".", "..", any "..", "/", "\\", leading "-",
+/// and NUL / control bytes (< 0x20 or 0x7F). Returns nil if safe, else the reason.
+func artifactFilenameProblem(_ name: String) -> String? {
+    let bytes = Array(name.utf8)
+    if bytes.isEmpty { return "empty filename" }
+    if bytes.count > 255 { return "filename longer than 255 bytes" }
+    if name == "." || name == ".." || name.contains("..") { return "dot path component" }
+    if name.contains("/") || name.contains("\\") { return "path separator" }
+    if name.hasPrefix("-") { return "leading '-'" }
+    for b in bytes where b < 0x20 || b == 0x7F {
+        return "control byte"
+    }
+    return nil
+}
+
+/// Save artifacts from an execute response into outputDir (created 0700 if missing).
+/// Each artifact is {filename, content_base64} (or {filename, content} base64).
+/// Unsafe filenames, symlinked destinations and undecodable content are skipped
+/// with a warning on stderr. Files are written 0600 via temp file + rename.
+func saveArtifacts(_ result: [String: Any], outputDir: String) {
+    guard let artifacts = result["artifacts"] as? [[String: Any]], !artifacts.isEmpty else {
+        return
+    }
+    let dir = outputDir.isEmpty ? "." : outputDir
+    let fm = FileManager.default
+    if isSymlinkPath(dir) {
+        fputs("Error: refusing to write artifacts: output directory '\(dir)' is a symlink\n", stderr)
+        return
+    }
+    var isDir: ObjCBool = false
+    if fm.fileExists(atPath: dir, isDirectory: &isDir) {
+        if !isDir.boolValue {
+            fputs("Error: refusing to write artifacts: '\(dir)' is not a directory\n", stderr)
+            return
+        }
+    } else {
+        do {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            fputs("Error: cannot create output directory '\(dir)': \(error)\n", stderr)
+            return
+        }
+    }
+    for artifact in artifacts {
+        let name = artifact["filename"] as? String ?? ""
+        if let problem = artifactFilenameProblem(name) {
+            fputs("Warning: skipping artifact with unsafe filename \(name.debugDescription): \(problem)\n", stderr)
+            continue
+        }
+        guard let encoded = (artifact["content_base64"] as? String) ?? (artifact["content"] as? String),
+              let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters) else {
+            fputs("Warning: skipping artifact '\(name)': missing or invalid base64 content\n", stderr)
+            continue
+        }
+        let dest = URL(fileURLWithPath: dir).appendingPathComponent(name).path
+        if isSymlinkPath(dest) {
+            fputs("Warning: skipping artifact '\(name)': destination is a symlink\n", stderr)
+            continue
+        }
+        if writePrivateBytes(dest, [UInt8](data)) {
+            fputs("Saved artifact: \(dest)\n", stderr)
+        } else {
+            fputs("Warning: failed to write artifact '\(name)' to \(dest)\n", stderr)
+        }
+    }
 }
 
 /// Replace the secret (2nd field) on the line whose 1st field equals publicKey.

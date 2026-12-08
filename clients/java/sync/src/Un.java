@@ -1357,7 +1357,7 @@ public class Un {
             data.put("os", os);
         }
 
-        Map<String, Object> response = makeRequest("POST", "/execute", publicKey, secretKey, data);
+        Map<String, Object> response = makeRequest("POST", "/execute/async", publicKey, secretKey, data);
         Object jobId = response.get("job_id");
         return jobId != null ? jobId.toString() : null;
     }
@@ -1559,17 +1559,18 @@ public class Un {
         String name,
         boolean ephemeral
     ) throws IOException {
+        String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("session_id", sessionId);
         data.put("hot", ephemeral);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
 
-        Map<String, Object> response = makeRequest("POST", "/snapshots", creds[0], creds[1], data);
-        Object snapshotId = response.get("snapshot_id");
+        Map<String, Object> response = makeRequest("POST", "/sessions/" + sid + "/snapshot", creds[0], creds[1], data);
+        Object snapshotId = response.get("id");
+        if (snapshotId == null) snapshotId = response.get("snapshot_id");
         return snapshotId != null ? snapshotId.toString() : null;
     }
 
@@ -1591,17 +1592,18 @@ public class Un {
         String secretKey,
         String name
     ) throws IOException {
+        String sid = validatePathSegment(serviceId, "serviceId");
         String[] creds = resolveCredentials(publicKey, secretKey);
 
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("service_id", serviceId);
         data.put("hot", false);
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
 
-        Map<String, Object> response = makeRequest("POST", "/snapshots", creds[0], creds[1], data);
-        Object snapshotId = response.get("snapshot_id");
+        Map<String, Object> response = makeRequest("POST", "/services/" + sid + "/snapshot", creds[0], creds[1], data);
+        Object snapshotId = response.get("id");
+        if (snapshotId == null) snapshotId = response.get("snapshot_id");
         return snapshotId != null ? snapshotId.toString() : null;
     }
 

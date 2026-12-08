@@ -383,24 +383,25 @@ pub struct Job {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Snapshot ID
+    #[serde(alias = "id")]
     pub snapshot_id: String,
     /// Snapshot name
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub name: String,
     /// Source type: "session" or "service"
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub source_type: String,
     /// Source ID (session_id or service_id)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub source_id: String,
     /// Whether this is a hot (ephemeral) snapshot
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub hot: bool,
     /// Created timestamp
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub created_at: String,
     /// Size in bytes
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub size_bytes: u64,
 }
 
@@ -724,18 +725,19 @@ struct SnapshotsListResponse {
 
 #[derive(Debug, Deserialize)]
 struct SnapshotCreateResponse {
+    #[serde(alias = "id")]
     snapshot_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     source_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     source_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     hot: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     size_bytes: u64,
 }
 
@@ -1510,6 +1512,11 @@ pub async fn execute_code_with_os(
         return wait_for_job(&response.job_id, creds, None).await;
     }
 
+    Ok(execute_response_into_result(response))
+}
+
+/// Convert a raw `/execute` response into an [`ExecuteResult`].
+fn execute_response_into_result(response: ExecuteResponse) -> ExecuteResult {
     let output = if !response.output.is_empty() {
         response.output
     } else if !response.stderr.is_empty() {
@@ -1525,13 +1532,210 @@ pub async fn execute_code_with_os(
         "failed".to_string()
     };
 
-    Ok(ExecuteResult {
+    ExecuteResult {
         job_id: response.job_id,
         status,
         output,
         exit_code: response.exit_code,
         execution_time_ms: response.execution_time_ms,
-    })
+    }
+}
+
+/// CLI execute with `"return_artifact": true`: returns our parsed result plus
+/// our raw response JSON (which carries `artifacts`). A job still running is
+/// polled to completion, then re-fetched raw so its artifacts are included.
+async fn execute_code_with_artifacts(
+    language: &str,
+    code: &str,
+    os: Option<&str>,
+    creds: &Credentials,
+) -> Result<(ExecuteResult, serde_json::Value)> {
+    let mut body = serde_json::json!({
+        "language": language,
+        "code": code,
+        "return_artifact": true
+    });
+    with_os(&mut body, os)?;
+
+    let raw: serde_json::Value = make_request("POST", "/execute", creds, Some(&body)).await?;
+    let response: ExecuteResponse = serde_json::from_value(raw.clone())?;
+
+    if !response.job_id.is_empty() && (response.status == "pending" || response.status == "running") {
+        let result = wait_for_job(&response.job_id, creds, None).await?;
+        let path = format!("/jobs/{}", validate_path_segment(&response.job_id, "job_id")?);
+        let job_raw: serde_json::Value = make_request("GET", &path, creds, None::<&()>).await?;
+        return Ok((result, job_raw));
+    }
+
+    Ok((execute_response_into_result(response), raw))
+}
+
+// =============================================================================
+// Artifact saving (CLI -a / --artifacts, -o / --output)
+// =============================================================================
+
+/// Strict basename check for artifact filenames returned by our API: non-empty,
+/// at most 255 bytes, no `/`, `\`, `..`, no `.`/`..` names, no leading `-`, and
+/// no control bytes (< 0x20 or 0x7F).
+fn is_safe_artifact_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name.starts_with('-') || name.contains("..") {
+        return false;
+    }
+    !name.bytes().any(|b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7F)
+}
+
+/// Decode standard or URL-safe base64 (padding and whitespace tolerated).
+fn decode_artifact_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut padding = 0u32;
+    for c in input.bytes() {
+        let v: u8 = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => {
+                padding += 1;
+                continue;
+            }
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        if padding > 0 {
+            return None;
+        }
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    if padding > 2 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Make sure our artifact output directory exists (created 0700 when
+/// missing) and is a real directory, not a symlink.
+fn prepare_artifact_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "output directory is a symlink"));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "output path is not a directory"));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_private_dir(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write one artifact inside `dir` without following symlinks: refuse a
+/// symlinked/non-regular destination, write a fresh temp file (O_EXCL +
+/// O_NOFOLLOW), then atomically rename it into place.
+fn write_artifact_file(dir: &std::path::Path, name: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    let dest = dir.join(name);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination is a symlink or not a regular file",
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".un-artifact.{}.{}.tmp", std::process::id(), nanos));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o644);
+        o.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let written = o.open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(dest)
+}
+
+/// Save every entry of a response's `artifacts` array (`{filename,
+/// content_base64}` or `{filename, content}`) into `out_dir` (default `.`).
+/// Unsafe or undecodable entries are skipped with a stderr warning.
+/// Returns false when any artifact could not be saved.
+fn save_artifacts(response: &serde_json::Value, out_dir: Option<&str>) -> bool {
+    let artifacts = match response.get("artifacts").and_then(|a| a.as_array()) {
+        Some(a) if !a.is_empty() => a,
+        _ => return true,
+    };
+    let dir = std::path::Path::new(out_dir.filter(|d| !d.is_empty()).unwrap_or("."));
+    if let Err(e) = prepare_artifact_dir(dir) {
+        eprintln!("Error: Cannot use artifact directory '{}': {}", dir.display(), e);
+        return false;
+    }
+    let mut all_ok = true;
+    for artifact in artifacts {
+        let name = artifact.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+        if !is_safe_artifact_filename(name) {
+            eprintln!("Warning: Skipping artifact with unsafe filename {:?}", name);
+            all_ok = false;
+            continue;
+        }
+        let encoded = match artifact
+            .get("content_base64")
+            .or_else(|| artifact.get("content"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => s,
+            None => {
+                eprintln!("Warning: Skipping artifact '{}': no content", name);
+                all_ok = false;
+                continue;
+            }
+        };
+        let data = match decode_artifact_base64(encoded) {
+            Some(d) => d,
+            None => {
+                eprintln!("Warning: Skipping artifact '{}': invalid base64 content", name);
+                all_ok = false;
+                continue;
+            }
+        };
+        match write_artifact_file(dir, name, &data) {
+            Ok(path) => eprintln!("Saved artifact: {}", path.display()),
+            Err(e) => {
+                eprintln!("Warning: Skipping artifact '{}': {}", name, e);
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
 }
 
 /// Execute code asynchronously (returns immediately with job_id).
@@ -4240,13 +4444,28 @@ async fn cmd_execute(opts: &CliOptions) -> i32 {
     };
 
     // Execute the code
-    match execute_code_with_os(&language, &code, opts.os.as_deref(), &creds).await {
-        Ok(result) => {
+    // -a / --artifacts, or -o DIR (implies artifacts): ask for artifacts and save them
+    let want_artifacts = opts.artifacts || opts.output_dir.is_some();
+    let outcome = if want_artifacts {
+        execute_code_with_artifacts(&language, &code, opts.os.as_deref(), &creds)
+            .await
+            .map(|(result, raw)| (result, Some(raw)))
+    } else {
+        execute_code_with_os(&language, &code, opts.os.as_deref(), &creds)
+            .await
+            .map(|result| (result, None))
+    };
+    match outcome {
+        Ok((result, raw)) => {
             print!("{}", result.output);
             println!("---");
             println!("Exit code: {}", result.exit_code);
             println!("Execution time: {}ms", result.execution_time_ms);
-            if result.exit_code != 0 {
+            let artifacts_ok = match raw {
+                Some(ref value) => save_artifacts(value, opts.output_dir.as_deref()),
+                None => true,
+            };
+            if result.exit_code != 0 || !artifacts_ok {
                 EXIT_ERROR
             } else {
                 EXIT_SUCCESS
