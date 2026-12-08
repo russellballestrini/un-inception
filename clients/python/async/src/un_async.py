@@ -923,7 +923,7 @@ async def execute_async(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     response = await _make_request(
         "POST",
-        "/execute",
+        "/execute/async",
         public_key,
         secret_key,
         _with_os({"language": language, "code": code}, target_os),
@@ -4082,6 +4082,96 @@ def cli_main():
     asyncio.run(_async_main())
 
 
+def _is_safe_artifact_filename(name: Any) -> bool:
+    """Strict basename check for a server-supplied artifact filename.
+
+    Non-empty, at most 255 UTF-8 bytes, not "." or "..", no leading "-", no
+    "/" or "\\", and no NUL/control bytes (< 0x20) or DEL (0x7F).
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    if name in (".", "..") or name.startswith("-"):
+        return False
+    try:
+        raw = name.encode("utf-8")
+    except UnicodeError:
+        return False
+    if len(raw) > 255:
+        return False
+    return not any(b in (0x2F, 0x5C, 0x7F) or b < 0x20 for b in raw)
+
+
+def _save_artifacts(artifacts: Any, out_dir: Optional[str]) -> int:
+    """Write execute-response artifacts into out_dir (created 0700 if missing).
+
+    Unsafe filenames are skipped with a warning, a symlink at our target path
+    is refused, and each file goes to an O_EXCL|O_NOFOLLOW temp file that is
+    then renamed into place. Returns our count of artifacts not saved.
+    """
+    import base64 as _b64
+    import binascii as _binascii
+
+    if not isinstance(artifacts, list) or not artifacts:
+        return 0
+    directory = Path(out_dir) if out_dir else Path(".")
+    if not directory.exists():
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"Error: cannot create artifact directory {directory}: {e}", file=sys.stderr)
+            return len(artifacts)
+    elif not directory.is_dir():
+        print(f"Error: artifact output path is not a directory: {directory}", file=sys.stderr)
+        return len(artifacts)
+
+    failures = 0
+    for artifact in artifacts:
+        filename = artifact.get("filename") if isinstance(artifact, dict) else None
+        if not _is_safe_artifact_filename(filename):
+            print(f"Warning: skipping artifact with unsafe filename {filename!r}", file=sys.stderr)
+            failures += 1
+            continue
+        encoded = artifact.get("content_base64")
+        if not isinstance(encoded, str):
+            encoded = artifact.get("content")
+        if not isinstance(encoded, str):
+            print(f"Warning: skipping artifact {filename!r} with no content", file=sys.stderr)
+            failures += 1
+            continue
+        try:
+            data = _b64.b64decode(encoded, validate=False)
+        except (ValueError, _binascii.Error) as e:
+            print(f"Warning: skipping artifact {filename!r}: invalid base64 ({e})", file=sys.stderr)
+            failures += 1
+            continue
+
+        target = directory / filename
+        tmp = directory / f".un-artifact.{secrets.token_hex(8)}.tmp"
+        try:
+            if target.is_symlink():
+                raise OSError("refusing to write through symlink")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp, flags, 0o700)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp, 0o700)
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            print(f"Saved: {target}", file=sys.stderr)
+        except OSError as e:
+            print(f"Error: could not write artifact {target}: {e}", file=sys.stderr)
+            failures += 1
+    return failures
+
+
 async def _handle_execute_command(args, public_key: str, secret_key: str):
     """Handle code execution command."""
     # Determine language and code
@@ -4115,8 +4205,19 @@ async def _handle_execute_command(args, public_key: str, secret_key: str):
             print(f"Error: Failed to read file: {e}", file=sys.stderr)
             sys.exit(1)
 
-    # Execute code
-    result = await execute_code(language, code, public_key, secret_key, target_os=getattr(args, "os", None))
+    # Execute code. -a requests artifacts; -o DIR implies -a.
+    want_artifacts = bool(getattr(args, "artifacts", False) or getattr(args, "output", None))
+    if want_artifacts:
+        public_key, secret_key = _resolve_credentials(public_key, secret_key)
+        payload = _with_os(
+            {"language": language, "code": code, "return_artifact": True},
+            getattr(args, "os", None),
+        )
+        result = await _make_request("POST", "/execute", public_key, secret_key, payload)
+        if result.get("job_id") and result.get("status") in ("pending", "running"):
+            result = await wait_for_job(result["job_id"], public_key, secret_key)
+    else:
+        result = await execute_code(language, code, public_key, secret_key, target_os=getattr(args, "os", None))
 
     # Output result
     stdout = result.get("stdout", "")
@@ -4134,11 +4235,17 @@ async def _handle_execute_command(args, public_key: str, secret_key: str):
         if not stderr.endswith("\n"):
             print(file=sys.stderr)
 
+    artifact_failures = 0
+    if want_artifacts:
+        artifact_failures = _save_artifacts(result.get("artifacts"), getattr(args, "output", None))
+
     print("---")
     print(f"Exit code: {exit_code}")
     print(f"Execution time: {execution_time}ms")
 
-    sys.exit(exit_code if exit_code else 0)
+    if exit_code:
+        sys.exit(exit_code)
+    sys.exit(1 if artifact_failures else 0)
 
 
 async def _handle_session_command(args, public_key: str, secret_key: str):

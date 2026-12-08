@@ -493,6 +493,74 @@ function validatePathSegment(value, label = 'resource ID') {
   return encodeURIComponent(value);
 }
 
+/**
+ * Strict basename check for server-supplied artifact filenames: non-empty,
+ * <= 255 UTF-8 bytes, not '.'/'..', no leading '-', no '/' or '\\', and no
+ * NUL/control bytes (< 0x20) or DEL (0x7F).
+ */
+function isSafeArtifactFilename(name) {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  if (name === '.' || name === '..') return false;
+  if (name.startsWith('-')) return false;
+  const bytes = Buffer.from(name, 'utf8');
+  if (bytes.length > 255) return false;
+  for (const b of bytes) {
+    if (b === 0x2f || b === 0x5c || b < 0x20 || b === 0x7f) return false;
+  }
+  return true;
+}
+
+/**
+ * Save execute-response artifacts into outDir (created 0700 if missing).
+ * Unsafe filenames are skipped with a warning; symlinks at our target path
+ * are refused; each file is written to an O_EXCL temp file and renamed into
+ * place. Returns our number of artifacts that could not be saved.
+ */
+function saveArtifacts(artifacts, outDir) {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return 0;
+  const dir = outDir || '.';
+  let dst;
+  try { dst = fs.statSync(dir); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  if (!dst) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } else if (!dst.isDirectory()) {
+    console.error(`Error: artifact output path is not a directory: ${dir}`);
+    return artifacts.length;
+  }
+  let failures = 0;
+  for (const artifact of artifacts) {
+    const filename = artifact && typeof artifact === 'object' ? artifact.filename : undefined;
+    if (!isSafeArtifactFilename(filename)) {
+      console.error(`Warning: skipping artifact with unsafe filename ${JSON.stringify(filename === undefined ? null : filename)}`);
+      failures++;
+      continue;
+    }
+    const encoded = typeof artifact.content_base64 === 'string' ? artifact.content_base64
+      : (typeof artifact.content === 'string' ? artifact.content : null);
+    if (encoded === null) {
+      console.error(`Warning: skipping artifact ${JSON.stringify(filename)} with no content`);
+      failures++;
+      continue;
+    }
+    const target = path.join(dir, filename);
+    const tmp = path.join(dir, `.un-artifact.${crypto.randomBytes(8).toString('hex')}.tmp`);
+    try {
+      let st = null;
+      try { st = fs.lstatSync(target); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      if (st && st.isSymbolicLink()) throw new Error('refusing to write through symlink');
+      fs.writeFileSync(tmp, Buffer.from(encoded, 'base64'), { flag: 'wx', mode: 0o700 });
+      fs.chmodSync(tmp, 0o700);
+      fs.renameSync(tmp, target);
+      console.error(`Saved: ${target}`);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch (_) { /* never created or already moved */ }
+      console.error(`Error: could not write artifact ${target}: ${err && err.message ? err.message : err}`);
+      failures++;
+    }
+  }
+  return failures;
+}
+
 function writePrivateAtomic(targetPath, content) {
   // Refuse to replace a symlink (dangling ones included) at our target path
   let st = null;
@@ -1209,7 +1277,7 @@ async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, eph
   }
 
   const response = await makeRequest('POST', `/sessions/${sid}/snapshot`, publicKey, secretKey, data);
-  return response.snapshot_id;
+  return response.id || response.snapshot_id;
 }
 
 /**
@@ -1232,7 +1300,7 @@ async function serviceSnapshot(serviceId, publicKey, secretKey, name = null) {
   }
 
   const response = await makeRequest('POST', `/services/${sid}/snapshot`, publicKey, secretKey, data);
-  return response.snapshot_id;
+  return response.id || response.snapshot_id;
 }
 
 /**
@@ -2594,6 +2662,30 @@ EXAMPLES:
  * Parse command line arguments manually.
  * Returns object with parsed options and positional args.
  */
+/**
+ * Return the value following a CLI flag, or exit(2) with a clear error when
+ * the flag is the last argument (instead of silently consuming undefined).
+ */
+function requireArg(args, i, flag) {
+  if (i + 1 >= args.length) {
+    console.error(`Error: ${flag} requires a value`);
+    process.exit(2);
+  }
+  return args[i + 1];
+}
+
+/**
+ * Like requireArg(), but the value must be a base-10 integer.
+ */
+function requireIntArg(args, i, flag) {
+  const raw = requireArg(args, i, flag);
+  if (!/^-?\d+$/.test(String(raw).trim())) {
+    console.error(`Error: ${flag} requires an integer value (got '${raw}')`);
+    process.exit(2);
+  }
+  return parseInt(raw, 10);
+}
+
 function parseArgs(args) {
   const result = {
     command: null,        // session, service, snapshot, key, or null (execute)
@@ -2716,40 +2808,40 @@ function parseArgs(args) {
       result.help = true;
       i++;
     } else if (arg === '-s' || arg === '--shell') {
-      result.shell = args[++i];
+      result.shell = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-e' || arg === '--env') {
-      result.env.push(args[++i]);
+      result.env.push(requireArg(args, i++, arg));
       i++;
     } else if (arg === '-f' || arg === '--file') {
-      result.files.push(args[++i]);
+      result.files.push(requireArg(args, i++, arg));
       i++;
     } else if (arg === '-F' || arg === '--file-path') {
-      result.filesWithPath.push(args[++i]);
+      result.filesWithPath.push(requireArg(args, i++, arg));
       i++;
     } else if (arg === '-a' || arg === '--artifacts') {
       result.artifacts = true;
       i++;
     } else if (arg === '-o' || arg === '--output') {
-      result.output = args[++i];
+      result.output = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-p' || arg === '--public-key') {
-      result.publicKey = args[++i];
+      result.publicKey = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-k' || arg === '--secret-key') {
-      result.secretKey = args[++i];
+      result.secretKey = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-n' || arg === '--network') {
-      result.network = args[++i];
+      result.network = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-v' || arg === '--vcpu') {
-      result.vcpu = parseInt(args[++i], 10);
+      result.vcpu = requireIntArg(args, i++, arg);
       i++;
     } else if (arg === '-y' || arg === '--yes') {
       result.yes = true;
       i++;
     } else if (arg === '--os' || arg.startsWith('--os=')) {
-      const value = arg === '--os' ? args[++i] : arg.slice(5);
+      const value = arg === '--os' ? requireArg(args, i++, arg) : arg.slice(5);
       if (value === undefined) {
         console.error('Error: --os requires a value: linux or freebsd');
         process.exit(2);
@@ -2765,28 +2857,28 @@ function parseArgs(args) {
       result.list = true;
       i++;
     } else if (arg === '--attach') {
-      result.attach = args[++i];
+      result.attach = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--kill') {
-      result.kill = args[++i];
+      result.kill = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--freeze') {
-      result.freeze = args[++i];
+      result.freeze = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--unfreeze') {
-      result.unfreeze = args[++i];
+      result.unfreeze = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--boost') {
-      result.boost = args[++i];
+      result.boost = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--unboost') {
-      result.unboost = args[++i];
+      result.unboost = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--snapshot') {
-      result.snapshot = args[++i];
+      result.snapshot = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--snapshot-name') {
-      result.snapshotName = args[++i];
+      result.snapshotName = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--hot') {
       result.hot = true;
@@ -2801,92 +2893,92 @@ function parseArgs(args) {
       result.screen = true;
       i++;
     } else if (arg === '--name') {
-      result.name = args[++i];
+      result.name = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--ports') {
-      result.ports = args[++i];
+      result.ports = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--domains') {
-      result.domains = args[++i];
+      result.domains = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--type') {
-      result.type = args[++i];
+      result.type = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--bootstrap') {
-      result.bootstrap = args[++i];
+      result.bootstrap = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--bootstrap-file') {
-      result.bootstrapFile = args[++i];
+      result.bootstrapFile = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--env-file') {
-      result.envFile = args[++i];
+      result.envFile = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--info') {
-      result.info = args[++i];
+      result.info = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--logs') {
-      result.logs = args[++i];
+      result.logs = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--tail') {
-      result.tail = args[++i];
+      result.tail = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--destroy') {
-      result.destroy = args[++i];
+      result.destroy = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--lock') {
-      result.lock = args[++i];
+      result.lock = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--unlock') {
-      result.unlock = args[++i];
+      result.unlock = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--resize') {
-      result.resize = args[++i];
+      result.resize = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--redeploy') {
-      result.redeploy = args[++i];
+      result.redeploy = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--execute') {
-      result.execute = args[++i];
+      result.execute = requireArg(args, i++, arg);
       // Next arg is the command to execute
       if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
         result.executeCmd = args[++i];
       }
       i++;
     } else if (arg === '--delete') {
-      result.delete = args[++i];
+      result.delete = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--clone') {
-      result.clone = args[++i];
+      result.clone = requireArg(args, i++, arg);
       i++;
     } else if (result.command === 'image' && (arg === '--owned' || arg === '--shared' || arg === '--public')) {
       result.imageFilter = arg.slice(2);
       i++;
     } else if (result.command === 'image' && arg === '--publish') {
-      result.publish = args[++i];
+      result.publish = requireArg(args, i++, arg);
       i++;
     } else if (result.command === 'image' && arg === '--source-type') {
-      result.sourceType = args[++i];
+      result.sourceType = requireArg(args, i++, arg);
       i++;
     } else if (result.command === 'image' && arg === '--description') {
-      result.description = args[++i];
+      result.description = requireArg(args, i++, arg);
       i++;
     } else if (result.command === 'image' && arg === '--visibility') {
-      result.visibility = args[++i];
+      result.visibility = requireArg(args, i++, arg);
       if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
         result.visibilityMode = args[++i];
       }
       i++;
     } else if (result.command === 'image' && (arg === '--grant' || arg === '--revoke' || arg === '--transfer')) {
-      const imageId = args[++i];
+      const imageId = requireArg(args, i++, arg);
       const key = (i + 1 < args.length && !args[i + 1].startsWith('-')) ? args[++i] : null;
       result[arg.slice(2)] = imageId;
       result.trustedKey = key;
       i++;
     } else if (result.command === 'image' && arg === '--trusted') {
-      result.trusted = args[++i];
+      result.trusted = requireArg(args, i++, arg);
       i++;
     } else if (result.command === 'image' && arg === '--spawn') {
-      result.spawn = args[++i];
+      result.spawn = requireArg(args, i++, arg);
       i++;
     } else if (arg === '--rotate') {
       result.rotate = true;
@@ -2895,10 +2987,10 @@ function parseArgs(args) {
       result.buyCredit = true;
       i++;
     } else if (arg === '--otp') {
-      result.otp = args[++i];
+      result.otp = requireArg(args, i++, arg);
       i++;
     } else if (arg === '-A' || arg === '--account') {
-      result.accountIndex = parseInt(args[++i], 10);
+      result.accountIndex = requireIntArg(args, i++, arg);
       i++;
     } else if (arg.startsWith('-')) {
       console.error(`Error: Unknown option: ${arg}`);
@@ -2916,8 +3008,16 @@ function parseArgs(args) {
  * Format timestamp for display.
  */
 function formatTimestamp(ts) {
-  if (!ts) return 'N/A';
-  const date = new Date(ts * 1000);
+  if (ts === null || ts === undefined || ts === '') return '-';
+  let date;
+  if (typeof ts === 'number') {
+    date = new Date(ts * 1000);
+  } else if (typeof ts === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(ts)) {
+    date = new Date(Number(ts) * 1000);
+  } else {
+    date = new Date(ts);
+  }
+  if (Number.isNaN(date.getTime())) return String(ts);
   return date.toISOString().replace('T', ' ').substring(0, 19);
 }
 
@@ -3839,6 +3939,9 @@ async function handleExecute(opts) {
     execPayload.network_mode = opts.network;
   }
   if (opts.os) execPayload.os = opts.os;
+  // -a requests artifacts; -o DIR implies -a
+  const wantArtifacts = Boolean(opts.artifacts || opts.output);
+  if (wantArtifacts) execPayload.return_artifact = true;
 
   // Execute code
   const [resolvedPk, resolvedSk] = resolveCredentials(pk, sk);
@@ -3869,8 +3972,16 @@ async function handleExecute(opts) {
     console.log(`Execution time: ${finalResult.duration_ms}ms`);
   }
 
+  let artifactFailures = 0;
+  if (wantArtifacts && Array.isArray(finalResult.artifacts)) {
+    artifactFailures = saveArtifacts(finalResult.artifacts, opts.output);
+  }
+
   // Exit with code's exit code
   if (finalResult.exit_code && finalResult.exit_code !== 0) {
+    process.exit(1);
+  }
+  if (artifactFailures > 0) {
     process.exit(1);
   }
 }

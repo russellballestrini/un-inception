@@ -279,7 +279,7 @@ module Un
       pk, sk = resolve_credentials(public_key, secret_key)
       response = make_request(
         'POST',
-        '/execute',
+        '/execute/async',
         pk,
         sk,
         data
@@ -2981,6 +2981,84 @@ module Un
     end
 
     # Execute code command
+    # Strict basename check for a server-supplied artifact filename: non-empty,
+    # <= 255 bytes, not '.'/'..', no leading '-', no '/' or '\\', and no
+    # NUL/control bytes (< 0x20) or DEL (0x7F).
+    def safe_artifact_filename?(name)
+      return false unless name.is_a?(String) && !name.empty?
+      return false if name == '.' || name == '..' || name.start_with?('-')
+
+      bytes = name.b
+      return false if bytes.bytesize > 255
+
+      bytes.each_byte.none? { |b| b == 0x2F || b == 0x5C || b < 0x20 || b == 0x7F }
+    end
+
+    # Write execute-response artifacts into out_dir (created 0700 if missing).
+    # Unsafe filenames are skipped with a warning, a symlink at our target path
+    # is refused, and each file goes to an O_EXCL|O_NOFOLLOW temp file that is
+    # then renamed into place. Returns our count of artifacts not saved.
+    def save_artifacts(artifacts, out_dir)
+      return 0 unless artifacts.is_a?(Array) && !artifacts.empty?
+
+      dir = out_dir.nil? || out_dir.to_s.empty? ? '.' : out_dir.to_s
+      if File.exist?(dir)
+        unless File.directory?(dir)
+          $stderr.puts "Error: artifact output path is not a directory: #{dir}"
+          return artifacts.length
+        end
+      else
+        begin
+          FileUtils.mkdir_p(dir, mode: 0o700)
+        rescue SystemCallError => e
+          $stderr.puts "Error: cannot create artifact directory #{dir}: #{e.message}"
+          return artifacts.length
+        end
+      end
+
+      nofollow = defined?(File::NOFOLLOW) ? File::NOFOLLOW : 0
+      failures = 0
+      artifacts.each do |artifact|
+        filename = artifact.is_a?(Hash) ? artifact['filename'] : nil
+        unless safe_artifact_filename?(filename)
+          $stderr.puts "Warning: skipping artifact with unsafe filename #{filename.inspect}"
+          failures += 1
+          next
+        end
+        encoded = artifact['content_base64']
+        encoded = artifact['content'] unless encoded.is_a?(String)
+        unless encoded.is_a?(String)
+          $stderr.puts "Warning: skipping artifact #{filename.inspect} with no content"
+          failures += 1
+          next
+        end
+
+        target = File.join(dir, filename)
+        tmp = File.join(dir, ".un-artifact.#{SecureRandom.hex(8)}.tmp")
+        begin
+          raise IOError, 'refusing to write through symlink' if File.symlink?(target)
+
+          File.open(tmp, File::WRONLY | File::CREAT | File::EXCL | nofollow | File::BINARY, 0o700) do |f|
+            f.write(encoded.unpack1('m'))
+            f.flush
+            f.fsync
+          end
+          File.chmod(0o700, tmp)
+          File.rename(tmp, target)
+          $stderr.puts "Saved: #{target}"
+        rescue SystemCallError, IOError => e
+          begin
+            File.unlink(tmp) if File.exist?(tmp)
+          rescue SystemCallError
+            nil
+          end
+          $stderr.puts "Error: could not write artifact #{target}: #{e.message}"
+          failures += 1
+        end
+      end
+      failures
+    end
+
     def cli_execute(options)
       parser = parse_global_options(options) do
         cli_show_help
@@ -3015,17 +3093,32 @@ module Un
         end
       end
 
-      # Execute the code
-      result = execute_code(
-        language,
-        code,
-        public_key: options[:public_key],
-        secret_key: options[:secret_key],
-        os: options[:os]
-      )
+      # Execute the code. -a requests artifacts; -o DIR implies -a.
+      want_artifacts = options[:artifacts] || options[:output]
+      result = if want_artifacts
+                 pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
+                 data = with_os({ language: language, code: code, return_artifact: true }, options[:os])
+                 response = make_request('POST', '/execute', pk, sk, data)
+                 if response['job_id'] && %w[pending running].include?(response['status'])
+                   wait_for_job(response['job_id'], public_key: pk, secret_key: sk)
+                 else
+                   response
+                 end
+               else
+                 execute_code(
+                   language,
+                   code,
+                   public_key: options[:public_key],
+                   secret_key: options[:secret_key],
+                   os: options[:os]
+                 )
+               end
 
       # Output results
       cli_print_execute_result(result)
+
+      failures = want_artifacts ? save_artifacts(result['artifacts'], options[:output]) : 0
+      exit(1) if failures.positive?
     end
 
     # Print execution result
