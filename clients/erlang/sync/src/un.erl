@@ -2614,12 +2614,9 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
 %% Drop CR/LF and other control chars so a value cannot inject header lines.
 strip_header_ctl(S) -> [C || C <- S, C >= 32, C =/= 127].
 
-%% String field from a JSON object, tolerant of whitespace around the colon.
+%% String field from a JSON object, escape-aware (delegates to extract_json_field/2).
 json_string_field(Json, Field) ->
-    case re:run(Json, "\"" ++ Field ++ "\"\\s*:\\s*\"([^\"]*)\"", [{capture, [1], list}]) of
-        {match, [Value]} -> Value;
-        nomatch -> ""
-    end.
+    extract_json_field(Json, Field).
 
 rotate_fail(Code, Resp) ->
     Error = json_string_field(Resp, "error"),
@@ -3718,7 +3715,7 @@ json_unescape_until_quote([$\\, $u, H1, H2, H3, H4, $\\, $u, L1, L2, L3, L4 | Re
         {Hi, Lo} when is_integer(Hi), is_integer(Lo), Hi >= 16#D800, Hi =< 16#DBFF,
                       Lo >= 16#DC00, Lo =< 16#DFFF ->
             Cp = 16#10000 + ((Hi - 16#D800) bsl 10) + (Lo - 16#DC00),
-            json_unescape_until_quote(Rest, lists:reverse(utf8_bytes(Cp)) ++ Acc);
+            json_unescape_until_quote(Rest, lists:reverse(cp_to_utf8_bytes(Cp)) ++ Acc);
         _ ->
             json_unescape_u(lists:nthtail(2, All), Acc)
     end;
@@ -3741,7 +3738,7 @@ json_unescape_until_quote([C | Rest], Acc) ->
 json_unescape_u([H1, H2, H3, H4 | Rest] = All, Acc) ->
     case hex4([H1, H2, H3, H4]) of
         Cp when is_integer(Cp) ->
-            json_unescape_until_quote(Rest, lists:reverse(utf8_bytes(Cp)) ++ Acc);
+            json_unescape_until_quote(Rest, lists:reverse(cp_to_utf8_bytes(Cp)) ++ Acc);
         _ ->
             json_unescape_until_quote(All, [$u, $\\ | Acc])
     end;
@@ -3755,7 +3752,7 @@ hex4(Hex) ->
     end.
 
 %% UTF-8 bytes for a codepoint; a lone surrogate becomes U+FFFD.
-utf8_bytes(Cp) ->
+cp_to_utf8_bytes(Cp) ->
     case catch unicode:characters_to_binary([Cp]) of
         B when is_binary(B) -> binary_to_list(B);
         _ -> [16#EF, 16#BF, 16#BD]

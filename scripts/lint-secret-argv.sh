@@ -1402,5 +1402,164 @@ if [ -n "$w40_f90_hits" ]; then
     fail=1
 fi
 
+# Wave 41-1: all 51 primary SDKs must support CLI service --execute and a
+# /services/.../execute route.
+w41_exec_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    grep -qF -- '--execute' "$f" 2>/dev/null || miss="--execute"
+    grep -qE '/services/.*/execute' "$f" 2>/dev/null || miss="${miss:+$miss, }/services/.../execute"
+    if [ -n "$miss" ]; then
+        w41_exec_missing="$w41_exec_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w41_exec_missing" ]; then
+    echo "FAIL: primary SDK sources missing --execute / /services/.../execute parity"
+    printf '%s' "$w41_exec_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 41-2: all 51 primary SDKs must support session /boost and /unboost.
+w41_boost_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    grep -qF -- '/boost' "$f" 2>/dev/null || miss="/boost"
+    grep -qF -- '/unboost' "$f" 2>/dev/null || miss="${miss:+$miss, }/unboost"
+    if [ -n "$miss" ]; then
+        w41_boost_missing="$w41_boost_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w41_boost_missing" ]; then
+    echo "FAIL: primary SDK sources missing /boost / /unboost parity"
+    printf '%s' "$w41_boost_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 41-3: Fortran and Rust must emit service_type on POST /services, and
+# Rust service_snapshot must not hardcode "hot": false.
+w41_drop_hits=""
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    grep -qE '\{service_type:|"service_type"' clients/fortran/sync/src/un.f90 2>/dev/null \
+        || w41_drop_hits="${w41_drop_hits}clients/fortran/sync/src/un.f90: POST /services never emits service_type
+"
+fi
+for rs_src in clients/rust/sync/src/lib.rs clients/rust/async/src/lib.rs; do
+    [ -f "$rs_src" ] || continue
+    grep -qF '"service_type"' "$rs_src" 2>/dev/null \
+        || w41_drop_hits="$w41_drop_hits$rs_src: create_service never emits \"service_type\"
+"
+    w39_brace_body "$rs_src" '^pub (async )?fn service_snapshot\(' | grep -qE '"hot"[[:space:]]*:[[:space:]]*false' \
+        && w41_drop_hits="$w41_drop_hits$rs_src: service_snapshot hardcodes \"hot\": false
+"
+done
+if [ -n "$w41_drop_hits" ]; then
+    echo "FAIL: Fortran/Rust silently drop service_type or hardcode \"hot\": false in service_snapshot"
+    printf '%s' "$w41_drop_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 41-4: POST /images/:id/transfer may answer HTTP 428 (sudo OTP). Every
+# non-comment /transfer route in the 21 targeted SDKs must invoke a sudo /
+# destructive / 428 helper within [-2, +12] lines (or inside image_transfer for AWK).
+w41_xfer_hits=""
+W41_XFER_HELPER='[Ss]udo|[Dd]estructive|428|imageRequestAsync\([^)]*,[[:space:]]*true\)'
+for f in \
+    clients/rust/sync/src/lib.rs \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/javascript/sync/src/un.js \
+    clients/javascript/async/src/un_async.js \
+    clients/go/sync/src/un.go \
+    clients/go/async/src/un_async.go \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/ruby/sync/src/un.rb \
+    clients/ruby/async/src/un_async.rb \
+    clients/julia/sync/src/un.jl \
+    clients/raku/sync/src/un.raku \
+    clients/r/sync/src/un.r \
+    clients/tcl/sync/src/un.tcl \
+    clients/powershell/sync/src/un.ps1 \
+    clients/typescript/sync/src/un.ts \
+    clients/clojure/sync/src/un.clj \
+    clients/scheme/sync/src/un.scm \
+    clients/lisp/sync/src/un.lisp; do
+    [ -f "$f" ] || continue
+    res=$(W41_HELPER="$W41_XFER_HELPER" awk '
+        BEGIN { helper = ENVIRON["W41_HELPER"] }
+        function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|\/\*|#|;|--|\(\*|\*|%|\\|!|\{-|\*>)/ }
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (iscomment(L[i]) || L[i] !~ /\/transfer/) continue
+                ok = 0
+                for (j = i - 2; j <= i + 12; j++) {
+                    if (j < 1 || j > NR) continue
+                    if (iscomment(L[j])) continue
+                    if (L[j] ~ helper) { ok = 1; break }
+                }
+                if (!ok) print FILENAME ":" i ":" L[i]
+            }
+        }' "$f" 2>/dev/null)
+    [ -n "$res" ] && w41_xfer_hits="$w41_xfer_hits$res
+"
+done
+if [ -f clients/awk/sync/src/un.awk ]; then
+    w39_brace_body clients/awk/sync/src/un.awk '^function image_transfer\(' | grep -qE '428|[Ss]udo' \
+        || w41_xfer_hits="${w41_xfer_hits}clients/awk/sync/src/un.awk: image_transfer bypasses HTTP 428 sudo OTP handling
+"
+fi
+if [ -n "$w41_xfer_hits" ]; then
+    echo "FAIL: POST /images/:id/transfer bypasses HTTP 428 sudo OTP handling"
+    printf '%s' "$w41_xfer_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 41-5: invalid trailing-comma JSON and naive JSON string extraction in
+# Haskell, Clojure, Scheme, Common Lisp, and Erlang.
+w41_json_hits=""
+hs_src=clients/haskell/sync/src/un.hs
+if [ -f "$hs_src" ]; then
+    res=$(grep -nHF 'escapeJSON cloneType ++ "\"," ++ nameJSON' "$hs_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w41_json_hits="$w41_json_hits$res (trailing comma in SnapshotClone JSON)
+"
+    w39_indent_body "$hs_src" '^extractJsonString[[:space:]]+[a-z]' | grep -qF "takeWhile (/= '\"')" \
+        && w41_json_hits="$w41_json_hits$hs_src: extractJsonString uses naive takeWhile (/= '\"')
+"
+fi
+if [ -f "$clj_src" ]; then
+    w39_indent_body "$clj_src" '^\(defn-? extract-field([[:space:]]|$)' | grep -qE '\[\^\\*"\]\*' \
+        && w41_json_hits="$w41_json_hits$clj_src: extract-field uses naive [^\"]* regex
+"
+fi
+scm_src=clients/scheme/sync/src/un.scm
+if [ -f "$scm_src" ]; then
+    res=$(grep -nHE '\(\[\^\\*"\]\*\)?' "$scm_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w41_json_hits="$w41_json_hits$res (naive ([^\"]*) regex in Scheme)
+"
+fi
+lisp_src=clients/lisp/sync/src/un.lisp
+if [ -f "$lisp_src" ]; then
+    w39_indent_body "$lisp_src" '^\(defun parse-json-field([[:space:]]|$)' | grep -qF 'char json (1- i)) #\\' \
+        && w41_json_hits="$w41_json_hits$lisp_src: parse-json-field uses naive (1- i) backslash check
+"
+fi
+if [ -f "$erl_src" ]; then
+    w39_indent_body "$erl_src" '^json_string_field\(' | grep -qE '\(\[\^\\*"\]\*\)' \
+        && w41_json_hits="$w41_json_hits$erl_src: json_string_field uses naive ([^\"]*) regex
+"
+fi
+if [ -n "$w41_json_hits" ]; then
+    echo "FAIL: trailing-comma JSON or naive JSON string extraction (Haskell/Clojure/Scheme/Lisp/Erlang)"
+    printf '%s' "$w41_json_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

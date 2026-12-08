@@ -610,15 +610,28 @@ waitJob jobId = waitJobLoop jobId 0 100
           case result of
             Just (status, _) | status `elem` terminalStates -> do
               apiKey <- getApiKey
-              (_, stdout, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jid)
-              let success = case extractJsonString stdout "exit_code" of
-                    Just "0" -> True
-                    _ -> False
-                  stdoutVal = maybe "" id (extractJsonString stdout "stdout")
-                  stderrVal = maybe "" id (extractJsonString stdout "stderr")
-                  exitCodeVal = case extractJsonString stdout "exit_code" of
-                    Just s -> read (filter isDigit s) :: Int
-                    _ -> 1
+              (_, body, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jid)
+              let parsed = fmap unwrapJobResult (parseLogJson body)
+                  stdoutVal = case parsed >>= jsonObjStr "stdout" of
+                    Just s -> s
+                    Nothing -> maybe "" id (extractJsonString body "stdout")
+                  stderrVal = case parsed >>= jsonObjStr "stderr" of
+                    Just s -> s
+                    Nothing -> maybe "" id (extractJsonString body "stderr")
+                  rawExit = case parsed >>= jsonObjField "exit_code" >>= ljInt of
+                    Just c -> Just c
+                    Nothing -> case extractJsonString body "exit_code" of
+                      Just s -> case reads s :: [(Int, String)] of
+                        [(c, "")] -> Just c
+                        _ -> Nothing
+                      Nothing -> Nothing
+                  jobStatus = maybe status id (parsed >>= jsonObjStr "status")
+                  exitCodeVal
+                    | jobStatus /= "completed" = case rawExit of
+                        Just c | c /= 0 -> c
+                        _ -> 1
+                    | otherwise = maybe 0 id rawExit
+                  success = jobStatus == "completed" && exitCodeVal == 0
               return $ Right (success, stdoutVal, stderrVal, exitCodeVal)
             _ -> waitJobLoop jid (pollCount + 1) maxPolls
 
@@ -2426,13 +2439,57 @@ jsonFieldRaw json field = go json
             _ -> go xs
       | otherwise = go xs
 
--- Extract JSON string field (simple parser for basic cases)
+-- Decode a JSON string literal starting just after its opening '"'
+decodeJsonString :: String -> Maybe String
+decodeJsonString = go []
+  where
+    go acc ('"':_) = Just (reverse acc)
+    go acc ('\\':c:r) = case c of
+      '"'  -> go ('"'  : acc) r
+      '\\' -> go ('\\' : acc) r
+      '/'  -> go ('/'  : acc) r
+      'b'  -> go ('\b' : acc) r
+      'f'  -> go ('\f' : acc) r
+      'n'  -> go ('\n' : acc) r
+      'r'  -> go ('\r' : acc) r
+      't'  -> go ('\t' : acc) r
+      'u'  -> case hex4 r of
+        Just (cp, r1) ->
+          if cp >= 0xD800 && cp <= 0xDBFF
+            then case r1 of
+              ('\\':'u':r2) -> case hex4 r2 of
+                Just (lo, r3) | lo >= 0xDC00 && lo <= 0xDFFF ->
+                  go (chr (0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)) : acc) r3
+                Just (_, r3) -> go ('\xFFFD' : acc) r3
+                Nothing -> go ('\xFFFD' : acc) r1
+              _ -> go ('\xFFFD' : acc) r1
+            else if cp >= 0xDC00 && cp <= 0xDFFF
+              then go ('\xFFFD' : acc) r1
+              else go (chr cp : acc) r1
+        Nothing -> go (c : acc) r
+      _ -> go (c : acc) r
+    go acc (c:r) = go (c : acc) r
+    go _ [] = Nothing
+    hex4 s =
+      let (h, rest) = splitAt 4 s
+      in if length h == 4 && all isHexDigit h
+           then case readHex h of
+             [(n, "")] -> Just (n, rest)
+             _ -> Nothing
+           else Nothing
+
+-- Extract JSON string (or numeric) field with escape decoding
 extractJsonString :: String -> String -> Maybe String
 extractJsonString json field =
-  case jsonFieldRaw json field of
-    Just ('"':value) -> Just (takeWhile (/= '"') value)
-    Just v | not (null v) && (isDigit (head v) || head v == '-') -> Just (takeWhile (`notElem` ",} \t\r\n") v)
-    _ -> Nothing
+  case parseLogJson json of
+    Just (LJObj kvs) -> case lookup field kvs of
+      Just (LJStr s) -> Just s
+      Just (LJNum n) -> Just n
+      _ -> Nothing
+    _ -> case jsonFieldRaw json field of
+      Just ('"':value) -> decodeJsonString value
+      Just v | not (null v) && (isDigit (head v) || head v == '-') -> Just (takeWhile (`notElem` ",} \t\r\n") v)
+      _ -> Nothing
 
 -- Snapshot command
 snapshotCommand :: SnapshotOpts -> IO ()
@@ -2459,9 +2516,9 @@ snapshotCommand opts = do
           hPutStrLn stderr "Error: --type (session|service) required for clone"
           exitFailure
         Just cloneType -> do
-          let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") (snapCloneName opts)
-          let portsJSON = maybe "" (\p -> "\"ports\":[" ++ portsCsv p ++ "],") (snapClonePorts opts)
-          let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"," ++ nameJSON ++ portsJSON ++ "}"
+          let nameJSON = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") (snapCloneName opts)
+          let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") (snapClonePorts opts)
+          let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"" ++ nameJSON ++ portsJSON ++ "}"
           hPutStrLn stderr $ "Cloning snapshot " ++ sid ++ " to create new " ++ cloneType ++ "..."
           (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/clone") json
           putStrLn $ green ++ "Snapshot cloned" ++ reset

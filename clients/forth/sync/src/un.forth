@@ -652,6 +652,59 @@ variable pa-i
     script-run
 ;
 
+\ Session boost
+: session-boost ( id-addr id-len vcpu-addr vcpu-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SESSION_ID=" r@ write-file throw
+    2over r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
+    s\" BOOST_VCPU=" r@ write-file throw
+    2dup 0 0 d= if
+        2drop s\" ''" r@ write-file throw
+    else
+        r@ write-sh-quoted
+    then
+    s\" \n" r@ write-file throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" if [ -n \"$BOOST_VCPU\" ]; then case \"$BOOST_VCPU\" in [1-8]) ;; *) echo 'Error: vcpu must be between 1 and 8' >&2; exit 1 ;; esac; BODY=\"{\\\"vcpu\\\":$BOOST_VCPU}\"; else BODY='{}'; fi" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/sessions/$SESSION_ID/boost:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/sessions/$SESSION_ID/boost\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && printf '\\033[32mSession boosted: %s\\033[0m\\n' \"$SESSION_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Session unboost
+: session-unboost ( addr len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SESSION_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY='{}'" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/sessions/$SESSION_ID/unboost:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/sessions/$SESSION_ID/unboost\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && printf '\\033[32mSession unboosted: %s\\033[0m\\n' \"$SESSION_ID\"" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 \ Service list
 : service-list ( -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1019,6 +1072,52 @@ variable pa-i
     s\" fi" r@ write-line throw
     r> close-file throw
     2drop \ service id
+    script-run
+;
+
+\ Service execute command
+: service-execute ( id-addr id-len cmd-addr cmd-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SERVICE_ID=" r@ write-file throw
+    2over r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SERVICE_ID\" service" r@ write-line throw
+    s\" EXEC_CMD=" r@ write-file throw
+    r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY=$(jq -cn --arg c \"$EXEC_CMD\" '{command: $c}') || exit 1" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/services/$SERVICE_ID/execute:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/services/$SERVICE_ID/execute\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit 1" r@ write-line throw
+    s\" JID=$(printf '%s\\n' \"$RESP\" | jq -r 'if (.stdout // .result.stdout) == null or .status == \"pending\" or .status == \"running\" or .status == \"queued\" then .job_id // empty else empty end' 2>/dev/null)" r@ write-line throw
+    s\" if [ -n \"$JID\" ]; then" r@ write-line throw
+    s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
+    s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
+    s\"   D=1; W=0; ST=" r@ write-line throw
+    s\"   while [ $W -lt 600 ]; do" r@ write-line throw
+    s\"     sleep $D; W=$((W + D)); D=$((D * 2 > 5 ? 5 : D * 2))" r@ write-line throw
+    s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$TIMESTAMP:GET:/jobs/$JID:\" | unsb_hmac)" r@ write-line throw
+    s\"     R=$(curl -s \"$UN_API/jobs/$JID\" --un-auth) || continue" r@ write-line throw
+    s\"     ST=$(printf '%s\\n' \"$R\" | jq -r '.status // empty' 2>/dev/null)" r@ write-line throw
+    s\"     case $ST in completed|failed|timeout|cancelled) RESP=$R; break ;; esac" r@ write-line throw
+    s\"   done" r@ write-line throw
+    s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq -j '.stdout // .result.stdout // empty'" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq -j '.stderr // .result.stderr // empty' >&2" r@ write-line throw
+    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // .result.exit_code // 0' 2>/dev/null); case $EC in ''|-|*[!0-9-]*) EC=1 ;; esac" r@ write-line throw
+    s\" if [ \"$EC\" = 0 ]; then case $(printf '%s\\n' \"$RESP\" | jq -r '.status // .result.status // empty' 2>/dev/null) in failed|timeout|cancelled) EC=1 ;; esac; fi" r@ write-line throw
+    s\" if [ \"$EC\" -ne 0 ] 2>/dev/null; then [ \"$EC\" -gt 0 ] && [ \"$EC\" -le 255 ] || EC=1; exit \"$EC\"; fi" r@ write-line throw
+    2drop
+    r> close-file throw
     script-run
 ;
 
@@ -1404,6 +1503,41 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" --boost" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --boost requires session ID" type cr
+            1 (bye)
+        then
+        3 sarg
+        argc @ 5 >= if
+            4 sarg 2dup s\" --vcpu" compare 0= >r 2dup s\" -v" compare 0= r> or if
+                2drop
+                argc @ 6 < if
+                    s\" Error: --vcpu requires a value" type cr
+                    1 (bye)
+                then
+                5 sarg
+            else
+                2drop 0 0
+            then
+        else
+            0 0
+        then
+        session-boost
+        last-rc @ (bye)
+    then
+
+    2dup s\" --unboost" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --unboost requires session ID" type cr
+            1 (bye)
+        then
+        3 sarg session-unboost
+        last-rc @ (bye)
+    then
+
     2dup s\" --snapshot" compare 0= if
         2drop
         argc @ 4 < if
@@ -1532,6 +1666,16 @@ variable rot-len
             1 (bye)
         then
         3 sarg service-redeploy
+        last-rc @ (bye)
+    then
+
+    2dup s\" --execute" compare 0= if
+        2drop
+        argc @ 5 < if
+            s\" Error: --execute requires service ID and command" type cr
+            1 (bye)
+        then
+        3 sarg 4 sarg service-execute
         last-rc @ (bye)
     then
 
@@ -1674,7 +1818,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
+    s\" Error: Use --name (create), --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --execute, --resize, --snapshot, --auto-unfreeze, --no-auto-unfreeze, --dump-bootstrap, or env" type cr
     1 (bye)
 ;
 

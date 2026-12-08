@@ -1470,10 +1470,10 @@ fn resolve_exec_body(response string, pub_key string, secret_key string, what st
 	return response
 }
 
-fn cmd_session(list bool, kill string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
+fn cmd_session(list bool, kill string, boost string, unboost string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([kill])
+	require_path_ids([kill, boost, unboost])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/sessions', '', secret_key)
@@ -1487,6 +1487,28 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 		cmd := sig_prefix + curl_base('DELETE', '/sessions/' + kill, pub_key)
 		exec_curl(cmd)
 		println('${green}Session terminated: ${kill}${reset}')
+		return
+	}
+
+	if boost != '' {
+		if vcpu < 0 || vcpu > 8 {
+			eprintln('${red}Error: vCPU must be between 1 and 8${reset}')
+			exit(1)
+		}
+		body := if vcpu > 0 { '{"vcpu":${vcpu}}' } else { '{}' }
+		sig_prefix := signed_shell_prefix('POST', '/sessions/${boost}/boost', body, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + boost + '/boost', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		exec_curl_body(cmd, body)
+		println('${green}Session boosted: ${boost}${reset}')
+		return
+	}
+
+	if unboost != '' {
+		body := '{}'
+		sig_prefix := signed_shell_prefix('POST', '/sessions/${unboost}/unboost', body, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + unboost + '/unboost', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		exec_curl_body(cmd, body)
+		println('${green}Session unboosted: ${unboost}${reset}')
 		return
 	}
 
@@ -3140,6 +3162,8 @@ fn main() {
 	if args[1] == 'session' {
 		mut list := false
 		mut kill := ''
+		mut boost := ''
+		mut unboost := ''
 		mut shell := ''
 		mut network := ''
 		mut vcpu := 0
@@ -3155,6 +3179,22 @@ fn main() {
 					i++
 					kill = args[i]
 				}
+				'--boost' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --boost requires a session ID${reset}')
+						exit(1)
+					}
+					i++
+					boost = args[i]
+				}
+				'--unboost' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --unboost requires a session ID${reset}')
+						exit(1)
+					}
+					i++
+					unboost = args[i]
+				}
 				'--shell' {
 					i++
 					shell = args[i]
@@ -3163,7 +3203,11 @@ fn main() {
 					i++
 					network = args[i]
 				}
-				'-v' {
+				'-v', '--vcpu' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --vcpu requires a value${reset}')
+						exit(1)
+					}
 					i++
 					vcpu = args[i].int()
 				}
@@ -3191,7 +3235,7 @@ fn main() {
 			i++
 		}
 
-		cmd_session(list, kill, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
+		cmd_session(list, kill, boost, unboost, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
 		return
 	}
 

@@ -832,13 +832,15 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
       (list (format #f "Authorization: Bearer ~a" (strip-header-ctl public-key)))))
 
 (define (json-extract-string json key)
-  "Extract string value for key from JSON (simple parser)"
-  (let* ((pattern (format #f "\"~a\":\\s*\"([^\"]*)" key))
-         (cmd (format #f "printf '%s\\n' ~a | grep -oP ~a | sed 's/\"~a\":\\s*\"//'" (sh-quote json) (sh-quote pattern) key))
-         (port (open-input-pipe cmd))
-         (result (read-line port)))
-    (close-pipe port)
-    (if (eof-object? result) #f result)))
+  "Extract string (or numeric) value for key from JSON in-process (no shell, escape-aware)."
+  (if (not (string? json))
+      #f
+      (let* ((parsed (json-parse json))
+             (val (json-get parsed key)))
+        (cond
+          ((string? val) val)
+          ((number? val) (number->string val))
+          (else #f)))))
 
 (define (json-has-field json field)
   "Check if JSON contains a field"
@@ -939,8 +941,9 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
                   langs))))
 
 (define (key-json-string json key)
-  (let ((m (string-match (string-append "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]*)\"") json)))
-    (and m (match:substring m 1))))
+  (let* ((parsed (and (string? json) (json-parse json)))
+         (val (json-get parsed key)))
+    (and (string? val) val)))
 
 (define (key-json-int json key)
   (let ((m (string-match (string-append "\"" key "\"[ \t\r\n]*:[ \t\r\n]*(-?[0-9]+)") json)))
@@ -1490,9 +1493,13 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
 
 (define (image-transfer id to-key)
   (let* ((api-key (get-api-key))
-         (json (format #f "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
-    (curl-post api-key (format #f "/images/~a/transfer" (validate-resource-id id)) json)
-    (format #t "~aImage ~a transferred to ~a~a\n" green id to-key reset)))
+         (json (format #f "{\"to_api_key\":\"~a\"}" (escape-json to-key)))
+         (result (curl-post-with-sudo api-key (format #f "/images/~a/transfer" (validate-resource-id id)) json)))
+    (if (car result)
+        (format #t "~aImage ~a transferred to ~a~a\n" green id to-key reset)
+        (begin
+          (format (current-error-port) "~aError transferring image~a\n" red reset)
+          (exit 1)))))
 
 (define (image-list-path filter-type)
   "Return our GET path for listing images: /images, or /images/{owned,shared,public}.
@@ -1716,7 +1723,7 @@ Any other filter is rejected with an error."
         ((char=? c #\") (parse-string))
         (else
          (let loop ((end pos))
-           (if (and (< end len) (not (memv (string-ref str end) '(#\, #\} #\] #\space #\newline))))
+           (if (and (< end len) (not (memv (string-ref str end) '(#\, #\} #\] #\space #\newline #\return #\tab))))
                (loop (+ end 1))
                (let ((tok (substring str pos end)))
                  (set! pos end)
@@ -2158,8 +2165,9 @@ Any other filter is rejected with an error."
 
 (define (json-string-field json key)
   "Extract a string field from JSON without a subprocess (keeps secrets off argv)."
-  (let ((m (string-match (format #f "\"~a\"[ \t\r\n]*:[ \t\r\n]*\"([^\"]*)\"" key) json)))
-    (and m (match:substring m 1))))
+  (let* ((parsed (and (string? json) (json-parse json)))
+         (val (json-get parsed key)))
+    (and (string? val) val)))
 
 (define (sha256-hex-prefix text n)
   "First N hex chars of sha256(TEXT). Only ever called with a public key."

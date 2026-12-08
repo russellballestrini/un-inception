@@ -2056,6 +2056,7 @@ cmd_service() {
     local snapshot_name=""
     local hot="false"
     local svc_vcpu=""
+    local exec_cmd=""
     local -a files=()
 
     while [ $# -gt 0 ]; do
@@ -2071,6 +2072,14 @@ cmd_service() {
             --lock) action="lock"; target="$2"; shift ;;
             --unlock) action="unlock"; target="$2"; shift ;;
             --logs) action="logs"; target="$2"; shift ;;
+            --execute)
+                if [ $# -lt 3 ] || [ -z "$2" ] || [ -z "$3" ]; then
+                    echo -e "${RED}Error: --execute requires service ID and command${RESET}" >&2
+                    echo "Usage: bash un.sh service --execute ID CMD" >&2
+                    exit 1
+                fi
+                action="execute"; target="$2"; exec_cmd="$3"; shift 2
+                ;;
             --redeploy) action="redeploy"; target="$2"; shift ;;
             --resize) action="resize"; target="$2"; shift ;;
             -v|--vcpu) svc_vcpu="$2"; shift ;;
@@ -2150,6 +2159,33 @@ cmd_service() {
             result=$(service_logs "$target")
             echo "$result" | jq -r '.log // .logs // empty'
             ;;
+        execute)
+            local result=""
+            local rc=0
+            result=$(service_execute "$target" "$exec_cmd") || rc=$?
+            if [ -z "$result" ] || ! printf '%s' "$result" | jq -e . >/dev/null 2>&1; then
+                [ "$rc" -ne 0 ] && exit 1
+                echo -e "${RED}Error: Failed to execute command in service${RESET}" >&2
+                exit 1
+            fi
+            printf '%s' "$result" | jq -j '.stdout // .result.stdout // empty'
+            printf '%s' "$result" | jq -j '.stderr // .result.stderr // empty' >&2
+            local status
+            status=$(printf '%s' "$result" | jq -r '.status // empty')
+            case "$status" in
+                failed|timeout|cancelled) echo -e "${RED}Error: job $status${RESET}" >&2 ;;
+            esac
+            local exit_code
+            exit_code=$(_exec_exit_code "$result")
+            if [ "$exit_code" -eq 0 ]; then
+                case "$status" in
+                    failed|timeout|cancelled) exit_code=1 ;;
+                esac
+            fi
+            if [ "$exit_code" -ne 0 ]; then
+                exit "$exit_code"
+            fi
+            ;;
         redeploy)
             local result
             result=$(service_redeploy "$target" "$bootstrap" "$input_files_json")
@@ -2180,7 +2216,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--redeploy ID|--resize ID -v N|--name NAME" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--execute ID CMD|--redeploy ID|--resize ID -v N|--name NAME" >&2
                 exit 1
             fi
             ;;
@@ -2413,6 +2449,7 @@ Service options:
   --lock ID     Lock service
   --unlock ID   Unlock service
   --logs ID     Get service logs
+  --execute ID CMD      Execute command in service
   --redeploy ID Re-run bootstrap (supports -f, --bootstrap)
   --resize ID   Resize service (requires -v/--vcpu N, 1-8)
   --name NAME   Create service with name

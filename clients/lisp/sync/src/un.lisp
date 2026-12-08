@@ -999,35 +999,16 @@
         (uiop:quit 1)))))
 
 (defun parse-json-field (json field)
-  "Simple JSON field parser - extracts value for given field"
-  (let* ((field-pattern (format nil "\"~a\":" field))
-         (start (search field-pattern json)))
-    (when start
-      (let* ((value-start (or (position-if-not (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return)))
-                                               json :start (+ start (length field-pattern)))
-                              (length json)))
-             (first-char (if (< value-start (length json)) (char json value-start) #\Space)))
-        (cond
-          ((char= first-char #\")
-           ;; String value
-           (let ((str-start (1+ value-start)))
-             (loop for i from str-start below (length json)
-                   when (and (char= (char json i) #\")
-                            (not (char= (char json (1- i)) #\\)))
-                   return (subseq json str-start i))))
-          ((char= first-char #\{)
-           ;; Object value - skip for now
-           nil)
-          ((char= first-char #\[)
-           ;; Array value - skip for now
-           nil)
-          (t
-           ;; Number, boolean, or null
-           (let ((end (or (position #\, json :start value-start)
-                         (position #\} json :start value-start)
-                         (length json))))
-             (string-trim '(#\Space #\Tab #\Newline #\Return)
-                         (subseq json value-start end)))))))))
+  "Escape-aware JSON field extractor returning a string for string/number/bool values, or nil."
+  (when (and (stringp json) (stringp field))
+    (let* ((parsed (json-parse json))
+           (val (json-get parsed field)))
+      (cond
+        ((stringp val) val)
+        ((numberp val) (format nil "~a" val))
+        ((eq val :true) "true")
+        ((eq val :false) "false")
+        (t nil)))))
 
 (defun safe-browser-url-p (url)
   "True only for http(s)://HOST... with a non-empty host not starting with '-'
@@ -1392,9 +1373,13 @@
 
 (defun image-transfer (id to-key)
   (let* ((api-key (get-api-key))
-         (json (format nil "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
-    (curl-post api-key (format nil "/images/~a/transfer" (validate-resource-id id)) json)
-    (format t "~aImage ~a transferred to ~a~a~%" *green* id to-key *reset*)))
+         (json (format nil "{\"to_api_key\":\"~a\"}" (escape-json to-key)))
+         (result (curl-post-with-sudo api-key (format nil "/images/~a/transfer" (validate-resource-id id)) json)))
+    (if (first result)
+        (format t "~aImage ~a transferred to ~a~a~%" *green* id to-key *reset*)
+        (progn
+          (format *error-output* "~aError transferring image~a~%" *red* *reset*)
+          (uiop:quit 1)))))
 
 ;; Snapshot functions
 (defun snapshot-list ()
@@ -1596,8 +1581,9 @@
                                   ((>= pos len) (return (coerce (nreverse acc) 'vector)))
                                   (t (push (pvalue) acc))))))
                    ((char= c #\") (pstring))
-                   (t (let* ((end (or (position-if (lambda (ch) (find ch ",}] 
-")) str :start pos) len))
+                   (t (let* ((end (or (position-if (lambda (ch) (member ch '(#\, #\} #\] #\Space #\Tab #\Newline #\Return)))
+                                                   str :start pos)
+                                      len))
                              (tok (subseq str pos end)))
                         (setf pos end)
                         (cond ((string= tok "true") :true) ((string= tok "false") :false)

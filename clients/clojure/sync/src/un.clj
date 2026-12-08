@@ -234,11 +234,54 @@
                           files)]
       (str ",\"input_files\":[" (str/join "," file-jsons) "]"))))
 
+(defn- parse-json-string-at [^String s start]
+  (let [n (count s)
+        sb (StringBuilder.)]
+    (loop [i (inc start)]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            (= c \") (str sb)
+            (= c \\) (when (< (inc i) n)
+                       (let [e (.charAt s (inc i))]
+                         (case e
+                           \n (do (.append sb \newline) (recur (+ i 2)))
+                           \t (do (.append sb \tab) (recur (+ i 2)))
+                           \r (do (.append sb \return) (recur (+ i 2)))
+                           \b (do (.append sb \backspace) (recur (+ i 2)))
+                           \f (do (.append sb \formfeed) (recur (+ i 2)))
+                           \/ (do (.append sb \/) (recur (+ i 2)))
+                           \u (let [end (min n (+ i 6))
+                                    h (subs s (+ i 2) end)]
+                                (.append sb (char (try (Integer/parseInt h 16) (catch Exception _ 63))))
+                                (recur end))
+                           (do (.append sb e) (recur (+ i 2))))))
+            :else (do (.append sb c) (recur (inc i)))))))))
+
+(declare json-parse)
+
 (defn extract-field [field json-str]
-  (let [pattern-str (re-pattern (str "\"" field "\"\\s*:\\s*\"([^\"]*)\""))
-        pattern-num (re-pattern (str "\"" field "\"\\s*:\\s*(\\d+)"))]
-    (or (second (re-find pattern-str json-str))
-        (second (re-find pattern-num json-str)))))
+  (when (and field json-str)
+    (let [s (str json-str)
+          parsed (when (str/starts-with? (str/trim s) "{")
+                   (try (json-parse s) (catch Exception _ nil)))]
+      (if (map? parsed)
+        (let [v (get parsed field)]
+          (cond
+            (string? v) v
+            (number? v) (str v)
+            (boolean? v) (str v)
+            :else nil))
+        (let [key-pat (re-pattern (str "\"" (java.util.regex.Pattern/quote (str field)) "\"\\s*:\\s*"))
+              m (re-matcher key-pat s)]
+          (when (.find m)
+            (let [pos (.end m)]
+              (when (< pos (count s))
+                (if (= (.charAt s pos) \")
+                  (parse-json-string-at s pos)
+                  (let [rest-str (subs s pos)]
+                    (or (second (re-find #"^(-?\d+)" rest-str))
+                        (second (re-find #"^(true|false)\b" rest-str)))))))))))))
 
 (def ^:dynamic *account-index* nil)
 
@@ -785,7 +828,7 @@
     "export" (if target
                (let [response (service-env-export target)
                      content (or (extract-field "env" response) (extract-field "content" response))]
-                 (when content (print (unescape-json content))))
+                 (when content (print content)))
                (do
                  (binding [*out* *err*]
                    (println (str red "Error: service env export requires service ID" reset)))
@@ -1023,9 +1066,11 @@
               [(non-empty-str (get result "stdout"))
                (non-empty-str (get result "stderr"))
                (job-exit-code result 0)]
-              [(some-> (extract-field "stdout" response) unescape-json)
-               (some-> (extract-field "stderr" response) unescape-json)
-               (or (some-> (extract-field "exit_code" response) Integer/parseInt) 0)])]
+              [(extract-field "stdout" response)
+               (extract-field "stderr" response)
+               (job-exit-code {"exit_code" (extract-field "exit_code" response)
+                               "status" (extract-field "status" response)}
+                              0)])]
         (when stdout-val
           (print (str blue stdout-val reset))
           (flush))
@@ -1677,9 +1722,14 @@
 
 (defn image-transfer [id to-key]
   (let [api-key (get-api-key)
-        json (str "{\"to_api_key\":\"" (escape-json to-key) "\"}")]
-    (curl-post api-key (str "/images/" (validate-resource-id! id) "/transfer") json)
-    (println (str green "Image " id " transferred to " to-key reset))))
+        json (str "{\"to_api_key\":\"" (escape-json to-key) "\"}")
+        result (curl-post-with-sudo api-key (str "/images/" (validate-resource-id! id) "/transfer") json)]
+    (if (:success result)
+      (println (str green "Image " id " transferred to " to-key reset))
+      (do
+        (binding [*out* *err*]
+          (println (str red "Error transferring image" reset)))
+        (System/exit 1)))))
 
 ;; Snapshot functions
 (defn snapshot-list []
@@ -1787,7 +1837,7 @@
         response (curl-post api-key (str "/sessions/" (validate-resource-id! id) "/execute") json)
         stdout-val (extract-field "stdout" response)]
     (when stdout-val
-      (print (str blue (unescape-json stdout-val) reset))
+      (print (str blue stdout-val reset))
       (flush))))
 
 ;; Service additional functions
@@ -1874,7 +1924,7 @@
                                    :else (recur (conj v (pval))))))
                   (= c \") (pstr)
                   :else (let [start @pos]
-                          (while (and (< @pos n) (not (#{\, \} \] \space \newline} (.charAt s @pos)))) (vswap! pos inc))
+                          (while (and (< @pos n) (not (#{\, \} \] \space \newline \return \tab} (.charAt s @pos)))) (vswap! pos inc))
                           (let [tok (subs s start @pos)]
                             (case tok "true" true "false" false "null" nil
                                   (or (try (Long/parseLong tok) (catch Exception _ nil)) tok)))))))]

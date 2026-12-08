@@ -275,8 +275,8 @@ let percent_encode s =
   ) s;
   Buffer.contents buf
 
-(** Unescape a JSON string body in one pass: \\ \" \/ \n \r \t \b \f and
-    \uXXXX (surrogate pairs combined) to UTF-8; a malformed \u stays literal. *)
+(** Unescape a JSON string body in one pass: backslash, quote, slash, n, r, t, b, f and
+    uXXXX (surrogate pairs combined) to UTF-8; a malformed uXXXX stays literal. *)
 let unescape_json s =
   let n = String.length s in
   let buf = Buffer.create n in
@@ -317,7 +317,7 @@ let unescape_json s =
             | _ -> add_cp hi; go (i + 6))
          | Some cp -> add_cp cp; go (i + 6)
          | None -> Buffer.add_string buf "\\u"; go (i + 2))
-      | c -> Buffer.add_char buf c; go (i + 2)   (* \\ \" \/ and others *)
+      | c -> Buffer.add_char buf c; go (i + 2)   (* backslash, quote, slash, and others *)
   in
   go 0;
   Buffer.contents buf

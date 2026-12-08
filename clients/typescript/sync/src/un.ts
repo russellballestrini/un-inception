@@ -281,6 +281,8 @@ interface Args {
   list: boolean;
   attach: string | null;
   kill: string | null;
+  boost: string | null;
+  unboost: string | null;
   audit: boolean;
   tmux: boolean;
   screen: boolean;
@@ -1146,6 +1148,26 @@ async function cmdSession(args: Args): Promise<void> {
     return;
   }
 
+  if (args.boost) {
+    const payload: any = {};
+    if (args.vcpu !== null) {
+      if (args.vcpu < 1 || args.vcpu > 8) {
+        console.error(`${RED}Error: vCPU must be between 1 and 8${RESET}`);
+        process.exit(1);
+      }
+      payload.vcpu = args.vcpu;
+    }
+    await apiRequest(`/sessions/${validatePathSegment(args.boost)}/boost`, "POST", payload, keys);
+    console.log(`${GREEN}Session boosted: ${args.boost}${RESET}`);
+    return;
+  }
+
+  if (args.unboost) {
+    await apiRequest(`/sessions/${validatePathSegment(args.unboost)}/unboost`, "POST", {}, keys);
+    console.log(`${GREEN}Session unboosted: ${args.unboost}${RESET}`);
+    return;
+  }
+
   if (args.attach) {
     console.log(`${YELLOW}Attaching to session ${args.attach}...${RESET}`);
     console.log(`${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}`);
@@ -1695,7 +1717,7 @@ async function cmdImage(args: Args): Promise<void> {
       process.exit(1);
     }
     const payload = { to_api_key: args.imageAccessKey };
-    await apiRequest(`/images/${validatePathSegment(args.imageTransfer)}/transfer`, "POST", payload, keys);
+    await apiRequestWithSudo(`/images/${validatePathSegment(args.imageTransfer)}/transfer`, "POST", payload, keys);
     console.log(`${GREEN}Image ${args.imageTransfer} transferred${RESET}`);
     return;
   }
@@ -2502,6 +2524,8 @@ function parseArgs(argv: string[]): Args {
     list: false,
     attach: null,
     kill: null,
+    boost: null,
+    unboost: null,
     audit: false,
     tmux: false,
     screen: false,
@@ -2600,7 +2624,7 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '-n') {
       args.network = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '-v') {
+    } else if (arg === '-v' || arg === '--vcpu') {
       args.vcpu = requireIntArg(argv, i++, arg);
       i++;
     } else if (arg === '-k') {
@@ -2623,6 +2647,12 @@ function parseArgs(argv: string[]): Args {
       i++;
     } else if (arg === '--kill') {
       args.kill = requireArg(argv, i++, arg);
+      i++;
+    } else if (arg === '--boost') {
+      args.boost = requireArg(argv, i++, arg);
+      i++;
+    } else if (arg === '--unboost') {
+      args.unboost = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--audit') {
       args.audit = true;
