@@ -749,8 +749,9 @@ function cmd_execute(args)
         end
     end
 
-    # Add options
-    if args["artifacts"]
+    # Add options (-o DIR implies -a)
+    want_artifacts = args["artifacts"] === true || get(args, "output-dir", nothing) !== nothing
+    if want_artifacts
         payload["return_artifact"] = true
     end
     if args["network"] !== nothing
@@ -759,17 +760,19 @@ function cmd_execute(args)
 
     # Execute
     result = api_request("/execute", public_key, secret_key, method="POST", data=payload)
+    # HTTP 202 Accepted: our code runs as a job; poll its job_id until done
+    result = await_service_exec_job(result, public_key, secret_key)
 
     # Print output
     if haskey(result, "stdout") && !isempty(result["stdout"])
         print(BLUE, result["stdout"], RESET)
     end
     if haskey(result, "stderr") && !isempty(result["stderr"])
-        print(RED, result["stderr"], RESET)
+        print(stderr, RED, result["stderr"], RESET)
     end
 
     # Save artifacts
-    if args["artifacts"] && haskey(result, "artifacts")
+    if want_artifacts && haskey(result, "artifacts")
         out_dir = something(args["output-dir"], ".")
         mkpath(out_dir)
         for artifact in result["artifacts"]

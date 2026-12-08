@@ -126,7 +126,7 @@ lang := un_async.DetectLanguage(filename string) string
 snapChan := un_async.SessionSnapshot(creds, sessionID, name string, hot bool) <-chan SnapshotResult
 
 // Create service snapshot
-snapChan := un_async.ServiceSnapshot(creds, serviceID, name string) <-chan SnapshotResult
+snapChan := un_async.ServiceSnapshot(creds, serviceID, name string, hot bool) <-chan SnapshotResult
 
 // List snapshots
 listChan := un_async.ListSnapshots(creds) <-chan SnapshotListResult

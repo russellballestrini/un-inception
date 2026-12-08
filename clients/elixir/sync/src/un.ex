@@ -1422,7 +1422,9 @@ defmodule Un do
   """
   @spec validate_keys(keyword()) :: key_info()
   def validate_keys(opts \\ []) do
-    response = api_post("/keys/validate", "{}", opts)
+    # Invalid keys answer non-2xx with a JSON status body we report, not raise on.
+    response = signed_curl(get_api_keys_from_opts(opts), "POST", "/keys/validate", "{}", check_status: false)
+    check_clock_drift(response)
     %{
       valid: extract_json_value(response, "status") == "valid",
       tier: extract_json_value(response, "tier"),
@@ -1463,6 +1465,7 @@ defmodule Un do
   defp api_put_text(endpoint, body, opts) do
     output =
       signed_curl(get_api_keys_from_opts(opts), "PUT", endpoint, body,
+        check_status: false,
         content_type: "text/plain",
         curl_args: ["-w", "\n%{http_code}"]
       )
@@ -1692,7 +1695,8 @@ defmodule Un do
     IO.puts("  --account N    Use accounts.csv row N (bypasses env vars)")
     IO.puts("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
     IO.puts("")
-    IO.puts("Service options: --name, --ports, --bootstrap, -e KEY=VALUE, --env-file FILE")
+    IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
+    IO.puts("Service options: --name, --ports, --domains, --bootstrap, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -1705,40 +1709,251 @@ defmodule Un do
   end
 
   # Execute command
-  # Inline code: un.ex -s LANG 'CODE'
-  defp execute_command(["-s", language, code | _]) do
-    api_key = get_api_key()
-    json = build_execute_json(language, code, %{})
-    response = curl_post(api_key, "/execute", json)
-    IO.puts(response)
-  end
-
+  # Inline code: un.ex [options] -s LANG 'CODE'
+  # File:        un.ex [options] FILE
+  # -a/--artifacts requests artifacts; -o/--output DIR implies -a.
   defp execute_command(args) do
-    api_key = get_api_key()
     {file, opts} = parse_exec_args(args)
 
-    if is_nil(file) do
-      IO.puts(:stderr, "Error: No source file specified")
-      System.halt(1)
+    {language, code} =
+      case opts[:inline] do
+        {lang, inline_code} ->
+          {lang, inline_code}
+
+        nil ->
+          if is_nil(file) do
+            IO.puts(:stderr, "Error: No source file specified")
+            System.halt(1)
+          end
+
+          ext = Path.extname(file)
+          lang = compound_language(file, false) || Map.get(@ext_map, ext)
+
+          if is_nil(lang) do
+            IO.puts(:stderr, "Error: Unknown extension: #{ext}")
+            System.halt(1)
+          end
+
+          case File.read(file) do
+            {:ok, c} ->
+              {lang, c}
+
+            {:error, reason} ->
+              IO.puts(:stderr, "Error reading file: #{reason}")
+              System.halt(1)
+          end
+      end
+
+    api_key = get_api_key()
+    json = build_execute_json(language, code, opts)
+    response = curl_post(api_key, "/execute", json)
+    result = cli_await_execute(api_key, cli_decode_json(response))
+
+    stdout = if is_binary(result["stdout"]), do: result["stdout"], else: ""
+    stderr = if is_binary(result["stderr"]), do: result["stderr"], else: ""
+    if stdout != "", do: IO.write(stdout)
+    if stderr != "", do: IO.write(:stderr, stderr)
+
+    artifact_failures =
+      if opts[:artifacts], do: save_artifacts(result["artifacts"], opts[:out_dir]), else: 0
+
+    status = result["status"]
+
+    exit_code =
+      case result["exit_code"] do
+        n when is_integer(n) -> n
+        _ -> if status in [nil, "completed"], do: 0, else: 1
+      end
+
+    # failed / timeout / cancelled is never a success, whatever exit_code says
+    exit_code = if exit_code == 0 and status in ["failed", "timeout", "cancelled"], do: 1, else: exit_code
+
+    cond do
+      exit_code != 0 -> System.halt(exit_code)
+      artifact_failures > 0 -> System.halt(1)
+      true -> :ok
     end
+  end
 
-    ext = Path.extname(file)
-    language = compound_language(file, false) || Map.get(@ext_map, ext)
+  # Decode a JSON object response; anything else is a hard error.
+  defp cli_decode_json(response) do
+    case (try do mini_json(response) rescue _ -> nil end) do
+      %{} = m ->
+        m
 
-    if is_nil(language) do
-      IO.puts(:stderr, "Error: Unknown extension: #{ext}")
-      System.halt(1)
-    end
-
-    case File.read(file) do
-      {:ok, code} ->
-        json = build_execute_json(language, code, opts)
-        response = curl_post(api_key, "/execute", json)
-        IO.puts(response)
-
-      {:error, reason} ->
-        IO.puts(:stderr, "Error reading file: #{reason}")
+      _ ->
+        IO.puts(:stderr, "#{@red}Error: unexpected response from API: #{String.slice(response, 0, 500)}#{@reset}")
         System.halt(1)
+    end
+  end
+
+  @terminal_job_statuses ["completed", "failed", "timeout", "cancelled"]
+
+  # POST /execute may answer HTTP 202 with a job_id while the run continues:
+  # poll GET /jobs/ID until our job reaches a terminal status.
+  defp cli_await_execute(api_key, result) do
+    job_id = result["job_id"]
+    status = result["status"]
+
+    pending =
+      is_binary(job_id) and job_id != "" and
+        (status in ["pending", "running", "queued"] or
+           (not Map.has_key?(result, "exit_code") and status not in @terminal_job_statuses))
+
+    if pending do
+      job_id =
+        try do
+          validate_resource_id!(job_id)
+        rescue
+          e in ArgumentError ->
+            IO.puts(:stderr, "#{@red}Error: #{Exception.message(e)}#{@reset}")
+            System.halt(1)
+        end
+
+      cli_poll_job(api_key, job_id, 0)
+    else
+      result
+    end
+  end
+
+  @cli_poll_delays [300, 450, 700, 900, 650, 1600, 2000]
+  @cli_max_polls 600
+
+  defp cli_poll_job(_api_key, job_id, n) when n >= @cli_max_polls do
+    IO.puts(:stderr, "#{@red}Error: job #{job_id} did not finish while polling#{@reset}")
+    System.halt(1)
+  end
+
+  defp cli_poll_job(api_key, job_id, n) do
+    Process.sleep(Enum.at(@cli_poll_delays, min(n, length(@cli_poll_delays) - 1)))
+    job = cli_decode_json(curl_get(api_key, "/jobs/#{job_id}"))
+
+    if job["status"] in @terminal_job_statuses do
+      job
+    else
+      cli_poll_job(api_key, job_id, n + 1)
+    end
+  end
+
+  # Strict basename for a server-supplied artifact filename: non-empty, at most
+  # 255 bytes, valid UTF-8, not "." / "..", no leading "-", no "/" or "\\",
+  # and no control bytes (< 0x20) or DEL.
+  defp safe_artifact_filename?(name) when is_binary(name) and name != "" do
+    byte_size(name) <= 255 and String.valid?(name) and name not in [".", ".."] and
+      not String.starts_with?(name, "-") and
+      not Enum.any?(:binary.bin_to_list(name), fn b -> b in [?/, ?\\, 0x7F] or b < 0x20 end)
+  end
+
+  defp safe_artifact_filename?(_), do: false
+
+  defp decode_artifact_b64(encoded) do
+    case Base.decode64(encoded, ignore: :whitespace) do
+      {:ok, data} -> {:ok, data}
+      :error -> Base.decode64(encoded, ignore: :whitespace, padding: false)
+    end
+  end
+
+  # Write execute-response artifacts into out_dir (default "."; created 0700 if
+  # missing). Unsafe names are skipped, a symlink at our target is refused, and
+  # each file goes to an exclusive 0700 temp file renamed into place.
+  # Returns our count of artifacts not saved.
+  defp save_artifacts(artifacts, out_dir) when is_list(artifacts) and artifacts != [] do
+    dir = out_dir || "."
+
+    dir_ok =
+      case File.lstat(dir) do
+        {:ok, %File.Stat{type: :directory}} ->
+          :ok
+
+        {:ok, _} ->
+          IO.puts(:stderr, "#{@red}Error: artifact output path is not a directory: #{dir}#{@reset}")
+          :error
+
+        {:error, :enoent} ->
+          case File.mkdir_p(dir) do
+            :ok ->
+              File.chmod(dir, 0o700)
+              :ok
+
+            {:error, reason} ->
+              IO.puts(:stderr, "#{@red}Error: cannot create artifact directory #{dir}: #{inspect(reason)}#{@reset}")
+              :error
+          end
+
+        {:error, reason} ->
+          IO.puts(:stderr, "#{@red}Error: cannot access artifact directory #{dir}: #{inspect(reason)}#{@reset}")
+          :error
+      end
+
+    if dir_ok == :ok do
+      Enum.count(artifacts, fn artifact -> save_artifact(artifact, dir) != :ok end)
+    else
+      length(artifacts)
+    end
+  end
+
+  defp save_artifacts(_artifacts, _out_dir), do: 0
+
+  defp save_artifact(artifact, dir) do
+    filename = if is_map(artifact), do: artifact["filename"], else: nil
+
+    encoded =
+      cond do
+        not is_map(artifact) -> nil
+        is_binary(artifact["content_base64"]) -> artifact["content_base64"]
+        is_binary(artifact["content"]) -> artifact["content"]
+        true -> nil
+      end
+
+    cond do
+      not safe_artifact_filename?(filename) ->
+        IO.puts(:stderr, "Warning: skipping artifact with unsafe filename #{inspect(filename)}")
+        :error
+
+      is_nil(encoded) ->
+        IO.puts(:stderr, "Warning: skipping artifact #{inspect(filename)} with no content")
+        :error
+
+      true ->
+        case decode_artifact_b64(encoded) do
+          {:ok, data} ->
+            write_artifact(Path.join(dir, filename), dir, data)
+
+          :error ->
+            IO.puts(:stderr, "Warning: skipping artifact #{inspect(filename)}: invalid base64")
+            :error
+        end
+    end
+  end
+
+  defp write_artifact(target, dir, data) do
+    case File.lstat(target) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        IO.puts(:stderr, "#{@red}Error: could not write artifact #{target}: refusing to write through symlink#{@reset}")
+        :error
+
+      _ ->
+        rand = :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+        tmp = Path.join(dir, ".un-artifact.#{rand}.tmp")
+
+        result =
+          with :ok <- File.write(tmp, "", [:write, :exclusive]),
+               :ok <- File.chmod(tmp, 0o700),
+               :ok <- File.write(tmp, data),
+               :ok <- File.rename(tmp, target) do
+            :ok
+          end
+
+        case result do
+          :ok ->
+            IO.puts(:stderr, "Saved: #{target}")
+            :ok
+
+          {:error, reason} ->
+            File.rm(tmp)
+            IO.puts(:stderr, "#{@red}Error: could not write artifact #{target}: #{inspect(reason)}#{@reset}")
+            :error
+        end
     end
   end
 
@@ -2025,6 +2240,7 @@ defmodule Un do
 
     api_key = get_api_key()
     ports = get_opt(args, "--ports", nil, nil)
+    domains = get_opt(args, "--domains", nil, nil)
     bootstrap = get_opt(args, "--bootstrap", nil, nil)
     bootstrap_file = get_opt(args, "--bootstrap-file", nil, nil)
     network = get_opt(args, "-n", nil, nil)
@@ -2035,6 +2251,7 @@ defmodule Un do
     env_file = get_opt(args, "--env-file", nil, nil)
 
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
+    domains_json = if domains, do: ",\"custom_domains\":[#{domains_json_list(domains)}]", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     bootstrap_content_json = if bootstrap_file do
       case File.read(bootstrap_file) do
@@ -2053,7 +2270,7 @@ defmodule Un do
 
     os_json = os_json(Process.get(:target_os))
 
-    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{input_files_json}#{os_json}}"
+    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{input_files_json}#{os_json}}"
     response = curl_post(api_key, "/services", json)
     IO.puts("#{@green}Service created#{@reset}")
     IO.puts(response)
@@ -3058,8 +3275,16 @@ defmodule Un do
     ",\"input_files\":[#{file_jsons}]"
   end
 
-  defp build_execute_json(language, code, _opts) do
-    "{\"language\":\"#{escape_json(language)}\",\"code\":\"#{escape_json(code)}\"#{os_json(Process.get(:target_os))}}"
+  # CLI /execute body: -e/-f/-n/-v plus "return_artifact":true for -a / -o DIR.
+  defp build_execute_json(language, code, opts) do
+    build_execute_json_full(language, code,
+      network: opts[:network],
+      vcpu: opts[:vcpu],
+      env: opts[:env] || [],
+      input_files: opts[:input_files] || [],
+      return_artifacts: opts[:artifacts] == true,
+      os: Process.get(:target_os)
+    )
   end
 
   defp curl_post(_api_key, endpoint, json) do
@@ -3104,9 +3329,28 @@ defmodule Un do
           if(body_file, do: ["--data-binary", "@#{body_file}"], else: []) ++
           ["#{api_base()}#{endpoint}"]
 
-      {output, _exit} = System.cmd("curl", args, stderr_to_stdout: true)
+      {output, curl_exit} = System.cmd("curl", args, stderr_to_stdout: true)
       {status, resp_headers} = last_response_head(read_no_symlink(dump_file))
       raise_if_limited(status, output, resp_headers)
+
+      # Any non-2xx (or a curl transport failure) is an error, never a silent
+      # success. Callers that inspect our status themselves (sudo 428 flows,
+      # PUT text, /keys/validate) pass check_status: false.
+      if Keyword.get(opts, :check_status, true) do
+        cond do
+          curl_exit != 0 ->
+            raise APIError, status: 0, message: "request to #{api_base()}#{endpoint} failed (curl exit #{curl_exit})",
+              url: nil, retry_after: nil, body: output
+
+          status < 200 or status >= 300 ->
+            check_clock_drift(output)
+            raise_http_error(status, output)
+
+          true ->
+            :ok
+        end
+      end
+
       output
     after
       File.rm(hdr_file)
@@ -3196,6 +3440,16 @@ defmodule Un do
     raise APIError, status: status, message: msg, url: url, retry_after: retry, body: body
   end
 
+  # Non-2xx (other than 402 / credit-403 / 429, raised above): Un.APIError
+  # carrying our API's message (or our raw body) and status.
+  defp raise_http_error(status, body) do
+    data = parse_json_map(body)
+    present? = fn v -> is_binary(v) and String.trim(v) != "" end
+    detail = Enum.find([data["message"], data["error"]], present?) || String.trim(body)
+    msg = if detail == "", do: "HTTP #{status}", else: "HTTP #{status}: #{detail}"
+    raise APIError, status: status, message: msg, url: nil, retry_after: nil, body: body
+  end
+
   # A fresh file only this user can read: unguessable name, created exclusively
   # (never follows a planted symlink), mode 0600 before any content lands.
   defp private_temp_file(kind, data) do
@@ -3228,6 +3482,7 @@ defmodule Un do
   defp curl_put_text(endpoint, body) do
     output =
       signed_curl(get_api_keys(), "PUT", endpoint, body,
+        check_status: false,
         content_type: "text/plain",
         curl_args: ["-w", "\n%{http_code}"]
       )
@@ -3289,11 +3544,51 @@ defmodule Un do
     true
   end
 
+  # Execute flags: -s LANG CODE, -a/--artifacts, -o/--output DIR (implies -a),
+  # -e KEY=VALUE, -f FILE, -n MODE, -v N. Other "-x" flags are ignored.
   defp parse_exec_args(args) do
-    parse_exec_args(args, nil, %{})
+    {file, opts} = parse_exec_args(args, nil, %{env: [], input_files: []})
+    opts = if opts[:out_dir], do: Map.put(opts, :artifacts, true), else: opts
+    {file, %{opts | env: Enum.reverse(opts.env), input_files: Enum.reverse(opts.input_files)}}
   end
 
   defp parse_exec_args([], file, opts), do: {file, opts}
+
+  defp parse_exec_args(["-s", lang, code | rest], file, opts),
+    do: parse_exec_args(rest, file, Map.put(opts, :inline, {lang, code}))
+
+  defp parse_exec_args([flag | rest], file, opts) when flag in ["-a", "--artifacts"],
+    do: parse_exec_args(rest, file, Map.put(opts, :artifacts, true))
+
+  defp parse_exec_args([flag, dir | rest], file, opts) when flag in ["-o", "--output"],
+    do: parse_exec_args(rest, file, Map.put(opts, :out_dir, dir))
+
+  defp parse_exec_args(["--output=" <> dir | rest], file, opts),
+    do: parse_exec_args(rest, file, Map.put(opts, :out_dir, dir))
+
+  defp parse_exec_args(["-e", kv | rest], file, opts) do
+    case String.split(kv, "=", parts: 2) do
+      [k, v] when k != "" -> parse_exec_args(rest, file, %{opts | env: [{k, v} | opts.env]})
+      _ ->
+        IO.puts(:stderr, "Error: -e expects KEY=VALUE, got #{inspect(kv)}")
+        System.halt(1)
+    end
+  end
+
+  defp parse_exec_args(["-f", path | rest], file, opts),
+    do: parse_exec_args(rest, file, %{opts | input_files: [path | opts.input_files]})
+
+  defp parse_exec_args(["-n", mode | rest], file, opts),
+    do: parse_exec_args(rest, file, Map.put(opts, :network, mode))
+
+  defp parse_exec_args(["-v", n | rest], file, opts),
+    do: parse_exec_args(rest, file, Map.put(opts, :vcpu, cli_vcpu(n)))
+
+  defp parse_exec_args([flag | _rest], _file, _opts)
+       when flag in ["-s", "-o", "--output", "-e", "-f", "-n", "-v"] do
+    IO.puts(:stderr, "Error: #{flag} requires a value")
+    System.halt(1)
+  end
 
   defp parse_exec_args([arg | rest], file, opts) do
     cond do
@@ -3374,6 +3669,7 @@ defmodule Un do
       retry_body = if body in [nil, ""], do: nil, else: body
       output =
         signed_curl(keys || get_api_keys(), method, endpoint, retry_body,
+          check_status: false,
           headers: sudo_lines,
           curl_args: ["-w", "\n%{http_code}"]
         )
@@ -3390,12 +3686,12 @@ defmodule Un do
 
   # Curl with 428 handling for destructive operations
   defp curl_delete_with_sudo(_api_key, endpoint) do
-    signed_curl(get_api_keys(), "DELETE", endpoint, nil, curl_args: ["-w", "\n%{http_code}"])
+    signed_curl(get_api_keys(), "DELETE", endpoint, nil, check_status: false, curl_args: ["-w", "\n%{http_code}"])
     |> sudo_response("DELETE", endpoint, nil)
   end
 
   defp curl_post_with_sudo(_api_key, endpoint, json) do
-    signed_curl(get_api_keys(), "POST", endpoint, json, curl_args: ["-w", "\n%{http_code}"])
+    signed_curl(get_api_keys(), "POST", endpoint, json, check_status: false, curl_args: ["-w", "\n%{http_code}"])
     |> sudo_response("POST", endpoint, json)
   end
 
@@ -3403,13 +3699,13 @@ defmodule Un do
   # with the caller's own keys.
   defp api_delete_with_sudo(endpoint, opts) do
     keys = get_api_keys_from_opts(opts)
-    signed_curl(keys, "DELETE", endpoint, nil, curl_args: ["-w", "\n%{http_code}"])
+    signed_curl(keys, "DELETE", endpoint, nil, check_status: false, curl_args: ["-w", "\n%{http_code}"])
     |> sudo_response("DELETE", endpoint, nil, keys)
   end
 
   defp api_post_with_sudo(endpoint, json, opts) do
     keys = get_api_keys_from_opts(opts)
-    signed_curl(keys, "POST", endpoint, json, curl_args: ["-w", "\n%{http_code}"])
+    signed_curl(keys, "POST", endpoint, json, check_status: false, curl_args: ["-w", "\n%{http_code}"])
     |> sudo_response("POST", endpoint, json, keys)
   end
 

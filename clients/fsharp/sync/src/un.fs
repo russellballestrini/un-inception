@@ -1065,7 +1065,9 @@ let cmdExecute (args: Args) =
             |> Seq.toList
         payload <- payload @ [("input_files", box inputFiles)]
 
-    if args.Artifacts then
+    // -o DIR implies -a: an output directory only makes sense with artifacts
+    let wantArtifacts = args.Artifacts || args.OutputDir.IsSome
+    if wantArtifacts then
         payload <- payload @ [("return_artifact", box true)]
     if args.Network.IsSome then
         payload <- payload @ [("network_mode", box args.Network.Value)]
@@ -1074,7 +1076,33 @@ let cmdExecute (args: Args) =
     if args.Vcpu > 0 then
         payload <- payload @ [("vcpu", box args.Vcpu)]
 
-    let rawResponse = apiRequestRaw "/execute" "POST" (Some payload) publicKey secretKey
+    let initialRaw = apiRequestRaw "/execute" "POST" (Some payload) publicKey secretKey
+    let initial = parseJson initialRaw
+    // POST /execute may answer 202 {"job_id", "status": "pending"}; poll
+    // GET /jobs/:job_id (raw, so artifacts survive) until a terminal status.
+    let rawResponse =
+        if initial.ContainsKey "stdout" then initialRaw
+        else
+            match firstOf initial ["job_id"] with
+            | None -> initialRaw
+            | Some jobId ->
+                let jobPath = sprintf "/jobs/%s" (validatePathId jobId)
+                let pollDelays = [| 300; 450; 700; 900; 650; 1600; 2000 |]
+                let terminal = set [ "completed"; "failed"; "timeout"; "cancelled" ]
+                let maxPolls = 900
+                let mutable pollCount = 0
+                let mutable finished : string option = None
+                while finished.IsNone do
+                    if pollCount >= maxPolls then
+                        eprintfn "%sError: job %s did not finish after %d polls%s" red jobId maxPolls reset
+                        exit 1
+                    System.Threading.Thread.Sleep(pollDelays.[min pollCount (pollDelays.Length - 1)])
+                    pollCount <- pollCount + 1
+                    let jobRaw = apiRequestRaw jobPath "GET" None publicKey secretKey
+                    match firstOf (parseJson jobRaw) ["status"] with
+                    | Some status when terminal.Contains status -> finished <- Some jobRaw
+                    | _ -> ()
+                finished.Value
     let result = parseJson rawResponse
 
     match result.TryFind "stdout" with
@@ -1087,7 +1115,7 @@ let cmdExecute (args: Args) =
         eprintf "%s%s%s" red (stderr.ToString()) reset
     | _ -> ()
 
-    match (if args.Artifacts then jsonTopRaw rawResponse "artifacts" else None) with
+    match (if wantArtifacts then jsonTopRaw rawResponse "artifacts" else None) with
     | Some artifactsRaw ->
         let outDir = match args.OutputDir with | Some d -> d | None -> "."
         Directory.CreateDirectory(outDir) |> ignore
@@ -1113,6 +1141,11 @@ let cmdExecute (args: Args) =
     | None -> ()
 
     let exitCode = match result.TryFind "exit_code" with | Some ec -> int (ec.ToString()) | None -> 0
+    // failed / timeout / cancelled is never a success, whatever exit_code says
+    let exitCode =
+        match firstOf result ["status"] with
+        | Some st when exitCode = 0 && (st = "failed" || st = "timeout" || st = "cancelled") -> 1
+        | _ -> exitCode
     exit exitCode
 
 let cmdSession (args: Args) =
@@ -2337,7 +2370,7 @@ let parseArgs (argv: string[]) =
         | "--env-file" -> i <- i + 1; args.EnvFile <- Some argv.[i]
         | "-f" | "--files" -> i <- i + 1; args.Files.Add(argv.[i])
         | "-a" | "--artifacts" -> args.Artifacts <- true
-        | "-o" | "--output-dir" -> i <- i + 1; args.OutputDir <- Some argv.[i]
+        | "-o" | "--output" | "--output-dir" -> i <- i + 1; args.OutputDir <- Some argv.[i]; args.Artifacts <- true
         | "-l" | "--list" ->
             match args.Command with
             | Some "session" -> args.SessionList <- true

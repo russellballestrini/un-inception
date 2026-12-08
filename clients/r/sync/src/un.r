@@ -1194,7 +1194,7 @@ resolve_service_execute <- function(result, public_key, secret_key, max_wait = 6
         if (is.list(job) && !is.null(job$status) && job$status %in% terminal) {
             # Some responses nest output under $result; flatten it for callers
             if (is.list(job$result)) {
-                for (k in c("stdout", "stderr", "exit_code", "error")) {
+                for (k in c("stdout", "stderr", "exit_code", "error", "artifacts")) {
                     if (is.null(job[[k]]) && !is.null(job$result[[k]])) job[[k]] <- job$result[[k]]
                 }
             }
@@ -2314,8 +2314,9 @@ cmd_execute <- function(args) {
         }
     }
 
-    # Add options
-    if (!is.null(args$artifacts) && args$artifacts) {
+    # Add options (-o DIR implies -a)
+    want_artifacts <- (!is.null(args$artifacts) && isTRUE(args$artifacts)) || !is.null(args$output_dir)
+    if (want_artifacts) {
         payload$return_artifact <- TRUE
     }
     if (!is.null(args$network)) {
@@ -2324,17 +2325,19 @@ cmd_execute <- function(args) {
 
     # Execute
     result <- api_request("/execute", public_key, secret_key, method = "POST", data = payload)
+    # HTTP 202 Accepted: our code runs as a job; poll its job_id until done
+    result <- resolve_service_execute(result, public_key, secret_key)
 
     # Print output
     if (!is.null(result$stdout) && result$stdout != "") {
         cat(BLUE, result$stdout, RESET, sep = "")
     }
     if (!is.null(result$stderr) && result$stderr != "") {
-        cat(RED, result$stderr, RESET, sep = "")
+        cat(RED, result$stderr, RESET, sep = "", file = stderr())
     }
 
     # Save artifacts
-    if (!is.null(args$artifacts) && args$artifacts && !is.null(result$artifacts)) {
+    if (want_artifacts && !is.null(result$artifacts)) {
         out_dir <- if (!is.null(args$output_dir)) args$output_dir else "."
         dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
         for (artifact in result$artifacts) {

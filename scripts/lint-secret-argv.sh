@@ -557,5 +557,80 @@ if [ -n "$java_env_hits" ]; then
     fail=1
 fi
 
+# Wave 35: every primary SDK source (51) must be able to request artifacts,
+# i.e. mention "return_artifact" in its /execute payload.
+w35_sdk_files=$(ls -1 clients/c/src/un.c clients/*/sync/src/un.* clients/*/sync/src/Un.* \
+    clients/*/sync/src/lib.rs clients/*/async/src/un_async.* clients/*/async/src/UnsandboxAsync.* \
+    clients/*/async/src/Un.cs clients/*/async/src/lib.rs 2>/dev/null \
+    | grep -vE '\.(csproj|fsproj|h|o|so|a|class|jar|beam|hi)$' | sort -u)
+w35_sdk_count=$(printf '%s\n' "$w35_sdk_files" | grep -c .)
+w35_missing=""
+for f in $w35_sdk_files; do
+    grep -q 'return_artifact' "$f" 2>/dev/null || w35_missing="$w35_missing$f
+"
+done
+if [ -n "$w35_missing" ]; then
+    w35_miss_count=$(printf '%s' "$w35_missing" | grep -c .)
+    echo "FAIL: $w35_miss_count of $w35_sdk_count primary SDK sources never send \"return_artifact\" (-a / -o DIR)"
+    printf '%s' "$w35_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 35: PHP input_files entries use "filename", not "name" (our API ignores
+# "name", so uploaded files silently vanish). Flag 'name' => within 4 lines of
+# a base64_encode( / $inputFiles[] entry. (Not $COMMENT_LINE_PAT: it treats a
+# leading ' as a comment, which would hide every 'name' => array key.)
+php_name_hits=$(awk '
+    function flush(   i, j) {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /["\047]name["\047][[:space:]]*=>/) continue
+            for (j = i - 4; j <= i + 4; j++) {
+                if (j < 1 || j > n) continue
+                if (L[j] ~ /base64_encode|\$inputFiles\[\]/) { print F ":" i ":" L[i]; break }
+            }
+        }
+        split("", L); n = 0
+    }
+    FNR == 1 && NR > 1 { flush() }
+    { F = FILENAME; L[++n] = $0 }
+    END { flush() }' $(find clients/php -type f -name '*.php' 2>/dev/null | sort) 2>/dev/null \
+    | grep -vE -- '^[^:]+:[0-9]+:[[:space:]]*(//|#|/?\*)' | sort -u)
+if [ -n "$php_name_hits" ]; then
+    echo "FAIL: PHP input_files entry uses 'name'; our API reads 'filename'"
+    echo "$php_name_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 35: success is any 2xx. A 200/201-only check rejects 202 (job handed
+# off) and 204 (no content) responses as errors.
+status_2xx_hits=$( {
+    grep -rnHE 'status[[:space:]]*~=[[:space:]]*200[[:space:]]+and[[:space:]]+status[[:space:]]*~=[[:space:]]*201' clients/lua/ 2>/dev/null
+    grep -nHE 'if[[:space:]]*\(http_code[[:space:]]*!=[[:space:]]*200\)' clients/awk/sync/src/un.awk 2>/dev/null
+} | grep -vE -- "$COMMENT_LINE_PAT" | sort -u)
+if [ -n "$status_2xx_hits" ]; then
+    echo "FAIL: HTTP status check accepts only 200/201; treat any 2xx (202, 204) as success"
+    echo "$status_2xx_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 35: OCaml POST /execute must keep our HTTP status (202 job hand-off,
+# 4xx/5xx errors), not discard it with let (_, response) = curl_request.
+ocaml_exec_hits=$(awk '
+    { L[NR] = $0 }
+    END {
+        for (i = 1; i <= NR; i++) {
+            if (L[i] !~ /let[[:space:]]*\(_,[[:space:]]*[a-z_]+\)[[:space:]]*=[[:space:]]*curl_request/) continue
+            for (j = i - 3; j <= i + 3; j++) {
+                if (j < 1 || j > NR) continue
+                if (L[j] ~ /"\/execute"/) { print FILENAME ":" i ":" L[i]; break }
+            }
+        }
+    }' clients/ocaml/sync/src/un.ml 2>/dev/null | sort -u)
+if [ -n "$ocaml_exec_hits" ]; then
+    echo "FAIL: OCaml /execute discards our HTTP status (let (_, ...) = curl_request); check 2xx / 202"
+    echo "$ocaml_exec_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

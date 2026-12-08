@@ -152,7 +152,9 @@ async Task CmdExecuteAsync(Args args)
         payload["input_files"] = inputFiles;
     }
 
-    if (args.Artifacts) payload["return_artifact"] = true;
+    // -o DIR implies -a: ask the API to return artifacts
+    var wantArtifacts = args.Artifacts || args.OutputDir != null;
+    if (wantArtifacts) payload["return_artifact"] = true;
     if (args.Network != null) payload["network_mode"] = args.Network;
     if (args.Os != null) payload["os"] = args.Os;
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
@@ -165,7 +167,7 @@ async Task CmdExecuteAsync(Args args)
     if (result.TryGetValue("stderr", out var stderr) && stderr is JsonElement stderrEl)
         Console.Error.Write($"{RED}{stderrEl.GetString()}{RESET}");
 
-    if (args.Artifacts && result.TryGetValue("artifacts", out var artifacts) && artifacts is JsonElement artifactsEl)
+    if (wantArtifacts && result.TryGetValue("artifacts", out var artifacts) && artifacts is JsonElement artifactsEl)
     {
         var outDir = args.OutputDir ?? ".";
         Directory.CreateDirectory(outDir);
@@ -2238,6 +2240,83 @@ public class JobInfo
     public string? ErrorMessage { get; set; }
 }
 
+public class ExecuteResult
+{
+    public string? Stdout { get; set; }
+    public string? Stderr { get; set; }
+    public int ExitCode { get; set; }
+    public string? Language { get; set; }
+    public double ExecutionTime { get; set; }
+    public bool Success { get; set; }
+    public string? ErrorMessage { get; set; }
+}
+
+public class SessionInfo
+{
+    public string? Id { get; set; }
+    public string? ContainerName { get; set; }
+    public string? Status { get; set; }
+    public string? NetworkMode { get; set; }
+    public int Vcpu { get; set; }
+    public long CreatedAt { get; set; }
+    public long LastActivity { get; set; }
+}
+
+public class ServiceInfo
+{
+    public string? Id { get; set; }
+    public string? Name { get; set; }
+    public string? Status { get; set; }
+    public string? ContainerName { get; set; }
+    public string? NetworkMode { get; set; }
+    public string? Ports { get; set; }
+    public string? Domains { get; set; }
+    public int Vcpu { get; set; }
+    public bool Locked { get; set; }
+    public bool UnfreezeOnDemand { get; set; }
+    public long CreatedAt { get; set; }
+    public long LastActivity { get; set; }
+}
+
+public class SnapshotInfo
+{
+    public string? Id { get; set; }
+    public string? Name { get; set; }
+    public string? Type { get; set; }
+    public string? SourceId { get; set; }
+    public bool Hot { get; set; }
+    public bool Locked { get; set; }
+    public long CreatedAt { get; set; }
+    public long SizeBytes { get; set; }
+}
+
+public class ImageInfo
+{
+    public string? Id { get; set; }
+    public string? Name { get; set; }
+    public string? Description { get; set; }
+    public string? Visibility { get; set; }
+    public string? SourceType { get; set; }
+    public string? SourceId { get; set; }
+    public string? OwnerApiKey { get; set; }
+    public bool Locked { get; set; }
+    public long CreatedAt { get; set; }
+    public long SizeBytes { get; set; }
+}
+
+public class KeyInfo
+{
+    public bool Valid { get; set; }
+    /// <summary>Deprecated (tiers retired, ticket #155): read Billing.</summary>
+    public string? Tier { get; set; }
+    /// <summary>"free", "credit" (prepaid credit) or "demo".</summary>
+    public string? Billing { get; set; }
+    public int RateLimitPerMinute { get; set; }
+    public int RateLimitBurst { get; set; }
+    public int ConcurrencyLimit { get; set; }
+    public string? ErrorMessage { get; set; }
+}
+
 public static class UnsandboxAsync
 {
     private static readonly HttpClient _httpClient = new(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri((Environment.GetEnvironmentVariable("UNSANDBOX_API_URL") is { Length: > 0 } u ? u : "https://api.unsandbox.com").TrimEnd('/')), Timeout = TimeSpan.FromMinutes(5) };
@@ -2323,16 +2402,983 @@ public static class UnsandboxAsync
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
+    // --- Execution, Session, Service, Snapshot, Image, Logs, Key Functions ---
+    // Async ports of our dotnet/sync Unsandbox methods (sync Name -> NameAsync;
+    // sync Execute -> ExecuteCodeAsync since ExecuteAsync submits a job).
+
+    /// <summary>Execute code and await its result (POST /execute)</summary>
+    /// <param name="os">Optional target OS: "linux" or "freebsd" (null = API default linux)</param>
+    public static async Task<ExecuteResult> ExecuteCodeAsync(string language, string code, string? publicKey = null, string? secretKey = null, string? os = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["language"] = language, ["code"] = code };
+        try
+        {
+            if (os != null) payload["os"] = NormalizeOs(os);
+            var result = await ApiCallAsync("/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return new ExecuteResult
+            {
+                Stdout = GetString(result, "stdout"),
+                Stderr = GetString(result, "stderr"),
+                ExitCode = GetInt(result, "exit_code"),
+                Language = language,
+                ExecutionTime = GetDouble(result, "execution_time"),
+                Success = true
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new ExecuteResult { Success = false, ErrorMessage = ex.Message }; }
+    }
+
+    /// <summary>Wait for async job to complete</summary>
+    public static async Task<ExecuteResult?> WaitJobAsync(string jobId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            // There is no GET /jobs/:id/wait route: poll GET /jobs/:id with
+            // backoff until our job reaches a terminal status.
+            int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+            int pollCount = 0;
+            string path = $"/jobs/{ValidatePathSegment(jobId)}";
+            Dictionary<string, object> result;
+            string? status;
+            while (true)
+            {
+                await Task.Delay(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]).ConfigureAwait(false);
+                pollCount++;
+                result = await ApiCallAsync(path, HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+                status = GetString(result, "status");
+                if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+                    break;
+            }
+            return new ExecuteResult
+            {
+                Stdout = GetString(result, "stdout"),
+                Stderr = GetString(result, "stderr"),
+                ExitCode = GetInt(result, "exit_code"),
+                ExecutionTime = GetDouble(result, "execution_time"),
+                Success = status == "completed"
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    /// <summary>Get job status</summary>
+    public static async Task<JobInfo?> GetJobAsync(string jobId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/jobs/{ValidatePathSegment(jobId)}", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return new JobInfo
+            {
+                Id = GetString(result, "id"),
+                Language = GetString(result, "language"),
+                Status = GetString(result, "status"),
+                CreatedAt = GetLong(result, "created_at"),
+                CompletedAt = GetLong(result, "completed_at")
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    /// <summary>Cancel a running job</summary>
+    public static async Task<bool> CancelJobAsync(string jobId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+        try { await ApiCallAsync($"/jobs/{ValidatePathSegment(jobId)}", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    /// <summary>Get available programming languages</summary>
+    public static async Task<List<string>> GetLanguagesAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/languages", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            if (result.TryGetValue("languages", out var obj) && obj is JsonElement el)
+                return el.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => !string.IsNullOrEmpty(x)).ToList();
+            return new List<string>();
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<string>(); }
+    }
+
+    // --- Session Functions (9) ---
+
+    public static async Task<List<SessionInfo>> SessionListAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/sessions", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            var sessions = new List<SessionInfo>();
+            if (result.TryGetValue("sessions", out var obj) && obj is JsonElement el)
+                foreach (var s in el.EnumerateArray())
+                    sessions.Add(new SessionInfo { Id = GetStr(s, "id"), Status = GetStr(s, "status"), NetworkMode = GetStr(s, "network_mode") });
+            return sessions;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<SessionInfo>(); }
+    }
+
+    public static async Task<SessionInfo?> SessionGetAsync(string sessionId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return new SessionInfo { Id = GetString(result, "id"), Status = GetString(result, "status"), NetworkMode = GetString(result, "network_mode") };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<SessionInfo?> SessionCreateAsync(string? networkMode = null, string? shell = null, string? publicKey = null, string? secretKey = null, string? os = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["shell"] = shell ?? "bash" };
+        if (networkMode != null) payload["network_mode"] = networkMode;
+        try
+        {
+            if (os != null) payload["os"] = NormalizeOs(os);
+            var result = await ApiCallAsync("/sessions", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return new SessionInfo { Id = FirstString(result, "session_id", "id"), Status = "running" };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> SessionDestroyAsync(string sessionId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/sessions/{ValidatePathSegment(sessionId)}", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SessionFreezeAsync(string sessionId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/freeze", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SessionUnfreezeAsync(string sessionId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/unfreeze", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SessionBoostAsync(string sessionId, int vcpu = 2, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
+        try { await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/boost", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SessionUnboostAsync(string sessionId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/unboost", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<ExecuteResult?> SessionExecuteAsync(string sessionId, string command, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["language"] = "bash", ["code"] = command };
+        try
+        {
+            var result = await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return new ExecuteResult
+            {
+                Stdout = GetString(result, "stdout"),
+                Stderr = GetString(result, "stderr"),
+                ExitCode = GetInt(result, "exit_code"),
+                Success = true
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    // --- Service Functions (17) ---
+
+    public static async Task<List<ServiceInfo>> ServiceListAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/services", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            var services = new List<ServiceInfo>();
+            if (result.TryGetValue("services", out var obj) && obj is JsonElement el)
+                foreach (var s in el.EnumerateArray())
+                    services.Add(new ServiceInfo { Id = GetStr(s, "id"), Name = GetStr(s, "name"), Status = GetStr(s, "status") });
+            return services;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<ServiceInfo>(); }
+    }
+
+    public static async Task<ServiceInfo?> ServiceGetAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return new ServiceInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Status = GetString(result, "status") };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> ServiceCreateAsync(string name, string? ports = null, string? domains = null, string? bootstrap = null, string? networkMode = null, List<Dictionary<string, string>>? inputFiles = null, string? publicKey = null, string? secretKey = null, string? os = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["name"] = name };
+        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (domains != null) payload["custom_domains"] = domains.Split(',').Select(d => d.Trim()).Where(d => d.Length > 0).ToList();
+        if (bootstrap != null) payload["bootstrap"] = bootstrap;
+        if (networkMode != null) payload["network_mode"] = networkMode;
+        if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
+        try
+        {
+            if (os != null) payload["os"] = NormalizeOs(os);
+            var result = await ApiCallAsync("/services", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return FirstString(result, "service_id", "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> ServiceDestroyAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/services/{ValidatePathSegment(serviceId)}", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceFreezeAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/freeze", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceUnfreezeAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/unfreeze", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceLockAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/lock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceUnlockAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/services/{ValidatePathSegment(serviceId)}/unlock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceSetUnfreezeOnDemandAsync(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["unfreeze_on_demand"] = enabled };
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    /// <summary>Show or hide our freeze page when a frozen service is visited</summary>
+    public static async Task<bool> ServiceSetShowFreezePageAsync(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["show_freeze_page"] = enabled };
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceRedeployAsync(string serviceId, string? bootstrap = null, List<Dictionary<string, string>>? inputFiles = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        Dictionary<string, object>? payload = null;
+        if (bootstrap != null || inputFiles != null)
+        {
+            payload = new Dictionary<string, object>();
+            if (bootstrap != null) payload["bootstrap"] = bootstrap;
+            if (inputFiles != null && inputFiles.Count > 0) payload["input_files"] = inputFiles;
+        }
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/redeploy", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<string?> ServiceLogsAsync(string serviceId, bool allLogs = false, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var endpoint = allLogs ? $"/services/{ValidatePathSegment(serviceId)}/logs?all=true" : $"/services/{ValidatePathSegment(serviceId)}/logs";
+            var result = await ApiCallAsync(endpoint, HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return result.ContainsKey("log") ? GetString(result, "log") : GetString(result, "logs");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<ExecuteResult?> ServiceExecuteAsync(string serviceId, string command, int timeoutMs = 30000, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["command"] = command, ["timeout"] = timeoutMs };
+        try
+        {
+            var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            result = await AwaitServiceExecJobAsync(result, pk, sk).ConfigureAwait(false);
+            return new ExecuteResult
+            {
+                Stdout = GetString(result, "stdout"),
+                Stderr = GetString(result, "stderr"),
+                ExitCode = GetInt(result, "exit_code"),
+                Success = true
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> ServiceEnvGetAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/env", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return GetString(result, "content");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> ServiceEnvSetAsync(string serviceId, string envContent, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallTextAsync($"/services/{ValidatePathSegment(serviceId)}/env", HttpMethod.Put, envContent, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ServiceEnvDeleteAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/env", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<string?> ServiceEnvExportAsync(string serviceId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/env/export", HttpMethod.Post, null, pk, sk).ConfigureAwait(false);
+            return result.ContainsKey("env") ? GetString(result, "env") : GetString(result, "content");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> ServiceResizeAsync(string serviceId, int vcpu, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["vcpu"] = vcpu };
+        // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+        try { await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    // --- Snapshot Functions (9) ---
+
+    public static async Task<List<SnapshotInfo>> SnapshotListAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/snapshots", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            var snapshots = new List<SnapshotInfo>();
+            if (result.TryGetValue("snapshots", out var obj) && obj is JsonElement el)
+                foreach (var s in el.EnumerateArray())
+                    snapshots.Add(new SnapshotInfo { Id = GetStr(s, "id"), Name = GetStr(s, "name"), Type = GetStr(s, "source_type") });
+            return snapshots;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<SnapshotInfo>(); }
+    }
+
+    public static async Task<SnapshotInfo?> SnapshotGetAsync(string snapshotId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/snapshots/{ValidatePathSegment(snapshotId)}", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return new SnapshotInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Type = GetString(result, "source_type") };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> SnapshotSessionAsync(string sessionId, string? name = null, bool hot = false, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object>();
+        if (name != null) payload["name"] = name;
+        if (hot) payload["hot"] = true;
+        try
+        {
+            var result = await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/snapshot", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return GetString(result, "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> SnapshotServiceAsync(string serviceId, string? name = null, bool hot = false, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object>();
+        if (name != null) payload["name"] = name;
+        if (hot) payload["hot"] = true;
+        try
+        {
+            var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/snapshot", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return GetString(result, "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> SnapshotRestoreAsync(string snapshotId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/snapshots/{ValidatePathSegment(snapshotId)}/restore", HttpMethod.Post, null, pk, sk).ConfigureAwait(false);
+            return GetString(result, "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> SnapshotDeleteAsync(string snapshotId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/snapshots/{ValidatePathSegment(snapshotId)}", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SnapshotLockAsync(string snapshotId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/snapshots/{ValidatePathSegment(snapshotId)}/lock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> SnapshotUnlockAsync(string snapshotId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/snapshots/{ValidatePathSegment(snapshotId)}/unlock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<string?> SnapshotCloneAsync(string snapshotId, string cloneType, string? name = null, string? ports = null, string? shell = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["type"] = cloneType };
+        if (name != null) payload["name"] = name;
+        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (shell != null) payload["shell"] = shell;
+        try
+        {
+            var result = await ApiCallAsync($"/snapshots/{ValidatePathSegment(snapshotId)}/clone", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return FirstString(result, "service_id", "session_id", "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    // --- Image Functions (13) ---
+
+    public static async Task<List<ImageInfo>> ImageListAsync(string? filter = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var endpoint = !string.IsNullOrEmpty(filter) ? "/images/" + Uri.EscapeDataString(filter) : "/images";
+        try
+        {
+            var result = await ApiCallAsync(endpoint, HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            var images = new List<ImageInfo>();
+            if (result.TryGetValue("images", out var obj) && obj is JsonElement el)
+                foreach (var img in el.EnumerateArray())
+                    images.Add(new ImageInfo { Id = GetStr(img, "id"), Name = GetStr(img, "name"), Visibility = GetStr(img, "visibility") });
+            return images;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<ImageInfo>(); }
+    }
+
+    public static async Task<ImageInfo?> ImageGetAsync(string imageId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            return new ImageInfo { Id = GetString(result, "id"), Name = GetString(result, "name"), Visibility = GetString(result, "visibility") };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> ImagePublishAsync(string sourceType, string sourceId, string? name = null, string? description = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["source_type"] = sourceType, ["source_id"] = sourceId };
+        if (name != null) payload["name"] = name;
+        if (description != null) payload["description"] = description;
+        try
+        {
+            var result = await ApiCallAsync("/images", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return FirstString(result, "job_id", "id", "image_id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<bool> ImageDeleteAsync(string imageId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/images/{ValidatePathSegment(imageId)}", HttpMethod.Delete, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ImageLockAsync(string imageId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/lock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ImageUnlockAsync(string imageId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try { await ApiCallWithSudoAsync($"/images/{ValidatePathSegment(imageId)}/unlock", HttpMethod.Post, null, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ImageSetVisibilityAsync(string imageId, string visibility, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["visibility"] = visibility };
+        try { await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/visibility", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ImageGrantAccessAsync(string imageId, string trustedApiKey, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
+        try { await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/grant", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<bool> ImageRevokeAccessAsync(string imageId, string trustedApiKey, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["api_key"] = trustedApiKey };
+        try { await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/revoke", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<List<string>> ImageListTrustedAsync(string imageId, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/trusted", HttpMethod.Get, null, pk, sk).ConfigureAwait(false);
+            if ((result.TryGetValue("trusted_keys", out var obj) || result.TryGetValue("trusted", out obj)) && obj is JsonElement el && el.ValueKind == JsonValueKind.Array)
+                return el.EnumerateArray().Select(x =>
+                    x.ValueKind == JsonValueKind.String ? x.GetString() ?? ""
+                    : x.ValueKind == JsonValueKind.Object && x.TryGetProperty("api_key", out var ak) && ak.ValueKind == JsonValueKind.String ? ak.GetString() ?? ""
+                    : "").Where(x => !string.IsNullOrEmpty(x)).ToList();
+            return new List<string>();
+        }
+        catch (Exception ex) { _lastError = ex.Message; return new List<string>(); }
+    }
+
+    public static async Task<bool> ImageTransferAsync(string imageId, string toApiKey, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object> { ["to_api_key"] = toApiKey };
+        try { await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/transfer", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false); return true; }
+        catch (Exception ex) { _lastError = ex.Message; return false; }
+    }
+
+    public static async Task<string?> ImageSpawnAsync(string imageId, string? name = null, string? ports = null, string? bootstrap = null, string? networkMode = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object>();
+        if (name != null) payload["name"] = name;
+        if (ports != null) payload["ports"] = ports.Split(',').Select(p => int.Parse(p.Trim())).ToList();
+        if (bootstrap != null) payload["bootstrap"] = bootstrap;
+        if (networkMode != null) payload["network_mode"] = networkMode;
+        try
+        {
+            var result = await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/spawn", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return FirstString(result, "service_id", "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    public static async Task<string?> ImageCloneAsync(string imageId, string? name = null, string? description = null, string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        var payload = new Dictionary<string, object>();
+        if (name != null) payload["name"] = name;
+        if (description != null) payload["description"] = description;
+        try
+        {
+            var result = await ApiCallAsync($"/images/{ValidatePathSegment(imageId)}/clone", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            return GetString(result, "id");
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    // --- PaaS Logs ---
+
+    /// <summary>Fetch platform logs: GET {portal}/logs/{source} (all, api, portal, pool/NODE). Returns the raw JSON.</summary>
+    public static async Task<string?> LogsFetchAsync(string source, int lines = 100, string? since = null, string? grep = null, string? publicKey = null, string? secretKey = null, string? level = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var (status, body) = await PortalGetAsync($"/logs/{ValidateLogSource(source)}", PaasLogsQuery(lines, since, grep, level), pk, sk).ConfigureAwait(false);
+            if (status != 200) { _lastError = $"HTTP {status}: {body}"; return null; }
+            return body;
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+    // --- Utilities ---
+
+    // Billing from a /keys/validate payload: "billing" when set, else derived from
+    // the deprecated "tier" (-1 free, 0 demo, other credit), else "N/A".
+    private static string BillingOf(Dictionary<string, object> result)
+    {
+        if (result.TryGetValue("billing", out var b) && b is JsonElement be && be.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(be.GetString()))
+            return be.GetString()!;
+        if (result.TryGetValue("tier", out var t) && t is JsonElement te && te.ValueKind == JsonValueKind.Number)
+        {
+            var tier = te.GetDouble();
+            return tier == -1 ? "free" : tier == 0 ? "demo" : "credit";
+        }
+        return "N/A";
+    }
+
+    public static async Task<KeyInfo?> ValidateKeysAsync(string? publicKey = null, string? secretKey = null)
+    {
+        var (pk, sk) = ResolveKeys(publicKey, secretKey);
+        try
+        {
+            var result = await ApiCallAsync("/keys/validate", HttpMethod.Post, null, pk, sk).ConfigureAwait(false);
+            return new KeyInfo
+            {
+                Valid = result.TryGetValue("valid", out var v) && v is JsonElement ve && ve.GetBoolean(),
+                Tier = result.TryGetValue("tier", out var t) && t is JsonElement te && te.ValueKind != JsonValueKind.Null ? te.ToString() : null,
+                Billing = BillingOf(result),
+                RateLimitPerMinute = GetInt(result, "rate_limit"),
+                ConcurrencyLimit = GetInt(result, "concurrency")
+            };
+        }
+        catch (Exception ex) { _lastError = ex.Message; return null; }
+    }
+
+
+    /// <summary>File extension to language, aligned with un.c (case-sensitive: ".R" and ".r")</summary>
+    public static readonly IReadOnlyDictionary<string, string> ExtMap = new Dictionary<string, string>
+    {
+        [".py"] = "python",
+        [".js"] = "javascript", [".mjs"] = "javascript", [".cjs"] = "javascript",
+        [".ts"] = "typescript",
+        [".rb"] = "ruby",
+        [".php"] = "php",
+        [".pl"] = "perl", [".pm"] = "perl",
+        [".raku"] = "raku", [".rakumod"] = "raku", [".p6"] = "raku", [".pl6"] = "raku",
+        [".sh"] = "bash", [".bash"] = "bash",
+        [".r"] = "r", [".R"] = "r",
+        [".lua"] = "lua",
+        [".go"] = "go",
+        [".rs"] = "rust",
+        [".c"] = "c",
+        [".cpp"] = "cpp", [".cc"] = "cpp", [".cxx"] = "cpp",
+        [".java"] = "java",
+        [".kt"] = "kotlin", [".kts"] = "kotlin",
+        [".m"] = "objc",
+        [".cs"] = "csharp",
+        [".fs"] = "fsharp", [".fsx"] = "fsharp",
+        [".hs"] = "haskell",
+        [".ml"] = "ocaml",
+        [".clj"] = "clojure",
+        [".scm"] = "scheme", [".ss"] = "scheme",
+        [".erl"] = "erlang",
+        [".ex"] = "elixir", [".exs"] = "elixir",
+        [".jl"] = "julia",
+        [".d"] = "d",
+        [".nim"] = "nim",
+        [".zig"] = "zig",
+        [".v"] = "v",
+        [".cr"] = "crystal",
+        [".dart"] = "dart",
+        [".groovy"] = "groovy",
+        [".f"] = "fortran", [".f90"] = "fortran", [".f95"] = "fortran",
+        [".f03"] = "fortran", [".f08"] = "fortran",
+        [".lisp"] = "commonlisp", [".cl"] = "commonlisp",
+        [".lsp"] = "lumbda",
+        [".cob"] = "cobol", [".cbl"] = "cobol",
+        [".tcl"] = "tcl",
+        [".awk"] = "awk",
+        [".pro"] = "prolog", [".p"] = "prolog",
+        [".4th"] = "forth", [".forth"] = "forth", [".fth"] = "forth",
+        [".ps1"] = "powershell"
+    };
+
+    /// <summary>Detect language from filename extension</summary>
+    public static string? DetectLanguage(string filename)
+    {
+        var compound = CompoundLanguage(filename);
+        if (compound != null) return compound;
+        var ext = Path.GetExtension(filename);
+        return ExtMap.TryGetValue(ext, out var lang) ? lang : null;
+    }
+
+    // --- Async helpers shared by our library methods ---
+
+    /// <summary>.deno.ts -> deno, .dotnet.cs -> dotnet (case-insensitive), else null.</summary>
+    public static string? CompoundLanguage(string? filename)
+    {
+        if (filename == null) return null;
+        var lower = filename.ToLowerInvariant();
+        if (lower.EndsWith(".deno.ts")) return "deno";
+        if (lower.EndsWith(".dotnet.cs")) return "dotnet";
+        return null;
+    }
+
+    /// <summary>First non-empty string value among keys, or null when none is present.</summary>
+    public static string? FirstString(Dictionary<string, object>? result, params string[] keys)
+    {
+        if (result == null) return null;
+        foreach (var k in keys)
+        {
+            if (result.TryGetValue(k, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.String)
+            {
+                var str = el.GetString();
+                if (!string.IsNullOrEmpty(str)) return str;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Validate a platform log source: all, api, portal or pool/NODE (NODE a safe path segment).</summary>
+    public static string ValidateLogSource(string? source)
+    {
+        var raw = source ?? "";
+        if (raw == "all" || raw == "api" || raw == "portal") return raw;
+        if (raw.StartsWith("pool/"))
+        {
+            ValidatePathSegment(raw.Substring(5));
+            return raw;
+        }
+        throw new ArgumentException($"Invalid log source: '{source}'");
+    }
+
+    /// <summary>
+    /// POST /services/:id/execute may answer 202 with only a job_id; poll
+    /// GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+    /// </summary>
+    private static async Task<Dictionary<string, object>> AwaitServiceExecJobAsync(Dictionary<string, object> result, string publicKey, string secretKey)
+    {
+        if (result.ContainsKey("stdout")) return result;
+        var jobId = FirstString(result, "job_id");
+        if (jobId == null) return result;
+        var path = $"/jobs/{ValidatePathSegment(jobId)}";
+        int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
+        int pollCount = 0;
+        while (true)
+        {
+            await Task.Delay(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]).ConfigureAwait(false);
+            pollCount++;
+            var job = await ApiCallAsync(path, HttpMethod.Get, null, publicKey, secretKey).ConfigureAwait(false);
+            var status = FirstString(job, "status");
+            if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
+                return job;
+        }
+    }
+
+    /// <summary>Portal base URL: UNSANDBOX_PORTAL_URL (default https://unsandbox.com, no trailing slash)</summary>
+    public static string PortalBase { get; } = (Environment.GetEnvironmentVariable("UNSANDBOX_PORTAL_URL") is { Length: > 0 } portalEnv ? portalEnv : "https://unsandbox.com").TrimEnd('/');
+    private static readonly HttpClient _portalClient = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(5) };
+
+    /// <summary>"?lines=..&amp;since=..&amp;grep=..&amp;level=.." percent-encoded, empty values omitted</summary>
+    public static string PaasLogsQuery(int? lines, string? since, string? grep, string? level)
+    {
+        var parts = new List<string>();
+        if (lines.HasValue) parts.Add($"lines={lines.Value}");
+        foreach (var (k, v) in new[] { ("since", since), ("grep", grep), ("level", level) })
+            if (!string.IsNullOrEmpty(v)) parts.Add($"{k}={Uri.EscapeDataString(v)}");
+        return parts.Count > 0 ? "?" + string.Join("&", parts) : "";
+    }
+
+    /// <summary>Signed GET request on the portal; HMAC covers the path only (no query)</summary>
+    public static HttpRequestMessage PortalRequest(string path, string query, string publicKey, string secretKey)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, PortalBase + path + query);
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        request.Headers.Add("X-Timestamp", timestamp.ToString());
+        request.Headers.Add("X-Signature", HmacSign(secretKey, $"{timestamp}:GET:{path}:"));
+        return request;
+    }
+
+    public static async Task<(int, string)> PortalGetAsync(string path, string query, string publicKey, string secretKey)
+    {
+        using var request = PortalRequest(path, query, publicKey, secretKey);
+        using var response = await _portalClient.SendAsync(request).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        return ((int)response.StatusCode, body);
+    }
+
+    public static string HmacSign(string secretKey, string message)
+    {
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey));
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(message))).ToLowerInvariant();
+    }
+
+    /// <summary>True when GET /health answers 2xx</summary>
+    public static async Task<bool> HealthCheckAsync()
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/health");
+            using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch { return false; }
+    }
+
     // --- Internal Helpers ---
 
+    // Credential resolution (same tiers as our CLI and sync SDK):
+    //   1. explicit publicKey/secretKey arguments
+    //   2. UNSANDBOX_PUBLIC_KEY / UNSANDBOX_SECRET_KEY environment variables
+    //   3. ~/.unsandbox/accounts.csv (row UNSANDBOX_ACCOUNT, default 0)
+    //   4. ./accounts.csv (same row)
+    // Falls back to whatever partial values exist (legacy UNSANDBOX_API_KEY as public key).
     private static (string, string) ResolveKeys(string? publicKey, string? secretKey)
     {
-        var pk = publicKey ?? Environment.GetEnvironmentVariable("UNSANDBOX_PUBLIC_KEY") ?? "";
-        var sk = secretKey ?? Environment.GetEnvironmentVariable("UNSANDBOX_SECRET_KEY") ?? "";
+        if (!string.IsNullOrEmpty(publicKey) && !string.IsNullOrEmpty(secretKey))
+            return (publicKey, secretKey);
+
+        var envPk = Environment.GetEnvironmentVariable("UNSANDBOX_PUBLIC_KEY");
+        var envSk = Environment.GetEnvironmentVariable("UNSANDBOX_SECRET_KEY");
+        if (!string.IsNullOrEmpty(envPk) && !string.IsNullOrEmpty(envSk))
+            return (envPk, envSk);
+
+        var index = 0;
+        var acctEnv = Environment.GetEnvironmentVariable("UNSANDBOX_ACCOUNT");
+        if (!string.IsNullOrEmpty(acctEnv) && int.TryParse(acctEnv, out var parsed) && parsed >= 0)
+            index = parsed;
+
+        var home = Environment.GetEnvironmentVariable("HOME");
+        if (string.IsNullOrEmpty(home)) home = Environment.GetEnvironmentVariable("USERPROFILE");
+        if (!string.IsNullOrEmpty(home))
+        {
+            var homeCreds = LoadAccountsCsv(Path.Combine(home, ".unsandbox", "accounts.csv"), index);
+            if (homeCreds is { } hc) return hc;
+        }
+        var localCreds = LoadAccountsCsv("accounts.csv", index);
+        if (localCreds is { } lc) return lc;
+
+        var pk = publicKey ?? envPk ?? Environment.GetEnvironmentVariable("UNSANDBOX_API_KEY") ?? "";
+        var sk = secretKey ?? envSk ?? "";
         return (pk, sk);
     }
 
-    private static async Task<Dictionary<string, object>> ApiCallAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+    /// <summary>Row <paramref name="index"/> (skipping blanks and # comments) of an accounts.csv as (public, secret), or null.</summary>
+    private static (string, string)? LoadAccountsCsv(string path, int index)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var row = 0;
+            foreach (var rawLine in File.ReadLines(path))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                if (row == index)
+                {
+                    var parts = line.Split(',');
+                    if (parts.Length >= 2)
+                    {
+                        var pk = parts[0].Trim();
+                        var sk = parts[1].Trim();
+                        if (pk.Length > 0 && sk.Length > 0) return (pk, sk);
+                    }
+                    return null;
+                }
+                row++;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    // Destructive/unlock operations may answer HTTP 428 with a sudo OTP
+    // challenge. Interactive callers are prompted for our emailed one-time
+    // code and our request is retried with X-Sudo-OTP / X-Sudo-Challenge;
+    // non-interactive callers get a clear error instead of a hang.
+    private static async Task<Dictionary<string, object>> ApiCallWithSudoAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey)
+    {
+        try
+        {
+            return await ApiCallAsync(endpoint, method, data, publicKey, secretKey).ConfigureAwait(false);
+        }
+        catch (UnsandboxApiException ex) when (ex.StatusCode == 428)
+        {
+            string? challengeId = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(ex.ResponseBody);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("challenge_id", out var cid)
+                    && cid.ValueKind == JsonValueKind.String)
+                    challengeId = cid.GetString();
+            }
+            catch { }
+
+            if (Console.IsInputRedirected)
+                throw new Exception("Sudo confirmation required (HTTP 428) but no interactive terminal is available to enter our one-time code");
+
+            Console.Error.WriteLine("Confirmation required. Check your email for a one-time code.");
+            Console.Error.Write("Enter OTP: ");
+            var otp = Console.ReadLine()?.Trim();
+            if (string.IsNullOrEmpty(otp))
+                throw new Exception("Sudo confirmation cancelled (no OTP entered)");
+
+            return await ApiCallAsync(endpoint, method, data, publicKey, secretKey, otp, challengeId).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ApiCallTextAsync(string endpoint, HttpMethod method, string body, string publicKey, string secretKey)
+    {
+        using var request = new HttpRequestMessage(method, endpoint);
+        request.Content = new StringContent(body, Encoding.UTF8, "text/plain");
+
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        // Server verifies HMAC against our path without its query string
+        request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        request.Headers.Add("X-Timestamp", timestamp.ToString());
+        request.Headers.Add("X-Signature", HmacSign(secretKey, $"{timestamp}:{method.Method}:{endpoint.Split('?')[0]}:{body}"));
+
+        using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            throw UnsandboxApiException.FromResponse(response, responseBody);
+        }
+    }
+
+    private static async Task<Dictionary<string, object>> ApiCallAsync(string endpoint, HttpMethod method, Dictionary<string, object>? data, string publicKey, string secretKey, string? sudoOtp = null, string? sudoChallengeId = null)
     {
         var body = data != null ? JsonSerializer.Serialize(data, _jsonOptions) : "";
         using var request = new HttpRequestMessage(method, endpoint);
@@ -2352,6 +3398,13 @@ public static class UnsandboxAsync
         else
         {
             request.Headers.Add("Authorization", $"Bearer {publicKey}");
+        }
+
+        if (!string.IsNullOrEmpty(sudoOtp))
+        {
+            request.Headers.Add("X-Sudo-OTP", sudoOtp);
+            if (!string.IsNullOrEmpty(sudoChallengeId))
+                request.Headers.Add("X-Sudo-Challenge", sudoChallengeId);
         }
 
         using var response = await _httpClient.SendAsync(request).ConfigureAwait(false);
@@ -2374,4 +3427,13 @@ public static class UnsandboxAsync
 
     private static string GetStr(JsonElement el, string prop)
         => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
+
+    private static int GetInt(Dictionary<string, object> result, string key)
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var i) ? i : 0;
+
+    private static long GetLong(Dictionary<string, object> result, string key)
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var i) ? i : 0;
+
+    private static double GetDouble(Dictionary<string, object> result, string key)
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var d) ? d : 0;
 }

@@ -2785,15 +2785,32 @@ pub fn main() !u8 {
             defer allocator.free(resp);
             // HTTP 202: a long-running command was handed off to a job
             // (job_id, no stdout yet), so poll it to a terminal status.
-            if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |parsed| {
-                defer parsed.deinit();
-                if (jsonStr(parsed.value, "job_id")) |jid| {
-                    if (parsed.value.object.get("stdout") == null) {
-                        return try cliWaitServiceJob(allocator, jid, public_key, secret_key);
-                    }
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch {
+                std.debug.print("{s}Error: cannot parse execute response{s}\n{s}\n", .{ RED, RESET, resp });
+                return 1;
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) {
+                std.debug.print("{s}Error: unexpected execute response{s}\n{s}\n", .{ RED, RESET, resp });
+                return 1;
+            }
+            if (jsonStr(parsed.value, "job_id")) |jid| {
+                if (parsed.value.object.get("stdout") == null) {
+                    return try cliWaitServiceJob(allocator, jid, public_key, secret_key);
                 }
-            } else |_| {}
-            std.io.getStdOut().writer().print("{s}\n", .{resp}) catch {};
+            }
+            // Synchronous result: print stdout/stderr, propagate exit_code.
+            if (jsonStr(parsed.value, "stdout")) |so| std.io.getStdOut().writer().writeAll(so) catch {};
+            if (jsonStr(parsed.value, "stderr")) |se| std.io.getStdErr().writer().writeAll(se) catch {};
+            var exec_rc: i64 = 0;
+            if (parsed.value.object.get("exit_code")) |ec| {
+                if (ec == .integer) exec_rc = ec.integer;
+            }
+            if (exec_rc != 0) {
+                if (exec_rc < 0 or exec_rc > 255) return 1;
+                const exec_rc_u8: u8 = @intCast(exec_rc);
+                return exec_rc_u8;
+            }
         } else if (dump_bootstrap) |bootstrap_id| {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});
             // Plain literal, not a format string: single braces.

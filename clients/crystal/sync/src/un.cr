@@ -765,8 +765,9 @@ def cmd_execute(args)
     end
   end
 
-  # Add options
-  if args[:artifacts]?.as?(Bool)
+  # Add options (-o DIR implies -a)
+  want_artifacts = args[:artifacts]?.as?(Bool) || !args[:output_dir]?.as?(String).nil?
+  if want_artifacts
     payload.as_h["return_artifact"] = JSON::Any.new(true)
   end
   if network = args[:network]?.as?(String)
@@ -778,17 +779,19 @@ def cmd_execute(args)
 
   # Execute
   result = api_request("/execute", public_key, secret_key, method: "POST", data: payload)
+  # HTTP 202 Accepted: our code runs as a job; poll its job_id until done
+  result = await_service_exec_job(result, public_key, secret_key)
 
   # Print output
   if stdout = result["stdout"]?.try(&.as_s?)
     print BLUE, stdout, RESET
   end
   if stderr = result["stderr"]?.try(&.as_s?)
-    print RED, stderr, RESET
+    STDERR.print RED, stderr, RESET
   end
 
   # Save artifacts
-  if args[:artifacts]?.as?(Bool) && (artifacts = result["artifacts"]?.try(&.as_a?))
+  if want_artifacts && (artifacts = result["artifacts"]?.try(&.as_a?))
     out_dir = args[:output_dir]?.as?(String) || "."
     Dir.mkdir_p(out_dir)
     artifacts.each do |artifact|
@@ -875,12 +878,16 @@ def cmd_session(args)
     command = args[:command]?.as?(String) || ""
     payload = JSON.parse({language: "bash", code: command}.to_json)
     result = api_request("/sessions/#{path_id(execute_id)}/execute", public_key, secret_key, method: "POST", data: payload)
+    # HTTP 202 Accepted: poll our job_id until it finishes
+    result = await_service_exec_job(result, public_key, secret_key)
     if stdout = result["stdout"]?.try(&.as_s?)
       print BLUE, stdout, RESET
     end
     if stderr = result["stderr"]?.try(&.as_s?)
-      print RED, stderr, RESET
+      STDERR.print RED, stderr, RESET
     end
+    rc = result["exit_code"]?.try(&.as_i?) || 0
+    exit(rc > 0 && rc < 256 ? rc : 1) if rc != 0
     return
   end
 
@@ -1977,8 +1984,10 @@ def cmd_service(args)
       print BLUE, stdout, RESET
     end
     if stderr = result["stderr"]?.try(&.as_s?)
-      print RED, stderr, RESET
+      STDERR.print RED, stderr, RESET
     end
+    rc = result["exit_code"]?.try(&.as_i?) || 0
+    exit(rc > 0 && rc < 256 ? rc : 1) if rc != 0
     return
   end
 

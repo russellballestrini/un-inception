@@ -1547,12 +1547,17 @@ class UnsandboxAsync {
      * @param string $serviceId Service ID
      * @param string|null $publicKey Optional API key
      * @param string|null $secretKey Optional API secret
+     * @param array $opts Optional parameters: 'input_files'
      * @return PromiseInterface Resolves to response array with redeploy confirmation
      */
-    public function redeployService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
+    public function redeployService(string $serviceId, ?string $publicKey = null, ?string $secretKey = null, array $opts = []): PromiseInterface {
         $sid = self::validatePathSegment($serviceId, 'serviceId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/services/{$sid}/redeploy", $publicKey, $secretKey, []);
+        $data = [];
+        if (isset($opts['input_files'])) {
+            $data['input_files'] = $opts['input_files'];
+        }
+        return $this->makeRequest('POST', "/services/{$sid}/redeploy", $publicKey, $secretKey, $data);
     }
 
     /**
@@ -2753,6 +2758,103 @@ class UnsandboxAsync {
         };
     }
 
+    /**
+     * Portal base URL: UNSANDBOX_PORTAL_URL or https://unsandbox.com, no trailing slash.
+     */
+    public static function portalBase(): string {
+        return self::portalBaseUrl();
+    }
+
+    /**
+     * Fetch batch logs from the portal (partner log access).
+     *
+     * @param string $source Log source - "all", "api", "portal", "pool/cammy", "pool/ai"
+     * @param int $lines Number of lines to fetch (1-10000)
+     * @param string $since Time window - "1m", "5m", "1h", "1d"
+     * @param string|null $grep Optional filter pattern
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @param string|null $level Optional minimum level (debug, info, notice, warning, err, crit)
+     * @return PromiseInterface Resolves to {source, lines:[...]} or, for "all", {sources, lines:[{source,line}]}
+     */
+    public function logsFetch(
+        string $source = 'all',
+        int $lines = 100,
+        string $since = '5m',
+        ?string $grep = null,
+        ?string $publicKey = null,
+        ?string $secretKey = null,
+        ?string $level = null
+    ): PromiseInterface {
+        try {
+            [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+            $lines = max(1, min(10000, $lines));
+            [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source),
+                self::logsQuery(['lines' => $lines, 'since' => $since, 'grep' => $grep, 'level' => $level]),
+                $publicKey, $secretKey);
+            if ($err !== null) {
+                throw new AsyncApiException("Network error: {$err}");
+            }
+            if ($code !== 200) {
+                throw AsyncApiException::fromHttp($code, (string)$body);
+            }
+            $decoded = json_decode($body, true);
+            if (!is_array($decoded)) {
+                throw new AsyncApiException('Invalid JSON response');
+            }
+            return Create::promiseFor($decoded);
+        } catch (\Throwable $e) {
+            return Create::rejectionFor($e);
+        }
+    }
+
+    /**
+     * Stream logs from the portal via Server-Sent Events (one connection).
+     *
+     * Blocks until interrupted or server closes connection; the returned
+     * promise is already settled (null on clean close, rejected on error).
+     *
+     * @param string $source Log source - "all", "api", "portal", "pool/cammy", "pool/ai"
+     * @param string|null $grep Optional filter pattern
+     * @param callable|null $callback Function called for each log line (signature: callback(source, line))
+     * @param string|null $publicKey Optional API key
+     * @param string|null $secretKey Optional API secret
+     * @param string|null $level Optional minimum level
+     * @return PromiseInterface
+     */
+    public function logsStream(
+        string $source = 'all',
+        ?string $grep = null,
+        ?callable $callback = null,
+        ?string $publicKey = null,
+        ?string $secretKey = null,
+        ?string $level = null
+    ): PromiseInterface {
+        try {
+            [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
+            $parser = self::sseParser(function ($src, $line) use ($source, $callback) {
+                $src = $src ?? $source;
+                if ($callback !== null) {
+                    $callback($src, $line);
+                } else {
+                    printf("%-12s %s\n", $src, $line);
+                    fflush(STDOUT);
+                }
+            });
+            [$code, $body, $err] = $this->portalLogsGet(self::logsPath($source, true),
+                self::logsQuery(['grep' => $grep, 'level' => $level]), $publicKey, $secretKey, $parser);
+            if ($code !== 200) {
+                if ($err !== null && $code === 0) {
+                    throw new AsyncApiException("Network error: {$err}");
+                }
+                throw AsyncApiException::fromHttp($code, (string)$body);
+            }
+            return Create::promiseFor(null);
+        } catch (\Throwable $e) {
+            return Create::rejectionFor($e);
+        }
+    }
+
     private const PAAS_LOGS_HELP = <<<'HELP'
 Usage: UnsandboxAsync.php paas logs [options]
 
@@ -3589,7 +3691,12 @@ HELP;
         }
 
         if ($serviceOpts['redeploy']) {
-            $result = $this->redeployService($serviceOpts['redeploy'])->wait();
+            $redeployOpts = [];
+            $inputFiles = $this->cliServiceInputFiles($opts);
+            if (!empty($inputFiles)) {
+                $redeployOpts['input_files'] = $inputFiles;
+            }
+            $result = $this->redeployService($serviceOpts['redeploy'], null, null, $redeployOpts)->wait();
             echo "Service redeploying: " . $serviceOpts['redeploy'] . "\n";
             return;
         }
@@ -3636,6 +3743,12 @@ HELP;
                 $createOpts['os'] = $opts['os'];
             }
 
+            // Handle input files
+            $inputFiles = $this->cliServiceInputFiles($opts);
+            if (!empty($inputFiles)) {
+                $createOpts['input_files'] = $inputFiles;
+            }
+
             // Handle bootstrap from file
             $bootstrap = $serviceOpts['bootstrap'] ?? '';
             if (!empty($serviceOpts['bootstrap_file'])) {
@@ -3668,6 +3781,36 @@ HELP;
 
         $this->cliError("No action specified for service command. Use --list, --info, --name, etc.");
         exit(2);
+    }
+
+    /**
+     * Build input_files entries from -f FILE and -F FILE (preserve path) CLI flags.
+     *
+     * @param array $opts Parsed global CLI options
+     * @return array List of ['filename' => ..., 'content' => base64, 'preserve_path'?]
+     */
+    private function cliServiceInputFiles(array $opts): array {
+        $inputFiles = [];
+        foreach ($opts['files'] ?? [] as $filepath) {
+            if (file_exists($filepath)) {
+                $content = file_get_contents($filepath);
+                $inputFiles[] = [
+                    'filename' => basename($filepath),
+                    'content' => base64_encode((string)$content),
+                ];
+            }
+        }
+        foreach ($opts['files_path'] ?? [] as $filepath) {
+            if (file_exists($filepath)) {
+                $content = file_get_contents($filepath);
+                $inputFiles[] = [
+                    'filename' => $filepath,
+                    'content' => base64_encode((string)$content),
+                    'preserve_path' => true,
+                ];
+            }
+        }
+        return $inputFiles;
     }
 
     /**

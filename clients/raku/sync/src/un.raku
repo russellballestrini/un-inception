@@ -2089,8 +2089,10 @@ sub cmd-execute(@args, Int :$account-index = -1) {
                 $artifacts = True;
             }
             when '-o' {
+                # -o DIR implies -a
                 $i++;
                 $output-dir = @args[$i];
+                $artifacts = True;
             }
             when '-n' {
                 $i++;
@@ -2169,6 +2171,11 @@ sub cmd-execute(@args, Int :$account-index = -1) {
 
     # Execute
     my %result = api-request('/execute', 'POST', %payload, :$public-key, :$secret-key);
+    # HTTP 202 Accepted: our code runs as a job; poll its job_id until done
+    if %result<job_id>.defined && %result<job_id> ne '' && !%result<stdout>.defined {
+        my $job-id = path-id(%result<job_id>, 'job id');
+        %result = wait($job-id, :$public-key, :$secret-key);
+    }
 
     # Print output
     if %result<stdout> {
@@ -2316,6 +2323,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $network = '';
     my $vcpu = 0;
     my $unfreeze-on-demand = False;
+    my $domains = '';
     my @input-files;
 
     # Parse arguments
@@ -2324,6 +2332,10 @@ sub cmd-service(@args, Int :$account-index = -1) {
         given @args[$i] {
             when '--list' {
                 $list-mode = True;
+            }
+            when '--domains' {
+                $i++;
+                $domains = @args[$i] // '';
             }
             when '--info' {
                 $i++;
@@ -2503,6 +2515,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
         %payload<network_mode> = $network if $network;
         %payload<vcpu> = $vcpu if $vcpu > 0;
         %payload<unfreeze_on_demand> = True if $unfreeze-on-demand;
+        %payload<custom_domains> = $domains.split(',').map(*.trim).grep(*.chars).Array if $domains;
 
         # Add input files
         if @input-files {

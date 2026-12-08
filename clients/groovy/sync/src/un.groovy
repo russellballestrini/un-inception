@@ -3281,6 +3281,8 @@ def cmdService(args) {
         output = awaitServiceExecJob(output, publicKey, secretKey)
         if (output.stdout) print("${BLUE}${output.stdout}${RESET}")
         if (output.stderr) System.err.print("${RED}${output.stderr}${RESET}")
+        def rc = (output.exit_code instanceof Number) ? ((Number) output.exit_code).intValue() : 0
+        if (rc != 0) System.exit(rc > 0 && rc < 256 ? rc : 1)
         return
     }
 
