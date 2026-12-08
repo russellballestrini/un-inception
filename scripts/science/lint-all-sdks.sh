@@ -26,6 +26,12 @@ CLIENTS_DIR="$REPO_ROOT/clients"
 
 mkdir -p lint-results
 
+# Scratch space for every compile-style check (Java class dirs, .NET output,
+# OCaml/Forth rewrites, ...). Created up front so the EXIT trap removes all of
+# it even when a lint step aborts the script early.
+LINT_TMP=$(mktemp -d)
+trap 'rm -rf "$LINT_TMP"' EXIT
+
 echo "Linting SDKs..."
 PASSED=0
 FAILED=0
@@ -137,12 +143,11 @@ fi
 # Java SDKs (compile each into a throwaway class dir)
 echo "Java SDKs:"
 if command -v javac &>/dev/null; then
-    JAVA_LINT_DIR=$(mktemp -d)
+    JAVA_LINT_DIR="$LINT_TMP/java"
     # javac -d does not create missing output directories
     mkdir -p "$JAVA_LINT_DIR/sync" "$JAVA_LINT_DIR/async"
     lint_sdk "java-sync" "javac -nowarn -d '$JAVA_LINT_DIR/sync' '$CLIENTS_DIR/java/sync/src/Un.java'" "$CLIENTS_DIR/java/sync/src/Un.java"
     lint_sdk "java-async" "javac -nowarn -d '$JAVA_LINT_DIR/async' '$CLIENTS_DIR/java/async/src/UnsandboxAsync.java'" "$CLIENTS_DIR/java/async/src/UnsandboxAsync.java"
-    rm -rf "$JAVA_LINT_DIR"
 else
     skip_sdk "java-sync" "javac not installed"
     skip_sdk "java-async" "javac not installed"
@@ -192,8 +197,11 @@ lint_sdk "bash-sync" "bash -n '$CLIENTS_DIR/bash/sync/src/un.sh'" "$CLIENTS_DIR/
 echo "C SDK:"
 if command -v gcc &>/dev/null && [ -f "$CLIENTS_DIR/c/src/un.c" ]; then
     lint_sdk "c-cli" "gcc -fsyntax-only -DUNSANDBOX_CLI '$CLIENTS_DIR/c/src/un.c'" "$CLIENTS_DIR/c/src/un.c"
+    # Library build (-DUNSANDBOX_LIBRARY) compiles the exported unsandbox_* API
+    lint_sdk "c-lib" "gcc -fsyntax-only -Wall -Wextra -Wformat-security -DUNSANDBOX_LIBRARY -I'$CLIENTS_DIR/c/src' '$CLIENTS_DIR/c/src/un.c'" "$CLIENTS_DIR/c/src/un.c"
 else
     skip_sdk "c-cli" "gcc not installed or un.c missing"
+    skip_sdk "c-lib" "gcc not installed or un.c missing"
 fi
 
 # ============================================================================
@@ -201,9 +209,6 @@ fi
 # SDK execution) and mirrors the compile command in clients/<lang>/Makefile.
 # A missing toolchain is a SKIP (recorded in the JUnit report), never a pass.
 # ============================================================================
-LINT_TMP=$(mktemp -d)
-trap 'rm -rf "$LINT_TMP"' EXIT
-
 # lint_if NAME TOOL CMD FILE: lint when TOOL is on PATH, otherwise skip.
 lint_if() {
     local name="$1" tool="$2" cmd="$3" file="$4"
@@ -247,6 +252,7 @@ lint_if "dart-sync" dart "dart analyze --no-fatal-warnings '$CLIENTS_DIR/dart/sy
 
 echo ".NET SDK:"
 lint_if "dotnet-sync" dotnet "dotnet build '$CLIENTS_DIR/dotnet/sync/src/Un.csproj' -nologo -v quiet -o '$LINT_TMP/dotnet'" "$CLIENTS_DIR/dotnet/sync/src/Un.csproj"
+lint_if "dotnet-async" dotnet "dotnet build '$CLIENTS_DIR/dotnet/async/src/Un.csproj' -nologo -v quiet -o '$LINT_TMP/dotnet-async'" "$CLIENTS_DIR/dotnet/async/src/Un.csproj"
 
 # Elixir: parse to quoted AST without evaluating any module bodies
 echo "Elixir SDK:"

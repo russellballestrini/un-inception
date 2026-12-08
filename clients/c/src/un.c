@@ -757,9 +757,9 @@ static int http_header_value_ok(const char *v) {
 // body can be NULL for bodyless requests (GET, DELETE)
 //
 // On a public key holding control bytes (CR/LF header injection) or too long
-// for the Authorization line, frees the incoming list and returns NULL: the
-// request then goes out unauthenticated and fails with 401 rather than
-// carrying a forged or truncated header.
+// for the Authorization line, or when signing fails, frees the incoming list
+// and returns NULL. Callers must then not send the request at all (see
+// un_signed_perform): it would go out unauthenticated.
 static struct curl_slist* add_hmac_auth_headers(struct curl_slist *headers,
                                                   const UnsandboxCredentials *creds,
                                                   const char *method,
@@ -783,7 +783,11 @@ static struct curl_slist* add_hmac_auth_headers(struct curl_slist *headers,
     char *q = strchr(sign_path, '?');
     if (q) *q = '\0';
     char *signature = sign_request(creds->secret_key, timestamp, method, sign_path, body);
-    if (!signature) return headers;
+    if (!signature) {
+        fprintf(stderr, "Error: failed to sign request\n");
+        curl_slist_free_all(headers);
+        return NULL;
+    }
 
     char auth_header[512];
     char ts_header[64];
@@ -808,6 +812,27 @@ static struct curl_slist* add_hmac_auth_headers(struct curl_slist *headers,
 
     free(signature);
     return headers;
+}
+
+// True when full credentials were supplied, so the request must be signed,
+// but add_hmac_auth_headers() failed and handed back NULL.
+static int hmac_headers_failed(const struct curl_slist *headers,
+                               const UnsandboxCredentials *creds) {
+    return creds && creds->public_key && creds->secret_key && !headers;
+}
+
+// curl_easy_perform for a request whose headers came from
+// add_hmac_auth_headers(). When signing failed nothing is sent: it returns
+// CURLE_LOGIN_DENIED instead, so the caller's existing transport-error path
+// frees curl, headers and buffers and returns that function's usual error
+// value rather than issuing the request unauthenticated. Append any other
+// headers BEFORE signing: a later curl_slist_append would turn the NULL back
+// into a non-NULL list and hide the failure (the sudo paths that must append
+// afterwards check hmac_headers_failed() explicitly).
+static CURLcode un_signed_perform(CURL *curl, const struct curl_slist *headers,
+                                  const UnsandboxCredentials *creds) {
+    if (hmac_headers_failed(headers, creds)) return CURLE_LOGIN_DENIED;
+    return curl_easy_perform(curl);
 }
 
 // ============================================================================
@@ -2344,7 +2369,7 @@ static long api_signed_json(const UnsandboxCredentials *creds, const char *metho
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -2729,6 +2754,11 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
         // Regenerate auth headers each poll to keep timestamp fresh
         struct curl_slist *headers = NULL;
         headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
+        if (hmac_headers_failed(headers, creds)) {
+            // Deterministic: retrying cannot help, and the poll must not go out unsigned.
+            free(response.data);
+            break;
+        }
 
         curl_easy_setopt(curl, CURLOPT_URL, url);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -2738,7 +2768,7 @@ static char* poll_job_status(const UnsandboxCredentials *creds, const char *job_
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, poll_header_callback);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr_info);
 
-        CURLcode res = curl_easy_perform(curl);
+        CURLcode res = un_signed_perform(curl, headers, creds);
         curl_slist_free_all(headers);
 
         if (res != CURLE_OK) {
@@ -3121,7 +3151,7 @@ static char* find_session_by_container(const UnsandboxCredentials *creds, const 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
@@ -3211,7 +3241,12 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(session_id);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -3222,7 +3257,7 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3281,7 +3316,11 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/freeze", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/freeze", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3293,7 +3332,7 @@ static int freeze_session(const UnsandboxCredentials *creds, const char *session
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3349,7 +3388,11 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unfreeze", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unfreeze", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3361,7 +3404,7 @@ static int unfreeze_session(const UnsandboxCredentials *creds, const char *sessi
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3409,7 +3452,11 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/boost", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/boost", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     char post_data[256];
     snprintf(post_data, sizeof(post_data), "{\"vcpu\":%d}", vcpu);
@@ -3424,7 +3471,7 @@ static int boost_session(const UnsandboxCredentials *creds, const char *session_
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3473,7 +3520,11 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unboost", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/unboost", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -3485,7 +3536,7 @@ static int unboost_session(const UnsandboxCredentials *creds, const char *sessio
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3540,7 +3591,7 @@ static int list_sessions(const UnsandboxCredentials *creds) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -3861,7 +3912,7 @@ static int list_languages_cli(const UnsandboxCredentials *creds, int json_output
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -3988,7 +4039,7 @@ static struct SessionInfo create_session(const UnsandboxCredentials *creds, cons
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &session_retry_after);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     // Get HTTP status code before cleanup
     long http_code = 0;
@@ -4122,7 +4173,7 @@ static void terminate_session(const UnsandboxCredentials *creds, const char *ses
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
@@ -4541,10 +4592,16 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
 
     char url[1024];
     char path[256];
+    int url_rc;
     if (all_logs) {
-        un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs?all=true", service_id);
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs?all=true", service_id);
     } else {
-        un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs", service_id);
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/logs", service_id);
+    }
+    if (url_rc != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
     }
 
     struct curl_slist *headers = NULL;
@@ -4555,7 +4612,7 @@ static char* get_service_logs(const UnsandboxCredentials *creds, const char *ser
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -4909,7 +4966,7 @@ static int fetch_paas_logs(const UnsandboxCredentials *creds,
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &logs_retry_after);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -5139,7 +5196,7 @@ static int stream_paas_logs(const UnsandboxCredentials *creds,
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
 
         time_t connect_time = time(NULL);
-        CURLcode res = curl_easy_perform(curl);
+        CURLcode res = un_signed_perform(curl, headers, creds);
 
         long http_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5339,7 +5396,7 @@ static char* create_service(const UnsandboxCredentials *creds, const char *name,
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5393,7 +5450,7 @@ static int list_services(const UnsandboxCredentials *creds) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5523,7 +5580,11 @@ static int get_service_info(const UnsandboxCredentials *creds, const char *servi
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -5533,7 +5594,7 @@ static int get_service_info(const UnsandboxCredentials *creds, const char *servi
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5622,7 +5683,11 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/freeze", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/freeze", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5634,7 +5699,7 @@ static int freeze_service(const UnsandboxCredentials *creds, const char *service
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5685,7 +5750,11 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/adopt", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/adopt", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5697,7 +5766,7 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5740,7 +5809,11 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unfreeze", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unfreeze", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -5752,7 +5825,7 @@ static int unfreeze_service(const UnsandboxCredentials *creds, const char *servi
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5845,23 +5918,48 @@ static int handle_sudo_challenge(const char *response_data,
         return 1;
     }
 
-    struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, method, path, body);
-
-    // Add sudo headers
+    // Build the sudo header lines first: a truncated OTP or challenge id
+    // would be rejected anyway, so fail before signing or sending anything.
     char otp_header[64];
-    snprintf(otp_header, sizeof(otp_header), "X-Sudo-OTP: %s", otp);
-    headers = curl_slist_append(headers, otp_header);
-
-    if (challenge_id) {
-        char challenge_header[256];
-        snprintf(challenge_header, sizeof(challenge_header), "X-Sudo-Challenge: %s", challenge_id);
-        headers = curl_slist_append(headers, challenge_header);
+    int hn = snprintf(otp_header, sizeof(otp_header), "X-Sudo-OTP: %s", otp);
+    if (hn < 0 || (size_t)hn >= sizeof(otp_header)) {
+        fprintf(stderr, "Error: OTP too long\n");
+        curl_easy_cleanup(curl);
+        free(retry_response.data);
         free(challenge_id);
+        return 1;
+    }
+    char challenge_header[256];
+    if (challenge_id) {
+        hn = snprintf(challenge_header, sizeof(challenge_header), "X-Sudo-Challenge: %s", challenge_id);
+        if (hn < 0 || (size_t)hn >= sizeof(challenge_header)) {
+            fprintf(stderr, "Error: Server returned an oversized challenge_id\n");
+            curl_easy_cleanup(curl);
+            free(retry_response.data);
+            free(challenge_id);
+            return 1;
+        }
     }
 
+    struct curl_slist *headers = NULL;
     if (body) {
         headers = curl_slist_append(headers, "Content-Type: application/json");
+    }
+    headers = add_hmac_auth_headers(headers, creds, method, path, body);
+    if (hmac_headers_failed(headers, creds)) {
+        // Never retry a sudo operation unsigned.
+        curl_easy_cleanup(curl);
+        free(retry_response.data);
+        free(challenge_id);
+        return 1;
+    }
+
+    // Add sudo headers
+    headers = curl_slist_append(headers, otp_header);
+    if (challenge_id) {
+        headers = curl_slist_append(headers, challenge_header);
+        free(challenge_id);
+        challenge_id = NULL;
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -5870,12 +5968,17 @@ static int handle_sudo_challenge(const char *response_data,
     } else if (strcmp(method, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
+    } else if (strcmp(method, "PATCH") == 0 || strcmp(method, "PUT") == 0) {
+        // Same verb as the challenged request; without this the retry fell
+        // through to a bodyless GET and never performed the update.
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
     }
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &retry_response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5926,7 +6029,11 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -5937,7 +6044,7 @@ static int destroy_service(const UnsandboxCredentials *creds, const char *servic
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -5991,12 +6098,16 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/lock", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/lock", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -6005,7 +6116,7 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6053,12 +6164,16 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unlock", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/unlock", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -6067,7 +6182,7 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6124,7 +6239,11 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/domains", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/domains", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     // Build JSON payload: {"action": ["domain1", "domain2"]}
     JsonBuilder jb;
@@ -6161,8 +6280,8 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     }
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "PUT", path, payload);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "PUT", path, payload);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
@@ -6171,7 +6290,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6242,14 +6361,18 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     char body[128];
     snprintf(body, sizeof(body), "{\"unfreeze_on_demand\":%s}", enabled ? "true" : "false");
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
@@ -6258,7 +6381,7 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6308,14 +6431,18 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     char body[128];
     snprintf(body, sizeof(body), "{\"show_freeze_page\":%s}", enabled ? "true" : "false");
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
@@ -6324,7 +6451,7 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6373,14 +6500,18 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     char body[64];
     snprintf(body, sizeof(body), "{\"vcpu\":%d}", vcpu);
 
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "PATCH", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PATCH");
@@ -6389,7 +6520,7 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6763,7 +6894,11 @@ static int service_env_status(const UnsandboxCredentials *creds, const char *ser
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -6773,7 +6908,7 @@ static int service_env_status(const UnsandboxCredentials *creds, const char *ser
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6866,7 +7001,11 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: text/plain");
@@ -6879,7 +7018,7 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -6947,7 +7086,11 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -6960,7 +7103,7 @@ static int service_env_export(const UnsandboxCredentials *creds, const char *ser
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7026,7 +7169,11 @@ static int service_env_delete(const UnsandboxCredentials *creds, const char *ser
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -7037,7 +7184,7 @@ static int service_env_delete(const UnsandboxCredentials *creds, const char *ser
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7122,7 +7269,11 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/redeploy", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/redeploy", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     // Check if bootstrap is a file or URL
     char *bootstrap_content = NULL;
@@ -7188,7 +7339,7 @@ static int redeploy_service(const UnsandboxCredentials *creds, const char *servi
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     printf("Redeploying service '%s'...\n", service_id);
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7249,7 +7400,11 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     // Build JSON payload using growable JsonBuilder
     JsonBuilder jb;
@@ -7278,7 +7433,7 @@ static int execute_service(const UnsandboxCredentials *creds, const char *servic
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7389,7 +7544,7 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
 
     long http_code = 0;
@@ -7446,13 +7601,20 @@ static char* execute_service_capture(const UnsandboxCredentials *creds, const ch
         // Regenerate auth headers each poll to keep timestamp fresh
         headers = NULL;
         headers = add_hmac_auth_headers(headers, creds, "GET", job_path, NULL);
+        if (hmac_headers_failed(headers, creds)) {
+            // Deterministic: stop polling instead of sending unsigned requests.
+            curl_easy_cleanup(curl);
+            free(job_response.data);
+            free(job_id);
+            return NULL;
+        }
 
         curl_easy_setopt(curl, CURLOPT_URL, job_url);
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &job_response);
 
-        res = curl_easy_perform(curl);
+        res = un_signed_perform(curl, headers, creds);
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
         curl_slist_free_all(headers);
@@ -7515,7 +7677,7 @@ static int list_snapshots(const UnsandboxCredentials *creds) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7636,7 +7798,11 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -7646,7 +7812,7 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7731,7 +7897,11 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -7742,7 +7912,7 @@ static int delete_snapshot(const UnsandboxCredentials *creds, const char *snapsh
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7797,12 +7967,16 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/lock", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/lock", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -7811,7 +7985,7 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7860,12 +8034,16 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/unlock", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/unlock", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     const char *body = "{}";
     struct curl_slist *headers = NULL;
-    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", path, body);
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -7874,7 +8052,7 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -7930,7 +8108,11 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -7962,7 +8144,7 @@ static int create_session_snapshot(const UnsandboxCredentials *creds, const char
     fprintf(stderr, "Creating snapshot of session %s...", session_id);
     fflush(stderr);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
 
     long http_code = 0;
@@ -8031,7 +8213,11 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8063,7 +8249,7 @@ static int create_service_snapshot(const UnsandboxCredentials *creds, const char
     fprintf(stderr, "Creating snapshot of service %s...", service_id);
     fflush(stderr);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
 
     long http_code = 0;
@@ -8131,7 +8317,11 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/restore", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/restore", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8147,7 +8337,7 @@ static int restore_from_snapshot(const UnsandboxCredentials *creds, const char *
     fprintf(stderr, "Restoring %s from snapshot %s...", type ? type : "snapshot", snapshot_id);
     fflush(stderr);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -8202,7 +8392,11 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     // Build payload using growable JsonBuilder
     JsonBuilder jb;
@@ -8241,7 +8435,7 @@ static int clone_snapshot(const UnsandboxCredentials *creds, const char *snapsho
     fprintf(stderr, "Cloning snapshot %s to create new %s...", snapshot_id, clone_type);
     fflush(stderr);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
 
     long http_code = 0;
@@ -8364,7 +8558,7 @@ static char* image_publish(const UnsandboxCredentials *creds, const char *source
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8407,11 +8601,16 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
 
     char url[1024];
     char path[512];
+    int url_rc;
     if (filter_type && strlen(filter_type) > 0) {
-        un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter_type);
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter_type);
     } else {
-        snprintf(url, sizeof(url), "%s/images", API_BASE);
-        snprintf(path, sizeof(path), "/images");
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/images");
+    }
+    if (url_rc != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
     }
 
     struct curl_slist *headers = NULL;
@@ -8422,7 +8621,7 @@ static char* list_images(const UnsandboxCredentials *creds, const char *filter_t
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8464,7 +8663,11 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "GET", path, NULL);
@@ -8474,7 +8677,7 @@ static char* get_image(const UnsandboxCredentials *creds, const char *image_id) 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8515,7 +8718,11 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = add_hmac_auth_headers(headers, creds, "DELETE", path, NULL);
@@ -8526,7 +8733,7 @@ static int delete_image(const UnsandboxCredentials *creds, const char *image_id)
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -8577,7 +8784,11 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/lock", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/lock", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8589,7 +8800,7 @@ static int lock_image(const UnsandboxCredentials *creds, const char *image_id) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8638,7 +8849,11 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/unlock", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/unlock", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
@@ -8650,7 +8865,7 @@ static int unlock_image(const UnsandboxCredentials *creds, const char *image_id)
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -8701,7 +8916,11 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/visibility", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/visibility", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 1;
+    }
 
     JsonBuilder jb;
     jb_init(&jb);
@@ -8726,7 +8945,7 @@ static int set_image_visibility(const UnsandboxCredentials *creds, const char *i
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8808,7 +9027,7 @@ static int grant_image_access(const UnsandboxCredentials *creds, const char *ima
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8890,7 +9109,7 @@ static int revoke_image_access(const UnsandboxCredentials *creds, const char *im
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -8957,7 +9176,7 @@ static char* list_image_trusted(const UnsandboxCredentials *creds, const char *i
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -9028,7 +9247,7 @@ static int transfer_image(const UnsandboxCredentials *creds, const char *image_i
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -9082,7 +9301,11 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/spawn", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/spawn", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
     JsonBuilder jb;
@@ -9121,7 +9344,7 @@ static char* spawn_from_image(const UnsandboxCredentials *creds, const char *ima
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -9164,7 +9387,11 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/clone", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s/clone", image_id) != 0) {
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return NULL;
+    }
 
     // Build JSON body dynamically (escapes all fields, prevents stack overflow and JSON injection)
     JsonBuilder jb;
@@ -9197,7 +9424,7 @@ static char* clone_image(const UnsandboxCredentials *creds, const char *image_id
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -9905,10 +10132,24 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = add_hmac_auth_headers(headers, creds, "POST", path, "{}");
+    if (hmac_headers_failed(headers, creds)) {
+        // Never send the rotation unsigned.
+        curl_easy_cleanup(curl);
+        free(response.data);
+        return 0;
+    }
     char otp_header[256], ch_header[512];
     if (otp) {
-        snprintf(otp_header, sizeof(otp_header), "X-Sudo-OTP: %s", otp);
-        snprintf(ch_header, sizeof(ch_header), "X-Sudo-Challenge: %s", challenge ? challenge : "");
+        int on = snprintf(otp_header, sizeof(otp_header), "X-Sudo-OTP: %s", otp);
+        int cn = snprintf(ch_header, sizeof(ch_header), "X-Sudo-Challenge: %s", challenge ? challenge : "");
+        if (on < 0 || (size_t)on >= sizeof(otp_header) ||
+            cn < 0 || (size_t)cn >= sizeof(ch_header)) {
+            fprintf(stderr, "Error: OTP or challenge id too long\n");
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            free(response.data);
+            return 0;
+        }
         headers = curl_slist_append(headers, otp_header);
         headers = curl_slist_append(headers, ch_header);
     }
@@ -9924,7 +10165,7 @@ static long rotate_secret_post(const UnsandboxCredentials *creds, const char *ot
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &rotate_retry_after);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(headers);
@@ -10211,7 +10452,7 @@ static int validate_api_key(const UnsandboxCredentials *creds) {
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &validate_retry_after);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -11167,7 +11408,7 @@ char *unsandbox_logs_fetch(
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11288,7 +11529,7 @@ int unsandbox_logs_stream(
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
 
     stream_interrupted = 0;
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11410,7 +11651,7 @@ unsandbox_result_t *unsandbox_execute(
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11515,7 +11756,7 @@ char *unsandbox_execute_async(
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11598,7 +11839,11 @@ unsandbox_job_t *unsandbox_get_job(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11624,7 +11869,7 @@ unsandbox_job_t *unsandbox_get_job(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11678,7 +11923,11 @@ int unsandbox_cancel_job(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/jobs/%s", job_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return -1;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -11705,7 +11954,7 @@ int unsandbox_cancel_job(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11810,7 +12059,7 @@ unsandbox_job_list_t *unsandbox_list_jobs(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11865,7 +12114,7 @@ unsandbox_languages_t *unsandbox_get_languages(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -11986,7 +12235,7 @@ unsandbox_session_list_t *unsandbox_session_list(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12063,7 +12312,11 @@ unsandbox_session_t *unsandbox_session_get(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s", session_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12089,7 +12342,7 @@ unsandbox_session_t *unsandbox_session_get(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12184,7 +12437,7 @@ unsandbox_session_t *unsandbox_session_create(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -12254,7 +12507,12 @@ unsandbox_result_t *unsandbox_session_execute(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/execute", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/execute", session_id) != 0) {
+        set_last_error("Request URL too long");
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12285,7 +12543,7 @@ unsandbox_result_t *unsandbox_session_execute(
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12360,7 +12618,7 @@ unsandbox_service_list_t *unsandbox_service_list(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12407,8 +12665,8 @@ unsandbox_service_list_t *unsandbox_service_list(
                 list->services[i].ports = extract_json_string(pos, "ports");
                 list->services[i].domains = extract_json_string(pos, "domains");
                 list->services[i].vcpu = (int)extract_json_number(pos, "vcpu");
-                list->services[i].locked = (int)extract_json_number(pos, "locked");
-                list->services[i].unfreeze_on_demand = (int)extract_json_number(pos, "unfreeze_on_demand");
+                list->services[i].locked = extract_json_bool(pos, "locked") == 1;
+                list->services[i].unfreeze_on_demand = extract_json_bool(pos, "unfreeze_on_demand") == 1;
                 list->services[i].created_at = extract_json_number(pos, "created_at");
                 list->services[i].last_activity = extract_json_number(pos, "last_activity");
 
@@ -12442,7 +12700,11 @@ unsandbox_service_t *unsandbox_service_get(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s", service_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12468,7 +12730,7 @@ unsandbox_service_t *unsandbox_service_get(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12497,8 +12759,8 @@ unsandbox_service_t *unsandbox_service_get(
     service->ports = extract_json_string(response.data, "ports");
     service->domains = extract_json_string(response.data, "domains");
     service->vcpu = (int)extract_json_number(response.data, "vcpu");
-    service->locked = (int)extract_json_number(response.data, "locked");
-    service->unfreeze_on_demand = (int)extract_json_number(response.data, "unfreeze_on_demand");
+    service->locked = extract_json_bool(response.data, "locked") == 1;
+    service->unfreeze_on_demand = extract_json_bool(response.data, "unfreeze_on_demand") == 1;
     service->created_at = extract_json_number(response.data, "created_at");
     service->last_activity = extract_json_number(response.data, "last_activity");
 
@@ -12558,7 +12820,12 @@ unsandbox_result_t *unsandbox_service_execute(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/execute", service_id) != 0) {
+        set_last_error("Request URL too long");
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12589,7 +12856,7 @@ unsandbox_result_t *unsandbox_service_execute(
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (timeout_ms > 0) ? (timeout_ms / 1000 + 30) : 120L);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12647,7 +12914,11 @@ char *unsandbox_service_env_get(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env", service_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12673,7 +12944,7 @@ char *unsandbox_service_env_get(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12712,7 +12983,11 @@ char *unsandbox_service_env_export(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/env/export", service_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12741,7 +13016,7 @@ char *unsandbox_service_env_export(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12801,7 +13076,7 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12844,8 +13119,8 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
                 list->snapshots[i].name = extract_json_string(pos, "name");
                 list->snapshots[i].type = extract_json_string(pos, "type");
                 list->snapshots[i].source_id = extract_json_string(pos, "source_id");
-                list->snapshots[i].hot = (int)extract_json_number(pos, "hot");
-                list->snapshots[i].locked = (int)extract_json_number(pos, "locked");
+                list->snapshots[i].hot = extract_json_bool(pos, "hot") == 1;
+                list->snapshots[i].locked = extract_json_bool(pos, "locked") == 1;
                 list->snapshots[i].created_at = extract_json_number(pos, "created_at");
                 list->snapshots[i].size_bytes = extract_json_number(pos, "size_bytes");
 
@@ -12879,7 +13154,11 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s", snapshot_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -12905,7 +13184,7 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -12930,8 +13209,8 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
     snapshot->name = extract_json_string(response.data, "name");
     snapshot->type = extract_json_string(response.data, "type");
     snapshot->source_id = extract_json_string(response.data, "source_id");
-    snapshot->hot = (int)extract_json_number(response.data, "hot");
-    snapshot->locked = (int)extract_json_number(response.data, "locked");
+    snapshot->hot = extract_json_bool(response.data, "hot") == 1;
+    snapshot->locked = extract_json_bool(response.data, "locked") == 1;
     snapshot->created_at = extract_json_number(response.data, "created_at");
     snapshot->size_bytes = extract_json_number(response.data, "size_bytes");
 
@@ -12977,7 +13256,12 @@ char *unsandbox_snapshot_session(
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/sessions/%s/snapshot", session_id) != 0) {
+        set_last_error("Request URL too long");
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -13007,7 +13291,7 @@ char *unsandbox_snapshot_session(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -13066,7 +13350,12 @@ char *unsandbox_snapshot_service(
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/services/%s/snapshot", service_id) != 0) {
+        set_last_error("Request URL too long");
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -13096,7 +13385,7 @@ char *unsandbox_snapshot_service(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -13165,7 +13454,12 @@ char *unsandbox_snapshot_clone(
 
     char url[1024];
     char path[256];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/snapshots/%s/clone", snapshot_id) != 0) {
+        set_last_error("Request URL too long");
+        free(payload);
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_LONG_TIMEOUT_S);
     if (!curl) {
@@ -13195,7 +13489,7 @@ char *unsandbox_snapshot_clone(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     free(payload);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -13241,11 +13535,16 @@ unsandbox_image_list_t *unsandbox_image_list(
 
     char url[1024];
     char path[512];
+    int url_rc;
     if (filter && strlen(filter) > 0) {
-        un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter);
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", filter);
     } else {
-        snprintf(url, sizeof(url), "%s/images", API_BASE);
-        snprintf(path, sizeof(path), "/images");
+        url_rc = un_api_url_path(url, sizeof(url), path, sizeof(path), "/images");
+    }
+    if (url_rc != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
     }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
@@ -13272,7 +13571,7 @@ unsandbox_image_list_t *unsandbox_image_list(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -13318,7 +13617,7 @@ unsandbox_image_list_t *unsandbox_image_list(
                 list->images[i].source_type = extract_json_string(pos, "source_type");
                 list->images[i].source_id = extract_json_string(pos, "source_id");
                 list->images[i].owner_api_key = extract_json_string(pos, "owner_api_key");
-                list->images[i].locked = (int)extract_json_number(pos, "locked");
+                list->images[i].locked = extract_json_bool(pos, "locked") == 1;
                 list->images[i].created_at = extract_json_number(pos, "created_at");
                 list->images[i].size_bytes = extract_json_number(pos, "size_bytes");
 
@@ -13352,7 +13651,11 @@ unsandbox_image_t *unsandbox_image_get(
 
     char url[1024];
     char path[512];
-    un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id);
+    if (un_api_url_path(url, sizeof(url), path, sizeof(path), "/images/%s", image_id) != 0) {
+        set_last_error("Request URL too long");
+        free_credentials(creds);
+        return NULL;
+    }
 
     CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
     if (!curl) {
@@ -13378,7 +13681,7 @@ unsandbox_image_t *unsandbox_image_get(
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
@@ -13406,12 +13709,22 @@ unsandbox_image_t *unsandbox_image_get(
     image->source_type = extract_json_string(response.data, "source_type");
     image->source_id = extract_json_string(response.data, "source_id");
     image->owner_api_key = extract_json_string(response.data, "owner_api_key");
-    image->locked = (int)extract_json_number(response.data, "locked");
+    image->locked = extract_json_bool(response.data, "locked") == 1;
     image->created_at = extract_json_number(response.data, "created_at");
     image->size_bytes = extract_json_number(response.data, "size_bytes");
 
     free(response.data);
     return image;
+}
+
+// ID from a publish response: "id" / "image_id" on a synchronous 200/201,
+// or "job_id" when the API answers 202 Accepted and publishes asynchronously
+// ({"job_id":"job-...","status":"pending"}). NULL when none is present.
+static char *image_publish_result_id(const char *json) {
+    char *id = extract_json_string(json, "id");
+    if (!id) id = extract_json_string(json, "image_id");
+    if (!id) id = extract_json_string(json, "job_id");
+    return id;
 }
 
 char *unsandbox_image_publish(
@@ -13439,8 +13752,9 @@ char *unsandbox_image_publish(
         return NULL;
     }
 
-    char *image_id = extract_json_string(result, "id");
+    char *image_id = image_publish_result_id(result);
     free(result);
+    if (!image_id) set_last_error("Publish response carried no image or job id");
     return image_id;
 }
 
@@ -15260,7 +15574,7 @@ int main(int argc, char *argv[]) {
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
             curl_easy_setopt(curl, CURLOPT_USERAGENT, "un-cli/2.0");
 
-            CURLcode cres = curl_easy_perform(curl);
+            CURLcode cres = un_signed_perform(curl, hdrs, creds);
             long hcode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &hcode);
             curl_slist_free_all(hdrs);
@@ -15305,7 +15619,7 @@ int main(int argc, char *argv[]) {
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
             curl_easy_setopt(curl, CURLOPT_HEADERDATA, &jobs_retry_after);
 
-            CURLcode cres = curl_easy_perform(curl);
+            CURLcode cres = un_signed_perform(curl, hdrs, creds);
             long hcode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &hcode);
             curl_slist_free_all(hdrs);
@@ -15384,7 +15698,7 @@ int main(int argc, char *argv[]) {
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retry_after_header_callback);
             curl_easy_setopt(curl, CURLOPT_HEADERDATA, &jobs_retry_after);
 
-            CURLcode cres = curl_easy_perform(curl);
+            CURLcode cres = un_signed_perform(curl, hdrs, creds);
             long hcode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &hcode);
             curl_slist_free_all(hdrs);
@@ -16083,7 +16397,7 @@ jobs_cleanup:
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, curl_timeout);
 
     // Perform request
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = un_signed_perform(curl, headers, creds);
 
     if (res != CURLE_OK) {
         fprintf(stderr, "Error: request failed: %s\n", curl_easy_strerror(res));

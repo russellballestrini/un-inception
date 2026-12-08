@@ -412,7 +412,12 @@ static void run_mock_server(int listen_fd) {
         /* Route mock responses */
         if (strcmp(method, "POST") == 0 && strcmp(path, "/images") == 0) {
             /* #051: verify large payload + escaped injection did NOT inject raw "evil":true */
-            if (strstr(body, "\"evil\":true") != NULL) {
+            if (strstr(body, "\"src-async-202\"") != NULL) {
+                /* W26: asynchronous publish answers 202 with only a job_id */
+                send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-publish-1\",\"status\":\"pending\"}");
+            } else if (strstr(body, "\"src-image-id\"") != NULL) {
+                send_http_reply(cfd, 201, "Created", "{\"image_id\":\"img-alt-key\"}");
+            } else if (strstr(body, "\"evil\":true") != NULL) {
                 send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"unquoted injection detected\"}");
             } else if (strlen(body) > 8000 && strstr(body, "\\\"evil\\\":true") != NULL) {
                 send_http_reply(cfd, 201, "Created", "{\"id\":\"img-large-ok\"}");
@@ -574,6 +579,32 @@ static void run_mock_server(int listen_fd) {
             } else {
                 send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"bad clone payload\"}");
             }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services/svc-bool-true") == 0) {
+            /* W26: JSON booleans (true) — atoll("true") used to read these as 0 */
+            send_http_reply(cfd, 200, "OK",
+                            "{\"id\":\"svc-bool-true\",\"status\":\"running\",\"vcpu\":2,"
+                            "\"locked\": true,\"unfreeze_on_demand\":true}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services/svc-bool-false") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"id\":\"svc-bool-false\",\"status\":\"frozen\",\"vcpu\":1,"
+                            "\"locked\":false,\"unfreeze_on_demand\":null}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services/svc-unsigned") == 0) {
+            /* Reached only if a request went out despite failed HMAC signing */
+            send_http_reply(cfd, 200, "OK", "{\"id\":\"svc-unsigned\",\"status\":\"running\"}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"services\":[{\"id\":\"svc-a\",\"locked\":true,\"unfreeze_on_demand\":false},"
+                            "{\"id\":\"svc-b\",\"locked\":false,\"unfreeze_on_demand\":true}]}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots/snap-bool") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"id\":\"snap-bool\",\"hot\":true,\"locked\":true,\"size_bytes\":4096}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"snapshots\":[{\"id\":\"snap-a\",\"hot\":false,\"locked\":true},"
+                            "{\"id\":\"snap-b\",\"hot\":true,\"locked\":false}]}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/img-bool") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"id\":\"img-bool\",\"name\":\"b\",\"visibility\":\"private\",\"locked\":true}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/owned") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"images\":[{\"id\":\"img-owned-1\",\"name\":\"n1\",\"visibility\":\"private\"}]}");
@@ -830,6 +861,59 @@ static void test_http_and_library_contracts(void) {
     /* Library unsandbox_cancel_job captures body (no stdout leak) */
     CHECK(unsandbox_cancel_job("job-cancel-1", pk, sk) == 0,
           "unsandbox_cancel_job returns 0 on HTTP 200");
+
+    /* W26: lock / hot / unfreeze_on_demand are JSON booleans, not numbers */
+    unsandbox_service_t *svc_t = unsandbox_service_get("svc-bool-true", pk, sk);
+    CHECK(svc_t != NULL && svc_t->locked == 1 && svc_t->unfreeze_on_demand == 1 && svc_t->vcpu == 2,
+          "W26 unsandbox_service_get parses \"locked\":true / \"unfreeze_on_demand\":true as 1");
+    unsandbox_free_service(svc_t);
+
+    unsandbox_service_t *svc_f = unsandbox_service_get("svc-bool-false", pk, sk);
+    CHECK(svc_f != NULL && svc_f->locked == 0 && svc_f->unfreeze_on_demand == 0,
+          "W26 unsandbox_service_get parses false / null booleans as 0");
+    unsandbox_free_service(svc_f);
+
+    unsandbox_service_list_t *svc_list = unsandbox_service_list(pk, sk);
+    CHECK(svc_list != NULL && svc_list->count == 2 &&
+          svc_list->services[0].locked == 1 && svc_list->services[0].unfreeze_on_demand == 0 &&
+          svc_list->services[1].locked == 0 && svc_list->services[1].unfreeze_on_demand == 1,
+          "W26 unsandbox_service_list parses per-service JSON booleans");
+    unsandbox_free_service_list(svc_list);
+
+    unsandbox_snapshot_t *snap_b = unsandbox_snapshot_get("snap-bool", pk, sk);
+    CHECK(snap_b != NULL && snap_b->hot == 1 && snap_b->locked == 1 && snap_b->size_bytes == 4096,
+          "W26 unsandbox_snapshot_get parses \"hot\":true / \"locked\":true as 1");
+    unsandbox_free_snapshot(snap_b);
+
+    unsandbox_snapshot_list_t *snap_list = unsandbox_snapshot_list(pk, sk);
+    CHECK(snap_list != NULL && snap_list->count == 2 &&
+          snap_list->snapshots[0].hot == 0 && snap_list->snapshots[0].locked == 1 &&
+          snap_list->snapshots[1].hot == 1 && snap_list->snapshots[1].locked == 0,
+          "W26 unsandbox_snapshot_list parses per-snapshot JSON booleans");
+    unsandbox_free_snapshot_list(snap_list);
+
+    unsandbox_image_t *img_b = unsandbox_image_get("img-bool", pk, sk);
+    CHECK(img_b != NULL && img_b->locked == 1,
+          "W26 unsandbox_image_get parses \"locked\":true as 1");
+    unsandbox_free_image(img_b);
+
+    /* W26: async publish (202 {"job_id":...}) must return the job id, not NULL */
+    char *pub_async = unsandbox_image_publish("service", "src-async-202", "img", NULL, pk, sk);
+    CHECK(pub_async != NULL && strcmp(pub_async, "job-publish-1") == 0,
+          "W26 unsandbox_image_publish returns job_id from a 202 Accepted response");
+    free(pub_async);
+
+    char *pub_alt = unsandbox_image_publish("service", "src-image-id", "img", NULL, pk, sk);
+    CHECK(pub_alt != NULL && strcmp(pub_alt, "img-alt-key") == 0,
+          "W26 unsandbox_image_publish falls back to \"image_id\"");
+    free(pub_alt);
+
+    /* W26: a failed HMAC signing (control byte in the public key) must not
+     * send the request unauthenticated — the mock would answer 200. */
+    unsandbox_service_t *unsigned_svc = unsandbox_service_get("svc-unsigned", "unsb-pk-bad\x01key", sk);
+    CHECK(unsigned_svc == NULL,
+          "W26 signing failure aborts the request instead of sending it unsigned");
+    unsandbox_free_service(unsigned_svc);
 
     /* CLI tests against the local mock server */
     const char *cli_bin = (access("./un", X_OK) == 0) ? "./un" : "../un";

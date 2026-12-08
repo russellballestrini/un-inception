@@ -94,5 +94,23 @@ if [ -n "$pub_hits" ]; then
     fail=1
 fi
 
+# POST /images/:id/grant and /revoke take the other account's public key as
+# {"api_key": ...}; "trusted_api_key" is only a response / list field. A
+# request payload keyed "trusted_api_key" is silently ignored by the API, so
+# grant/revoke never take effect. Catch it as a quoted map/JSON key
+# ("k": / 'k' => / \"k\":) or a builder/put call argument ("k", value).
+# Reads stay legal: subscripts (["k"] / ['k']) never match the key pattern,
+# and get/fetch/dig/extract_json_* lookups are filtered out below.
+TAK_KEY_PAT="[\"'\`]trusted_api_key\\\\?[\"'\`][[:space:]]*(:|=>)"
+TAK_ARG_PAT="[\"']trusted_api_key\\\\?[\"'][[:space:]]*,"
+TAK_READ_PAT="(get|fetch|dig|extract_json_[a-z_]*|json_top_text)\\([^)]*[\"']trusted_api_key"
+tak_hits=$( { grep -nE -- "$TAK_KEY_PAT" $FILES 2>/dev/null
+              grep -nE -- "$TAK_ARG_PAT" $FILES 2>/dev/null | grep -vE -- "$TAK_READ_PAT"; } | sort -u)
+if [ -n "$tak_hits" ]; then
+    echo "FAIL: \"trusted_api_key\" used as a request payload key; image grant/revoke send {\"api_key\": ...}"
+    echo "$tak_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"
