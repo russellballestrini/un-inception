@@ -2399,7 +2399,7 @@ func ValidateKeys(creds *Credentials) <-chan ValidateKeysResult {
 	go func() {
 		defer close(resultChan)
 
-		response, err := makeRequest("POST", "/keys/validate", creds, map[string]interface{}{})
+		response, err := makeRequest("POST", "/keys/validate", creds, nil)
 		resultChan <- ValidateKeysResult{Data: response, Err: err}
 	}()
 

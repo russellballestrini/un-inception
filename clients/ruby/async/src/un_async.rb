@@ -1705,7 +1705,7 @@ module UnAsync
     def validate_keys(public_key: nil, secret_key: nil)
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', '/keys/validate', pk, sk, {})
+        make_request_sync('POST', '/keys/validate', pk, sk, nil)
       end
     end
 

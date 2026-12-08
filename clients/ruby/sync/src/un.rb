@@ -1678,7 +1678,7 @@ module Un
     def validate_keys(public_key: nil, secret_key: nil)
       pk, sk = resolve_credentials(public_key, secret_key)
       # Note: This endpoint is on the portal, not API, but we use same auth
-      make_request('POST', '/keys/validate', pk, sk, {})
+      make_request('POST', '/keys/validate', pk, sk, nil)
     end
 
     # ============================================================================

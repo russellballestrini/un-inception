@@ -1840,7 +1840,7 @@ class UnsandboxAsync {
      */
     public function validateKeys(?string $publicKey = null, ?string $secretKey = null): PromiseInterface {
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', '/keys/validate', $publicKey, $secretKey, []);
+        return $this->makeRequest('POST', '/keys/validate', $publicKey, $secretKey, null);
     }
 
     // =========================================================================

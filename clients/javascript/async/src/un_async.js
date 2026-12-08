@@ -1970,7 +1970,7 @@ async function validateKeys(publicKey, secretKey) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   // Note: This endpoint is on the portal (unsandbox.com), not the API
   // For SDK purposes, we'll call the API endpoint if available
-  return makeRequest('POST', '/keys/validate', publicKey, secretKey, {});
+  return makeRequest('POST', '/keys/validate', publicKey, secretKey, null);
 }
 
 // ============================================================================

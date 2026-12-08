@@ -3129,7 +3129,7 @@ public class UnsandboxAsync {
         String secretKey
     ) {
         String[] creds = resolveCredentials(publicKey, secretKey);
-        return makeRequest("POST", "/keys/validate", creds[0], creds[1], new LinkedHashMap<>());
+        return makeRequest("POST", "/keys/validate", creds[0], creds[1], null);
     }
 
     // ========================================================================
@@ -3982,6 +3982,7 @@ public class UnsandboxAsync {
         System.out.println("  --unlock ID           Allow deletion");
         System.out.println("  --execute ID CMD      Run command in service");
         System.out.println("  --redeploy ID         Re-run bootstrap");
+        System.out.println("  --resize ID           Resize (with -v/--vcpu N, 1-8)");
         System.out.println("  --snapshot ID         Create snapshot");
         System.out.println();
         System.out.println("Service Env Subcommand:");
@@ -4462,6 +4463,8 @@ public class UnsandboxAsync {
         String executeId = null;
         String executeCmd = null;
         String redeployId = null;
+        String resizeId = null;
+        String vcpuArg = null;
         String snapshotId = null;
         String domains = null;
         String setDomainsId = null;
@@ -4558,6 +4561,20 @@ public class UnsandboxAsync {
                     System.exit(2);
                 }
                 redeployId = args.get(++i);
+                i++;
+            } else if (arg.equals("--resize")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --resize requires an ID");
+                    System.exit(2);
+                }
+                resizeId = args.get(++i);
+                i++;
+            } else if (arg.equals("-v") || arg.equals("--vcpu")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: -v/--vcpu requires an argument");
+                    System.exit(2);
+                }
+                vcpuArg = args.get(++i);
                 i++;
             } else if (arg.equals("--snapshot")) {
                 if (i + 1 >= args.size()) {
@@ -4660,6 +4677,21 @@ public class UnsandboxAsync {
                 int finalCode = (rc == 0) ? 0 : ((rc >= 1 && rc <= 255) ? rc : 1);
                 System.exit(finalCode);
             }
+        } else if (resizeId != null) {
+            int resizeVcpu = vcpu;
+            if (vcpuArg != null) {
+                try {
+                    resizeVcpu = Integer.parseInt(vcpuArg.trim());
+                } catch (NumberFormatException e) {
+                    resizeVcpu = 0;
+                }
+            }
+            if (resizeVcpu < 1 || resizeVcpu > 8) {
+                System.err.println("Error: --vcpu must be between 1 and 8");
+                System.exit(1);
+            }
+            resizeService(resizeId, resizeVcpu, publicKey, secretKey).join();
+            System.out.println("Service resized: " + resizeId + " (" + resizeVcpu + " vCPU)");
         } else if (redeployId != null) {
             redeployService(redeployId, publicKey, secretKey).get();
             System.out.println("Service redeployed: " + redeployId);
