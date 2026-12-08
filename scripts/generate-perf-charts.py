@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across 44 programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 """
@@ -133,7 +133,7 @@ ax.set_yticks(y_pos)
 ax.set_yticklabels(names, fontsize=9)
 ax.invert_yaxis()
 ax.set_xlabel('Duration (seconds)', fontsize=12)
-ax.set_title(f'UN Inception v{tag} - Test Duration by Language\n42 Languages • 638 Tests • 100% Pass Rate',
+ax.set_title(f'UN Inception v{tag} - Test Duration by Language\n{len(names)} Languages',
              fontsize=14, fontweight='bold', color='#fff', pad=20)
 
 # Legend
@@ -218,7 +218,7 @@ ax.axvline(np.median(durations), color='#00d4ff', linestyle=':',
 
 ax.set_xlabel('Duration (seconds)', fontsize=12)
 ax.set_ylabel('Number of Languages', fontsize=12)
-ax.set_title(f'UN Inception v{tag} - Test Duration Distribution\n42 Languages',
+ax.set_title(f'UN Inception v{tag} - Test Duration Distribution\n{len(names)} Languages',
              fontsize=14, fontweight='bold', color='#fff', pad=15)
 ax.legend(facecolor='#1a1a2e', edgecolor='#444', labelcolor='#eee')
 

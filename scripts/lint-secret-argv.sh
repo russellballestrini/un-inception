@@ -216,6 +216,70 @@ if [ -n "$spatch_hits" ]; then
     fail=1
 fi
 
+# Dead snapshot-create route (Wave 30 regression gate). The API has no
+# POST /snapshots: snapshots are taken with POST /sessions/:id/snapshot or
+# POST /services/:id/snapshot (body {"hot": ..., "name": ...}, response "id").
+# GET /snapshots (list) stays legal, so flag a bare "/snapshots" route string
+# only when a POST method sits on or near the same line.
+snap_hits=$(route_near_method "/snapshots[\\\\]?[\"'\`]" '(^|[^A-Za-z_])(POST|Post)([^A-Za-z_]|$)|[Pp]ost[(]|-post[[:space:]]' 3)
+if [ -n "$snap_hits" ]; then
+    echo "FAIL: POST /snapshots is not an API route; use POST /sessions/:id/snapshot or POST /services/:id/snapshot"
+    echo "$snap_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# V temp paths must carry a CSPRNG nonce (crypto.rand bytes, hex encoded), never
+# a guessable pid / clock value that another local user can pre-plant.
+V_FILES=$(echo "$FILES" | grep -E '\.v$')
+vtmp_hits=$([ -n "$V_FILES" ] && grep -nHE -- '\$\{os\.getpid\(\)\}|\$\{time\.now\(\)\.unix_nano\(\)\}' $V_FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT")
+if [ -n "$vtmp_hits" ]; then
+    echo "FAIL: predictable V temp path (\${os.getpid()} / unix_nano); name it with rand.bytes(16) hex, mode 0o700, retry on EEXIST"
+    echo "$vtmp_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Dead POST /execute payload keys: the API reads "input_files" and
+# "return_artifact"; a request map keyed "files" or "artifacts" is silently
+# ignored, so input files never arrive and artifacts never come back. CLI
+# option tables ($opts['artifacts']) are not request payloads and never match.
+EXEC_KEY_PAT="(^|[^A-Za-z0-9_])\\\$?(data|payload|body|params|request|req)\\[[\"'](files|artifacts)[\"']\\][[:space:]]*=[^=]|[\"']artifacts[\"'][[:space:]]*(:|=>)[[:space:]]*(true|True|TRUE|1|#t)"
+xkey_hits=$(grep -nHE -- "$EXEC_KEY_PAT" $FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT")
+if [ -n "$xkey_hits" ]; then
+    echo "FAIL: dead /execute payload key (\"files\" / \"artifacts\"); send \"input_files\" and \"return_artifact\""
+    echo "$xkey_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# execute_async / executeAsync / ExecuteAsync / execute-async must submit to
+# POST /execute/async; POST /execute blocks until the job ends, so an "async"
+# call that hits it is a blocking call in disguise. For every exact "/execute"
+# route string, walk back (max 30 lines) to its enclosing definition: flag it
+# when we meet an async-execute name (not session/service ...ExecuteAsync)
+# before any other definition line.
+async_hits=$(awk '
+    # No single-quote comment form here: Ruby / PHP route lines open with one.
+    function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|#|;|--|\(\*|\*|%|\\|!|\{-)/ }
+    function isdef(s) {
+        return s ~ /^[[:space:]]*((pub(lic)?|private|protected|internal|static|export|async|override|inline)[[:space:]]+)*(def|defp|fn|func|function|sub|fun|proc|method)[[:space:]]+[A-Za-z_]/ \
+            || s ~ /<-[[:space:]]*function/ || s ~ /^\(def/
+    }
+    FNR == 1 { split("", L) }
+    {
+        L[FNR] = $0
+        if (iscomment($0)) next
+        if ($0 !~ /\/execute([\\]?["`'"'"']|:)/) next
+        for (j = FNR; j >= 1 && j >= FNR - 30; j--) {
+            if (iscomment(L[j])) continue
+            if (L[j] ~ /(^|[^A-Za-z0-9_-])(execute_async|executeAsync|ExecuteAsync|execute-async)/) { print FILENAME ":" FNR ":" $0; break }
+            if (j < FNR && isdef(L[j])) break
+        }
+    }' $FILES 2>/dev/null)
+if [ -n "$async_hits" ]; then
+    echo "FAIL: execute_async / executeAsync posts to \"/execute\" (blocking); submit async jobs to POST /execute/async"
+    echo "$async_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 # Lisp / Clojure SDKs must not build secret headers as "-H" (format/str ...)
 # argv pairs: auth and sudo headers belong in a dedicated secret header list
 # that only ever reaches curl through a private 0600 -K config.

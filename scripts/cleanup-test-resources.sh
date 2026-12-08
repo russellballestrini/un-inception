@@ -12,7 +12,7 @@
 #   HARMONY    Minimal waste, self-renewing systems with diverse thriving connections
 #   LOVE       Be yourself without hurting others, cooperation through natural law
 #
-# This software contributes to that vision by enabling code execution across 42+ programming languages through a unified interface, accessible to all.
+# This software contributes to that vision by enabling code execution across 44 programming languages through a unified interface, accessible to all.
 # Code is seeds to sprout on any abandoned technology.
 
 # Fast parallel cleanup of orphaned test resources

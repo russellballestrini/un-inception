@@ -2107,7 +2107,7 @@ function execute_async(language::String, code::String;
         payload["network_mode"] = network
     end
 
-    result = api_request("/execute", pk, sk, method="POST", data=payload)
+    result = api_request("/execute/async", pk, sk, method="POST", data=payload)
     return get(result, "job_id", "")
 end
 

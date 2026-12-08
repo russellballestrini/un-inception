@@ -466,13 +466,27 @@ execute_file(Filename) :-
     execute_source(Language, Filename).
 
 % Inline code: un.pro -s LANG 'CODE' (CLI_SPEC.md -s/--shell). Our code goes
-% through a temp file so the shared execute flow reads it with jq -Rs.
+% through a temp file so the shared execute flow reads it with jq -Rs. The
+% file is owner-only (0600) before any code is written to it, and
+% setup_call_cleanup removes it on success, failure, error or exception.
 execute_inline(Language, Code) :-
+    setup_call_cleanup(
+        inline_tmp_file(TmpFile, Stream),
+        (   write(Stream, Code),
+            close(Stream),
+            execute_source(Language, TmpFile)
+        ),
+        (   catch(close(Stream), _, true),
+            catch(delete_file(TmpFile), _, true)
+        )).
+
+inline_tmp_file(TmpFile, Stream) :-
     tmp_file_stream(text, TmpFile, Stream),
-    write(Stream, Code),
-    close(Stream),
-    execute_source(Language, TmpFile),
-    delete_file(TmpFile).
+    catch(chmod(TmpFile, 0o600), Error,
+          (   catch(close(Stream), _, true),
+              catch(delete_file(TmpFile), _, true),
+              throw(Error)
+          )).
 
 execute_source(Language, Filename) :-
     % Get API keys

@@ -1608,9 +1608,17 @@ fn write_private_atomic_mode(path string, content string, mode int) ! {
 	base := os.file_name(path)
 	mut stage := ''
 	mut made := false
-	for _ in 0 .. 8 {
-		stage = os.join_path(dir, '.${base}.${os.getpid()}.${time.now().unix_nano()}.tmp')
-		os.mkdir(stage, os.MkdirParams{ mode: 0o700 }) or { continue }
+	// CSPRNG nonce (never a guessable pid / clock value); os.mkdir fails on an
+	// existing name, so we retry only on collision, up to 16 attempts.
+	for _ in 0 .. 16 {
+		nonce := rand.bytes(16) or { return error('cannot read random bytes: ${err}') }
+		stage = os.join_path(dir, '.${base}.${nonce.hex()}.tmp')
+		os.mkdir(stage, os.MkdirParams{ mode: 0o700 }) or {
+			if os.exists(stage) || os.is_link(stage) {
+				continue
+			}
+			return error('cannot create private temp dir ${stage}: ${err}')
+		}
 		made = true
 		break
 	}
