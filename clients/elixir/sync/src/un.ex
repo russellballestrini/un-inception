@@ -502,7 +502,7 @@ defmodule Un do
     input_files = Keyword.get(opts, :input_files, [])
 
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
-    domains_json = if domains, do: ",\"domains\":\"#{escape_json(domains)}\"", else: ""
+    domains_json = if domains, do: ",\"custom_domains\":[#{domains_json_list(domains)}]", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
@@ -565,7 +565,10 @@ defmodule Un do
   """
   @spec service_set_unfreeze_on_demand(String.t(), boolean(), keyword()) :: boolean()
   def service_set_unfreeze_on_demand(service_id, enabled, opts \\ []) do
-    json = "{\"unfreeze_on_demand\":#{enabled}}"
+    unless is_boolean(enabled),
+      do: raise(ArgumentError, "invalid enabled #{inspect(enabled)} (expected true or false)")
+
+    json = "{\"unfreeze_on_demand\":#{if enabled, do: "true", else: "false"}}"
     response = api_patch("/services/#{validate_resource_id!(service_id)}", json, opts)
     not String.contains?(response, "\"error\"")
   end
@@ -596,8 +599,8 @@ defmodule Un do
   """
   @spec service_execute(String.t(), String.t(), keyword()) :: result()
   def service_execute(service_id, command, opts \\ []) do
-    timeout_ms = Keyword.get(opts, :timeout_ms)
-    timeout_json = if timeout_ms, do: ",\"timeout_ms\":#{timeout_ms}", else: ""
+    timeout = Keyword.get(opts, :timeout) || Keyword.get(opts, :timeout_ms)
+    timeout_json = if timeout, do: ",\"timeout\":#{validate_positive_int!(timeout, "timeout")}", else: ""
     json = "{\"command\":\"#{escape_json(command)}\"#{timeout_json}}"
     response = api_post("/services/#{validate_resource_id!(service_id)}/execute", json, opts)
     parse_result(response)
@@ -634,7 +637,7 @@ defmodule Un do
   @spec service_env_export(String.t(), keyword()) :: String.t()
   def service_env_export(service_id, opts \\ []) do
     response = api_post("/services/#{validate_resource_id!(service_id)}/env/export", "{}", opts)
-    extract_json_value(response, "content") || ""
+    extract_json_value(response, "env") || extract_json_value(response, "content") || ""
   end
 
   @doc """
@@ -776,9 +779,11 @@ defmodule Un do
   def image_list(opts \\ []) do
     filter = Keyword.get(opts, :filter)
     endpoint =
-      if filter in [nil, ""],
-        do: "/images",
-        else: "/images/#{URI.encode(filter, &URI.char_unreserved?/1)}"
+      cond do
+        filter in [nil, ""] -> "/images"
+        filter in ["owned", "shared", "public"] -> "/images/#{filter}"
+        true -> raise ArgumentError, "invalid image filter #{inspect(filter)} (expected owned, shared, or public)"
+      end
     api_get(endpoint, opts)
   end
 
@@ -882,7 +887,7 @@ defmodule Un do
   @spec image_list_trusted(String.t(), keyword()) :: [String.t()]
   def image_list_trusted(image_id, opts \\ []) do
     response = api_get("/images/#{validate_resource_id!(image_id)}/trusted", opts)
-    extract_json_array(response, "trusted_keys")
+    trusted_keys_from_response(response)
   end
 
   @doc """
@@ -1431,10 +1436,10 @@ defmodule Un do
 
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
-    ttl_json = if ttl, do: ",\"ttl\":#{ttl}", else: ""
+    ttl_json = if ttl, do: ",\"ttl\":#{validate_positive_int!(ttl, "ttl")}", else: ""
     env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{escape_json(k)}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
     input_files_json = build_input_files_json(input_files)
-    artifacts_json = if return_artifacts, do: ",\"return_artifacts\":true", else: ""
+    artifacts_json = if return_artifacts, do: ",\"return_artifact\":true", else: ""
     os_json = os_json(Keyword.get(opts, :os))
 
     "{\"language\":\"#{escape_json(language)}\",\"code\":\"#{escape_json(code)}\"#{network_json}#{vcpu_json}#{ttl_json}#{env_json}#{input_files_json}#{artifacts_json}#{os_json}}"
@@ -1465,6 +1470,29 @@ defmodule Un do
   @spec validate_vcpu!(pos_integer()) :: pos_integer()
   def validate_vcpu!(vcpu) when is_integer(vcpu) and vcpu > 0, do: vcpu
   def validate_vcpu!(vcpu), do: raise(ArgumentError, "invalid vcpu #{inspect(vcpu)} (expected a positive integer)")
+
+  # Positive-integer check for numbers spliced raw into request JSON (ttl, timeout)
+  defp validate_positive_int!(n, _name) when is_integer(n) and n > 0, do: n
+  defp validate_positive_int!(n, name), do: raise(ArgumentError, "invalid #{name} #{inspect(n)} (expected a positive integer)")
+
+  # trusted_keys (fallback: trusted) from an /images/{id}/trusted response.
+  # Elements may be strings or objects carrying an api_key field.
+  defp trusted_keys_from_response(response) do
+    data = parse_json_map(response)
+    list =
+      case data["trusted_keys"] || data["trusted"] do
+        l when is_list(l) -> l
+        _ -> []
+      end
+
+    list
+    |> Enum.map(fn
+      %{} = m -> m["api_key"]
+      k when is_binary(k) -> k
+      _ -> nil
+    end)
+    |> Enum.filter(&is_binary/1)
+  end
 
   # CLI wrappers: print a clean error and exit 1 instead of raising
   defp cli_resource_id(id) do
@@ -1611,7 +1639,9 @@ defmodule Un do
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
     IO.puts("               --publish ID --source-type TYPE, --visibility ID MODE,")
-    IO.puts("               --spawn ID, --clone ID, --name NAME, --ports PORTS")
+    IO.puts("               --spawn ID, --clone ID, --name NAME, --ports PORTS,")
+    IO.puts("               --owned, --shared, --public, --description TEXT,")
+    IO.puts("               --grant ID KEY, --revoke ID KEY, --trusted ID, --transfer ID KEY")
     IO.puts("Languages options: --json (output as JSON array)")
     System.halt(1)
   end
@@ -1904,7 +1934,7 @@ defmodule Un do
 
   defp service_command(["env", "export", service_id | _]) do
     response = cli_service_env_export(service_id)
-    content = extract_json_value(response, "content")
+    content = extract_json_value(response, "env") || extract_json_value(response, "content")
     if content, do: IO.write(content)
   end
 
@@ -2050,6 +2080,61 @@ defmodule Un do
     IO.puts(response)
   end
 
+  defp image_command([filter_flag | _]) when filter_flag in ["--owned", "--shared", "--public"] do
+    filter = String.trim_leading(filter_flag, "-")
+    unless filter in ["owned", "shared", "public"] do
+      IO.puts(:stderr, "#{@red}Error: invalid image filter '#{filter}' (expected owned, shared, or public)#{@reset}")
+      System.halt(1)
+    end
+    api_key = get_api_key()
+    response = curl_get(api_key, "/images/#{filter}")
+    IO.puts(response)
+  end
+
+  defp image_command(["--grant", image_id, key | _]) do
+    api_key = get_api_key()
+    json = "{\"api_key\":\"#{escape_json(key)}\"}"
+    response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/grant", json)
+    cli_image_check_error(response)
+    IO.puts("#{@green}Image #{image_id} access granted to #{key}#{@reset}")
+  end
+
+  defp image_command(["--revoke", image_id, key | _]) do
+    api_key = get_api_key()
+    json = "{\"api_key\":\"#{escape_json(key)}\"}"
+    response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/revoke", json)
+    cli_image_check_error(response)
+    IO.puts("#{@green}Image #{image_id} access revoked from #{key}#{@reset}")
+  end
+
+  defp image_command(["--transfer", image_id, key | _]) do
+    api_key = get_api_key()
+    json = "{\"to_api_key\":\"#{escape_json(key)}\"}"
+    response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/transfer", json)
+    cli_image_check_error(response)
+    IO.puts("#{@green}Image #{image_id} transferred to #{key}#{@reset}")
+  end
+
+  defp image_command(["--trusted", image_id | _]) do
+    api_key = get_api_key()
+    response = curl_get(api_key, "/images/#{cli_resource_id(image_id)}/trusted")
+    cli_image_check_error(response)
+    case trusted_keys_from_response(response) do
+      [] -> IO.puts("No trusted API keys.")
+      keys -> Enum.each(keys, &IO.puts/1)
+    end
+  end
+
+  defp image_command([flag | _]) when flag in ["--grant", "--revoke", "--transfer"] do
+    IO.puts(:stderr, "#{@red}Error: #{flag} requires ID KEY#{@reset}")
+    System.halt(1)
+  end
+
+  defp image_command(["--trusted" | _]) do
+    IO.puts(:stderr, "#{@red}Error: --trusted requires ID#{@reset}")
+    System.halt(1)
+  end
+
   defp image_command(["--info", image_id | _]) do
     api_key = get_api_key()
     response = curl_get(api_key, "/images/#{cli_resource_id(image_id)}")
@@ -2100,8 +2185,10 @@ defmodule Un do
     end
     api_key = get_api_key()
     name = get_opt(rest, "--name", nil, nil)
+    description = get_opt(rest, "--description", nil, nil)
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
-    json = "{\"source_type\":\"#{escape_json(source_type)}\",\"source_id\":\"#{escape_json(source_id)}\"#{name_json}}"
+    desc_json = if description, do: ",\"description\":\"#{escape_json(description)}\"", else: ""
+    json = "{\"source_type\":\"#{escape_json(source_type)}\",\"source_id\":\"#{escape_json(source_id)}\"#{name_json}#{desc_json}}"
     response = curl_post(api_key, "/images", json)
     IO.puts("#{@green}Image published#{@reset}")
     IO.puts(response)
@@ -2130,15 +2217,28 @@ defmodule Un do
   defp image_command(["--clone", image_id | rest]) do
     api_key = get_api_key()
     name = get_opt(rest, "--name", nil, nil)
-    json = if name, do: "{\"name\":\"#{escape_json(name)}\"}", else: "{}"
+    description = get_opt(rest, "--description", nil, nil)
+    name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
+    desc_json = if description, do: "\"description\":\"#{escape_json(description)}\"", else: ""
+    parts = [name_json, desc_json] |> Enum.filter(&(&1 != "")) |> Enum.join(",")
+    json = "{#{parts}}"
     response = curl_post(api_key, "/images/#{cli_resource_id(image_id)}/clone", json)
     IO.puts("#{@green}Image cloned#{@reset}")
     IO.puts(response)
   end
 
   defp image_command(_) do
-    IO.puts(:stderr, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID")
+    IO.puts(:stderr, "Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID [--description TEXT], --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY")
     System.halt(1)
+  end
+
+  # Print the API error (if any) and exit 1 so image access commands never report false success
+  defp cli_image_check_error(response) do
+    data = parse_json_map(response)
+    if is_binary(data["error"]) and data["error"] != "" do
+      IO.puts(:stderr, "#{@red}Error: #{data["error"]}#{@reset}")
+      System.halt(1)
+    end
   end
 
   # Languages cache functions
@@ -2836,6 +2936,17 @@ defmodule Un do
   end
 
   # Ports go into JSON unquoted, so every token must be an integer 1..65535.
+  # Custom domains (list or comma-separated string) -> JSON array body of escaped strings
+  defp domains_json_list(domains) do
+    case domains do
+      l when is_list(l) -> Enum.map(l, &to_string/1)
+      d -> d |> to_string() |> String.split(",")
+    end
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.map_join(",", &"\"#{escape_json(&1)}\"")
+  end
+
   defp ports_json_list(ports) do
     tokens =
       case ports do

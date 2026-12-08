@@ -580,7 +580,8 @@
 
 (defun service-env-export (api-key service-id)
   (let* ((response (curl-post api-key (format nil "/services/~a/env/export" (validate-resource-id service-id)) "{}"))
-         (content (parse-json-field response "content")))
+         (content (or (parse-json-field response "env")
+                      (parse-json-field response "content"))))
     (when content (format t "~a" content))))
 
 (defun service-env-delete (api-key service-id)
@@ -1249,23 +1250,38 @@
   (let* ((api-key (get-api-key))
          (json (format nil "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format nil "/images/~a/grant" (validate-resource-id id)) json)
-    (format t "~aAccess granted to: ~a~a~%" *green* trusted-key *reset*)))
+    (format t "~aImage ~a access granted to ~a~a~%" *green* id trusted-key *reset*)))
 
 (defun image-revoke-access (id trusted-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"api_key\":\"~a\"}" (escape-json trusted-key))))
     (curl-post api-key (format nil "/images/~a/revoke" (validate-resource-id id)) json)
-    (format t "~aAccess revoked from: ~a~a~%" *green* trusted-key *reset*)))
+    (format t "~aImage ~a access revoked from ~a~a~%" *green* id trusted-key *reset*)))
 
 (defun image-list-trusted (id)
-  (let ((api-key (get-api-key)))
-    (format t "~a~%" (curl-get api-key (format nil "/images/~a/trusted" (validate-resource-id id))))))
+  "GET /images/{id}/trusted; print one key per line from trusted_keys (fallback trusted).
+   Elements may be strings or objects (print their api_key)."
+  (let* ((api-key (get-api-key))
+         (response (curl-get api-key (format nil "/images/~a/trusted" (validate-resource-id id))))
+         (json (json-parse (or response "")))
+         (keys (cond
+                 ((vectorp json) json)
+                 ((consp json) (or (json-get json "trusted_keys") (json-get json "trusted")))
+                 (t nil)))
+         (key-list (if (and (vectorp keys) (not (stringp keys))) (coerce keys 'list) nil)))
+    (if (null key-list)
+        (format t "No trusted API keys.~%")
+        (dolist (k key-list)
+          (cond
+            ((stringp k) (format t "~a~%" k))
+            ((consp k) (format t "~a~%" (or (json-get k "api_key") (json-get k "trusted_api_key") "")))
+            (t (format t "~a~%" k)))))))
 
 (defun image-transfer (id to-key)
   (let* ((api-key (get-api-key))
          (json (format nil "{\"to_api_key\":\"~a\"}" (escape-json to-key))))
     (curl-post api-key (format nil "/images/~a/transfer" (validate-resource-id id)) json)
-    (format t "~aImage transferred to: ~a~a~%" *green* to-key *reset*)))
+    (format t "~aImage ~a transferred to ~a~a~%" *green* id to-key *reset*)))
 
 ;; Snapshot functions
 (defun snapshot-list ()
@@ -1679,11 +1695,19 @@
 (defun sdk-version ()
   "4.4.0")
 
-(defun image-cmd (action id name ports source-type visibility-mode)
+(defun image-cmd (action id name ports source-type visibility-mode &optional description)
+  "For action \"list\", ID is an optional filter: owned, shared, or public."
   (let ((api-key (get-api-key)))
     (cond
       ((string= action "list")
-       (format t "~a~%" (curl-get api-key "/images")))
+       (cond
+         ((null id)
+          (format t "~a~%" (curl-get api-key "/images")))
+         ((member id '("owned" "shared" "public") :test #'string=)
+          (format t "~a~%" (curl-get api-key (format nil "/images/~a" id))))
+         (t
+          (format *error-output* "~aError: invalid image list filter '~a' (expected owned, shared, or public)~a~%" *red* id *reset*)
+          (uiop:quit 1))))
       ((string= action "info")
        (format t "~a~%" (curl-get api-key (format nil "/images/~a" (validate-resource-id id)))))
       ((string= action "delete")
@@ -1709,7 +1733,8 @@
              (format *error-output* "~aError: --source-type required (service or snapshot)~a~%" *red* *reset*)
              (uiop:quit 1))
            (let* ((name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
-                  (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a}" (escape-json source-type) (escape-json id) name-json))
+                  (description-json (if description (format nil ",\"description\":\"~a\"" (escape-json description)) ""))
+                  (json (format nil "{\"source_type\":\"~a\",\"source_id\":\"~a\"~a~a}" (escape-json source-type) (escape-json id) name-json description-json))
                   (response (curl-post api-key "/images" json)))
              (format t "~aImage published~a~%" *green* *reset*)
              (format t "~a~%" response))))
@@ -1735,12 +1760,13 @@
          (format t "~a~%" response)))
       ((string= action "clone")
        (let* ((name-json (if name (format nil "\"name\":\"~a\"" (escape-json name)) ""))
-              (json (format nil "{~a}" name-json))
+              (description-json (if description (format nil "\"description\":\"~a\"" (escape-json description)) ""))
+              (json (format nil "{~{~a~^,~}}" (remove "" (list name-json description-json) :test #'string=)))
               (response (curl-post api-key (format nil "/images/~a/clone" (validate-resource-id id)) json)))
          (format t "~aImage cloned~a~%" *green* *reset*)
          (format t "~a~%" response)))
       (t
-        (format t "~aError: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID~a~%" *red* *reset*)
+        (format t "~aError: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY~a~%" *red* *reset*)
         (uiop:quit 1)))))
 
 (defun parse-input-files (args)
@@ -1892,6 +1918,9 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
           (format t "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)~%")
           (format t "~%Image options:~%")
           (format t "  --list              List all images~%")
+          (format t "  --owned             List images you own~%")
+          (format t "  --shared            List images shared with you~%")
+          (format t "  --public            List public images~%")
           (format t "  --info ID           Get image details~%")
           (format t "  --delete ID         Delete an image~%")
           (format t "  --lock ID           Lock image to prevent deletion~%")
@@ -1902,6 +1931,11 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
           (format t "  --spawn ID          Spawn service from image~%")
           (format t "  --clone ID          Clone an image~%")
           (format t "  --name NAME         Name for spawned service or cloned image~%")
+          (format t "  --description TEXT  Description for published or cloned image~%")
+          (format t "  --grant ID KEY      Grant image access to API key~%")
+          (format t "  --revoke ID KEY     Revoke image access from API key~%")
+          (format t "  --trusted ID        List API keys trusted for image~%")
+          (format t "  --transfer ID KEY   Transfer image ownership to API key~%")
           (format t "  --ports PORTS       Ports for spawned service~%")
           (uiop:quit 1))
         (cond
@@ -2056,6 +2090,29 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
            (cond
              ((and (> (length args) 1) (string= (second args) "--list"))
               (image-cmd "list" nil nil nil nil nil))
+             ((and (> (length args) 1) (string= (second args) "--owned"))
+              (image-cmd "list" "owned" nil nil nil nil))
+             ((and (> (length args) 1) (string= (second args) "--shared"))
+              (image-cmd "list" "shared" nil nil nil nil))
+             ((and (> (length args) 1) (string= (second args) "--public"))
+              (image-cmd "list" "public" nil nil nil nil))
+             ((and (> (length args) 1) (member (second args) '("--grant" "--revoke" "--transfer") :test #'string=))
+              ;; --grant ID KEY | --revoke ID KEY | --transfer ID KEY
+              (if (< (length args) 4)
+                  (progn
+                    (format *error-output* "~aError: ~a requires ID and KEY~a~%" *red* (second args) *reset*)
+                    (uiop:quit 1))
+                  (cond
+                    ((string= (second args) "--grant") (image-grant-access (third args) (fourth args)))
+                    ((string= (second args) "--revoke") (image-revoke-access (third args) (fourth args)))
+                    (t (image-transfer (third args) (fourth args))))))
+             ((and (> (length args) 1) (string= (second args) "--trusted"))
+              ;; --trusted ID
+              (if (< (length args) 3)
+                  (progn
+                    (format *error-output* "~aError: --trusted requires ID~a~%" *red* *reset*)
+                    (uiop:quit 1))
+                  (image-list-trusted (third args))))
              ((and (> (length args) 2) (string= (second args) "--info"))
               (image-cmd "info" (third args) nil nil nil nil))
              ((and (> (length args) 2) (string= (second args) "--delete"))
@@ -2065,18 +2122,20 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
              ((and (> (length args) 2) (string= (second args) "--unlock"))
               (image-cmd "unlock" (third args) nil nil nil nil))
              ((and (> (length args) 2) (string= (second args) "--publish"))
-              ;; --publish ID --source-type TYPE [--name NAME]
+              ;; --publish ID --source-type TYPE [--name NAME] [--description TEXT]
               (let* ((source-id (third args))
                      (rest-args (nthcdr 3 args))
                      (source-type nil)
-                     (name nil))
+                     (name nil)
+                     (description nil))
                 (loop for i from 0 below (1- (length rest-args))
                       do (let ((opt (nth i rest-args))
                                (val (nth (1+ i) rest-args)))
                            (cond
                              ((string= opt "--source-type") (setf source-type val))
-                             ((string= opt "--name") (setf name val)))))
-                (image-cmd "publish" source-id name nil source-type nil)))
+                             ((string= opt "--name") (setf name val))
+                             ((string= opt "--description") (setf description val)))))
+                (image-cmd "publish" source-id name nil source-type nil description)))
              ((and (> (length args) 3) (string= (second args) "--visibility"))
               ;; --visibility ID MODE
               (image-cmd "visibility" (third args) nil nil nil (fourth args)))
@@ -2094,15 +2153,18 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
                              ((string= opt "--ports") (setf ports val)))))
                 (image-cmd "spawn" image-id name ports nil nil)))
              ((and (> (length args) 2) (string= (second args) "--clone"))
-              ;; --clone ID [--name NAME]
+              ;; --clone ID [--name NAME] [--description TEXT]
               (let* ((image-id (third args))
                      (rest-args (nthcdr 3 args))
-                     (name nil))
+                     (name nil)
+                     (description nil))
                 (loop for i from 0 below (1- (length rest-args))
                       do (let ((opt (nth i rest-args))
                                (val (nth (1+ i) rest-args)))
-                           (when (string= opt "--name") (setf name val))))
-                (image-cmd "clone" image-id name nil nil nil)))
+                           (cond
+                             ((string= opt "--name") (setf name val))
+                             ((string= opt "--description") (setf description val)))))
+                (image-cmd "clone" image-id name nil nil nil description)))
              (t
                (format t "~aError: Invalid image command~a~%" *red* *reset*)
                (uiop:quit 1))))

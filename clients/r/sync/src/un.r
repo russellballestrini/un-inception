@@ -576,7 +576,7 @@ with_os <- function(payload, os) {
 #' @param code The source code to execute
 #' @param language The programming language (e.g., "python", "javascript")
 #' @param env Named list of environment variables (optional)
-#' @param input_files List of input files with filename and content_base64 (optional)
+#' @param input_files List of input files with filename and content (base64) (optional)
 #' @param network Network mode: "zerotrust" (default) or "semitrusted"
 #' @param timeout Maximum execution time in seconds (optional)
 #' @param os Target OS: "linux" or "freebsd" (optional, API default linux)
@@ -996,7 +996,7 @@ service_get <- function(service_id, public_key = NULL, secret_key = NULL) {
 #'
 #' @param name Service name
 #' @param ports Comma-separated ports
-#' @param domains Comma-separated domains
+#' @param domains Comma-separated custom domains (sent as custom_domains array)
 #' @param bootstrap Bootstrap command
 #' @param network Network mode
 #' @param public_key API public key (optional)
@@ -1010,7 +1010,8 @@ service_create <- function(name, ports = NULL, domains = NULL, bootstrap = NULL,
     payload <- with_os(list(name = name), os)
     creds <- get_credentials(public_key, secret_key)
     if (!is.null(ports)) payload$ports <- as.integer(strsplit(ports, ",")[[1]])
-    if (!is.null(domains)) payload$domains <- strsplit(domains, ",")[[1]]
+    # as.list keeps a single domain a JSON array under auto_unbox
+    if (!is.null(domains)) payload$custom_domains <- as.list(trimws(strsplit(domains, ",")[[1]]))
     if (!is.null(bootstrap)) payload$bootstrap <- bootstrap
     if (network != "semitrusted") payload$network <- network
     return(api_request("/services", creds$public_key, creds$secret_key,
@@ -1131,23 +1132,28 @@ service_logs <- function(service_id, all_logs = FALSE, public_key = NULL, secret
     endpoint <- if (all_logs) paste0("/services/", validate_resource_id(service_id), "/logs?all=true")
                 else paste0("/services/", validate_resource_id(service_id), "/logs")
     result <- api_request(endpoint, creds$public_key, creds$secret_key)
-    return(result$logs %||% "")
+    return(result$log %||% result$logs %||% "")
 }
 
 #' Execute Command in Service
 #'
 #' @param service_id Service ID
 #' @param command Command to execute
-#' @param timeout_ms Timeout in milliseconds
+#' @param timeout_ms Timeout in milliseconds (positive integer, sent as timeout)
 #' @param public_key API public key (optional)
 #' @param secret_key API secret key (optional)
 #' @return Execution result
 #' @export
 service_execute <- function(service_id, command, timeout_ms = 30000,
                             public_key = NULL, secret_key = NULL) {
+    if (!is.numeric(timeout_ms) || length(timeout_ms) != 1 || is.na(timeout_ms) ||
+        timeout_ms < 1 || timeout_ms != floor(timeout_ms)) {
+        stop(sprintf("invalid timeout '%s' (expected a positive integer)",
+                     paste(as.character(timeout_ms), collapse = " ")), call. = FALSE)
+    }
     creds <- get_credentials(public_key, secret_key)
     return(api_request(paste0("/services/", validate_resource_id(service_id), "/execute"), creds$public_key, creds$secret_key,
-                       method = "POST", data = list(command = command, timeout_ms = timeout_ms)))
+                       method = "POST", data = list(command = command, timeout = as.integer(timeout_ms))))
 }
 
 #' Get Service Environment
@@ -1202,7 +1208,7 @@ service_env_delete <- function(service_id, public_key = NULL, secret_key = NULL)
 service_env_export <- function(service_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     result <- api_request(paste0("/services/", validate_resource_id(service_id), "/env/export"), creds$public_key, creds$secret_key)
-    return(result$export %||% "")
+    return(result$env %||% result$content %||% result$export %||% "")
 }
 
 #' Resize Service
@@ -1380,7 +1386,14 @@ snapshot_clone <- function(snapshot_id, clone_type, name = NULL, ports = NULL, s
 #' @export
 image_list <- function(filter = NULL, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    endpoint <- if (!is.null(filter) && nzchar(filter)) paste0("/images/", validate_resource_id(filter)) else "/images"
+    endpoint <- "/images"
+    if (!is.null(filter) && nzchar(filter)) {
+        if (!(filter %in% c("owned", "shared", "public"))) {
+            stop(sprintf("invalid image filter '%s' (expected owned, shared, or public)",
+                         paste(as.character(filter), collapse = " ")), call. = FALSE)
+        }
+        endpoint <- paste0("/images/", validate_resource_id(filter))
+    }
     result <- api_request(endpoint, creds$public_key, creds$secret_key)
     return(result$images %||% list())
 }
@@ -1515,7 +1528,7 @@ image_revoke_access <- function(image_id, trusted_api_key, public_key = NULL, se
 image_list_trusted <- function(image_id, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
     result <- api_request(paste0("/images/", validate_resource_id(image_id), "/trusted"), creds$public_key, creds$secret_key)
-    return(result$trusted_keys %||% list())
+    return(result$trusted_keys %||% result$trusted %||% list())
 }
 
 #' Transfer Image
@@ -2161,8 +2174,9 @@ cmd_service_env <- function(args) {
             quit(status = 1)
         }
         result <- api_request(paste0("/services/", validate_resource_id(target), "/env/export"), public_key, secret_key, method = "POST", data = list())
-        if (!is.null(result$content)) {
-            cat(result$content)
+        exported <- if (!is.null(result$env)) result$env else result$content
+        if (!is.null(exported)) {
+            cat(exported)
         }
         return()
     }
@@ -2237,7 +2251,7 @@ cmd_execute <- function(args) {
             content <- base64enc::base64encode(filepath)
             input_files[[length(input_files) + 1]] <- list(
                 filename = basename(filepath),
-                content_base64 = content
+                content = content
             )
         }
         if (length(input_files) > 0) {
@@ -2247,7 +2261,7 @@ cmd_execute <- function(args) {
 
     # Add options
     if (!is.null(args$artifacts) && args$artifacts) {
-        payload$return_artifacts <- TRUE
+        payload$return_artifact <- TRUE
     }
     if (!is.null(args$network)) {
         payload$network <- args$network
@@ -2362,7 +2376,7 @@ cmd_session <- function(args) {
             content <- base64enc::base64encode(filepath)
             input_files[[length(input_files) + 1]] <- list(
                 filename = basename(filepath),
-                content_base64 = content
+                content = content
             )
         }
         if (length(input_files) > 0) {
@@ -2884,8 +2898,16 @@ cmd_image <- function(args) {
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
-    if (!is.null(args$list) && args$list) {
-        result <- api_request("/images", public_key, secret_key)
+    if ((!is.null(args$list) && args$list) || !is.null(args$image_filter)) {
+        endpoint <- "/images"
+        if (!is.null(args$image_filter)) {
+            if (!(args$image_filter %in% c("owned", "shared", "public"))) {
+                cat(sprintf("%sError: image filter must be owned, shared, or public%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            endpoint <- paste0("/images/", args$image_filter)
+        }
+        result <- api_request(endpoint, public_key, secret_key)
         images <- if (!is.null(result$images)) result$images else list()
         if (length(images) == 0) {
             cat("No images found\n")
@@ -2939,6 +2961,9 @@ cmd_image <- function(args) {
         if (!is.null(args$name)) {
             payload$name <- args$name
         }
+        if (!is.null(args$description)) {
+            payload$description <- args$description
+        }
         result <- api_request("/images", public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage published successfully%s\n", GREEN, RESET))
         cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
@@ -2976,13 +3001,71 @@ cmd_image <- function(args) {
         if (!is.null(args$name)) {
             payload$name <- args$name
         }
+        if (!is.null(args$description)) {
+            payload$description <- args$description
+        }
         result <- api_request(paste0("/images/", validate_resource_id(args$image_clone), "/clone"), public_key, secret_key, method = "POST", data = payload)
         cat(sprintf("%sImage cloned successfully%s\n", GREEN, RESET))
         cat(sprintf("Image ID: %s\n", if (!is.null(result$id)) result$id else "N/A"))
         return()
     }
 
-    cat(sprintf("%sError: Specify --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID%s\n", RED, RESET), file = stderr())
+    if (!is.null(args$image_grant)) {
+        if (!nzchar(args$image_grant) || is.null(args$image_target_key)) {
+            cat(sprintf("%sError: --grant requires ID and API key (--grant ID KEY)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_grant), "/grant"), public_key, secret_key, method = "POST", data = list(api_key = args$image_target_key))
+        cat(sprintf("%sImage %s access granted to %s%s\n", GREEN, args$image_grant, args$image_target_key, RESET))
+        return()
+    }
+
+    if (!is.null(args$image_revoke)) {
+        if (!nzchar(args$image_revoke) || is.null(args$image_target_key)) {
+            cat(sprintf("%sError: --revoke requires ID and API key (--revoke ID KEY)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_revoke), "/revoke"), public_key, secret_key, method = "POST", data = list(api_key = args$image_target_key))
+        cat(sprintf("%sImage %s access revoked from %s%s\n", GREEN, args$image_revoke, args$image_target_key, RESET))
+        return()
+    }
+
+    if (!is.null(args$image_trusted)) {
+        if (!nzchar(args$image_trusted)) {
+            cat(sprintf("%sError: --trusted requires image ID (--trusted ID)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_trusted), "/trusted"), public_key, secret_key)
+        trusted <- if (!is.null(result$trusted_keys)) result$trusted_keys else result$trusted
+        # fromJSON simplifies an array of objects into a data.frame
+        if (is.data.frame(trusted)) {
+            trusted <- if (!is.null(trusted$api_key)) as.list(trusted$api_key) else list()
+        }
+        if (length(trusted) == 0) {
+            cat("No trusted API keys.\n")
+        } else {
+            for (k in trusted) {
+                if (is.list(k)) {
+                    cat(sprintf("%s\n", if (!is.null(k$api_key)) k$api_key else "N/A"))
+                } else {
+                    cat(sprintf("%s\n", k))
+                }
+            }
+        }
+        return()
+    }
+
+    if (!is.null(args$image_transfer)) {
+        if (!nzchar(args$image_transfer) || is.null(args$image_target_key)) {
+            cat(sprintf("%sError: --transfer requires ID and API key (--transfer ID KEY)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- api_request(paste0("/images/", validate_resource_id(args$image_transfer), "/transfer"), public_key, secret_key, method = "POST", data = list(to_api_key = args$image_target_key))
+        cat(sprintf("%sImage %s transferred to %s%s\n", GREEN, args$image_transfer, args$image_target_key, RESET))
+        return()
+    }
+
+    cat(sprintf("%sError: Specify --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY%s\n", RED, RESET), file = stderr())
     quit(status = 1)
 }
 
@@ -3025,7 +3108,7 @@ cmd_service <- function(args) {
 
     if (!is.null(args$logs)) {
         result <- api_request(paste0("/services/", validate_resource_id(args$logs), "/logs"), public_key, secret_key)
-        cat(if (!is.null(result$logs)) result$logs else "", "\n")
+        cat(if (!is.null(result$log)) result$log else if (!is.null(result$logs)) result$logs else "", "\n")
         return()
     }
 
@@ -3133,8 +3216,9 @@ cmd_service <- function(args) {
         }
 
         if (!is.null(args$domains)) {
-            domains_vec <- strsplit(args$domains, ",")[[1]]
-            payload$domains <- domains_vec
+            # as.list keeps a single domain a JSON array under auto_unbox
+            domains_vec <- as.list(trimws(strsplit(args$domains, ",")[[1]]))
+            payload$custom_domains <- domains_vec
         }
 
         if (!is.null(args$type)) {
@@ -3177,7 +3261,7 @@ cmd_service <- function(args) {
                 content <- base64enc::base64encode(filepath)
                 input_files[[length(input_files) + 1]] <- list(
                     filename = basename(filepath),
-                    content_base64 = content
+                    content = content
                 )
             }
             if (length(input_files) > 0) {
@@ -3270,7 +3354,14 @@ parse_args <- function() {
         image_visibility = NULL,
         visibility_mode = NULL,
         image_spawn = NULL,
-        image_clone = NULL
+        image_clone = NULL,
+        image_filter = NULL,
+        image_grant = NULL,
+        image_revoke = NULL,
+        image_trusted = NULL,
+        image_transfer = NULL,
+        image_target_key = NULL,
+        description = NULL
     )
 
     i <- 1
@@ -3533,6 +3624,30 @@ parse_args <- function() {
             i <- i + 1
             result$image_spawn <- args[i]
             i <- i + 1
+        } else if (arg %in% c("--owned", "--shared", "--public")) {
+            result$image_filter <- substring(arg, 3)
+            i <- i + 1
+        } else if (arg %in% c("--grant", "--revoke", "--transfer")) {
+            field <- paste0("image_", substring(arg, 3))
+            i <- i + 1
+            if (i <= length(args)) {
+                result[[field]] <- args[i]
+                i <- i + 1
+            } else {
+                result[[field]] <- ""
+            }
+            if (i <= length(args) && !startsWith(args[i], "-")) {
+                result$image_target_key <- args[i]
+                i <- i + 1
+            }
+        } else if (arg == "--trusted") {
+            i <- i + 1
+            result$image_trusted <- if (i <= length(args)) args[i] else ""
+            i <- i + 1
+        } else if (arg == "--description") {
+            i <- i + 1
+            result$description <- args[i]
+            i <- i + 1
         } else if (!startsWith(arg, "-")) {
             result$source_file <- arg
             i <- i + 1
@@ -3607,6 +3722,9 @@ main <- function() {
         cat("  env delete <id>     Delete vault\n", file = stderr())
         cat("\nImage commands:\n", file = stderr())
         cat("  --list              List all images\n", file = stderr())
+        cat("  --owned             List only images you own\n", file = stderr())
+        cat("  --shared            List images shared with you\n", file = stderr())
+        cat("  --public            List public images\n", file = stderr())
         cat("  --info ID           Get image details\n", file = stderr())
         cat("  --delete ID         Delete an image\n", file = stderr())
         cat("  --lock ID           Lock image to prevent deletion\n", file = stderr())
@@ -3618,6 +3736,11 @@ main <- function() {
         cat("  --clone ID          Clone an image\n", file = stderr())
         cat("  --name NAME         Name for spawned service or cloned image\n", file = stderr())
         cat("  --ports PORTS       Ports for spawned service\n", file = stderr())
+        cat("  --description TEXT  Description for published or cloned image\n", file = stderr())
+        cat("  --grant ID KEY      Grant API key access to an image\n", file = stderr())
+        cat("  --revoke ID KEY     Revoke API key access to an image\n", file = stderr())
+        cat("  --trusted ID        List API keys trusted for an image\n", file = stderr())
+        cat("  --transfer ID KEY   Transfer image ownership to API key\n", file = stderr())
         quit(status = 1)
     }
 }

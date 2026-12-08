@@ -354,8 +354,12 @@ service_logs(ServiceId, Opts) ->
 %% @doc Execute a command in a service.
 service_execute(ServiceId, Command) -> service_execute(ServiceId, Command, #{}).
 service_execute(ServiceId, Command, Opts) ->
-    TimeoutMs = maps:get(timeout_ms, Opts, undefined),
-    TimeoutJson = case TimeoutMs of undefined -> ""; T -> ",\"timeout_ms\":" ++ integer_to_list(T) end,
+    Timeout = maps:get(timeout, Opts, maps:get(timeout_ms, Opts, undefined)),
+    TimeoutJson = case Timeout of
+        undefined -> "";
+        T when is_integer(T), T > 0 -> ",\"timeout\":" ++ integer_to_list(T);
+        T -> erlang:error({invalid_timeout, T})
+    end,
     Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"" ++ TimeoutJson ++ "}",
     Response = api_post("/services/" ++ rid(ServiceId) ++ "/execute", Json, Opts),
     parse_result(Response).
@@ -380,7 +384,10 @@ service_env_delete(ServiceId, Opts) ->
 service_env_export(ServiceId) -> service_env_export(ServiceId, #{}).
 service_env_export(ServiceId, Opts) ->
     Response = api_post("/services/" ++ rid(ServiceId) ++ "/env/export", "{}", Opts),
-    extract_json_field(Response, "content").
+    case extract_json_field(Response, "env") of
+        "" -> extract_json_field(Response, "content");
+        EnvStr -> EnvStr
+    end.
 
 %% @doc Resize a service.
 service_resize(ServiceId, Vcpu) -> service_resize(ServiceId, Vcpu, #{}).
@@ -484,8 +491,8 @@ image_list(Opts) ->
         undefined -> "/images";
         "" -> "/images";
         <<>> -> "/images";
-        F when is_binary(F) -> "/images/" ++ rid(binary_to_list(F));
-        F -> "/images/" ++ rid(F)
+        F when is_binary(F) -> "/images/" ++ image_filter(binary_to_list(F));
+        F -> "/images/" ++ image_filter(F)
     end,
     api_get(Endpoint, Opts).
 
@@ -559,7 +566,70 @@ image_revoke_access(ImageId, TrustedApiKey, Opts) ->
 image_list_trusted(ImageId) -> image_list_trusted(ImageId, #{}).
 image_list_trusted(ImageId, Opts) ->
     Response = api_get("/images/" ++ rid(ImageId) ++ "/trusted", Opts),
-    extract_json_array(Response, "trusted_keys").
+    trusted_keys_from_response(Response).
+
+%% Image list filters accepted by GET /images/{filter}.
+image_filter("owned") -> "owned";
+image_filter("shared") -> "shared";
+image_filter("public") -> "public";
+image_filter(F) -> erlang:error({invalid_image_filter, F}).
+
+%% Parse "trusted_keys" (fallback "trusted") array; elements may be strings
+%% or objects carrying an "api_key" field.
+trusted_keys_from_response(Response) ->
+    case json_array_rest(Response, "trusted_keys") of
+        nomatch ->
+            case json_array_rest(Response, "trusted") of
+                nomatch -> [];
+                Rest -> trusted_elems(Rest, [])
+            end;
+        Rest -> trusted_elems(Rest, [])
+    end.
+
+json_array_rest(Json, Field) ->
+    Pattern = "\"" ++ Field ++ "\":[",
+    case string:str(Json, Pattern) of
+        0 -> nomatch;
+        Pos -> lists:nthtail(Pos - 1 + length(Pattern), Json)
+    end.
+
+trusted_elems([], Acc) ->
+    lists:reverse(Acc);
+trusted_elems([$] | _], Acc) ->
+    lists:reverse(Acc);
+trusted_elems([$\" | Rest], Acc) ->
+    {Elem, Remainder} = extract_until_quote_with_rest(Rest),
+    trusted_elems(Remainder, [Elem | Acc]);
+trusted_elems([${ | Rest], Acc) ->
+    {Obj, Remainder} = take_json_object(Rest, 1, false, []),
+    Key = case extract_json_field(Obj, "api_key") of
+        "" -> extract_json_field(Obj, "trusted_api_key");
+        K -> K
+    end,
+    case Key of
+        "" -> trusted_elems(Remainder, [Obj | Acc]);
+        _ -> trusted_elems(Remainder, [Key | Acc])
+    end;
+trusted_elems([_ | Rest], Acc) ->
+    trusted_elems(Rest, Acc).
+
+%% Consume a JSON object body (after its opening brace), string-aware.
+take_json_object([], _Depth, _InStr, Acc) ->
+    {"{" ++ lists:reverse(Acc), []};
+take_json_object([$\\, C | Rest], Depth, true, Acc) ->
+    take_json_object(Rest, Depth, true, [C, $\\ | Acc]);
+take_json_object([$\" | Rest], Depth, InStr, Acc) ->
+    take_json_object(Rest, Depth, not InStr, [$\" | Acc]);
+take_json_object([C | Rest], Depth, true, Acc) ->
+    take_json_object(Rest, Depth, true, [C | Acc]);
+take_json_object([${ | Rest], Depth, false, Acc) ->
+    take_json_object(Rest, Depth + 1, false, [${ | Acc]);
+take_json_object([$} | Rest], 1, false, Acc) ->
+    {"{" ++ lists:reverse(Acc) ++ "}", Rest};
+take_json_object([$} | Rest], Depth, false, Acc) ->
+    take_json_object(Rest, Depth - 1, false, [$} | Acc]);
+take_json_object([C | Rest], Depth, false, Acc) ->
+    take_json_object(Rest, Depth, false, [C | Acc]).
 
 %% @doc Transfer image ownership.
 image_transfer(ImageId, ToApiKey) -> image_transfer(ImageId, ToApiKey, #{}).
@@ -935,11 +1005,11 @@ build_execute_json_full(Language, Code, Opts) ->
     Network = maps:get(network, Opts, undefined),
     Vcpu = maps:get(vcpu, Opts, undefined),
     Ttl = maps:get(ttl, Opts, undefined),
-    ReturnArtifacts = maps:get(return_artifacts, Opts, false),
+    ReturnArtifacts = maps:get(return_artifacts, Opts, false) =:= true,
     NetworkJson = case Network of undefined -> ""; N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
     TtlJson = case Ttl of undefined -> ""; T -> ",\"ttl\":" ++ integer_to_list(T) end,
-    ArtifactsJson = if ReturnArtifacts -> ",\"return_artifacts\":true"; true -> "" end,
+    ArtifactsJson = if ReturnArtifacts -> ",\"return_artifact\":true"; true -> "" end,
     OsJson = os_json(maps:get(os, Opts, undefined)),
     "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ NetworkJson ++ VcpuJson ++ TtlJson ++ ArtifactsJson ++ OsJson ++ "}".
 
@@ -1533,6 +1603,43 @@ image_command(["-l" | _]) ->
     io:format("~s~n", [Result]),
     halt(0);
 
+image_command(["--owned" | _]) ->
+    image_list_filtered("owned");
+image_command(["--shared" | _]) ->
+    image_list_filtered("shared");
+image_command(["--public" | _]) ->
+    image_list_filtered("public");
+
+image_command(["--grant", ImageId, Key | _]) ->
+    {PublicKey, SecretKey} = get_api_keys(),
+    Payload = "{\"api_key\":\"" ++ escape_json(Key) ++ "\"}",
+    api_request("/images/" ++ rid(ImageId) ++ "/grant", "POST", Payload, PublicKey, SecretKey),
+    io:format("\033[32mImage ~s access granted to ~s\033[0m~n", [ImageId, Key]),
+    halt(0);
+
+image_command(["--revoke", ImageId, Key | _]) ->
+    {PublicKey, SecretKey} = get_api_keys(),
+    Payload = "{\"api_key\":\"" ++ escape_json(Key) ++ "\"}",
+    api_request("/images/" ++ rid(ImageId) ++ "/revoke", "POST", Payload, PublicKey, SecretKey),
+    io:format("\033[32mImage ~s access revoked from ~s\033[0m~n", [ImageId, Key]),
+    halt(0);
+
+image_command(["--trusted", ImageId | _]) ->
+    {PublicKey, SecretKey} = get_api_keys(),
+    Result = api_request("/images/" ++ rid(ImageId) ++ "/trusted", "GET", "", PublicKey, SecretKey),
+    case trusted_keys_from_response(Result) of
+        [] -> io:format("No trusted API keys.~n");
+        Keys -> lists:foreach(fun(K) -> io:format("~s~n", [K]) end, Keys)
+    end,
+    halt(0);
+
+image_command(["--transfer", ImageId, Key | _]) ->
+    {PublicKey, SecretKey} = get_api_keys(),
+    Payload = "{\"to_api_key\":\"" ++ escape_json(Key) ++ "\"}",
+    api_request("/images/" ++ rid(ImageId) ++ "/transfer", "POST", Payload, PublicKey, SecretKey),
+    io:format("\033[32mImage ~s transferred to ~s\033[0m~n", [ImageId, Key]),
+    halt(0);
+
 image_command(["--info", ImageId | _]) ->
     {PublicKey, SecretKey} = get_api_keys(),
     Result = api_request("/images/" ++ rid(ImageId), "GET", "", PublicKey, SecretKey),
@@ -1586,7 +1693,8 @@ image_command(["--publish", SourceId | Rest]) ->
         _ ->
             {PublicKey, SecretKey} = get_api_keys(),
             Name = get_image_name(Rest),
-            Payload = build_publish_json(SourceType, SourceId, Name),
+            Description = get_image_description(Rest),
+            Payload = build_publish_json(SourceType, SourceId, Name, Description),
             Result = api_request("/images", "POST", Payload, PublicKey, SecretKey),
             io:format("\033[32mImage published\033[0m~n"),
             io:format("~s~n", [Result]),
@@ -1613,18 +1721,34 @@ image_command(["--spawn", ImageId | Rest]) ->
 image_command(["--clone", ImageId | Rest]) ->
     {PublicKey, SecretKey} = get_api_keys(),
     Name = get_image_name(Rest),
-    Payload = case Name of
-        undefined -> "{}";
-        N -> "{\"name\":\"" ++ escape_json(N) ++ "\"}"
+    Description = get_image_description(Rest),
+    NameParts = case Name of
+        undefined -> [];
+        N -> ["\"name\":\"" ++ escape_json(N) ++ "\""]
     end,
+    DescParts = case Description of
+        undefined -> [];
+        D -> ["\"description\":\"" ++ escape_json(D) ++ "\""]
+    end,
+    Payload = "{" ++ string:join(NameParts ++ DescParts, ",") ++ "}",
     Result = api_request("/images/" ++ rid(ImageId) ++ "/clone", "POST", Payload, PublicKey, SecretKey),
     io:format("\033[32mImage cloned\033[0m~n"),
     io:format("~s~n", [Result]),
     halt(0);
 
 image_command(_) ->
-    io:format(standard_error, "Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID~n", []),
+    io:format(standard_error, "Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID [--description TEXT], --visibility ID MODE, --spawn ID, --clone ID [--description TEXT], --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY~n", []),
     halt(1).
+
+image_list_filtered(Filter) ->
+    {PublicKey, SecretKey} = get_api_keys(),
+    Result = api_request("/images/" ++ image_filter(Filter), "GET", "", PublicKey, SecretKey),
+    io:format("~s~n", [Result]),
+    halt(0).
+
+get_image_description([]) -> undefined;
+get_image_description(["--description", Desc | _]) -> Desc;
+get_image_description([_ | Rest]) -> get_image_description(Rest).
 
 get_image_source_type([]) -> undefined;
 get_image_source_type(["--source-type", Type | _]) -> Type;
@@ -1638,13 +1762,17 @@ get_image_ports([]) -> undefined;
 get_image_ports(["--ports", Ports | _]) -> Ports;
 get_image_ports([_ | Rest]) -> get_image_ports(Rest).
 
-build_publish_json(SourceType, SourceId, Name) ->
+build_publish_json(SourceType, SourceId, Name, Description) ->
     Base = "{\"source_type\":\"" ++ escape_json(SourceType) ++ "\",\"source_id\":\"" ++ escape_json(SourceId) ++ "\"",
     NameJson = case Name of
         undefined -> "";
         N -> ",\"name\":\"" ++ escape_json(N) ++ "\""
     end,
-    Base ++ NameJson ++ "}".
+    DescJson = case Description of
+        undefined -> "";
+        D -> ",\"description\":\"" ++ escape_json(D) ++ "\""
+    end,
+    Base ++ NameJson ++ DescJson ++ "}".
 
 build_spawn_json(Name, Ports) ->
     Parts = [],
@@ -2897,7 +3025,11 @@ cli_service_env_export(ServiceId) ->
     TmpFile = write_temp_file("{}"),
     Response = curl_post(ApiKey, Endpoint, TmpFile),
     file:delete(TmpFile),
-    case extract_json_field(Response, "content") of
+    EnvStr = case extract_json_field(Response, "env") of
+        "" -> extract_json_field(Response, "content");
+        E -> E
+    end,
+    case EnvStr of
         "" -> io:format("~s~n", [Response]);
         ContentStr -> io:format("~s", [ContentStr])
     end.
