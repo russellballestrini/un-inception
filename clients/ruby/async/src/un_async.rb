@@ -322,6 +322,16 @@ module UnAsync
       data
     end
 
+    # Add optional /execute fields (env, input_files, network_mode, vcpu)
+    # to a request body, skipping nil/empty values.
+    def apply_execute_extras(data, env: nil, input_files: nil, network_mode: nil, vcpu: nil)
+      data[:env] = env if env && !env.empty?
+      data[:input_files] = input_files if input_files && !input_files.empty?
+      data[:network_mode] = network_mode if network_mode && !network_mode.to_s.empty?
+      data[:vcpu] = vcpu if vcpu
+      data
+    end
+
     # Execute code asynchronously (returns Future, awaits until completion)
     #
     # @param language [String] Programming language (e.g., "python", "javascript", "go")
@@ -338,8 +348,10 @@ module UnAsync
     #     # Do other work...
     #     result = future.value
     #     puts result["stdout"]  # => "hello\n"
-    def execute_code(language, code, public_key: nil, secret_key: nil, os: nil)
+    def execute_code(language, code, public_key: nil, secret_key: nil, os: nil,
+                     env: nil, input_files: nil, network_mode: nil, vcpu: nil)
       data = with_os({ language: language, code: code }, os)
+      apply_execute_extras(data, env: env, input_files: input_files, network_mode: network_mode, vcpu: vcpu)
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
         response = make_request_sync(
@@ -580,6 +592,25 @@ module UnAsync
       end
     end
 
+    # Get snapshot details by ID
+    #
+    # @param snapshot_id [String] Snapshot ID to retrieve
+    # @param public_key [String, nil] Optional API key
+    # @param secret_key [String, nil] Optional API secret
+    # @return [Future<Hash>] Future resolving to snapshot details hash
+    # @raise [CredentialsError] If no credentials found (on .value)
+    # @raise [APIError] If API request fails (on .value)
+    #
+    # @example
+    #     snapshot = UnAsync.get_snapshot(snapshot_id).value
+    def get_snapshot(snapshot_id, public_key: nil, secret_key: nil)
+      Future.new do
+        sid = validate_path_segment(snapshot_id, 'snapshot_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('GET', "/snapshots/#{sid}", pk, sk)
+      end
+    end
+
     # List all snapshots
     #
     # @param public_key [String, nil] Optional API key
@@ -743,6 +774,27 @@ module UnAsync
         response = make_request_sync('GET', path, pk, sk)
         response['images'] || []
       end
+    end
+
+    # List images owned by this API key (GET /images/owned)
+    #
+    # @return [Future<Array<Hash>>] Future resolving to list of image hashes
+    def list_owned_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'owned', public_key: public_key, secret_key: secret_key)
+    end
+
+    # List images shared with this API key (GET /images/shared)
+    #
+    # @return [Future<Array<Hash>>] Future resolving to list of image hashes
+    def list_shared_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'shared', public_key: public_key, secret_key: secret_key)
+    end
+
+    # List images marked public (GET /images/public)
+    #
+    # @return [Future<Array<Hash>>] Future resolving to list of image hashes
+    def list_public_images(public_key: nil, secret_key: nil)
+      list_images(filter_type: 'public', public_key: public_key, secret_key: secret_key)
     end
 
     # Get image details by ID
@@ -1170,6 +1222,22 @@ module UnAsync
         data[:vcpu] = vcpu if vcpu
         data[:name] = name if name
         make_request_sync('PATCH', "/services/#{sid}", pk, sk, data)
+      end
+    end
+
+    # Resize a service's vCPU allocation (PATCH /services/{id})
+    #
+    # @param service_id [String] Service ID to resize
+    # @param vcpu [Integer] Number of vCPUs (1-8 typically)
+    # @return [Future<Hash>] Future resolving to response hash with updated service info
+    #
+    # @example
+    #     UnAsync.resize_service(service_id, 4).value
+    def resize_service(service_id, vcpu, public_key: nil, secret_key: nil)
+      Future.new do
+        sid = validate_path_segment(service_id, 'service_id')
+        pk, sk = resolve_credentials(public_key, secret_key)
+        make_request_sync('PATCH', "/services/#{sid}", pk, sk, { vcpu: vcpu })
       end
     end
 
@@ -1836,6 +1904,61 @@ module UnAsync
 
         result
       end
+    end
+
+    # ==========================================================================
+    # Utility Functions (sync parity)
+    # ==========================================================================
+
+    SDK_VERSION = '4.4.0'
+
+    # Last error message recorded by utility calls (e.g. health_check)
+    attr_accessor :last_error_value
+
+    # Get the SDK version string
+    #
+    # @return [String] Version string (e.g., "4.4.0")
+    def version
+      SDK_VERSION
+    end
+
+    # Check if the API is healthy and responding
+    #
+    # @return [Future<Boolean>] Future resolving to true if healthy, false otherwise
+    #
+    # @example
+    #     puts 'API is healthy' if UnAsync.health_check.value
+    def health_check
+      Future.new do
+        begin
+          uri = URI("#{API_BASE}/health")
+          http = Net::HTTP.new(uri.host, uri.port)
+          http.use_ssl = (uri.scheme == 'https')
+          http.open_timeout = 10
+          http.read_timeout = 10
+          response = http.request(Net::HTTP::Get.new(uri.request_uri))
+          response.code == '200'
+        rescue StandardError => e
+          UnAsync.last_error_value = "Health check failed: #{e.message}"
+          false
+        end
+      end
+    end
+
+    # Get the last error message
+    #
+    # @return [String, nil] Last error message or nil
+    def last_error
+      UnAsync.last_error_value
+    end
+
+    # Sign a message using HMAC-SHA256 (exposed for testing/debugging)
+    #
+    # @param secret_key [String] The secret key for signing
+    # @param message [String] The message to sign
+    # @return [String] 64-character lowercase hex string
+    def hmac_sign(secret_key, message)
+      OpenSSL::HMAC.hexdigest('SHA256', secret_key, message)
     end
 
     private
@@ -2511,6 +2634,9 @@ module UnAsync
       when 'key'
         ARGV.shift
         cli_key(options)
+      when 'languages'
+        ARGV.shift
+        cli_languages(options)
       when 'paas'
         ARGV.shift
         exit(cli_paas(ARGV.dup))
@@ -2613,6 +2739,7 @@ module UnAsync
           ruby un_async.rb key --buy-credit             Buy credit in browser
           ruby un_async.rb key --rotate [--otp CODE]    Rotate key secret (sudo OTP)
           ruby un_async.rb paas logs [options]          Platform logs (partner keys; -h for options)
+          ruby un_async.rb languages [--json]           List available languages
 
         Global Options:
           -s, --shell LANG       Language for inline code
@@ -3044,9 +3171,11 @@ module UnAsync
       # Execute the code (async call, await result). -a requests artifacts;
       # -o DIR implies -a.
       want_artifacts = options[:artifacts] || options[:output]
+      extras = cli_execute_extras(options)
       result = if want_artifacts
                  pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
                  data = with_os({ language: language, code: code, return_artifact: true }, options[:os])
+                 apply_execute_extras(data, **extras)
                  response = make_request_sync('POST', '/execute', pk, sk, data)
                  if response['job_id'] && %w[pending running].include?(response['status'])
                    wait_for_job_sync(response['job_id'], pk, sk)
@@ -3059,7 +3188,8 @@ module UnAsync
                    code,
                    public_key: options[:public_key],
                    secret_key: options[:secret_key],
-                   os: options[:os]
+                   os: options[:os],
+                   **extras
                  ).value
                end
 
@@ -3068,6 +3198,47 @@ module UnAsync
 
       failures = want_artifacts ? save_artifacts(result['artifacts'], options[:output]) : 0
       exit(1) if failures.positive?
+
+      # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
+      # wraps to a false success).
+      rc = result['exit_code'].to_i
+      exit(rc.between?(1, 255) ? rc : 1) if rc != 0
+    end
+
+    # Build env / input_files / network_mode / vcpu for POST /execute from
+    # CLI options: -e KEY=VAL, -f FILE (basename in /tmp/), -F FILE (path
+    # preserved), -n MODE, -v N.
+    def cli_execute_extras(options)
+      env = {}
+      (options[:env] || []).each do |pair|
+        key, value = pair.split('=', 2)
+        if key.nil? || key.empty? || value.nil?
+          $stderr.puts "Error: invalid --env '#{pair}' (expected KEY=VALUE)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        env[key] = value
+      end
+
+      input_files = []
+      [[options[:files] || [], true], [options[:file_paths] || [], false]].each do |paths, basename_only|
+        paths.each do |fpath|
+          unless File.file?(fpath)
+            $stderr.puts "Error: File not found: #{fpath}"
+            exit(EXIT_INVALID_ARGS)
+          end
+          input_files << {
+            filename: basename_only ? File.basename(fpath) : fpath,
+            content: [File.binread(fpath)].pack('m0')
+          }
+        end
+      end
+
+      {
+        env: env.empty? ? nil : env,
+        input_files: input_files.empty? ? nil : input_files,
+        network_mode: options[:network],
+        vcpu: options[:vcpu]
+      }
     end
 
     # Print execution result
@@ -4159,6 +4330,30 @@ module UnAsync
       else
         puts "New secret (shown once, store it now): #{new_secret}"
         puts 'Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.'
+      end
+    end
+
+    # Languages command - list available languages
+    def cli_languages(options)
+      json_output = false
+      parser = parse_global_options(options) do
+        puts 'Usage: ruby un_async.rb languages [--json]'
+        puts
+        puts 'List available programming languages'
+      end
+      parser.on('--json', 'Output as JSON array') do
+        json_output = true
+      end
+      parser.parse!(ARGV)
+
+      creds = { public_key: options[:public_key], secret_key: options[:secret_key] }
+      languages = get_languages(**creds).value
+
+      if json_output
+        puts JSON.generate(languages)
+      else
+        # One language per line (pipe-friendly)
+        languages.each { |lang| puts lang }
       end
     end
   end

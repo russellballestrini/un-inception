@@ -851,12 +851,73 @@ def _with_os(data: Dict[str, Any], target_os: Optional[str]) -> Dict[str, Any]:
     return data
 
 
+def _with_execute_options(
+    data: Dict[str, Any],
+    env: Optional[Dict[str, str]] = None,
+    input_files: Optional[List[Dict[str, str]]] = None,
+    network_mode: Optional[str] = None,
+    vcpu: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Add optional execute fields (env, input_files, network_mode, vcpu) when set."""
+    if env:
+        data["env"] = dict(env)
+    if input_files:
+        data["input_files"] = list(input_files)
+    if network_mode:
+        data["network_mode"] = network_mode
+    if vcpu:
+        data["vcpu"] = int(vcpu)
+    return data
+
+
+def _build_cli_execute_options(args) -> Dict[str, Any]:
+    """Build env/input_files/network_mode/vcpu from CLI -e/-f/-F/-n/-v flags."""
+    import base64 as _b64
+
+    env: Dict[str, str] = {}
+    for item in getattr(args, "env", None) or []:
+        if "=" not in item:
+            print(f"Error: Invalid env format '{item}' (expected KEY=VAL)", file=sys.stderr)
+            sys.exit(2)
+        key, value = item.split("=", 1)
+        env[key] = value
+
+    input_files: List[Dict[str, str]] = []
+    # -f: basename only (file lands in /tmp/); -F: relative path preserved
+    for paths, keep_path in (
+        (getattr(args, "file", None) or [], False),
+        (getattr(args, "file_path", None) or [], True),
+    ):
+        for fpath in paths:
+            try:
+                with open(fpath, "rb") as ff:
+                    encoded = _b64.b64encode(ff.read()).decode("ascii")
+            except OSError as e:
+                print(f"Error: Failed to read input file '{fpath}': {e}", file=sys.stderr)
+                sys.exit(1)
+            input_files.append({
+                "filename": fpath if keep_path else os.path.basename(fpath),
+                "content": encoded,
+            })
+
+    return {
+        "env": env or None,
+        "input_files": input_files or None,
+        "network_mode": getattr(args, "network", None),
+        "vcpu": getattr(args, "vcpu", None),
+    }
+
+
 async def execute_code(
     language: str,
     code: str,
     public_key: Optional[str] = None,
     secret_key: Optional[str] = None,
     target_os: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    input_files: Optional[List[Dict[str, str]]] = None,
+    network_mode: Optional[str] = None,
+    vcpu: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Execute code synchronously (blocks until completion).
@@ -867,6 +928,10 @@ async def execute_code(
         public_key: Optional API key (uses credentials resolution if not provided)
         secret_key: Optional API secret (uses credentials resolution if not provided)
         target_os: Optional target OS, "linux" or "freebsd" (omitted = API default, linux)
+        env: Optional dict of environment variables for the execution
+        input_files: Optional list of dicts with "filename" and "content" (base64)
+        network_mode: Optional network mode, "zerotrust" or "semitrusted"
+        vcpu: Optional vCPU count (1-8)
 
     Returns:
         Response dict containing stdout, stderr, exit code, etc.
@@ -877,12 +942,19 @@ async def execute_code(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
+    payload = _with_execute_options(
+        _with_os({"language": language, "code": code}, target_os),
+        env=env,
+        input_files=input_files,
+        network_mode=network_mode,
+        vcpu=vcpu,
+    )
     response = await _make_request(
         "POST",
         "/execute",
         public_key,
         secret_key,
-        _with_os({"language": language, "code": code}, target_os),
+        payload,
     )
 
     # If we got a job_id, poll until completion
@@ -4213,19 +4285,29 @@ async def _handle_execute_command(args, public_key: str, secret_key: str):
             print(f"Error: Failed to read file: {e}", file=sys.stderr)
             sys.exit(1)
 
+    # Forward -e/-f/-F/-n/-v into the /execute payload.
+    exec_opts = _build_cli_execute_options(args)
+
     # Execute code. -a requests artifacts; -o DIR implies -a.
     want_artifacts = bool(getattr(args, "artifacts", False) or getattr(args, "output", None))
     if want_artifacts:
         public_key, secret_key = _resolve_credentials(public_key, secret_key)
-        payload = _with_os(
-            {"language": language, "code": code, "return_artifact": True},
-            getattr(args, "os", None),
+        payload = _with_execute_options(
+            _with_os(
+                {"language": language, "code": code, "return_artifact": True},
+                getattr(args, "os", None),
+            ),
+            **exec_opts,
         )
         result = await _make_request("POST", "/execute", public_key, secret_key, payload)
         if result.get("job_id") and result.get("status") in ("pending", "running"):
             result = await wait_for_job(result["job_id"], public_key, secret_key)
     else:
-        result = await execute_code(language, code, public_key, secret_key, target_os=getattr(args, "os", None))
+        result = await execute_code(
+            language, code, public_key, secret_key,
+            target_os=getattr(args, "os", None),
+            **exec_opts,
+        )
 
     # Output result
     stdout = result.get("stdout", "")

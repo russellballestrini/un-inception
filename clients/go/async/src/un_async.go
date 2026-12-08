@@ -1148,7 +1148,8 @@ func SessionSnapshot(creds *Credentials, sessionID, name string, hot bool) <-cha
 //	creds: API credentials
 //	serviceID: Service ID to snapshot
 //	name: Optional snapshot name (empty string for no name)
-func ServiceSnapshot(creds *Credentials, serviceID, name string) <-chan SnapshotResult {
+//	hot: If true, creates a live snapshot without freezing our service
+func ServiceSnapshot(creds *Credentials, serviceID, name string, hot bool) <-chan SnapshotResult {
 	resultChan := make(chan SnapshotResult, 1)
 
 	go func() {
@@ -1159,7 +1160,9 @@ func ServiceSnapshot(creds *Credentials, serviceID, name string) <-chan Snapshot
 			resultChan <- SnapshotResult{Err: err}
 			return
 		}
-		data := map[string]interface{}{}
+		data := map[string]interface{}{
+			"hot": hot,
+		}
 		if name != "" {
 			data["name"] = name
 		}
@@ -1515,13 +1518,22 @@ func ShellSession(creds *Credentials, sessionID, command string) <-chan SessionR
 // Service Operations
 // ============================================================================
 
+// InputFile represents a file to upload with an execute or service create request.
+type InputFile struct {
+	Filename string `json:"filename"`
+	Content  string `json:"content"` // base64-encoded
+}
+
 // ServiceOptions contains optional parameters for service creation.
 type ServiceOptions struct {
-	NetworkMode      string // "zerotrust" (default) or "semitrusted"
-	Shell            string // Shell to use for bootstrap
-	VCPU             int    // Number of virtual CPUs
-	UnfreezeOnDemand bool   // Enable automatic unfreezing on HTTP request
-	OS               string // Target OS: "linux" or "freebsd" (empty = omitted, API default linux)
+	NetworkMode      string      // "zerotrust" (default) or "semitrusted"
+	Shell            string      // Shell to use for bootstrap
+	VCPU             int         // Number of virtual CPUs
+	UnfreezeOnDemand bool        // Enable automatic unfreezing on HTTP request
+	InputFiles       []InputFile // Files to include (written to /tmp/ in container)
+	OS               string      // Target OS: "linux" or "freebsd" (empty = omitted, API default linux)
+	CustomDomains    []string    // Custom domains to route to this service
+	ServiceType      string      // Service type for SRV records (e.g. "minecraft")
 }
 
 // ServiceUpdateOptions contains optional parameters for service updates.
@@ -1605,6 +1617,15 @@ func CreateService(creds *Credentials, name string, ports []int, bootstrap strin
 			}
 			if opts.UnfreezeOnDemand {
 				data["unfreeze_on_demand"] = true
+			}
+			if len(opts.InputFiles) > 0 {
+				data["input_files"] = opts.InputFiles
+			}
+			if len(opts.CustomDomains) > 0 {
+				data["custom_domains"] = opts.CustomDomains
+			}
+			if opts.ServiceType != "" {
+				data["service_type"] = opts.ServiceType
 			}
 			osName, err := NormalizeOS(opts.OS)
 			if err != nil {
@@ -3518,6 +3539,72 @@ func readFileContents(path string) (string, error) {
 	return string(data), nil
 }
 
+// buildInputFiles reads files from paths and returns InputFile structs with
+// base64-encoded content, using each file's basename as its filename (-f).
+func buildInputFiles(paths []string) ([]InputFile, error) {
+	var files []InputFile
+	for _, fpath := range paths {
+		data, err := os.ReadFile(fpath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read input file %s: %w", fpath, err)
+		}
+		files = append(files, InputFile{
+			Filename: filepath.Base(fpath),
+			Content:  base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return files, nil
+}
+
+// buildInputFilesWithPaths is like buildInputFiles but preserves our relative
+// path as our filename (-F). Absolute paths fall back to their basename.
+func buildInputFilesWithPaths(paths []string) ([]InputFile, error) {
+	var files []InputFile
+	for _, fpath := range paths {
+		data, err := os.ReadFile(fpath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read input file %s: %w", fpath, err)
+		}
+		name := filepath.ToSlash(filepath.Clean(fpath))
+		if filepath.IsAbs(fpath) {
+			name = filepath.Base(fpath)
+		}
+		files = append(files, InputFile{
+			Filename: name,
+			Content:  base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return files, nil
+}
+
+// splitCSV splits a comma-separated list, trimming blanks.
+func splitCSV(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// jsonExitCode extracts an integer exit_code from a decoded JSON response.
+func jsonExitCode(result map[string]interface{}) int {
+	switch v := result["exit_code"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	}
+	return 0
+}
+
 // readEnvFile reads environment variables from a .env file
 func readEnvFile(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
@@ -3599,6 +3686,24 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 			}
 		}
 		data["env"] = envMap
+	}
+	var execFiles []InputFile
+	if len(opts.Files) > 0 {
+		files, err := buildInputFiles(opts.Files)
+		if err != nil {
+			return cliErrorFrom(err, ExitGeneralError)
+		}
+		execFiles = append(execFiles, files...)
+	}
+	if len(opts.FilePaths) > 0 {
+		files, err := buildInputFilesWithPaths(opts.FilePaths)
+		if err != nil {
+			return cliErrorFrom(err, ExitGeneralError)
+		}
+		execFiles = append(execFiles, files...)
+	}
+	if len(execFiles) > 0 {
+		data["input_files"] = execFiles
 	}
 
 	// -a/--artifacts or -o/--output DIR requests artifacts back
@@ -4022,12 +4127,15 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if stderr, ok := result.Data["stderr"].(string); ok {
 			fmt.Fprint(os.Stderr, stderr)
 		}
+		if rc := jsonExitCode(result.Data); rc != 0 {
+			return rc
+		}
 		return ExitSuccess
 	}
 
 	// Snapshot service
 	if fs.snapshot != "" {
-		resultChan := ServiceSnapshot(creds, fs.snapshot, fs.snapshotName)
+		resultChan := ServiceSnapshot(creds, fs.snapshot, fs.snapshotName, fs.hot)
 		result := <-resultChan
 		if result.Err != nil {
 			return cliErrorFrom(result.Err, ExitAPIError)
@@ -4063,6 +4171,25 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if opts.VCPU > 0 {
 			serviceOpts.VCPU = opts.VCPU
 		}
+		if len(opts.Files) > 0 {
+			inputFiles, err := buildInputFiles(opts.Files)
+			if err != nil {
+				return cliErrorFrom(err, ExitGeneralError)
+			}
+			serviceOpts.InputFiles = inputFiles
+		}
+		if fs.domains != "" {
+			serviceOpts.CustomDomains = splitCSV(fs.domains)
+		}
+		serviceOpts.ServiceType = fs.serviceType
+
+		var vaultEnv map[string]string
+		if fs.envFile != "" {
+			vaultEnv, err = readEnvFile(fs.envFile)
+			if err != nil {
+				return cliError(fmt.Sprintf("cannot read env file: %s", err), ExitGeneralError)
+			}
+		}
 
 		resultChan := CreateService(creds, fs.name, ports, bootstrap, serviceOpts)
 		result := <-resultChan
@@ -4070,9 +4197,23 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 			return cliErrorFrom(result.Err, ExitAPIError)
 		}
 
-		fmt.Printf("Service created: %v\n", result.Data["service_id"])
+		serviceID, _ := result.Data["service_id"].(string)
+		if serviceID == "" {
+			serviceID, _ = result.Data["id"].(string)
+		}
+		fmt.Printf("Service created: %s\n", serviceID)
 		if url, ok := result.Data["url"].(string); ok {
 			fmt.Printf("URL: %s\n", url)
+		}
+		if len(vaultEnv) > 0 {
+			if serviceID == "" {
+				return cliError("service created but no service id returned; cannot upload env vault", ExitAPIError)
+			}
+			envResult := <-SetServiceEnv(creds, serviceID, vaultEnv)
+			if envResult.Err != nil {
+				return cliErrorFrom(envResult.Err, ExitAPIError)
+			}
+			fmt.Println("Environment vault uploaded")
 		}
 		return ExitSuccess
 	}

@@ -2366,6 +2366,132 @@ async function logsStream(source = 'all', grep = null, callback = null, publicKe
   }
 }
 
+// ============================================================================
+// Sync-parity library functions (match un.js exports)
+// ============================================================================
+
+let _lastError = null;
+
+const SDK_VERSION = '4.4.0';
+
+/**
+ * Get details of a specific snapshot.
+ *
+ * Returns: Promise<Object> (snapshot details with id, name, type, source_id, etc.)
+ */
+async function getSnapshot(snapshotId, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('GET', `/snapshots/${validatePathSegment(snapshotId, 'snapshotId')}`, publicKey, secretKey);
+}
+
+/**
+ * Resize a service's vCPU allocation.
+ *
+ * Returns: Promise<Object> (updated service info)
+ */
+async function resizeService(serviceId, vcpu, publicKey, secretKey) {
+  [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
+  return makeRequest('PATCH', `/services/${validatePathSegment(serviceId, 'serviceId')}`, publicKey, secretKey, { vcpu });
+}
+
+/** List images owned by this API key (GET /images/owned). */
+async function listOwnedImages(publicKey, secretKey) {
+  return listImages('owned', publicKey, secretKey);
+}
+
+/** List images shared with this API key (GET /images/shared). */
+async function listSharedImages(publicKey, secretKey) {
+  return listImages('shared', publicKey, secretKey);
+}
+
+/** List images marked public (GET /images/public). */
+async function listPublicImages(publicKey, secretKey) {
+  return listImages('public', publicKey, secretKey);
+}
+
+/**
+ * Get the SDK version string.
+ *
+ * Returns: string (e.g., "4.4.0")
+ */
+function sdkVersion() {
+  return SDK_VERSION;
+}
+
+/**
+ * Check if the API is healthy and responding.
+ *
+ * Returns: Promise<boolean>
+ */
+async function healthCheck() {
+  try {
+    const url = new URL(`${API_BASE}/health`);
+    if (IS_NODE) {
+      // http: for a plain http:// API base (local / staging), https: otherwise.
+      const mod = await import(url.protocol === 'http:' ? 'node:http' : 'node:https');
+      const transport = mod.default || mod;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (ok, err) => {
+          if (settled) return;
+          settled = true;
+          if (err) _lastError = err;
+          resolve(ok);
+        };
+        const req = transport.get(url, (res) => {
+          res.resume();
+          finish(res.statusCode === 200);
+        });
+        req.on('error', (e) => {
+          finish(false, `Health check failed: ${e && e.message ? e.message : 'network error'}`);
+        });
+        req.setTimeout(10000, () => {
+          finish(false, 'Health check failed: timeout');
+          req.destroy();
+        });
+      });
+    } else {
+      const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
+      return response.status === 200;
+    }
+  } catch (e) {
+    _lastError = `Health check failed: ${e.message}`;
+    return false;
+  }
+}
+
+/**
+ * Get the last error message.
+ *
+ * Returns: string|null
+ */
+function lastError() {
+  return _lastError;
+}
+
+/**
+ * Sign a message using HMAC-SHA256.
+ *
+ * Returns: Promise<string> (64-character lowercase hex string)
+ */
+async function hmacSign(secretKey, message) {
+  if (IS_NODE) {
+    return crypto.createHmac('sha256', secretKey).update(message).digest('hex');
+  } else {
+    // Browser Web Crypto API
+    const encoder = new TextEncoder();
+    const keyData = encoder.encode(secretKey);
+    const msgData = encoder.encode(message);
+    const cryptoKey = await window.crypto.subtle.importKey(
+      'raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    );
+    const signature = await window.crypto.subtle.sign('HMAC', cryptoKey, msgData);
+    return Array.from(new Uint8Array(signature))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+}
+
 export {
   UnsandboxAPIError,
   PaymentRequiredError,
@@ -2444,6 +2570,16 @@ export {
   serviceCronSync,
   serviceCronClear,
   // Key validation
+  // Sync-parity utilities
+  getSnapshot,
+  resizeService,
+  listOwnedImages,
+  listSharedImages,
+  listPublicImages,
+  healthCheck,
+  hmacSign,
+  lastError,
+  sdkVersion,
   validateKeys,
   keysSelf,
   buyCreditUrl,
@@ -2537,6 +2673,16 @@ export default {
   serviceCronSync,
   serviceCronClear,
   // Key validation
+  // Sync-parity utilities
+  getSnapshot,
+  resizeService,
+  listOwnedImages,
+  listSharedImages,
+  listPublicImages,
+  healthCheck,
+  hmacSign,
+  lastError,
+  sdkVersion,
   validateKeys,
   keysSelf,
   buyCreditUrl,
@@ -2571,6 +2717,7 @@ USAGE:
   node un_async.js key --buy-credit            Open portal to buy credit
   node un_async.js key --rotate                Rotate this key's secret (sudo OTP); updates accounts.csv
   node un_async.js key --rotate --otp CODE     Finish a rotation started without a terminal
+  node un_async.js languages [--json]          List available languages
   node un_async.js paas logs [options]         Platform logs (partner keys; -h for options)
 
 GLOBAL OPTIONS:
@@ -2762,6 +2909,8 @@ function parseArgs(args) {
     accountIndex: undefined,
     rotate: false,
     otp: null,
+    // Languages options
+    json: false,
   };
 
   let i = 0;
@@ -2791,6 +2940,11 @@ function parseArgs(args) {
     }
     if (arg === 'image' && result.command === null) {
       result.command = 'image';
+      i++;
+      continue;
+    }
+    if (arg === 'languages' && result.command === null) {
+      result.command = 'languages';
       i++;
       continue;
     }
@@ -2858,6 +3012,9 @@ function parseArgs(args) {
         console.error(`Error: invalid --os '${value}' (expected linux or freebsd)`);
         process.exit(2);
       }
+      i++;
+    } else if (arg === '--json') {
+      result.json = true;
       i++;
     } else if (arg === '-l' || arg === '--list') {
       result.list = true;
@@ -3895,6 +4052,24 @@ async function handleKeyRotate(opts) {
 }
 
 /**
+ * Handle languages command.
+ */
+async function handleLanguages(opts) {
+  const [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
+  const languages = await getLanguages(pk, sk);
+
+  if (opts.json) {
+    // Output as JSON array
+    console.log(JSON.stringify(languages));
+  } else {
+    // Output one language per line (pipe-friendly)
+    for (const lang of languages) {
+      console.log(lang);
+    }
+  }
+}
+
+/**
  * Handle execute command (default).
  */
 async function handleExecute(opts) {
@@ -3946,6 +4121,24 @@ async function handleExecute(opts) {
   if (opts.network !== 'zerotrust') {
     execPayload.network_mode = opts.network;
   }
+  // Add input files: -f places basename in /tmp/, -F preserves our relative path
+  const inputFiles = [];
+  for (const fpath of opts.files || []) {
+    inputFiles.push({
+      filename: path.basename(fpath),
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  for (const fpath of opts.filesWithPath || []) {
+    inputFiles.push({
+      filename: fpath,
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  if (inputFiles.length > 0) execPayload.input_files = inputFiles;
+
+  // Add vCPU count when above our default of 1
+  if (opts.vcpu && opts.vcpu > 1) execPayload.vcpu = opts.vcpu;
   if (opts.os) execPayload.os = opts.os;
   // -a requests artifacts; -o DIR implies -a
   const wantArtifacts = Boolean(opts.artifacts || opts.output);
@@ -4240,6 +4433,9 @@ async function cliMain() {
         } else {
           await handleKey(opts);
         }
+        break;
+      case 'languages':
+        await handleLanguages(opts);
         break;
       default:
         await handleExecute(opts);

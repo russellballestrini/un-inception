@@ -491,7 +491,7 @@ pub struct Service {
     #[serde(default, deserialize_with = "null_default")]
     pub ports: Vec<u16>,
     /// Custom domains
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, alias = "custom_domains", deserialize_with = "null_default")]
     pub domains: Vec<String>,
     /// Network mode
     #[serde(default, deserialize_with = "null_default")]
@@ -1627,11 +1627,34 @@ pub async fn execute_code_with_os(
     os: Option<&str>,
     creds: &Credentials,
 ) -> Result<ExecuteResult> {
+    execute_code_with_extras(language, code, os, &serde_json::Map::new(), creds).await
+}
+
+/// Merge extra top-level fields (`env`, `input_files`, `network_mode`,
+/// `vcpu`) into a `/execute` request body.
+fn with_extras(body: &mut serde_json::Value, extras: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(obj) = body.as_object_mut() {
+        for (key, value) in extras {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// [`execute_code_with_os`] plus extra request fields (CLI `-e`, `-f`, `-F`,
+/// `-n`, `-v`).
+async fn execute_code_with_extras(
+    language: &str,
+    code: &str,
+    os: Option<&str>,
+    extras: &serde_json::Map<String, serde_json::Value>,
+    creds: &Credentials,
+) -> Result<ExecuteResult> {
     let mut body = serde_json::json!({
         "language": language,
         "code": code
     });
     with_os(&mut body, os)?;
+    with_extras(&mut body, extras);
 
     let response: ExecuteResponse = make_request("POST", "/execute", creds, Some(&body)).await?;
 
@@ -1676,6 +1699,7 @@ async fn execute_code_with_artifacts(
     language: &str,
     code: &str,
     os: Option<&str>,
+    extras: &serde_json::Map<String, serde_json::Value>,
     creds: &Credentials,
 ) -> Result<(ExecuteResult, serde_json::Value)> {
     let mut body = serde_json::json!({
@@ -1684,6 +1708,7 @@ async fn execute_code_with_artifacts(
         "return_artifact": true
     });
     with_os(&mut body, os)?;
+    with_extras(&mut body, extras);
 
     let raw: serde_json::Value = make_request("POST", "/execute", creds, Some(&body)).await?;
     let response: ExecuteResponse = serde_json::from_value(raw.clone())?;
@@ -4646,6 +4671,72 @@ fn format_snapshot_list(snapshots: &[Snapshot]) {
     }
 }
 
+/// Build our extra `/execute` fields from CLI flags: `env` (`-e KEY=VAL`),
+/// `input_files` (`-f` by basename, `-F` keeping its relative path; content
+/// base64), `network_mode` (`-n`) and `vcpu` (`-v`).
+fn build_execute_extras(opts: &CliOptions) -> std::result::Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut extras = serde_json::Map::new();
+    if !opts.env_vars.is_empty() {
+        let env: serde_json::Map<String, serde_json::Value> = opts
+            .env_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        extras.insert("env".to_string(), serde_json::Value::Object(env));
+    }
+    let mut input_files: Vec<serde_json::Value> = Vec::new();
+    for fpath in &opts.files {
+        let path = std::path::Path::new(fpath);
+        let data = std::fs::read(path).map_err(|e| format!("Cannot read file '{}': {}", fpath, e))?;
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| fpath.clone());
+        input_files.push(serde_json::json!({
+            "filename": filename,
+            "content": encode_base64(&data)
+        }));
+    }
+    for fpath in &opts.file_paths {
+        let data = std::fs::read(fpath).map_err(|e| format!("Cannot read file '{}': {}", fpath, e))?;
+        let mut filename = fpath.as_str();
+        while let Some(rest) = filename.strip_prefix("./") {
+            filename = rest;
+        }
+        input_files.push(serde_json::json!({
+            "filename": filename,
+            "content": encode_base64(&data)
+        }));
+    }
+    if !input_files.is_empty() {
+        extras.insert("input_files".to_string(), serde_json::Value::Array(input_files));
+    }
+    if let Some(network) = opts.network.as_deref().filter(|s| !s.is_empty()) {
+        extras.insert("network_mode".to_string(), serde_json::json!(network));
+    }
+    if let Some(vcpu) = opts.vcpu.filter(|v| *v > 0) {
+        extras.insert("vcpu".to_string(), serde_json::json!(vcpu));
+    }
+    Ok(extras)
+}
+
+/// Standard (padded) base64 encoding for uploaded input files.
+fn encode_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 async fn cmd_execute(opts: &CliOptions) -> i32 {
     let creds = match get_credentials(opts) {
         Ok(c) => c,
@@ -4684,14 +4775,22 @@ async fn cmd_execute(opts: &CliOptions) -> i32 {
     };
 
     // Execute the code
+    // -e / -f / -F / -n / -v ride along on our /execute request
+    let extras = match build_execute_extras(opts) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return EXIT_ERROR;
+        }
+    };
     // -a / --artifacts, or -o DIR (implies artifacts): ask for artifacts and save them
     let want_artifacts = opts.artifacts || opts.output_dir.is_some();
     let outcome = if want_artifacts {
-        execute_code_with_artifacts(&language, &code, opts.os.as_deref(), &creds)
+        execute_code_with_artifacts(&language, &code, opts.os.as_deref(), &extras, &creds)
             .await
             .map(|(result, raw)| (result, Some(raw)))
     } else {
-        execute_code_with_os(&language, &code, opts.os.as_deref(), &creds)
+        execute_code_with_extras(&language, &code, opts.os.as_deref(), &extras, &creds)
             .await
             .map(|result| (result, None))
     };

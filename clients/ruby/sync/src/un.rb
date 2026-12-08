@@ -224,6 +224,16 @@ module Un
       data
     end
 
+    # Add optional /execute fields (env, input_files, network_mode, vcpu)
+    # to a request body, skipping nil/empty values.
+    def apply_execute_extras(data, env: nil, input_files: nil, network_mode: nil, vcpu: nil)
+      data[:env] = env if env && !env.empty?
+      data[:input_files] = input_files if input_files && !input_files.empty?
+      data[:network_mode] = network_mode if network_mode && !network_mode.to_s.empty?
+      data[:vcpu] = vcpu if vcpu
+      data
+    end
+
     # Execute code synchronously (blocks until completion)
     #
     # @param language [String] Programming language (e.g., "python", "javascript", "go")
@@ -231,6 +241,10 @@ module Un
     # @param public_key [String, nil] Optional API key (uses credentials resolution if not provided)
     # @param secret_key [String, nil] Optional API secret (uses credentials resolution if not provided)
     # @param os [String, nil] Target OS: "linux" or "freebsd" (nil = API default, linux)
+    # @param env [Hash, nil] Environment variables for the run ({ 'KEY' => 'VAL' })
+    # @param input_files [Array<Hash>, nil] Files placed in /tmp/ ({ filename:, content: base64 })
+    # @param network_mode [String, nil] "zerotrust" or "semitrusted"
+    # @param vcpu [Integer, nil] vCPU count (1-8)
     # @return [Hash] Response hash containing stdout, stderr, exit code, etc.
     # @raise [CredentialsError] If no credentials found
     # @raise [APIError] If API request fails
@@ -238,8 +252,10 @@ module Un
     # @example
     #     result = Un.execute_code("python", 'print("hello")')
     #     puts result["stdout"]  # => "hello\n"
-    def execute_code(language, code, public_key: nil, secret_key: nil, os: nil)
+    def execute_code(language, code, public_key: nil, secret_key: nil, os: nil,
+                     env: nil, input_files: nil, network_mode: nil, vcpu: nil)
       data = with_os({ language: language, code: code }, os)
+      apply_execute_extras(data, env: env, input_files: input_files, network_mode: network_mode, vcpu: vcpu)
       pk, sk = resolve_credentials(public_key, secret_key)
       response = make_request(
         'POST',
@@ -3101,9 +3117,11 @@ module Un
 
       # Execute the code. -a requests artifacts; -o DIR implies -a.
       want_artifacts = options[:artifacts] || options[:output]
+      extras = cli_execute_extras(options)
       result = if want_artifacts
                  pk, sk = resolve_credentials(options[:public_key], options[:secret_key])
                  data = with_os({ language: language, code: code, return_artifact: true }, options[:os])
+                 apply_execute_extras(data, **extras)
                  response = make_request('POST', '/execute', pk, sk, data)
                  if response['job_id'] && %w[pending running].include?(response['status'])
                    wait_for_job(response['job_id'], public_key: pk, secret_key: sk)
@@ -3116,7 +3134,8 @@ module Un
                    code,
                    public_key: options[:public_key],
                    secret_key: options[:secret_key],
-                   os: options[:os]
+                   os: options[:os],
+                   **extras
                  )
                end
 
@@ -3125,6 +3144,47 @@ module Un
 
       failures = want_artifacts ? save_artifacts(result['artifacts'], options[:output]) : 0
       exit(1) if failures.positive?
+
+      # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
+      # wraps to a false success).
+      rc = result['exit_code'].to_i
+      exit(rc.between?(1, 255) ? rc : 1) if rc != 0
+    end
+
+    # Build env / input_files / network_mode / vcpu for POST /execute from
+    # CLI options: -e KEY=VAL, -f FILE (basename in /tmp/), -F FILE (path
+    # preserved), -n MODE, -v N.
+    def cli_execute_extras(options)
+      env = {}
+      (options[:env] || []).each do |pair|
+        key, value = pair.split('=', 2)
+        if key.nil? || key.empty? || value.nil?
+          $stderr.puts "Error: invalid --env '#{pair}' (expected KEY=VALUE)"
+          exit(EXIT_INVALID_ARGS)
+        end
+        env[key] = value
+      end
+
+      input_files = []
+      [[options[:files] || [], true], [options[:file_paths] || [], false]].each do |paths, basename_only|
+        paths.each do |fpath|
+          unless File.file?(fpath)
+            $stderr.puts "Error: File not found: #{fpath}"
+            exit(EXIT_INVALID_ARGS)
+          end
+          input_files << {
+            filename: basename_only ? File.basename(fpath) : fpath,
+            content: Base64.strict_encode64(File.binread(fpath))
+          }
+        end
+      end
+
+      {
+        env: env.empty? ? nil : env,
+        input_files: input_files.empty? ? nil : input_files,
+        network_mode: options[:network],
+        vcpu: options[:vcpu]
+      }
     end
 
     # Print execution result

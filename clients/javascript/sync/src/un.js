@@ -4287,6 +4287,24 @@ async function handleExecute(opts) {
   if (opts.network !== 'zerotrust') {
     execPayload.network_mode = opts.network;
   }
+  // Add input files: -f places basename in /tmp/, -F preserves our relative path
+  const inputFiles = [];
+  for (const fpath of opts.files || []) {
+    inputFiles.push({
+      filename: path.basename(fpath),
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  for (const fpath of opts.filesWithPath || []) {
+    inputFiles.push({
+      filename: fpath,
+      content: fs.readFileSync(fpath).toString('base64'),
+    });
+  }
+  if (inputFiles.length > 0) execPayload.input_files = inputFiles;
+
+  // Add vCPU count when above our default of 1
+  if (opts.vcpu && opts.vcpu > 1) execPayload.vcpu = opts.vcpu;
   if (opts.os) execPayload.os = opts.os;
   // -a requests artifacts; -o DIR implies -a
   const wantArtifacts = Boolean(opts.artifacts || opts.output);

@@ -1272,6 +1272,8 @@ type ServiceOptions struct {
 	UnfreezeOnDemand bool        // Enable automatic unfreezing on HTTP request
 	InputFiles       []InputFile // Files to include (written to /tmp/ in container)
 	OS               string      // Target OS: "linux" or "freebsd" (empty = omitted, API default linux)
+	CustomDomains    []string    // Custom domains to route to this service
+	ServiceType      string      // Service type for SRV records (e.g. "minecraft")
 }
 
 // ServiceUpdateOptions contains optional parameters for service updates.
@@ -1333,6 +1335,12 @@ func CreateService(creds *Credentials, name string, ports []int, bootstrap strin
 		}
 		if opts.OS != "" {
 			data["os"] = opts.OS
+		}
+		if len(opts.CustomDomains) > 0 {
+			data["custom_domains"] = opts.CustomDomains
+		}
+		if opts.ServiceType != "" {
+			data["service_type"] = opts.ServiceType
 		}
 	}
 
@@ -3190,6 +3198,55 @@ func buildInputFiles(paths []string) ([]InputFile, error) {
 	return files, nil
 }
 
+// buildInputFilesWithPaths is like buildInputFiles but preserves our relative
+// path as our filename (-F). Absolute paths fall back to their basename.
+func buildInputFilesWithPaths(paths []string) ([]InputFile, error) {
+	var files []InputFile
+	for _, fpath := range paths {
+		data, err := os.ReadFile(fpath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read input file %s: %w", fpath, err)
+		}
+		name := filepath.ToSlash(filepath.Clean(fpath))
+		if filepath.IsAbs(fpath) {
+			name = filepath.Base(fpath)
+		}
+		files = append(files, InputFile{
+			Filename: name,
+			Content:  base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return files, nil
+}
+
+// splitCSV splits a comma-separated list, trimming blanks.
+func splitCSV(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// jsonExitCode extracts an integer exit_code from a decoded JSON response.
+func jsonExitCode(result map[string]interface{}) int {
+	switch v := result["exit_code"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	}
+	return 0
+}
+
 // readEnvFile reads environment variables from a .env file
 func readEnvFile(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
@@ -3271,6 +3328,24 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 			}
 		}
 		data["env"] = envMap
+	}
+	var execFiles []InputFile
+	if len(opts.Files) > 0 {
+		files, err := buildInputFiles(opts.Files)
+		if err != nil {
+			return cliErrorFrom(err, ExitGeneralError)
+		}
+		execFiles = append(execFiles, files...)
+	}
+	if len(opts.FilePaths) > 0 {
+		files, err := buildInputFilesWithPaths(opts.FilePaths)
+		if err != nil {
+			return cliErrorFrom(err, ExitGeneralError)
+		}
+		execFiles = append(execFiles, files...)
+	}
+	if len(execFiles) > 0 {
+		data["input_files"] = execFiles
 	}
 
 	// -a/--artifacts or -o/--output DIR requests artifacts back
@@ -3690,6 +3765,9 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		if stderr, ok := result["stderr"].(string); ok {
 			fmt.Fprint(os.Stderr, stderr)
 		}
+		if rc := jsonExitCode(result); rc != 0 {
+			return rc
+		}
 		return ExitSuccess
 	}
 
@@ -3737,15 +3815,40 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 			}
 			serviceOpts.InputFiles = inputFiles
 		}
+		if fs.domains != "" {
+			serviceOpts.CustomDomains = splitCSV(fs.domains)
+		}
+		serviceOpts.ServiceType = fs.serviceType
+
+		var vaultEnv map[string]string
+		if fs.envFile != "" {
+			vaultEnv, err = readEnvFile(fs.envFile)
+			if err != nil {
+				return cliError(fmt.Sprintf("cannot read env file: %s", err), ExitGeneralError)
+			}
+		}
 
 		service, err := CreateService(creds, fs.name, ports, bootstrap, serviceOpts)
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
 
-		fmt.Printf("Service created: %v\n", service["service_id"])
+		serviceID, _ := service["service_id"].(string)
+		if serviceID == "" {
+			serviceID, _ = service["id"].(string)
+		}
+		fmt.Printf("Service created: %s\n", serviceID)
 		if url, ok := service["url"].(string); ok {
 			fmt.Printf("URL: %s\n", url)
+		}
+		if len(vaultEnv) > 0 {
+			if serviceID == "" {
+				return cliError("service created but no service id returned; cannot upload env vault", ExitAPIError)
+			}
+			if _, err := SetServiceEnv(creds, serviceID, vaultEnv); err != nil {
+				return cliErrorFrom(err, ExitAPIError)
+			}
+			fmt.Println("Environment vault uploaded")
 		}
 		return ExitSuccess
 	}
