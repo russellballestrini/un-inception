@@ -1673,8 +1673,7 @@ sub image-list-trusted(Str $image-id, Str :$public-key, Str :$secret-key) return
 #| Transfer image ownership to another API key
 sub image-transfer(Str $image-id, Str $to-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = to_api_key => $to-api-key;
-    api-request("/images/{path-id($image-id)}/transfer", 'POST', %payload, :$public-key, :$secret-key);
-    return True;
+    return api-request-with-sudo("/images/{path-id($image-id)}/transfer", 'POST', %payload, :$public-key, :$secret-key);
 }
 
 #| Spawn a new service from an image
@@ -2328,6 +2327,8 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $list-mode = False;
     my $info-id = '';
     my $logs-id = '';
+    my $execute-id = '';
+    my $execute-cmd = '';
     my $sleep-id = '';
     my $wake-id = '';
     my $destroy-id = '';
@@ -2363,6 +2364,20 @@ sub cmd-service(@args, Int :$account-index = -1) {
             when '--logs' {
                 $i++;
                 $logs-id = @args[$i];
+            }
+            when '--execute' {
+                if $i + 2 >= @args.elems {
+                    note "{$RED}Error: --execute requires service ID and command{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $execute-id = @args[$i] // '';
+                $i++;
+                $execute-cmd = @args[$i] // '';
+                if $execute-id eq '' || $execute-cmd eq '' {
+                    note "{$RED}Error: --execute requires service ID and command{$RESET}";
+                    exit 1;
+                }
             }
             when '--freeze' {
                 $i++;
@@ -2453,6 +2468,48 @@ sub cmd-service(@args, Int :$account-index = -1) {
         my %result = api-request("/services/{cli-path-id($logs-id)}/logs", 'GET', :$public-key, :$secret-key);
         say %result<log>;
         return;
+    }
+
+    if $execute-id {
+        my $svc-id = cli-path-id($execute-id);
+        my %result;
+        {
+            %result = service-execute($svc-id, $execute-cmd, :$public-key, :$secret-key);
+            CATCH {
+                when ExecutionError {
+                    $*ERR.print($_.stderr) if $_.stderr.defined && $_.stderr ne '';
+                    note "{$RED}Error: {$_.message}{$RESET}";
+                    my $rc = $_.exit-code.defined ?? (try { +$_.exit-code }) !! 1;
+                    my Int $code = ($rc.defined && $rc == $rc.Int && $rc != 0) ?? $rc.Int !! 1;
+                    exit (1 <= $code <= 255 ?? $code !! 1);
+                }
+                when TimeoutError {
+                    note "{$RED}Error: {$_.message}{$RESET}";
+                    exit 1;
+                }
+            }
+        }
+        if %result<result> ~~ Hash {
+            my %nested = %result<result>;
+            %result<stdout> = %nested<stdout> unless %result<stdout>.defined;
+            %result<stderr> = %nested<stderr> unless %result<stderr>.defined;
+            %result<exit_code> = %nested<exit_code> unless %result<exit_code>.defined;
+        }
+        print %result<stdout> if %result<stdout>.defined && %result<stdout> ne '';
+        $*ERR.print(%result<stderr>) if %result<stderr>.defined && %result<stderr> ne '';
+        my $raw-code = %result<exit_code>;
+        my Int $exit-code = 0;
+        if $raw-code.defined {
+            my $num = try { +$raw-code };
+            $exit-code = ($num.defined && $num == $num.Int) ?? $num.Int !! 1;
+        }
+        my $job-status = %result<status> // '';
+        if $job-status eq any(<failed timeout cancelled>) {
+            note "{$RED}Error: job $job-status{$RESET}";
+            $exit-code = 1 if $exit-code == 0;
+        }
+        my $final-code = $exit-code == 0 ?? 0 !! (1 <= $exit-code <= 255 ?? $exit-code !! 1);
+        exit $final-code;
     }
 
     if $sleep-id {
@@ -2560,7 +2617,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
         return;
     }
 
-    note "{$RED}Error: Specify --name to create a service, or use --list, --info, etc.{$RESET}";
+    note "{$RED}Error: Specify --name to create a service, or use --list, --info, --logs, --execute ID CMD, etc.{$RESET}";
     exit 1;
 }
 

@@ -200,7 +200,7 @@ function json_str_field(body, key    , arr) {
 
 # First JSON number (or numeric string) value of key in body ("" if absent).
 function json_num_field(body, key    , arr) {
-    if (match(body, "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"?\\$?([0-9]+(\\.[0-9]+)?)", arr)) return arr[1]
+    if (match(body, "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"?\\$?(-?[0-9]+(\\.[0-9]+)?)", arr)) return arr[1]
     return ""
 }
 
@@ -2471,7 +2471,7 @@ function image_print_trusted(image_id    , timestamp, signature, sig_input, endp
     if (n == 0) print "No trusted API keys."
 }
 
-function image_transfer(image_id, to_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
+function image_transfer(image_id, to_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, body_tmp, cmd, line, response, http_code, arr) {
     get_api_keys()
     endpoint = "/images/" path_id(image_id) "/transfer"
     json = "{\"to_api_key\":\"" escape_json(to_key) "\"}"
@@ -2481,13 +2481,34 @@ function image_transfer(image_id, to_key    , timestamp, signature, sig_input, s
         signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
     }
     body_tmp = body_file(json)
-    cmd = CURL " -s -X POST " shq(API_BASE endpoint) " -H 'Content-Type: application/json' " auth_k(timestamp, signature) "--data-binary @" shq(body_tmp)
+    cmd = CURL " -s -w '\\n%{http_code}' -X POST " shq(API_BASE endpoint) " -H 'Content-Type: application/json' " auth_k(timestamp, signature) "--data-binary @" shq(body_tmp)
     response = ""
     while ((cmd | getline line) > 0) {
-        response = response line
+        response = response line "\n"
     }
-    close(cmd); http_check()
+    close(cmd)
     if (body_tmp != "") body_rm(body_tmp)
+    http_check()
+
+    # Extract HTTP code from last line
+    http_code = 0
+    if (match(response, /\n([0-9]+)\n?$/, arr)) {
+        http_code = arr[1]
+    }
+
+    # Handle 428 Precondition Required (sudo OTP needed)
+    if (http_code == 428) {
+        if (handle_sudo_challenge(response, "POST", endpoint, json)) {
+            return
+        }
+        exit 1
+    }
+
+    if (http_code + 0 < 200 || http_code + 0 >= 300) {
+        print RED "Error: HTTP " http_code RESET > "/dev/stderr"
+        exit 1
+    }
+
     print GREEN "Image transferred to " to_key RESET
 }
 
@@ -3256,6 +3277,7 @@ function show_help() {
     print "       awk -f un.awk service --create --name NAME [--ports PORTS] [--domains DOMAINS] [--type TYPE] [--bootstrap CMD] [-e KEY=VAL] [--env-file FILE] [-f FILE]..."
     print "       awk -f un.awk service --destroy ID"
     print "       awk -f un.awk service --resize ID -v VCPU"
+    print "       awk -f un.awk service --execute ID CMD"
     print "       awk -f un.awk service --dump-bootstrap ID [--dump-file FILE]"
     print "       awk -f un.awk service --snapshot SERVICE_ID [--snapshot-name NAME] [--hot]"
     print "       awk -f un.awk service --restore SNAPSHOT_ID"
@@ -3298,6 +3320,7 @@ function show_help() {
     print "  --bootstrap CMD    Bootstrap command or script"
     print "  --destroy ID       Destroy service"
     print "  --resize ID        Resize service (requires -v)"
+    print "  --execute ID CMD   Execute command in service"
     print "  --dump-bootstrap ID    Dump bootstrap script from service"
     print "  --dump-file FILE       Save bootstrap to file (with --dump-bootstrap)"
     print "  -e KEY=VAL             Environment variable for vault (can be repeated)"
@@ -3640,6 +3663,12 @@ END {
                 exit 1
             }
             set_unfreeze_on_demand(set_uod_id, (set_uod_enabled == "true"))
+        } else if (ARGC >= 3 && ARGV[2] == "--execute") {
+            if (ARGC < 5 || ARGV[3] == "" || ARGV[4] == "") {
+                print RED "Error: --execute requires service ID and command" RESET > "/dev/stderr"
+                exit 1
+            }
+            service_execute(ARGV[3], ARGV[4])
         } else if (ARGC >= 4 && ARGV[2] == "--dump-bootstrap") {
             dump_file = ""
             if (ARGC >= 6 && ARGV[4] == "--dump-file") {
@@ -3775,7 +3804,7 @@ END {
                 }
             }
         } else {
-            print "Usage: awk -f un.awk service --list|--create|--destroy ID"
+            print "Usage: awk -f un.awk service --list|--create|--destroy ID|--execute ID CMD"
         }
         exit 0
     }

@@ -1028,14 +1028,14 @@ namespace eval Un {
         return [api_request_json $endpoint "GET" "" $public_key $secret_key]
     }
 
-    proc service_execute {service_id command {public_key ""} {secret_key ""}} {
+    proc service_execute {service_id command {public_key ""} {secret_key ""} {return_terminal 0}} {
         set body [::json::write object command [::json::write string $command]]
         set result [api_request_json "/services/[path_id $service_id]/execute" "POST" $body $public_key $secret_key]
         # 202 Accepted: our command runs as a job; poll until it finishes
         if {![catch {dict size $result}] && [dict exists $result job_id]} {
             set job_id [dict get $result job_id]
             if {$job_id ne "" && $job_id ne "null" && ![dict exists $result stdout]} {
-                return [wait_job [path_id $job_id "job id"] $public_key $secret_key]
+                return [wait_job [path_id $job_id "job id"] $public_key $secret_key $return_terminal]
             }
         }
         return $result
@@ -1185,7 +1185,7 @@ namespace eval Un {
 
     proc image_transfer {image_id to_key {public_key ""} {secret_key ""}} {
         set body "\{\"to_api_key\":[::json::write string $to_key]\}"
-        return [api_request_json "/images/[path_id $image_id]/transfer" "POST" $body $public_key $secret_key]
+        return [api_request_with_sudo "/images/[path_id $image_id]/transfer" "POST" $body $public_key $secret_key]
     }
 
     proc image_spawn {image_id {name ""} {ports ""} {public_key ""} {secret_key ""}} {
@@ -1800,6 +1800,7 @@ Requires a partner API key with log access enabled."
         set snap_name ""
         set hot false
         set svc_vcpu ""
+        set exec_cmd ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1815,6 +1816,17 @@ Requires a partner API key with log access enabled."
                 --lock { set action "lock"; incr i; set target [lindex $args $i] }
                 --unlock { set action "unlock"; incr i; set target [lindex $args $i] }
                 --logs { set action "logs"; incr i; set target [lindex $args $i] }
+                --execute {
+                    if {$i + 2 >= [llength $args]} {
+                        puts stderr "${RED}Error: --execute requires service ID and command${RESET}"
+                        exit 1
+                    }
+                    set action "execute"
+                    incr i
+                    set target [lindex $args $i]
+                    incr i
+                    set exec_cmd [lindex $args $i]
+                }
                 --resize { set action "resize"; incr i; set target [lindex $args $i] }
                 --vcpu - -v { incr i; set svc_vcpu [lindex $args $i] }
                 --name { incr i; set name [lindex $args $i] }
@@ -1876,6 +1888,40 @@ Requires a partner API key with log access enabled."
                     puts [dict get $result logs]
                 }
             }
+            execute {
+                if {$target eq "" || $exec_cmd eq ""} {
+                    puts stderr "${RED}Error: --execute requires service ID and command${RESET}"
+                    exit 1
+                }
+                set result [service_execute $target $exec_cmd "" "" 1]
+                if {![catch {dict size $result}] && (![dict exists $result stdout] || [dict get $result stdout] eq "null") && [dict exists $result result]} {
+                    set nested [dict get $result result]
+                    if {![catch {dict size $nested} n] && $n > 0} {
+                        set keep_status ""
+                        if {[dict exists $result status]} { set keep_status [dict get $result status] }
+                        set result [dict merge $result $nested]
+                        if {$keep_status ne ""} { dict set result status $keep_status }
+                    }
+                }
+                if {![catch {dict size $result}]} {
+                    if {[dict exists $result stdout] && [dict get $result stdout] ne "" && [dict get $result stdout] ne "null"} {
+                        puts -nonewline [dict get $result stdout]
+                    }
+                    if {[dict exists $result stderr] && [dict get $result stderr] ne "" && [dict get $result stderr] ne "null"} {
+                        puts -nonewline stderr [dict get $result stderr]
+                    }
+                    if {[dict exists $result status] && [dict get $result status] in {failed timeout cancelled}} {
+                        puts stderr "${RED}Error: job [dict get $result status]${RESET}"
+                    }
+                    set rc [exec_exit_code $result]
+                    if {$rc != 0} {
+                        exit $rc
+                    }
+                } else {
+                    puts stderr "${RED}Error: unexpected execute response${RESET}"
+                    exit 1
+                }
+            }
             resize {
                 if {$svc_vcpu eq ""} {
                     puts stderr "${RED}Error: --resize requires --vcpu N (1-8)${RESET}"
@@ -1899,7 +1945,7 @@ Requires a partner API key with log access enabled."
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--execute ID CMD|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }

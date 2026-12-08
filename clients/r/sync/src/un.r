@@ -1603,8 +1603,8 @@ image_list_trusted <- function(image_id, public_key = NULL, secret_key = NULL) {
 #' @export
 image_transfer <- function(image_id, to_api_key, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    api_request(paste0("/images/", validate_resource_id(image_id), "/transfer"), creds$public_key, creds$secret_key,
-                method = "POST", data = list(to_api_key = to_api_key))
+    api_request_with_sudo(paste0("/images/", validate_resource_id(image_id), "/transfer"), creds$public_key, creds$secret_key,
+                          method = "POST", data = list(to_api_key = to_api_key))
     return(TRUE)
 }
 
@@ -3138,7 +3138,7 @@ cmd_image <- function(args) {
             cat(sprintf("%sError: --transfer requires ID and API key (--transfer ID KEY)%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        result <- api_request(paste0("/images/", validate_resource_id(args$image_transfer), "/transfer"), public_key, secret_key, method = "POST", data = list(to_api_key = args$image_target_key))
+        result <- api_request_with_sudo(paste0("/images/", validate_resource_id(args$image_transfer), "/transfer"), public_key, secret_key, method = "POST", data = list(to_api_key = args$image_target_key))
         cat(sprintf("%sImage %s transferred to %s%s\n", GREEN, args$image_transfer, args$image_target_key, RESET))
         return()
     }
@@ -3255,6 +3255,45 @@ cmd_service <- function(args) {
         result <- api_request(paste0("/snapshots/", validate_resource_id(args$restore_svc), "/restore"), public_key, secret_key, method = "POST", data = list())
         cat(sprintf("%sService restored from snapshot%s\n", GREEN, RESET))
         return()
+    }
+
+    if (!is.null(args$execute_id)) {
+        if (!nzchar(args$execute_id) || is.null(args$execute_cmd) || !nzchar(args$execute_cmd)) {
+            cat(sprintf("%sError: --execute requires service ID and command (--execute ID CMD)%s\n", RED, RESET), file = stderr())
+            quit(status = 1)
+        }
+        result <- tryCatch(
+            service_execute(args$execute_id, args$execute_cmd, public_key = public_key, secret_key = secret_key),
+            error = function(e) {
+                cat(sprintf("%sError: %s%s\n", RED, conditionMessage(e), RESET), file = stderr())
+                quit(status = 1)
+            }
+        )
+        if (is.list(result) && is.list(result$result)) {
+            for (k in c("stdout", "stderr", "exit_code", "error")) {
+                if (is.null(result[[k]]) && !is.null(result$result[[k]])) result[[k]] <- result$result[[k]]
+            }
+        }
+        if (is.list(result) && !is.null(result$stdout)) {
+            out <- paste(as.character(result$stdout), collapse = "")
+            if (nzchar(out)) cat(out)
+        }
+        if (is.list(result) && !is.null(result$stderr)) {
+            err <- paste(as.character(result$stderr), collapse = "")
+            if (nzchar(err)) cat(err, file = stderr())
+        }
+        exit_code <- 0L
+        if (is.list(result) && !is.null(result$exit_code)) {
+            ec <- suppressWarnings(as.integer(result$exit_code))
+            exit_code <- if (length(ec) == 1 && !is.na(ec)) ec else 1L
+        }
+        status <- if (is.list(result) && !is.null(result$status)) as.character(result$status) else ""
+        if (length(status) == 1 && status %in% c("failed", "timeout", "cancelled")) {
+            cat(sprintf("%sError: job %s%s\n", RED, status, RESET), file = stderr())
+            if (exit_code == 0L) exit_code <- 1L
+        }
+        final_code <- if (exit_code == 0L) 0L else if (exit_code >= 1L && exit_code <= 255L) exit_code else 1L
+        quit(status = final_code)
     }
 
     if (!is.null(args$dump_bootstrap)) {
@@ -3386,7 +3425,7 @@ cmd_service <- function(args) {
         return()
     }
 
-    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --freeze, --unfreeze, --destroy%s\n", RED, RESET), file = stderr())
+    cat(sprintf("%sError: Use --name to create, or --list, --info, --logs, --execute ID CMD, --freeze, --unfreeze, --destroy%s\n", RED, RESET), file = stderr())
     quit(status = 1)
 }
 
@@ -3414,6 +3453,8 @@ parse_args <- function() {
         hot = FALSE,
         info = NULL,
         logs = NULL,
+        execute_id = NULL,
+        execute_cmd = NULL,
         sleep = NULL,
         wake = NULL,
         destroy = NULL,
@@ -3571,6 +3612,20 @@ parse_args <- function() {
             i <- i + 1
             result$logs <- args[i]
             i <- i + 1
+        } else if (arg == "--execute") {
+            i <- i + 1
+            if (i <= length(args)) {
+                result$execute_id <- args[i]
+                i <- i + 1
+            } else {
+                result$execute_id <- ""
+            }
+            if (i <= length(args)) {
+                result$execute_cmd <- args[i]
+                i <- i + 1
+            } else {
+                result$execute_cmd <- ""
+            }
         } else if (arg == "--freeze") {
             i <- i + 1
             result$sleep <- args[i]

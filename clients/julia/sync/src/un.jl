@@ -968,6 +968,49 @@ function cmd_service(args)
         return
     end
 
+    exec_arg = get(args, "execute", nothing)
+    if exec_arg !== nothing && !isempty(exec_arg)
+        if length(exec_arg) != 2 || isempty(string(exec_arg[1])) || isempty(string(exec_arg[2]))
+            println(stderr, "$(RED)Error: --execute requires service ID and command$(RESET)")
+            exit(1)
+        end
+        result = service_execute(String(exec_arg[1]), String(exec_arg[2]); public_key=public_key, secret_key=secret_key)
+        if result isa AbstractDict && (!haskey(result, "stdout") || result["stdout"] === nothing) && haskey(result, "result") && result["result"] isa AbstractDict
+            merged = Dict{String,Any}()
+            for (k, v) in result
+                merged[string(k)] = v
+            end
+            for (k, v) in result["result"]
+                merged[string(k)] = v
+            end
+            haskey(result, "status") && (merged["status"] = result["status"])
+            haskey(result, "job_id") && (merged["job_id"] = result["job_id"])
+            result = merged
+        end
+        out = result isa AbstractDict ? get(result, "stdout", nothing) : nothing
+        err = result isa AbstractDict ? get(result, "stderr", nothing) : nothing
+        if out !== nothing && !isempty(string(out))
+            print(string(out))
+        end
+        if err !== nothing && !isempty(string(err))
+            print(stderr, string(err))
+        end
+        raw_code = result isa AbstractDict ? get(result, "exit_code", 0) : 1
+        exit_code = raw_code === nothing ? 0 :
+            raw_code isa Integer ? Int(raw_code) :
+            raw_code isa AbstractFloat ? (isinteger(raw_code) ? Int(raw_code) : 1) :
+            something(tryparse(Int, string(raw_code)), 1)
+        status = result isa AbstractDict ? get(result, "status", nothing) : nothing
+        if status !== nothing && string(status) in ("failed", "timeout", "cancelled")
+            println(stderr, "$(RED)Error: job $(status)$(RESET)")
+            if exit_code == 0
+                exit_code = 1
+            end
+        end
+        final_code = exit_code == 0 ? 0 : (1 <= exit_code <= 255 ? exit_code : 1)
+        exit(final_code)
+    end
+
     if args["dump-bootstrap"] !== nothing
         println(stderr, "Fetching bootstrap script from $(args["dump-bootstrap"])...")
         payload = Dict("command" => "cat /tmp/bootstrap.sh")
@@ -1704,6 +1747,9 @@ function main()
         "--unfreeze-on-demand-value"
             help = "Enable/disable unfreeze_on_demand (true or false)"
             arg_type = Bool
+        "--execute"
+            help = "Execute command in service (ID CMD)"
+            nargs = 2
         "--dump-bootstrap"
             help = "Dump bootstrap script from service"
         "--dump-file"
@@ -1913,7 +1959,7 @@ function cmd_image(args)
     transfer = two_args("transfer")
     if transfer !== nothing
         (image_id, key) = transfer
-        api_request("/images/$(validate_resource_id(image_id))/transfer", public_key, secret_key, method="POST", data=Dict("to_api_key" => key))
+        api_request_with_sudo("/images/$(validate_resource_id(image_id))/transfer", public_key, secret_key, method="POST", data=Dict("to_api_key" => key))
         println("$(GREEN)Image $(image_id) transferred to $(key)$(RESET)")
         return
     end
@@ -3192,7 +3238,7 @@ function image_transfer(image_id::String, to_api_key::String;
         get_api_keys(nothing)
     end
 
-    api_request("/images/$(validate_resource_id(image_id))/transfer", pk, sk, method="POST", data=Dict("to_api_key" => to_api_key))
+    api_request_with_sudo("/images/$(validate_resource_id(image_id))/transfer", pk, sk, method="POST", data=Dict("to_api_key" => to_api_key))
     return true
 end
 

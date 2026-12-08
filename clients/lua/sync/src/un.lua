@@ -2365,6 +2365,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         i = 2
         local action = nil
         local target = nil
+        local exec_cmd = nil
         local create = {}
         local snap = {}
 
@@ -2437,6 +2438,16 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "logs"
                 i = i + 1
                 target = args[i]
+            elseif args[i] == "--execute" then
+                if i + 2 > #args or not args[i + 1] or args[i + 1] == "" or not args[i + 2] or args[i + 2] == "" then
+                    io.stderr:write(RED .. "Error: --execute requires service ID and command" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "execute"
+                i = i + 1
+                target = args[i]
+                i = i + 1
+                exec_cmd = args[i]
             elseif args[i] == "--resize" then
                 action = "resize"
                 i = i + 1
@@ -2486,6 +2497,33 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             if log_out then
                 print(log_out)
             end
+        elseif action == "execute" then
+            local result = Un.service_execute(target, exec_cmd)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "execute failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            if type(result) == "table" and type(result.result) == "table" then
+                local nested = result.result
+                if result.stdout == nil and nested.stdout ~= nil then result.stdout = nested.stdout end
+                if result.stderr == nil and nested.stderr ~= nil then result.stderr = nested.stderr end
+                if result.exit_code == nil and nested.exit_code ~= nil then result.exit_code = nested.exit_code end
+            end
+            if result.stdout and result.stdout ~= "" then io.write(tostring(result.stdout)) end
+            if result.stderr and result.stderr ~= "" then io.stderr:write(tostring(result.stderr)) end
+            local rc = tonumber(result.exit_code)
+            if rc == nil then
+                rc = 0
+            elseif rc ~= math.floor(rc) then
+                rc = 1
+            end
+            local status = result.status
+            if status == "failed" or status == "timeout" or status == "cancelled" then
+                io.stderr:write(RED .. "Error: job " .. tostring(status) .. RESET .. "\n")
+                if rc == 0 then rc = 1 end
+            end
+            local final_code = (rc == 0) and 0 or ((rc >= 1 and rc <= 255) and rc or 1)
+            os.exit(final_code)
         elseif action == "resize" then
             local vcpu = create.vcpu
             if not vcpu then
@@ -2520,7 +2558,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--execute ID CMD|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
