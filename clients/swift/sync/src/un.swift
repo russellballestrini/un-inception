@@ -984,20 +984,20 @@ func getJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil)
     return try makeRequest(method: "GET", path: "/jobs/\(jid)", publicKey: pk, secretKey: sk)
 }
 
-/// Wait for job completion with exponential backoff polling
-func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil, timeout: TimeInterval? = nil) throws -> [String: Any] {
+/// Wait for job completion with exponential backoff polling.
+/// Polling is bounded: timeout defaults to 600s (nil also means 600s).
+func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = nil, timeout: TimeInterval? = 600) throws -> [String: Any] {
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var pollCount = 0
     var rateLimitHits = 0
     let startTime = Date()
+    let limit: TimeInterval = (timeout ?? 600) > 0 ? (timeout ?? 600) : 600
 
     while true {
         // Check timeout
-        if let timeout = timeout {
-            let elapsed = Date().timeIntervalSince(startTime)
-            if elapsed >= timeout {
-                throw UnsandboxError.timeout("Job \(jobId) did not complete within \(timeout) seconds")
-            }
+        let elapsed = Date().timeIntervalSince(startTime)
+        if elapsed >= limit {
+            throw UnsandboxError.timeout("Job \(jobId) did not complete within \(limit) seconds")
         }
 
         // Sleep before polling
@@ -1020,9 +1020,30 @@ func waitForJob(_ jobId: String, publicKey: String? = nil, secretKey: String? = 
         }
         if let status = response["status"] as? String,
            ["completed", "failed", "timeout", "cancelled"].contains(status) {
+            // Some API versions nest stdout/stderr/exit_code/artifacts under
+            // "result"; flatten them, keeping status & job_id.
+            if response["stdout"] == nil, let nested = response["result"] as? [String: Any] {
+                var merged = response
+                for (k, v) in nested { merged[k] = v }
+                merged["status"] = response["status"]
+                merged["job_id"] = response["job_id"] ?? jobId
+                return merged
+            }
             return response
         }
     }
+}
+
+/// Map a remote exit code to a process exit status: failed/timeout/cancelled
+/// with code 0 => 1; non-zero codes are clamped to 1..255.
+func clampExitCode(_ code: Int, status: String? = nil) -> Int32 {
+    if code == 0 {
+        if let status = status, ["failed", "timeout", "cancelled"].contains(status) {
+            return 1
+        }
+        return 0
+    }
+    return (code >= 1 && code <= 255) ? Int32(code) : 1
 }
 
 /// Cancel a running job
@@ -2454,7 +2475,7 @@ func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     // Output result
     let stdout = result["stdout"] as? String ?? ""
     let stderr_out = result["stderr"] as? String ?? ""
-    let exitCode = result["exit_code"] as? Int ?? 0
+    let exitCode = (result["exit_code"] as? Int) ?? Int((result["exit_code"] as? Double) ?? 0)
     let executionTime = result["execution_time_ms"] as? Int ?? 0
 
     if !stdout.isEmpty {
@@ -2476,7 +2497,7 @@ func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     print("Exit code: \(exitCode)")
     print("Execution time: \(executionTime)ms")
 
-    exit(Int32(exitCode))
+    exit(clampExitCode(exitCode, status: result["status"] as? String))
 }
 
 /// Handle session command
@@ -2585,7 +2606,8 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             exit(1)
         }
         let rc = (result["exit_code"] as? Int) ?? Int((result["exit_code"] as? Double) ?? 0)
-        if rc != 0 { exit(Int32(truncatingIfNeeded: rc)) }
+        let svcExit = clampExitCode(rc, status: result["status"] as? String)
+        if svcExit != 0 { exit(svcExit) }
     } else if let snapshotId = args.snapshot {
         let snapId = try serviceSnapshot(snapshotId, name: args.snapshotName, publicKey: pk, secretKey: sk)
         print("Snapshot created: \(snapId)")

@@ -1102,6 +1102,16 @@ async def wait_for_job(
         status = response.get("status")
 
         if status in ("completed", "failed", "timeout", "cancelled"):
+            # Some API versions nest stdout/stderr/exit_code/artifacts under
+            # "result"; flatten them to top level, keeping status & job_id.
+            nested = response.get("result")
+            if "stdout" not in response and isinstance(nested, dict):
+                response = {
+                    **response,
+                    **nested,
+                    "status": response.get("status"),
+                    "job_id": response.get("job_id", job_id),
+                }
             return response
 
         # Still running, continue polling
@@ -4301,14 +4311,18 @@ async def _handle_execute_command(args, public_key: str, secret_key: str):
             **exec_opts,
         )
         result = await _make_request("POST", "/execute", public_key, secret_key, payload)
-        if result.get("job_id") and result.get("status") in ("pending", "running"):
-            result = await wait_for_job(result["job_id"], public_key, secret_key)
     else:
         result = await execute_code(
             language, code, public_key, secret_key,
             target_os=getattr(args, "os", None),
             **exec_opts,
         )
+
+    # HTTP 202 / queued job: poll until terminal (bounded) before reporting.
+    if result.get("job_id") and (
+        "stdout" not in result or result.get("status") in ("pending", "running", "queued")
+    ):
+        result = await wait_for_job(result["job_id"], public_key, secret_key, timeout=600)
 
     # Output result
     stdout = result.get("stdout", "")
@@ -4334,8 +4348,15 @@ async def _handle_execute_command(args, public_key: str, secret_key: str):
     print(f"Exit code: {exit_code}")
     print(f"Execution time: {execution_time}ms")
 
-    if exit_code:
-        sys.exit(exit_code)
+    try:
+        exit_code = int(exit_code or 0)
+    except (TypeError, ValueError):
+        exit_code = 1
+    if exit_code == 0 and result.get("status") in ("failed", "timeout", "cancelled"):
+        exit_code = 1
+    if exit_code != 0:
+        final_code = exit_code if 1 <= exit_code <= 255 else 1
+        sys.exit(final_code)
     sys.exit(1 if artifact_failures else 0)
 
 

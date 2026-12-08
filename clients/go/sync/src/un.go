@@ -912,6 +912,23 @@ func WaitForJobContext(ctx context.Context, creds *Credentials, jobID string) (m
 
 		if status, ok := response["status"].(string); ok {
 			if status == "completed" || status == "failed" || status == "timeout" || status == "cancelled" {
+				// Some API versions nest stdout/stderr/exit_code/artifacts
+				// under "result"; flatten them, keeping status & job_id.
+				if _, hasStdout := response["stdout"]; !hasStdout {
+					if nested, ok := response["result"].(map[string]interface{}); ok {
+						savedStatus := response["status"]
+						savedJobID, hadJobID := response["job_id"]
+						for k, v := range nested {
+							response[k] = v
+						}
+						response["status"] = savedStatus
+						if hadJobID {
+							response["job_id"] = savedJobID
+						} else {
+							response["job_id"] = id
+						}
+					}
+				}
 				return response, nil
 			}
 		}
@@ -924,8 +941,13 @@ func WaitForJobContext(ctx context.Context, creds *Credentials, jobID string) (m
 //
 // Polling delays (ms): [300, 450, 700, 900, 650, 1600, 2000, ...]
 // Cumulative: 300, 750, 1450, 2350, 3000, 4600, 6600ms+
+//
+// Polling is bounded by a default 600s timeout; use WaitForJobContext for
+// custom deadlines.
 func WaitForJob(creds *Credentials, jobID string) (map[string]interface{}, error) {
-	return WaitForJobContext(context.Background(), creds, jobID)
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
+	defer cancel()
+	return WaitForJobContext(ctx, creds, jobID)
 }
 
 // CancelJob cancels a running job
@@ -3359,9 +3381,11 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 		return cliErrorFrom(err, ExitAPIError)
 	}
 
-	// Poll if job is pending/running
-	if jobID, ok := result["job_id"].(string); ok {
-		if status, ok := result["status"].(string); ok && (status == "pending" || status == "running") {
+	// Poll if job is pending/running/queued or the response (HTTP 202) has no output yet
+	if jobID, ok := result["job_id"].(string); ok && jobID != "" {
+		_, hasStdout := result["stdout"]
+		status, _ := result["status"].(string)
+		if !hasStdout || status == "pending" || status == "running" || status == "queued" {
 			result, err = WaitForJob(creds, jobID)
 			if err != nil {
 				return cliErrorFrom(err, ExitAPIError)
@@ -3391,10 +3415,19 @@ func runExecute(creds *Credentials, opts *CLIOptions) int {
 		fmt.Printf("Execution time: %dms\n", int(execTime))
 	}
 
-	if exitCode, ok := result["exit_code"].(float64); ok && exitCode != 0 {
-		return int(exitCode)
+	rc := 0
+	if exitCode, ok := result["exit_code"].(float64); ok {
+		rc = int(exitCode)
 	}
-	return ExitSuccess
+	if rc == 0 {
+		if status, _ := result["status"].(string); status == "failed" || status == "timeout" || status == "cancelled" {
+			rc = 1
+		}
+	}
+	if rc != 0 && (rc < 1 || rc > 255) {
+		rc = 1
+	}
+	return rc
 }
 
 // runSession handles the session command
