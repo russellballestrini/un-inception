@@ -627,7 +627,7 @@ sub session_unboost {
 sub session_execute {
     my ($session_id, $command, %opts) = @_;
     _seg($session_id) or return undef;
-    return api_request('POST', "/sessions/$session_id/execute", { command => $command }, %opts);
+    return api_request('POST', "/sessions/$session_id/execute", { language => 'bash', code => $command }, %opts);
 }
 
 # ============================================================================
@@ -1803,7 +1803,8 @@ sub cmd_image {
         my $result = Un::image_publish(
             source_type => $options->{source_type},
             source_id => $options->{publish},
-            name => $options->{pub_name});
+            name => $options->{pub_name},
+            description => $options->{description});
         print "${GREEN}Image published${RESET}\n";
         print encode_json($result) . "\n";
         return;
@@ -1849,7 +1850,8 @@ sub cmd_image {
     }
 
     if ($options->{clone}) {
-        my $result = Un::image_clone($options->{clone}, name => $options->{clone_name});
+        my $result = Un::image_clone($options->{clone}, name => $options->{clone_name},
+            description => $options->{description});
         print "${GREEN}Image cloned${RESET}\n";
         print encode_json($result) . "\n";
         return;
@@ -2267,6 +2269,9 @@ Snapshot options:
 
 Image options:
   --list            List images (with optional --filter)
+  --owned           List only images you own
+  --shared          List images shared with you
+  --public          List public images
   --info ID         Get image details
   --delete ID       Delete image
   --lock ID         Lock image
@@ -2279,6 +2284,7 @@ Image options:
   --transfer ID         Transfer ownership (with --to-key)
   --spawn ID            Spawn service from image
   --clone ID            Clone image
+  --description TEXT    Description for published or cloned image
 HELP
     exit 1;
 }
@@ -2401,6 +2407,12 @@ sub main {
             $options{to_key} = $ARGV[++$i];
         } elsif ($arg eq '--filter') {
             $options{filter} = $ARGV[++$i];
+        } elsif ($arg eq '--owned' || $arg eq '--shared' || $arg eq '--public') {
+            # Image list filters: GET /images/{owned,shared,public}
+            $options{list} = 1;
+            ($options{filter} = $arg) =~ s/^--//;
+        } elsif ($arg eq '--description') {
+            $options{description} = $ARGV[++$i];
         } elsif ($arg eq '--tmux') {
             $options{tmux} = 1;
         } elsif ($arg eq '--screen') {

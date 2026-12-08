@@ -475,7 +475,33 @@ static void run_mock_server(int listen_fd) {
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/images/img-ok/transfer") == 0) {
             send_http_reply(cfd, 200, "OK", "{\"transferred\":true}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/sessions/sess-1/execute") == 0) {
-            send_http_reply(cfd, 200, "OK", "{\"stdout\":\"sess-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
+            /* W28: router requires {"language","code"} and rejects legacy {"command"} */
+            if (strstr(body, "\"language\":\"bash\"") == NULL ||
+                strstr(body, "\"code\":") == NULL ||
+                strstr(body, "\"command\":") != NULL) {
+                send_http_reply(cfd, 400, "Bad Request",
+                                "{\"error\":\"language and code are required\"}");
+            } else if (strstr(body, "\"code\":\"echo \\\"q\\\"\\n\"") != NULL) {
+                /* Escaped quotes/newline survived JSON encoding intact */
+                send_http_reply(cfd, 200, "OK", "{\"stdout\":\"escaped-ok\\n\",\"stderr\":\"\",\"exit_code\":0}");
+            } else {
+                send_http_reply(cfd, 200, "OK", "{\"stdout\":\"sess-out\\n\",\"stderr\":\"\",\"exit_code\":0}");
+            }
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/fork") == 0) {
+            /* W28: fork must send "network_mode", never the legacy "network" key */
+            if (strstr(body, "\"network\":") != NULL) {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"unknown key network\"}");
+            } else if (strstr(body, "\"network_mode\":\"semitrusted\"") != NULL) {
+                send_http_reply(cfd, 201, "Created", "{\"service_id\":\"svc-forked\"}");
+            } else {
+                send_http_reply(cfd, 400, "Bad Request", "{\"error\":\"network_mode missing\"}");
+            }
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/sessions") == 0) {
+            /* W27/W28: item 0 omits optional fields; item 1 carries them all */
+            send_http_reply(cfd, 200, "OK",
+                            "{\"sessions\":[{\"id\":\"sess-bare\"},"
+                            "{\"id\":\"sess-full\",\"container_name\":\"c-full\",\"status\":\"running\","
+                            "\"network_mode\":\"semitrusted\",\"vcpu\":4}]}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/execute") == 0) {
             send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-svc-1\",\"status\":\"pending\"}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-busy/execute") == 0) {
@@ -593,21 +619,30 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK", "{\"id\":\"svc-unsigned\",\"status\":\"running\"}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services") == 0) {
             send_http_reply(cfd, 200, "OK",
-                            "{\"services\":[{\"id\":\"svc-a\",\"locked\":true,\"unfreeze_on_demand\":false},"
-                            "{\"id\":\"svc-b\",\"locked\":false,\"unfreeze_on_demand\":true}]}");
+                            "{\"services\":[{\"id\":\"svc-bare\"},"
+                            "{\"id\":\"svc-a\",\"name\":\"alpha\",\"network_mode\":\"semitrusted\","
+                            "\"locked\":true,\"unfreeze_on_demand\":true},"
+                            "{\"id\":\"svc-b\",\"locked\":false,\"unfreeze_on_demand\":false}]}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots/snap-bool") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"id\":\"snap-bool\",\"hot\":true,\"locked\":true,\"size_bytes\":4096}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots") == 0) {
             send_http_reply(cfd, 200, "OK",
-                            "{\"snapshots\":[{\"id\":\"snap-a\",\"hot\":false,\"locked\":true},"
-                            "{\"id\":\"snap-b\",\"hot\":true,\"locked\":false}]}");
+                            "{\"snapshots\":[{\"id\":\"snap-bare\"},"
+                            "{\"id\":\"snap-a\",\"name\":\"snap-name\",\"type\":\"session\","
+                            "\"hot\":true,\"locked\":true},"
+                            "{\"id\":\"snap-b\",\"hot\":false,\"locked\":false}]}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/img-bool") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"id\":\"img-bool\",\"name\":\"b\",\"visibility\":\"private\",\"locked\":true}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/owned") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"images\":[{\"id\":\"img-owned-1\",\"name\":\"n1\",\"visibility\":\"private\"}]}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images/public") == 0) {
+            send_http_reply(cfd, 200, "OK",
+                            "{\"images\":[{\"id\":\"img-bare\"},"
+                            "{\"id\":\"img-full\",\"name\":\"full\",\"description\":\"desc\","
+                            "\"visibility\":\"public\",\"locked\":true}]}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images") == 0) {
             send_http_reply(cfd, 503, "Service Unavailable",
                             "{\"error\":\"image_store_busy\",\"message\":\"Image registry maintenance\"}");
@@ -817,8 +852,14 @@ static void test_http_and_library_contracts(void) {
     unsandbox_result_t *sess_res = unsandbox_session_execute("sess-1", "echo hi", pk, sk);
     CHECK(sess_res != NULL && sess_res->success && sess_res->stdout_str &&
           strcmp(sess_res->stdout_str, "sess-out\n") == 0,
-          "#057 unsandbox_session_execute calls POST /sessions/:id/execute");
+          "#057/W28 unsandbox_session_execute POSTs {\"language\":\"bash\",\"code\":...} to /sessions/:id/execute");
     unsandbox_free_result(sess_res);
+
+    unsandbox_result_t *sess_esc = unsandbox_session_execute("sess-1", "echo \"q\"\n", pk, sk);
+    CHECK(sess_esc != NULL && sess_esc->success && sess_esc->stdout_str &&
+          strcmp(sess_esc->stdout_str, "escaped-ok\n") == 0,
+          "W28 unsandbox_session_execute JSON-escapes quotes and newlines in code");
+    unsandbox_free_result(sess_esc);
 
     unsandbox_result_t *svc_res = unsandbox_service_execute("svc-1", "echo hi", 5000, pk, sk);
     CHECK(svc_res != NULL && svc_res->success && svc_res->stdout_str &&
@@ -874,11 +915,28 @@ static void test_http_and_library_contracts(void) {
     unsandbox_free_service(svc_f);
 
     unsandbox_service_list_t *svc_list = unsandbox_service_list(pk, sk);
-    CHECK(svc_list != NULL && svc_list->count == 2 &&
-          svc_list->services[0].locked == 1 && svc_list->services[0].unfreeze_on_demand == 0 &&
-          svc_list->services[1].locked == 0 && svc_list->services[1].unfreeze_on_demand == 1,
+    CHECK(svc_list != NULL && svc_list->count == 3 &&
+          svc_list->services[1].locked == 1 && svc_list->services[1].unfreeze_on_demand == 1 &&
+          svc_list->services[2].locked == 0 && svc_list->services[2].unfreeze_on_demand == 0,
           "W26 unsandbox_service_list parses per-service JSON booleans");
+    CHECK(svc_list != NULL && svc_list->count == 3 &&
+          svc_list->services[0].id && strcmp(svc_list->services[0].id, "svc-bare") == 0 &&
+          svc_list->services[0].name == NULL && svc_list->services[0].network_mode == NULL &&
+          svc_list->services[0].locked == 0 && svc_list->services[0].unfreeze_on_demand == 0 &&
+          svc_list->services[1].name && strcmp(svc_list->services[1].name, "alpha") == 0,
+          "W27 unsandbox_service_list: item 0 missing name/locked/unfreeze_on_demand does not bleed from item 1");
     unsandbox_free_service_list(svc_list);
+
+    unsandbox_session_list_t *sess_list = unsandbox_session_list(pk, sk);
+    CHECK(sess_list != NULL && sess_list->count == 2 &&
+          sess_list->sessions[0].id && strcmp(sess_list->sessions[0].id, "sess-bare") == 0 &&
+          sess_list->sessions[0].container_name == NULL && sess_list->sessions[0].status == NULL &&
+          sess_list->sessions[0].network_mode == NULL && sess_list->sessions[0].vcpu == 0 &&
+          sess_list->sessions[1].network_mode &&
+          strcmp(sess_list->sessions[1].network_mode, "semitrusted") == 0 &&
+          sess_list->sessions[1].vcpu == 4,
+          "W27 unsandbox_session_list: item 0 missing optional fields does not bleed from item 1");
+    unsandbox_free_session_list(sess_list);
 
     unsandbox_snapshot_t *snap_b = unsandbox_snapshot_get("snap-bool", pk, sk);
     CHECK(snap_b != NULL && snap_b->hot == 1 && snap_b->locked == 1 && snap_b->size_bytes == 4096,
@@ -886,11 +944,33 @@ static void test_http_and_library_contracts(void) {
     unsandbox_free_snapshot(snap_b);
 
     unsandbox_snapshot_list_t *snap_list = unsandbox_snapshot_list(pk, sk);
-    CHECK(snap_list != NULL && snap_list->count == 2 &&
-          snap_list->snapshots[0].hot == 0 && snap_list->snapshots[0].locked == 1 &&
-          snap_list->snapshots[1].hot == 1 && snap_list->snapshots[1].locked == 0,
+    CHECK(snap_list != NULL && snap_list->count == 3 &&
+          snap_list->snapshots[1].hot == 1 && snap_list->snapshots[1].locked == 1 &&
+          snap_list->snapshots[2].hot == 0 && snap_list->snapshots[2].locked == 0,
           "W26 unsandbox_snapshot_list parses per-snapshot JSON booleans");
+    CHECK(snap_list != NULL && snap_list->count == 3 &&
+          snap_list->snapshots[0].id && strcmp(snap_list->snapshots[0].id, "snap-bare") == 0 &&
+          snap_list->snapshots[0].name == NULL && snap_list->snapshots[0].type == NULL &&
+          snap_list->snapshots[0].hot == 0 && snap_list->snapshots[0].locked == 0 &&
+          snap_list->snapshots[1].name && strcmp(snap_list->snapshots[1].name, "snap-name") == 0,
+          "W27 unsandbox_snapshot_list: item 0 missing name/hot/locked does not bleed from item 1");
     unsandbox_free_snapshot_list(snap_list);
+
+    unsandbox_image_list_t *img_list = unsandbox_image_list("public", pk, sk);
+    CHECK(img_list != NULL && img_list->count == 2 &&
+          img_list->images[0].id && strcmp(img_list->images[0].id, "img-bare") == 0 &&
+          img_list->images[0].name == NULL && img_list->images[0].description == NULL &&
+          img_list->images[0].visibility == NULL && img_list->images[0].locked == 0 &&
+          img_list->images[1].name && strcmp(img_list->images[1].name, "full") == 0 &&
+          img_list->images[1].locked == 1,
+          "W27 unsandbox_image_list: item 0 missing name/locked does not bleed from item 1");
+    unsandbox_free_image_list(img_list);
+
+    /* W28: service fork sends "network_mode" (the API ignores/rejects "network") */
+    char *fork_resp = unsandbox_service_fork("svc-1", "forked", "8080", 2, "semitrusted", 0, pk, sk);
+    CHECK(fork_resp != NULL && strstr(fork_resp, "svc-forked") != NULL,
+          "W28 unsandbox_service_fork sends \"network_mode\" and not \"network\"");
+    free(fork_resp);
 
     unsandbox_image_t *img_b = unsandbox_image_get("img-bool", pk, sk);
     CHECK(img_b != NULL && img_b->locked == 1,

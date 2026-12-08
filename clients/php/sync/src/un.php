@@ -1233,7 +1233,7 @@ class Unsandbox {
     ): array {
         $sid = self::validatePathSegment($sessionId, 'sessionId');
         [$publicKey, $secretKey] = $this->resolveCredentials($publicKey, $secretKey);
-        return $this->makeRequest('POST', "/sessions/{$sid}/shell", $publicKey, $secretKey, ['command' => $command]);
+        return $this->makeRequest('POST', "/sessions/{$sid}/execute", $publicKey, $secretKey, ['language' => 'bash', 'code' => $command]);
     }
 
     // =========================================================================

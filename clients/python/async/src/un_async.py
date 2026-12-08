@@ -1629,10 +1629,12 @@ async def shell_session(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return await _make_request(
         "POST",
-        f"/sessions/{_validate_path_segment(session_id, 'session_id')}/shell",
+        f"/sessions/{_validate_path_segment(session_id, 'session_id')}/execute",
         public_key,
         secret_key,
-        {"command": command},
+        # POST /sessions/:id/execute requires language + code; the legacy
+        # {"command"} body is rejected with HTTP 400.
+        {"language": "bash", "code": command},
     )
 
 

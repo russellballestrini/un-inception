@@ -1898,8 +1898,10 @@ public class Un {
         String sid = validatePathSegment(sessionId, "sessionId");
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("command", command);
-        return makeRequest("POST", "/sessions/" + sid + "/shell", creds[0], creds[1], data);
+        // POST /sessions/:id/execute requires language + code (legacy "command" is rejected)
+        data.put("language", "bash");
+        data.put("code", command);
+        return makeRequest("POST", "/sessions/" + sid + "/execute", creds[0], creds[1], data);
     }
 
     // ========================================================================

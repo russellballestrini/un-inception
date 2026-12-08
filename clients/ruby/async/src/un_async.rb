@@ -1058,7 +1058,7 @@ module UnAsync
       Future.new do
         sid = validate_path_segment(session_id, 'session_id')
         pk, sk = resolve_credentials(public_key, secret_key)
-        make_request_sync('POST', "/sessions/#{sid}/shell", pk, sk, { command: command })
+        make_request_sync('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
       end
     end
 

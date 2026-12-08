@@ -12558,7 +12558,10 @@ unsandbox_result_t *unsandbox_session_execute(
     jb_init(&jb);
     jb_append_char(&jb, '{');
     int first = 1;
-    jb_append_kv_str(&jb, &first, "command", command);
+    /* POST /sessions/:id/execute requires {"language","code"}; the API
+     * rejects the legacy {"command"} body with HTTP 400. */
+    jb_append_kv_str(&jb, &first, "language", "bash");
+    jb_append_kv_str(&jb, &first, "code", command);
     jb_append_char(&jb, '}');
 
     char *payload = jb_finish(&jb);

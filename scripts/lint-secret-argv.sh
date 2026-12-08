@@ -125,6 +125,41 @@ if [ -n "$dead_hits" ]; then
     fail=1
 fi
 
+# Retired request keys. Snapshot clone takes {"type": "session"|"service"}
+# (never "clone_type"), and every create / fork / spawn body takes
+# "network_mode" (never "network"). The API silently ignores the old keys, so
+# a clone falls back to its default type and a fork / session quietly runs
+# zerotrust. Catch either key as a quoted JSON / map key ("k": / \"k\": /
+# 'k': / "k" => / "k" .=), an Erlang binary key (<<"k">>) or a builder / put
+# call argument ("k", value). Legal uses stay legal: comment lines, Python
+# argparse dest="clone_type", get/fetch/dig/extract_json_* response reads,
+# caller kwarg reads ($opts{clone_type}, $opts['network'], args["network"])
+# and the PHP CLI option table ('network' => 'zerotrust') never match.
+# "network_mode" never matches because the closing quote must follow "network".
+retired_key_hits() {
+    local k="$1" extra="$2"
+    local key_pat="\\\\?\"$k\\\\?\"[[:space:]]*(:|=>|\\.=)|'$k'[[:space:]]*:|<<\"$k\">>${extra}"
+    local arg_pat="[\"']$k\\\\?[\"'][[:space:]]*,"
+    local read_pat="(get|fetch|dig|extract_json_[a-z_]*|json_top_text)\\([^)]*[\"']$k|dest=[\"']$k"
+    { grep -nHE -- "$key_pat" $FILES 2>/dev/null
+      grep -nHE -- "$arg_pat" $FILES 2>/dev/null | grep -vE -- "$read_pat"; } \
+        | grep -vE -- "$COMMENT_LINE_PAT" | sort -u
+}
+
+ct_hits=$(retired_key_hits clone_type "|'clone_type'[[:space:]]*=>")
+if [ -n "$ct_hits" ]; then
+    echo "FAIL: \"clone_type\" used as a request payload key; POST /snapshots/:id/clone takes {\"type\": \"session\"|\"service\"}"
+    echo "$ct_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+net_hits=$(retired_key_hits network "")
+if [ -n "$net_hits" ]; then
+    echo "FAIL: \"network\" used as a request payload key; create / fork / spawn bodies take \"network_mode\""
+    echo "$net_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 # Lisp / Clojure SDKs must not build secret headers as "-H" (format/str ...)
 # argv pairs: auth and sudo headers belong in a dedicated secret header list
 # that only ever reaches curl through a private 0600 -K config.

@@ -1135,7 +1135,7 @@ func unboostSession(_ sessionId: String, publicKey: String? = nil, secretKey: St
 func shellSession(_ sessionId: String, command: String, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(sessionId, name: "sessionId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
-    return try makeRequest(method: "POST", path: "/sessions/\(sid)/shell", publicKey: pk, secretKey: sk, data: ["command": command])
+    return try makeRequest(method: "POST", path: "/sessions/\(sid)/execute", publicKey: pk, secretKey: sk, data: ["language": "bash", "code": command])
 }
 
 // MARK: - Service Functions
@@ -1911,6 +1911,7 @@ func printHelp() {
         un service [options]              Manage services
         un service-env <action> <id>      Manage service environment
         un snapshot [options]             Manage snapshots
+        un image [options]                Manage images
         un key                            Check API key
         un languages [--json]             List available languages
         un paas logs [options]            Platform logs (partner keys; un paas logs -h)
@@ -1978,6 +1979,28 @@ func printHelp() {
         --clone ID            Clone snapshot
         --type TYPE           Clone type: session or service
         --name NAME           Name for cloned resource
+
+    IMAGE OPTIONS:
+        -l, --list            List all images
+        --owned               List only images you own
+        --shared              List images shared with you
+        --public              List public images
+        --info ID             Get image details
+        --delete ID           Delete an image
+        --lock ID             Prevent deletion
+        --unlock ID           Allow deletion
+        --publish ID          Publish image from service/snapshot (requires --source-type)
+        --source-type TYPE    Source type: service or snapshot (for --publish)
+        --visibility ID MODE  Set visibility: private, unlisted, or public
+        --spawn ID            Spawn new service from image (requires --name)
+        --clone ID            Clone an image
+        --name NAME           Name for spawned service or cloned image
+        --description TEXT    Description for published or cloned image
+        --ports PORTS         Ports for spawned service
+        --grant ID            Grant access (with --trusted-key KEY)
+        --revoke ID           Revoke access (with --trusted-key KEY)
+        --trusted ID          List API keys trusted with image
+        --transfer ID         Transfer ownership (with --to-key KEY)
 
     EXAMPLES:
         un script.py                           Execute Python script
@@ -2060,6 +2083,8 @@ class CLIArgs {
     var trustedKey: String?
     var transfer: String?
     var toKey: String?
+    var imageListFilter: String?   // --owned / --shared / --public -> GET /images/{filter}
+    var imageDescription: String?  // --description for --publish / --clone
 
     // Logs options
     var logsSource: String?
@@ -2276,6 +2301,18 @@ class CLIArgs {
             case "--to-key":
                 i += 1
                 if i < args.count { toKey = args[i] }
+            case "--owned":
+                listFlag = true
+                imageListFilter = "owned"
+            case "--shared":
+                listFlag = true
+                imageListFilter = "shared"
+            case "--public":
+                listFlag = true
+                imageListFilter = "public"
+            case "--description":
+                i += 1
+                if i < args.count { imageDescription = args[i] }
             case "--source":
                 i += 1
                 if i < args.count { logsSource = args[i] }
@@ -2662,7 +2699,7 @@ func handleSnapshotCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
 /// Handle image command
 func handleImageCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     if args.listFlag {
-        let response = try listImages(publicKey: pk, secretKey: sk)
+        let response = try listImages(filterType: args.imageListFilter, publicKey: pk, secretKey: sk)
         // Extract images array from response
         let images = response["images"] as? [[String: Any]] ?? []
         print(formatImageListOutput(images))
@@ -2688,6 +2725,7 @@ func handleImageCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             sourceType: sourceType,
             sourceId: publishId,
             name: args.name,
+            description: args.imageDescription,
             publicKey: pk,
             secretKey: sk
         )
@@ -2719,7 +2757,7 @@ func handleImageCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         let serviceId = result["service_id"] as? String ?? result["id"] as? String ?? ""
         print("Service spawned: \(serviceId)")
     } else if let cloneId = args.clone {
-        let result = try cloneImage(cloneId, name: args.name, publicKey: pk, secretKey: sk)
+        let result = try cloneImage(cloneId, name: args.name, description: args.imageDescription, publicKey: pk, secretKey: sk)
         let imageId = result["image_id"] as? String ?? result["id"] as? String ?? ""
         print("Image cloned: \(imageId)")
     } else if let grantId = args.grant {

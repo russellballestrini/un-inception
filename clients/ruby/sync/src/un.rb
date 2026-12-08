@@ -1097,7 +1097,7 @@ module Un
     def shell_session(session_id, command, public_key: nil, secret_key: nil)
       sid = validate_path_segment(session_id, 'session_id')
       pk, sk = resolve_credentials(public_key, secret_key)
-      make_request('POST', "/sessions/#{sid}/shell", pk, sk, { command: command })
+      make_request('POST', "/sessions/#{sid}/execute", pk, sk, { language: 'bash', code: command })
     end
 
     # ============================================================================

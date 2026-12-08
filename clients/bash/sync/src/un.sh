@@ -61,6 +61,18 @@ _valid_id() {
     return 0
 }
 
+# vCPU counts are spliced into JSON bodies unquoted, so only a positive
+# integer may pass (blocks `2,"x":1` style JSON injection). Under the CLI's
+# `set -e` a failed check exits 1.
+_valid_vcpu() {
+    if [[ ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+        set_error "Invalid vcpu: $1"
+        echo "Error: vcpu must be a positive integer, got: $(printf %q "$1")" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Kept in sync with detect_language_from_extension() in clients/c/src/un.c
 detect_language() {
     local file="$1"
@@ -685,6 +697,7 @@ session_boost() {
     local session_id="$1"
     _valid_id "$session_id" || return 1
     local vcpu="${2:-2}"
+    _valid_vcpu "$vcpu" || return 1
     api_request "POST" "/sessions/$session_id/boost" "{\"vcpu\":$vcpu}"
 }
 
@@ -698,7 +711,11 @@ session_execute() {
     local session_id="$1"
     _valid_id "$session_id" || return 1
     local command="$2"
-    api_request "POST" "/sessions/$session_id/execute" "{\"command\":$(echo "$command" | jq -Rs .)}"
+    # POST /sessions/:id/execute requires language + code; the legacy
+    # {"command"} body is rejected with HTTP 400.
+    local body
+    body=$(jq -cn --arg code "$command" '{language: "bash", code: $code}') || return 1
+    api_request "POST" "/sessions/$session_id/execute" "$body"
 }
 
 # ============================================================================
@@ -836,6 +853,7 @@ service_resize() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
     local vcpu="$2"
+    _valid_vcpu "$vcpu" || return 1
     api_request "PATCH" "/services/$service_id" "{\"vcpu\":$vcpu}"
 }
 
