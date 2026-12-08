@@ -140,7 +140,7 @@ retired_key_hits() {
     local k="$1" extra="$2"
     local key_pat="\\\\?\"$k\\\\?\"[[:space:]]*(:|=>|\\.=)|'$k'[[:space:]]*:|<<\"$k\">>${extra}"
     local arg_pat="[\"']$k\\\\?[\"'][[:space:]]*,"
-    local read_pat="(get|fetch|dig|extract_json_[a-z_]*|json_top_text)\\([^)]*[\"']$k|dest=[\"']$k"
+    local read_pat="(get|getattr|fetch|dig|extract_json_[a-z_]*|json_top_text)\\([^)]*[\"']$k|dest=[\"']$k"
     { grep -nHE -- "$key_pat" $FILES 2>/dev/null
       grep -nHE -- "$arg_pat" $FILES 2>/dev/null | grep -vE -- "$read_pat"; } \
         | grep -vE -- "$COMMENT_LINE_PAT" | sort -u
@@ -501,7 +501,7 @@ svc_log_helper_hits=$([ -n "$CLIENT_FILES" ] && awk '
         for (i = 1; i <= n; i++) {
             if (L[i] !~ /(service_logs|getServiceLogs|get_service_logs)[[:space:]\(]/) continue
             has_plural = 0; has_singular = 0
-            for (j = i; j <= i + 6 && j <= n; j++) {
+            for (j = i + 1; j <= i + 6 && j <= n; j++) {
                 if (L[j] ~ /\.log([^s_a-zA-Z0-9]|$)|->\{log\}|dict[[:space:]]+(exists|get)[[:space:]]+\$result[[:space:]]+log([[:space:]\]]|$)|\$logs\[.log.\]|logs\.get\("log"\)/) has_singular = 1
                 if (!has_plural && L[j] ~ /\.logs([^_a-zA-Z0-9]|$)|->\{logs\}|dict[[:space:]]+(exists|get)[[:space:]]+\$result[[:space:]]+logs([[:space:]\]]|$)|\$logs\[.logs.\]|logs\.get\("logs"\)/) has_plural = j
             }

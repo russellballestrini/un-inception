@@ -108,16 +108,20 @@ bump clients/python/sync/src/__init__.py     '__version__ = "'       '"'
 bump clients/python/sync/src/un.py           'SDK_VERSION = "'       '"'
 bump clients/python/async/src/un_async.py    'SDK_VERSION = "'       '"'
 bump clients/javascript/sync/src/un.js       "const SDK_VERSION = '" "';"
+bump clients/javascript/async/src/un_async.js "const SDK_VERSION = '" "';"
 bump clients/typescript/sync/src/un.ts       'const SDK_VERSION = "' '";'
 bump clients/go/sync/src/un.go               'const SDKVersion = "'  '"'
 bump clients/go/async/src/un_async.go        'const SDKVersion = "'  '"'
 bump clients/rust/sync/src/lib.rs            'pub const SDK_VERSION: &str = "' '";'
 bump clients/java/sync/src/Un.java           '        return "'       '";'
+bump clients/java/async/src/UnsandboxAsync.java '        return "'    '";'
 bump clients/kotlin/sync/src/un.kt           'fun version(): String = "' '"'
 bump clients/groovy/sync/src/un.groovy       '    return "'           '"'
 bump clients/groovy/sync/src/un.groovy       ' * @version '          ''
 bump clients/ruby/sync/src/un.rb             "SDK_VERSION = '"       "'"
+bump clients/ruby/async/src/un_async.rb      "SDK_VERSION = '"       "'"
 bump clients/php/sync/src/un.php             "public const SDK_VERSION = '" "';"
+bump clients/php/async/src/UnsandboxAsync.php "public const SDK_VERSION = '" "';"
 bump clients/perl/sync/src/un.pl             'our $VERSION = "'      '";'
 bump clients/lua/sync/src/un.lua             'Un.VERSION = "'        '"'
 bump clients/cpp/sync/src/un.cpp             'const string SDK_VERSION = "' '";'

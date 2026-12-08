@@ -853,10 +853,11 @@ def _build_cli_execute_options(args) -> Dict[str, Any]:
                 "content": encoded,
             })
 
+    net_mode = getattr(args, "network", None)
     return {
         "env": env or None,
         "input_files": input_files or None,
-        "network_mode": getattr(args, "network", None),
+        "network_mode": net_mode,
         "vcpu": getattr(args, "vcpu", None),
     }
 
