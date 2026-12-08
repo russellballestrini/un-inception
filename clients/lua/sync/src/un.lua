@@ -744,7 +744,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
         sink = ltn12.sink.table(resp_body)
     })
 
-    if status ~= 200 and status ~= 201 then
+    if type(status) ~= "number" or status < 200 or status >= 300 then
         if type(status) == "number" then
             fail_http(status, resp_body, resp_headers)
         else
@@ -829,7 +829,7 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
         return Un.api_request(method, endpoint, body, opts, extra)
     end
 
-    if status ~= 200 and status ~= 201 then
+    if type(status) ~= "number" or status < 200 or status >= 300 then
         if type(status) == "number" then
             fail_http(status, resp_body, resp_headers)
         else
@@ -898,7 +898,13 @@ function Un.execute(language, code, opts)
     if opts.input_files then body.input_files = opts.input_files end
     if opts.return_artifact or opts.return_artifacts then body.return_artifact = true end
     if not with_os(body, opts) then return nil end
-    return Un.api_request("POST", "/execute", body, opts)
+    local res = Un.api_request("POST", "/execute", body, opts)
+    -- 202 Accepted: our code runs as a job; poll until it finishes
+    if type(res) == "table" and type(res.job_id) == "string" and res.job_id ~= "" and res.stdout == nil then
+        if not Un.path_id(res.job_id, "job id") then return nil end
+        return Un.wait_job(res.job_id, opts)
+    end
+    return res
 end
 
 function Un.execute_async(language, code, opts)
@@ -1726,7 +1732,126 @@ end
 -- CLI Implementation
 -- ============================================================================
 
-local function run_file(filename, target_os)
+-- Decode standard (or URL-safe) base64; returns nil on malformed input.
+local B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64_decode(data)
+    if type(data) ~= "string" then return nil end
+    data = data:gsub("%s", ""):gsub("%-", "+"):gsub("_", "/"):gsub("=+$", "")
+    if data:find("[^%w%+/]") or #data % 4 == 1 then return nil end
+    local lookup = {}
+    for k = 1, 64 do lookup[B64_ALPHABET:sub(k, k)] = k - 1 end
+    local out = {}
+    for k = 1, #data, 4 do
+        local chunk = data:sub(k, k + 3)
+        local n, bits = 0, 0
+        for c in chunk:gmatch(".") do
+            n = n * 64 + lookup[c]
+            bits = bits + 6
+        end
+        -- Drop our padding bits so n holds whole bytes only
+        local extra = bits % 8
+        n = math.floor(n / (2 ^ extra))
+        local nbytes = (bits - extra) / 8
+        local bytes = {}
+        for b = nbytes, 1, -1 do
+            bytes[b] = string.char(math.floor(n % 256))
+            n = math.floor(n / 256)
+        end
+        out[#out + 1] = table.concat(bytes)
+    end
+    return table.concat(out)
+end
+
+-- Strict basename check for a server-supplied artifact filename: non-empty,
+-- at most 255 bytes, not "." / "..", no leading "-", no "/" or "\\", no
+-- control bytes (< 0x20) or DEL.
+local function is_safe_artifact_filename(name)
+    if type(name) ~= "string" or name == "" or #name > 255 then return false end
+    if name == "." or name == ".." or name:sub(1, 1) == "-" then return false end
+    if name:find("[/\\%c\127]") then return false end
+    return true
+end
+
+-- Write data to dir/filename atomically: refuse a symlink (or directory) at
+-- our target, mktemp a 0700 file in dir, write it, then mv -f into place.
+local function write_artifact_file(dir, filename, data)
+    local path = dir .. "/" .. filename
+    local qp = shell_quote(path)
+    local p = io.popen("if [ -L " .. qp .. " ] || [ -d " .. qp .. " ]; then exit 1; fi; " ..
+                       "umask 077; t=$(mktemp " .. shell_quote(dir .. "/.un-artifact.XXXXXX") .. ") || exit 1; " ..
+                       "chmod 700 \"$t\" && printf '%s' \"$t\"")
+    if not p then return false end
+    local tmp = p:read("*a") or ""
+    p:close()
+    if tmp == "" then return false end
+    local f = io.open(tmp, "wb")
+    if not f then os.remove(tmp); return false end
+    local wok = f:write(data)
+    local cok = f:close()
+    if not wok or not cok then os.remove(tmp); return false end
+    if is_symlink(path) then os.remove(tmp); return false end
+    local r = os.execute("mv -f " .. shell_quote(tmp) .. " " .. qp)
+    if not (r == true or r == 0) then os.remove(tmp); return false end
+    return true
+end
+
+-- Save execute-response artifacts into out_dir (created 0700 if missing).
+-- Returns our count of artifacts not saved.
+local function save_artifacts(artifacts, out_dir)
+    if type(artifacts) ~= "table" or #artifacts == 0 then return 0 end
+    local dir = out_dir or "."
+    if is_symlink(dir) then
+        io.stderr:write(RED .. "Error: refusing symlinked artifact directory: " .. dir .. RESET .. "\n")
+        return #artifacts
+    end
+    local r = os.execute("mkdir -p -m 700 " .. shell_quote(dir) .. " && test -d " .. shell_quote(dir))
+    if not (r == true or r == 0) then
+        io.stderr:write(RED .. "Error: cannot create artifact directory: " .. dir .. RESET .. "\n")
+        return #artifacts
+    end
+    local failures = 0
+    for _, artifact in ipairs(artifacts) do
+        local filename = type(artifact) == "table" and artifact.filename or nil
+        if not is_safe_artifact_filename(filename) then
+            io.stderr:write("Warning: skipping artifact with unsafe filename " .. tostring(filename) .. "\n")
+            failures = failures + 1
+        else
+            local encoded = artifact.content_base64
+            if type(encoded) ~= "string" then encoded = artifact.content end
+            local data = base64_decode(encoded)
+            if not data then
+                io.stderr:write("Warning: skipping artifact " .. filename .. ": missing or invalid base64\n")
+                failures = failures + 1
+            elseif write_artifact_file(dir, filename, data) then
+                io.stderr:write("Saved: " .. dir .. "/" .. filename .. "\n")
+            else
+                io.stderr:write(RED .. "Error: could not write artifact " .. dir .. "/" .. filename .. RESET .. "\n")
+                failures = failures + 1
+            end
+        end
+    end
+    return failures
+end
+
+-- Print an execute result, save artifacts when asked, and exit.
+local function finish_execute(result, exec_opts)
+    if not result then
+        io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+        os.exit(1)
+    end
+    if result.stdout then print(result.stdout) end
+    if result.stderr then io.stderr:write(result.stderr) end
+    local failures = 0
+    if exec_opts.return_artifact then
+        failures = save_artifacts(result.artifacts, exec_opts.output_dir)
+    end
+    local rc = tonumber(result.exit_code) or 0
+    if rc ~= 0 then os.exit((rc > 0 and rc < 256) and rc or 1) end
+    os.exit(failures > 0 and 1 or 0)
+end
+
+local function run_file(filename, target_os, exec_opts)
+    exec_opts = exec_opts or {}
     local f = io.open(filename, "r")
     if not f then
         io.stderr:write(RED .. "Error: File not found: " .. filename .. RESET .. "\n")
@@ -1741,15 +1866,8 @@ local function run_file(filename, target_os)
         os.exit(1)
     end
 
-    local result = Un.execute(lang, code, { os = target_os })
-    if result then
-        if result.stdout then print(result.stdout) end
-        if result.stderr then io.stderr:write(result.stderr) end
-        os.exit(result.exit_code or 0)
-    else
-        io.stderr:write(RED .. "Error: " .. Un.last_error() .. RESET .. "\n")
-        os.exit(1)
-    end
+    local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact })
+    finish_execute(result, exec_opts)
 end
 
 local function stdin_is_tty()
@@ -1993,6 +2111,38 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("       lua un.lua key --rotate [--otp CODE]")
         print("       lua un.lua paas logs [options]")
         os.exit(1)
+    end
+
+    -- Execute mode only: -a/--artifacts requests artifacts, -o/--output DIR
+    -- saves them there (and implies -a). Subcommands keep their own flags.
+    local exec_opts = {}
+    local subcommands = { paas = true, session = true, service = true, snapshot = true,
+                          image = true, languages = true, key = true }
+    if not subcommands[args[1]] then
+        local kept, k = {}, 1
+        while k <= #args do
+            local a = args[k]
+            if a == "-a" or a == "--artifacts" then
+                exec_opts.return_artifact = true
+            elseif a == "-o" or a == "--output" then
+                if k + 1 > #args then
+                    io.stderr:write(RED .. "Error: " .. a .. " requires a directory" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                k = k + 1
+                exec_opts.output_dir = args[k]
+                exec_opts.return_artifact = true
+            else
+                table.insert(kept, a)
+            end
+            k = k + 1
+        end
+        for m = 1, #kept do args[m] = kept[m] end
+        for m = #kept + 1, #args do args[m] = nil end
+        if #args == 0 then
+            io.stderr:write(RED .. "Error: source file required" .. RESET .. "\n")
+            os.exit(1)
+        end
     end
 
     local cmd = args[1]
@@ -2381,6 +2531,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             i = i + 1
         end
 
+        local function image_fail()
+            io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
+            os.exit(1)
+        end
+
         if action == "list" then
             local result = Un.image_list({ filter = filter })
             if not result then
@@ -2401,15 +2556,16 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
         elseif action == "info" then
             local result = Un.image_get(target)
+            if not result then image_fail() end
             print(json.encode(result))
         elseif action == "delete" then
-            Un.image_delete(target)
+            if not Un.image_delete(target) then image_fail() end
             print(GREEN .. "Image deleted: " .. target .. RESET)
         elseif action == "lock" then
-            Un.image_lock(target)
+            if not Un.image_lock(target) then image_fail() end
             print(GREEN .. "Image locked: " .. target .. RESET)
         elseif action == "unlock" then
-            Un.image_unlock(target)
+            if not Un.image_unlock(target) then image_fail() end
             print(GREEN .. "Image unlocked: " .. target .. RESET)
         elseif action == "publish" then
             if not source_type then
@@ -2417,17 +2573,20 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             local result = Un.image_publish({ source_type = source_type, source_id = target, name = name, description = description })
+            if not result then image_fail() end
             print(GREEN .. "Image published" .. RESET)
             print(json.encode(result))
         elseif action == "visibility" then
-            Un.image_set_visibility(target, visibility_mode)
+            if not Un.image_set_visibility(target, visibility_mode) then image_fail() end
             print(GREEN .. "Visibility set to " .. visibility_mode .. RESET)
         elseif action == "spawn" then
             local result = Un.image_spawn(target, { name = name, ports = ports })
+            if not result then image_fail() end
             print(GREEN .. "Service spawned from image" .. RESET)
             print(json.encode(result))
         elseif action == "clone" then
             local result = Un.image_clone(target, { name = name })
+            if not result then image_fail() end
             print(GREEN .. "Image cloned" .. RESET)
             print(json.encode(result))
         elseif action == "grant" or action == "revoke" or action == "transfer" then
@@ -2491,15 +2650,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             io.stderr:write(RED .. "Error: -s requires language and code" .. RESET .. "\n")
             os.exit(1)
         end
-        local result = Un.execute(lang, code, { os = target_os })
-        if result then
-            if result.stdout then print(result.stdout) end
-            if result.stderr then io.stderr:write(result.stderr) end
-            os.exit(result.exit_code or 0)
-        else
-            io.stderr:write(RED .. "Error: " .. Un.last_error() .. RESET .. "\n")
-            os.exit(1)
-        end
+        local result = Un.execute(lang, code, { os = target_os, return_artifact = exec_opts.return_artifact })
+        finish_execute(result, exec_opts)
     elseif cmd == "--help" or cmd == "-h" then
         print("Usage: lua un.lua [options] <source_file>")
         print("       lua un.lua -s <language> '<code>'")
@@ -2513,6 +2665,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("")
         print("Global options:")
         print("  --os OS       Target OS: linux (default) or freebsd (execute, session, service)")
+        print("  -a, --artifacts   Return compiled artifacts (execute)")
+        print("  -o, --output DIR  Save artifacts to DIR (implies -a)")
         print("  --account N   Use account N from accounts.csv")
         print("")
         print("Image options:")
@@ -2538,7 +2692,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("  --transfer ID KEY    Transfer image ownership to another API key")
     else
         -- Assume it's a file to execute
-        run_file(cmd, target_os)
+        run_file(cmd, target_os, exec_opts)
     end
 end
 

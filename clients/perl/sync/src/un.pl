@@ -1402,6 +1402,8 @@ sub cmd_execute {
         $opts{input_files} = build_input_files(@{$options->{files}});
     }
 
+    # -o DIR implies -a
+    $options->{artifacts} = 1 if defined $options->{output_dir} && length $options->{output_dir};
     $opts{return_artifact} = 1 if $options->{artifacts};
 
     my $result = Un::execute($language, $code, %opts);
@@ -1615,8 +1617,15 @@ sub cmd_service {
 
     if ($options->{execute}) {
         my $result = Un::service_execute($options->{execute}, $options->{command});
+        unless ($result) {
+            print STDERR "${RED}Error: " . Un::last_error() . "${RESET}\n";
+            exit 1;
+        }
         print $result->{stdout} if $result->{stdout};
         print STDERR $result->{stderr} if $result->{stderr};
+        my $rc = $result->{exit_code} // 0;
+        $rc = 1 unless $rc =~ /^-?\d+$/;
+        exit($rc > 0 && $rc < 256 ? $rc : 1) if $rc != 0;
         return;
     }
 
