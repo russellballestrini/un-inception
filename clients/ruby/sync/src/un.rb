@@ -1016,7 +1016,7 @@ module Un
     # @example
     #     result = Un.create_session("bash", network_mode: "semitrusted")
     #     puts result["session_id"]
-    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil)
+    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil, audit: false)
       os = normalize_os(os) unless os.nil?
       pk, sk = resolve_credentials(public_key, secret_key)
       data = {
@@ -1026,6 +1026,7 @@ module Un
       data[:shell] = language if language
       data[:multiplexer] = multiplexer if multiplexer
       data[:vcpu] = vcpu if vcpu > 1
+      data[:audit] = true if audit
       with_os(data, os)
       make_request('POST', '/sessions', pk, sk, data)
     end
@@ -3329,6 +3330,7 @@ module Un
           vcpu: options[:vcpu],
           multiplexer: multiplexer,
           os: options[:os],
+          audit: session_opts[:audit],
           **creds
         )
         puts "Session created: #{result['session_id']}"

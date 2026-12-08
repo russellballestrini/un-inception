@@ -991,7 +991,7 @@ module UnAsync
     # @example
     #     result = UnAsync.create_session("bash", network_mode: "semitrusted").value
     #     puts result["session_id"]
-    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil)
+    def create_session(language, public_key: nil, secret_key: nil, network_mode: 'zerotrust', ttl: 3600, multiplexer: nil, vcpu: 1, os: nil, audit: false)
       os = normalize_os(os) unless os.nil?
       Future.new do
         pk, sk = resolve_credentials(public_key, secret_key)
@@ -1002,6 +1002,7 @@ module UnAsync
         data[:shell] = language if language
         data[:multiplexer] = multiplexer if multiplexer
         data[:vcpu] = vcpu if vcpu > 1
+        data[:audit] = true if audit
         with_os(data, os)
         make_request_sync('POST', '/sessions', pk, sk, data)
       end
@@ -3383,6 +3384,7 @@ module UnAsync
           vcpu: options[:vcpu],
           multiplexer: multiplexer,
           os: options[:os],
+          audit: session_opts[:audit],
           **creds
         ).value
         puts "Session created: #{result['session_id']}"

@@ -1482,6 +1482,7 @@ def create_session(
     multiplexer: Optional[str] = None,
     vcpu: int = 1,
     target_os: Optional[str] = None,
+    audit: bool = False,
 ) -> Dict[str, Any]:
     """
     Create a new interactive session.
@@ -1518,6 +1519,8 @@ def create_session(
         data["multiplexer"] = multiplexer
     if vcpu > 1:
         data["vcpu"] = vcpu
+    if audit:
+        data["audit"] = True
     _with_os(data, target_os)
 
     return _make_request("POST", "/sessions", public_key, secret_key, data)
@@ -4348,6 +4351,7 @@ def _handle_session_command(args, public_key: str, secret_key: str):
             secret_key=secret_key,
             multiplexer=multiplexer,
             target_os=getattr(args, "os", None),
+            audit=args.audit,
         )
 
         session_id = result.get("session_id", result.get("id", ""))

@@ -1400,6 +1400,7 @@ async function createSession(language, opts = {}, publicKey, secretKey) {
   if (opts.shell) data.shell = opts.shell;
   if (opts.multiplexer) data.multiplexer = opts.multiplexer;
   if (opts.vcpu && opts.vcpu > 1) data.vcpu = opts.vcpu;
+  if (opts.audit) data.audit = true;
   withOS(data, opts.os);
 
   return makeRequest('POST', '/sessions', publicKey, secretKey, data);
@@ -3306,6 +3307,7 @@ async function handleSession(opts) {
   if (opts.os) sessionOpts.os = opts.os;
   if (opts.tmux) sessionOpts.multiplexer = 'tmux';
   if (opts.screen) sessionOpts.multiplexer = 'screen';
+  if (opts.audit) sessionOpts.audit = true;
 
   const session = await createSession(opts.shell || 'bash', sessionOpts, pk, sk);
   console.log(`Session created: ${session.session_id}`);

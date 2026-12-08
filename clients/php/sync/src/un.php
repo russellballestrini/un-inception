@@ -1143,6 +1143,9 @@ class Unsandbox {
         if (isset($opts['vcpu']) && $opts['vcpu'] > 1) {
             $data['vcpu'] = $opts['vcpu'];
         }
+        if (!empty($opts['audit'])) {
+            $data['audit'] = true;
+        }
         if (isset($opts['input_files'])) {
             $data['input_files'] = $opts['input_files'];
         }
@@ -3644,6 +3647,9 @@ HELP;
         }
         if ($opts['os'] !== null) {
             $createOpts['os'] = $opts['os'];
+        }
+        if (!empty($sessionOpts['audit'])) {
+            $createOpts['audit'] = true;
         }
 
         $session = $this->createSession($sessionOpts['shell'] ?? 'bash', null, null, $createOpts);

@@ -1287,6 +1287,7 @@ type SessionOptions struct {
 	TTL         int    // Time-to-live in seconds (default: 3600)
 	VCPU        int    // Number of virtual CPUs (default: 1)
 	Multiplexer string // Multiplexer to use (e.g., "tmux")
+	Audit       bool   // Whether to enable audit logging
 	OS          string // Target OS: "linux" or "freebsd" (empty = omitted, API default linux)
 }
 
@@ -1382,6 +1383,9 @@ func CreateSession(creds *Credentials, opts *SessionOptions) <-chan SessionResul
 			}
 			if opts.Multiplexer != "" {
 				data["multiplexer"] = opts.Multiplexer
+			}
+			if opts.Audit {
+				data["audit"] = true
 			}
 			osName, err := NormalizeOS(opts.OS)
 			if err != nil {
@@ -3922,6 +3926,9 @@ func runSession(creds *Credentials, args []string, opts *CLIOptions) int {
 		sessionOpts.Multiplexer = "tmux"
 	} else if fs.screen {
 		sessionOpts.Multiplexer = "screen"
+	}
+	if fs.audit {
+		sessionOpts.Audit = true
 	}
 
 	resultChan := CreateSession(creds, sessionOpts)

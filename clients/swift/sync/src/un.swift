@@ -1112,6 +1112,7 @@ func createSession(
     multiplexer: String? = nil,
     vcpu: Int = 1,
     os: String? = nil,
+    audit: Bool = false,
     publicKey: String? = nil,
     secretKey: String? = nil
 ) throws -> [String: Any] {
@@ -1138,6 +1139,9 @@ func createSession(
     }
     if vcpu > 1 {
         data["vcpu"] = vcpu
+    }
+    if audit {
+        data["audit"] = true
     }
 
     return try makeRequest(method: "POST", path: "/sessions", publicKey: pk, secretKey: sk, data: data)
@@ -2548,6 +2552,7 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             shell: args.shell,
             multiplexer: multiplexer,
             os: args.os,
+            audit: args.audit,
             publicKey: pk,
             secretKey: sk
         )

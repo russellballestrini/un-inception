@@ -748,6 +748,8 @@ pub struct SessionCreateOptions {
     pub tmux: Option<bool>,
     /// Whether to use screen multiplexer
     pub screen: Option<bool>,
+    /// Whether to enable audit logging
+    pub audit: Option<bool>,
     /// Target OS: "linux" (API default) or "freebsd"
     pub os: Option<String>,
 }
@@ -2259,6 +2261,52 @@ pub fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) -> Res
     make_request("POST", &path, creds, Some(&body))
 }
 
+/// Options for cloning a snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotCloneOptions {
+    /// Target resource type: "session" or "service"
+    pub clone_type: Option<String>,
+    /// Name for the cloned resource
+    pub name: Option<String>,
+    /// Shell for session clones
+    pub shell: Option<String>,
+    /// Exposed ports for service clones
+    pub ports: Option<Vec<u16>>,
+}
+
+/// Clone a snapshot with optional type, name, shell, and ports.
+pub fn clone_snapshot_with_options(
+    snapshot_id: &str,
+    opts: Option<SnapshotCloneOptions>,
+    creds: &Credentials,
+) -> Result<Snapshot> {
+    let path = format!("/snapshots/{}/clone", validate_path_segment(snapshot_id, "snapshot_id")?);
+    let mut body = serde_json::json!({});
+    if let Some(opts) = opts {
+        if let Some(clone_type) = opts.clone_type {
+            if !clone_type.is_empty() {
+                body["type"] = serde_json::json!(clone_type);
+            }
+        }
+        if let Some(name) = opts.name {
+            if !name.is_empty() {
+                body["name"] = serde_json::json!(name);
+            }
+        }
+        if let Some(shell) = opts.shell {
+            if !shell.is_empty() {
+                body["shell"] = serde_json::json!(shell);
+            }
+        }
+        if let Some(ports) = opts.ports {
+            if !ports.is_empty() {
+                body["ports"] = serde_json::json!(ports);
+            }
+        }
+    }
+    make_request("POST", &path, creds, Some(&body))
+}
+
 // =============================================================================
 // Images API Functions (LXD Container Images)
 // =============================================================================
@@ -2684,6 +2732,9 @@ pub fn create_session(
         }
         if let Some(screen) = opts.screen {
             body["screen"] = serde_json::json!(screen);
+        }
+        if let Some(audit) = opts.audit {
+            body["audit"] = serde_json::json!(audit);
         }
         with_os(&mut body, opts.os.as_deref())?;
     }
@@ -4362,6 +4413,7 @@ fn parse_args(args: &[String]) -> CliOptions {
             "-s" | "--shell" => {
                 if i + 1 < args.len() {
                     opts.shell = Some(args[i + 1].clone());
+                    opts.clone_shell = Some(args[i + 1].clone());
                     i += 2;
                 } else {
                     i += 1;
@@ -5154,6 +5206,7 @@ fn cmd_session(opts: &CliOptions) -> i32 {
         vcpu: opts.vcpu,
         tmux: if opts.session_tmux { Some(true) } else { None },
         screen: if opts.session_screen { Some(true) } else { None },
+        audit: if opts.audit { Some(true) } else { None },
         os: opts.os.clone(),
     };
 
@@ -5340,6 +5393,31 @@ fn cmd_service(opts: &CliOptions) -> i32 {
         match unlock_service(id, &creds) {
             Ok(service) => {
                 println!("Service {} unlocked.", service.service_id);
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
+    if let Some(ref id) = opts.service_resize {
+        let vcpu = match opts.vcpu {
+            Some(v) if (1..=8).contains(&v) => v,
+            Some(v) => {
+                eprintln!("Error: --vcpu must be between 1 and 8 (got {})", v);
+                return EXIT_INVALID_ARGS;
+            }
+            None => {
+                eprintln!("Error: --resize requires --vcpu (1-8)");
+                return EXIT_INVALID_ARGS;
+            }
+        };
+        match resize_service(id, vcpu, &creds) {
+            Ok(service) => {
+                let actual_vcpu = if service.vcpu > 0 { service.vcpu } else { vcpu };
+                println!("Service {} resized to {} vCPU.", service.service_id, actual_vcpu);
                 return EXIT_SUCCESS;
             }
             Err(e) => {
@@ -5680,8 +5758,39 @@ fn cmd_snapshot(opts: &CliOptions) -> i32 {
     }
 
     if let Some(ref id) = opts.snapshot_clone {
-        let name = opts.clone_name.clone().unwrap_or_else(|| format!("{}-clone", id));
-        match clone_snapshot(id, &name, &creds) {
+        let ports = if let Some(ref ports_str) = opts.clone_ports {
+            let mut parsed = Vec::new();
+            for part in ports_str.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    eprintln!("Error: Invalid port in --ports: '{}'", ports_str);
+                    return EXIT_INVALID_ARGS;
+                }
+                match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => parsed.push(p),
+                    _ => {
+                        eprintln!("Error: Invalid port '{}' (must be 1-65535)", trimmed);
+                        return EXIT_INVALID_ARGS;
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                eprintln!("Error: --ports requires at least one port (1-65535)");
+                return EXIT_INVALID_ARGS;
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let clone_opts = SnapshotCloneOptions {
+            clone_type: opts.clone_type.clone(),
+            name: opts.clone_name.clone().filter(|n| !n.is_empty()),
+            shell: opts.clone_shell.clone().or_else(|| opts.shell.clone()),
+            ports,
+        };
+
+        match clone_snapshot_with_options(id, Some(clone_opts), &creds) {
             Ok(snapshot) => {
                 println!("Snapshot cloned: {}", snapshot.snapshot_id);
                 println!("Name: {}", snapshot.name);
