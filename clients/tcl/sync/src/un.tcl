@@ -870,7 +870,7 @@ namespace eval Un {
     }
 
     proc session_execute {session_id command {public_key ""} {secret_key ""}} {
-        set body [::json::write object command [::json::write string $command]]
+        set body [::json::write object language [::json::write string bash] code [::json::write string $command]]
         return [api_request_json "/sessions/$session_id/execute" "POST" $body $public_key $secret_key]
     }
 

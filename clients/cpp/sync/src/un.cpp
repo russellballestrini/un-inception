@@ -251,15 +251,25 @@ string escape_json(const string& s) {
     return o.str();
 }
 
-// Reject resource IDs that could change our URL path or query: '/', '\\', "..",
-// whitespace, control chars, '?', '#', '%'. IDs are spliced into signed paths.
+// Reject resource IDs that could change our URL path or query. Only
+// [A-Za-z0-9._-] is allowed, max 256 chars, no "..". IDs are spliced into signed paths.
 static bool safe_path_id(const string& id) {
     if (id.empty() || id.size() > 256) return false;
     if (id.find("..") != string::npos) return false;
     for (unsigned char c : id) {
-        if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%') return false;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                  || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
     }
     return true;
+}
+
+// CLI guard: exit with an error instead of splicing a bad ID into a URL path.
+static void require_path_id(const string& id) {
+    if (!safe_path_id(id)) {
+        cerr << "\033[31mError: invalid resource ID (allowed: A-Z a-z 0-9 . _ -, max 256, no '..')\033[0m" << endl;
+        exit(1);
+    }
 }
 
 static string invalid_arg_json(const string& msg) {
@@ -1238,8 +1248,8 @@ string session_unboost(const string& session_id, const string& public_key, const
 
 string session_execute(const string& session_id, const string& command, const string& public_key, const string& secret_key) {
     if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
-    string path = "/sessions/" + session_id + "/shell";
-    string body = "{\"command\":\"" + escape_json(command) + "\"}";
+    string path = "/sessions/" + session_id + "/execute";
+    string body = "{\"language\":\"bash\",\"code\":\"" + escape_json(command) + "\"}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
@@ -2200,6 +2210,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
     }
 
     if (!kill.empty()) {
+        require_path_id(kill);
         string auth_headers = build_auth_headers("DELETE", "/sessions/" + kill, "", public_key, secret_key);
         string cmd = "curl -s -X DELETE " + shell_quote(API_BASE + "/sessions/" + kill) + " " + auth_headers;
         exec_curl(cmd);
@@ -2260,6 +2271,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!info.empty()) {
+        require_path_id(info);
         string auth_headers = build_auth_headers("GET", "/services/" + info, "", public_key, secret_key);
         string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + info) + " " + auth_headers;
         cout << exec_curl(cmd) << endl;
@@ -2267,6 +2279,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!logs.empty()) {
+        require_path_id(logs);
         string auth_headers = build_auth_headers("GET", "/services/" + logs + "/logs", "", public_key, secret_key);
         string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + logs + "/logs") + " " + auth_headers;
         exec_curl(cmd);
@@ -2274,6 +2287,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!tail.empty()) {
+        require_path_id(tail);
         string auth_headers = build_auth_headers("GET", "/services/" + tail + "/logs?lines=9000", "", public_key, secret_key);
         string cmd = "curl -s -X GET " + shell_quote(API_BASE + "/services/" + tail + "/logs?lines=9000") + " " + auth_headers;
         exec_curl(cmd);
@@ -2281,6 +2295,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!sleep.empty()) {
+        require_path_id(sleep);
         string auth_headers = build_auth_headers("POST", "/services/" + sleep + "/freeze", "", public_key, secret_key);
         string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + sleep + "/freeze") + " " + auth_headers;
         exec_curl(cmd);
@@ -2289,6 +2304,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!wake.empty()) {
+        require_path_id(wake);
         string auth_headers = build_auth_headers("POST", "/services/" + wake + "/unfreeze", "", public_key, secret_key);
         string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/services/" + wake + "/unfreeze") + " " + auth_headers;
         exec_curl(cmd);
@@ -2297,12 +2313,14 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!destroy.empty()) {
+        require_path_id(destroy);
         string path = "/services/" + destroy;
         exec_destructive_curl("DELETE", path, "", public_key, secret_key, "Service destroyed: " + destroy);
         return;
     }
 
     if (!resize.empty()) {
+        require_path_id(resize);
         if (vcpu <= 0) {
             cerr << RED << "Error: --resize requires -v <vcpu>" << RESET << endl;
             exit(1);
@@ -2329,6 +2347,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!execute.empty()) {
+        require_path_id(execute);
         ostringstream json;
         json << "{\"command\":\"" << escape_json(command) << "\"}";
         string auth_headers = build_auth_headers("POST", "/services/" + execute + "/execute", json.str(), public_key, secret_key);
@@ -2372,6 +2391,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!redeploy.empty()) {
+        require_path_id(redeploy);
         // Bootstrap is optional for redeploy:
         // - If provided via --bootstrap or --bootstrap-file, use it
         // - If omitted, API will use the stored encrypted bootstrap
@@ -2428,6 +2448,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     }
 
     if (!dump_bootstrap.empty()) {
+        require_path_id(dump_bootstrap);
         cerr << "Fetching bootstrap script from " << dump_bootstrap << "..." << endl;
         string json_body = "{\"command\":\"cat /tmp/bootstrap.sh\"}";
         string auth_headers = build_auth_headers("POST", "/services/" + dump_bootstrap + "/execute", json_body, public_key, secret_key);
@@ -2609,6 +2630,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!info.empty()) {
+        require_path_id(info);
         string path = "/images/" + info;
         string auth_headers = build_auth_headers("GET", path, "", public_key, secret_key);
         string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
@@ -2617,12 +2639,14 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!del.empty()) {
+        require_path_id(del);
         string path = "/images/" + del;
         exec_destructive_curl("DELETE", path, "", public_key, secret_key, "Image deleted: " + del);
         return;
     }
 
     if (!lock.empty()) {
+        require_path_id(lock);
         string path = "/images/" + lock + "/lock";
         string body = "{}";
         string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
@@ -2635,6 +2659,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!unlock.empty()) {
+        require_path_id(unlock);
         string path = "/images/" + unlock + "/unlock";
         exec_destructive_curl("POST", path, "{}", public_key, secret_key, "Image unlocked: " + unlock);
         return;
@@ -2662,6 +2687,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!visibility_id.empty()) {
+        require_path_id(visibility_id);
         if (visibility.empty()) {
             cerr << RED << "Error: --visibility requires visibility mode (private, unlisted, public)" << RESET << endl;
             exit(1);
@@ -2679,6 +2705,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!spawn.empty()) {
+        require_path_id(spawn);
         ostringstream json;
         json << "{";
         bool has_field = false;
@@ -2707,6 +2734,7 @@ void cmd_image(bool list, const string& info, const string& del, const string& l
     }
 
     if (!clone.empty()) {
+        require_path_id(clone);
         ostringstream json;
         json << "{";
         if (!name.empty()) {

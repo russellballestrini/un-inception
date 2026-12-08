@@ -1067,7 +1067,7 @@ function Un.session_unboost(session_id, opts)
 end
 
 function Un.session_execute(session_id, command, opts)
-    return Un.api_request("POST", "/sessions/" .. session_id .. "/execute", { command = command }, opts)
+    return Un.api_request("POST", "/sessions/" .. session_id .. "/execute", { language = "bash", code = command }, opts)
 end
 
 -- ============================================================================

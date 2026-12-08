@@ -710,13 +710,22 @@ fn writePortsJson(writer: anytype, csv: []const u8) !bool {
 }
 
 /// Reject resource IDs that could change our URL path or query.
+/// Only [A-Za-z0-9._-] is allowed, max 256 chars, no "..".
 fn validPathId(id: []const u8) bool {
     if (id.len == 0 or id.len > 256) return false;
     if (mem.indexOf(u8, id, "..") != null) return false;
     for (id) |c| {
-        if (c <= 0x20 or c == 0x7f or c == '/' or c == '\\' or c == '?' or c == '#' or c == '%') return false;
+        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-';
+        if (!ok) return false;
     }
     return true;
+}
+
+/// CLI guard: print an error for a bad resource ID; caller exits 1.
+fn cliRequirePathId(id: []const u8) bool {
+    if (validPathId(id)) return true;
+    std.debug.print("{s}Error: invalid resource ID: {s}{s}\n", .{ RED, id, RESET });
+    return false;
 }
 
 /// Append `"key":"<escaped value>"` (with a leading comma when `comma`).
@@ -769,6 +778,7 @@ pub fn executeAsyncWithOs(allocator: std.mem.Allocator, language: []const u8, co
 
 // Get job status
 pub fn getJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(job_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/jobs/{s}", .{job_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
@@ -800,6 +810,7 @@ pub fn waitForJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: 
 // Cancel a job
 pub fn cancelJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+    if (!validPathId(job_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/jobs/{s}", .{job_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
@@ -902,6 +913,7 @@ pub fn sessionList(allocator: std.mem.Allocator, public_key: []const u8, secret_
 }
 
 pub fn sessionGet(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}", .{session_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
@@ -925,24 +937,28 @@ pub fn sessionCreateWithOs(allocator: std.mem.Allocator, shell: ?[]const u8, net
 }
 
 pub fn sessionDestroy(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}", .{session_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn sessionFreeze(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/freeze", .{session_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn sessionUnfreeze(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/unfreeze", .{session_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn sessionBoost(allocator: std.mem.Allocator, session_id: []const u8, vcpu: ?u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/boost", .{session_id});
     defer allocator.free(path);
     const body = if (vcpu) |v|
@@ -954,18 +970,21 @@ pub fn sessionBoost(allocator: std.mem.Allocator, session_id: []const u8, vcpu: 
 }
 
 pub fn sessionUnboost(allocator: std.mem.Allocator, session_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(session_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/unboost", .{session_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn sessionExecute(allocator: std.mem.Allocator, session_id: []const u8, command: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/shell", .{session_id});
+    if (!validPathId(session_id)) return error.InvalidPathId;
+    const path = try std.fmt.allocPrint(allocator, "/sessions/{s}/execute", .{session_id});
     defer allocator.free(path);
     var body = std.ArrayList(u8).init(allocator);
     defer body.deinit();
     try body.append('{');
-    try appendJsonField(&body, false, "command", command);
+    try appendJsonField(&body, false, "language", "bash");
+    try appendJsonField(&body, true, "code", command);
     try body.append('}');
     return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
 }
@@ -976,42 +995,49 @@ pub fn serviceList(allocator: std.mem.Allocator, public_key: []const u8, secret_
 }
 
 pub fn serviceGet(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
 }
 
 pub fn serviceDestroy(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn serviceFreeze(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/freeze", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn serviceUnfreeze(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/unfreeze", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn serviceLock(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/lock", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn serviceUnlock(allocator: std.mem.Allocator, service_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/unlock", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, bootstrap: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/redeploy", .{service_id});
     defer allocator.free(path);
     var body = std.ArrayList(u8).init(allocator);
@@ -1024,14 +1050,17 @@ pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, boo
 
 pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const path = if (all)
+        if (!validPathId(service_id)) return error.InvalidPathId;
         try std.fmt.allocPrint(allocator, "/services/{s}/logs?all=true", .{service_id})
     else
+        if (!validPathId(service_id)) return error.InvalidPathId;
         try std.fmt.allocPrint(allocator, "/services/{s}/logs", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
 }
 
 pub fn serviceExecute(allocator: std.mem.Allocator, service_id: []const u8, command: []const u8, timeout_ms: ?u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{service_id});
     defer allocator.free(path);
     var body = std.ArrayList(u8).init(allocator);
@@ -1045,6 +1074,7 @@ pub fn serviceExecute(allocator: std.mem.Allocator, service_id: []const u8, comm
 
 pub fn serviceResize(allocator: std.mem.Allocator, service_id: []const u8, vcpu: u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{service_id});
     defer allocator.free(path);
     const body = try std.fmt.allocPrint(allocator, "{{\"vcpu\":{d}}}", .{vcpu});
@@ -1058,30 +1088,35 @@ pub fn snapshotList(allocator: std.mem.Allocator, public_key: []const u8, secret
 }
 
 pub fn snapshotGet(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
 }
 
 pub fn snapshotRestore(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/restore", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn snapshotDelete(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn snapshotLock(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/lock", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(snapshot_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/snapshots/{s}/unlock", .{snapshot_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
@@ -1089,6 +1124,9 @@ pub fn snapshotUnlock(allocator: std.mem.Allocator, snapshot_id: []const u8, pub
 
 // Image functions
 pub fn imageList(allocator: std.mem.Allocator, filter: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (filter) |fl| {
+        if (fl.len > 0 and !validPathId(fl)) return error.InvalidPathId;
+    }
     const path = if (filter != null and filter.?.len > 0)
         try std.fmt.allocPrint(allocator, "/images/{s}", .{filter.?})
     else
@@ -1098,24 +1136,28 @@ pub fn imageList(allocator: std.mem.Allocator, filter: ?[]const u8, public_key: 
 }
 
 pub fn imageGet(allocator: std.mem.Allocator, image_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{image_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
 }
 
 pub fn imageDelete(allocator: std.mem.Allocator, image_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{image_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 pub fn imageLock(allocator: std.mem.Allocator, image_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}/lock", .{image_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
 }
 
 pub fn imageUnlock(allocator: std.mem.Allocator, image_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(image_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/images/{s}/unlock", .{image_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
@@ -1671,6 +1713,7 @@ pub fn lastError() []const u8 {
 
 fn cmdServiceEnv(allocator: std.mem.Allocator, action: []const u8, target: []const u8, envs: std.ArrayList([]const u8), env_file: ?[]const u8, public_key: []const u8, secret_key: []const u8) !u8 {
     if (mem.eql(u8, action, "status")) {
+        if (!cliRequirePathId(target)) return 1;
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
         if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
@@ -1687,16 +1730,19 @@ fn cmdServiceEnv(allocator: std.mem.Allocator, action: []const u8, target: []con
             return 1;
         }
 
+        if (!cliRequirePathId(target)) return 1;
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
 
         if (!try execCurlPut(allocator, path, content, public_key, secret_key)) return 1;
         std.debug.print("{s}Vault updated for service {s}{s}\n", .{ GREEN, target, RESET });
     } else if (mem.eql(u8, action, "export")) {
+        if (!cliRequirePathId(target)) return 1;
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env/export", .{target});
         defer allocator.free(path);
         if (!try cliCall(allocator, "POST", path, "", public_key, secret_key)) return 1;
     } else if (mem.eql(u8, action, "delete")) {
+        if (!cliRequirePathId(target)) return 1;
         const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{target});
         defer allocator.free(path);
         const resp = (try cliFetch(allocator, "DELETE", path, "", public_key, secret_key)) orelse return 1;
@@ -1711,6 +1757,7 @@ fn cmdServiceEnv(allocator: std.mem.Allocator, action: []const u8, target: []con
 }
 
 fn serviceEnvSet(allocator: std.mem.Allocator, service_id: []const u8, content: []const u8, public_key: []const u8, secret_key: []const u8) !bool {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = try std.fmt.allocPrint(allocator, "/services/{s}/env", .{service_id});
     defer allocator.free(path);
     return try execCurlPut(allocator, path, content, public_key, secret_key);
@@ -2317,6 +2364,7 @@ pub fn main() !u8 {
         if (list) {
             if (!try cliCall(allocator, "GET", "/sessions", "", public_key, secret_key)) return 1;
         } else if (kill) |k| {
+            if (!cliRequirePathId(k)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/sessions/{s}", .{k});
             defer allocator.free(path);
             const resp = (try cliFetch(allocator, "DELETE", path, "", public_key, secret_key)) orelse return 1;
@@ -2446,6 +2494,7 @@ pub fn main() !u8 {
         if (list) {
             if (!try cliCall(allocator, "GET", "/services", "", public_key, secret_key)) return 1;
         } else if (info) |inf| {
+            if (!cliRequirePathId(inf)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{inf});
             defer allocator.free(path);
             if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
@@ -2456,6 +2505,7 @@ pub fn main() !u8 {
             try json.append('{');
             try appendJsonField(&json, false, "command", cmd_text);
             try json.append('}');
+            if (!cliRequirePathId(exec_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{exec_id});
             defer allocator.free(path);
             if (!try cliCall(allocator, "POST", path, json.items, public_key, secret_key)) return 1;
@@ -2463,6 +2513,7 @@ pub fn main() !u8 {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});
             // Plain literal, not a format string: single braces.
             const json = "{\"command\":\"cat /tmp/bootstrap.sh\"}";
+            if (!cliRequirePathId(bootstrap_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}/execute", .{bootstrap_id});
             defer allocator.free(path);
             const json_content = (try cliFetch(allocator, "POST", path, json, public_key, secret_key)) orelse return 1;
@@ -2504,6 +2555,7 @@ pub fn main() !u8 {
             defer allocator.free(json);
 
             // Build path
+            if (!cliRequirePathId(resize_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{resize_id});
             defer allocator.free(path);
 
@@ -2523,6 +2575,7 @@ pub fn main() !u8 {
             const json = try std.fmt.allocPrint(allocator, "{{\"unfreeze_on_demand\":{s}}}", .{enabled_str});
             defer allocator.free(json);
 
+            if (!cliRequirePathId(svc_id)) return 1;
             const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{svc_id});
             defer allocator.free(path);
 
@@ -2918,6 +2971,7 @@ pub fn main() !u8 {
             std.debug.print("{s}Image {s} transferred to {s}{s}\n", .{ GREEN, xid, transfer_key.?, RESET });
         } else if (list) {
             if (list_filter) |lf| {
+                if (!cliRequirePathId(lf)) return 1;
                 const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{lf});
                 defer allocator.free(path);
                 if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;

@@ -805,7 +805,7 @@ def cmd_session(args)
 
   if execute_id = args[:session_execute]?.as?(String)
     command = args[:command]?.as?(String) || ""
-    payload = JSON.parse({command: command}.to_json)
+    payload = JSON.parse({language: "bash", code: command}.to_json)
     result = api_request("/sessions/#{execute_id}/execute", public_key, secret_key, method: "POST", data: payload)
     if stdout = result["stdout"]?.try(&.as_s?)
       print BLUE, stdout, RESET

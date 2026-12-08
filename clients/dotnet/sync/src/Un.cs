@@ -2174,7 +2174,7 @@ public static class Unsandbox
     public static ExecuteResult? SessionExecute(string sessionId, string command, string? publicKey = null, string? secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["command"] = command };
+        var payload = new Dictionary<string, object> { ["language"] = "bash", ["code"] = command };
         try
         {
             var result = ApiCall($"/sessions/{Unsandbox.ValidatePathSegment(sessionId)}/execute", HttpMethod.Post, payload, pk, sk);

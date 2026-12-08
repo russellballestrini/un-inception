@@ -737,7 +737,7 @@ function session_unboost(id    , timestamp, signature, sig_input, sig_cmd, endpo
 function session_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
     endpoint = "/sessions/" id "/execute"
-    json = "{\"command\":\"" escape_json(command) "\"}"
+    json = "{\"language\":\"bash\",\"code\":\"" escape_json(command) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json

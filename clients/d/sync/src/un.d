@@ -958,8 +958,8 @@ string sessionUnboost(string sessionId, string publicKey, string secretKey) {
 }
 
 string sessionExecute(string sessionId, string command, string publicKey, string secretKey) {
-    string path = format("/sessions/%s/shell", pathId(sessionId));
-    string body_ = format(`{"command":"%s"}`, escapeJson(command));
+    string path = format("/sessions/%s/execute", pathId(sessionId));
+    string body_ = format(`{"language":"bash","code":"%s"}`, escapeJson(command));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
