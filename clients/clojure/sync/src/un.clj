@@ -1450,21 +1450,25 @@
 
 (defn snapshot-session [session-id name hot]
   (let [api-key (get-api-key)
-        json (str "{\"session_id\":\"" (escape-json session-id) "\""
-                  (if name (str ",\"name\":\"" (escape-json name) "\"") "")
-                  (if hot ",\"hot\":true" "")
-                  "}")]
+        sid (validate-resource-id! session-id)
+        parts (cond-> []
+                name (conj (str "\"name\":\"" (escape-json name) "\""))
+                hot (conj "\"hot\":true"))
+        json (str "{" (clojure.string/join "," parts) "}")
+        resp (curl-post api-key (str "/sessions/" sid "/snapshot") json)]
     (println (str green "Snapshot created" reset))
-    (println (curl-post api-key "/snapshots" json))))
+    (println resp)))
 
 (defn snapshot-service [service-id name hot]
   (let [api-key (get-api-key)
-        json (str "{\"service_id\":\"" (escape-json service-id) "\""
-                  (if name (str ",\"name\":\"" (escape-json name) "\"") "")
-                  (if hot ",\"hot\":true" "")
-                  "}")]
+        sid (validate-resource-id! service-id)
+        parts (cond-> []
+                name (conj (str "\"name\":\"" (escape-json name) "\""))
+                hot (conj "\"hot\":true"))
+        json (str "{" (clojure.string/join "," parts) "}")
+        resp (curl-post api-key (str "/services/" sid "/snapshot") json)]
     (println (str green "Snapshot created" reset))
-    (println (curl-post api-key "/snapshots" json))))
+    (println resp)))
 
 (defn snapshot-restore [id]
   (let [api-key (get-api-key)]

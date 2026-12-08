@@ -841,9 +841,9 @@ string execute(string language, string code, string publicKey, string secretKey,
 
 // Execute code asynchronously (returns job_id)
 string executeAsync(string language, string code, string publicKey, string secretKey, string os = "") {
-    string body_ = format(`{"language":"%s","code":"%s","async":true%s}`, escapeJson(language), escapeJson(code), osJsonField(os));
-    string authHeaders = buildAuthHeaders("POST", "/execute", body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute"), authHeaders, bodyFile(body_));
+    string body_ = format(`{"language":"%s","code":"%s"%s}`, escapeJson(language), escapeJson(code), osJsonField(os));
+    string authHeaders = buildAuthHeaders("POST", "/execute/async", body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/execute/async"), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 

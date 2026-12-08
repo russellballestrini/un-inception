@@ -1111,9 +1111,9 @@ string execute(const string& language, const string& code, const string& public_
 string execute_async(const string& language, const string& code, const string& public_key, const string& secret_key, const string& os = "") {
     string os_field, os_err;
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
-    string body = "{\"language\":\"" + escape_json(language) + "\",\"code\":\"" + escape_json(code) + "\",\"async\":true" + os_field + "}";
-    string auth_headers = build_auth_headers("POST", "/execute", body, public_key, secret_key);
-    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/execute") + " "
+    string body = "{\"language\":\"" + escape_json(language) + "\",\"code\":\"" + escape_json(code) + "\"" + os_field + "}";
+    string auth_headers = build_auth_headers("POST", "/execute/async", body, public_key, secret_key);
+    string cmd = "curl -s -X POST " + shell_quote(API_BASE + "/execute/async") + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " "
                  "--data-binary " + body_arg(body);

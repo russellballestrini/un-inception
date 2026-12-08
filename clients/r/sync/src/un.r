@@ -631,14 +631,14 @@ execute <- function(code, language, env = NULL, input_files = NULL,
 execute_async <- function(code, language, env = NULL, input_files = NULL,
                           network = "zerotrust",
                           public_key = NULL, secret_key = NULL, os = NULL) {
-    payload <- with_os(list(language = language, code = code, async = TRUE), os)
+    payload <- with_os(list(language = language, code = code), os)
     creds <- get_credentials(public_key, secret_key)
 
     if (!is.null(env)) payload$env <- env
     if (!is.null(input_files)) payload$input_files <- input_files
-    if (network != "zerotrust") payload$network <- network
+    if (network != "zerotrust") payload$network_mode <- network
 
-    result <- api_request("/execute", creds$public_key, creds$secret_key,
+    result <- api_request("/execute/async", creds$public_key, creds$secret_key,
                           method = "POST", data = payload)
     return(result)
 }
