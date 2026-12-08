@@ -610,8 +610,9 @@ function Invoke-ServiceEnv {
                 exit 1
             }
             $result = Invoke-ServiceEnvExport -ServiceId $Target
-            if ($result.content) {
-                Write-Host $result.content -NoNewline
+            $exported = if ($null -ne $result.env) { $result.env } else { $result.content }
+            if ($exported) {
+                Write-Host $exported -NoNewline
             }
         }
         "delete" {

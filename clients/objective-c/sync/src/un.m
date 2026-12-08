@@ -1462,7 +1462,7 @@ NSString* UNDetectLanguage(NSString* filename) {
         return [NSDictionary dictionaryWithObjectsAndKeys:[error localizedDescription], @"error", nil];
     }
 
-    if ([response statusCode] != 200 && [response statusCode] != 201) {
+    if ([response statusCode] < 200 || [response statusCode] >= 300) {
         // Surfaces api_message, upgrade_url (402/403), retry_after_s (429)
         return UNErrorResult([response statusCode], responseData, response);
     }
@@ -1501,7 +1501,7 @@ NSString* UNDetectLanguage(NSString* filename) {
     if (error) {
         return [NSDictionary dictionaryWithObjectsAndKeys:[error localizedDescription] ?: @"Request failed", @"error", nil];
     }
-    if ([response statusCode] != 200 && [response statusCode] != 201) {
+    if ([response statusCode] < 200 || [response statusCode] >= 300) {
         return UNErrorResult([response statusCode], responseData, response);
     }
 
@@ -1910,7 +1910,7 @@ NSDictionary* apiRequestCLI(NSString* endpoint, NSString* method, NSDictionary* 
     NSError* error = nil;
     NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
-    if (error || ([response statusCode] != 200 && [response statusCode] != 201)) {
+    if (error || ([response statusCode] < 200 || [response statusCode] >= 300)) {
         if (UNPrintErrorHint([response statusCode], UNParseErrorBody(responseData),
                              UNRetryAfterHeader(response))) {
             exit(1);
@@ -1955,7 +1955,7 @@ NSDictionary* apiRequestPutTextCLI(NSString* endpoint, NSString* content, NSStri
     NSError* error = nil;
     NSData* responseData = UNSendSynchronousRequest(request, &response, &error);
 
-    if (error || ([response statusCode] != 200 && [response statusCode] != 201)) {
+    if (error || ([response statusCode] < 200 || [response statusCode] >= 300)) {
         if (UNPrintErrorHint([response statusCode], UNParseErrorBody(responseData),
                              UNRetryAfterHeader(response))) {
             exit(1);

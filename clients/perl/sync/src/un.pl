@@ -738,7 +738,15 @@ sub service_execute {
     _seg($service_id) or return undef;
     my $body = { command => $command };
     $body->{timeout} = $opts{timeout} if $opts{timeout};
-    return api_request('POST', "/services/$service_id/execute", $body, %opts);
+    my $result = api_request('POST', "/services/$service_id/execute", $body, %opts);
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    if (ref($result) eq 'HASH' && defined($result->{job_id}) && $result->{job_id} ne ''
+        && !defined($result->{stdout})) {
+        my $job_id = $result->{job_id};
+        _seg($job_id) or return undef;
+        return wait_job($job_id, %opts);
+    }
+    return $result;
 }
 
 sub service_env_get {
@@ -1516,7 +1524,7 @@ sub cmd_session {
 
     print "${YELLOW}Creating session...${RESET}\n";
     my $result = Un::session_create(%opts);
-    print "${GREEN}Session created: " . ($result->{id} // 'N/A') . "${RESET}\n";
+    print "${GREEN}Session created: " . ($result->{session_id} // $result->{id} // 'N/A') . "${RESET}\n";
     print "${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}\n";
 }
 
@@ -1659,14 +1667,15 @@ sub cmd_service {
         $opts{os} = $options->{os} if $options->{os};
 
         my $result = Un::service_create(%opts);
-        print "${GREEN}Service created: " . ($result->{id} // 'N/A') . "${RESET}\n";
+        my $service_id = $result->{service_id} // $result->{id};
+        print "${GREEN}Service created: " . ($service_id // 'N/A') . "${RESET}\n";
         print "Name: " . ($result->{name} // 'N/A') . "\n";
         print "URL: $result->{url}\n" if $result->{url};
 
         # Auto-set vault
         my $env_content = build_env_content($options->{env} || [], $options->{env_file});
-        if ($env_content && $result->{id}) {
-            Un::service_env_set($result->{id}, $env_content);
+        if ($env_content && $service_id) {
+            Un::service_env_set($service_id, $env_content);
             print "${GREEN}Vault configured${RESET}\n";
         }
         return;
