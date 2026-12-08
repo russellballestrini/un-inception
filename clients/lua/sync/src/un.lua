@@ -846,6 +846,24 @@ function Un.normalize_os(value)
     return nil
 end
 
+-- Resource ID used as a URL path segment: returns id unchanged when it is a
+-- non-empty string of at most 256 chars from [A-Za-z0-9._-] without "..";
+-- otherwise nil with last_error set (blocks /, \, ?, #, %, whitespace, ctl);
+-- in CLI mode prints the error and exits 1 so no success message follows
+function Un.path_id(id, label)
+    if type(id) == "string" and #id > 0 and #id <= 256
+        and id:find("^[A-Za-z0-9%._%-]+$") and not id:find("..", 1, true) then
+        return id
+    end
+    Un.set_error("invalid " .. (label or "resource id") .. " '" .. (tostring(id or ""):gsub("%c", "?")) ..
+        "' (expected 1-256 chars of A-Za-z0-9._- without '..')")
+    if Un.CLI_MODE then
+        io.stderr:write(RED .. "Error: " .. Un.LAST_ERROR .. RESET .. "\n")
+        os.exit(1)
+    end
+    return nil
+end
+
 -- Add "os" to a request body when opts.os is given; false when it is invalid
 local function with_os(body, opts)
     if opts.os == nil then return true end
@@ -899,6 +917,8 @@ function Un.wait_job(job_id, opts)
         end
         return nil
     end
+    -- Fail fast on a malformed job id instead of polling it 120 times
+    if not Un.path_id(job_id, "job id") then return nil end
 
     for i = 0, 119 do
         -- Suppress the CLI's immediate exit so a transient 429 can be retried.
@@ -935,10 +955,12 @@ function Un.wait_job(job_id, opts)
 end
 
 function Un.get_job(job_id, opts)
+    if not Un.path_id(job_id, "job id") then return nil end
     return Un.api_request("GET", "/jobs/" .. job_id, nil, opts)
 end
 
 function Un.cancel_job(job_id, opts)
+    if not Un.path_id(job_id, "job id") then return nil end
     return Un.api_request("DELETE", "/jobs/" .. job_id, nil, opts)
 end
 
@@ -1032,6 +1054,7 @@ function Un.session_list(opts)
 end
 
 function Un.session_get(session_id, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("GET", "/sessions/" .. session_id, nil, opts)
 end
 
@@ -1047,26 +1070,32 @@ function Un.session_create(opts)
 end
 
 function Un.session_destroy(session_id, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("DELETE", "/sessions/" .. session_id, nil, opts)
 end
 
 function Un.session_freeze(session_id, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/freeze", {}, opts)
 end
 
 function Un.session_unfreeze(session_id, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/unfreeze", {}, opts)
 end
 
 function Un.session_boost(session_id, vcpu, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/boost", { vcpu = vcpu }, opts)
 end
 
 function Un.session_unboost(session_id, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/unboost", {}, opts)
 end
 
 function Un.session_execute(session_id, command, opts)
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/execute", { language = "bash", code = command }, opts)
 end
 
@@ -1079,6 +1108,7 @@ function Un.service_list(opts)
 end
 
 function Un.service_get(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("GET", "/services/" .. service_id, nil, opts)
 end
 
@@ -1099,26 +1129,32 @@ function Un.service_create(opts)
 end
 
 function Un.service_destroy(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request_with_sudo("DELETE", "/services/" .. service_id, nil, opts)
 end
 
 function Un.service_freeze(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/freeze", {}, opts)
 end
 
 function Un.service_unfreeze(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/unfreeze", {}, opts)
 end
 
 function Un.service_lock(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/lock", {}, opts)
 end
 
 function Un.service_unlock(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request_with_sudo("POST", "/services/" .. service_id .. "/unlock", {}, opts)
 end
 
 function Un.service_set_unfreeze_on_demand(service_id, enabled, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("PATCH", "/services/" .. service_id, { unfreeze_on_demand = enabled }, opts)
 end
 
@@ -1126,11 +1162,13 @@ function Un.service_redeploy(service_id, opts)
     opts = opts or {}
     local body = {}
     if opts.bootstrap then body.bootstrap = opts.bootstrap end
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/redeploy", body, opts)
 end
 
 function Un.service_logs(service_id, opts)
     opts = opts or {}
+    if not Un.path_id(service_id, "service id") then return nil end
     local endpoint = "/services/" .. service_id .. "/logs"
     if opts.lines then endpoint = endpoint .. "?lines=" .. opts.lines end
     return Un.api_request("GET", endpoint, nil, opts)
@@ -1140,28 +1178,34 @@ function Un.service_execute(service_id, command, opts)
     opts = opts or {}
     local body = { command = command }
     if opts.timeout then body.timeout = opts.timeout end
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/execute", body, opts)
 end
 
 function Un.service_env_get(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("GET", "/services/" .. service_id .. "/env", nil, opts)
 end
 
 function Un.service_env_set(service_id, env_content, opts)
     opts = opts or {}
     opts.content_type = "text/plain"
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("PUT", "/services/" .. service_id .. "/env", env_content, opts)
 end
 
 function Un.service_env_delete(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("DELETE", "/services/" .. service_id .. "/env", nil, opts)
 end
 
 function Un.service_env_export(service_id, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/env/export", {}, opts)
 end
 
 function Un.service_resize(service_id, vcpu, opts)
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("PATCH", "/services/" .. service_id, { vcpu = vcpu }, opts)
 end
 
@@ -1174,6 +1218,7 @@ function Un.snapshot_list(opts)
 end
 
 function Un.snapshot_get(snapshot_id, opts)
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request("GET", "/snapshots/" .. snapshot_id, nil, opts)
 end
 
@@ -1182,6 +1227,7 @@ function Un.snapshot_session(session_id, opts)
     local body = {}
     if opts.name then body.name = opts.name end
     if opts.hot then body.hot = true end
+    if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/snapshot", body, opts)
 end
 
@@ -1190,22 +1236,27 @@ function Un.snapshot_service(service_id, opts)
     local body = {}
     if opts.name then body.name = opts.name end
     if opts.hot then body.hot = true end
+    if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/snapshot", body, opts)
 end
 
 function Un.snapshot_restore(snapshot_id, opts)
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request("POST", "/snapshots/" .. snapshot_id .. "/restore", {}, opts)
 end
 
 function Un.snapshot_delete(snapshot_id, opts)
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request_with_sudo("DELETE", "/snapshots/" .. snapshot_id, nil, opts)
 end
 
 function Un.snapshot_lock(snapshot_id, opts)
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request("POST", "/snapshots/" .. snapshot_id .. "/lock", {}, opts)
 end
 
 function Un.snapshot_unlock(snapshot_id, opts)
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request_with_sudo("POST", "/snapshots/" .. snapshot_id .. "/unlock", {}, opts)
 end
 
@@ -1215,6 +1266,7 @@ function Un.snapshot_clone(snapshot_id, opts)
     if opts.name then body.name = opts.name end
     if opts.ports then body.ports = opts.ports end
     if opts.shell then body.shell = opts.shell end
+    if not Un.path_id(snapshot_id, "snapshot id") then return nil end
     return Un.api_request("POST", "/snapshots/" .. snapshot_id .. "/clone", body, opts)
 end
 
@@ -1236,6 +1288,7 @@ function Un.image_list(opts)
 end
 
 function Un.image_get(image_id, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("GET", "/images/" .. image_id, nil, opts)
 end
 
@@ -1251,34 +1304,42 @@ function Un.image_publish(opts)
 end
 
 function Un.image_delete(image_id, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request_with_sudo("DELETE", "/images/" .. image_id, nil, opts)
 end
 
 function Un.image_lock(image_id, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/lock", {}, opts)
 end
 
 function Un.image_unlock(image_id, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request_with_sudo("POST", "/images/" .. image_id .. "/unlock", {}, opts)
 end
 
 function Un.image_set_visibility(image_id, visibility, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/visibility", { visibility = visibility }, opts)
 end
 
 function Un.image_grant_access(image_id, trusted_api_key, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/grant", { api_key = trusted_api_key }, opts)
 end
 
 function Un.image_revoke_access(image_id, trusted_api_key, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/revoke", { api_key = trusted_api_key }, opts)
 end
 
 function Un.image_list_trusted(image_id, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("GET", "/images/" .. image_id .. "/trusted", nil, opts)
 end
 
 function Un.image_transfer(image_id, to_api_key, opts)
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/transfer", { to_api_key = to_api_key }, opts)
 end
 
@@ -1289,6 +1350,7 @@ function Un.image_spawn(image_id, opts)
     if opts.ports then body.ports = opts.ports end
     if opts.bootstrap then body.bootstrap = opts.bootstrap end
     if opts.network_mode then body.network_mode = opts.network_mode end
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/spawn", body, opts)
 end
 
@@ -1297,6 +1359,7 @@ function Un.image_clone(image_id, opts)
     local body = {}
     if opts.name then body.name = opts.name end
     if opts.description then body.description = opts.description end
+    if not Un.path_id(image_id, "image id") then return nil end
     return Un.api_request("POST", "/images/" .. image_id .. "/clone", body, opts)
 end
 

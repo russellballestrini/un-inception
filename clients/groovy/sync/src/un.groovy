@@ -892,6 +892,23 @@ def normalizeOs(value) {
     throw new IllegalArgumentException("invalid os '${value}' (expected linux or freebsd)")
 }
 
+/**
+ * Validate a resource ID before interpolating it into a URL path segment.
+ *
+ * @param id the ID to check
+ * @param label human-readable name used in the error message
+ * @return the id unchanged when valid
+ * @throws IllegalArgumentException when null/empty, longer than 256 chars,
+ *         containing "..", or containing any char outside [A-Za-z0-9._-]
+ */
+String pathId(id, String label = 'resource ID') {
+    def s = id == null ? '' : id.toString()
+    if (s.isEmpty() || s.length() > 256 || s.contains('..') || !(s ==~ /[A-Za-z0-9._-]+/)) {
+        throw new IllegalArgumentException("invalid ${label} (expected 1-256 chars of [A-Za-z0-9._-], no '..')")
+    }
+    return s
+}
+
 def execute(String language, String code, Map options = [:]) {
     def targetOs = normalizeOs(options.os)
     def (publicKey, secretKey) = getCredentials(
@@ -1051,7 +1068,7 @@ def runAsync(String code, Map options = [:]) {
  */
 def getJob(String jobId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/jobs/${jobId}", 'GET', null, publicKey, secretKey)
+    return apiRequest("/jobs/${pathId(jobId, 'job ID')}", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1122,7 +1139,7 @@ def wait(String jobId, Map options = [:]) {
  */
 def cancelJob(String jobId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/jobs/${jobId}", 'DELETE', null, publicKey, secretKey)
+    return apiRequest("/jobs/${pathId(jobId, 'job ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1249,7 +1266,7 @@ def sessionList(Map options = [:]) {
  */
 def sessionGet(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}", 'GET', null, publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1272,7 +1289,7 @@ def sessionCreate(Map options = [:]) {
  */
 def sessionDestroy(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}", 'DELETE', null, publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1280,7 +1297,7 @@ def sessionDestroy(String sessionId, Map options = [:]) {
  */
 def sessionFreeze(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/freeze", 'POST', null, publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/freeze", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1288,7 +1305,7 @@ def sessionFreeze(String sessionId, Map options = [:]) {
  */
 def sessionUnfreeze(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/unfreeze", 'POST', null, publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/unfreeze", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1296,7 +1313,7 @@ def sessionUnfreeze(String sessionId, Map options = [:]) {
  */
 def sessionBoost(String sessionId, int vcpu = 2, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/boost", 'POST', [vcpu: vcpu], publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/boost", 'POST', [vcpu: vcpu], publicKey, secretKey)
 }
 
 /**
@@ -1304,7 +1321,7 @@ def sessionBoost(String sessionId, int vcpu = 2, Map options = [:]) {
  */
 def sessionUnboost(String sessionId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/unboost", 'POST', null, publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/unboost", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1312,7 +1329,7 @@ def sessionUnboost(String sessionId, Map options = [:]) {
  */
 def sessionExecute(String sessionId, String command, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/execute", 'POST', [language: 'bash', code: command], publicKey, secretKey)
+    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/execute", 'POST', [language: 'bash', code: command], publicKey, secretKey)
 }
 
 // ============================================================================
@@ -1333,7 +1350,7 @@ def serviceList(Map options = [:]) {
  */
 def serviceGet(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}", 'GET', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1357,7 +1374,7 @@ def serviceCreate(String name, Map options = [:]) {
  */
 def serviceDestroy(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/services/${serviceId}", 'DELETE', null, publicKey, secretKey)
+    return executeDestructive("/services/${pathId(serviceId, 'service ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1365,7 +1382,7 @@ def serviceDestroy(String serviceId, Map options = [:]) {
  */
 def serviceFreeze(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/freeze", 'POST', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/freeze", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1373,7 +1390,7 @@ def serviceFreeze(String serviceId, Map options = [:]) {
  */
 def serviceUnfreeze(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/unfreeze", 'POST', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/unfreeze", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1381,7 +1398,7 @@ def serviceUnfreeze(String serviceId, Map options = [:]) {
  */
 def serviceLock(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/lock", 'POST', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/lock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1389,7 +1406,7 @@ def serviceLock(String serviceId, Map options = [:]) {
  */
 def serviceUnlock(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/services/${serviceId}/unlock", 'POST', null, publicKey, secretKey)
+    return executeDestructive("/services/${pathId(serviceId, 'service ID')}/unlock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1397,7 +1414,7 @@ def serviceUnlock(String serviceId, Map options = [:]) {
  */
 def serviceSetUnfreezeOnDemand(String serviceId, boolean enabled, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequestPatch("/services/${serviceId}", [unfreeze_on_demand: enabled], publicKey, secretKey)
+    return apiRequestPatch("/services/${pathId(serviceId, 'service ID')}", [unfreeze_on_demand: enabled], publicKey, secretKey)
 }
 
 /**
@@ -1406,7 +1423,7 @@ def serviceSetUnfreezeOnDemand(String serviceId, boolean enabled, Map options = 
 def serviceRedeploy(String serviceId, String bootstrap = null, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = bootstrap ? [bootstrap: bootstrap] : [:]
-    return apiRequest("/services/${serviceId}/redeploy", 'POST', payload, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/redeploy", 'POST', payload, publicKey, secretKey)
 }
 
 /**
@@ -1414,7 +1431,7 @@ def serviceRedeploy(String serviceId, String bootstrap = null, Map options = [:]
  */
 def serviceLogs(String serviceId, boolean allLogs = false, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    def path = allLogs ? "/services/${serviceId}/logs?all=true" : "/services/${serviceId}/logs"
+    def path = allLogs ? "/services/${pathId(serviceId, 'service ID')}/logs?all=true" : "/services/${pathId(serviceId, 'service ID')}/logs"
     def result = apiRequest(path, 'GET', null, publicKey, secretKey)
     return result.logs
 }
@@ -1426,7 +1443,7 @@ def serviceExecute(String serviceId, String command, int timeoutMs = 0, Map opti
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = [command: command]
     if (timeoutMs > 0) payload.timeout = timeoutMs
-    return apiRequest("/services/${serviceId}/execute", 'POST', payload, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/execute", 'POST', payload, publicKey, secretKey)
 }
 
 /**
@@ -1434,7 +1451,7 @@ def serviceExecute(String serviceId, String command, int timeoutMs = 0, Map opti
  */
 def serviceEnvGet(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/env", 'GET', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/env", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1442,7 +1459,7 @@ def serviceEnvGet(String serviceId, Map options = [:]) {
  */
 def serviceEnvSet(String serviceId, String envContent, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequestText("/services/${serviceId}/env", 'PUT', envContent, publicKey, secretKey)
+    return apiRequestText("/services/${pathId(serviceId, 'service ID')}/env", 'PUT', envContent, publicKey, secretKey)
 }
 
 /**
@@ -1450,7 +1467,7 @@ def serviceEnvSet(String serviceId, String envContent, Map options = [:]) {
  */
 def serviceEnvDelete(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/env", 'DELETE', null, publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/env", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1458,7 +1475,7 @@ def serviceEnvDelete(String serviceId, Map options = [:]) {
  */
 def serviceEnvExport(String serviceId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/services/${serviceId}/env/export", 'POST', [:], publicKey, secretKey)
+    return apiRequest("/services/${pathId(serviceId, 'service ID')}/env/export", 'POST', [:], publicKey, secretKey)
 }
 
 /**
@@ -1466,7 +1483,7 @@ def serviceEnvExport(String serviceId, Map options = [:]) {
  */
 def serviceResize(String serviceId, int vcpu, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequestPatch("/services/${serviceId}", [vcpu: vcpu], publicKey, secretKey)
+    return apiRequestPatch("/services/${pathId(serviceId, 'service ID')}", [vcpu: vcpu], publicKey, secretKey)
 }
 
 // ============================================================================
@@ -1487,7 +1504,7 @@ def snapshotList(Map options = [:]) {
  */
 def snapshotGet(String snapshotId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/snapshots/${snapshotId}", 'GET', null, publicKey, secretKey)
+    return apiRequest("/snapshots/${pathId(snapshotId, 'snapshot ID')}", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1517,7 +1534,7 @@ def snapshotService(String serviceId, String name = null, boolean hot = false, M
  */
 def snapshotRestore(String snapshotId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/snapshots/${snapshotId}/restore", 'POST', [:], publicKey, secretKey)
+    return apiRequest("/snapshots/${pathId(snapshotId, 'snapshot ID')}/restore", 'POST', [:], publicKey, secretKey)
 }
 
 /**
@@ -1525,7 +1542,7 @@ def snapshotRestore(String snapshotId, Map options = [:]) {
  */
 def snapshotDelete(String snapshotId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/snapshots/${snapshotId}", 'DELETE', null, publicKey, secretKey)
+    return executeDestructive("/snapshots/${pathId(snapshotId, 'snapshot ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1533,7 +1550,7 @@ def snapshotDelete(String snapshotId, Map options = [:]) {
  */
 def snapshotLock(String snapshotId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/snapshots/${snapshotId}/lock", 'POST', null, publicKey, secretKey)
+    return apiRequest("/snapshots/${pathId(snapshotId, 'snapshot ID')}/lock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1541,7 +1558,7 @@ def snapshotLock(String snapshotId, Map options = [:]) {
  */
 def snapshotUnlock(String snapshotId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/snapshots/${snapshotId}/unlock", 'POST', null, publicKey, secretKey)
+    return executeDestructive("/snapshots/${pathId(snapshotId, 'snapshot ID')}/unlock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1553,7 +1570,7 @@ def snapshotClone(String snapshotId, String cloneType, String name = null, Strin
     if (name) payload.name = name
     if (ports) payload.ports = ports.split(',').collect { it.trim().toInteger() }
     if (shell) payload.shell = shell
-    def result = apiRequest("/snapshots/${snapshotId}/clone", 'POST', payload, publicKey, secretKey)
+    def result = apiRequest("/snapshots/${pathId(snapshotId, 'snapshot ID')}/clone", 'POST', payload, publicKey, secretKey)
     return result.session_id ?: result.service_id
 }
 
@@ -1566,7 +1583,7 @@ def snapshotClone(String snapshotId, String cloneType, String name = null, Strin
  */
 def imageList(String filter = null, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    def path = filter ? "/images/${filter}" : '/images'
+    def path = filter ? "/images/${pathId(filter, 'image filter')}" : '/images'
     def result = apiRequest(path, 'GET', null, publicKey, secretKey)
     return result.images ?: []
 }
@@ -1576,7 +1593,7 @@ def imageList(String filter = null, Map options = [:]) {
  */
 def imageGet(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}", 'GET', null, publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}", 'GET', null, publicKey, secretKey)
 }
 
 /**
@@ -1596,7 +1613,7 @@ def imagePublish(String sourceType, String sourceId, String name = null, String 
  */
 def imageDelete(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/images/${imageId}", 'DELETE', null, publicKey, secretKey)
+    return executeDestructive("/images/${pathId(imageId, 'image ID')}", 'DELETE', null, publicKey, secretKey)
 }
 
 /**
@@ -1604,7 +1621,7 @@ def imageDelete(String imageId, Map options = [:]) {
  */
 def imageLock(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/lock", 'POST', null, publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}/lock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1612,7 +1629,7 @@ def imageLock(String imageId, Map options = [:]) {
  */
 def imageUnlock(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return executeDestructive("/images/${imageId}/unlock", 'POST', null, publicKey, secretKey)
+    return executeDestructive("/images/${pathId(imageId, 'image ID')}/unlock", 'POST', null, publicKey, secretKey)
 }
 
 /**
@@ -1620,7 +1637,7 @@ def imageUnlock(String imageId, Map options = [:]) {
  */
 def imageSetVisibility(String imageId, String visibility, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/visibility", 'POST', [visibility: visibility], publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}/visibility", 'POST', [visibility: visibility], publicKey, secretKey)
 }
 
 /**
@@ -1628,7 +1645,7 @@ def imageSetVisibility(String imageId, String visibility, Map options = [:]) {
  */
 def imageGrantAccess(String imageId, String trustedApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/grant", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}/grant", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
 }
 
 /**
@@ -1636,7 +1653,7 @@ def imageGrantAccess(String imageId, String trustedApiKey, Map options = [:]) {
  */
 def imageRevokeAccess(String imageId, String trustedApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/revoke", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}/revoke", 'POST', [api_key: trustedApiKey], publicKey, secretKey)
 }
 
 /**
@@ -1644,7 +1661,7 @@ def imageRevokeAccess(String imageId, String trustedApiKey, Map options = [:]) {
  */
 def imageListTrusted(String imageId, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    def result = apiRequest("/images/${imageId}/trusted", 'GET', null, publicKey, secretKey)
+    def result = apiRequest("/images/${pathId(imageId, 'image ID')}/trusted", 'GET', null, publicKey, secretKey)
     return result.trusted_keys ?: result.trusted ?: []
 }
 
@@ -1653,7 +1670,7 @@ def imageListTrusted(String imageId, Map options = [:]) {
  */
 def imageTransfer(String imageId, String toApiKey, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/images/${imageId}/transfer", 'POST', [to_api_key: toApiKey], publicKey, secretKey)
+    return apiRequest("/images/${pathId(imageId, 'image ID')}/transfer", 'POST', [to_api_key: toApiKey], publicKey, secretKey)
 }
 
 /**
@@ -1666,7 +1683,7 @@ def imageSpawn(String imageId, String name = null, String ports = null, String b
     if (ports) payload.ports = ports.split(',').collect { it.trim().toInteger() }
     if (bootstrap) payload.bootstrap = bootstrap
     if (networkMode) payload.network_mode = networkMode
-    def result = apiRequest("/images/${imageId}/spawn", 'POST', payload, publicKey, secretKey)
+    def result = apiRequest("/images/${pathId(imageId, 'image ID')}/spawn", 'POST', payload, publicKey, secretKey)
     return result.service_id
 }
 
@@ -1678,7 +1695,7 @@ def imageClone(String imageId, String name = null, String description = null, Ma
     def payload = [:]
     if (name) payload.name = name
     if (description) payload.description = description
-    def result = apiRequest("/images/${imageId}/clone", 'POST', payload, publicKey, secretKey)
+    def result = apiRequest("/images/${pathId(imageId, 'image ID')}/clone", 'POST', payload, publicKey, secretKey)
     return result.image_id
 }
 
@@ -2388,7 +2405,7 @@ def buildEnvContent(envs, envFile) {
 }
 
 def serviceEnvSet(serviceId, content, publicKey, secretKey) {
-    return apiRequestText("/services/${serviceId}/env", 'PUT', content, publicKey, secretKey)
+    return apiRequestText("/services/${pathId(serviceId, 'service ID')}/env", 'PUT', content, publicKey, secretKey)
 }
 
 def cmdServiceEnv(args) {
@@ -2396,7 +2413,7 @@ def cmdServiceEnv(args) {
 
     switch (args.envAction) {
         case 'status':
-            def output = apiRequest("/services/${args.envTarget}/env", 'GET', null, publicKey, secretKey)
+            def output = apiRequest("/services/${pathId(args.envTarget, 'service ID')}/env", 'GET', null, publicKey, secretKey)
             println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
             break
         case 'set':
@@ -2414,11 +2431,11 @@ def cmdServiceEnv(args) {
             }
             break
         case 'export':
-            def output = apiRequest("/services/${args.envTarget}/env/export", 'POST', null, publicKey, secretKey)
+            def output = apiRequest("/services/${pathId(args.envTarget, 'service ID')}/env/export", 'POST', null, publicKey, secretKey)
             println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
             break
         case 'delete':
-            apiRequest("/services/${args.envTarget}/env", 'DELETE', null, publicKey, secretKey)
+            apiRequest("/services/${pathId(args.envTarget, 'service ID')}/env", 'DELETE', null, publicKey, secretKey)
             println("${GREEN}Vault deleted for service ${args.envTarget}${RESET}")
             break
         default:
@@ -2525,14 +2542,14 @@ def cmdSession(args) {
         def payload = [:]
         if (args.sessionSnapshotName) payload.name = args.sessionSnapshotName
         if (args.sessionHot) payload.hot = true
-        def output = apiRequest("/sessions/${args.sessionSnapshot}/snapshot", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/sessions/${pathId(args.sessionSnapshot, 'session ID')}/snapshot", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Snapshot created${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
     if (args.sessionRestore) {
-        def output = apiRequest("/snapshots/${args.sessionRestore}/restore", 'POST', [:], publicKey, secretKey)
+        def output = apiRequest("/snapshots/${pathId(args.sessionRestore, 'snapshot ID')}/restore", 'POST', [:], publicKey, secretKey)
         println("${GREEN}Session restored from snapshot${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
@@ -2554,7 +2571,7 @@ def cmdSession(args) {
     }
 
     if (args.sessionKill) {
-        apiRequest("/sessions/${args.sessionKill}", 'DELETE', null, publicKey, secretKey)
+        apiRequest("/sessions/${pathId(args.sessionKill, 'session ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
         return
     }
@@ -2621,13 +2638,13 @@ def cmdSnapshot(args) {
     }
 
     if (args.snapshotInfo) {
-        def output = apiRequest("/snapshots/${args.snapshotInfo}", 'GET', null, publicKey, secretKey)
+        def output = apiRequest("/snapshots/${pathId(args.snapshotInfo, 'snapshot ID')}", 'GET', null, publicKey, secretKey)
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
     if (args.snapshotDelete) {
-        executeDestructive("/snapshots/${args.snapshotDelete}", 'DELETE', null, publicKey, secretKey)
+        executeDestructive("/snapshots/${pathId(args.snapshotDelete, 'snapshot ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Snapshot deleted: ${args.snapshotDelete}${RESET}")
         return
     }
@@ -2641,7 +2658,7 @@ def cmdSnapshot(args) {
         if (args.snapshotName) payload.name = args.snapshotName
         if (args.snapshotShell) payload.shell = args.snapshotShell
         if (args.snapshotPorts) payload.ports = args.snapshotPorts.split(',').collect { it.trim().toInteger() }
-        def output = apiRequest("/snapshots/${args.snapshotClone}/clone", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/snapshots/${pathId(args.snapshotClone, 'snapshot ID')}/clone", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Created from snapshot${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
@@ -2661,25 +2678,25 @@ def cmdImage(args) {
     }
 
     if (args.imageInfo) {
-        def output = apiRequest("/images/${args.imageInfo}", 'GET', null, publicKey, secretKey)
+        def output = apiRequest("/images/${pathId(args.imageInfo, 'image ID')}", 'GET', null, publicKey, secretKey)
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
     if (args.imageDelete) {
-        executeDestructive("/images/${args.imageDelete}", 'DELETE', null, publicKey, secretKey)
+        executeDestructive("/images/${pathId(args.imageDelete, 'image ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Image deleted: ${args.imageDelete}${RESET}")
         return
     }
 
     if (args.imageLock) {
-        apiRequest("/images/${args.imageLock}/lock", 'POST', null, publicKey, secretKey)
+        apiRequest("/images/${pathId(args.imageLock, 'image ID')}/lock", 'POST', null, publicKey, secretKey)
         println("${GREEN}Image locked: ${args.imageLock}${RESET}")
         return
     }
 
     if (args.imageUnlock) {
-        executeDestructive("/images/${args.imageUnlock}/unlock", 'POST', null, publicKey, secretKey)
+        executeDestructive("/images/${pathId(args.imageUnlock, 'image ID')}/unlock", 'POST', null, publicKey, secretKey)
         println("${GREEN}Image unlocked: ${args.imageUnlock}${RESET}")
         return
     }
@@ -2703,7 +2720,7 @@ def cmdImage(args) {
             System.exit(1)
         }
         def payload = [visibility: args.imageVisibilityMode]
-        apiRequest("/images/${args.imageVisibility}/visibility", 'POST', payload, publicKey, secretKey)
+        apiRequest("/images/${pathId(args.imageVisibility, 'image ID')}/visibility", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Image visibility set to ${args.imageVisibilityMode}: ${args.imageVisibility}${RESET}")
         return
     }
@@ -2712,7 +2729,7 @@ def cmdImage(args) {
         def payload = [:]
         if (args.imageName) payload.name = args.imageName
         if (args.imagePorts) payload.ports = args.imagePorts.split(',').collect { it.trim().toInteger() }
-        def output = apiRequest("/images/${args.imageSpawn}/spawn", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/images/${pathId(args.imageSpawn, 'image ID')}/spawn", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Service spawned from image${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
@@ -2721,7 +2738,7 @@ def cmdImage(args) {
     if (args.imageClone) {
         def payload = [:]
         if (args.imageName) payload.name = args.imageName
-        def output = apiRequest("/images/${args.imageClone}/clone", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/images/${pathId(args.imageClone, 'image ID')}/clone", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Image cloned${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
@@ -3083,14 +3100,14 @@ def cmdService(args) {
         def payload = [:]
         if (args.serviceSnapshotName) payload.name = args.serviceSnapshotName
         if (args.serviceHot) payload.hot = true
-        def output = apiRequest("/services/${args.serviceSnapshot}/snapshot", 'POST', payload, publicKey, secretKey)
+        def output = apiRequest("/services/${pathId(args.serviceSnapshot, 'service ID')}/snapshot", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Snapshot created${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
     if (args.serviceRestore) {
-        def output = apiRequest("/snapshots/${args.serviceRestore}/restore", 'POST', [:], publicKey, secretKey)
+        def output = apiRequest("/snapshots/${pathId(args.serviceRestore, 'snapshot ID')}/restore", 'POST', [:], publicKey, secretKey)
         println("${GREEN}Service restored from snapshot${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
@@ -3114,37 +3131,37 @@ def cmdService(args) {
     }
 
     if (args.serviceInfo) {
-        def output = apiRequest("/services/${args.serviceInfo}", 'GET', null, publicKey, secretKey)
+        def output = apiRequest("/services/${pathId(args.serviceInfo, 'service ID')}", 'GET', null, publicKey, secretKey)
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
         return
     }
 
     if (args.serviceLogs) {
-        def output = apiRequest("/services/${args.serviceLogs}/logs", 'GET', null, publicKey, secretKey)
+        def output = apiRequest("/services/${pathId(args.serviceLogs, 'service ID')}/logs", 'GET', null, publicKey, secretKey)
         println(output.logs ?: '')
         return
     }
 
     if (args.serviceTail) {
-        def output = apiRequest("/services/${args.serviceTail}/logs?lines=9000", 'GET', null, publicKey, secretKey)
+        def output = apiRequest("/services/${pathId(args.serviceTail, 'service ID')}/logs?lines=9000", 'GET', null, publicKey, secretKey)
         println(output.logs ?: '')
         return
     }
 
     if (args.serviceSleep) {
-        apiRequest("/services/${args.serviceSleep}/freeze", 'POST', null, publicKey, secretKey)
+        apiRequest("/services/${pathId(args.serviceSleep, 'service ID')}/freeze", 'POST', null, publicKey, secretKey)
         println("${GREEN}Service frozen: ${args.serviceSleep}${RESET}")
         return
     }
 
     if (args.serviceWake) {
-        apiRequest("/services/${args.serviceWake}/unfreeze", 'POST', null, publicKey, secretKey)
+        apiRequest("/services/${pathId(args.serviceWake, 'service ID')}/unfreeze", 'POST', null, publicKey, secretKey)
         println("${GREEN}Service unfreezing: ${args.serviceWake}${RESET}")
         return
     }
 
     if (args.serviceDestroy) {
-        executeDestructive("/services/${args.serviceDestroy}", 'DELETE', null, publicKey, secretKey)
+        executeDestructive("/services/${pathId(args.serviceDestroy, 'service ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Service destroyed: ${args.serviceDestroy}${RESET}")
         return
     }
@@ -3154,7 +3171,7 @@ def cmdService(args) {
             System.err.println("${RED}Error: --resize requires --vcpu N (1-8)${RESET}")
             System.exit(1)
         }
-        apiRequestPatch("/services/${args.serviceResize}", [vcpu: args.vcpu], publicKey, secretKey)
+        apiRequestPatch("/services/${pathId(args.serviceResize, 'service ID')}", [vcpu: args.vcpu], publicKey, secretKey)
         def ram = args.vcpu * 2
         println("${GREEN}Service resized to ${args.vcpu} vCPU, ${ram} GB RAM${RESET}")
         return
@@ -3163,13 +3180,13 @@ def cmdService(args) {
     if (args.serviceSetUnfreezeOnDemand) {
         def enabledStr = (args.serviceUnfreezeOnDemandValue ?: 'false').toLowerCase()
         def enabled = enabledStr in ['true', '1', 'yes', 'on']
-        apiRequestPatch("/services/${args.serviceSetUnfreezeOnDemand}", [unfreeze_on_demand: enabled], publicKey, secretKey)
+        apiRequestPatch("/services/${pathId(args.serviceSetUnfreezeOnDemand, 'service ID')}", [unfreeze_on_demand: enabled], publicKey, secretKey)
         println("${GREEN}Service unfreeze_on_demand set to ${enabled}: ${args.serviceSetUnfreezeOnDemand}${RESET}")
         return
     }
 
     if (args.serviceExecute) {
-        def output = apiRequest("/services/${args.serviceExecute}/execute", 'POST',
+        def output = apiRequest("/services/${pathId(args.serviceExecute, 'service ID')}/execute", 'POST',
             [command: args.serviceCommand], publicKey, secretKey)
         if (output.stdout) print("${BLUE}${output.stdout}${RESET}")
         if (output.stderr) System.err.print("${RED}${output.stderr}${RESET}")
@@ -3178,7 +3195,7 @@ def cmdService(args) {
 
     if (args.serviceDumpBootstrap) {
         System.err.println("Fetching bootstrap script from ${args.serviceDumpBootstrap}...")
-        def output = apiRequest("/services/${args.serviceDumpBootstrap}/execute", 'POST',
+        def output = apiRequest("/services/${pathId(args.serviceDumpBootstrap, 'service ID')}/execute", 'POST',
             [command: 'cat /tmp/bootstrap.sh'], publicKey, secretKey)
 
         if (output.stdout) {

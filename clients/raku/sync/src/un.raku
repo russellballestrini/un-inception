@@ -341,6 +341,27 @@ constant $GREEN = "\e[32m";
 constant $YELLOW = "\e[33m";
 constant $RESET = "\e[0m";
 
+#| Validate a resource ID before interpolating it into a URL path segment.
+#| Allows only [A-Za-z0-9._-], max 256 chars, no "..". Dies otherwise.
+sub path-id($id, Str $label = 'resource ID' --> Str) is export {
+    die "invalid $label: must not be empty" unless $id.defined && $id ~~ Str && $id ne '';
+    die "invalid $label: longer than 256 characters" if $id.chars > 256;
+    die "invalid $label {$id.raku}: must not contain '..'" if $id.contains('..');
+    die "invalid $label {$id.raku}: only A-Z a-z 0-9 . _ - allowed"
+        unless $id ~~ /^ <[A..Za..z0..9._\-]>+ $/;
+    return $id;
+}
+
+# CLI variant: report an invalid ID as a red error and exit 1
+sub cli-path-id($id, Str $label = 'resource ID' --> Str) {
+    my $ok = try path-id($id, $label);
+    unless $ok.defined {
+        note "{$RED}Error: {$!.message}{$RESET}";
+        exit 1;
+    }
+    return $ok;
+}
+
 # Extension to language mapping, kept in sync with
 # detect_language_from_extension() in clients/c/src/un.c
 our %EXT_MAP is export = (
@@ -1048,7 +1069,7 @@ sub run-async(
 #|
 #| Status values: pending, running, completed, failed, timeout, cancelled
 sub get-job(Str $job-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/jobs/{$job-id}", 'GET', :$public-key, :$secret-key);
+    return api-request("/jobs/{path-id($job-id)}", 'GET', :$public-key, :$secret-key);
 }
 
 #| Wait for job completion with exponential backoff polling
@@ -1100,7 +1121,7 @@ sub wait(
 #|
 #| Returns: Partial output and artifacts collected before cancellation
 sub cancel-job(Str $job-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/jobs/{$job-id}", 'DELETE', :$public-key, :$secret-key);
+    return api-request("/jobs/{path-id($job-id)}", 'DELETE', :$public-key, :$secret-key);
 }
 
 #| List all active jobs for this API key
@@ -1196,7 +1217,7 @@ sub session-list(Str :$public-key, Str :$secret-key) returns Array is export {
 
 #| Get session details by ID
 sub session-get(Str $session-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/sessions/{$session-id}", 'GET', :$public-key, :$secret-key);
+    return api-request("/sessions/{path-id($session-id)}", 'GET', :$public-key, :$secret-key);
 }
 
 #| Create a new interactive session
@@ -1214,39 +1235,39 @@ sub session-create(
 
 #| Destroy a session
 sub session-destroy(Str $session-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/sessions/{$session-id}", 'DELETE', :$public-key, :$secret-key);
+    api-request("/sessions/{path-id($session-id)}", 'DELETE', :$public-key, :$secret-key);
     return True;
 }
 
 #| Freeze a session
 sub session-freeze(Str $session-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/sessions/{$session-id}/freeze", 'POST', :$public-key, :$secret-key);
+    api-request("/sessions/{path-id($session-id)}/freeze", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Unfreeze a session
 sub session-unfreeze(Str $session-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/sessions/{$session-id}/unfreeze", 'POST', :$public-key, :$secret-key);
+    api-request("/sessions/{path-id($session-id)}/unfreeze", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Boost session CPU (1-8 vCPUs)
 sub session-boost(Str $session-id, Int $vcpu, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = vcpu => $vcpu;
-    api-request("/sessions/{$session-id}/boost", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/sessions/{path-id($session-id)}/boost", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Remove CPU boost from session
 sub session-unboost(Str $session-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/sessions/{$session-id}/unboost", 'POST', :$public-key, :$secret-key);
+    api-request("/sessions/{path-id($session-id)}/unboost", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Execute command in a session
 sub session-execute(Str $session-id, Str $command, Str :$public-key, Str :$secret-key) returns Hash is export {
     my %payload = language => 'bash', code => $command;
-    return api-request("/sessions/{$session-id}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    return api-request("/sessions/{path-id($session-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
 }
 
 # ============================================================================
@@ -1261,7 +1282,7 @@ sub service-list(Str :$public-key, Str :$secret-key) returns Array is export {
 
 #| Get service details by ID
 sub service-get(Str $service-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/services/{$service-id}", 'GET', :$public-key, :$secret-key);
+    return api-request("/services/{path-id($service-id)}", 'GET', :$public-key, :$secret-key);
 }
 
 #| Create a new service
@@ -1287,38 +1308,38 @@ sub service-create(
 
 #| Destroy a service
 sub service-destroy(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}", 'DELETE', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}", 'DELETE', :$public-key, :$secret-key);
     return True;
 }
 
 #| Freeze a service
 sub service-freeze(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}/freeze", 'POST', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/freeze", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Unfreeze a service
 sub service-unfreeze(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}/unfreeze", 'POST', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/unfreeze", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Lock a service (prevent deletion)
 sub service-lock(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}/lock", 'POST', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/lock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Unlock a service
 sub service-unlock(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}/unlock", 'POST', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/unlock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Set unfreeze-on-demand for a service
 sub service-set-unfreeze-on-demand(Str $service-id, Bool $enabled, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = unfreeze_on_demand => $enabled;
-    api-request("/services/{$service-id}", 'PATCH', %payload, :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
     return True;
 }
 
@@ -1326,13 +1347,13 @@ sub service-set-unfreeze-on-demand(Str $service-id, Bool $enabled, Str :$public-
 sub service-redeploy(Str $service-id, Str :$bootstrap, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload;
     %payload<bootstrap> = $bootstrap if $bootstrap;
-    api-request("/services/{$service-id}/redeploy", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/redeploy", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Get service logs
 sub service-logs(Str $service-id, Bool :$all = False, Str :$public-key, Str :$secret-key) returns Str is export {
-    my $endpoint = "/services/{$service-id}/logs";
+    my $endpoint = "/services/{path-id($service-id)}/logs";
     $endpoint ~= "?all=true" if $all;
     my %result = api-request($endpoint, 'GET', :$public-key, :$secret-key);
     return %result<logs> // '';
@@ -1342,21 +1363,21 @@ sub service-logs(Str $service-id, Bool :$all = False, Str :$public-key, Str :$se
 sub service-execute(Str $service-id, Str $command, Int :$timeout-ms, Str :$public-key, Str :$secret-key) returns Hash is export {
     my %payload = command => $command;
     %payload<timeout_ms> = $timeout-ms if $timeout-ms;
-    return api-request("/services/{$service-id}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    return api-request("/services/{path-id($service-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
 }
 
 #| Get service environment vault
 sub service-env-get(Str $service-id, Str :$public-key, Str :$secret-key) returns Str is export {
-    my %result = api-request("/services/{$service-id}/env", 'GET', :$public-key, :$secret-key);
+    my %result = api-request("/services/{path-id($service-id)}/env", 'GET', :$public-key, :$secret-key);
     return %result<content> // '';
 }
 
 #| Set service environment vault
 sub service-env-set(Str $service-id, Str $content, Str :$public-key, Str :$secret-key) returns Bool is export {
     my ($pk, $sk) = get-credentials(:$public-key, :$secret-key);
-    my $url = "{$API_BASE}/services/{$service-id}/env";
+    my $url = "{$API_BASE}/services/{path-id($service-id)}/env";
     my $timestamp = now.Int;
-    my $signature = sign-request($sk, $timestamp, 'PUT', "/services/{$service-id}/env", $content);
+    my $signature = sign-request($sk, $timestamp, 'PUT', "/services/{path-id($service-id)}/env", $content);
 
     # .env content goes through a 0600 file in a private dir: never on argv
     # (ps), byte-exact CR/LF for HMAC, no '@file' interpretation.
@@ -1385,20 +1406,20 @@ sub service-env-set(Str $service-id, Str $content, Str :$public-key, Str :$secre
 
 #| Delete service environment vault
 sub service-env-delete(Str $service-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/services/{$service-id}/env", 'DELETE', :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}/env", 'DELETE', :$public-key, :$secret-key);
     return True;
 }
 
 #| Export service environment vault
 sub service-env-export(Str $service-id, Str :$public-key, Str :$secret-key) returns Str is export {
-    my %result = api-request("/services/{$service-id}/env/export", 'POST', :$public-key, :$secret-key);
+    my %result = api-request("/services/{path-id($service-id)}/env/export", 'POST', :$public-key, :$secret-key);
     return %result<content> // '';
 }
 
 #| Resize service (change vCPU count)
 sub service-resize(Str $service-id, Int $vcpu, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = vcpu => $vcpu;
-    api-request("/services/{$service-id}", 'PATCH', %payload, :$public-key, :$secret-key);
+    api-request("/services/{path-id($service-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
     return True;
 }
 
@@ -1414,7 +1435,7 @@ sub snapshot-list(Str :$public-key, Str :$secret-key) returns Array is export {
 
 #| Get snapshot details by ID
 sub snapshot-get(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/snapshots/{$snapshot-id}", 'GET', :$public-key, :$secret-key);
+    return api-request("/snapshots/{path-id($snapshot-id)}", 'GET', :$public-key, :$secret-key);
 }
 
 #| Create snapshot from a session
@@ -1435,25 +1456,25 @@ sub snapshot-service(Str $service-id, Str :$name, Bool :$hot = False, Str :$publ
 
 #| Restore a snapshot
 sub snapshot-restore(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{$snapshot-id}/restore", 'POST', :$public-key, :$secret-key);
+    api-request("/snapshots/{path-id($snapshot-id)}/restore", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Delete a snapshot
 sub snapshot-delete(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{$snapshot-id}", 'DELETE', :$public-key, :$secret-key);
+    api-request("/snapshots/{path-id($snapshot-id)}", 'DELETE', :$public-key, :$secret-key);
     return True;
 }
 
 #| Lock a snapshot (prevent deletion)
 sub snapshot-lock(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{$snapshot-id}/lock", 'POST', :$public-key, :$secret-key);
+    api-request("/snapshots/{path-id($snapshot-id)}/lock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Unlock a snapshot
 sub snapshot-unlock(Str $snapshot-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/snapshots/{$snapshot-id}/unlock", 'POST', :$public-key, :$secret-key);
+    api-request("/snapshots/{path-id($snapshot-id)}/unlock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
@@ -1471,7 +1492,7 @@ sub snapshot-clone(
     %payload<name> = $name if $name;
     %payload<ports> = $ports.split(',')>>.Int if $ports;
     %payload<shell> = $shell if $shell;
-    my %result = api-request("/snapshots/{$snapshot-id}/clone", 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request("/snapshots/{path-id($snapshot-id)}/clone", 'POST', %payload, :$public-key, :$secret-key);
     return %result<id> // '';
 }
 
@@ -1489,7 +1510,7 @@ sub image-list(Str :$filter, Str :$public-key, Str :$secret-key) returns Array i
 
 #| Get image details by ID
 sub image-get(Str $image-id, Str :$public-key, Str :$secret-key) returns Hash is export {
-    return api-request("/images/{$image-id}", 'GET', :$public-key, :$secret-key);
+    return api-request("/images/{path-id($image-id)}", 'GET', :$public-key, :$secret-key);
 }
 
 #| Publish an image from a service or snapshot
@@ -1510,53 +1531,53 @@ sub image-publish(
 
 #| Delete an image
 sub image-delete(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/images/{$image-id}", 'DELETE', :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}", 'DELETE', :$public-key, :$secret-key);
     return True;
 }
 
 #| Lock an image (prevent deletion)
 sub image-lock(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/images/{$image-id}/lock", 'POST', :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/lock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Unlock an image
 sub image-unlock(Str $image-id, Str :$public-key, Str :$secret-key) returns Bool is export {
-    api-request("/images/{$image-id}/unlock", 'POST', :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/unlock", 'POST', :$public-key, :$secret-key);
     return True;
 }
 
 #| Set image visibility (private, unlisted, public)
 sub image-set-visibility(Str $image-id, Str $visibility, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = visibility => $visibility;
-    api-request("/images/{$image-id}/visibility", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/visibility", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Grant access to an image for another API key
 sub image-grant-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = api_key => $trusted-api-key;
-    api-request("/images/{$image-id}/grant", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/grant", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| Revoke access to an image from another API key
 sub image-revoke-access(Str $image-id, Str $trusted-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = api_key => $trusted-api-key;
-    api-request("/images/{$image-id}/revoke", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/revoke", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
 #| List trusted API keys for an image
 sub image-list-trusted(Str $image-id, Str :$public-key, Str :$secret-key) returns Array is export {
-    my %result = api-request("/images/{$image-id}/trusted", 'GET', :$public-key, :$secret-key);
+    my %result = api-request("/images/{path-id($image-id)}/trusted", 'GET', :$public-key, :$secret-key);
     return %result<trusted_keys> // [];
 }
 
 #| Transfer image ownership to another API key
 sub image-transfer(Str $image-id, Str $to-api-key, Str :$public-key, Str :$secret-key) returns Bool is export {
     my %payload = to_api_key => $to-api-key;
-    api-request("/images/{$image-id}/transfer", 'POST', %payload, :$public-key, :$secret-key);
+    api-request("/images/{path-id($image-id)}/transfer", 'POST', %payload, :$public-key, :$secret-key);
     return True;
 }
 
@@ -1575,7 +1596,7 @@ sub image-spawn(
     %payload<ports> = $ports.split(',')>>.Int if $ports;
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
-    my %result = api-request("/images/{$image-id}/spawn", 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request("/images/{path-id($image-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
     return %result<id> // '';
 }
 
@@ -1584,7 +1605,7 @@ sub image-clone(Str $image-id, Str :$name, Str :$description, Str :$public-key, 
     my %payload;
     %payload<name> = $name if $name;
     %payload<description> = $description if $description;
-    my %result = api-request("/images/{$image-id}/clone", 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request("/images/{path-id($image-id)}/clone", 'POST', %payload, :$public-key, :$secret-key);
     return %result<id> // '';
 }
 
@@ -2152,7 +2173,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
     }
 
     if $kill-id {
-        api-request("/sessions/$kill-id", 'DELETE', :$public-key, :$secret-key);
+        api-request("/sessions/{cli-path-id($kill-id)}", 'DELETE', :$public-key, :$secret-key);
         say "{$GREEN}Session terminated: $kill-id{$RESET}";
         return;
     }
@@ -2302,33 +2323,33 @@ sub cmd-service(@args, Int :$account-index = -1) {
     }
 
     if $info-id {
-        my %result = api-request("/services/$info-id", 'GET', :$public-key, :$secret-key);
+        my %result = api-request("/services/{cli-path-id($info-id)}", 'GET', :$public-key, :$secret-key);
         say to-json(%result, :pretty);
         return;
     }
 
     if $logs-id {
-        my %result = api-request("/services/$logs-id/logs", 'GET', :$public-key, :$secret-key);
+        my %result = api-request("/services/{cli-path-id($logs-id)}/logs", 'GET', :$public-key, :$secret-key);
         say %result<logs>;
         return;
     }
 
     if $sleep-id {
-        api-request("/services/$sleep-id/freeze", 'POST', :$public-key, :$secret-key);
+        api-request("/services/{cli-path-id($sleep-id)}/freeze", 'POST', :$public-key, :$secret-key);
         say "{$GREEN}Service frozen: $sleep-id{$RESET}";
         return;
     }
 
     if $wake-id {
-        api-request("/services/$wake-id/unfreeze", 'POST', :$public-key, :$secret-key);
+        api-request("/services/{cli-path-id($wake-id)}/unfreeze", 'POST', :$public-key, :$secret-key);
         say "{$GREEN}Service unfreezing: $wake-id{$RESET}";
         return;
     }
 
     if $destroy-id {
-        my ($status, $body) = api-request-with-status("/services/$destroy-id", 'DELETE', :$public-key, :$secret-key);
+        my ($status, $body) = api-request-with-status("/services/{cli-path-id($destroy-id)}", 'DELETE', :$public-key, :$secret-key);
         if $status == 428 {
-            if handle-sudo-challenge($body, "/services/$destroy-id", 'DELETE', :$public-key, :$secret-key) {
+            if handle-sudo-challenge($body, "/services/{cli-path-id($destroy-id)}", 'DELETE', :$public-key, :$secret-key) {
                 say "{$GREEN}Service destroyed: $destroy-id{$RESET}";
             } else {
                 note "{$RED}Error: Failed to destroy service (OTP verification failed){$RESET}";
@@ -2349,7 +2370,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
             exit 1;
         }
         my %payload = vcpu => $vcpu;
-        api-request("/services/$resize-id", 'PATCH', %payload, :$public-key, :$secret-key);
+        api-request("/services/{cli-path-id($resize-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
         my $ram = $vcpu * 2;
         say "{$GREEN}Service resized to $vcpu vCPU, $ram GB RAM{$RESET}";
         return;
@@ -2357,7 +2378,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
 
     if $set-unfreeze-on-demand-id {
         my %payload = unfreeze_on_demand => $set-unfreeze-on-demand-val;
-        api-request("/services/$set-unfreeze-on-demand-id", 'PATCH', %payload, :$public-key, :$secret-key);
+        api-request("/services/{cli-path-id($set-unfreeze-on-demand-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
         my $status = $set-unfreeze-on-demand-val ?? 'enabled' !! 'disabled';
         say "{$GREEN}Unfreeze-on-demand $status for service: $set-unfreeze-on-demand-id{$RESET}";
         return;
@@ -2773,7 +2794,9 @@ sub cmd-image(@args, Int :$account-index = -1) {
     my $spawn-id = '';
     my $clone-id = '';
     my $name = '';
+    my $description = '';
     my $ports = '';
+    my $list-filter = '';
 
     # Parse arguments
     my $i = 0;
@@ -2784,6 +2807,18 @@ sub cmd-image(@args, Int :$account-index = -1) {
             }
             when '-l' {
                 $list-mode = True;
+            }
+            when '--owned' {
+                $list-mode = True;
+                $list-filter = 'owned';
+            }
+            when '--shared' {
+                $list-mode = True;
+                $list-filter = 'shared';
+            }
+            when '--public' {
+                $list-mode = True;
+                $list-filter = 'public';
             }
             when '--info' {
                 $i++;
@@ -2827,6 +2862,10 @@ sub cmd-image(@args, Int :$account-index = -1) {
                 $i++;
                 $name = @args[$i];
             }
+            when '--description' {
+                $i++;
+                $description = @args[$i];
+            }
             when '--ports' {
                 $i++;
                 $ports = @args[$i];
@@ -2836,7 +2875,8 @@ sub cmd-image(@args, Int :$account-index = -1) {
     }
 
     if $list-mode {
-        my %result = api-request('/images', 'GET', :$public-key, :$secret-key);
+        my $endpoint = $list-filter ?? "/images/$list-filter" !! '/images';
+        my %result = api-request($endpoint, 'GET', :$public-key, :$secret-key);
         my @images = %result<images>.list;
         unless @images {
             say "No images found";
@@ -2851,7 +2891,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
     }
 
     if $info-id {
-        my %result = api-request("/images/$info-id", 'GET', :$public-key, :$secret-key);
+        my %result = api-request("/images/{cli-path-id($info-id)}", 'GET', :$public-key, :$secret-key);
         say "{$BLUE}Image Details{$RESET}";
         say "";
         say "Image ID: {%result<id> // 'N/A'}";
@@ -2862,9 +2902,9 @@ sub cmd-image(@args, Int :$account-index = -1) {
     }
 
     if $delete-id {
-        my ($status, $body) = api-request-with-status("/images/$delete-id", 'DELETE', :$public-key, :$secret-key);
+        my ($status, $body) = api-request-with-status("/images/{cli-path-id($delete-id)}", 'DELETE', :$public-key, :$secret-key);
         if $status == 428 {
-            if handle-sudo-challenge($body, "/images/$delete-id", 'DELETE', :$public-key, :$secret-key) {
+            if handle-sudo-challenge($body, "/images/{cli-path-id($delete-id)}", 'DELETE', :$public-key, :$secret-key) {
                 say "{$GREEN}Image deleted successfully{$RESET}";
             } else {
                 note "{$RED}Error: Failed to delete image (OTP verification failed){$RESET}";
@@ -2880,15 +2920,15 @@ sub cmd-image(@args, Int :$account-index = -1) {
     }
 
     if $lock-id {
-        api-request("/images/$lock-id/lock", 'POST', :$public-key, :$secret-key);
+        api-request("/images/{cli-path-id($lock-id)}/lock", 'POST', :$public-key, :$secret-key);
         say "{$GREEN}Image locked successfully{$RESET}";
         return;
     }
 
     if $unlock-id {
-        my ($status, $body) = api-request-with-status("/images/$unlock-id/unlock", 'POST', :$public-key, :$secret-key);
+        my ($status, $body) = api-request-with-status("/images/{cli-path-id($unlock-id)}/unlock", 'POST', :$public-key, :$secret-key);
         if $status == 428 {
-            if handle-sudo-challenge($body, "/images/$unlock-id/unlock", 'POST', :$public-key, :$secret-key) {
+            if handle-sudo-challenge($body, "/images/{cli-path-id($unlock-id)}/unlock", 'POST', :$public-key, :$secret-key) {
                 say "{$GREEN}Image unlocked successfully{$RESET}";
             } else {
                 note "{$RED}Error: Failed to unlock image (OTP verification failed){$RESET}";
@@ -2910,6 +2950,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         }
         my %payload = source_type => $source-type, source_id => $publish-id;
         %payload<name> = $name if $name;
+        %payload<description> = $description if $description;
         my %result = api-request('/images', 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Image published successfully{$RESET}";
         say "Image ID: {%result<id> // 'N/A'}";
@@ -2922,7 +2963,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
             exit 1;
         }
         my %payload = visibility => $visibility-mode;
-        api-request("/images/$visibility-id/visibility", 'POST', %payload, :$public-key, :$secret-key);
+        api-request("/images/{cli-path-id($visibility-id)}/visibility", 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Image visibility set to $visibility-mode{$RESET}";
         return;
     }
@@ -2933,7 +2974,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         if $ports {
             %payload<ports> = $ports.split(',')>>.Int;
         }
-        my %result = api-request("/images/$spawn-id/spawn", 'POST', %payload, :$public-key, :$secret-key);
+        my %result = api-request("/images/{cli-path-id($spawn-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Service spawned from image{$RESET}";
         say "Service ID: {%result<id> // 'N/A'}";
         return;
@@ -2942,13 +2983,13 @@ sub cmd-image(@args, Int :$account-index = -1) {
     if $clone-id {
         my %payload;
         %payload<name> = $name if $name;
-        my %result = api-request("/images/$clone-id/clone", 'POST', %payload, :$public-key, :$secret-key);
+        my %result = api-request("/images/{cli-path-id($clone-id)}/clone", 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Image cloned successfully{$RESET}";
         say "Image ID: {%result<id> // 'N/A'}";
         return;
     }
 
-    note "{$RED}Error: Specify --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID{$RESET}";
+    note "{$RED}Error: Specify --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID{$RESET}";
     exit 1;
 }
 
@@ -3007,15 +3048,15 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
     }
 
     if $info-id {
-        my %result = snapshot-get($info-id, :$public-key, :$secret-key);
+        my %result = snapshot-get(cli-path-id($info-id), :$public-key, :$secret-key);
         say to-json(%result, :pretty);
         return;
     }
 
     if $delete-id {
-        my ($status, $body) = api-request-with-status("/snapshots/$delete-id", 'DELETE', :$public-key, :$secret-key);
+        my ($status, $body) = api-request-with-status("/snapshots/{cli-path-id($delete-id)}", 'DELETE', :$public-key, :$secret-key);
         if $status == 428 {
-            if handle-sudo-challenge($body, "/snapshots/$delete-id", 'DELETE', :$public-key, :$secret-key) {
+            if handle-sudo-challenge($body, "/snapshots/{cli-path-id($delete-id)}", 'DELETE', :$public-key, :$secret-key) {
                 say "{$GREEN}Snapshot deleted: $delete-id{$RESET}";
             } else {
                 note "{$RED}Error: Failed to delete snapshot (OTP verification failed){$RESET}";
@@ -3031,15 +3072,15 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
     }
 
     if $lock-id {
-        snapshot-lock($lock-id, :$public-key, :$secret-key);
+        snapshot-lock(cli-path-id($lock-id), :$public-key, :$secret-key);
         say "{$GREEN}Snapshot locked: $lock-id{$RESET}";
         return;
     }
 
     if $unlock-id {
-        my ($status, $body) = api-request-with-status("/snapshots/$unlock-id/unlock", 'POST', :$public-key, :$secret-key);
+        my ($status, $body) = api-request-with-status("/snapshots/{cli-path-id($unlock-id)}/unlock", 'POST', :$public-key, :$secret-key);
         if $status == 428 {
-            if handle-sudo-challenge($body, "/snapshots/$unlock-id/unlock", 'POST', :$public-key, :$secret-key) {
+            if handle-sudo-challenge($body, "/snapshots/{cli-path-id($unlock-id)}/unlock", 'POST', :$public-key, :$secret-key) {
                 say "{$GREEN}Snapshot unlocked: $unlock-id{$RESET}";
             } else {
                 note "{$RED}Error: Failed to unlock snapshot (OTP verification failed){$RESET}";
@@ -3055,7 +3096,7 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
     }
 
     if $restore-id {
-        snapshot-restore($restore-id, :$public-key, :$secret-key);
+        snapshot-restore(cli-path-id($restore-id), :$public-key, :$secret-key);
         say "{$GREEN}Snapshot restored: $restore-id{$RESET}";
         return;
     }
@@ -3065,7 +3106,7 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
             note "{$RED}Error: --clone-type required (session or service){$RESET}";
             exit 1;
         }
-        my $new-id = snapshot-clone($clone-id, :$clone-type, :$name, :$ports, :$shell, :$public-key, :$secret-key);
+        my $new-id = snapshot-clone(cli-path-id($clone-id), :$clone-type, :$name, :$ports, :$shell, :$public-key, :$secret-key);
         say "{$GREEN}Cloned to $clone-type: $new-id{$RESET}";
         return;
     }
@@ -3306,12 +3347,16 @@ sub MAIN(*@args is copy) is export {
         note "";
         note "Image options:";
         note "  --list              List all images";
+        note "  --owned             List images we own";
+        note "  --shared            List images shared with us";
+        note "  --public            List public images";
         note "  --info ID           Get image details";
         note "  --delete ID         Delete an image";
         note "  --lock ID           Lock image to prevent deletion";
         note "  --unlock ID         Unlock image";
         note "  --publish ID        Publish image from service/snapshot";
         note "  --source-type TYPE  Source type: service or snapshot";
+        note "  --description TEXT  Description for --publish";
         note "  --visibility ID MODE  Set visibility: private, unlisted, public";
         note "  --spawn ID          Spawn new service from image";
         note "  --clone ID          Clone an image";

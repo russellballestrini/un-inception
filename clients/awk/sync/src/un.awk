@@ -320,6 +320,17 @@ function auth_rm() {
     if (AUTH_KF != "") { body_rm(AUTH_KF); AUTH_KF = "" }
 }
 
+# Resource IDs are concatenated into URL paths; reject anything that is not
+# a single plain path segment (no "/", "..", "?", "#", "%", whitespace, etc.).
+function path_id(id, label) {
+    if (label == "") label = "resource ID"
+    if (id == "" || length(id) > 256 || index(id, "..") > 0 || id !~ /^[A-Za-z0-9._-]+$/) {
+        print RED "Error: invalid " label ": " id RESET > "/dev/stderr"
+        exit 1
+    }
+    return id
+}
+
 # Server-issued sudo challenge ids must be a plain token.
 function valid_challenge_id(s) {
     return s ~ /^[A-Za-z0-9_.:-]+$/ && length(s) <= 256
@@ -649,7 +660,7 @@ function session_list(    timestamp, signature, sig_input, sig_cmd) {
 
 function session_kill(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/sessions/" id
+    endpoint = "/sessions/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
@@ -667,7 +678,7 @@ function session_destroy(id) {
 
 function session_get(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/sessions/" id
+    endpoint = "/sessions/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -680,7 +691,7 @@ function session_get(id    , timestamp, signature, sig_input, sig_cmd, endpoint)
 
 function session_freeze(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/sessions/" id "/freeze"
+    endpoint = "/sessions/" path_id(id) "/freeze"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -693,7 +704,7 @@ function session_freeze(id    , timestamp, signature, sig_input, sig_cmd, endpoi
 
 function session_unfreeze(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/sessions/" id "/unfreeze"
+    endpoint = "/sessions/" path_id(id) "/unfreeze"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -706,7 +717,7 @@ function session_unfreeze(id    , timestamp, signature, sig_input, sig_cmd, endp
 
 function session_boost(id, vcpu    , timestamp, signature, sig_input, sig_cmd, endpoint, json) {
     get_api_keys()
-    endpoint = "/sessions/" id "/boost"
+    endpoint = "/sessions/" path_id(id) "/boost"
     if (vcpu == "") vcpu = 2
     json = "{\"vcpu\":" vcpu_int(vcpu) "}"
     timestamp = systime()
@@ -723,7 +734,7 @@ function session_boost(id, vcpu    , timestamp, signature, sig_input, sig_cmd, e
 
 function session_unboost(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/sessions/" id "/unboost"
+    endpoint = "/sessions/" path_id(id) "/unboost"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -736,7 +747,7 @@ function session_unboost(id    , timestamp, signature, sig_input, sig_cmd, endpo
 
 function session_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/sessions/" id "/execute"
+    endpoint = "/sessions/" path_id(id) "/execute"
     json = "{\"language\":\"bash\",\"code\":\"" escape_json(command) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -768,7 +779,7 @@ function service_list(    timestamp, signature, sig_input, sig_cmd) {
 
 function service_get(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/services/" id
+    endpoint = "/services/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -781,7 +792,7 @@ function service_get(id    , timestamp, signature, sig_input, sig_cmd, endpoint)
 
 function service_freeze(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/services/" id "/freeze"
+    endpoint = "/services/" path_id(id) "/freeze"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -794,7 +805,7 @@ function service_freeze(id    , timestamp, signature, sig_input, sig_cmd, endpoi
 
 function service_unfreeze(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/services/" id "/unfreeze"
+    endpoint = "/services/" path_id(id) "/unfreeze"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -807,7 +818,7 @@ function service_unfreeze(id    , timestamp, signature, sig_input, sig_cmd, endp
 
 function service_lock(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/services/" id "/lock"
+    endpoint = "/services/" path_id(id) "/lock"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -820,7 +831,7 @@ function service_lock(id    , timestamp, signature, sig_input, sig_cmd, endpoint
 
 function service_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/services/" id "/unlock"
+    endpoint = "/services/" path_id(id) "/unlock"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -851,7 +862,7 @@ function service_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpoi
 
 function service_redeploy(id, bootstrap    , timestamp, signature, sig_input, sig_cmd, endpoint, json) {
     get_api_keys()
-    endpoint = "/services/" id "/redeploy"
+    endpoint = "/services/" path_id(id) "/redeploy"
     json = "{}"
     if (bootstrap != "") {
         json = "{\"bootstrap\":\"" escape_json(bootstrap) "\"}"
@@ -870,7 +881,7 @@ function service_redeploy(id, bootstrap    , timestamp, signature, sig_input, si
 
 function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, endpoint, sign_path) {
     get_api_keys()
-    endpoint = "/services/" id "/logs"
+    endpoint = "/services/" path_id(id) "/logs"
     if (lines != "") {
         endpoint = endpoint "?lines=" lines
     }
@@ -889,7 +900,7 @@ function service_logs(id, lines    , timestamp, signature, sig_input, sig_cmd, e
 
 function service_execute(id, command    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/services/" id "/execute"
+    endpoint = "/services/" path_id(id) "/execute"
     json = "{\"command\":\"" escape_json(command) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -985,7 +996,7 @@ function handle_sudo_challenge(response, method, endpoint, body    , otp, challe
 
 function service_destroy(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/services/" id
+    endpoint = "/services/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
@@ -1023,7 +1034,7 @@ function service_destroy(id    , timestamp, signature, sig_input, sig_cmd, endpo
 
 function service_resize(id, vcpu    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, ram) {
     get_api_keys()
-    endpoint = "/services/" id
+    endpoint = "/services/" path_id(id)
     json = "{\"vcpu\":" vcpu_int(vcpu) "}"
 
     # Write to temp file
@@ -1050,7 +1061,7 @@ function service_resize(id, vcpu    , endpoint, json, tmp, timestamp, signature,
 
 function set_unfreeze_on_demand(id, enabled    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, enabled_str) {
     get_api_keys()
-    endpoint = "/services/" id
+    endpoint = "/services/" path_id(id)
     enabled_str = (enabled ? "true" : "false")
     json = "{\"unfreeze_on_demand\":" enabled_str "}"
 
@@ -1079,7 +1090,7 @@ function service_dump_bootstrap(id, dump_file    , endpoint, json_body, timestam
     get_api_keys()
     print "Fetching bootstrap script from " id "..." > "/dev/stderr"
 
-    endpoint = "/services/" id "/execute"
+    endpoint = "/services/" path_id(id) "/execute"
     json_body = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -1744,7 +1755,7 @@ function snapshot_list(    timestamp, signature, sig_input, sig_cmd) {
 
 function snapshot_info(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/snapshots/" id
+    endpoint = "/snapshots/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -1757,7 +1768,7 @@ function snapshot_info(id    , timestamp, signature, sig_input, sig_cmd, endpoin
 
 function snapshot_delete(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/snapshots/" id
+    endpoint = "/snapshots/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
@@ -1799,7 +1810,7 @@ function snapshot_get(id) {
 
 function snapshot_lock(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/snapshots/" id "/lock"
+    endpoint = "/snapshots/" path_id(id) "/lock"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -1812,7 +1823,7 @@ function snapshot_lock(id    , timestamp, signature, sig_input, sig_cmd, endpoin
 
 function snapshot_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/snapshots/" id "/unlock"
+    endpoint = "/snapshots/" path_id(id) "/unlock"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":{}"
@@ -1842,7 +1853,7 @@ function snapshot_unlock(id    , timestamp, signature, sig_input, sig_cmd, endpo
 
 function snapshot_clone(id, clone_type, name    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/snapshots/" id "/clone"
+    endpoint = "/snapshots/" path_id(id) "/clone"
     if (clone_type == "") clone_type = "session"
     json = "{\"type\":\"" escape_json(clone_type) "\""
     if (name != "") {
@@ -1870,7 +1881,7 @@ function snapshot_clone(id, clone_type, name    , timestamp, signature, sig_inpu
 # GET /images, or GET /images/{filter} when a filter is given.
 function image_list(filter    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = (filter != "" ? "/images/" filter : "/images")
+    endpoint = (filter != "" ? "/images/" path_id(filter) : "/images")
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -1883,7 +1894,7 @@ function image_list(filter    , timestamp, signature, sig_input, sig_cmd, endpoi
 
 function image_info(id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/images/" id
+    endpoint = "/images/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -1896,7 +1907,7 @@ function image_info(id    , timestamp, signature, sig_input, sig_cmd, endpoint) 
 
 function image_delete(id    , timestamp, signature, sig_input, sig_cmd, endpoint, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/images/" id
+    endpoint = "/images/" path_id(id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
@@ -1933,7 +1944,7 @@ function image_delete(id    , timestamp, signature, sig_input, sig_cmd, endpoint
 
 function image_lock(id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd) {
     get_api_keys()
-    endpoint = "/images/" id "/lock"
+    endpoint = "/images/" path_id(id) "/lock"
     json = "{}"
     tmp = body_file(json)
     timestamp = systime()
@@ -1952,7 +1963,7 @@ function image_lock(id    , endpoint, json, tmp, timestamp, signature, sig_input
 
 function image_unlock(id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, cmd, response, line, http_code) {
     get_api_keys()
-    endpoint = "/images/" id "/unlock"
+    endpoint = "/images/" path_id(id) "/unlock"
     json = "{}"
     tmp = body_file(json)
     timestamp = systime()
@@ -2024,7 +2035,7 @@ function image_publish(source_id, source_type, name    , endpoint, json, tmp, ti
 
 function image_visibility(id, visibility    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd) {
     get_api_keys()
-    endpoint = "/images/" id "/visibility"
+    endpoint = "/images/" path_id(id) "/visibility"
     json = "{\"visibility\":\"" escape_json(visibility) "\"}"
     tmp = body_file(json)
     timestamp = systime()
@@ -2043,7 +2054,7 @@ function image_visibility(id, visibility    , endpoint, json, tmp, timestamp, si
 
 function image_spawn(id, name, ports    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/images/" id "/spawn"
+    endpoint = "/images/" path_id(id) "/spawn"
     json = "{"
     if (name != "") {
         json = json "\"name\":\"" escape_json(name) "\""
@@ -2075,7 +2086,7 @@ function image_spawn(id, name, ports    , endpoint, json, tmp, timestamp, signat
 
 function image_clone(id, name    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/images/" id "/clone"
+    endpoint = "/images/" path_id(id) "/clone"
     json = "{"
     if (name != "") {
         json = json "\"name\":\"" escape_json(name) "\""
@@ -2108,7 +2119,7 @@ function image_set_visibility(id, visibility) {
 
 function image_grant_access(image_id, trusted_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/images/" image_id "/grant"
+    endpoint = "/images/" path_id(image_id) "/grant"
     json = "{\"api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -2128,7 +2139,7 @@ function image_grant_access(image_id, trusted_key    , timestamp, signature, sig
 
 function image_revoke_access(image_id, trusted_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response, body_tmp) {
     get_api_keys()
-    endpoint = "/images/" image_id "/revoke"
+    endpoint = "/images/" path_id(image_id) "/revoke"
     json = "{\"api_key\":\"" escape_json(trusted_key) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -2149,7 +2160,7 @@ function image_revoke_access(image_id, trusted_key    , timestamp, signature, si
 
 function image_list_trusted(image_id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/images/" image_id "/trusted"
+    endpoint = "/images/" path_id(image_id) "/trusted"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -2162,7 +2173,7 @@ function image_list_trusted(image_id    , timestamp, signature, sig_input, sig_c
 
 function image_transfer(image_id, to_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
     get_api_keys()
-    endpoint = "/images/" image_id "/transfer"
+    endpoint = "/images/" path_id(image_id) "/transfer"
     json = "{\"to_api_key\":\"" escape_json(to_key) "\"}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
@@ -2206,7 +2217,7 @@ function execute_async(language, code, network_mode    , json, tmp, timestamp, s
 
 function get_job(job_id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/jobs/" job_id
+    endpoint = "/jobs/" path_id(job_id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -2219,7 +2230,7 @@ function get_job(job_id    , timestamp, signature, sig_input, sig_cmd, endpoint)
 
 function cancel_job(job_id    , timestamp, signature, sig_input, sig_cmd, endpoint) {
     get_api_keys()
-    endpoint = "/jobs/" job_id
+    endpoint = "/jobs/" path_id(job_id)
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"
@@ -2250,7 +2261,7 @@ function wait_job(job_id    , delays, i, job_response, status, delay) {
         # Get job status
         job_response = ""
         get_api_keys()
-        endpoint = "/jobs/" job_id
+        endpoint = "/jobs/" path_id(job_id)
         timestamp = systime()
         if (GLOBAL_SECRET_KEY != "") {
             sig_input = timestamp ":GET:" endpoint ":"
@@ -2669,7 +2680,7 @@ function cmd_paas(    i, source, lines, since, since_explicit, grep_pattern, lev
 
 function session_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/sessions/" id "/snapshot"
+    endpoint = "/sessions/" path_id(id) "/snapshot"
 
     # Build JSON payload
     json = "{"
@@ -2713,7 +2724,7 @@ function session_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, sig
 function session_restore(snapshot_id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     get_api_keys()
-    endpoint = "/snapshots/" snapshot_id "/restore"
+    endpoint = "/snapshots/" path_id(snapshot_id) "/restore"
 
     json = "{}"
 
@@ -2746,7 +2757,7 @@ function session_restore(snapshot_id    , endpoint, json, tmp, timestamp, signat
 
 function service_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/services/" id "/snapshot"
+    endpoint = "/services/" path_id(id) "/snapshot"
 
     # Build JSON payload
     json = "{"
@@ -2790,7 +2801,7 @@ function service_snapshot(id, name, hot    , endpoint, json, tmp, timestamp, sig
 function service_restore(snapshot_id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     # --restore takes snapshot ID directly, calls /snapshots/:id/restore
     get_api_keys()
-    endpoint = "/snapshots/" snapshot_id "/restore"
+    endpoint = "/snapshots/" path_id(snapshot_id) "/restore"
 
     json = "{}"
 
@@ -2848,7 +2859,7 @@ function build_env_content(env_vars_str, env_file    , content, n, vars, i, line
 
 function service_env_status(id    , endpoint, timestamp, signature, sig_input, sig_cmd, line) {
     get_api_keys()
-    endpoint = "/services/" id "/env"
+    endpoint = "/services/" path_id(id) "/env"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":GET:" endpoint ":"
@@ -2861,7 +2872,7 @@ function service_env_status(id    , endpoint, timestamp, signature, sig_input, s
 
 function service_env_set(id, content    , endpoint, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/services/" id "/env"
+    endpoint = "/services/" path_id(id) "/env"
 
     # Write content to temp file
     tmp = body_file(content)
@@ -2888,7 +2899,7 @@ function service_env_set(id, content    , endpoint, tmp, timestamp, signature, s
 
 function service_env_export(id    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
     get_api_keys()
-    endpoint = "/services/" id "/env/export"
+    endpoint = "/services/" path_id(id) "/env/export"
     json = "{}"
 
     tmp = body_file(json)
@@ -2923,7 +2934,7 @@ function service_env_export(id    , endpoint, json, tmp, timestamp, signature, s
 
 function service_env_delete(id    , endpoint, timestamp, signature, sig_input, sig_cmd) {
     get_api_keys()
-    endpoint = "/services/" id "/env"
+    endpoint = "/services/" path_id(id) "/env"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":DELETE:" endpoint ":"

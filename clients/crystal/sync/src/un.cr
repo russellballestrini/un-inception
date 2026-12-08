@@ -411,6 +411,17 @@ def handle_sudo_challenge(response_body : String, public_key : String, secret_ke
   end
 end
 
+# Validate a resource ID before interpolating it into a URL path segment.
+# Rejects empty, >256 chars, "..", or any char outside [A-Za-z0-9._-]
+# (so "/", "\\", "?", "#", "%", whitespace and control chars all fail).
+def path_id(id : String, label = "resource ID") : String
+  if id.empty? || id.size > 256 || id.includes?("..") || !id.matches?(/\A[A-Za-z0-9._\-]+\z/)
+    STDERR.puts "#{RED}Error: invalid #{label}: #{id.inspect}#{RESET}"
+    exit 1
+  end
+  id
+end
+
 def api_request_with_sudo(endpoint : String, public_key : String, secret_key : String?, method = "GET", data : JSON::Any? = nil) : {Int32, JSON::Any}
   url = URI.parse(API_BASE + endpoint)
   headers = HTTP::Headers{
@@ -587,7 +598,7 @@ def cmd_service_env(args)
       STDERR.puts "#{RED}Error: service env status requires service ID#{RESET}"
       exit 1
     end
-    result = api_request("/services/#{target}/env", public_key, secret_key)
+    result = api_request("/services/#{path_id(target)}/env", public_key, secret_key)
     if result["has_vault"]?.try(&.as_bool?) == true
       puts "#{GREEN}Vault: configured#{RESET}"
       if env_count = result["env_count"]?
@@ -615,7 +626,7 @@ def cmd_service_env(args)
       STDERR.puts "#{RED}Error: Env content exceeds maximum size of 64KB#{RESET}"
       exit 1
     end
-    if api_request_text("/services/#{target}/env", public_key, secret_key, env_content)
+    if api_request_text("/services/#{path_id(target)}/env", public_key, secret_key, env_content)
       puts "#{GREEN}Vault updated for service #{target}#{RESET}"
     else
       STDERR.puts "#{RED}Error: Failed to update vault#{RESET}"
@@ -626,7 +637,7 @@ def cmd_service_env(args)
       STDERR.puts "#{RED}Error: service env export requires service ID#{RESET}"
       exit 1
     end
-    result = api_request("/services/#{target}/env/export", public_key, secret_key, method: "POST", data: JSON.parse("{}"))
+    result = api_request("/services/#{path_id(target)}/env/export", public_key, secret_key, method: "POST", data: JSON.parse("{}"))
     if content = result["content"]?.try(&.as_s?)
       print content
     end
@@ -635,7 +646,7 @@ def cmd_service_env(args)
       STDERR.puts "#{RED}Error: service env delete requires service ID#{RESET}"
       exit 1
     end
-    api_request("/services/#{target}/env", public_key, secret_key, method: "DELETE")
+    api_request("/services/#{path_id(target)}/env", public_key, secret_key, method: "DELETE")
     puts "#{GREEN}Vault deleted for service #{target}#{RESET}"
   else
     STDERR.puts "#{RED}Error: Unknown env action: #{action}#{RESET}"
@@ -766,25 +777,25 @@ def cmd_session(args)
   end
 
   if info_id = args[:session_info]?.as?(String)
-    result = api_request("/sessions/#{info_id}", public_key, secret_key)
+    result = api_request("/sessions/#{path_id(info_id)}", public_key, secret_key)
     puts result.to_pretty_json
     return
   end
 
   if kill_id = args[:kill]?.as?(String)
-    api_request("/sessions/#{kill_id}", public_key, secret_key, method: "DELETE")
+    api_request("/sessions/#{path_id(kill_id)}", public_key, secret_key, method: "DELETE")
     puts "#{GREEN}Session terminated: #{kill_id}#{RESET}"
     return
   end
 
   if freeze_id = args[:session_freeze]?.as?(String)
-    api_request("/sessions/#{freeze_id}/freeze", public_key, secret_key, method: "POST")
+    api_request("/sessions/#{path_id(freeze_id)}/freeze", public_key, secret_key, method: "POST")
     puts "#{GREEN}Session frozen: #{freeze_id}#{RESET}"
     return
   end
 
   if unfreeze_id = args[:session_unfreeze]?.as?(String)
-    api_request("/sessions/#{unfreeze_id}/unfreeze", public_key, secret_key, method: "POST")
+    api_request("/sessions/#{path_id(unfreeze_id)}/unfreeze", public_key, secret_key, method: "POST")
     puts "#{GREEN}Session unfreezing: #{unfreeze_id}#{RESET}"
     return
   end
@@ -792,13 +803,13 @@ def cmd_session(args)
   if boost_id = args[:session_boost]?.as?(String)
     vcpu = args[:vcpu]?.as?(Int32) || 2
     payload = JSON.parse({vcpu: vcpu}.to_json)
-    api_request("/sessions/#{boost_id}/boost", public_key, secret_key, method: "POST", data: payload)
+    api_request("/sessions/#{path_id(boost_id)}/boost", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Session boosted to #{vcpu} vCPU: #{boost_id}#{RESET}"
     return
   end
 
   if unboost_id = args[:session_unboost]?.as?(String)
-    api_request("/sessions/#{unboost_id}/unboost", public_key, secret_key, method: "POST")
+    api_request("/sessions/#{path_id(unboost_id)}/unboost", public_key, secret_key, method: "POST")
     puts "#{GREEN}Session unboosted: #{unboost_id}#{RESET}"
     return
   end
@@ -806,7 +817,7 @@ def cmd_session(args)
   if execute_id = args[:session_execute]?.as?(String)
     command = args[:command]?.as?(String) || ""
     payload = JSON.parse({language: "bash", code: command}.to_json)
-    result = api_request("/sessions/#{execute_id}/execute", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/sessions/#{path_id(execute_id)}/execute", public_key, secret_key, method: "POST", data: payload)
     if stdout = result["stdout"]?.try(&.as_s?)
       print BLUE, stdout, RESET
     end
@@ -1241,16 +1252,28 @@ def cmd_image(args)
     return
   end
 
+  if args[:image_owned]?.as?(Bool)
+    result = api_request("/images/owned", public_key, secret_key)
+    puts result.to_pretty_json
+    return
+  end
+
+  if args[:image_shared]?.as?(Bool)
+    result = api_request("/images/shared", public_key, secret_key)
+    puts result.to_pretty_json
+    return
+  end
+
   if info_id = args[:image_info]?.as?(String)
-    result = api_request("/images/#{info_id}", public_key, secret_key)
+    result = api_request("/images/#{path_id(info_id)}", public_key, secret_key)
     puts result.to_pretty_json
     return
   end
 
   if del_id = args[:image_delete]?.as?(String)
-    status_code, response = api_request_with_sudo("/images/#{del_id}", public_key, secret_key, method: "DELETE")
+    status_code, response = api_request_with_sudo("/images/#{path_id(del_id)}", public_key, secret_key, method: "DELETE")
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/images/#{del_id}", nil)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/images/#{path_id(del_id)}", nil)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Image deleted: #{del_id}#{RESET}"
     else
@@ -1263,7 +1286,7 @@ def cmd_image(args)
 
   if lock_id = args[:image_lock]?.as?(String)
     payload = JSON.parse("{}")
-    api_request("/images/#{lock_id}/lock", public_key, secret_key, method: "POST", data: payload)
+    api_request("/images/#{path_id(lock_id)}/lock", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Image locked: #{lock_id}#{RESET}"
     return
   end
@@ -1271,9 +1294,9 @@ def cmd_image(args)
   if unlock_id = args[:image_unlock]?.as?(String)
     payload = JSON.parse("{}")
     body = "{}"
-    status_code, response = api_request_with_sudo("/images/#{unlock_id}/unlock", public_key, secret_key, method: "POST", data: payload)
+    status_code, response = api_request_with_sudo("/images/#{path_id(unlock_id)}/unlock", public_key, secret_key, method: "POST", data: payload)
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/images/#{unlock_id}/unlock", body)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/images/#{path_id(unlock_id)}/unlock", body)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Image unlocked: #{unlock_id}#{RESET}"
     else
@@ -1294,6 +1317,9 @@ def cmd_image(args)
     if name = args[:image_name]?.as?(String)
       payload.as_h["name"] = JSON::Any.new(name)
     end
+    if description = args[:image_description]?.as?(String)
+      payload.as_h["description"] = JSON::Any.new(description)
+    end
     result = api_request("/images", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Image published#{RESET}"
     puts result.to_pretty_json
@@ -1307,7 +1333,7 @@ def cmd_image(args)
       exit 1
     end
     payload = JSON.parse({visibility: visibility}.to_json)
-    api_request("/images/#{visibility_id}/visibility", public_key, secret_key, method: "POST", data: payload)
+    api_request("/images/#{path_id(visibility_id)}/visibility", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Image visibility set to: #{visibility}#{RESET}"
     return
   end
@@ -1321,7 +1347,7 @@ def cmd_image(args)
       ports = ports_str.split(',').map(&.to_i)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
     end
-    result = api_request("/images/#{spawn_id}/spawn", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/images/#{path_id(spawn_id)}/spawn", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Service spawned from image#{RESET}"
     puts result.to_pretty_json
     return
@@ -1332,7 +1358,7 @@ def cmd_image(args)
     if name = args[:image_name]?.as?(String)
       payload.as_h["name"] = JSON::Any.new(name)
     end
-    result = api_request("/images/#{clone_id}/clone", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/images/#{path_id(clone_id)}/clone", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Image cloned#{RESET}"
     puts result.to_pretty_json
     return
@@ -1345,7 +1371,7 @@ def cmd_image(args)
       exit 1
     end
     payload = JSON.parse({api_key: trusted_key}.to_json)
-    api_request("/images/#{grant_id}/grant", public_key, secret_key, method: "POST", data: payload)
+    api_request("/images/#{path_id(grant_id)}/grant", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Access granted to #{trusted_key}#{RESET}"
     return
   end
@@ -1357,13 +1383,13 @@ def cmd_image(args)
       exit 1
     end
     payload = JSON.parse({api_key: trusted_key}.to_json)
-    api_request("/images/#{revoke_id}/revoke", public_key, secret_key, method: "POST", data: payload)
+    api_request("/images/#{path_id(revoke_id)}/revoke", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Access revoked from #{trusted_key}#{RESET}"
     return
   end
 
   if trusted_id = args[:image_trusted]?.as?(String)
-    result = api_request("/images/#{trusted_id}/trusted", public_key, secret_key)
+    result = api_request("/images/#{path_id(trusted_id)}/trusted", public_key, secret_key)
     puts result.to_pretty_json
     return
   end
@@ -1375,9 +1401,9 @@ def cmd_image(args)
       exit 1
     end
     payload = JSON.parse({to_api_key: to_key}.to_json)
-    status_code, response = api_request_with_sudo("/images/#{transfer_id}/transfer", public_key, secret_key, method: "POST", data: payload)
+    status_code, response = api_request_with_sudo("/images/#{path_id(transfer_id)}/transfer", public_key, secret_key, method: "POST", data: payload)
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/images/#{transfer_id}/transfer", payload.to_json)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/images/#{path_id(transfer_id)}/transfer", payload.to_json)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Image transferred to #{to_key}#{RESET}"
     else
@@ -1417,7 +1443,7 @@ def cmd_snapshot(args)
   end
 
   if info_id = args[:snapshot_info]?.as?(String)
-    result = api_request("/snapshots/#{info_id}", public_key, secret_key)
+    result = api_request("/snapshots/#{path_id(info_id)}", public_key, secret_key)
     puts result.to_pretty_json
     return
   end
@@ -1430,7 +1456,7 @@ def cmd_snapshot(args)
     if args[:snapshot_hot]?.as?(Bool)
       payload.as_h["hot"] = JSON::Any.new(true)
     end
-    result = api_request("/sessions/#{session_id}/snapshot", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/sessions/#{path_id(session_id)}/snapshot", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot created#{RESET}"
     puts result.to_pretty_json
     return
@@ -1444,7 +1470,7 @@ def cmd_snapshot(args)
     if args[:snapshot_hot]?.as?(Bool)
       payload.as_h["hot"] = JSON::Any.new(true)
     end
-    result = api_request("/services/#{service_id}/snapshot", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/services/#{path_id(service_id)}/snapshot", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot created#{RESET}"
     puts result.to_pretty_json
     return
@@ -1452,16 +1478,16 @@ def cmd_snapshot(args)
 
   if restore_id = args[:snapshot_restore]?.as?(String)
     payload = JSON.parse("{}")
-    result = api_request("/snapshots/#{restore_id}/restore", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/snapshots/#{path_id(restore_id)}/restore", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot restored#{RESET}"
     puts result.to_pretty_json
     return
   end
 
   if del_id = args[:snapshot_delete]?.as?(String)
-    status_code, response = api_request_with_sudo("/snapshots/#{del_id}", public_key, secret_key, method: "DELETE")
+    status_code, response = api_request_with_sudo("/snapshots/#{path_id(del_id)}", public_key, secret_key, method: "DELETE")
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/snapshots/#{del_id}", nil)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/snapshots/#{path_id(del_id)}", nil)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Snapshot deleted: #{del_id}#{RESET}"
     else
@@ -1474,7 +1500,7 @@ def cmd_snapshot(args)
 
   if lock_id = args[:snapshot_lock]?.as?(String)
     payload = JSON.parse("{}")
-    api_request("/snapshots/#{lock_id}/lock", public_key, secret_key, method: "POST", data: payload)
+    api_request("/snapshots/#{path_id(lock_id)}/lock", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot locked: #{lock_id}#{RESET}"
     return
   end
@@ -1482,9 +1508,9 @@ def cmd_snapshot(args)
   if unlock_id = args[:snapshot_unlock]?.as?(String)
     payload = JSON.parse("{}")
     body = "{}"
-    status_code, response = api_request_with_sudo("/snapshots/#{unlock_id}/unlock", public_key, secret_key, method: "POST", data: payload)
+    status_code, response = api_request_with_sudo("/snapshots/#{path_id(unlock_id)}/unlock", public_key, secret_key, method: "POST", data: payload)
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/snapshots/#{unlock_id}/unlock", body)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/snapshots/#{path_id(unlock_id)}/unlock", body)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Snapshot unlocked: #{unlock_id}#{RESET}"
     else
@@ -1505,7 +1531,7 @@ def cmd_snapshot(args)
       ports = ports_str.split(',').map(&.to_i)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
     end
-    result = api_request("/snapshots/#{clone_id}/clone", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/snapshots/#{path_id(clone_id)}/clone", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Snapshot cloned#{RESET}"
     puts result.to_pretty_json
     return
@@ -1838,25 +1864,25 @@ def cmd_service(args)
   end
 
   if info_id = args[:info]?.as?(String)
-    result = api_request("/services/#{info_id}", public_key, secret_key)
+    result = api_request("/services/#{path_id(info_id)}", public_key, secret_key)
     puts result.to_pretty_json
     return
   end
 
   if logs_id = args[:logs]?.as?(String)
-    result = api_request("/services/#{logs_id}/logs", public_key, secret_key)
+    result = api_request("/services/#{path_id(logs_id)}/logs", public_key, secret_key)
     puts result["logs"]?.try(&.as_s?) || ""
     return
   end
 
   if sleep_id = args[:sleep]?.as?(String)
-    api_request("/services/#{sleep_id}/freeze", public_key, secret_key, method: "POST")
+    api_request("/services/#{path_id(sleep_id)}/freeze", public_key, secret_key, method: "POST")
     puts "#{GREEN}Service frozen: #{sleep_id}#{RESET}"
     return
   end
 
   if wake_id = args[:wake]?.as?(String)
-    api_request("/services/#{wake_id}/unfreeze", public_key, secret_key, method: "POST")
+    api_request("/services/#{path_id(wake_id)}/unfreeze", public_key, secret_key, method: "POST")
     puts "#{GREEN}Service unfreezing: #{wake_id}#{RESET}"
     return
   end
@@ -1864,16 +1890,16 @@ def cmd_service(args)
   if unfreeze_on_demand_id = args[:unfreeze_on_demand]?.as?(String)
     enabled = args[:unfreeze_on_demand_enabled]?.as?(Bool) || true
     payload = JSON.parse({unfreeze_on_demand: enabled}.to_json)
-    api_request("/services/#{unfreeze_on_demand_id}", public_key, secret_key, method: "PATCH", data: payload)
+    api_request("/services/#{path_id(unfreeze_on_demand_id)}", public_key, secret_key, method: "PATCH", data: payload)
     status = enabled ? "enabled" : "disabled"
     puts "#{GREEN}Unfreeze-on-demand #{status} for service: #{unfreeze_on_demand_id}#{RESET}"
     return
   end
 
   if destroy_id = args[:destroy]?.as?(String)
-    status_code, response = api_request_with_sudo("/services/#{destroy_id}", public_key, secret_key, method: "DELETE")
+    status_code, response = api_request_with_sudo("/services/#{path_id(destroy_id)}", public_key, secret_key, method: "DELETE")
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/services/#{destroy_id}", nil)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "DELETE", "/services/#{path_id(destroy_id)}", nil)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Service destroyed: #{destroy_id}#{RESET}"
     else
@@ -1887,7 +1913,7 @@ def cmd_service(args)
   if execute_id = args[:execute]?.as?(String)
     command = args[:command]?.as?(String) || ""
     payload = JSON.parse({command: command}.to_json)
-    result = api_request("/services/#{execute_id}/execute", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/services/#{path_id(execute_id)}/execute", public_key, secret_key, method: "POST", data: payload)
     if stdout = result["stdout"]?.try(&.as_s?)
       print BLUE, stdout, RESET
     end
@@ -1900,7 +1926,7 @@ def cmd_service(args)
   if dump_id = args[:dump_bootstrap]?.as?(String)
     STDERR.puts "Fetching bootstrap script from #{dump_id}..."
     payload = JSON.parse({command: "cat /tmp/bootstrap.sh"}.to_json)
-    result = api_request("/services/#{dump_id}/execute", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/services/#{path_id(dump_id)}/execute", public_key, secret_key, method: "POST", data: payload)
 
     if bootstrap = result["stdout"]?.try(&.as_s?)
       if file_path = args[:dump_file]?.as?(String)
@@ -1927,7 +1953,7 @@ def cmd_service(args)
       exit 1
     end
     payload = JSON.parse({vcpu: vcpu}.to_json)
-    api_request("/services/#{resize_id}", public_key, secret_key, method: "PATCH", data: payload)
+    api_request("/services/#{path_id(resize_id)}", public_key, secret_key, method: "PATCH", data: payload)
     ram = vcpu * 2
     puts "#{GREEN}Service resized to #{vcpu} vCPU, #{ram} GB RAM#{RESET}"
     return
@@ -1935,7 +1961,7 @@ def cmd_service(args)
 
   if lock_id = args[:service_lock]?.as?(String)
     payload = JSON.parse("{}")
-    api_request("/services/#{lock_id}/lock", public_key, secret_key, method: "POST", data: payload)
+    api_request("/services/#{path_id(lock_id)}/lock", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Service locked: #{lock_id}#{RESET}"
     return
   end
@@ -1943,9 +1969,9 @@ def cmd_service(args)
   if unlock_id = args[:service_unlock]?.as?(String)
     payload = JSON.parse("{}")
     body = "{}"
-    status_code, response = api_request_with_sudo("/services/#{unlock_id}/unlock", public_key, secret_key, method: "POST", data: payload)
+    status_code, response = api_request_with_sudo("/services/#{path_id(unlock_id)}/unlock", public_key, secret_key, method: "POST", data: payload)
     if status_code == 428
-      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/services/#{unlock_id}/unlock", body)
+      handle_sudo_challenge(response.to_json, public_key, secret_key, "POST", "/services/#{path_id(unlock_id)}/unlock", body)
     elsif status_code >= 200 && status_code < 300
       puts "#{GREEN}Service unlocked: #{unlock_id}#{RESET}"
     else
@@ -1969,7 +1995,7 @@ def cmd_service(args)
         exit 1
       end
     end
-    result = api_request("/services/#{redeploy_id}/redeploy", public_key, secret_key, method: "POST", data: payload)
+    result = api_request("/services/#{path_id(redeploy_id)}/redeploy", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Service redeployed: #{redeploy_id}#{RESET}"
     puts result.to_pretty_json
     return
@@ -2059,7 +2085,7 @@ def cmd_service(args)
     if !svc_envs.empty? || (svc_env_file && !svc_env_file.empty?)
       if service_id = result["id"]?.try(&.as_s?)
         env_content = build_env_content(svc_envs, svc_env_file)
-        if api_request_text("/services/#{service_id}/env", public_key, secret_key, env_content)
+        if api_request_text("/services/#{path_id(service_id)}/env", public_key, secret_key, env_content)
           puts "#{GREEN}Vault configured for service #{service_id}#{RESET}"
         else
           STDERR.puts "#{YELLOW}Warning: Failed to set vault#{RESET}"
@@ -2182,6 +2208,9 @@ def main
     :image_trusted_key => nil,
     :image_transfer => nil,
     :image_to_key => nil,
+    :image_owned => false,
+    :image_shared => false,
+    :image_description => nil,
     # Snapshot options
     :snapshot_info => nil,
     :snapshot_session => nil,
@@ -2206,7 +2235,7 @@ def main
   } of Symbol => (String | Array(String) | Bool | Int32 | Nil)
 
   parser = OptionParser.new do |opts|
-    opts.banner = "Usage: un.cr [options] <source_file>\n       un.cr languages [--json]\n       un.cr session [options]\n       un.cr service [options]\n       un.cr service env <action> <service_id> [options]\n       un.cr snapshot [options]\n       un.cr image [options]\n       un.cr paas logs [options]\n       un.cr key [options]\n       un.cr health\n       un.cr version\n\nService env commands:\n  env status <id>     Show vault status\n  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n  env export <id>     Export vault contents\n  env delete <id>     Delete vault"
+    opts.banner = "Usage: un.cr [options] <source_file>\n       un.cr languages [--json]\n       un.cr session [options]\n       un.cr service [options]\n       un.cr service env <action> <service_id> [options]\n       un.cr snapshot [options]\n       un.cr image [options]\n       un.cr paas logs [options]\n       un.cr key [options]\n       un.cr health\n       un.cr version\n\nService env commands:\n  env status <id>     Show vault status\n  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n  env export <id>     Export vault contents\n  env delete <id>     Delete vault\n\nImage commands:\n  image --list                List all accessible images\n  image --owned               List only images you own\n  image --shared              List images shared with you\n  image --publish ID --source-type TYPE [--name NAME] [--description TEXT]\n                              Publish image (description optional)"
 
     opts.on("-k API_KEY", "--api-key=API_KEY", "Secret/API key") { |k| args[:api_key] = k }
     opts.on("-p PUBLIC_KEY", "--public-key=PUBLIC_KEY", "Public key (use with -k for secret key)") { |k| args[:public_key] = k }
@@ -2275,6 +2304,9 @@ def main
     opts.on("--trusted-key=KEY", "API key to grant/revoke access") { |k| args[:image_trusted_key] = k }
     opts.on("--transfer=ID", "Transfer image ownership") { |id| args[:image_transfer] = id }
     opts.on("--to-key=KEY", "Target API key for transfer") { |k| args[:image_to_key] = k }
+    opts.on("--owned", "image: list only images you own") { args[:image_owned] = true }
+    opts.on("--shared", "image: list images shared with you") { args[:image_shared] = true }
+    opts.on("--description=TEXT", "image --publish: image description") { |d| args[:image_description] = d }
 
     opts.unknown_args do |before, after|
       if before.size > 0
@@ -2669,6 +2701,19 @@ def main
             when "--to-key"
               if i + 1 < before.size
                 args[:image_to_key] = before[i + 1]
+                i += 2
+              else
+                i += 1
+              end
+            when "--owned"
+              args[:image_owned] = true
+              i += 1
+            when "--shared"
+              args[:image_shared] = true
+              i += 1
+            when "--description"
+              if i + 1 < before.size
+                args[:image_description] = before[i + 1]
                 i += 2
               else
                 i += 1

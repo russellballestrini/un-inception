@@ -117,6 +117,19 @@ namespace eval Un {
         set LAST_ERROR $msg
     }
 
+    # Validate a resource ID before substituting it into a URL path segment.
+    # Rejects empty, >256 chars, "..", or any char outside [A-Za-z0-9._-]
+    # (so /, \, ?, #, %, whitespace and control chars all fail).
+    proc path_id {id {label "resource ID"}} {
+        if {$id eq "" || [string length $id] > 256 \
+                || [string first ".." $id] >= 0 \
+                || ![regexp {^[A-Za-z0-9._-]+$} $id]} {
+            set_error "invalid $label: must be 1-256 chars of \[A-Za-z0-9._-\] without '..'"
+            error "invalid $label: must be 1-256 chars of \[A-Za-z0-9._-\] without '..'"
+        }
+        return $id
+    }
+
     proc detect_language {filename} {
         variable EXT_MAP
         if {$filename eq ""} { return "" }
@@ -767,11 +780,11 @@ namespace eval Un {
     }
 
     proc get_job {job_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/jobs/$job_id" "GET" "" $public_key $secret_key]
+        return [api_request_json "/jobs/[path_id $job_id]" "GET" "" $public_key $secret_key]
     }
 
     proc cancel_job {job_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/jobs/$job_id" "DELETE" "" $public_key $secret_key]
+        return [api_request_json "/jobs/[path_id $job_id]" "DELETE" "" $public_key $secret_key]
     }
 
     proc list_jobs {{public_key ""} {secret_key ""}} {
@@ -825,7 +838,7 @@ namespace eval Un {
     }
 
     proc session_get {session_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/sessions/$session_id" "GET" "" $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]" "GET" "" $public_key $secret_key]
     }
 
     proc session_create {{shell "bash"} {network ""} {vcpu ""} {public_key ""} {secret_key ""} {target_os ""}} {
@@ -846,15 +859,15 @@ namespace eval Un {
     }
 
     proc session_destroy {session_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/sessions/$session_id" "DELETE" "" $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]" "DELETE" "" $public_key $secret_key]
     }
 
     proc session_freeze {session_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/sessions/$session_id/freeze" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/freeze" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc session_unfreeze {session_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/sessions/$session_id/unfreeze" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/unfreeze" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc session_boost {session_id {vcpu 2} {public_key ""} {secret_key ""}} {
@@ -862,16 +875,16 @@ namespace eval Un {
             error "Invalid vcpu: must be a positive integer"
         }
         set body "\{\"vcpu\":$vcpu\}"
-        return [api_request_json "/sessions/$session_id/boost" "POST" $body $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/boost" "POST" $body $public_key $secret_key]
     }
 
     proc session_unboost {session_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/sessions/$session_id/unboost" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/unboost" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc session_execute {session_id command {public_key ""} {secret_key ""}} {
         set body [::json::write object language [::json::write string bash] code [::json::write string $command]]
-        return [api_request_json "/sessions/$session_id/execute" "POST" $body $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/execute" "POST" $body $public_key $secret_key]
     }
 
     # ============================================================================
@@ -883,7 +896,7 @@ namespace eval Un {
     }
 
     proc service_get {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id" "GET" "" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]" "GET" "" $public_key $secret_key]
     }
 
     proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""}} {
@@ -901,28 +914,28 @@ namespace eval Un {
     }
 
     proc service_destroy {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/services/$service_id" "DELETE" "" $public_key $secret_key]
+        return [api_request_with_sudo "/services/[path_id $service_id]" "DELETE" "" $public_key $secret_key]
     }
 
     proc service_freeze {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/freeze" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/freeze" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc service_unfreeze {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/unfreeze" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/unfreeze" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc service_lock {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/lock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/lock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc service_unlock {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/services/$service_id/unlock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_with_sudo "/services/[path_id $service_id]/unlock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc service_set_unfreeze_on_demand {service_id enabled {public_key ""} {secret_key ""}} {
         set body "\{\"unfreeze_on_demand\":$enabled\}"
-        return [api_request_json "/services/$service_id" "PATCH" $body $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
 
     proc service_redeploy {service_id {bootstrap ""} {public_key ""} {secret_key ""}} {
@@ -930,11 +943,11 @@ namespace eval Un {
         if {$bootstrap ne ""} {
             set body [::json::write object bootstrap [::json::write string $bootstrap]]
         }
-        return [api_request_json "/services/$service_id/redeploy" "POST" $body $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/redeploy" "POST" $body $public_key $secret_key]
     }
 
     proc service_logs {service_id {lines ""} {public_key ""} {secret_key ""}} {
-        set endpoint "/services/$service_id/logs"
+        set endpoint "/services/[path_id $service_id]/logs"
         if {$lines ne ""} {
             append endpoint "?lines=$lines"
         }
@@ -943,24 +956,24 @@ namespace eval Un {
 
     proc service_execute {service_id command {public_key ""} {secret_key ""}} {
         set body [::json::write object command [::json::write string $command]]
-        return [api_request_json "/services/$service_id/execute" "POST" $body $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/execute" "POST" $body $public_key $secret_key]
     }
 
     proc service_env_get {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/env" "GET" "" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/env" "GET" "" $public_key $secret_key]
     }
 
     proc service_env_set {service_id env_content {public_key ""} {secret_key ""}} {
-        lassign [api_request "/services/$service_id/env" "PUT" $env_content $public_key $secret_key {} "text/plain"] ncode response
+        lassign [api_request "/services/[path_id $service_id]/env" "PUT" $env_content $public_key $secret_key {} "text/plain"] ncode response
         return [expr {$ncode >= 200 && $ncode < 300}]
     }
 
     proc service_env_delete {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/env" "DELETE" "" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/env" "DELETE" "" $public_key $secret_key]
     }
 
     proc service_env_export {service_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/services/$service_id/env/export" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/env/export" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc service_resize {service_id vcpu {public_key ""} {secret_key ""}} {
@@ -968,7 +981,7 @@ namespace eval Un {
             error "Invalid vcpu: must be a positive integer"
         }
         set body "\{\"vcpu\":$vcpu\}"
-        return [api_request_json "/services/$service_id" "PATCH" $body $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
 
     # ============================================================================
@@ -980,7 +993,7 @@ namespace eval Un {
     }
 
     proc snapshot_get {snapshot_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/snapshots/$snapshot_id" "GET" "" $public_key $secret_key]
+        return [api_request_json "/snapshots/[path_id $snapshot_id]" "GET" "" $public_key $secret_key]
     }
 
     proc snapshot_session {session_id {name ""} {hot false} {public_key ""} {secret_key ""}} {
@@ -991,7 +1004,7 @@ namespace eval Un {
             if {$hot} { lappend parts "\"hot\":true" }
             set body "\{[join $parts ","]\}"
         }
-        return [api_request_json "/sessions/$session_id/snapshot" "POST" $body $public_key $secret_key]
+        return [api_request_json "/sessions/[path_id $session_id]/snapshot" "POST" $body $public_key $secret_key]
     }
 
     proc snapshot_service {service_id {name ""} {hot false} {public_key ""} {secret_key ""}} {
@@ -1002,30 +1015,30 @@ namespace eval Un {
             if {$hot} { lappend parts "\"hot\":true" }
             set body "\{[join $parts ","]\}"
         }
-        return [api_request_json "/services/$service_id/snapshot" "POST" $body $public_key $secret_key]
+        return [api_request_json "/services/[path_id $service_id]/snapshot" "POST" $body $public_key $secret_key]
     }
 
     proc snapshot_restore {snapshot_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/snapshots/$snapshot_id/restore" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/snapshots/[path_id $snapshot_id]/restore" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc snapshot_delete {snapshot_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/snapshots/$snapshot_id" "DELETE" "" $public_key $secret_key]
+        return [api_request_with_sudo "/snapshots/[path_id $snapshot_id]" "DELETE" "" $public_key $secret_key]
     }
 
     proc snapshot_lock {snapshot_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/snapshots/$snapshot_id/lock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/snapshots/[path_id $snapshot_id]/lock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc snapshot_unlock {snapshot_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/snapshots/$snapshot_id/unlock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_with_sudo "/snapshots/[path_id $snapshot_id]/unlock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc snapshot_clone {snapshot_id {clone_type "session"} {name ""} {public_key ""} {secret_key ""}} {
         set parts [list "\"type\":[::json::write string $clone_type]"]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         set body "\{[join $parts ","]\}"
-        return [api_request_json "/snapshots/$snapshot_id/clone" "POST" $body $public_key $secret_key]
+        return [api_request_json "/snapshots/[path_id $snapshot_id]/clone" "POST" $body $public_key $secret_key]
     }
 
     # ============================================================================
@@ -1041,7 +1054,7 @@ namespace eval Un {
     }
 
     proc image_get {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/images/$image_id" "GET" "" $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]" "GET" "" $public_key $secret_key]
     }
 
     proc image_publish {source_type source_id {name ""} {public_key ""} {secret_key ""}} {
@@ -1052,39 +1065,39 @@ namespace eval Un {
     }
 
     proc image_delete {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/images/$image_id" "DELETE" "" $public_key $secret_key]
+        return [api_request_with_sudo "/images/[path_id $image_id]" "DELETE" "" $public_key $secret_key]
     }
 
     proc image_lock {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/images/$image_id/lock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/lock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc image_unlock {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_with_sudo "/images/$image_id/unlock" "POST" "\{\}" $public_key $secret_key]
+        return [api_request_with_sudo "/images/[path_id $image_id]/unlock" "POST" "\{\}" $public_key $secret_key]
     }
 
     proc image_set_visibility {image_id visibility {public_key ""} {secret_key ""}} {
         set body "\{\"visibility\":[::json::write string $visibility]\}"
-        return [api_request_json "/images/$image_id/visibility" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/visibility" "POST" $body $public_key $secret_key]
     }
 
     proc image_grant_access {image_id trusted_key {public_key ""} {secret_key ""}} {
         set body [::json::write object api_key [::json::write string $trusted_key]]
-        return [api_request_json "/images/$image_id/grant" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/grant" "POST" $body $public_key $secret_key]
     }
 
     proc image_revoke_access {image_id trusted_key {public_key ""} {secret_key ""}} {
         set body [::json::write object api_key [::json::write string $trusted_key]]
-        return [api_request_json "/images/$image_id/revoke" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/revoke" "POST" $body $public_key $secret_key]
     }
 
     proc image_list_trusted {image_id {public_key ""} {secret_key ""}} {
-        return [api_request_json "/images/$image_id/trusted" "GET" "" $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/trusted" "GET" "" $public_key $secret_key]
     }
 
     proc image_transfer {image_id to_key {public_key ""} {secret_key ""}} {
         set body "\{\"to_api_key\":[::json::write string $to_key]\}"
-        return [api_request_json "/images/$image_id/transfer" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/transfer" "POST" $body $public_key $secret_key]
     }
 
     proc image_spawn {image_id {name ""} {ports ""} {public_key ""} {secret_key ""}} {
@@ -1092,7 +1105,7 @@ namespace eval Un {
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         if {$ports ne ""} { lappend parts "\"ports\":\[$ports\]" }
         set body "\{[join $parts ","]\}"
-        return [api_request_json "/images/$image_id/spawn" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/spawn" "POST" $body $public_key $secret_key]
     }
 
     proc image_clone {image_id {name ""} {public_key ""} {secret_key ""}} {
@@ -1100,7 +1113,7 @@ namespace eval Un {
         if {$name ne ""} {
             set body "\{\"name\":[::json::write string $name]\}"
         }
-        return [api_request_json "/images/$image_id/clone" "POST" $body $public_key $secret_key]
+        return [api_request_json "/images/[path_id $image_id]/clone" "POST" $body $public_key $secret_key]
     }
 
     # ============================================================================

@@ -127,6 +127,16 @@ proc portsCsv(ports: string): string =
     quit(1)
   result = nums.join(",")
 
+proc pathId(id: string, label = "resource ID"): string =
+  ## Validate a resource ID before it becomes a URL path segment: 1..256
+  ## chars of [A-Za-z0-9._-] and no "..", so "/", "\", "?", "#", "%",
+  ## whitespace and control chars can never reshape our request path.
+  if id.len == 0 or id.len > 256 or id.contains("..") or
+      not id.allCharsInSet({'A'..'Z', 'a'..'z', '0'..'9', '.', '_', '-'}):
+    stderr.writeLine(RED & "Error: invalid " & label & " (expected 1-256 chars of A-Z a-z 0-9 . _ -, no '..')" & RESET)
+    quit(1)
+  result = id
+
 proc base64EncodeFile(filename: string): string =
   ## Base64-encode a file in-process (no shell, no base64 subprocess).
   try:
@@ -587,27 +597,27 @@ proc buildEnvContent(envs: seq[string], envFile: string): string =
   return lines.join("\n")
 
 proc serviceEnvStatus(serviceId, publicKey, secretKey: string): string =
-  let path = fmt"/services/{serviceId}/env"
+  let path = fmt"/services/{pathId(serviceId)}/env"
   let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-  let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & serviceId & "/env")} {authHeaders}"""
+  let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(serviceId) & "/env")} {authHeaders}"""
   return execCurl(cmd)
 
 proc serviceEnvSet(serviceId, envContent, publicKey, secretKey: string): bool =
   if envContent.len > MAX_ENV_CONTENT_SIZE:
     stderr.writeLine(RED & "Error: Env content exceeds maximum size of 64KB" & RESET)
     return false
-  return execCurlPut(fmt"/services/{serviceId}/env", envContent, publicKey, secretKey)
+  return execCurlPut(fmt"/services/{pathId(serviceId)}/env", envContent, publicKey, secretKey)
 
 proc serviceEnvExport(serviceId, publicKey, secretKey: string): string =
-  let path = fmt"/services/{serviceId}/env/export"
+  let path = fmt"/services/{pathId(serviceId)}/env/export"
   let authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey)
-  let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & serviceId & "/env/export")} -H 'Content-Type: application/json' {authHeaders} -d '{{}}'"""
+  let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(serviceId) & "/env/export")} -H 'Content-Type: application/json' {authHeaders} -d '{{}}'"""
   return execCurl(cmd)
 
 proc serviceEnvDelete(serviceId, publicKey, secretKey: string): bool =
-  let path = fmt"/services/{serviceId}/env"
+  let path = fmt"/services/{pathId(serviceId)}/env"
   let authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey)
-  let cmd = fmt"""curl -s -X DELETE {apiUrl("/services/" & serviceId & "/env")} {authHeaders}"""
+  let cmd = fmt"""curl -s -X DELETE {apiUrl("/services/" & pathId(serviceId) & "/env")} {authHeaders}"""
   let r = curlCapture(cmd)
   quitOnPaymentRate(r)
   if not r.isOk:
@@ -795,32 +805,32 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
     return
 
   if info != "":
-    let path = fmt"/sessions/{info}"
+    let path = fmt"/sessions/{pathId(info)}"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/sessions/" & info)} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/sessions/" & pathId(info))} {authHeaders}"""
     echo execCurl(cmd)
     return
 
   if kill != "":
-    let path = fmt"/sessions/{kill}"
+    let path = fmt"/sessions/{pathId(kill)}"
     let authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X DELETE {apiUrl("/sessions/" & kill)} {authHeaders}"""
+    let cmd = fmt"""curl -s -X DELETE {apiUrl("/sessions/" & pathId(kill))} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Session terminated: " & kill & RESET
     return
 
   if freeze != "":
-    let path = fmt"/sessions/{freeze}/freeze"
+    let path = fmt"/sessions/{pathId(freeze)}/freeze"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & freeze & "/freeze")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(freeze) & "/freeze")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Session frozen: " & freeze & RESET
     return
 
   if unfreeze != "":
-    let path = fmt"/sessions/{unfreeze}/unfreeze"
+    let path = fmt"/sessions/{pathId(unfreeze)}/unfreeze"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & unfreeze & "/unfreeze")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(unfreeze) & "/unfreeze")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Session unfreezing: " & unfreeze & RESET
     return
@@ -828,26 +838,26 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
   if boost != "":
     let boostVcpu = if vcpu > 0: vcpu else: 2
     let json = fmt"""{{"vcpu":{boostVcpu}}}"""
-    let path = fmt"/sessions/{boost}/boost"
+    let path = fmt"/sessions/{pathId(boost)}/boost"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & boost & "/boost")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(boost) & "/boost")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     discard execCurlBody(cmd, json)
     echo GREEN & "Session boosted to " & $boostVcpu & " vCPU: " & boost & RESET
     return
 
   if unboost != "":
-    let path = fmt"/sessions/{unboost}/unboost"
+    let path = fmt"/sessions/{pathId(unboost)}/unboost"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & unboost & "/unboost")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(unboost) & "/unboost")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Session unboosted: " & unboost & RESET
     return
 
   if execute != "":
     let json = fmt"""{{"language":"bash","code":"{escapeJson(command)}"}}"""
-    let path = fmt"/sessions/{execute}/execute"
+    let path = fmt"/sessions/{pathId(execute)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & execute & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(execute) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let result = execCurlBody(cmd, json)
 
     let stdoutStart = result.find("\"stdout\":\"")
@@ -895,9 +905,9 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
 proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: string, secretKey: string): bool =
   let enabledStr = if enabled: "true" else: "false"
   let json = fmt"""{{"unfreeze_on_demand":{enabledStr}}}"""
-  let path = fmt"/services/{serviceId}"
+  let path = fmt"/services/{pathId(serviceId)}"
   let authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey)
-  let cmd = fmt"""curl -s -X PATCH {apiUrl("/services/" & serviceId)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  let cmd = fmt"""curl -s -X PATCH {apiUrl("/services/" & pathId(serviceId))} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
   let r = curlCapture(cmd, json, bodyFile = true)
   quitOnPaymentRate(r)
   if not r.isOk:
@@ -918,44 +928,44 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     return
 
   if info != "":
-    let path = fmt"/services/{info}"
+    let path = fmt"/services/{pathId(info)}"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & info)} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(info))} {authHeaders}"""
     echo execCurl(cmd)
     return
 
   if logs != "":
-    let path = fmt"/services/{logs}/logs"
+    let path = fmt"/services/{pathId(logs)}/logs"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & logs & "/logs")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(logs) & "/logs")} {authHeaders}"""
     stdout.write(execCurl(cmd))
     return
 
   if tail != "":
-    let path = fmt"/services/{tail}/logs"
+    let path = fmt"/services/{pathId(tail)}/logs"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & tail & "/logs?lines=9000")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/services/" & pathId(tail) & "/logs?lines=9000")} {authHeaders}"""
     stdout.write(execCurl(cmd))
     return
 
   if sleep != "":
-    let path = fmt"/services/{sleep}/freeze"
+    let path = fmt"/services/{pathId(sleep)}/freeze"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & sleep & "/freeze")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(sleep) & "/freeze")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Service frozen: " & sleep & RESET
     return
 
   if wake != "":
-    let path = fmt"/services/{wake}/unfreeze"
+    let path = fmt"/services/{pathId(wake)}/unfreeze"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & wake & "/unfreeze")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(wake) & "/unfreeze")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Service unfreezing: " & wake & RESET
     return
 
   if destroy != "":
-    let path = fmt"/services/{destroy}"
+    let path = fmt"/services/{pathId(destroy)}"
     let status = execCurlDeleteWithSudo(path, publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Service destroyed: " & destroy & RESET
@@ -972,9 +982,9 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
       stderr.writeLine(RED & "Error: vCPU must be between 1 and 8" & RESET)
       quit(1)
     let json = fmt"""{{"vcpu":{resizeVcpu}}}"""
-    let path = fmt"/services/{resize}"
+    let path = fmt"/services/{pathId(resize)}"
     let authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X PATCH {apiUrl("/services/" & resize)} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X PATCH {apiUrl("/services/" & pathId(resize))} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     discard execCurlBody(cmd, json)
     let ram = resizeVcpu * 2
     echo GREEN & "Service resized to " & $resizeVcpu & " vCPU, " & $ram & " GB RAM" & RESET
@@ -991,15 +1001,15 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     return
 
   if lock != "":
-    let path = fmt"/services/{lock}/lock"
+    let path = fmt"/services/{pathId(lock)}/lock"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & lock & "/lock")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(lock) & "/lock")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Service locked: " & lock & RESET
     return
 
   if unlock != "":
-    let path = fmt"/services/{unlock}/unlock"
+    let path = fmt"/services/{pathId(unlock)}/unlock"
     let status = execCurlPostWithSudo(path, "{}", publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Service unlocked: " & unlock & RESET
@@ -1023,9 +1033,9 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
         stderr.writeLine(RED & "Error: Bootstrap file not found: " & bootstrapFile & RESET)
         quit(1)
     json.add("}")
-    let path = fmt"/services/{redeploy}/redeploy"
+    let path = fmt"/services/{pathId(redeploy)}/redeploy"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & redeploy & "/redeploy")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(redeploy) & "/redeploy")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Service redeployed: " & redeploy & RESET
     echo response
@@ -1033,9 +1043,9 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
 
   if execute != "":
     let json = fmt"""{{"command":"{escapeJson(command)}"}}"""
-    let path = fmt"/services/{execute}/execute"
+    let path = fmt"/services/{pathId(execute)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & execute & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(execute) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let result = execCurlBody(cmd, json)
 
     # Simple parsing for stdout/stderr
@@ -1069,9 +1079,9 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
   if dumpBootstrap != "":
     stderr.writeLine("Fetching bootstrap script from " & dumpBootstrap & "...")
     let json = """{"command":"cat /tmp/bootstrap.sh"}"""
-    let path = fmt"/services/{dumpBootstrap}/execute"
+    let path = fmt"/services/{pathId(dumpBootstrap)}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & dumpBootstrap & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(dumpBootstrap) & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let result = execCurlBody(cmd, json)
 
     let stdoutStart = result.find("\"stdout\":\"")
@@ -1322,9 +1332,9 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     return
 
   if infoId != "":
-    let path = fmt"/snapshots/{infoId}"
+    let path = fmt"/snapshots/{pathId(infoId)}"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/snapshots/" & infoId)} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/snapshots/" & pathId(infoId))} {authHeaders}"""
     echo execCurl(cmd)
     return
 
@@ -1338,9 +1348,9 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
       if hasContent: json.add(",")
       json.add(""""hot":true""")
     json.add("}")
-    let path = fmt"/sessions/{sessionId}/snapshot"
+    let path = fmt"/sessions/{pathId(sessionId)}/snapshot"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & sessionId & "/snapshot")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & pathId(sessionId) & "/snapshot")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Snapshot created" & RESET
     echo response
@@ -1356,25 +1366,25 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
       if hasContent: json.add(",")
       json.add(""""hot":true""")
     json.add("}")
-    let path = fmt"/services/{serviceId}/snapshot"
+    let path = fmt"/services/{pathId(serviceId)}/snapshot"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & serviceId & "/snapshot")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/services/" & pathId(serviceId) & "/snapshot")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Snapshot created" & RESET
     echo response
     return
 
   if restoreId != "":
-    let path = fmt"/snapshots/{restoreId}/restore"
+    let path = fmt"/snapshots/{pathId(restoreId)}/restore"
     let authHeaders = buildAuthHeaders("POST", path, "{}", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & restoreId & "/restore")} -H 'Content-Type: application/json' {authHeaders} -d '{{}}'"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & pathId(restoreId) & "/restore")} -H 'Content-Type: application/json' {authHeaders} -d '{{}}'"""
     let response = execCurl(cmd)
     echo GREEN & "Snapshot restored" & RESET
     echo response
     return
 
   if deleteId != "":
-    let path = fmt"/snapshots/{deleteId}"
+    let path = fmt"/snapshots/{pathId(deleteId)}"
     let status = execCurlDeleteWithSudo(path, publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Snapshot deleted: " & deleteId & RESET
@@ -1384,15 +1394,15 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     return
 
   if lockId != "":
-    let path = fmt"/snapshots/{lockId}/lock"
+    let path = fmt"/snapshots/{pathId(lockId)}/lock"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & lockId & "/lock")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & pathId(lockId) & "/lock")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Snapshot locked: " & lockId & RESET
     return
 
   if unlockId != "":
-    let path = fmt"/snapshots/{unlockId}/unlock"
+    let path = fmt"/snapshots/{pathId(unlockId)}/unlock"
     let status = execCurlPostWithSudo(path, "{}", publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Snapshot unlocked: " & unlockId & RESET
@@ -1407,9 +1417,9 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
     if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
     if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
     json.add("}")
-    let path = fmt"/snapshots/{cloneId}/clone"
+    let path = fmt"/snapshots/{pathId(cloneId)}/clone"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & cloneId & "/clone")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/snapshots/" & pathId(cloneId) & "/clone")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Snapshot cloned" & RESET
     echo response
@@ -1708,7 +1718,14 @@ proc cmdVersion() =
   echo "API: " & API_BASE
   echo "Portal: " & PORTAL_BASE
 
-proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, publicKey, secretKey: string) =
+proc cmdImage(list: bool, listFilter: string, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, description, publicKey, secretKey: string) =
+  if listFilter != "":
+    let path = "/images/" & pathId(listFilter)
+    let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
+    let cmd = fmt"""curl -s -X GET {apiUrl(path)} {authHeaders}"""
+    echo execCurl(cmd)
+    return
+
   if list:
     let authHeaders = buildAuthHeaders("GET", "/images", "", publicKey, secretKey)
     let cmd = fmt"""curl -s -X GET {apiUrl("/images")} {authHeaders}"""
@@ -1716,14 +1733,14 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     return
 
   if infoId != "":
-    let path = fmt"/images/{infoId}"
+    let path = fmt"/images/{pathId(infoId)}"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/images/" & infoId)} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/images/" & pathId(infoId))} {authHeaders}"""
     echo execCurl(cmd)
     return
 
   if deleteId != "":
-    let path = fmt"/images/{deleteId}"
+    let path = fmt"/images/{pathId(deleteId)}"
     let status = execCurlDeleteWithSudo(path, publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Image deleted: " & deleteId & RESET
@@ -1733,15 +1750,15 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     return
 
   if lockId != "":
-    let path = fmt"/images/{lockId}/lock"
+    let path = fmt"/images/{pathId(lockId)}/lock"
     let authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & lockId & "/lock")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(lockId) & "/lock")} {authHeaders}"""
     discard execCurl(cmd)
     echo GREEN & "Image locked: " & lockId & RESET
     return
 
   if unlockId != "":
-    let path = fmt"/images/{unlockId}/unlock"
+    let path = fmt"/images/{pathId(unlockId)}/unlock"
     let status = execCurlPostWithSudo(path, "{}", publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Image unlocked: " & unlockId & RESET
@@ -1754,9 +1771,10 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     if sourceType == "":
       stderr.writeLine(RED & "Error: --publish requires --source-type (service or snapshot)" & RESET)
       quit(1)
-    var json = fmt"""{{"source_type":"{escapeJson(sourceType)}","source_id":"{escapeJson(publishId)}"""""
-    if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
-    json.add("}")
+    let body = %*{"source_type": sourceType, "source_id": publishId}
+    if name != "": body["name"] = %name
+    if description != "": body["description"] = %description
+    let json = $body
     let authHeaders = buildAuthHeaders("POST", "/images", json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/images")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
@@ -1766,9 +1784,9 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
 
   if visibilityId != "" and visibilityMode != "":
     let json = fmt"""{{"visibility":"{escapeJson(visibilityMode)}"}}"""
-    let path = fmt"/images/{visibilityId}/visibility"
+    let path = fmt"/images/{pathId(visibilityId)}/visibility"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & visibilityId & "/visibility")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(visibilityId) & "/visibility")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     discard execCurlBody(cmd, json)
     echo GREEN & "Image visibility set to " & visibilityMode & ": " & visibilityId & RESET
     return
@@ -1783,9 +1801,9 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
       if hasContent: json.add(",")
       json.add(fmt""""ports":[{portsCsv(ports)}]""")
     json.add("}")
-    let path = fmt"/images/{spawnId}/spawn"
+    let path = fmt"/images/{pathId(spawnId)}/spawn"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & spawnId & "/spawn")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(spawnId) & "/spawn")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Service spawned from image" & RESET
     echo response
@@ -1796,9 +1814,9 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
     if name != "":
       json.add(fmt""""name":"{escapeJson(name)}"""")
     json.add("}")
-    let path = fmt"/images/{cloneId}/clone"
+    let path = fmt"/images/{pathId(cloneId)}/clone"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & cloneId & "/clone")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(cloneId) & "/clone")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     let response = execCurlBody(cmd, json)
     echo GREEN & "Image cloned" & RESET
     echo response
@@ -1809,9 +1827,9 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
       stderr.writeLine(RED & "Error: --grant requires --trusted-key" & RESET)
       quit(1)
     let json = $(%*{"api_key": trustedKey})
-    let path = fmt"/images/{grantId}/grant"
+    let path = fmt"/images/{pathId(grantId)}/grant"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & grantId & "/grant")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(grantId) & "/grant")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     discard execCurlBody(cmd, json)
     echo GREEN & "Access granted to " & trustedKey & RESET
     return
@@ -1821,17 +1839,17 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
       stderr.writeLine(RED & "Error: --revoke requires --trusted-key" & RESET)
       quit(1)
     let json = $(%*{"api_key": trustedKey})
-    let path = fmt"/images/{revokeId}/revoke"
+    let path = fmt"/images/{pathId(revokeId)}/revoke"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
-    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & revokeId & "/revoke")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+    let cmd = fmt"""curl -s -X POST {apiUrl("/images/" & pathId(revokeId) & "/revoke")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
     discard execCurlBody(cmd, json)
     echo GREEN & "Access revoked from " & trustedKey & RESET
     return
 
   if trustedId != "":
-    let path = fmt"/images/{trustedId}/trusted"
+    let path = fmt"/images/{pathId(trustedId)}/trusted"
     let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
-    let cmd = fmt"""curl -s -X GET {apiUrl("/images/" & trustedId & "/trusted")} {authHeaders}"""
+    let cmd = fmt"""curl -s -X GET {apiUrl("/images/" & pathId(trustedId) & "/trusted")} {authHeaders}"""
     echo execCurl(cmd)
     return
 
@@ -1840,7 +1858,7 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
       stderr.writeLine(RED & "Error: --transfer requires --to-key" & RESET)
       quit(1)
     let json = fmt"""{{"to_api_key":"{escapeJson(toKey)}"}}"""
-    let path = fmt"/images/{transferId}/transfer"
+    let path = fmt"/images/{pathId(transferId)}/transfer"
     let status = execCurlPostWithSudo(path, json, publicKey, secretKey)
     if status >= 200 and status < 300:
       echo GREEN & "Image transferred to " & toKey & RESET
@@ -1849,7 +1867,7 @@ proc cmdImage(list: bool, infoId, deleteId, lockId, unlockId, publishId, sourceT
       quit(1)
     return
 
-  stderr.writeLine(RED & "Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer" & RESET)
+  stderr.writeLine(RED & "Error: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer" & RESET)
   quit(1)
 
 proc loadCredentialsFromCsv(csvPath: string, accountIndex: int): tuple[pk: string, sk: string] =
@@ -2161,12 +2179,16 @@ proc main() =
     stderr.writeLine("")
     stderr.writeLine("Image options:")
     stderr.writeLine("  --list, -l          List all images")
+    stderr.writeLine("  --owned             List images we own")
+    stderr.writeLine("  --shared            List images shared with us")
+    stderr.writeLine("  --public            List public images")
     stderr.writeLine("  --info ID           Get image details")
     stderr.writeLine("  --delete ID         Delete an image")
     stderr.writeLine("  --lock ID           Lock image to prevent deletion")
     stderr.writeLine("  --unlock ID         Unlock image")
     stderr.writeLine("  --publish ID        Publish image from service/snapshot")
     stderr.writeLine("  --source-type TYPE  Source type: service or snapshot")
+    stderr.writeLine("  --description TEXT  Description for published image (with --publish)")
     stderr.writeLine("  --visibility ID MODE  Set visibility: private, unlisted, or public")
     stderr.writeLine("  --spawn ID          Spawn new service from image")
     stderr.writeLine("  --clone ID          Clone an image")
@@ -2208,6 +2230,7 @@ proc main() =
 
   if args[0] == "image":
     var list = false
+    var listFilter, description = ""
     var infoId, deleteId, lockId, unlockId, publishId, sourceType = ""
     var visibilityId, visibilityMode, spawnId, cloneId, name, ports = ""
     var grantId, revokeId, trustedId, trustedKey, transferId, toKey = ""
@@ -2215,6 +2238,10 @@ proc main() =
     while i < args.len:
       case args[i]
       of "--list", "-l": list = true
+      of "--owned": listFilter = "owned"
+      of "--shared": listFilter = "shared"
+      of "--public": listFilter = "public"
+      of "--description": description = args[i+1]; inc i
       of "--info": infoId = args[i+1]; inc i
       of "--delete": deleteId = args[i+1]; inc i
       of "--lock": lockId = args[i+1]; inc i
@@ -2238,7 +2265,7 @@ proc main() =
       of "-k": publicKey = args[i+1]; inc i
       else: discard
       inc i
-    cmdImage(list, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, publicKey, secretKey)
+    cmdImage(list, listFilter, infoId, deleteId, lockId, unlockId, publishId, sourceType, visibilityId, visibilityMode, spawnId, cloneId, name, ports, grantId, revokeId, trustedId, trustedKey, transferId, toKey, description, publicKey, secretKey)
     return
 
   if args[0] == "snapshot":

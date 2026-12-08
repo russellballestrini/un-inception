@@ -160,6 +160,48 @@ if [ -n "$net_hits" ]; then
     fail=1
 fi
 
+# Dead session routes (Wave 28 regression gates). Session commands run with
+# POST /sessions/:id/execute, never POST /sessions/:id/shell (that path is only
+# the ws:// / wss:// interactive shell, opened with a GET upgrade). Sessions
+# have no PATCH route at all: boost / unboost are POST /sessions/:id/boost and
+# /unboost. The route and its method often sit on different lines (path built
+# into a variable first), so flag a route line whenever the method appears
+# within a few lines of it. Comment lines and ws:// / wss:// URLs are exempt.
+route_near_method() {
+    local route_re="$1" method_re="$2" window="$3"
+    awk -v R="$route_re" -v M="$method_re" -v W="$window" '
+    function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|#|;|--|\(\*|\*|%|\\|!|\{-|'"'"')/ }
+    function scan(   i, j, s, t) {
+        for (i = 1; i <= n; i++) {
+            s = L[i]
+            if (iscomment(s) || s !~ R || s ~ /wss?:\/\//) continue
+            for (j = i - W; j <= i + W; j++) {
+                if (j < 1 || j > n) continue
+                t = L[j]
+                if (iscomment(t)) continue
+                if (t ~ M) { print fname ":" i ":" s; break }
+            }
+        }
+    }
+    FNR == 1 { if (n) scan(); split("", L); n = 0; fname = FILENAME }
+    { L[FNR] = $0; n = FNR }
+    END { if (n) scan() }' $FILES 2>/dev/null
+}
+
+shell_hits=$(route_near_method '/sessions/.{0,80}/shell' '(^|[^A-Za-z_])POST([^A-Za-z_]|$)|[Pp]ost[(]' 5)
+if [ -n "$shell_hits" ]; then
+    echo "FAIL: POST /sessions/:id/shell is not an API route; run session commands with POST /sessions/:id/execute"
+    echo "$shell_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+spatch_hits=$(route_near_method '/sessions/' '(^|[^A-Za-z_])PATCH([^A-Za-z_]|$)|[Pp]atch[(]' 3)
+if [ -n "$spatch_hits" ]; then
+    echo "FAIL: PATCH /sessions/:id is not an API route; use POST /sessions/:id/boost or /unboost"
+    echo "$spatch_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 # Lisp / Clojure SDKs must not build secret headers as "-H" (format/str ...)
 # argv pairs: auth and sudo headers belong in a dedicated secret header list
 # that only ever reaches curl through a private 0600 -K config.
