@@ -348,7 +348,7 @@ hmac_prelude(Prelude) :-
     '  if ! un_is_limit "$st" "$f"; then cat "$b"; rm -f "$h" "$b"; return $rc; fi;',
     '  un_limit_msg "$st" "$f" "$h"; rm -f "$h" "$b"; kill -USR1 $$; return 22; }',
     'un_exec_resolve() { local r=$1 j st ts sig d=1 n=0',
-    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and (((has("stdout") or ((.result | type) == "object" and (.result | has("stdout")))) | not) or .status == "pending" or .status == "running") then .job_id else empty end\' 2>/dev/null)',
+    '  j=$(printf %s "$r" | jq -r \'if (.job_id | type) == "string" and (((has("stdout") or ((.result | type) == "object" and (.result | has("stdout")))) | not) or .status == "pending" or .status == "running" or .status == "queued") then .job_id else empty end\' 2>/dev/null)',
     '  if [ -z "$j" ]; then printf %s "$r"; return 0; fi',
     '  case $j in *[!A-Za-z0-9_-]*) echo "Error: invalid job_id in execute response" >&2; return 1 ;; esac',
     '  [ ${#j} -le 256 ] || { echo "Error: invalid job_id in execute response" >&2; return 1; }',

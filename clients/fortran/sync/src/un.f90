@@ -1521,6 +1521,7 @@ contains
         write(*, '(A)') '  --redeploy ID   Redeploy service (re-run bootstrap)'
         write(*, '(A)') '  --resize ID     Resize service (with -v N)'
         write(*, '(A)') '  --domains D1,D2 Custom domains (with --name)'
+        write(*, '(A)') '  --bootstrap-file FILE  Upload FILE as bootstrap script (with --name)'
         write(*, '(A)') '  --snapshot ID   Snapshot service (--snapshot-name N, --hot = live)'
         write(*, '(A)') ''
         write(*, '(A)') 'Vault commands:'
@@ -1692,7 +1693,7 @@ contains
             'exit 1; fi; ' // &
             'case "$CODE" in 2??) ;; *) echo "Error: HTTP $CODE" >&2; echo "$RESP" >&2; exit 1;; esac; ' // &
             'JID=$(jq -r ''if (.stdout // .result.stdout) == null or .status == "pending" ' // &
-            'or .status == "running" ' // &
+            'or .status == "running" or .status == "queued" ' // &
             'then .job_id // empty else empty end'' "$BF"); ' // &
             'if [ -n "$JID" ]; then ' // &
             'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ' // &
@@ -1715,6 +1716,9 @@ contains
             'sh -c "$UNSB_SAVEART" _ "$BF" "${UN_OUT_DIR:-.}" || AR=1; fi; ' // &
             'EC=$(jq -r ".exit_code // .result.exit_code // 0" "$BF" 2>/dev/null); ' // &
             'case "$EC" in ''''|*[!0-9-]*) EC=1;; esac; ' // &
+            'ST2=$(jq -r ".status // .result.status // empty" "$BF" 2>/dev/null); ' // &
+            'if [ "$EC" = 0 ]; then case "$ST2" in failed|timeout|cancelled) ' // &
+            'echo "Error: job $ST2" >&2; EC=1;; esac; fi; ' // &
             'if [ "$EC" -ne 0 ] 2>/dev/null; then [ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi; ' // &
             'exit "$AR"'
 
@@ -1861,13 +1865,15 @@ contains
         character(len=1024) :: input_files, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
+        character(len=1024) :: boot_file
         character(len=256) :: snap_name
-        integer :: i, stat, resize_vcpu
+        integer :: i, stat, resize_vcpu, boot_unit
         logical :: list_mode, hot_mode
 
         list_mode = .false.
         hot_mode = .false.
         svc_domains = ''
+        boot_file = ''
         snap_name = ''
         operation = ''
         service_id = ''
@@ -1908,6 +1914,22 @@ contains
                     call get_arg(i+1, svc_domains)
                     i = i + 1
                 end if
+            else if (trim(arg) == '--bootstrap-file') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, boot_file)
+                    i = i + 1
+                end if
+                if (len_trim(boot_file) == 0) then
+                    write(0, '(A)') 'Error: --bootstrap-file requires a file path'
+                    stop 1
+                end if
+                open(newunit=boot_unit, file=trim(boot_file), status='old', &
+                     action='read', access='stream', iostat=stat)
+                if (stat /= 0) then
+                    write(0, '(A,A)') 'Error: cannot read bootstrap file: ', trim(boot_file)
+                    stop 1
+                end if
+                close(boot_unit)
             else if (trim(arg) == '--snapshot') then
                 operation = 'snapshot'
                 if (i+1 <= arg_count()) then
@@ -2001,7 +2023,8 @@ contains
                     i = i + 1
                 end if
             else if (trim(arg) == '--dump-file') then
-                operation = 'dump-file'
+                ! Only records our output path (UN_ARG); --dump-bootstrap
+                ! keeps operation = 'dump-bootstrap' in either flag order
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, service_type)
                     i = i + 1
@@ -2039,6 +2062,7 @@ contains
         call set_env('UN_ARG', trim(service_type))   ! dump file or unfreeze value
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_DOMAINS', trim(svc_domains))
+        call set_env('UN_BOOT_FILE', trim(boot_file))
         call set_env('UN_SNAP_NAME', trim(snap_name))
         if (hot_mode) then
             call set_env('UN_HOT', 'true')
@@ -2272,9 +2296,14 @@ contains
                 'else printf "\033[31m%s\033[0m\n" "Error: Failed to fetch bootstrap" >&2; exit 1; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
+            ! --bootstrap-file contents ride along as bootstrap_content
             write(full_cmd, '(60A)') &
-                'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ''{name: $n} + ', &
+                'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
+                '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
+                'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
+                '--arg bc "$BC" ''{name: $n} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
+                '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
                 '| map(select(. != "")))} else {} end)'') || exit 1; ', &
                 'TS=$(date +%s); ', &
