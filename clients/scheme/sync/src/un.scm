@@ -168,13 +168,20 @@
           (catch #t (lambda () (delete-file tmp)) (lambda args #f))
           (set! tmp #f))))))
 
+(define (strip-header-ctl value)
+  "VALUE (or \"\" when #f) with every control char (code < 32 or = 127) dropped,
+   so a header value can never inject CR/LF into extra headers."
+  (list->string
+   (filter (lambda (c) (let ((n (char->integer c))) (and (>= n 32) (not (= n 127)))))
+           (string->list (or value "")))))
+
 (define (curl-config-quote value)
-  "VALUE as a double-quoted curl config string: CR/LF/NUL dropped, backslash and quote escaped."
+  "VALUE as a double-quoted curl config string: control chars dropped, backslash and quote escaped."
   (string-append
    "\""
    (apply string-append
           (map (lambda (c)
-                 (cond ((memv c (list #\return #\newline (integer->char 0))) "")
+                 (cond ((let ((n (char->integer c))) (or (< n 32) (= n 127))) "")
                        ((memv c (list #\\ #\")) (string #\\ c))
                        (else (string c))))
                (string->list value)))
@@ -433,8 +440,8 @@
       (let* ((auth-headers (build-auth-headers public-key secret-key method endpoint (or body "")))
              ;; auth + sudo headers go through a 0600 curl -K config file, never argv
              (secret-headers (append auth-headers
-                                     (list (format #f "X-Sudo-OTP: ~a" otp)
-                                           (format #f "X-Sudo-Challenge: ~a" (or challenge-id "")))))
+                                     (list (format #f "X-Sudo-OTP: ~a" (strip-header-ctl otp))
+                                           (format #f "X-Sudo-Challenge: ~a" (strip-header-ctl challenge-id)))))
              (method-flag (cond
                            ((equal? method "DELETE") "-X DELETE")
                            ((equal? method "POST") "-X POST")
@@ -738,10 +745,10 @@
       (let* ((timestamp (number->string (quotient (current-time) 1)))
              (signature (make-signature secret-key timestamp method path body)))
         ;; raw "Name: value" lines: callers pass them via a curl -K config file, never argv
-        (list (format #f "Authorization: Bearer ~a" public-key)
+        (list (format #f "Authorization: Bearer ~a" (strip-header-ctl public-key))
               (format #f "X-Timestamp: ~a" timestamp)
               (format #f "X-Signature: ~a" signature)))
-      (list (format #f "Authorization: Bearer ~a" public-key))))
+      (list (format #f "Authorization: Bearer ~a" (strip-header-ctl public-key)))))
 
 (define (json-extract-string json key)
   "Extract string value for key from JSON (simple parser)"
@@ -864,7 +871,7 @@
          (timestamp (number->string (current-time)))
          (hdr-file (make-private-temp-path "key"))
          (headers (string-append
-                   "Authorization: Bearer " public-key "\n"
+                   "Authorization: Bearer " (strip-header-ctl public-key) "\n"
                    "Content-Type: application/json\n"
                    (if secret-key
                        (string-append "X-Timestamp: " timestamp "\n"
@@ -1191,7 +1198,7 @@
 
 (define (snapshot-clone id clone-type name ports shell)
   (let* ((api-key (get-api-key))
-         (type-json (format #f "\"clone_type\":\"~a\"" (escape-json clone-type)))
+         (type-json (format #f "\"type\":\"~a\"" (escape-json clone-type)))
          (name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
          (ports-json (if ports (format #f ",\"ports\":[~a]" (validate-ports ports)) ""))
          (shell-json (if shell (format #f ",\"shell\":\"~a\"" (escape-json shell)) ""))
@@ -1783,13 +1790,13 @@
          (signature (make-signature secret-key timestamp "POST" path body))
          (hdr-file (make-private-temp-path "hdr"))
          (headers (string-append
-                   "Authorization: Bearer " public-key "\n"
+                   "Authorization: Bearer " (strip-header-ctl public-key) "\n"
                    "X-Timestamp: " timestamp "\n"
                    "X-Signature: " signature "\n"
                    "Content-Type: application/json\n"
                    (if otp
-                       (string-append "X-Sudo-OTP: " otp "\n"
-                                      "X-Sudo-Challenge: " (or challenge "") "\n")
+                       (string-append "X-Sudo-OTP: " (strip-header-ctl otp) "\n"
+                                      "X-Sudo-Challenge: " (strip-header-ctl challenge) "\n")
                        ""))))
     (write-private-file hdr-file headers)
     (let* ((resp-hdr-file (make-private-temp-path "hdr"))

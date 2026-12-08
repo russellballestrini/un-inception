@@ -942,7 +942,7 @@ let execute ?public_key ?secret_key ?(opts=default_exec_options) ?os language co
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = Printf.sprintf ",\"network\":\"%s\"" (escape_json opts.network_mode) in
+  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
 
@@ -983,7 +983,7 @@ let execute_async ?public_key ?secret_key ?(opts=default_exec_options) ?os langu
   in
   let input_files_json = build_input_files_json opts.input_files in
   let artifacts_json = if opts.return_artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = Printf.sprintf ",\"network\":\"%s\"" (escape_json opts.network_mode) in
+  let network_json = Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json opts.network_mode) in
   let vcpu_json = Printf.sprintf ",\"vcpu\":%d" opts.vcpu in
   let ttl_json = Printf.sprintf ",\"ttl\":%d" opts.ttl in
 
@@ -1268,7 +1268,7 @@ let session_get ?public_key ?secret_key session_id =
 (** Create a new session *)
 let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os () =
   let os_json = os_json os in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s}" (escape_json shell) network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/sessions" json in
@@ -1350,7 +1350,7 @@ let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu
   let os_json = os_json os in
   let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (validate_ports p) | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s}" (escape_json name) ports_json bootstrap_json network_json vcpu_json os_json in
   let response = api_post ?public_key ?secret_key "/services" json in
@@ -1583,7 +1583,7 @@ let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?networ
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "" in
   let ports_json = match ports with Some p -> Printf.sprintf "%s\"ports\":[%s]" (if name_json <> "" then "," else "") (validate_ports p) | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" image_id) json in
   extract_json_value response "id"
@@ -2030,7 +2030,7 @@ let execute_command file env_vars artifacts out_dir network vcpu =
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
   let artifacts_json = if artifacts then ",\"return_artifacts\":true" else "" in
-  let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
+  let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
   let json = Printf.sprintf "{\"language\":\"%s\",\"code\":\"%s\"%s%s%s%s%s}"
     (escape_json language) (escape_json code) env_json artifacts_json network_json vcpu_json (os_json !cli_os) in
@@ -2053,6 +2053,13 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   in
   exit exit_code
 
+(* Drop CR, LF and every other control byte (< 0x20, 0x7f) so a header value
+   written to a -H @file can never add extra headers. *)
+let clean_header_value v =
+  String.concat "" (List.map (String.make 1)
+    (List.filter (fun c -> Char.code c >= 0x20 && Char.code c <> 0x7f)
+       (List.init (String.length v) (String.get v))))
+
 (** POST /keys/validate, empty body, signed; returns (http_code, body).
     Headers travel in a 0600 temp file. *)
 let key_validate_post public_key secret_key =
@@ -2061,7 +2068,7 @@ let key_validate_post public_key secret_key =
   let signature = make_signature secret_key timestamp "POST" endpoint "" in
   let headers =
     Printf.sprintf "Authorization: Bearer %s\nX-Timestamp: %s\nX-Signature: %s\nContent-Type: application/json\n"
-      public_key timestamp signature in
+      (clean_header_value public_key) timestamp signature in
   let hdr_file = Filename.temp_file "un_ocaml_hdr" ".txt" in
   let oc = open_out_gen [Open_wronly; Open_creat; Open_trunc; Open_binary] 0o600 hdr_file in
   Unix.chmod hdr_file 0o600;
@@ -2236,14 +2243,11 @@ let rotate_post public_key secret_key sudo =
   let signature = make_signature secret_key timestamp "POST" endpoint body in
   let headers =
     Printf.sprintf "Authorization: Bearer %s\nX-Timestamp: %s\nX-Signature: %s\nContent-Type: application/json\n"
-      public_key timestamp signature
+      (clean_header_value public_key) timestamp signature
     ^ (match sudo with
        | Some (otp, challenge) ->
-         (* drop CR, LF and other control bytes so user input cannot add headers *)
-         let clean v = String.concat "" (List.map (String.make 1)
-           (List.filter (fun c -> Char.code c >= 0x20 && Char.code c <> 0x7f)
-              (List.init (String.length v) (String.get v)))) in
-         Printf.sprintf "X-Sudo-OTP: %s\nX-Sudo-Challenge: %s\n" (clean otp) (clean challenge)
+         Printf.sprintf "X-Sudo-OTP: %s\nX-Sudo-Challenge: %s\n"
+           (clean_header_value otp) (clean_header_value challenge)
        | None -> "") in
   let hdr_file = Filename.temp_file "un_ocaml_hdr" ".txt" in
   let body_file = Filename.temp_file "un_ocaml_body" ".json" in
@@ -2380,7 +2384,7 @@ let session_command action shell network vcpu input_files =
        exit 1)
   | "create" ->
     let sh = match shell with Some s -> s | None -> "bash" in
-    let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
+    let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
     let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
     let input_files_json = build_input_files_json input_files in
     let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s}" (escape_json sh) network_json vcpu_json input_files_json (os_json !cli_os) in
@@ -2547,7 +2551,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
          | None -> ""
        in
        let service_type_json = match service_type with Some t -> Printf.sprintf ",\"service_type\":\"%s\"" (escape_json t) | None -> "" in
-       let network_json = match network with Some net -> Printf.sprintf ",\"network\":\"%s\"" (escape_json net) | None -> "" in
+       let network_json = match network with Some net -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json net) | None -> "" in
        let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
        let unfreeze_on_demand_json = if unfreeze_on_demand then ",\"unfreeze_on_demand\":true" else "" in
        let input_files_json = build_input_files_json input_files in

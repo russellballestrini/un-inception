@@ -271,6 +271,15 @@ sub _cli_http_exit {
     exit 1;
 }
 
+# Drop every control char (\x00-\x1f, \x7f) from a header value so a key,
+# OTP or challenge id can never inject CR/LF into extra HTTP headers.
+sub _strip_ctl {
+    my ($v) = @_;
+    $v = '' unless defined $v;
+    $v =~ s/[\x00-\x1f\x7f]//g;
+    return $v;
+}
+
 sub api_request {
     my ($method, $endpoint, $body, %opts) = @_;
     my $extra_headers = delete $opts{extra_headers} || {};
@@ -292,7 +301,7 @@ sub api_request {
     my $url = "$API_BASE$endpoint";
     my $req = HTTP::Request->new($method, $url);
 
-    $req->header('Authorization' => "Bearer $pk");
+    $req->header('Authorization' => 'Bearer ' . _strip_ctl($pk));
     $req->header('Content-Type' => $content_type);
 
     # HMAC signature
@@ -308,7 +317,7 @@ sub api_request {
 
     # Add extra headers
     for my $key (keys %$extra_headers) {
-        $req->header($key => $extra_headers->{$key});
+        $req->header($key => _strip_ctl($extra_headers->{$key}));
     }
 
     $req->content($body_str) if $body_str;
@@ -344,7 +353,7 @@ sub api_request_with_sudo {
     my $url = "$API_BASE$endpoint";
     my $req = HTTP::Request->new($method, $url);
 
-    $req->header('Authorization' => "Bearer $pk");
+    $req->header('Authorization' => 'Bearer ' . _strip_ctl($pk));
     $req->header('Content-Type' => 'application/json');
 
     if ($sk) {
@@ -385,8 +394,8 @@ sub api_request_with_sudo {
             return undef;
         }
 
-        my $extra = { 'X-Sudo-OTP' => $otp };
-        $extra->{'X-Sudo-Challenge'} = $challenge_id if $challenge_id;
+        my $extra = { 'X-Sudo-OTP' => _strip_ctl($otp) };
+        $extra->{'X-Sudo-Challenge'} = _strip_ctl($challenge_id) if $challenge_id;
 
         return api_request($method, $endpoint, $body, %opts, extra_headers => $extra);
     }
@@ -806,7 +815,8 @@ sub snapshot_unlock {
 sub snapshot_clone {
     my ($snapshot_id, %opts) = @_;
     _seg($snapshot_id) or return undef;
-    my $body = { clone_type => $opts{clone_type} || 'session' };
+    # Callers keep passing clone_type => ...; our API field is "type".
+    my $body = { type => $opts{clone_type} || $opts{type} || 'session' };
     $body->{name} = $opts{name} if $opts{name};
     $body->{ports} = $opts{ports} if $opts{ports};
     $body->{shell} = $opts{shell} if $opts{shell};
@@ -941,7 +951,7 @@ sub _portal_request {
     return undef unless $pk;
     my $timestamp = int(time);
     my $req = HTTP::Request->new('GET', "$PORTAL_BASE$path$query");
-    $req->header('Authorization' => "Bearer $pk");
+    $req->header('Authorization' => 'Bearer ' . _strip_ctl($pk));
     if ($sk) {
         $req->header('X-Timestamp' => $timestamp);
         $req->header('X-Signature' => hmac_sign($sk, "$timestamp:GET:$path:"));
@@ -1191,7 +1201,7 @@ sub validate_keys {
     my $url = "$API_BASE/keys/validate";
     my $req = HTTP::Request->new('POST', $url);
 
-    $req->header('Authorization' => "Bearer $pk");
+    $req->header('Authorization' => 'Bearer ' . _strip_ctl($pk));
     $req->header('Content-Type' => 'application/json');
 
     if ($sk) {
@@ -1260,13 +1270,13 @@ sub rotate_secret_request {
     my $timestamp = int(time);
     my $ua = LWP::UserAgent->new(timeout => 120, max_redirect => 0);
     my $req = HTTP::Request->new('POST', "$API_BASE$endpoint");
-    $req->header('Authorization' => "Bearer " . ($pk // ''));
+    $req->header('Authorization' => 'Bearer ' . _strip_ctl($pk));
     $req->header('Content-Type' => 'application/json');
     $req->header('X-Timestamp' => $timestamp);
     $req->header('X-Signature' => hmac_sign($sk // '', "$timestamp:POST:$endpoint:$body"));
     if (defined $otp) {
-        $req->header('X-Sudo-OTP' => $otp);
-        $req->header('X-Sudo-Challenge' => $challenge // '');
+        $req->header('X-Sudo-OTP' => _strip_ctl($otp));
+        $req->header('X-Sudo-Challenge' => _strip_ctl($challenge));
     }
     $req->content($body);
     my $res = $ua->request($req);

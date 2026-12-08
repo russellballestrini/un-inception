@@ -469,10 +469,26 @@ function Un.hmac_sign(secret, message)
     return to_hex(sha256(table.concat(opad) .. sha256(table.concat(ipad) .. message)))
 end
 
+-- Drop every control char (NUL..0x1f, 0x7f) from a header value so a key,
+-- OTP or challenge id can never inject CR/LF into extra HTTP headers.
+local function strip_header_ctl(s)
+    return (tostring(s or ""):gsub("[%z\1-\31\127]", ""))
+end
+Un.strip_header_ctl = strip_header_ctl
+
 -- Plain http:// for a local / staging UNSANDBOX_API_URL, https otherwise.
 -- Redirects are never followed, so signed auth headers cannot leak cross-origin.
+-- Every outgoing header value is stripped of control chars before LuaSocket
+-- writes it to our wire.
 local function transport_request(req)
     req.redirect = false
+    if req.headers then
+        local clean = {}
+        for k, v in pairs(req.headers) do
+            clean[strip_header_ctl(k)] = strip_header_ctl(v)
+        end
+        req.headers = clean
+    end
     if req.url:match("^http://") then
         return http.request(req)
     end
@@ -692,7 +708,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
     end
 
     local headers = {
-        ["Authorization"] = "Bearer " .. pk,
+        ["Authorization"] = "Bearer " .. strip_header_ctl(pk),
         ["Content-Type"] = content_type
     }
     -- Explicit length: without it LuaSocket sends a chunked body
@@ -707,7 +723,7 @@ function Un.api_request(method, endpoint, body, opts, extra_headers)
 
     -- Add extra headers
     for k, v in pairs(extra_headers) do
-        headers[k] = v
+        headers[k] = strip_header_ctl(v)
     end
 
     local resp_body = {}
@@ -751,7 +767,7 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
     end
 
     local headers = {
-        ["Authorization"] = "Bearer " .. pk,
+        ["Authorization"] = "Bearer " .. strip_header_ctl(pk),
         ["Content-Type"] = "application/json"
     }
 
@@ -796,9 +812,9 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
             return nil
         end
 
-        local extra = { ["X-Sudo-OTP"] = otp }
+        local extra = { ["X-Sudo-OTP"] = strip_header_ctl(otp) }
         if challenge_id ~= "" then
-            extra["X-Sudo-Challenge"] = challenge_id
+            extra["X-Sudo-Challenge"] = strip_header_ctl(challenge_id)
         end
 
         return Un.api_request(method, endpoint, body, opts, extra)
@@ -1022,7 +1038,7 @@ end
 function Un.session_create(opts)
     opts = opts or {}
     local body = { shell = opts.shell or "bash" }
-    if opts.network then body.network = opts.network end
+    if opts.network then body.network_mode = opts.network end
     if opts.vcpu then body.vcpu = opts.vcpu end
     if opts.input_files then body.input_files = opts.input_files end
     if opts.persistence then body.persistence = opts.persistence end
@@ -1073,7 +1089,7 @@ function Un.service_create(opts)
     if opts.domains then body.domains = opts.domains end
     if opts.bootstrap then body.bootstrap = opts.bootstrap end
     if opts.bootstrap_content then body.bootstrap_content = opts.bootstrap_content end
-    if opts.network then body.network = opts.network end
+    if opts.network then body.network_mode = opts.network end
     if opts.vcpu then body.vcpu = opts.vcpu end
     if opts.service_type then body.service_type = opts.service_type end
     if opts.input_files then body.input_files = opts.input_files end
@@ -1195,7 +1211,7 @@ end
 
 function Un.snapshot_clone(snapshot_id, opts)
     opts = opts or {}
-    local body = { clone_type = opts.clone_type or "session" }
+    local body = { type = opts.clone_type or "session" }
     if opts.name then body.name = opts.name end
     if opts.ports then body.ports = opts.ports end
     if opts.shell then body.shell = opts.shell end
@@ -1302,7 +1318,7 @@ end
 local function portal_headers(path, opts)
     local pk, sk = Un.get_credentials(opts)
     if not pk then return nil end
-    local h = { ["Authorization"] = "Bearer " .. pk, ["User-Agent"] = "un-cli/2.0" }
+    local h = { ["Authorization"] = "Bearer " .. strip_header_ctl(pk), ["User-Agent"] = "un-cli/2.0" }
     if sk and sk ~= "" then
         local ts = tostring(os.time())
         h["X-Timestamp"] = ts
@@ -1578,7 +1594,7 @@ function Un.validate_keys_raw(opts)
     end
 
     local headers = {
-        ["Authorization"] = "Bearer " .. pk,
+        ["Authorization"] = "Bearer " .. strip_header_ctl(pk),
         ["Content-Type"] = "application/json"
     }
 
@@ -1706,15 +1722,15 @@ local function rotate_post(pk, sk, otp, challenge)
     local body = "{}"
     local timestamp = tostring(os.time())
     local headers = {
-        ["Authorization"] = "Bearer " .. pk,
+        ["Authorization"] = "Bearer " .. strip_header_ctl(pk),
         ["X-Timestamp"] = timestamp,
         ["X-Signature"] = Un.hmac_sign(sk, timestamp .. ":POST:" .. endpoint .. ":" .. body),
         ["Content-Type"] = "application/json",
         ["Content-Length"] = tostring(#body),
     }
     if otp then
-        headers["X-Sudo-OTP"] = otp
-        headers["X-Sudo-Challenge"] = challenge or ""
+        headers["X-Sudo-OTP"] = strip_header_ctl(otp)
+        headers["X-Sudo-Challenge"] = strip_header_ctl(challenge)
     end
     local resp_body = {}
     local _, status, resp_headers = transport_request({

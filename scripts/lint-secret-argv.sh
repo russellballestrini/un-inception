@@ -112,5 +112,29 @@ if [ -n "$tak_hits" ]; then
     fail=1
 fi
 
+# Dead routes: the API has no /services/:id/resize (resize is PATCH
+# /services/:id with {"vcpu": N}) and no /jobs/:id/cancel or /jobs/:id/wait
+# (cancel is DELETE /jobs/:id, wait polls GET /jobs/:id). Calling them only
+# ever returns 404. Comment lines that document the missing route are fine.
+DEAD_ROUTE_PAT="/services/[^\"'[:space:]]*/resize|/jobs/[^\"'[:space:]]*/(cancel|wait)"
+COMMENT_LINE_PAT="^[^:]+:[0-9]+:[[:space:]]*(//|#|;|--|\\(\\*|\\*|%|\\\\|!|\\{-|')"
+dead_hits=$(grep -nHE -- "$DEAD_ROUTE_PAT" $FILES 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT")
+if [ -n "$dead_hits" ]; then
+    echo "FAIL: dead 404 route (/services/:id/resize, /jobs/:id/cancel, /jobs/:id/wait); use PATCH /services/:id, DELETE /jobs/:id, GET /jobs/:id"
+    echo "$dead_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Lisp / Clojure SDKs must not build secret headers as "-H" (format/str ...)
+# argv pairs: auth and sudo headers belong in a dedicated secret header list
+# that only ever reaches curl through a private 0600 -K config.
+LISP_HDR_PAT='"-H"[[:space:]]+\([^)]*(X-Sudo-(OTP|Challenge)|Authorization:[[:space:]]*Bearer|X-Signature:)'
+lisp_hits=$(grep -nE -- "$LISP_HDR_PAT" $FILES 2>/dev/null)
+if [ -n "$lisp_hits" ]; then
+    echo "FAIL: secret header built as a \"-H\" (format/str ...) argv pair; use a dedicated secret header list fed via -K"
+    echo "$lisp_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

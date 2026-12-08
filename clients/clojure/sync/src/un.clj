@@ -328,14 +328,60 @@
         (println "  Windows: w32tm /resync"))
       (System/exit 1))))
 
-(defn build-auth-headers [public-key secret-key method path body]
+(defn- strip-header-ctl
+  "Drop every control char (0x00-0x1f, 0x7f) so a header value can never
+  inject CR/LF into extra HTTP headers or curl config lines."
+  [s]
+  (str/replace (str s) #"[\x00-\x1f\x7f]" ""))
+
+(defn- secret-header
+  "One entry of our dedicated secret header list: a {:secret-header text} map
+  (control chars stripped) that curl-run writes into a private 0600 -K config.
+  It is not a string, so it can never ride curl's argv."
+  [text]
+  {:secret-header (strip-header-ctl text)})
+
+(defn- sudo-header-list
+  "X-Sudo-OTP / X-Sudo-Challenge as a dedicated secret header list for -K."
+  [otp challenge-id]
+  [(secret-header (str "X-Sudo-OTP: " (strip-header-ctl otp)))
+   (secret-header (str "X-Sudo-Challenge: " (strip-header-ctl (or challenge-id ""))))])
+
+(defn validate-ports!
+  "Comma-separated integers 1..65535, normalised; prints an error to *err*
+  and exits 1 on anything else so raw input never reaches our JSON body."
+  [ports]
+  (let [parts (map str/trim (str/split (str ports) #"," -1))]
+    (if (every? (fn [p] (and (re-matches #"[0-9]{1,5}" p)
+                             (<= 1 (Long/parseLong p) 65535)))
+                parts)
+      (str/join "," (map #(str (Long/parseLong %)) parts))
+      (do
+        (binding [*out* *err*]
+          (println (str "Error: invalid ports '" ports "' (expected comma-separated integers 1-65535)")))
+        (System/exit 1)))))
+
+(defn validate-vcpu!
+  "vcpu as a positive integer; prints an error to *err* and exits 1 otherwise."
+  [vcpu]
+  (let [s (str/trim (str vcpu))]
+    (if (and (re-matches #"[0-9]{1,9}" s) (pos? (Long/parseLong s)))
+      (Long/parseLong s)
+      (do
+        (binding [*out* *err*]
+          (println (str "Error: invalid vcpu '" vcpu "' (expected a positive integer)")))
+        (System/exit 1)))))
+
+(defn build-auth-headers
+  "Auth headers as a dedicated secret header list (never -H argv pairs)."
+  [public-key secret-key method path body]
   (if secret-key
     (let [timestamp (str (quot (System/currentTimeMillis) 1000))
           signature (make-signature secret-key timestamp method path body)]
-      ["-H" (str "Authorization: Bearer " public-key)
-       "-H" (str "X-Timestamp: " timestamp)
-       "-H" (str "X-Signature: " signature)])
-    ["-H" (str "Authorization: Bearer " public-key)]))
+      [(secret-header (str "Authorization: Bearer " (strip-header-ctl public-key)))
+       (secret-header (str "X-Timestamp: " timestamp))
+       (secret-header (str "X-Signature: " signature))])
+    [(secret-header (str "Authorization: Bearer " (strip-header-ctl public-key)))]))
 
 (declare json-parse extract-http-code extract-body)
 
@@ -424,8 +470,12 @@
     (if-not xs
       [argv (apply str cfg)]
       (let [a (first xs) more (next xs)]
-        (if (and (= a "-H") more (re-find curl-secret-header-re (str (first more))))
-          (recur (next more) argv (conj cfg (str "header = " (curl-config-quote (str (first more))) "\n")))
+        (cond
+          (map? a)
+          (recur more argv (conj cfg (str "header = " (curl-config-quote (strip-header-ctl (:secret-header a))) "\n")))
+          (and (= a "-H") more (re-find curl-secret-header-re (str (first more))))
+          (recur (next more) argv (conj cfg (str "header = " (curl-config-quote (strip-header-ctl (first more))) "\n")))
+          :else
           (recur more (conj argv a) cfg))))))
 
 (defn curl-run
@@ -532,8 +582,8 @@
         (System/exit 1))
       ;; Retry the request with sudo headers
       (let [auth-headers (build-auth-headers public-key secret-key method endpoint (or body ""))
-            sudo-headers ["-H" (str "X-Sudo-OTP: " otp)
-                          "-H" (str "X-Sudo-Challenge: " (or challenge-id ""))]
+            ;; dedicated secret header list: rides the private -K config, never argv
+            sudo-headers (sudo-header-list otp challenge-id)
             content-type-headers (if body ["-H" "Content-Type: application/json"] [])
             ;; Body travels via a 0600 temp file, never on curl argv (ps / /proc).
             tmp (when (seq body) (secure-temp-file "un_clj_sudo" ".json"))
@@ -745,12 +795,12 @@
     (let [env-json (if (empty? env-vars) ""
                      (str ",\"env\":{"
                           (str/join "," (map (fn [[k v]]
-                                               (str "\"" k "\":\"" (escape-json v) "\""))
+                                               (str "\"" (escape-json k) "\":\"" (escape-json v) "\""))
                                              env-vars))
                           "}"))
           artifacts-json (if artifacts ",\"return_artifacts\":true" "")
-          network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
-          vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
+          network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+          vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
           json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
                     env-json artifacts-json network-json vcpu-json (os-json) "}")]
       (let [response (curl-post api-key "/execute" json)
@@ -776,8 +826,8 @@
               (curl-delete api-key (str "/sessions/" sid))
               (println (str green "Session terminated: " sid reset)))
       :create (let [sh (or shell "bash")
-                    network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
-                    vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
+                    network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+                    vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
                     input-files-json (build-input-files-json input-files)
                     json (str "{\"shell\":\"" (escape-json sh) "\"" network-json vcpu-json (os-json) input-files-json "}")]
                 (println (str yellow "Session created (WebSocket required)" reset))
@@ -809,7 +859,7 @@
                     (binding [*out* *err*]
                       (println (str red "Error: --resize requires -v N (1-8)" reset)))
                     (System/exit 1))
-                  (let [json (str "{\"vcpu\":" vcpu "}")
+                  (let [json (str "{\"vcpu\":" (validate-vcpu! vcpu) "}")
                         _ (curl-patch api-key (str "/services/" sid) json)
                         ram (* vcpu 2)]
                     (println (str green "Service resized to " vcpu " vCPU, " ram " GB RAM" reset)))))
@@ -846,14 +896,14 @@
                                 (println (str red "Error: Failed to fetch bootstrap (service not running or no bootstrap file)" reset)))
                               (System/exit 1)))))
       :create (when name
-                (let [ports-json (if ports (str ",\"ports\":[" ports "]") "")
+                (let [ports-json (if ports (str ",\"ports\":[" (validate-ports! ports) "]") "")
                       bootstrap-json (if bootstrap (str ",\"bootstrap\":\"" (escape-json bootstrap) "\"") "")
                       bootstrap-content-json (if bootstrap-file
                                                (str ",\"bootstrap_content\":\"" (escape-json (slurp bootstrap-file)) "\"")
                                                "")
                       service-type-json (if service-type (str ",\"service_type\":\"" (escape-json service-type) "\"") "")
-                      network-json (if network (str ",\"network\":\"" (escape-json network) "\"") "")
-                      vcpu-json (if vcpu (str ",\"vcpu\":" vcpu) "")
+                      network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+                      vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
                       unfreeze-on-demand-json (if (some? unfreeze-on-demand) (str ",\"unfreeze_on_demand\":" (if unfreeze-on-demand "true" "false")) "")
                       input-files-json (build-input-files-json input-files)
                       json (str "{\"name\":\"" (escape-json name) "\"" ports-json bootstrap-json bootstrap-content-json service-type-json network-json vcpu-json (os-json) unfreeze-on-demand-json input-files-json "}")
@@ -879,7 +929,7 @@
                (.setRequestMethod "POST")
                (.setConnectTimeout 30000)
                (.setReadTimeout 30000)
-               (.setRequestProperty "Authorization" (str "Bearer " public-key))
+               (.setRequestProperty "Authorization" (str "Bearer " (strip-header-ctl public-key)))
                (.setRequestProperty "Content-Type" "application/json")
                (.setDoOutput true))]
     (when secret-key
@@ -1105,38 +1155,25 @@
         (write-owner-only path (str/join "\n" updated))
         true))))
 
-(defn- strip-header-ctl
-  "Remove CR, LF and NUL so a value cannot inject extra HTTP headers."
-  [s]
-  (str/replace (str s) #"[\r\n\u0000]" ""))
-
 (defn- rotate-post
   "POST /keys/self/rotate-secret; returns [http-code body retry-after]. Sudo
-  headers travel through a 0600 header file, never the command line. 402 /
+  headers (control chars stripped) ride curl-run's private 0600 -K config,
+  never the command line. 402 /
   credit-403 / 429 are reported by key-rotate-command after our OTP challenge
   file is handled."
   [public-key secret-key otp challenge]
   (let [endpoint "/keys/self/rotate-secret"
         body "{}"
         auth-headers (build-auth-headers public-key secret-key "POST" endpoint body)
-        hdr-file (when otp
-                   (let [f (java.nio.file.Files/createTempFile "un_clj_sudo" ".hdr"
-                             (into-array java.nio.file.attribute.FileAttribute
-                                         [(java.nio.file.attribute.PosixFilePermissions/asFileAttribute owner-only-file)]))]
-                     (spit (.toFile f) (str "X-Sudo-OTP: " (strip-header-ctl otp)
-                                            "\nX-Sudo-Challenge: " (strip-header-ctl (or challenge "")) "\n"))
-                     f))]
-    (try
-      (let [args (concat ["curl" "-s" "-X" "POST"
-                          (str api-base endpoint)
-                          "-H" "Content-Type: application/json"]
-                         auth-headers
-                         (if hdr-file ["-H" (str "@" hdr-file)] [])
-                         ["--data-binary" body])
-            {:keys [code body retry-after]} (curl-run args)]
-        [code body retry-after])
-      (finally
-        (when hdr-file (java.nio.file.Files/deleteIfExists hdr-file))))))
+        sudo-headers (if otp (sudo-header-list otp challenge) [])
+        args (concat ["curl" "-s" "-X" "POST"
+                      (str api-base endpoint)
+                      "-H" "Content-Type: application/json"]
+                     auth-headers
+                     sudo-headers
+                     ["--data-binary" body])
+        {:keys [code body retry-after]} (curl-run args)]
+    [code body retry-after]))
 
 (defn- rotate-fail [http-code body]
   (binding [*out* *err*]
@@ -1324,7 +1361,7 @@
         json (str "{"
                   (if name (str "\"name\":\"" (escape-json name) "\"") "")
                   (if (and name ports) "," "")
-                  (if ports (str "\"ports\":[" ports "]") "")
+                  (if ports (str "\"ports\":[" (validate-ports! ports) "]") "")
                   "}")]
     (println (str green "Service spawned from image" reset))
     (println (curl-post api-key (str "/images/" id "/spawn") json))))
@@ -1417,9 +1454,9 @@
 
 (defn snapshot-clone [id clone-type name ports shell]
   (let [api-key (get-api-key)
-        json (str "{\"clone_type\":\"" (escape-json clone-type) "\""
+        json (str "{\"type\":\"" (escape-json clone-type) "\""
                   (if name (str ",\"name\":\"" (escape-json name) "\"") "")
-                  (if ports (str ",\"ports\":[" ports "]") "")
+                  (if ports (str ",\"ports\":[" (validate-ports! ports) "]") "")
                   (if shell (str ",\"shell\":\"" (escape-json shell) "\"") "")
                   "}")]
     (println (str green "Snapshot cloned" reset))
@@ -1444,7 +1481,7 @@
 
 (defn session-boost [id vcpu]
   (let [api-key (get-api-key)
-        json (str "{\"vcpu\":" vcpu "}")]
+        json (str "{\"vcpu\":" (validate-vcpu! vcpu) "}")]
     (curl-patch api-key (str "/sessions/" id) json)
     (println (str green "Session boosted to " vcpu " vCPU" reset))))
 
@@ -1599,7 +1636,7 @@
                (.setConnectTimeout 30000)
                (.setReadTimeout (if stream? 120000 300000))
                (.setRequestProperty "User-Agent" "un-cli/2.0")
-               (.setRequestProperty "Authorization" (str "Bearer " public-key)))]
+               (.setRequestProperty "Authorization" (str "Bearer " (strip-header-ctl public-key))))]
     (when stream? (.setRequestProperty conn "Accept" "text/event-stream"))
     (when secret-key
       (.setRequestProperty conn "X-Timestamp" timestamp)

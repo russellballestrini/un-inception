@@ -1910,7 +1910,7 @@ variable rot-len
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
-    s\" BODY=$(jq -cn --arg t \"$CLONE_TYPE\" '{clone_type: $t}')" r@ write-line throw
+    s\" BODY=$(jq -cn --arg t \"$CLONE_TYPE\" '{type: $t}')" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
     s\" [ -n \"$PORTS\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
     s\" [ -n \"$UN_SHELL\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg s \"$UN_SHELL\" '. + {shell: $s}')" r@ write-line throw
@@ -2165,7 +2165,7 @@ variable rot-len
     s\"   '  --cursor-file PATH Cursor file (default: ~/.unsandbox/paas_log_cursor)' '  -p KEY             Public key' '  -k KEY             Secret key' \\" r@ write-line throw
     s\"   '  -h                 Show this help' '' 'Requires a partner API key with log access enabled.' >&2; exit 0; fi" r@ write-line throw
     s\" [ -n \"$PUBLIC_KEY\" ] && [ -n \"$SECRET_KEY\" ] || { echo \"Error: API credentials required (UNSANDBOX_PUBLIC_KEY + UNSANDBOX_SECRET_KEY, -p KEY -k KEY, or --account N)\" >&2; exit 1; }" r@ write-line throw
-    s\" UN_PK=$PUBLIC_KEY" r@ write-line throw
+    s\" UN_PK=$(printf %s \"$PUBLIC_KEY\" | LC_ALL=C tr -d '\\000-\\037\\177'); UN_PK=${UN_PK//\\\\/\\\\\\\\}; UN_PK=${UN_PK//\\\"/\\\\\\\"}" r@ write-line throw
     s\" un_sign() { printf %s \"$1\" | unsb_hmac; }" r@ write-line throw
     s\" PB=${UNSANDBOX_PORTAL_URL:-https://unsandbox.com}; while [ \"${PB%/}\" != \"$PB\" ]; do PB=${PB%/}; done" r@ write-line throw
     s\" DASH=$(printf '\\342\\200\\224'); UN_SRC=${UN_SRC:-all}" r@ write-line throw
