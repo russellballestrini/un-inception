@@ -846,7 +846,8 @@ for f in \
         END {
             found = 0; ok = 0
             for (i = 1; i <= NR; i++) {
-                if (L[i] !~ /(completed.*failed.*timeout|failed.*timeout.*cancelled|JOB_TERMINAL_STATUSES|job-terminal-statuses|terminal-states)/) continue
+                pair = L[i] " " (i < NR ? L[i + 1] : "")
+                if (pair !~ /(completed.*failed.*timeout|failed.*timeout.*cancelled|JOB_TERMINAL_STATUSES|job-terminal-statuses|terminal-states)/) continue
                 found = 1
                 for (j = i; j <= i + 25 && j <= NR; j++) {
                     if (L[j] ~ /(["\x27<]result["\x27>]|\.result([^A-Za-z0-9_]|$)|flatten|unwrap|merge_job|mergeJob)/) { ok = 1; break }
