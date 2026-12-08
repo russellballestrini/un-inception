@@ -37,6 +37,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -2333,6 +2334,29 @@ func HealthCheck() <-chan bool {
 // Version returns the SDK version string.
 func Version() string {
 	return SDKVersion
+}
+
+// lastError holds the most recent error message. Async helpers run in
+// goroutines, so access is guarded by a RWMutex.
+var (
+	lastErrorMu sync.RWMutex
+	lastError   string
+)
+
+// SetLastError sets the last error message (safe for concurrent use).
+func SetLastError(msg string) {
+	lastErrorMu.Lock()
+	lastError = msg
+	lastErrorMu.Unlock()
+}
+
+// LastError returns the most recent error message from the SDK
+// (safe for concurrent use).
+func LastError() string {
+	lastErrorMu.RLock()
+	msg := lastError
+	lastErrorMu.RUnlock()
+	return msg
 }
 
 // ============================================================================

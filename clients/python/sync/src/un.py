@@ -4415,20 +4415,23 @@ def _handle_service_command(args, public_key: str, secret_key: str):
         result = execute_in_service(service_id, command, public_key=public_key, secret_key=secret_key)
         # Handle async result
         if result.get("job_id"):
-            job_result = wait_for_job(result["job_id"], public_key, secret_key)
-            stdout = job_result.get("stdout", "")
-            stderr = job_result.get("stderr", "")
-            if stdout:
-                print(stdout, end="")
-            if stderr:
-                print(stderr, end="", file=sys.stderr)
+            exec_result = wait_for_job(result["job_id"], public_key, secret_key)
         else:
-            stdout = result.get("stdout", "")
-            stderr = result.get("stderr", "")
-            if stdout:
-                print(stdout, end="")
-            if stderr:
-                print(stderr, end="", file=sys.stderr)
+            exec_result = result
+        stdout = exec_result.get("stdout", "")
+        stderr = exec_result.get("stderr", "")
+        if stdout:
+            print(stdout, end="")
+        if stderr:
+            print(stderr, end="", file=sys.stderr)
+        # Propagate the remote command's exit code
+        try:
+            rc = int(exec_result.get("exit_code", 0) or 0)
+        except (TypeError, ValueError):
+            rc = 1
+        if rc != 0:
+            sys.stdout.flush()
+            sys.exit(rc if 0 < rc < 256 else 1)
     elif args.snapshot:
         snapshot_id = service_snapshot(
             args.snapshot, public_key, secret_key,

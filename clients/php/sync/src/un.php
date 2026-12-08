@@ -3791,7 +3791,7 @@ HELP;
                 if (file_exists($filepath)) {
                     $content = file_get_contents($filepath);
                     $inputFiles[] = [
-                        'name' => basename($filepath),
+                        'filename' => basename($filepath),
                         'content' => base64_encode($content),
                     ];
                 }
@@ -3800,7 +3800,7 @@ HELP;
                 if (file_exists($filepath)) {
                     $content = file_get_contents($filepath);
                     $inputFiles[] = [
-                        'name' => $filepath,
+                        'filename' => $filepath,
                         'content' => base64_encode($content),
                         'preserve_path' => true,
                     ];
@@ -3862,7 +3862,7 @@ HELP;
                 if (file_exists($filepath)) {
                     $content = file_get_contents($filepath);
                     $inputFiles[] = [
-                        'name' => basename($filepath),
+                        'filename' => basename($filepath),
                         'content' => base64_encode($content),
                     ];
                 }
@@ -3871,7 +3871,7 @@ HELP;
                 if (file_exists($filepath)) {
                     $content = file_get_contents($filepath);
                     $inputFiles[] = [
-                        'name' => $filepath,
+                        'filename' => $filepath,
                         'content' => base64_encode($content),
                         'preserve_path' => true,
                     ];
