@@ -3641,7 +3641,7 @@ pub fn main() !u8 {
             try body.append('{');
             try appendJsonField(&body, false, "source_type", source_type.?);
             try appendJsonField(&body, true, "source_id", pub_id);
-            try appendJsonField(&body, true, "name", name orelse "");
+            if (name) |n| if (n.len > 0) try appendJsonField(&body, true, "name", n);
             if (description) |d| try appendJsonField(&body, true, "description", d);
             try body.append('}');
             if (!try cliCall(allocator, "POST", "/images", body.items, public_key, secret_key)) return 1;

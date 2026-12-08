@@ -54,7 +54,7 @@ our $PORTAL_BASE = ($ENV{UNSANDBOX_PORTAL_URL} || 'https://unsandbox.com') =~ s{
 
 # Thread-local error storage
 our $LAST_ERROR = "";
-our $CLI_MODE = 0;  # set by the CLI: 402 / 403 / 429 print details and exit 1
+our $CLI_MODE = 0;  # set by the CLI: non-2xx HTTP failures print details and exit 1
 our $LAST_STATUS = 0;        # HTTP status of the last failed api_request (0 = none)
 our $LAST_RETRY_AFTER = '';  # seconds to wait from the last 429 (header first, then body)
 our $ACCOUNT_INDEX = -1;  # -1 means not set; set to N to use accounts.csv row N
@@ -274,12 +274,10 @@ sub is_payment_rate {
     return 0;
 }
 
-# CLI only: a 402 / 403 / 429 is final, so print the details and stop.
+# CLI only: non-2xx HTTP failures are final, so print the details and stop.
 sub _cli_http_exit {
     my ($res) = @_;
     return unless $CLI_MODE;
-    my $code = $res->code;
-    return unless $code == 402 || $code == 403 || $code == 429;
     print STDERR "${RED}Error: $LAST_ERROR${RESET}\n";
     exit 1;
 }
@@ -737,6 +735,7 @@ sub service_redeploy {
     _seg($service_id) or return undef;
     my $body = {};
     $body->{bootstrap} = $opts{bootstrap} if $opts{bootstrap};
+    $body->{bootstrap_content} = $opts{bootstrap_content} if $opts{bootstrap_content};
     $body->{input_files} = $opts{input_files} if $opts{input_files};
     return api_request('POST', "/services/$service_id/redeploy", $body, %opts);
 }
@@ -1626,6 +1625,18 @@ sub cmd_service {
     if ($options->{redeploy}) {
         my %opts;
         $opts{bootstrap} = $options->{bootstrap} if $options->{bootstrap};
+        if ($options->{bootstrap_file}) {
+            if (! -e $options->{bootstrap_file}) {
+                print STDERR "${RED}Error: Bootstrap file not found${RESET}\n";
+                exit 1;
+            }
+            open my $fh, '<', $options->{bootstrap_file} or do {
+                print STDERR "${RED}Error: Cannot read bootstrap file: $!${RESET}\n";
+                exit 1;
+            };
+            $opts{bootstrap_content} = do { local $/; <$fh> };
+            close $fh;
+        }
         if ($options->{files} && @{$options->{files}}) {
             $opts{input_files} = build_input_files(@{$options->{files}});
         }

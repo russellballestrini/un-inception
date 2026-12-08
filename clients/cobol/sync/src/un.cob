@@ -791,6 +791,7 @@
            MOVE SPACES TO WS-SVC-ENV-FILE.
            MOVE SPACES TO WS-ENV-ACTION.
            MOVE SPACES TO WS-ENV-TARGET.
+           MOVE 0 TO WS-VCPU.
 
       *> Parse service arguments
            ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
@@ -833,6 +834,7 @@
                PERFORM SERVICE-UNLOCK
            ELSE IF WS-ARG2 = "--redeploy"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM PARSE-SERVICE-CREATE-ARGS
                PERFORM SERVICE-REDEPLOY
            ELSE IF WS-ARG2 = "--dump-bootstrap"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
@@ -1256,14 +1258,38 @@
            PERFORM RUN-SYSTEM-CMD.
 
        SERVICE-REDEPLOY.
-      *> POST /services/ID/redeploy re-runs our bootstrap in place
-           STRING "TS=$(date +%s); BODY='{}'; "
-               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/redeploy:$BODY"" | sh -c ""$UNSB_HMAC""); "
+      *> POST /services/ID/redeploy with optional bootstrap,
+      *> bootstrap_content ($UN_BOOT_FILE) and input_files ($UN_FILES)
+           STRING "FL=$(mktemp) || exit 1; "
+               "trap 'rm -f ""$FL""' EXIT; rest=""$UN_FILES,""; "
+               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
+               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
+               "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
+               """Error: File not found: $f"" >&2; exit 1; }; "
+               "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
+               "--arg n ""$(basename -- ""$f"")"" "
+               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
+               "done; BC=; [ -z ""$UN_BOOT_FILE"" ] || "
+               "BC=$(cat -- ""$UN_BOOT_FILE"") || { echo "
+               """Error: cannot read bootstrap file: "
+               "$UN_BOOT_FILE"" >&2; exit 1; }; "
+               "BODY=$(jq -cn --arg b ""$UN_BOOTSTRAP"" "
+               "--arg bc ""$BC"" --slurpfile fl ""$FL"" "
+               "'{} + (if $b != """" then {bootstrap: $b} else {} end)"
+               " + (if $bc != """" then {bootstrap_content: $bc} "
+               "else {} end) + (if ($fl | length) > 0 then "
+               "{input_files: $fl} else {} end)') || exit 1; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s "
+               """$TS:POST:/services/$UN_ID/redeploy:$BODY"" | "
+               "sh -c ""$UNSB_HMAC""); "
                "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
-               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_ID/redeploy"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/services/$UN_ID/redeploy"" "
                "-H 'Content-Type: application/json' "
                "--data-binary @- >/dev/null && "
-               "printf '\033[32m%s\033[0m\n' ""Service redeployed: $UN_ID"""
+               "printf '\033[32m%s\033[0m\n' "
+               """Service redeployed: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1512,10 +1538,14 @@
            PERFORM RUN-SYSTEM-CMD.
 
        PARSE-SERVICE-CREATE-ARGS.
-      *> Parse remaining arguments for service creation
+      *> Parse remaining arguments for service creation and redeploy
       *> This is a simplified parser that looks for specific flags
            MOVE SPACES TO WS-UNFREEZE-ON-DEMAND.
-           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
+           MOVE 0 TO WS-VCPU.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG3
+           END-ACCEPT.
            PERFORM UNTIL WS-ARG3 = SPACES
                IF WS-ARG3 = "--ports"
                    ACCEPT WS-PORTS FROM ARGUMENT-VALUE
@@ -1543,6 +1573,22 @@
                    ACCEPT WS-SVC-ENV-FILE FROM ARGUMENT-VALUE
                ELSE IF WS-ARG3 = "-n" OR WS-ARG3 = "--network"
                    PERFORM PARSE-NETWORK-FLAG
+               ELSE IF WS-ARG3 = "-v" OR WS-ARG3 = "--vcpu"
+                   MOVE SPACES TO WS-VCPU-STR
+                   ACCEPT WS-VCPU-STR FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-VCPU-STR
+                   END-ACCEPT
+                   EVALUATE FUNCTION TRIM(WS-VCPU-STR)
+                       WHEN "1" WHEN "2" WHEN "3" WHEN "4"
+                       WHEN "5" WHEN "6" WHEN "7" WHEN "8"
+                           MOVE FUNCTION NUMVAL(WS-VCPU-STR)
+                               TO WS-VCPU
+                       WHEN OTHER
+                           DISPLAY "Error: --vcpu must be 1-8"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                   END-EVALUATE
                ELSE IF WS-ARG3 = "-f"
                    ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
                    IF WS-INPUT-FILES NOT = SPACES
@@ -1554,7 +1600,7 @@
                        MOVE WS-ARG3 TO WS-INPUT-FILES
                    END-IF
                END-IF END-IF END-IF END-IF END-IF END-IF END-IF END-IF
-               END-IF END-IF
+               END-IF END-IF END-IF
       *> One END-IF per ELSE IF above, so this ACCEPT runs every pass.
       *> Past our last argument ACCEPT leaves WS-ARG3 unchanged: clear it
       *> so our loop ends instead of re-reading our last flag forever
@@ -1668,10 +1714,25 @@
       *> Build service creation with HMAC auth and auto-vault. jq builds
       *> our JSON body from $UN_NAME, $UN_PORTS, ... so every value is
       *> escaped; optional fields are left out when empty.
-           STRING "BODY=$(jq -cn --arg n ""$UN_NAME"" --arg p ""$UN_PORTS"" "
-               "--arg d ""$UN_DOMAINS"" --arg t ""$UN_SVC_TYPE"" "
-               "--arg b ""$UN_BOOTSTRAP"" --arg u ""$UN_UOD"" "
-               "--arg os ""$UN_OS"" '{name: $n} "
+           STRING "FL=$(mktemp) || exit 1; "
+               "trap 'rm -f ""$FL""' EXIT; rest=""$UN_FILES,""; "
+               "while [ -n ""$rest"" ]; do f=""${rest%%,*}""; "
+               "rest=""${rest#*,}""; [ -n ""$f"" ] || continue; "
+               "[ -f ""$f"" ] && [ -r ""$f"" ] || { echo "
+               """Error: File not found: $f"" >&2; exit 1; }; "
+               "base64 < ""$f"" | tr -d '\n' | jq -Rsc "
+               "--arg n ""$(basename -- ""$f"")"" "
+               "'{filename: $n, content: .}' >> ""$FL"" || exit 1; "
+               "done; BC=; [ -z ""$UN_BOOT_FILE"" ] || "
+               "BC=$(cat -- ""$UN_BOOT_FILE"") || { echo "
+               """Error: cannot read bootstrap file: "
+               "$UN_BOOT_FILE"" >&2; exit 1; }; "
+               "BODY=$(jq -cn --arg n ""$UN_NAME"" "
+               "--arg p ""$UN_PORTS"" --arg d ""$UN_DOMAINS"" "
+               "--arg t ""$UN_SVC_TYPE"" --arg b ""$UN_BOOTSTRAP"" "
+               "--arg bc ""$BC"" --arg u ""$UN_UOD"" "
+               "--arg os ""$UN_OS"" --arg v ""$UN_VCPU"" "
+               "--slurpfile fl ""$FL"" '{name: $n} "
                "+ (if $p != """" then {ports: ($p | split("","") "
                "| map(tonumber))} else {} end) "
                "+ (if $d != """" then "
@@ -1679,12 +1740,19 @@
                "else {} end) "
                "+ (if $t != """" then {service_type: $t} else {} end) "
                "+ (if $b != """" then {bootstrap: $b} else {} end) "
+               "+ (if $bc != """" then "
+               "{bootstrap_content: $bc} else {} end) "
                "+ (if $u != """" then {unfreeze_on_demand: ($u | "
                "ascii_downcase | test(""^(true|1|yes|on)$""))} "
                "else {} end) "
                "+ (if $os != """" then {os: $os} else {} end) "
+               "+ (if ($v != """" and (($v | tonumber? // 0) >= 1) "
+               "and (($v | tonumber? // 0) <= 8)) then "
+               "{vcpu: ($v | tonumber)} else {} end) "
                "+ (if (env.UN_NETWORK // """") != """" then "
-               "{network_mode: env.UN_NETWORK} else {} end)') "
+               "{network_mode: env.UN_NETWORK} else {} end) "
+               "+ (if ($fl | length) > 0 then "
+               "{input_files: $fl} else {} end)') "
                "|| exit 1; "
                "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:POST:/services:$BODY"" | "
@@ -3251,6 +3319,8 @@
            DISPLAY WS-SVC-ENV-FILE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_BOOTSTRAP" UPON ENVIRONMENT-NAME.
            DISPLAY WS-BOOTSTRAP UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_BOOT_FILE" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-BOOTSTRAP-FILE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_NAME" UPON ENVIRONMENT-NAME.
            DISPLAY WS-NAME UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_PORTS" UPON ENVIRONMENT-NAME.

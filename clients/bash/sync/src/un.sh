@@ -789,6 +789,8 @@ service_create() {
     local vcpu="${8:-}"
     local env_vars="${9:-}"
     local env_file="${10:-}"
+    local network="${11:-}"
+    local unfreeze_on_demand="${12:-}"
 
     local body
     body=$(jq -n --arg name "$name" '{name: $name}')
@@ -841,6 +843,12 @@ service_create() {
         local env_file_json
         env_file_json=$(printf '%s' "$env_file" | jq -Rs .) || return 1
         body=$(printf '%s\n%s' "$body" "$env_file_json" | jq -cs '.[0] + {env_file: .[1]}') || return 1
+    fi
+    if [ -n "$network" ]; then
+        body=$(printf '%s' "$body" | jq --arg net "$network" '. + {network_mode: $net}') || return 1
+    fi
+    if [ "$unfreeze_on_demand" = "true" ]; then
+        body=$(printf '%s' "$body" | jq '. + {unfreeze_on_demand: true}') || return 1
     fi
 
     api_request "POST" "/services" "$body"
@@ -1042,10 +1050,20 @@ snapshot_clone() {
     _valid_id "$snapshot_id" || return 1
     local clone_type="${2:-session}"
     local name="${3:-}"
+    local ports="${4:-}"
+    local shell="${5:-}"
 
     local body
-    body=$(jq -n --arg type "$clone_type" --arg name "$name" \
-        '{type: $type, name: (if $name != "" then $name else null end)}')
+    body=$(jq -n --arg type "$clone_type" '{type: $type}') || return 1
+    if [ -n "$name" ]; then
+        body=$(printf '%s' "$body" | jq --arg name "$name" '. + {name: $name}') || return 1
+    fi
+    if [ -n "$ports" ]; then
+        body=$(printf '%s' "$body" | jq --argjson ports "[$ports]" '. + {ports: $ports}') || return 1
+    fi
+    if [ -n "$shell" ]; then
+        body=$(printf '%s' "$body" | jq --arg shell "$shell" '. + {shell: $shell}') || return 1
+    fi
 
     api_request "POST" "/snapshots/$snapshot_id/clone" "$body"
 }
@@ -2131,6 +2149,8 @@ cmd_service() {
     local snapshot_name=""
     local hot="false"
     local svc_vcpu=""
+    local svc_network=""
+    local svc_unfreeze=""
     local exec_cmd=""
     local env_json=""
     local env_file=""
@@ -2160,6 +2180,14 @@ cmd_service() {
             --redeploy) action="redeploy"; target="$2"; shift ;;
             --resize) action="resize"; target="$2"; shift ;;
             -v|--vcpu) svc_vcpu="$2"; shift ;;
+            -n|--network)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo -e "${RED}Error: $1 requires a value${RESET}" >&2
+                    exit 1
+                fi
+                svc_network="$2"; shift
+                ;;
+            --unfreeze-on-demand) svc_unfreeze="true" ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
             --domains) domains="$2"; shift ;;
@@ -2321,7 +2349,7 @@ cmd_service() {
                     fi
                 fi
                 local result
-                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains" "$service_type" "$svc_vcpu" "$env_json" "$env_file_content") || exit 1
+                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains" "$service_type" "$svc_vcpu" "$env_json" "$env_file_content" "$svc_network" "$svc_unfreeze") || exit 1
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
@@ -2335,6 +2363,10 @@ cmd_service() {
 cmd_snapshot() {
     local action=""
     local target=""
+    local clone_type=""
+    local name=""
+    local ports=""
+    local shell=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -2344,6 +2376,11 @@ cmd_snapshot() {
             --restore) action="restore"; target="$2"; shift ;;
             --lock) action="lock"; target="$2"; shift ;;
             --unlock) action="unlock"; target="$2"; shift ;;
+            --clone) action="clone"; target="$2"; shift ;;
+            --type) clone_type="$2"; shift ;;
+            --name) name="$2"; shift ;;
+            --ports) ports="$2"; shift ;;
+            --shell) shell="$2"; shift ;;
             *) ;;
         esac
         shift
@@ -2374,8 +2411,14 @@ cmd_snapshot() {
             snapshot_unlock "$target"
             echo -e "${GREEN}Snapshot unlocked: $target${RESET}"
             ;;
+        clone)
+            local result
+            result=$(snapshot_clone "$target" "${clone_type:-session}" "$name" "$ports" "$shell") || exit 1
+            echo -e "${GREEN}Snapshot cloned${RESET}"
+            echo "$result" | jq .
+            ;;
         *)
-            echo "Usage: bash un.sh snapshot --list|--info ID|--delete ID|--restore ID" >&2
+            echo "Usage: bash un.sh snapshot --list|--info ID|--delete ID|--restore ID|--clone ID [--type TYPE]" >&2
             exit 1
             ;;
     esac

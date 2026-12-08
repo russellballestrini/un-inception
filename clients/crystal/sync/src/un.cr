@@ -937,6 +937,13 @@ def cmd_session(args)
   if target_os = args[:target_os]?.as?(String)
     payload.as_h["os"] = JSON::Any.new(target_os)
   end
+  if vcpu = args[:vcpu]?.as?(Int32)
+    if vcpu < 1 || vcpu > 8
+      STDERR.puts "#{RED}Error: --vcpu must be between 1 and 8#{RESET}"
+      exit 1
+    end
+    payload.as_h["vcpu"] = JSON::Any.new(vcpu.to_i64)
+  end
 
   if shell = args[:shell]?.as?(String)
     payload.as_h["shell"] = JSON::Any.new(shell)
@@ -2151,6 +2158,15 @@ def cmd_service(args)
     # Add target OS (only when --os was given)
     if target_os = args[:target_os]?.as?(String)
       payload.as_h["os"] = JSON::Any.new(target_os)
+    end
+
+    # Add vcpu
+    if vcpu = args[:vcpu]?.as?(Int32)
+      if vcpu < 1 || vcpu > 8
+        STDERR.puts "#{RED}Error: --vcpu must be between 1 and 8#{RESET}"
+        exit 1
+      end
+      payload.as_h["vcpu"] = JSON::Any.new(vcpu.to_i64)
     end
 
     # Add unfreeze_on_demand

@@ -1997,7 +1997,8 @@ func ExportServiceEnv(creds *Credentials, serviceID string) <-chan ServiceResult
 //	creds: API credentials
 //	serviceID: Service ID
 //	bootstrap: New bootstrap script (empty string to keep existing)
-func RedeployService(creds *Credentials, serviceID string, bootstrap string) <-chan ServiceResult {
+//	inputFiles: Optional files to include (written to /tmp/ in container)
+func RedeployService(creds *Credentials, serviceID string, bootstrap string, inputFiles ...[]InputFile) <-chan ServiceResult {
 	resultChan := make(chan ServiceResult, 1)
 
 	go func() {
@@ -2011,6 +2012,9 @@ func RedeployService(creds *Credentials, serviceID string, bootstrap string) <-c
 		data := make(map[string]interface{})
 		if bootstrap != "" {
 			data["bootstrap"] = bootstrap
+		}
+		if len(inputFiles) > 0 && len(inputFiles[0]) > 0 {
+			data["input_files"] = inputFiles[0]
 		}
 		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/redeploy", id), creds, data)
 		resultChan <- ServiceResult{Data: response, Err: err}
@@ -4166,7 +4170,23 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 
 	// Redeploy service
 	if fs.redeploy != "" {
-		resultChan := RedeployService(creds, fs.redeploy, fs.bootstrap)
+		bootstrap := fs.bootstrap
+		if fs.bootstrapFile != "" {
+			content, err := readFileContents(fs.bootstrapFile)
+			if err != nil {
+				return cliError(fmt.Sprintf("cannot read bootstrap file: %s", err), ExitGeneralError)
+			}
+			bootstrap = content
+		}
+		var inputFiles []InputFile
+		if len(opts.Files) > 0 {
+			var err error
+			inputFiles, err = buildInputFiles(opts.Files)
+			if err != nil {
+				return cliErrorFrom(err, ExitGeneralError)
+			}
+		}
+		resultChan := RedeployService(creds, fs.redeploy, bootstrap, inputFiles)
 		result := <-resultChan
 		if result.Err != nil {
 			return cliErrorFrom(result.Err, ExitAPIError)

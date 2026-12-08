@@ -2216,5 +2216,196 @@ if [ -n "$w45_sc_hits" ]; then
     fail=1
 fi
 
+# Wave 46-1: zero retired "ephemeral" snapshot wire keys across all 51 primary SDKs.
+w46_ephemeral_hits=$(grep -nHE '["'\'']ephemeral["'\''][[:space:]]*(:|=>)|\.put\([[:space:]]*["'\'']ephemeral["'\''][[:space:]]*,|(data|body|payload)\[[[:space:]]*["'\'']ephemeral["'\''][[:space:]]*\][[:space:]]*=|\{[[:space:]]*ephemeral[[:space:]]*([,}:])|,[[:space:]]*ephemeral[[:space:]]*[,}]' \
+    $w35_sdk_files 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w46_ephemeral_hits" ]; then
+    echo "FAIL: retired \"ephemeral\" snapshot wire key found in primary SDK sources"
+    printf '%s\n' "$w46_ephemeral_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 46-2: Perl _cli_http_exit must not guard unless $code == 402, CLI
+# redeploy must reference bootstrap_file, and service_redeploy must reference
+# bootstrap_content.
+w46_perl_hits=""
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w39_brace_body clients/perl/sync/src/un.pl '^sub _cli_http_exit' \
+        | grep -vE '^[[:space:]]*#' \
+        | grep -qE 'unless[[:space:]]+\$code[[:space:]]*==[[:space:]]*402' \
+        && w46_perl_hits="${w46_perl_hits}clients/perl/sync/src/un.pl: _cli_http_exit guards unless \$code == 402
+"
+    w39_brace_body clients/perl/sync/src/un.pl 'if \(\$options->\{redeploy\}\)' \
+        | grep -qF 'bootstrap_file' \
+        || w46_perl_hits="${w46_perl_hits}clients/perl/sync/src/un.pl: CLI if (\$options->{redeploy}) never references bootstrap_file
+"
+    w39_brace_body clients/perl/sync/src/un.pl '^sub service_redeploy' \
+        | grep -qF 'bootstrap_content' \
+        || w46_perl_hits="${w46_perl_hits}clients/perl/sync/src/un.pl: sub service_redeploy never references bootstrap_content
+"
+fi
+if [ -n "$w46_perl_hits" ]; then
+    echo "FAIL: Perl _cli_http_exit or service redeploy bootstrap_file/bootstrap_content regression"
+    printf '%s' "$w46_perl_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 46-3: COBOL SERVICE-REDEPLOY. neither hardcodes BODY='{}' nor omits
+# bootstrap, un.cob exports UN_BOOT_FILE, and SERVICE-CREATE. emits
+# bootstrap_content and input_files.
+w46_cobol_hits=""
+if [ -f clients/cobol/sync/src/un.cob ]; then
+    w46_cob_rd=$(awk '
+        /^[[:space:]]*SERVICE-REDEPLOY\.[[:space:]]*$/ { on = 1; print; next }
+        on && /^       [A-Z0-9-]+\.[[:space:]]*$/ { exit }
+        on { print }
+    ' clients/cobol/sync/src/un.cob 2>/dev/null | grep -vE '^[[:space:]]*\*>')
+    if printf '%s\n' "$w46_cob_rd" | grep -qF "BODY='{}'" \
+        || ! printf '%s\n' "$w46_cob_rd" | grep -qi 'bootstrap'; then
+        w46_cobol_hits="${w46_cobol_hits}clients/cobol/sync/src/un.cob: SERVICE-REDEPLOY. hardcodes BODY='{}' or omits bootstrap
+"
+    fi
+    grep -qF 'UN_BOOT_FILE' clients/cobol/sync/src/un.cob 2>/dev/null \
+        || w46_cobol_hits="${w46_cobol_hits}clients/cobol/sync/src/un.cob: missing UN_BOOT_FILE export
+"
+    w46_cob_sc=$(awk '
+        /^[[:space:]]*SERVICE-CREATE\.[[:space:]]*$/ { on = 1; print; next }
+        on && /^       [A-Z0-9-]+\.[[:space:]]*$/ { exit }
+        on { print }
+    ' clients/cobol/sync/src/un.cob 2>/dev/null | grep -vE '^[[:space:]]*\*>')
+    for tok in bootstrap_content input_files; do
+        printf '%s\n' "$w46_cob_sc" | grep -qF "$tok" \
+            || w46_cobol_hits="${w46_cobol_hits}clients/cobol/sync/src/un.cob: SERVICE-CREATE. never emits $tok
+"
+    done
+fi
+if [ -n "$w46_cobol_hits" ]; then
+    echo "FAIL: COBOL SERVICE-REDEPLOY. or SERVICE-CREATE. bootstrap/input_files regression"
+    printf '%s' "$w46_cobol_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 46-4: Fortran handle_service create block emits ports, network_mode,
+# and input_files.
+w46_fortran_hits=""
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    w46_f90_sc=$(awk '
+        /subroutine handle_service\(/ { in_hs = 1 }
+        in_hs && !on && /trim\(operation\) == '\''create'\''/ { on = 1; depth = 0; print; next }
+        on {
+            if (depth == 0 && /^[[:space:]]*(else([[:space:]]|$)|end if)/) exit
+            print
+            if (/^[[:space:]]*if[[:space:]]*\(.*\)[[:space:]]*then([[:space:]]|$)/) depth++
+            else if (/^[[:space:]]*end[[:space:]]+if([[:space:]]|$)/) depth--
+        }
+        in_hs && /end subroutine handle_service/ { exit }
+    ' clients/fortran/sync/src/un.f90 2>/dev/null | grep -vE '^[[:space:]]*!')
+    printf '%s\n' "$w46_f90_sc" | grep -qE '(ports|"ports")[[:space:]]*:' \
+        || w46_fortran_hits="${w46_fortran_hits}clients/fortran/sync/src/un.f90: handle_service create never emits ports
+"
+    for tok in network_mode input_files; do
+        printf '%s\n' "$w46_f90_sc" | grep -qF "$tok" \
+            || w46_fortran_hits="${w46_fortran_hits}clients/fortran/sync/src/un.f90: handle_service create never emits $tok
+"
+    done
+fi
+if [ -n "$w46_fortran_hits" ]; then
+    echo "FAIL: Fortran handle_service create missing ports, network_mode, or input_files"
+    printf '%s' "$w46_fortran_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 46-5: Go sync & async redeploy bootstrapFile/inputFiles, JS async
+# redeploy opts.files, PowerShell redeploy --bootstrap-file and service/session
+# create "vcpu" & "network_mode".
+w46_multi_hits=""
+for gf in clients/go/sync/src/un.go clients/go/async/src/un_async.go; do
+    [ -f "$gf" ] || continue
+    w46_go_rd=$(w39_brace_body "$gf" 'if fs\.redeploy != ""')
+    printf '%s\n' "$w46_go_rd" | grep -qF 'bootstrapFile' \
+        || w46_multi_hits="$w46_multi_hits$gf: if fs.redeploy != \"\" never references bootstrapFile
+"
+    if [ "$gf" = "clients/go/async/src/un_async.go" ]; then
+        printf '%s\n' "$w46_go_rd" | grep -qF 'inputFiles' \
+            || w46_multi_hits="$w46_multi_hits$gf: if fs.redeploy != \"\" never references inputFiles
+"
+    fi
+done
+if [ -f clients/javascript/async/src/un_async.js ]; then
+    w39_brace_body clients/javascript/async/src/un_async.js 'if \(opts\.redeploy\)' \
+        | grep -qF 'opts.files' \
+        || w46_multi_hits="${w46_multi_hits}clients/javascript/async/src/un_async.js: if (opts.redeploy) never references opts.files
+"
+fi
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w39_brace_body clients/powershell/sync/src/un.ps1 'if \(\$CmdArgs -contains "--redeploy"\)' \
+        | grep -qF -- '--bootstrap-file' \
+        || w46_multi_hits="${w46_multi_hits}clients/powershell/sync/src/un.ps1: if (\$CmdArgs -contains \"--redeploy\") never references --bootstrap-file
+"
+    w46_ps_svc=$(w39_brace_body clients/powershell/sync/src/un.ps1 'if \(\$CmdArgs -contains "--name"\)')
+    for tok in '"vcpu"' '"network_mode"'; do
+        printf '%s\n' "$w46_ps_svc" | grep -qF "$tok" \
+            || w46_multi_hits="${w46_multi_hits}clients/powershell/sync/src/un.ps1: if (\$CmdArgs -contains \"--name\") never emits $tok
+"
+    done
+    w46_ps_sess=$(awk '
+        !on && /# Create session/ { on = 1 }
+        on { print }
+        on && /^\}[[:space:]]*$/ { exit }
+    ' clients/powershell/sync/src/un.ps1 2>/dev/null)
+    for tok in '"vcpu"' '"network_mode"'; do
+        printf '%s\n' "$w46_ps_sess" | grep -qF "$tok" \
+            || w46_multi_hits="${w46_multi_hits}clients/powershell/sync/src/un.ps1: # Create session never emits $tok
+"
+    done
+fi
+if [ -n "$w46_multi_hits" ]; then
+    echo "FAIL: Go/JS-async/PowerShell redeploy or create vcpu/network_mode regression"
+    printf '%s' "$w46_multi_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 46-6: Zig image publish omits empty name, Crystal service & session
+# create emit "vcpu", Bash service_create emits network_mode and cmd_snapshot
+# handles --clone.
+w46_u4_hits=""
+if [ -f clients/zig/sync/src/un.zig ]; then
+    res=$(grep -nHF 'appendJsonField(&body, true, "name", name orelse "")' clients/zig/sync/src/un.zig 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$res" ] && w46_u4_hits="$w46_u4_hits$res
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    awk '
+        !on && /# Create new service/ { on = 1 }
+        on { print }
+        on && /^end[[:space:]]*$/ { exit }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null | grep -qF '"vcpu"' \
+        || w46_u4_hits="${w46_u4_hits}clients/crystal/sync/src/un.cr: # Create new service never emits \"vcpu\"
+"
+    awk '
+        !on && /# Create new session/ { on = 1 }
+        on { print }
+        on && /^end[[:space:]]*$/ { exit }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null | grep -qF '"vcpu"' \
+        || w46_u4_hits="${w46_u4_hits}clients/crystal/sync/src/un.cr: # Create new session never emits \"vcpu\"
+"
+fi
+if [ -f clients/bash/sync/src/un.sh ]; then
+    w39_brace_body clients/bash/sync/src/un.sh '^service_create\(\)' \
+        | grep -qF 'network_mode' \
+        || w46_u4_hits="${w46_u4_hits}clients/bash/sync/src/un.sh: service_create() never emits network_mode
+"
+    w39_brace_body clients/bash/sync/src/un.sh '^cmd_snapshot\(\)' \
+        | grep -qF -- '--clone' \
+        || w46_u4_hits="${w46_u4_hits}clients/bash/sync/src/un.sh: cmd_snapshot() does not handle --clone
+"
+fi
+if [ -n "$w46_u4_hits" ]; then
+    echo "FAIL: Zig image publish name, Crystal vcpu, or Bash service_create/cmd_snapshot regression"
+    printf '%s' "$w46_u4_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

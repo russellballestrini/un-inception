@@ -1276,14 +1276,14 @@ function detectLanguage(filename) {
  *   publicKey: Optional API key
  *   secretKey: Optional API secret
  *   name: Optional snapshot name
- *   ephemeral: If true, snapshot is temporary and may be auto-deleted
+ *   hot: If true, snapshot a running session without freezing it
  *
  * Returns: Promise<string> (snapshot ID)
  */
-async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, ephemeral = false) {
+async function sessionSnapshot(sessionId, publicKey, secretKey, name = null, hot = false) {
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const sid = validatePathSegment(sessionId, 'sessionId');
-  const data = { ephemeral };
+  const data = { hot: Boolean(hot) };
   if (name) {
     data.name = name;
   }
@@ -1759,10 +1759,16 @@ async function exportServiceEnv(serviceId, publicKey, secretKey) {
  * Args:
  *   serviceId: Service ID to redeploy
  *   bootstrap: Optional new bootstrap script content or URL
+ *   inputFiles: Optional array of {filename, content} objects (content is base64-encoded)
  *
  * Returns: Promise<Object> (redeploy confirmation)
  */
-async function redeployService(serviceId, bootstrap = null, publicKey, secretKey) {
+async function redeployService(serviceId, bootstrap = null, inputFiles = null, publicKey, secretKey) {
+  if (inputFiles !== null && inputFiles !== undefined && !Array.isArray(inputFiles)) {
+    secretKey = publicKey;
+    publicKey = inputFiles;
+    inputFiles = null;
+  }
   [publicKey, secretKey] = resolveCredentials(publicKey, secretKey);
   const data = {};
   if (bootstrap) {
@@ -1771,6 +1777,9 @@ async function redeployService(serviceId, bootstrap = null, publicKey, secretKey
     } else {
       data.bootstrap_content = bootstrap;
     }
+  }
+  if (Array.isArray(inputFiles) && inputFiles.length > 0) {
+    data.input_files = inputFiles;
   }
   return makeRequest('POST', `/services/${validatePathSegment(serviceId, 'serviceId')}/redeploy`, publicKey, secretKey, data);
 }
@@ -3467,7 +3476,18 @@ async function handleService(opts) {
     if (opts.bootstrapFile) {
       bootstrap = fs.readFileSync(opts.bootstrapFile, 'utf-8');
     }
-    await redeployService(opts.redeploy, bootstrap, pk, sk);
+    let inputFiles = null;
+    if (opts.files && opts.files.length > 0) {
+      inputFiles = [];
+      for (const fpath of opts.files) {
+        const content = fs.readFileSync(fpath);
+        inputFiles.push({
+          filename: path.basename(fpath),
+          content: content.toString('base64'),
+        });
+      }
+    }
+    await redeployService(opts.redeploy, bootstrap, inputFiles, pk, sk);
     console.log(`Service ${opts.redeploy} redeployed.`);
     return;
   }

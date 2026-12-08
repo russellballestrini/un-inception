@@ -3780,6 +3780,14 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 
 	// Redeploy service
 	if fs.redeploy != "" {
+		bootstrap := fs.bootstrap
+		if fs.bootstrapFile != "" {
+			content, err := readFileContents(fs.bootstrapFile)
+			if err != nil {
+				return cliError(fmt.Sprintf("cannot read bootstrap file: %s", err), ExitGeneralError)
+			}
+			bootstrap = content
+		}
 		var inputFiles []InputFile
 		if len(opts.Files) > 0 {
 			var err error
@@ -3788,7 +3796,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 				return cliErrorFrom(err, ExitGeneralError)
 			}
 		}
-		_, err := RedeployService(creds, fs.redeploy, fs.bootstrap, inputFiles)
+		_, err := RedeployService(creds, fs.redeploy, bootstrap, inputFiles)
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}

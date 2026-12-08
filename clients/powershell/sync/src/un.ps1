@@ -531,10 +531,11 @@ function Build-EnvContent {
 $MAX_ENV_CONTENT_SIZE = 65536
 
 function Invoke-ServiceRedeploy {
-    param($ServiceId, $Bootstrap = $null)
+    param($ServiceId, $Bootstrap = $null, $BootstrapContent = $null)
 
     $payload = @{}
     if ($Bootstrap) { $payload["bootstrap"] = $Bootstrap }
+    if ($BootstrapContent) { $payload["bootstrap_content"] = $BootstrapContent }
     $body = if ($payload.Count -gt 0) { $payload | ConvertTo-Json -Compress } else { "{}" }
     return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/redeploy" -Method "POST" -Body $body
 }
@@ -953,6 +954,31 @@ function Invoke-Session {
     }
 
     $payload = Add-TargetOs -Payload @{ shell = $shell }
+    if ($CmdArgs -contains "--network" -or $CmdArgs -contains "-n") {
+        $nIdx = if ($CmdArgs -contains "--network") { [array]::IndexOf($CmdArgs, "--network") } else { [array]::IndexOf($CmdArgs, "-n") }
+        if ($nIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$nIdx + 1]) {
+            Write-Error "Error: --network requires a mode"
+            exit 1
+        }
+        $payload["network_mode"] = $CmdArgs[$nIdx + 1]
+    }
+    if ($CmdArgs -contains "--vcpu" -or $CmdArgs -contains "-v") {
+        $vIdx = if ($CmdArgs -contains "--vcpu") { [array]::IndexOf($CmdArgs, "--vcpu") } else { [array]::IndexOf($CmdArgs, "-v") }
+        if ($vIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$vIdx + 1]) {
+            Write-Error "Error: --vcpu requires a value"
+            exit 1
+        }
+        $vStr = "$($CmdArgs[$vIdx + 1])"
+        $vcpuValue = 0
+        if ($vStr -match '^[0-9]+$') {
+            try { $vcpuValue = [int]$vStr } catch { $vcpuValue = 0 }
+        }
+        if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
+            Write-Error "Error: vCPU must be between 1 and 8"
+            exit 1
+        }
+        $payload["vcpu"] = $vcpuValue
+    }
     if ($inputFiles.Count -gt 0) {
         $payload["input_files"] = $inputFiles
     }
@@ -1993,7 +2019,22 @@ function Invoke-Service {
             }
             $bootstrap = $CmdArgs[$bIdx + 1]
         }
-        Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap | Out-Null
+        $bootstrapContent = $null
+        if ($CmdArgs -contains "--bootstrap-file") {
+            $bfIdx = [array]::IndexOf($CmdArgs, "--bootstrap-file")
+            if ($bfIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$bfIdx + 1]) {
+                Write-Error "Error: --bootstrap-file requires a path"
+                exit 1
+            }
+            $bootstrapFile = $CmdArgs[$bfIdx + 1]
+            if (Test-Path $bootstrapFile) {
+                $bootstrapContent = Get-Content -Raw $bootstrapFile
+            } else {
+                Write-Error "Error: Bootstrap file not found: $bootstrapFile"
+                exit 1
+            }
+        }
+        Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap -BootstrapContent $bootstrapContent | Out-Null
         Write-Host "`e[32mService redeployed: $serviceId`e[0m"
         return
     }
@@ -2166,6 +2207,33 @@ function Invoke-Service {
                 # @(...) so a single domain still serializes as a JSON array
                 $payload["custom_domains"] = @($domains)
             }
+        }
+
+        if ($CmdArgs -contains "--network" -or $CmdArgs -contains "-n") {
+            $nIdx = if ($CmdArgs -contains "--network") { [array]::IndexOf($CmdArgs, "--network") } else { [array]::IndexOf($CmdArgs, "-n") }
+            if ($nIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$nIdx + 1]) {
+                Write-Error "Error: --network requires a mode"
+                exit 1
+            }
+            $payload["network_mode"] = $CmdArgs[$nIdx + 1]
+        }
+
+        if ($CmdArgs -contains "--vcpu" -or $CmdArgs -contains "-v") {
+            $vIdx = if ($CmdArgs -contains "--vcpu") { [array]::IndexOf($CmdArgs, "--vcpu") } else { [array]::IndexOf($CmdArgs, "-v") }
+            if ($vIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$vIdx + 1]) {
+                Write-Error "Error: --vcpu requires a value"
+                exit 1
+            }
+            $vStr = "$($CmdArgs[$vIdx + 1])"
+            $vcpuValue = 0
+            if ($vStr -match '^[0-9]+$') {
+                try { $vcpuValue = [int]$vStr } catch { $vcpuValue = 0 }
+            }
+            if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
+                Write-Error "Error: vCPU must be between 1 and 8"
+                exit 1
+            }
+            $payload["vcpu"] = $vcpuValue
         }
 
         # Parse input files

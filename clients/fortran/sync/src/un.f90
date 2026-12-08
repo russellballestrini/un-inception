@@ -1947,6 +1947,7 @@ contains
         character(len=1024) :: input_files, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
         character(len=2048) :: svc_domains
+        character(len=256) :: svc_ports, svc_network
         character(len=1024) :: boot_file
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
@@ -1956,6 +1957,8 @@ contains
         list_mode = .false.
         hot_mode = .false.
         svc_domains = ''
+        svc_ports = ''
+        svc_network = ''
         boot_file = ''
         bootstrap = ''
         snap_name = ''
@@ -2000,6 +2003,27 @@ contains
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, svc_domains)
                     i = i + 1
+                end if
+            else if (trim(arg) == '--ports') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, svc_ports)
+                    i = i + 1
+                else
+                    write(0, '(A)') 'Error: --ports requires a value'
+                    stop 1
+                end if
+            else if (trim(arg) == '-n' .or. trim(arg) == '--network') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, svc_network)
+                    i = i + 1
+                else
+                    write(0, '(A)') 'Error: -n/--network requires a value: zerotrust or semitrusted'
+                    stop 1
+                end if
+                if (trim(svc_network) /= 'zerotrust' .and. trim(svc_network) /= 'semitrusted') then
+                    write(0, '(A,A,A)') 'Error: invalid network mode ''', trim(svc_network), &
+                        ''' (expected zerotrust or semitrusted)'
+                    stop 1
                 end if
             else if (trim(arg) == '--bootstrap') then
                 if (i+1 <= arg_count()) then
@@ -2182,6 +2206,9 @@ contains
         call set_env('UN_VCPU', trim(vcpu_str))
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_DOMAINS', trim(svc_domains))
+        call set_env('UN_PORTS', trim(svc_ports))
+        call set_env('UN_NETWORK', trim(svc_network))
+        call set_env('UN_FILES', trim(input_files))
         call set_env('UN_BOOT_FILE', trim(boot_file))
         call set_env('UN_BOOT', trim(bootstrap))
         call set_env('UN_SNAP_NAME', trim(snap_name))
@@ -2293,12 +2320,19 @@ contains
                 'printf "\033[32m%s\033[0m\n" "Service unfreezing: $UN_ID"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'redeploy' .and. len_trim(service_id) > 0) then
-            write(full_cmd, '(30A)') &
+            write(full_cmd, '(60A)') &
+                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; rest="$UN_FILES,"; ', &
+                'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ', &
+                '[ -n "$f" ] || continue; ', &
+                '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
+                'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename -- "$f")" ', &
+                '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
-                'BODY=$(jq -cn --arg b "$UN_BOOT" --arg bc "$BC" ', &
+                'BODY=$(jq -sc --arg b "$UN_BOOT" --arg bc "$BC" ', &
                 '''{} + (if $b != "" then {bootstrap: $b} else {} end) + ', &
-                '(if $bc != "" then {bootstrap_content: $bc} else {} end)'') || exit 1; ', &
+                '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
+                '(if length > 0 then {input_files: .} else {} end)'' "$FL") || exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services/$UN_ID/redeploy:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
@@ -2501,20 +2535,32 @@ contains
                 '[ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi'
             call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
-            ! --bootstrap-file contents ride along as bootstrap_content
-            write(full_cmd, '(60A)') &
+            ! --bootstrap-file -> bootstrap_content; -f -> input_files; --ports -> ports; -n -> network_mode
+            write(full_cmd, '(100A)') &
+                'FL=$(mktemp) || exit 1; trap ''rm -f "$FL"'' EXIT; rest="$UN_FILES,"; ', &
+                'while [ -n "$rest" ]; do f="${rest%%,*}"; rest="${rest#*,}"; ', &
+                '[ -n "$f" ] || continue; ', &
+                '[ -f "$f" ] && [ -r "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
+                'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename -- "$f")" ', &
+                '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
-                'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
+                'BODY=$(jq -sc --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
+                '--arg p "$UN_PORTS" --arg net "$UN_NETWORK" ', &
                 '--arg b "$UN_BOOT" --arg bc "$BC" --arg t "$UN_STYPE" --arg v "$UN_VCPU" ''{name: $n} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
                 '(if $t != "" then {service_type: $t} else {} end) + ', &
                 '(if $v != "" then {vcpu: ($v | tonumber)} else {} end) + ', &
+                '(if $p != "" then {ports: ($p | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) | ', &
+                'map(select(. != "")) | if length == 0 then error("invalid ports") else . end | ', &
+                'map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | ', &
+                'if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end) + ', &
+                '(if $net != "" then {network_mode: $net} else {} end) + ', &
                 '(if $b != "" then {bootstrap: $b} else {} end) + ', &
                 '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | ', &
-                'map(ltrimstr(" ") | rtrimstr(" ")) | map(select(. != "")))} else {} end)'') ', &
-                '|| exit 1; ', &
+                'map(ltrimstr(" ") | rtrimstr(" ")) | map(select(. != "")))} else {} end) + ', &
+                '(if length > 0 then {input_files: .} else {} end)'' "$FL") || exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services:$BODY" | sh -c "$UNSB_HMAC"); ', &
                 'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
