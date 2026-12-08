@@ -11942,10 +11942,9 @@ unsandbox_result_t *parse_execute_response(const char *json) {
         result->execution_time = 0.0;
     }
 
-    if (success_flag >= 0)
-        result->success = success_flag;
-    else
-        result->success = (result->exit_code == 0 && !result->error_message);
+    /* Non-zero exit_code or top-level error always means execution failed,
+       even when the API envelope carries "success": true (HTTP/request ok). */
+    result->success = (result->exit_code == 0 && !result->error_message && success_flag != 0);
 
     return result;
 }

@@ -1924,6 +1924,11 @@ static void test_parse_execute_response(void) {
     CHECK(r4 != NULL && r4->exit_code == 3 && r4->success == 0, "non-zero exit_code -> not success");
     unsandbox_free_result(r4);
 
+    unsandbox_result_t *r4b = parse_execute_response("{\"success\":true,\"exit_code\":3,\"stderr\":\"boom\"}");
+    CHECK(r4b != NULL && r4b->exit_code == 3 && r4b->success == 0,
+          "non-zero exit_code beats envelope \"success\": true");
+    unsandbox_free_result(r4b);
+
     unsandbox_result_t *r5 = parse_execute_response("{\"error\":\"timeout\"}");
     CHECK(r5 != NULL && r5->success == 0 && r5->exit_code == -1 && r5->error_message &&
           strcmp(r5->error_message, "timeout") == 0,
