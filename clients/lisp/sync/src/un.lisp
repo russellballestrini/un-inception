@@ -182,6 +182,21 @@
        (some (lambda (p) (and (>= (length h) (length p)) (string-equal p h :end2 (length p))))
              *curl-secret-headers*)))
 
+(defun strip-header-ctl (value)
+  "VALUE with every control char (code < 32 or = 127) dropped, so a header
+   value can never smuggle CR/LF into extra headers or curl config lines."
+  (remove-if (lambda (c) (let ((code (char-code c))) (or (< code 32) (= code 127))))
+             (or value "")))
+
+(defun secret-header (text)
+  "A secret header for our dedicated header list: a (:secret-header . TEXT)
+   cons that call-with-curl-config writes into a private -K config. It is not
+   a string, so it can never be launched as a curl argv element by accident."
+  (cons :secret-header (strip-header-ctl text)))
+
+(defun secret-header-entry-p (x)
+  (and (consp x) (eq (car x) :secret-header)))
+
 (defun curl-config-quote (value)
   "VALUE as a double-quoted curl config string: CR/LF/NUL dropped, backslash and quote escaped."
   (with-output-to-string (out)
@@ -198,9 +213,11 @@
   (let ((argv '()) (lines '()))
     (loop while args
           do (let ((a (pop args)))
-               (if (and (equal a "-H") args (secret-header-p (first args)))
-                   (push (format nil "header = ~a~%" (curl-config-quote (pop args))) lines)
-                   (push a argv))))
+               (cond ((secret-header-entry-p a)
+                      (push (format nil "header = ~a~%" (curl-config-quote (strip-header-ctl (cdr a)))) lines))
+                     ((and (equal a "-H") args (secret-header-p (first args)))
+                      (push (format nil "header = ~a~%" (curl-config-quote (strip-header-ctl (pop args)))) lines))
+                     (t (push a argv)))))
     (values (nreverse argv) (format nil "~{~a~}" (nreverse lines)))))
 
 (defun call-with-curl-config (args fn)
@@ -425,8 +442,8 @@
         (uiop:quit 1))
       ;; Retry the request with sudo headers
       (let* ((auth-headers (build-auth-headers public-key secret-key method endpoint (or body "")))
-             (sudo-headers (list "-H" (format nil "X-Sudo-OTP: ~a" otp)
-                                 "-H" (format nil "X-Sudo-Challenge: ~a" (or challenge-id ""))))
+             ;; dedicated secret header list: rides the private -K config, never argv
+             (sudo-headers (sudo-header-list otp challenge-id))
              (method-args (cond
                            ((string= method "DELETE") (list "-X" "DELETE"))
                            ((string= method "POST") (list "-X" "POST"))
@@ -707,10 +724,16 @@
   (if secret-key
       (let* ((timestamp (write-to-string (- (get-universal-time) 2208988800)))
              (signature (make-signature secret-key timestamp method path body)))
-        (list "-H" (format nil "Authorization: Bearer ~a" public-key)
-              "-H" (format nil "X-Timestamp: ~a" timestamp)
-              "-H" (format nil "X-Signature: ~a" signature)))
-      (list "-H" (format nil "Authorization: Bearer ~a" public-key))))
+        (list (secret-header (format nil "Authorization: Bearer ~a" (strip-header-ctl public-key)))
+              (secret-header (format nil "X-Timestamp: ~a" timestamp))
+              (secret-header (format nil "X-Signature: ~a" signature))))
+      (list (secret-header (format nil "Authorization: Bearer ~a" (strip-header-ctl public-key))))))
+
+(defun sudo-header-list (otp challenge-id)
+  "X-Sudo-OTP / X-Sudo-Challenge as a dedicated secret header list (control
+   chars stripped) for run-curl's private -K config; never argv."
+  (list (secret-header (format nil "X-Sudo-OTP: ~a" (strip-header-ctl otp)))
+        (secret-header (format nil "X-Sudo-Challenge: ~a" (strip-header-ctl challenge-id)))))
 
 (defun execute-cmd (file)
   (let* ((api-key (get-api-key))
@@ -1093,29 +1116,26 @@
    second value, the unsandbox-api-error (402 / credit-403 / 429, with its
    Retry-After and buy-credit URL) so key-rotate-cmd handles our OTP challenge
    file before reporting it.
-   OTP + challenge headers travel in a 0600 header file, never on a command line."
+   OTP + challenge headers (control chars stripped) ride run-curl's private
+   0600 -K config with the auth headers, never a command line."
   (let* ((endpoint "/keys/self/rotate-secret")
          (body "{}")
          (auth-headers (build-auth-headers public-key secret-key "POST" endpoint body))
-         (hdr-file nil)
+         (sudo-headers (when otp (sudo-header-list otp challenge)))
          (body-file nil))
     (unwind-protect
          (progn
            (setf body-file (write-temp-file body))
-           (when otp (setf hdr-file (make-private-temp-path "sudo")))
-           (when hdr-file
-             (write-private-file hdr-file (format nil "X-Sudo-OTP: ~a~%X-Sudo-Challenge: ~a~%" otp (or challenge ""))))
            (handler-case
                (parse-response-with-status
                 (run-curl (append (list "curl" "-s" "-w" "\\n%{http_code}" "-X" "POST"
                                         (format nil "~a~a" *api-base* endpoint)
                                         "-H" "Content-Type: application/json")
                                   auth-headers
-                                  (when hdr-file (list "-H" (format nil "@~a" hdr-file)))
+                                  sudo-headers
                                   (list "--data-binary" (format nil "@~a" body-file)))))
              (unsandbox-api-error (e)
                (values (cons "" (api-error-status e)) e))))
-      (when (and hdr-file (probe-file hdr-file)) (delete-file hdr-file))
       (delete-temp-file body-file))))
 
 (defun rotate-fail (resp-body http-code)
@@ -1280,7 +1300,7 @@
 
 (defun snapshot-clone (id clone-type name ports shell)
   (let* ((api-key (get-api-key))
-         (type-json (format nil "\"clone_type\":\"~a\"" (escape-json clone-type)))
+         (type-json (format nil "\"type\":\"~a\"" (escape-json clone-type)))
          (name-json (if name (format nil ",\"name\":\"~a\"" (escape-json name)) ""))
          (ports-json (if ports (format nil ",\"ports\":[~a]" (ports-csv ports)) ""))
          (shell-json (if shell (format nil ",\"shell\":\"~a\"" (escape-json shell)) ""))

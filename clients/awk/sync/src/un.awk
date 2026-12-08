@@ -486,6 +486,36 @@ function get_extension(filename) {
     return ""
 }
 
+# Comma-separated ports as a JSON-safe list of integers 1..65535 (normalised);
+# anything else prints an error to stderr and exits 1 before JSON splicing.
+function ports_csv(ports    , parts, n, i, p, out) {
+    n = split(ports, parts, ",")
+    out = ""
+    for (i = 1; i <= n; i++) {
+        p = parts[i]
+        gsub(/^[ \t]+|[ \t]+$/, "", p)
+        if (p !~ /^[0-9]+$/ || length(p) > 5 || p + 0 < 1 || p + 0 > 65535) {
+            print "Error: invalid ports '" ports "' (expected comma-separated integers 1-65535)" > "/dev/stderr"
+            exit 1
+        }
+        out = out (i > 1 ? "," : "") (p + 0)
+    }
+    if (n < 1) {
+        print "Error: invalid ports '" ports "' (expected comma-separated integers 1-65535)" > "/dev/stderr"
+        exit 1
+    }
+    return out
+}
+
+# vcpu as a positive integer; anything else prints an error and exits 1.
+function vcpu_int(vcpu) {
+    if (vcpu !~ /^[0-9]+$/ || vcpu + 0 <= 0) {
+        print "Error: invalid vcpu '" vcpu "' (expected a positive integer)" > "/dev/stderr"
+        exit 1
+    }
+    return vcpu + 0
+}
+
 # JSON string escape: \ " \n \r \t \b \f, every other C0 control as \u00XX.
 function escape_json(s    , out, i, c, n) {
     gsub(/\\/, "\\\\", s)
@@ -678,7 +708,7 @@ function session_boost(id, vcpu    , timestamp, signature, sig_input, sig_cmd, e
     get_api_keys()
     endpoint = "/sessions/" id "/boost"
     if (vcpu == "") vcpu = 2
-    json = "{\"vcpu\":" vcpu "}"
+    json = "{\"vcpu\":" vcpu_int(vcpu) "}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
@@ -994,7 +1024,7 @@ function service_destroy(id    , timestamp, signature, sig_input, sig_cmd, endpo
 function service_resize(id, vcpu    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, ram) {
     get_api_keys()
     endpoint = "/services/" id
-    json = "{\"vcpu\":" vcpu "}"
+    json = "{\"vcpu\":" vcpu_int(vcpu) "}"
 
     # Write to temp file
     tmp = body_file(json)
@@ -1132,11 +1162,11 @@ function session_create(shell, network, vcpu, input_files    , json, tmp, timest
     json = "{\"shell\":\"" escape_json(shell != "" ? shell : "bash") "\"" os_json(TARGET_OS)
 
     if (network != "") {
-        json = json ",\"network\":\"" escape_json(network) "\""
+        json = json ",\"network_mode\":\"" escape_json(network) "\""
     }
 
     if (vcpu != "") {
-        json = json ",\"vcpu\":" vcpu
+        json = json ",\"vcpu\":" vcpu_int(vcpu)
     }
 
     # Add input_files if provided
@@ -1175,21 +1205,23 @@ function session_create(shell, network, vcpu, input_files    , json, tmp, timest
     print response
 }
 
-function service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files, unfreeze_on_demand    , json, tmp, timestamp, signature, sig_input, sig_cmd, boot_content, line, input_files_json, response) {
+function service_create(name, ports, domains, service_type, bootstrap, bootstrap_file, input_files, unfreeze_on_demand    , json, tmp, timestamp, signature, sig_input, sig_cmd, boot_content, line, input_files_json, response, domain_arr, n_dom, i) {
     get_api_keys()
 
     # Build JSON payload
     json = "{\"name\":\"" escape_json(name) "\"" os_json(TARGET_OS)
 
     if (ports != "") {
-        json = json ",\"ports\":[" ports "]"
+        json = json ",\"ports\":[" ports_csv(ports) "]"
     }
 
     if (domains != "") {
         # Split domains by comma and build array
-        split(domains, domain_arr, ",")
+        # Numeric order: for (i in arr) walks in hash order and could emit
+        # a leading comma (,"domains":[,"b","a"]).
+        n_dom = split(domains, domain_arr, ",")
         json = json ",\"domains\":["
-        for (i in domain_arr) {
+        for (i = 1; i <= n_dom; i++) {
             if (i > 1) json = json ","
             json = json "\"" escape_json(domain_arr[i]) "\""
         }
@@ -1812,7 +1844,7 @@ function snapshot_clone(id, clone_type, name    , timestamp, signature, sig_inpu
     get_api_keys()
     endpoint = "/snapshots/" id "/clone"
     if (clone_type == "") clone_type = "session"
-    json = "{\"clone_type\":\"" clone_type "\""
+    json = "{\"type\":\"" escape_json(clone_type) "\""
     if (name != "") {
         json = json ",\"name\":\"" escape_json(name) "\""
     }
@@ -2018,7 +2050,7 @@ function image_spawn(id, name, ports    , endpoint, json, tmp, timestamp, signat
     }
     if (ports != "") {
         if (name != "") json = json ","
-        json = json "\"ports\":[" ports "]"
+        json = json "\"ports\":[" ports_csv(ports) "]"
     }
     json = json "}"
     tmp = body_file(json)
