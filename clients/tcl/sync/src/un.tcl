@@ -948,7 +948,7 @@ namespace eval Un {
         return [api_request_json "/services/[path_id $service_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""}} {
+    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""}} {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
@@ -968,6 +968,14 @@ namespace eval Un {
         if {[llength $domain_items] > 0} {
             set body [string trimright $body "\}"]
             append body ",\"custom_domains\":\[[join $domain_items ,]\]\}"
+        }
+        if {$service_type ne ""} {
+            set body [string trimright $body "\}"]
+            append body ",\"service_type\":[::json::write string $service_type]\}"
+        }
+        if {$bootstrap_content ne ""} {
+            set body [string trimright $body "\}"]
+            append body ",\"bootstrap_content\":[::json::write string $bootstrap_content]\}"
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -1785,6 +1793,10 @@ Requires a partner API key with log access enabled."
         set name ""
         set ports ""
         set domains ""
+        set service_type ""
+        set bootstrap ""
+        set bootstrap_file ""
+        set bootstrap_content ""
         set snap_name ""
         set hot false
         set svc_vcpu ""
@@ -1808,6 +1820,21 @@ Requires a partner API key with log access enabled."
                 --name { incr i; set name [lindex $args $i] }
                 --ports { incr i; set ports [lindex $args $i] }
                 --domains { incr i; set domains [lindex $args $i] }
+                --type { incr i; set service_type [lindex $args $i] }
+                --bootstrap { incr i; set bootstrap [lindex $args $i] }
+                --bootstrap-file { incr i; set bootstrap_file [lindex $args $i] }
+            }
+        }
+
+        if {$bootstrap_file ne ""} {
+            if {[catch {
+                set fh [open $bootstrap_file r]
+                fconfigure $fh -encoding utf-8
+                set bootstrap_content [read $fh]
+                close $fh
+            } err]} {
+                puts stderr "${RED}Error: cannot read bootstrap file: $bootstrap_file${RESET}"
+                exit 1
             }
         }
 
@@ -1868,11 +1895,11 @@ Requires a partner API key with log access enabled."
             }
             default {
                 if {$name ne ""} {
-                    set result [service_create $name $ports "" "" "" "" $domains]
+                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content]
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }

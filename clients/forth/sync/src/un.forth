@@ -558,7 +558,7 @@ variable pa-i
     \ HTTP 202 {job_id} (pending / running, or no stdout yet): poll GET
     \ /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff until a
     \ terminal status, giving up loudly after 600 s
-    s\" JID=$(jq -r 'select(((.job_id // \"\") | tostring) != \"\" and ((.stdout // .result.stdout) == null or .status == \"pending\" or .status == \"running\")) | .job_id' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
+    s\" JID=$(jq -r 'select(((.job_id // \"\") | tostring) != \"\" and ((.stdout // .result.stdout) == null or .status == \"pending\" or .status == \"running\" or .status == \"queued\")) | .job_id' \"$RESP_FILE\" 2>/dev/null)" r@ write-line throw
     s\" if [ -n \"$JID\" ]; then" r@ write-line throw
     s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
     s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw

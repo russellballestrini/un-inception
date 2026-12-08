@@ -2743,7 +2743,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
     if (!resize.empty()) {
         require_path_id(resize);
         if (vcpu <= 0) {
-            cerr << RED << "Error: --resize requires -v <vcpu>" << RESET << endl;
+            cerr << RED << "Error: --resize requires -v/--vcpu <vcpu>" << RESET << endl;
             exit(1);
         }
         ostringstream json;
@@ -3872,7 +3872,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--shell" && i+1 < argc) shell = argv[++i];
             else if (arg == "-f" && i+1 < argc) files.push_back(argv[++i]);
             else if (arg == "-n" && i+1 < argc) network = argv[++i];
-            else if (arg == "-v" && i+1 < argc) vcpu = stoi(argv[++i]);
+            else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
             else if (arg == "--tmux") tmux = true;
             else if (arg == "--screen") screen = true;
             else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
@@ -3942,7 +3942,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--dump-bootstrap" && i+1 < argc) dump_bootstrap = argv[++i];
             else if (arg == "--dump-file" && i+1 < argc) dump_file = argv[++i];
             else if (arg == "-n" && i+1 < argc) network = argv[++i];
-            else if (arg == "-v" && i+1 < argc) vcpu = stoi(argv[++i]);
+            else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
             else if (arg == "--set-unfreeze-on-demand" && i+1 < argc) set_unfreeze_on_demand_id = argv[++i];
             else if (arg == "--enabled" && i+1 < argc) {
                 string val = argv[++i];
@@ -4026,7 +4026,7 @@ int main(int argc, char* argv[]) {
             artifacts = true;  // -o/--output implies -a
         }
         else if (arg == "-n" && i+1 < argc) network = argv[++i];
-        else if (arg == "-v" && i+1 < argc) vcpu = stoi(argv[++i]);
+        else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
         else if (arg == "-k" && i+1 < argc) public_key = argv[++i];
         else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         else if (arg[0] == '-') {

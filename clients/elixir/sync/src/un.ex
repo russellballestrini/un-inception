@@ -630,8 +630,13 @@ defmodule Un do
   # result. An unsafe job_id raises ArgumentError instead of reaching a URL path.
   defp service_execute_result(response, opts) do
     job_id = extract_json_value(response, "job_id")
+    status = extract_json_value(response, "status")
 
-    if job_id && not Regex.match?(~r/"stdout"\s*:/, response) do
+    # A queued / pending / running job is incomplete even if it carries a
+    # (partial) stdout: poll it rather than returning early.
+    if job_id &&
+         (status in ["queued", "pending", "running"] or
+            not Regex.match?(~r/"stdout"\s*:/, response)) do
       wait_job(validate_job_id!(job_id), opts)
     else
       parse_result(response)
@@ -1594,17 +1599,71 @@ defmodule Un do
   defp os_json(nil), do: ""
   defp os_json(os), do: ",\"os\":\"#{normalize_os(os)}\""
 
+  # Decode via mini_json and flatten a nested "result" so escaped quotes,
+  # newlines and GET /jobs {"result": {...}} payloads all survive; falls back
+  # to escape-aware field extraction when our body is not a JSON object.
   defp parse_result(response) do
-    %{
-      success: extract_json_int(response, "exit_code") == 0,
-      stdout: extract_json_value(response, "stdout") || "",
-      stderr: extract_json_value(response, "stderr") || "",
-      exit_code: extract_json_int(response, "exit_code") || 0,
-      job_id: extract_json_value(response, "job_id"),
-      language: extract_json_value(response, "language"),
-      execution_time: nil
-    }
+    case safe_mini_json(response) do
+      %{} = m ->
+        job = unwrap_job_result(m)
+        exit_code = if is_integer(job["exit_code"]), do: job["exit_code"], else: nil
+
+        %{
+          success: exit_code == 0,
+          stdout: json_string_or_nil(job["stdout"]) || "",
+          stderr: json_string_or_nil(job["stderr"]) || "",
+          exit_code: exit_code || 0,
+          job_id: json_string_or_nil(job["job_id"]),
+          language: json_string_or_nil(job["language"]),
+          execution_time: nil
+        }
+
+      _ ->
+        %{
+          success: extract_json_int(response, "exit_code") == 0,
+          stdout: extract_json_value(response, "stdout") || "",
+          stderr: extract_json_value(response, "stderr") || "",
+          exit_code: extract_json_int(response, "exit_code") || 0,
+          job_id: extract_json_value(response, "job_id"),
+          language: extract_json_value(response, "language"),
+          execution_time: nil
+        }
+    end
   end
+
+  defp json_string_or_nil(v) when is_binary(v), do: v
+  defp json_string_or_nil(_), do: nil
+
+  # mini_json that never raises: nil for empty / malformed / non-binary input
+  defp safe_mini_json(s) when is_binary(s) do
+    try do
+      mini_json(s)
+    rescue
+      _ -> nil
+    catch
+      _, _ -> nil
+    end
+  end
+
+  defp safe_mini_json(_), do: nil
+
+  # GET /jobs/:id may nest stdout/stderr/exit_code/artifacts under "result":
+  # merge that inner map over our top level, keeping top-level "status" and
+  # "job_id" when our inner map lacks them.
+  defp unwrap_job_result(job) when is_map(job) do
+    if not Map.has_key?(job, "stdout") and is_map(job["result"]) do
+      inner = job["result"]
+      merged = Map.merge(job, inner)
+
+      Enum.reduce(["status", "job_id"], merged, fn k, acc ->
+        if Map.has_key?(inner, k) or not Map.has_key?(job, k), do: acc, else: Map.put(acc, k, job[k])
+      end)
+    else
+      job
+    end
+  end
+
+  defp unwrap_job_result(job), do: job
 
   defp extract_json_int(json_str, key) do
     case Regex.run(~r/"#{key}"\s*:\s*(-?\d+)/, json_str) do
@@ -1815,7 +1874,7 @@ defmodule Un do
 
       cli_poll_job(api_key, job_id, 0)
     else
-      result
+      unwrap_job_result(result)
     end
   end
 
@@ -1832,7 +1891,7 @@ defmodule Un do
     job = cli_decode_json(curl_get(api_key, "/jobs/#{job_id}"))
 
     if job["status"] in @terminal_job_statuses do
-      job
+      unwrap_job_result(job)
     else
       cli_poll_job(api_key, job_id, n + 1)
     end
@@ -2830,10 +2889,49 @@ defmodule Un do
     end
   end
 
-  defp extract_json_value(json_str, key) do
-    case Regex.run(~r/"#{key}"\s*:\s*"([^"]*)"/, json_str) do
-      [_, value] -> value
-      _ -> nil
+  # String value of key: decoded via mini_json (top level first, then a nested
+  # "result" map), else an escape-aware scan of a partial / non-object body.
+  defp extract_json_value(json_str, key) when is_binary(json_str) do
+    case safe_mini_json(json_str) do
+      %{} = m ->
+        case m[key] do
+          v when is_binary(v) ->
+            v
+
+          _ ->
+            nested =
+              case m["result"] do
+                %{} = r -> json_string_or_nil(r[key])
+                _ -> nil
+              end
+
+            # Deeper nesting (e.g. {"service": {...}}): first string match, as before
+            nested || scan_json_string_field(json_str, key)
+        end
+
+      _ ->
+        scan_json_string_field(json_str, key)
+    end
+  end
+
+  defp extract_json_value(_, _), do: nil
+
+  # Find "key" : "..." and decode our string with jstr (handles \" \\ \/ \n
+  # \t \r \b \f \uXXXX); nil when absent, not a string, or unterminated.
+  defp scan_json_string_field(json_str, key) do
+    case Regex.run(~r/"#{Regex.escape(key)}"\s*:\s*"/, json_str, return: :index) do
+      [{start, len}] ->
+        rest = binary_part(json_str, start + len, byte_size(json_str) - start - len)
+
+        try do
+          {v, _} = jstr(rest, [])
+          v
+        rescue
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
 

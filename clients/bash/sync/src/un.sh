@@ -773,6 +773,8 @@ service_create() {
     local target_os="${5:-$TARGET_OS}"
     # Comma-separated custom domains
     local domains="${6:-}"
+    # Optional service type (e.g. minecraft, mumble, teamspeak)
+    local service_type="${7:-}"
 
     local body
     body=$(jq -n --arg name "$name" '{name: $name}')
@@ -789,6 +791,9 @@ service_create() {
     fi
     if [ -n "$domains" ]; then
         body=$(echo "$body" | jq --arg d "$domains" '. + {custom_domains: ($d | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}')
+    fi
+    if [ -n "$service_type" ]; then
+        body=$(echo "$body" | jq --arg t "$service_type" '. + {service_type: $t}')
     fi
 
     api_request "POST" "/services" "$body"
@@ -2047,6 +2052,7 @@ cmd_service() {
     local bootstrap=""
     local bootstrap_file=""
     local domains=""
+    local service_type=""
     local snapshot_name=""
     local hot="false"
     local svc_vcpu=""
@@ -2071,6 +2077,7 @@ cmd_service() {
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
             --domains) domains="$2"; shift ;;
+            --type) service_type="$2"; shift ;;
             --bootstrap) bootstrap="$2"; shift ;;
             --bootstrap-file) bootstrap_file="$2"; shift ;;
             -f|--file) files+=("$2"); shift ;;
@@ -2169,7 +2176,7 @@ cmd_service() {
         *)
             if [ -n "$name" ]; then
                 local result
-                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains")
+                result=$(service_create "$name" "$ports" "$bootstrap" "$input_files_json" "$TARGET_OS" "$domains" "$service_type")
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
@@ -2410,6 +2417,7 @@ Service options:
   --resize ID   Resize service (requires -v/--vcpu N, 1-8)
   --name NAME   Create service with name
   --ports PORTS Service ports (comma-separated)
+  --type TYPE   Service type (e.g. minecraft, mumble)
   --bootstrap CMD       Bootstrap command
   --bootstrap-file FILE Bootstrap from file
   -f, --file FILE       Add input file (can repeat)
