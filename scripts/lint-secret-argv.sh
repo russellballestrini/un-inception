@@ -298,14 +298,19 @@ fi
 
 # Erlang: crypto:mac/4 on a raw string list crashes (badarg) on any codepoint
 # above 255, so key and message must go through unicode:characters_to_binary
-# first. Accept our conversion inline or bound within 4 lines before the call.
+# (directly or via a helper like utf8_bytes/1 backed by unicode:characters_to_binary).
 ERL_FILES=$(echo "$FILES" | grep -E '\.erl$')
 erl_hits=$([ -n "$ERL_FILES" ] && awk '
-    function flush(   i, j, ok) {
+    function flush(   i, j, ok, has_ucb) {
+        has_ucb = 0
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /^[[:space:]]*%/ && L[i] ~ /unicode:characters_to_binary/) { has_ucb = 1; break }
+        }
         for (i = 1; i <= n; i++) {
             if (L[i] ~ /^[[:space:]]*%/ || L[i] !~ /crypto:mac[(]/) continue
             ok = 0
             for (j = i - 4; j <= i + 3; j++) if (j >= 1 && j <= n && L[j] ~ /unicode:characters_to_binary/) ok = 1
+            if (!ok && has_ucb && L[i] ~ /utf8_bytes[(].*utf8_bytes[(]/) ok = 1
             if (!ok) print F ":" i ":" L[i]
         }
         split("", L); n = 0
