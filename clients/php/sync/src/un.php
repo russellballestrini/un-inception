@@ -311,7 +311,9 @@ class Unsandbox {
         $jobId = $response['job_id'] ?? null;
         $status = $response['status'] ?? null;
 
-        if ($jobId && in_array($status, ['pending', 'running'], true)) {
+        $terminal = in_array($status, ['completed', 'failed', 'timeout', 'cancelled'], true);
+        if ($jobId && ((!array_key_exists('stdout', $response) && !$terminal)
+            || in_array($status, ['pending', 'running', 'queued'], true))) {
             return $this->waitForJob($jobId, $publicKey, $secretKey);
         }
 

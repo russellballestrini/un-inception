@@ -366,7 +366,9 @@ module UnAsync
         job_id = response['job_id']
         status = response['status']
 
-        if job_id && %w[pending running].include?(status)
+        if job_id &&
+           ((!response.key?('stdout') && !%w[completed failed timeout cancelled].include?(status)) ||
+            %w[pending running queued].include?(status))
           wait_for_job_sync(job_id, pk, sk)
         else
           response
@@ -3188,7 +3190,9 @@ module UnAsync
                  data = with_os({ language: language, code: code, return_artifact: true }, options[:os])
                  apply_execute_extras(data, **extras)
                  response = make_request_sync('POST', '/execute', pk, sk, data)
-                 if response['job_id'] && %w[pending running].include?(response['status'])
+                 if response['job_id'] &&
+                    ((!response.key?('stdout') && !%w[completed failed timeout cancelled].include?(response['status'])) ||
+                     %w[pending running queued].include?(response['status']))
                    wait_for_job_sync(response['job_id'], pk, sk)
                  else
                    response
@@ -3612,7 +3616,7 @@ module UnAsync
         # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
         # wraps to a false success), matching CLI execute.
         rc = result['exit_code'].to_i
-        exit(1) if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
+        rc = 1 if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
         exit(rc.between?(1, 255) ? rc : 1) if rc != 0
       elsif service_opts[:snapshot]
         snapshot_id = service_snapshot(

@@ -1068,7 +1068,9 @@ async function executeCode(language, code, publicKey, secretKey, opts = {}) {
   const jobId = response.job_id;
   const status = response.status;
 
-  if (jobId && ['pending', 'running'].includes(status)) {
+  const terminal = ['completed', 'failed', 'timeout', 'cancelled'];
+  if (jobId && ((response.stdout === undefined && !terminal.includes(status)) ||
+      ['pending', 'running', 'queued'].includes(status))) {
     return waitForJob(jobId, publicKey, secretKey);
   }
 
@@ -4346,7 +4348,9 @@ async function handleExecute(opts) {
 
   // If job_id returned, wait for completion
   let finalResult = result;
-  if (result.job_id && ['pending', 'running'].includes(result.status)) {
+  const terminalStates = ['completed', 'failed', 'timeout', 'cancelled'];
+  if (result.job_id && ((result.stdout === undefined && !terminalStates.includes(result.status)) ||
+      ['pending', 'running', 'queued'].includes(result.status))) {
     finalResult = await waitForJob(result.job_id, resolvedPk, resolvedSk);
   }
 
@@ -4374,9 +4378,17 @@ async function handleExecute(opts) {
     artifactFailures = saveArtifacts(finalResult.artifacts, opts.output);
   }
 
-  // Exit with code's exit code
-  if (finalResult.exit_code && finalResult.exit_code !== 0) {
-    process.exit(1);
+  // Propagate non-zero exit codes clamped into 1..255 (1 on failed/timeout/cancelled)
+  const execCode = Number(finalResult.exit_code);
+  let execExit = 0;
+  if (Number.isFinite(execCode) && execCode !== 0) {
+    const truncated = Math.trunc(execCode);
+    execExit = (truncated >= 1 && truncated <= 255) ? truncated : 1;
+  } else if (['failed', 'timeout', 'cancelled'].includes(finalResult.status)) {
+    execExit = 1;
+  }
+  if (execExit !== 0) {
+    process.exit(execExit);
   }
   if (artifactFailures > 0) {
     process.exit(1);

@@ -1340,9 +1340,12 @@ public class Un {
         // If we got a job_id, poll until completion
         Object jobIdObj = response.get("job_id");
         Object statusObj = response.get("status");
-        if (jobIdObj != null && statusObj != null) {
-            String status = statusObj.toString();
-            if ("pending".equals(status) || "running".equals(status)) {
+        if (jobIdObj != null) {
+            String status = statusObj != null ? statusObj.toString() : "";
+            boolean terminal = "completed".equals(status) || "failed".equals(status)
+                || "timeout".equals(status) || "cancelled".equals(status);
+            if ((!response.containsKey("stdout") && !terminal)
+                || "pending".equals(status) || "running".equals(status) || "queued".equals(status)) {
                 return waitForJob(jobIdObj.toString(), publicKey, secretKey, 0);
             }
         }

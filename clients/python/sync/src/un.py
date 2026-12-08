@@ -915,7 +915,11 @@ def execute_code(
     job_id = response.get("job_id")
     status = response.get("status")
 
-    if job_id and status in ("pending", "running"):
+    terminal = ("completed", "failed", "timeout", "cancelled")
+    if job_id and (
+        ("stdout" not in response and status not in terminal)
+        or status in ("pending", "running", "queued")
+    ):
         return wait_for_job(job_id, public_key, secret_key)
 
     return response

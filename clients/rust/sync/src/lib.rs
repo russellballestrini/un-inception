@@ -1669,7 +1669,12 @@ fn execute_code_with_extras(
     let response: ExecuteResponse = make_request("POST", "/execute", creds, Some(&body))?;
 
     // If job is still pending/running, poll until completion
-    if !response.job_id.is_empty() && (response.status == "pending" || response.status == "running") {
+    if !response.job_id.is_empty()
+        && (response.status == "pending"
+            || response.status == "running"
+            || response.status == "queued"
+            || (response.stdout.is_empty() && response.status.is_empty()))
+    {
         return wait_for_job(&response.job_id, creds, None);
     }
 
@@ -1723,7 +1728,12 @@ fn execute_code_with_artifacts(
     let raw: serde_json::Value = make_request("POST", "/execute", creds, Some(&body))?;
     let response: ExecuteResponse = serde_json::from_value(raw.clone())?;
 
-    if !response.job_id.is_empty() && (response.status == "pending" || response.status == "running") {
+    if !response.job_id.is_empty()
+        && (response.status == "pending"
+            || response.status == "running"
+            || response.status == "queued"
+            || (response.stdout.is_empty() && response.status.is_empty()))
+    {
         let result = wait_for_job(&response.job_id, creds, None)?;
         let path = format!("/jobs/{}", validate_path_segment(&response.job_id, "job_id")?);
         let job_raw: serde_json::Value = make_request("GET", &path, creds, None::<&()>)?;

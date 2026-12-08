@@ -269,7 +269,9 @@ module Un
       job_id = response['job_id']
       status = response['status']
 
-      if job_id && %w[pending running].include?(status)
+      if job_id &&
+         ((!response.key?('stdout') && !%w[completed failed timeout cancelled].include?(status)) ||
+          %w[pending running queued].include?(status))
         return wait_for_job(job_id, public_key: pk, secret_key: sk)
       end
 
@@ -3560,6 +3562,7 @@ module Un
         # Propagate the remote exit code (clamped to 1..255 so e.g. 256 never
         # wraps to a false success), matching CLI execute.
         rc = result['exit_code'].to_i
+        rc = 1 if rc.zero? && %w[failed timeout cancelled].include?(result['status'])
         exit(rc.between?(1, 255) ? rc : 1) if rc != 0
       elsif service_opts[:snapshot]
         snapshot_id = service_snapshot(

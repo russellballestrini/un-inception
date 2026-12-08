@@ -822,8 +822,11 @@ func executeRequest(creds *Credentials, data map[string]interface{}) <-chan Exec
 		}
 
 		// If we got a job_id with pending/running status, poll until completion
-		if jobID, ok := response["job_id"].(string); ok {
-			if status, ok := response["status"].(string); ok && (status == "pending" || status == "running") {
+		if jobID, ok := response["job_id"].(string); ok && jobID != "" {
+			status, _ := response["status"].(string)
+			_, hasStdout := response["stdout"]
+			isTerminal := status == "completed" || status == "failed" || status == "timeout" || status == "cancelled"
+			if (!hasStdout && !isTerminal) || status == "pending" || status == "running" || status == "queued" {
 				waitChan := WaitForJob(creds, jobID, 0)
 				waitResult := <-waitChan
 				resultChan <- ExecuteResult{Data: waitResult.Data, Err: waitResult.Err}

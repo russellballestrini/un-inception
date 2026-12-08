@@ -2143,8 +2143,11 @@ public static class Unsandbox
             string path = $"/jobs/{Unsandbox.ValidatePathSegment(jobId)}";
             Dictionary<string, object> result;
             string? status;
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
             while (true)
             {
+                if (deadline.Elapsed.TotalSeconds >= 600)
+                    throw new TimeoutException($"Job {jobId} did not finish within 600s");
                 Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
                 pollCount++;
                 result = ApiCall(path, HttpMethod.Get, null, pk, sk);
@@ -2152,6 +2155,8 @@ public static class Unsandbox
                 if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
                     break;
             }
+            // Terminal jobs may nest stdout/stderr/exit_code under "result"; flatten when absent.
+            result = UnwrapJobResult(result);
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),

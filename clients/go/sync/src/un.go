@@ -823,8 +823,11 @@ func ExecuteCode(creds *Credentials, language, code string) (map[string]interfac
 	}
 
 	// If we got a job_id, poll until completion
-	if jobID, ok := response["job_id"].(string); ok {
-		if status, ok := response["status"].(string); ok && (status == "pending" || status == "running") {
+	if jobID, ok := response["job_id"].(string); ok && jobID != "" {
+		status, _ := response["status"].(string)
+		_, hasStdout := response["stdout"]
+		isTerminal := status == "completed" || status == "failed" || status == "timeout" || status == "cancelled"
+		if (!hasStdout && !isTerminal) || status == "pending" || status == "running" || status == "queued" {
 			return WaitForJob(creds, jobID)
 		}
 	}

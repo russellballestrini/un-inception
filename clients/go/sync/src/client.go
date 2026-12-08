@@ -84,7 +84,8 @@ func (c *Client) ExecuteWithOpts(ctx context.Context, language, code, networkMod
 	result := toExecuteResult(resp)
 
 	// Poll only if the server explicitly returned an in-progress async job status
-	if result.JobID != "" && (result.Status == "pending" || result.Status == "running") {
+	if result.JobID != "" && (result.Status == "pending" || result.Status == "running" || result.Status == "queued" ||
+		(result.Stdout == "" && result.Status != "completed" && result.Status != "failed" && result.Status != "timeout" && result.Status != "cancelled")) {
 		polled, err := WaitForJobContext(ctx, c.Creds, result.JobID)
 		if err != nil {
 			return nil, err
@@ -157,7 +158,8 @@ func (c *Client) ShellExec(ctx context.Context, sessionID, command string) (*Exe
 	result := toExecuteResult(raw)
 
 	// Poll only if async
-	if result.JobID != "" && (result.Status == "pending" || result.Status == "running") {
+	if result.JobID != "" && (result.Status == "pending" || result.Status == "running" || result.Status == "queued" ||
+		(result.Stdout == "" && result.Status != "completed" && result.Status != "failed" && result.Status != "timeout" && result.Status != "cancelled")) {
 		polled, err := WaitForJobContext(ctx, c.Creds, result.JobID)
 		if err != nil {
 			return nil, err
