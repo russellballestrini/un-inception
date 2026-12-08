@@ -2614,12 +2614,9 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
 %% Drop CR/LF and other control chars so a value cannot inject header lines.
 strip_header_ctl(S) -> [C || C <- S, C >= 32, C =/= 127].
 
-%% String field from a JSON object, tolerant of whitespace around the colon.
+%% String field from a JSON object, escape-aware (delegates to extract_json_field/2).
 json_string_field(Json, Field) ->
-    case re:run(Json, "\"" ++ Field ++ "\"\\s*:\\s*\"([^\"]*)\"", [{capture, [1], list}]) of
-        {match, [Value]} -> Value;
-        nomatch -> ""
-    end.
+    extract_json_field(Json, Field).
 
 rotate_fail(Code, Resp) ->
     Error = json_string_field(Resp, "error"),
