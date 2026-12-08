@@ -844,7 +844,7 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
     return
 
   if execute != "":
-    let json = fmt"""{{"command":"{escapeJson(command)}"}}"""
+    let json = fmt"""{{"language":"bash","code":"{escapeJson(command)}"}}"""
     let path = fmt"/sessions/{execute}/execute"
     let authHeaders = buildAuthHeaders("POST", path, json, publicKey, secretKey)
     let cmd = fmt"""curl -s -X POST {apiUrl("/sessions/" & execute & "/execute")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""

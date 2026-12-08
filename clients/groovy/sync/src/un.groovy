@@ -1312,7 +1312,7 @@ def sessionUnboost(String sessionId, Map options = [:]) {
  */
 def sessionExecute(String sessionId, String command, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${sessionId}/shell", 'POST', [command: command], publicKey, secretKey)
+    return apiRequest("/sessions/${sessionId}/execute", 'POST', [language: 'bash', code: command], publicKey, secretKey)
 }
 
 // ============================================================================

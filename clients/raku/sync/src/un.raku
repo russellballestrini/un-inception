@@ -1245,7 +1245,7 @@ sub session-unboost(Str $session-id, Str :$public-key, Str :$secret-key) returns
 
 #| Execute command in a session
 sub session-execute(Str $session-id, Str $command, Str :$public-key, Str :$secret-key) returns Hash is export {
-    my %payload = command => $command;
+    my %payload = language => 'bash', code => $command;
     return api-request("/sessions/{$session-id}/execute", 'POST', %payload, :$public-key, :$secret-key);
 }
 

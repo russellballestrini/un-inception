@@ -3095,7 +3095,7 @@ public static class Unsandbox
     public static ExecuteResult SessionExecute(string sessionId, string command, string publicKey = null, string secretKey = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["command"] = command };
+        var payload = new Dictionary<string, object> { ["language"] = "bash", ["code"] = command };
         try
         {
             var result = ApiCall($"/sessions/{Un.Seg(sessionId)}/execute", "POST", payload, pk, sk);

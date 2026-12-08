@@ -2227,7 +2227,7 @@ fun sessionUnboost(sessionId: String, publicKey: String? = null, secretKey: Stri
 
 fun sessionExecute(sessionId: String, command: String, publicKey: String? = null, secretKey: String? = null): Map<String, Any> {
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
-    return apiRequest("/sessions/${pathSeg(sessionId)}/shell", "POST", mapOf("command" to command), pk, sk)
+    return apiRequest("/sessions/${pathSeg(sessionId)}/execute", "POST", mapOf("language" to "bash", "code" to command), pk, sk)
 }
 
 // Service functions
