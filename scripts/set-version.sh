@@ -110,6 +110,7 @@ bump clients/python/async/src/un_async.py    'SDK_VERSION = "'       '"'
 bump clients/javascript/sync/src/un.js       "const SDK_VERSION = '" "';"
 bump clients/typescript/sync/src/un.ts       'const SDK_VERSION = "' '";'
 bump clients/go/sync/src/un.go               'const SDKVersion = "'  '"'
+bump clients/go/async/src/un_async.go        'const SDKVersion = "'  '"'
 bump clients/rust/sync/src/lib.rs            'pub const SDK_VERSION: &str = "' '";'
 bump clients/java/sync/src/Un.java           '        return "'       '";'
 bump clients/kotlin/sync/src/un.kt           'fun version(): String = "' '"'

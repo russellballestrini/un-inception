@@ -454,7 +454,7 @@ boot_hits=$([ -n "$CLIENT_FILES" ] && awk '
             if (L[i] !~ /cat \/tmp\/bootstrap\.sh/) continue
             ok = 0
             for (j = i; j <= i + 20 && j <= n; j++)
-                if (L[j] ~ /job_id|[Pp]oll|[Ww]ait|[Aa]wait|[Rr]esolve|[Cc]apture|[Ee]xecute[_-]?[Rr]esult/) ok = 1
+                if (L[j] ~ /job_id|[Pp]oll|[Ww]ait|[Aa]wait|[Rr]esolve|[Cc]apture|[Ee]xec(ute)?[_-]?[Rr]esult/) ok = 1
             if (!ok) print F ":" i ":" L[i]
         }
         split("", L); n = 0
