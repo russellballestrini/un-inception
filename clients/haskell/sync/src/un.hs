@@ -62,7 +62,7 @@ import Data.List (isPrefixOf, intercalate, stripPrefix)
 import Data.Char (isDigit, ord, toLower, chr, isHexDigit)
 import Text.Printf (printf)
 import Control.Monad (when, unless, forM_)
-import Control.Exception (try, catch, Exception, throwIO, finally, onException, SomeException, AsyncException(UserInterrupt))
+import Control.Exception (try, catch, Exception, throw, throwIO, finally, onException, SomeException, AsyncException(UserInterrupt))
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
@@ -198,6 +198,26 @@ portsCsv raw
       (a, _) -> [a]
     validPort t = not (null t) && length t <= 5 && all isDigit t
                   && let n = read t :: Int in n >= 1 && n <= 65535
+
+-- | Validate a resource ID (job/session/service/snapshot/image) before it is
+-- interpolated into a URL path. Rejects empty IDs, IDs over 256 chars, any
+-- ".." sequence, and any char outside [A-Za-z0-9._-] (so no '/', '\\', '?',
+-- '#', '%', whitespace or control chars). Throws an IOError (userError) on
+-- invalid input, forced before any request is signed or sent.
+validateResourceId :: String -> String
+validateResourceId rid
+  | null rid = bad "must not be empty"
+  | length rid > 256 = bad "must be at most 256 characters"
+  | hasDotDot rid = bad "must not contain '..'"
+  | not (all isIdChar rid) = bad "may only contain [A-Za-z0-9._-]"
+  | otherwise = rid
+  where
+    bad why = throw (userError ("invalid resource ID " ++ show rid ++ ": " ++ why))
+    isIdChar c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                 || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    hasDotDot ('.' : '.' : _) = True
+    hasDotDot (_ : xs) = hasDotDot xs
+    hasDotDot [] = False
 
 -- Escape JSON string
 escapeJSON :: String -> String
@@ -527,7 +547,7 @@ executeAsyncWithOs targetOs language code = do
 getJob :: String -> IO (Maybe (String, String))
 getJob jobId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ jobId)
+  (exitCode, stdout, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jobId)
   case exitCode of
     ExitSuccess ->
       let status = maybe "unknown" id (extractJsonString stdout "status")
@@ -553,7 +573,7 @@ waitJob jobId = waitJobLoop jobId 0 100
           case result of
             Just (status, _) | status `elem` terminalStates -> do
               apiKey <- getApiKey
-              (_, stdout, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ jid)
+              (_, stdout, _) <- curlGet apiKey (apiBase ++ "/jobs/" ++ validateResourceId jid)
               let success = case extractJsonString stdout "exit_code" of
                     Just "0" -> True
                     _ -> False
@@ -569,7 +589,7 @@ waitJob jobId = waitJobLoop jobId 0 100
 cancelJob :: String -> IO Bool
 cancelJob jobId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlDelete apiKey (apiBase ++ "/jobs/" ++ jobId)
+  (exitCode, stdout, _) <- curlDelete apiKey (apiBase ++ "/jobs/" ++ validateResourceId jobId)
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | List all active jobs
@@ -590,7 +610,7 @@ sessionList = do
 sessionGet :: String -> IO String
 sessionGet sessionId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/sessions/" ++ sessionId)
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId)
   return stdout
 
 -- | Create a new session
@@ -612,21 +632,21 @@ sessionCreateWithOs targetOs shell network = do
 sessionDestroy :: String -> IO Bool
 sessionDestroy sessionId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlDelete apiKey (apiBase ++ "/sessions/" ++ sessionId)
+  (exitCode, stdout, _) <- curlDelete apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId)
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Freeze a session
 sessionFreeze :: String -> IO Bool
 sessionFreeze sessionId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ sessionId ++ "/freeze") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/freeze") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Unfreeze a session
 sessionUnfreeze :: String -> IO Bool
 sessionUnfreeze sessionId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ sessionId ++ "/unfreeze") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/unfreeze") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Boost session resources
@@ -634,19 +654,22 @@ sessionBoost :: String -> Int -> IO Bool
 sessionBoost sessionId vcpu = do
   apiKey <- getApiKey
   let json = "{\"vcpu\":" ++ show vcpu ++ "}"
-  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/sessions/" ++ sessionId) json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/boost") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
--- | Unboost session
+-- | Unboost session (reset to default resources)
 sessionUnboost :: String -> IO Bool
-sessionUnboost sessionId = sessionBoost sessionId 1
+sessionUnboost sessionId = do
+  apiKey <- getApiKey
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/unboost") "{}"
+  return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Execute a command in a session
 sessionExecute :: String -> String -> IO String
 sessionExecute sessionId command = do
   apiKey <- getApiKey
-  let json = "{\"command\":\"" ++ escapeJSON command ++ "\"}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ sessionId ++ "/execute") json
+  let json = "{\"language\":\"bash\",\"code\":\"" ++ escapeJSON command ++ "\"}"
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/execute") json
   return stdout
 
 -- | List all services
@@ -660,7 +683,7 @@ serviceList = do
 serviceGet :: String -> IO String
 serviceGet serviceId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services/" ++ serviceId)
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId)
   return stdout
 
 -- | Create a new service
@@ -682,7 +705,7 @@ serviceCreateWithOs targetOs name ports bootstrap network = do
 -- | Destroy a service
 serviceDestroy :: String -> IO Bool
 serviceDestroy serviceId = do
-  result <- curlDeleteWithSudo "" (apiBase ++ "/services/" ++ serviceId)
+  result <- curlDeleteWithSudo "" (apiBase ++ "/services/" ++ validateResourceId serviceId)
   case result of
     SudoSuccess _ -> return True
     _ -> return False
@@ -691,28 +714,28 @@ serviceDestroy serviceId = do
 serviceFreeze :: String -> IO Bool
 serviceFreeze serviceId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/freeze") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/freeze") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Unfreeze a service
 serviceUnfreeze :: String -> IO Bool
 serviceUnfreeze serviceId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/unfreeze") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/unfreeze") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Lock a service
 serviceLock :: String -> IO Bool
 serviceLock serviceId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/lock") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/lock") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Unlock a service
 serviceUnlock :: String -> IO Bool
 serviceUnlock serviceId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/unlock") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/unlock") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Set unfreeze-on-demand for a service
@@ -721,7 +744,7 @@ serviceSetUnfreezeOnDemand serviceId enabled = do
   apiKey <- getApiKey
   let enabledStr = if enabled then "true" else "false"
   let json = "{\"unfreeze_on_demand\":" ++ enabledStr ++ "}"
-  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ serviceId) json
+  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId) json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Redeploy a service
@@ -730,7 +753,7 @@ serviceRedeploy serviceId bootstrap = do
   apiKey <- getApiKey
   let bootstrapJson = maybe "" (\b -> "\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
   let json = "{" ++ bootstrapJson ++ "}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/redeploy") json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/redeploy") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Get service logs
@@ -738,8 +761,8 @@ serviceLogs :: String -> Bool -> IO String
 serviceLogs serviceId allLogs = do
   apiKey <- getApiKey
   let endpoint = if allLogs
-        then "/services/" ++ serviceId ++ "/logs?all=true"
-        else "/services/" ++ serviceId ++ "/logs"
+        then "/services/" ++ validateResourceId serviceId ++ "/logs?all=true"
+        else "/services/" ++ validateResourceId serviceId ++ "/logs"
   (_, stdout, _) <- curlGet apiKey (apiBase ++ endpoint)
   return stdout
 
@@ -748,7 +771,7 @@ serviceExecute :: String -> String -> IO String
 serviceExecute serviceId command = do
   apiKey <- getApiKey
   let json = "{\"command\":\"" ++ escapeJSON command ++ "\"}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/execute") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/execute") json
   return stdout
 
 -- | Resize a service
@@ -756,7 +779,7 @@ serviceResize :: String -> Int -> IO Bool
 serviceResize serviceId vcpu = do
   apiKey <- getApiKey
   let json = "{\"vcpu\":" ++ show vcpu ++ "}"
-  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ serviceId) json
+  (exitCode, stdout, _) <- curlPatch apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId) json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | List all snapshots
@@ -770,7 +793,7 @@ snapshotList = do
 snapshotGet :: String -> IO String
 snapshotGet snapshotId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/snapshots/" ++ snapshotId)
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId)
   return stdout
 
 -- | Create a snapshot of a session
@@ -780,7 +803,7 @@ snapshotSession sessionId name hot = do
   let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") name
   let hotJson = if hot then "\"hot\":true" else "\"hot\":false"
   let json = "{" ++ nameJson ++ hotJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ sessionId ++ "/snapshot") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/snapshot") json
   return $ extractJsonString stdout "id"
 
 -- | Create a snapshot of a service
@@ -790,20 +813,20 @@ snapshotService serviceId name hot = do
   let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") name
   let hotJson = if hot then "\"hot\":true" else "\"hot\":false"
   let json = "{" ++ nameJson ++ hotJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/snapshot") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/snapshot") json
   return $ extractJsonString stdout "id"
 
 -- | Restore from a snapshot
 snapshotRestore :: String -> IO (Maybe String)
 snapshotRestore snapshotId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ snapshotId ++ "/restore") "{}"
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/restore") "{}"
   return $ extractJsonString stdout "id"
 
 -- | Delete a snapshot
 snapshotDelete :: String -> IO Bool
 snapshotDelete snapshotId = do
-  result <- curlDeleteWithSudo "" (apiBase ++ "/snapshots/" ++ snapshotId)
+  result <- curlDeleteWithSudo "" (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId)
   case result of
     SudoSuccess _ -> return True
     _ -> return False
@@ -812,14 +835,14 @@ snapshotDelete snapshotId = do
 snapshotLock :: String -> IO Bool
 snapshotLock snapshotId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ snapshotId ++ "/lock") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/lock") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Unlock a snapshot
 snapshotUnlock :: String -> IO Bool
 snapshotUnlock snapshotId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ snapshotId ++ "/unlock") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/unlock") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Clone a snapshot to create a new session or service
@@ -831,7 +854,7 @@ snapshotClone snapshotId cloneType name ports shell = do
   let portsJson = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") ports
   let shellJson = maybe "" (\s -> ",\"shell\":\"" ++ escapeJSON s ++ "\"") shell
   let json = "{" ++ typeJson ++ nameJson ++ portsJson ++ shellJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ snapshotId ++ "/clone") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ validateResourceId snapshotId ++ "/clone") json
   return $ extractJsonString stdout "id"
 
 -- | List images
@@ -848,7 +871,7 @@ imageList filter' = do
 imageGet :: String -> IO String
 imageGet imageId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ imageId)
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ validateResourceId imageId)
   return stdout
 
 -- | Publish an image
@@ -864,7 +887,7 @@ imagePublish sourceType sourceId name description = do
 -- | Delete an image
 imageDelete :: String -> IO Bool
 imageDelete imageId = do
-  result <- curlDeleteWithSudo "" (apiBase ++ "/images/" ++ imageId)
+  result <- curlDeleteWithSudo "" (apiBase ++ "/images/" ++ validateResourceId imageId)
   case result of
     SudoSuccess _ -> return True
     _ -> return False
@@ -873,13 +896,13 @@ imageDelete imageId = do
 imageLock :: String -> IO Bool
 imageLock imageId = do
   apiKey <- getApiKey
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/lock") "{}"
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/lock") "{}"
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Unlock an image
 imageUnlock :: String -> IO Bool
 imageUnlock imageId = do
-  result <- curlPostWithSudo "" (apiBase ++ "/images/" ++ imageId ++ "/unlock") "{}"
+  result <- curlPostWithSudo "" (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/unlock") "{}"
   case result of
     SudoSuccess _ -> return True
     _ -> return False
@@ -889,7 +912,7 @@ imageSetVisibility :: String -> String -> IO Bool
 imageSetVisibility imageId visibility = do
   apiKey <- getApiKey
   let json = "{\"visibility\":\"" ++ escapeJSON visibility ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/visibility") json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/visibility") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Grant access to an image
@@ -897,7 +920,7 @@ imageGrantAccess :: String -> String -> IO Bool
 imageGrantAccess imageId trustedApiKey = do
   apiKey <- getApiKey
   let json = "{\"api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/grant") json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/grant") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Revoke access to an image
@@ -905,14 +928,14 @@ imageRevokeAccess :: String -> String -> IO Bool
 imageRevokeAccess imageId trustedApiKey = do
   apiKey <- getApiKey
   let json = "{\"api_key\":\"" ++ escapeJSON trustedApiKey ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/revoke") json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/revoke") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | List trusted API keys for an image
 imageListTrusted :: String -> IO String
 imageListTrusted imageId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ imageId ++ "/trusted")
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/trusted")
   return stdout
 
 -- | Transfer image ownership
@@ -920,7 +943,7 @@ imageTransfer :: String -> String -> IO Bool
 imageTransfer imageId toApiKey = do
   apiKey <- getApiKey
   let json = "{\"to_api_key\":\"" ++ escapeJSON toApiKey ++ "\"}"
-  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/transfer") json
+  (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/transfer") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
 -- | Spawn a service from an image
@@ -932,7 +955,7 @@ imageSpawn imageId name ports bootstrap network = do
   let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
   let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{" ++ nameJson ++ portsJson ++ bootstrapJson ++ networkJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/spawn") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/spawn") json
   return $ extractJsonString stdout "id"
 
 -- | Clone an image
@@ -942,7 +965,7 @@ imageClone imageId name description = do
   let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") name
   let descJson = maybe "" (\d -> (if null nameJson then "" else ",") ++ "\"description\":\"" ++ escapeJSON d ++ "\"") description
   let json = "{" ++ nameJson ++ descJson ++ "}"
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/clone") json
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ validateResourceId imageId ++ "/clone") json
   return $ extractJsonString stdout "id"
 
 -- | Validate API keys
@@ -1320,20 +1343,20 @@ sessionCommand opts = do
       (_, stdout, _) <- curlGet apiKey (apiBase ++ "/sessions")
       putStrLn stdout
     SessionKill sid -> do
-      (_, stdout, _) <- curlDelete apiKey ((apiBase ++ "/sessions/") ++ sid)
+      (_, stdout, _) <- curlDelete apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid)
       putStrLn $ green ++ "Session terminated: " ++ sid ++ reset
     SessionSnapshot sid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") (sessSnapshotName opts)
       let hotJSON = if sessHot opts then "\"hot\":true" else "\"hot\":false"
       let json = "{" ++ nameJSON ++ hotJSON ++ "}"
       hPutStrLn stderr $ "Creating snapshot of session " ++ sid ++ "..."
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ sid ++ "/snapshot") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/sessions/") ++ validateResourceId sid ++ "/snapshot") json
       putStrLn $ green ++ "Snapshot created" ++ reset
       putStrLn stdout
     SessionRestore snapshotId -> do
       -- --restore takes snapshot ID directly, calls /snapshots/:id/restore
       hPutStrLn stderr $ "Restoring from snapshot " ++ snapshotId ++ "..."
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ snapshotId ++ "/restore") "{}"
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId snapshotId ++ "/restore") "{}"
       putStrLn $ green ++ "Session restored from snapshot" ++ reset
       putStrLn stdout
     SessionCreate -> do
@@ -1366,19 +1389,19 @@ serviceCommand opts = do
       (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services")
       putStrLn stdout
     ServiceInfo sid -> do
-      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ sid)
+      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ validateResourceId sid)
       putStrLn stdout
     ServiceLogs sid -> do
-      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ sid ++ "/logs")
+      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/logs")
       putStrLn stdout
     ServiceSleep sid -> do
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ sid ++ "/freeze") "{}"
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/freeze") "{}"
       putStrLn $ green ++ "Service frozen: " ++ sid ++ reset
     ServiceWake sid -> do
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ sid ++ "/unfreeze") "{}"
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/unfreeze") "{}"
       putStrLn $ green ++ "Service unfreezing: " ++ sid ++ reset
     ServiceDestroy sid -> do
-      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/services/") ++ sid)
+      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/services/") ++ validateResourceId sid)
       case result of
         SudoSuccess _ -> putStrLn $ green ++ "Service destroyed: " ++ sid ++ reset
         SudoCancelled -> exitFailure
@@ -1393,16 +1416,16 @@ serviceCommand opts = do
         Just vcpu -> do
           let json = "{\"vcpu\":" ++ show vcpu ++ "}"
           let ram = vcpu * 2
-          (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ sid) json
+          (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
           putStrLn $ green ++ "Service resized to " ++ show vcpu ++ " vCPU, " ++ show ram ++ " GB RAM" ++ reset
     ServiceExecute sid cmd -> do
       let json = "{\"command\":\"" ++ escapeJSON cmd ++ "\"}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ sid ++ "/execute") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
       unless (null stdout) $ putStr $ blue ++ stdout ++ reset
     ServiceDumpBootstrap sid maybeFile -> do
       hPutStrLn stderr $ "Fetching bootstrap script from " ++ sid ++ "..."
       let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ sid ++ "/execute") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/execute") json
       -- Extract stdout from JSON response
       let bootstrapScript = extractJsonString stdout "stdout"
       case bootstrapScript of
@@ -1421,18 +1444,18 @@ serviceCommand opts = do
       let hotJSON = if svcHot opts then "\"hot\":true" else "\"hot\":false"
       let json = "{" ++ nameJSON ++ hotJSON ++ "}"
       hPutStrLn stderr $ "Creating snapshot of service " ++ sid ++ "..."
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ sid ++ "/snapshot") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/services/") ++ validateResourceId sid ++ "/snapshot") json
       putStrLn $ green ++ "Snapshot created" ++ reset
       putStrLn stdout
     ServiceRestore snapshotId -> do
       -- --restore takes snapshot ID directly, calls /snapshots/:id/restore
       hPutStrLn stderr $ "Restoring from snapshot " ++ snapshotId ++ "..."
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ snapshotId ++ "/restore") "{}"
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId snapshotId ++ "/restore") "{}"
       putStrLn $ green ++ "Service restored from snapshot" ++ reset
       putStrLn stdout
     ServiceSetUnfreezeOnDemand sid enabled -> do
       let json = "{\"unfreeze_on_demand\":" ++ (if enabled then "true" else "false") ++ "}"
-      (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ sid) json
+      (_, stdout, _) <- curlPatch apiKey ((apiBase ++ "/services/") ++ validateResourceId sid) json
       putStrLn $ green ++ "Service unfreeze_on_demand set to " ++ (if enabled then "true" else "false") ++ ": " ++ sid ++ reset
     ServiceEnv action maybeTarget -> do
       case action of
@@ -1869,7 +1892,7 @@ buildEnvContent envs maybeEnvFile = do
 serviceEnvStatus :: String -> IO String
 serviceEnvStatus serviceId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services/" ++ serviceId ++ "/env")
+  (_, stdout, _) <- curlGet apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/env")
   return stdout
 
 serviceEnvSet :: String -> String -> IO Bool
@@ -1880,19 +1903,19 @@ serviceEnvSet serviceId envContent = do
       return False
     else do
       apiKey <- getApiKey
-      (exitCode, _, _) <- curlPut apiKey (apiBase ++ "/services/" ++ serviceId ++ "/env") envContent
+      (exitCode, _, _) <- curlPut apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/env") envContent
       return (exitCode == ExitSuccess)
 
 serviceEnvExport :: String -> IO String
 serviceEnvExport serviceId = do
   apiKey <- getApiKey
-  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ serviceId ++ "/env/export") "{}"
+  (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/env/export") "{}"
   return stdout
 
 serviceEnvDelete :: String -> IO Bool
 serviceEnvDelete serviceId = do
   apiKey <- getApiKey
-  (exitCode, _, _) <- curlDelete apiKey (apiBase ++ "/services/" ++ serviceId ++ "/env")
+  (exitCode, _, _) <- curlDelete apiKey (apiBase ++ "/services/" ++ validateResourceId serviceId ++ "/env")
   return (exitCode == ExitSuccess)
 
 -- Load credentials from a CSV file at a given account index
@@ -2054,10 +2077,10 @@ snapshotCommand opts = do
       (_, stdout, _) <- curlGet apiKey (apiBase ++ "/snapshots")
       putStrLn stdout
     SnapshotInfo sid -> do
-      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/snapshots/") ++ sid)
+      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid)
       putStrLn stdout
     SnapshotDelete sid -> do
-      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/snapshots/") ++ sid)
+      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid)
       case result of
         SudoSuccess _ -> putStrLn $ green ++ "Snapshot deleted: " ++ sid ++ reset
         SudoCancelled -> exitFailure
@@ -2074,7 +2097,7 @@ snapshotCommand opts = do
           let portsJSON = maybe "" (\p -> "\"ports\":[" ++ portsCsv p ++ "],") (snapClonePorts opts)
           let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"," ++ nameJSON ++ portsJSON ++ "}"
           hPutStrLn stderr $ "Cloning snapshot " ++ sid ++ " to create new " ++ cloneType ++ "..."
-          (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ sid ++ "/clone") json
+          (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ validateResourceId sid ++ "/clone") json
           putStrLn $ green ++ "Snapshot cloned" ++ reset
           putStrLn stdout
 
@@ -2087,10 +2110,10 @@ imageCommand opts = do
       (_, stdout, _) <- curlGet apiKey (apiBase ++ "/images")
       putStrLn stdout
     ImageInfo iid -> do
-      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/images/") ++ iid)
+      (_, stdout, _) <- curlGet apiKey ((apiBase ++ "/images/") ++ validateResourceId iid)
       putStrLn stdout
     ImageDelete iid -> do
-      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/images/") ++ iid)
+      result <- curlDeleteWithSudo apiKey ((apiBase ++ "/images/") ++ validateResourceId iid)
       case result of
         SudoSuccess _ -> putStrLn $ green ++ "Image deleted: " ++ iid ++ reset
         SudoCancelled -> exitFailure
@@ -2098,10 +2121,10 @@ imageCommand opts = do
           hPutStrLn stderr $ red ++ "Error: " ++ msg ++ reset
           exitFailure
     ImageLock iid -> do
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/lock") "{}"
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/lock") "{}"
       putStrLn $ green ++ "Image locked: " ++ iid ++ reset
     ImageUnlock iid -> do
-      result <- curlPostWithSudo apiKey ((apiBase ++ "/images/") ++ iid ++ "/unlock") "{}"
+      result <- curlPostWithSudo apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/unlock") "{}"
       case result of
         SudoSuccess _ -> putStrLn $ green ++ "Image unlocked: " ++ iid ++ reset
         SudoCancelled -> exitFailure
@@ -2126,20 +2149,20 @@ imageCommand opts = do
           exitFailure
         Just mode -> do
           let json = "{\"visibility\":\"" ++ escapeJSON mode ++ "\"}"
-          (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/visibility") json
+          (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/visibility") json
           putStrLn $ green ++ "Image visibility set to " ++ mode ++ ": " ++ iid ++ reset
     ImageSpawn iid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
       let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") (imgPorts opts)
       let json = if null nameJSON then "{" ++ (if null portsJSON then "" else drop 1 portsJSON) ++ "}"
                  else "{" ++ nameJSON ++ portsJSON ++ "}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/spawn") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/spawn") json
       putStrLn $ green ++ "Service spawned from image" ++ reset
       putStrLn stdout
     ImageClone iid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
       let json = "{" ++ nameJSON ++ "}"
-      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/clone") json
+      (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ validateResourceId iid ++ "/clone") json
       putStrLn $ green ++ "Image cloned" ++ reset
       putStrLn stdout
 

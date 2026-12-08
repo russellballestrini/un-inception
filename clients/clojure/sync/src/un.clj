@@ -372,6 +372,20 @@
           (println (str "Error: invalid vcpu '" vcpu "' (expected a positive integer)")))
         (System/exit 1)))))
 
+(defn validate-resource-id!
+  "Resource ID safe for a URL path segment ([A-Za-z0-9._-], 1-256 chars, no '..');
+  prints an error to *err* and exits 1 otherwise."
+  [id]
+  (let [s (str id)]
+    (if (and (<= 1 (count s) 256)
+             (re-matches #"[A-Za-z0-9._-]+" s)
+             (not (str/includes? s "..")))
+      s
+      (do
+        (binding [*out* *err*]
+          (println (str "Error: invalid resource id '" s "' (expected 1-256 chars of [A-Za-z0-9._-], no '..')")))
+        (System/exit 1)))))
+
 (defn build-auth-headers
   "Auth headers as a dedicated secret header list (never -H argv pairs)."
   [public-key secret-key method path body]
@@ -680,7 +694,7 @@
 (defn set-unfreeze-on-demand [service-id enabled]
   (let [api-key (get-api-key)
         json (str "{\"unfreeze_on_demand\":" (if enabled "true" "false") "}")]
-    (curl-patch api-key (str "/services/" service-id) json)
+    (curl-patch api-key (str "/services/" (validate-resource-id! service-id)) json)
     (println (str green "Service unfreeze_on_demand set to " (if enabled "true" "false") reset))))
 
 (def max-env-content-size 65536)
@@ -703,7 +717,7 @@
 
 (defn service-env-status [service-id]
   (let [api-key (get-api-key)]
-    (curl-get api-key (str "/services/" service-id "/env"))))
+    (curl-get api-key (str "/services/" (validate-resource-id! service-id) "/env"))))
 
 (defn service-env-set [service-id env-content]
   (if (> (count env-content) max-env-content-size)
@@ -711,16 +725,16 @@
       (binding [*out* *err*]
         (println (str red "Error: Env content exceeds maximum size of 64KB" reset)))
       false)
-    (curl-put-text (str "/services/" service-id "/env") env-content)))
+    (curl-put-text (str "/services/" (validate-resource-id! service-id) "/env") env-content)))
 
 (defn service-env-export [service-id]
   (let [api-key (get-api-key)]
-    (curl-post api-key (str "/services/" service-id "/env/export") "{}")))
+    (curl-post api-key (str "/services/" (validate-resource-id! service-id) "/env/export") "{}")))
 
 (defn service-env-delete [service-id]
   (let [api-key (get-api-key)]
     (try
-      (curl-delete api-key (str "/services/" service-id "/env"))
+      (curl-delete api-key (str "/services/" (validate-resource-id! service-id) "/env"))
       true
       (catch Exception _ false))))
 
@@ -823,7 +837,7 @@
     (case action
       :list (println (curl-get api-key "/sessions"))
       :kill (do
-              (curl-delete api-key (str "/sessions/" sid))
+              (curl-delete api-key (str "/sessions/" (validate-resource-id! sid)))
               (println (str green "Session terminated: " sid reset)))
       :create (let [sh (or shell "bash")
                     network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
@@ -838,15 +852,15 @@
     (case action
       :env (service-env-command sid name envs env-file)
       :list (println (curl-get api-key "/services"))
-      :info (println (curl-get api-key (str "/services/" sid)))
-      :logs (println (curl-get api-key (str "/services/" sid "/logs")))
+      :info (println (curl-get api-key (str "/services/" (validate-resource-id! sid))))
+      :logs (println (curl-get api-key (str "/services/" (validate-resource-id! sid) "/logs")))
       :sleep (do
-               (curl-post api-key (str "/services/" sid "/freeze") "{}")
+               (curl-post api-key (str "/services/" (validate-resource-id! sid) "/freeze") "{}")
                (println (str green "Service frozen: " sid reset)))
       :wake (do
-              (curl-post api-key (str "/services/" sid "/unfreeze") "{}")
+              (curl-post api-key (str "/services/" (validate-resource-id! sid) "/unfreeze") "{}")
               (println (str green "Service unfreezing: " sid reset)))
-      :destroy (let [result (curl-delete-with-sudo api-key (str "/services/" sid))]
+      :destroy (let [result (curl-delete-with-sudo api-key (str "/services/" (validate-resource-id! sid)))]
                  (if (:success result)
                    (println (str green "Service destroyed: " sid reset))
                    (do
@@ -860,14 +874,14 @@
                       (println (str red "Error: --resize requires -v N (1-8)" reset)))
                     (System/exit 1))
                   (let [json (str "{\"vcpu\":" (validate-vcpu! vcpu) "}")
-                        _ (curl-patch api-key (str "/services/" sid) json)
+                        _ (curl-patch api-key (str "/services/" (validate-resource-id! sid)) json)
                         ram (* vcpu 2)]
                     (println (str green "Service resized to " vcpu " vCPU, " ram " GB RAM" reset)))))
       :set-unfreeze-on-demand (when sid
                                 (set-unfreeze-on-demand sid unfreeze-on-demand))
       :execute (when (and sid bootstrap)
                  (let [json (str "{\"command\":\"" (escape-json bootstrap) "\"}")
-                       response (curl-post api-key (str "/services/" sid "/execute") json)
+                       response (curl-post api-key (str "/services/" (validate-resource-id! sid) "/execute") json)
                        stdout-val (extract-field "stdout" response)]
                    (when stdout-val
                      (print (str blue (unescape-json stdout-val) reset))
@@ -876,7 +890,7 @@
                         (binding [*out* *err*]
                           (println (str "Fetching bootstrap script from " sid "...")))
                         (let [json "{\"command\":\"cat /tmp/bootstrap.sh\"}"
-                              response (curl-post api-key (str "/services/" sid "/execute") json)
+                              response (curl-post api-key (str "/services/" (validate-resource-id! sid) "/execute") json)
                               stdout-val (extract-field "stdout" response)]
                           (if stdout-val
                             (let [script (unescape-json stdout-val)]
@@ -1315,11 +1329,11 @@
 
 (defn image-info [id]
   (let [api-key (get-api-key)]
-    (println (curl-get api-key (str "/images/" id)))))
+    (println (curl-get api-key (str "/images/" (validate-resource-id! id))))))
 
 (defn image-delete [id]
   (let [api-key (get-api-key)
-        result (curl-delete-with-sudo api-key (str "/images/" id))]
+        result (curl-delete-with-sudo api-key (str "/images/" (validate-resource-id! id)))]
     (if (:success result)
       (println (str green "Image deleted: " id reset))
       (do
@@ -1329,12 +1343,12 @@
 
 (defn image-lock [id]
   (let [api-key (get-api-key)]
-    (curl-post api-key (str "/images/" id "/lock") "{}")
+    (curl-post api-key (str "/images/" (validate-resource-id! id) "/lock") "{}")
     (println (str green "Image locked: " id reset))))
 
 (defn image-unlock [id]
   (let [api-key (get-api-key)
-        result (curl-post-with-sudo api-key (str "/images/" id "/unlock") "{}")]
+        result (curl-post-with-sudo api-key (str "/images/" (validate-resource-id! id) "/unlock") "{}")]
     (if (:success result)
       (println (str green "Image unlocked: " id reset))
       (do
@@ -1353,7 +1367,7 @@
 (defn image-visibility [id visibility]
   (let [api-key (get-api-key)
         json (str "{\"visibility\":\"" (escape-json visibility) "\"}")]
-    (curl-post api-key (str "/images/" id "/visibility") json)
+    (curl-post api-key (str "/images/" (validate-resource-id! id) "/visibility") json)
     (println (str green "Image visibility set to: " visibility reset))))
 
 (defn image-spawn [id name ports]
@@ -1364,35 +1378,35 @@
                   (if ports (str "\"ports\":[" (validate-ports! ports) "]") "")
                   "}")]
     (println (str green "Service spawned from image" reset))
-    (println (curl-post api-key (str "/images/" id "/spawn") json))))
+    (println (curl-post api-key (str "/images/" (validate-resource-id! id) "/spawn") json))))
 
 (defn image-clone [id name]
   (let [api-key (get-api-key)
         json (str "{" (if name (str "\"name\":\"" (escape-json name) "\"") "") "}")]
     (println (str green "Image cloned" reset))
-    (println (curl-post api-key (str "/images/" id "/clone") json))))
+    (println (curl-post api-key (str "/images/" (validate-resource-id! id) "/clone") json))))
 
 ;; Image access management functions
 (defn image-grant-access [id trusted-key]
   (let [api-key (get-api-key)
         json (str "{\"api_key\":\"" (escape-json trusted-key) "\"}")]
-    (curl-post api-key (str "/images/" id "/grant") json)
+    (curl-post api-key (str "/images/" (validate-resource-id! id) "/grant") json)
     (println (str green "Access granted to: " trusted-key reset))))
 
 (defn image-revoke-access [id trusted-key]
   (let [api-key (get-api-key)
         json (str "{\"api_key\":\"" (escape-json trusted-key) "\"}")]
-    (curl-post api-key (str "/images/" id "/revoke") json)
+    (curl-post api-key (str "/images/" (validate-resource-id! id) "/revoke") json)
     (println (str green "Access revoked from: " trusted-key reset))))
 
 (defn image-list-trusted [id]
   (let [api-key (get-api-key)]
-    (println (curl-get api-key (str "/images/" id "/trusted")))))
+    (println (curl-get api-key (str "/images/" (validate-resource-id! id) "/trusted")))))
 
 (defn image-transfer [id to-key]
   (let [api-key (get-api-key)
         json (str "{\"to_api_key\":\"" (escape-json to-key) "\"}")]
-    (curl-post api-key (str "/images/" id "/transfer") json)
+    (curl-post api-key (str "/images/" (validate-resource-id! id) "/transfer") json)
     (println (str green "Image transferred to: " to-key reset))))
 
 ;; Snapshot functions
@@ -1402,7 +1416,7 @@
 
 (defn snapshot-info [id]
   (let [api-key (get-api-key)]
-    (println (curl-get api-key (str "/snapshots/" id)))))
+    (println (curl-get api-key (str "/snapshots/" (validate-resource-id! id))))))
 
 (defn snapshot-session [session-id name hot]
   (let [api-key (get-api-key)
@@ -1424,12 +1438,12 @@
 
 (defn snapshot-restore [id]
   (let [api-key (get-api-key)]
-    (curl-post api-key (str "/snapshots/" id "/restore") "{}")
+    (curl-post api-key (str "/snapshots/" (validate-resource-id! id) "/restore") "{}")
     (println (str green "Snapshot restored: " id reset))))
 
 (defn snapshot-delete [id]
   (let [api-key (get-api-key)
-        result (curl-delete-with-sudo api-key (str "/snapshots/" id))]
+        result (curl-delete-with-sudo api-key (str "/snapshots/" (validate-resource-id! id)))]
     (if (:success result)
       (println (str green "Snapshot deleted: " id reset))
       (do
@@ -1439,12 +1453,12 @@
 
 (defn snapshot-lock [id]
   (let [api-key (get-api-key)]
-    (curl-post api-key (str "/snapshots/" id "/lock") "{}")
+    (curl-post api-key (str "/snapshots/" (validate-resource-id! id) "/lock") "{}")
     (println (str green "Snapshot locked: " id reset))))
 
 (defn snapshot-unlock [id]
   (let [api-key (get-api-key)
-        result (curl-post-with-sudo api-key (str "/snapshots/" id "/unlock") "{}")]
+        result (curl-post-with-sudo api-key (str "/snapshots/" (validate-resource-id! id) "/unlock") "{}")]
     (if (:success result)
       (println (str green "Snapshot unlocked: " id reset))
       (do
@@ -1460,7 +1474,7 @@
                   (if shell (str ",\"shell\":\"" (escape-json shell) "\"") "")
                   "}")]
     (println (str green "Snapshot cloned" reset))
-    (println (curl-post api-key (str "/snapshots/" id "/clone") json))))
+    (println (curl-post api-key (str "/snapshots/" (validate-resource-id! id) "/clone") json))))
 
 (defn snapshot-command [action id name ports shell hot]
   (case action
@@ -1477,24 +1491,24 @@
 ;; Session additional functions
 (defn session-info [id]
   (let [api-key (get-api-key)]
-    (println (curl-get api-key (str "/sessions/" id)))))
+    (println (curl-get api-key (str "/sessions/" (validate-resource-id! id))))))
 
 (defn session-boost [id vcpu]
   (let [api-key (get-api-key)
         json (str "{\"vcpu\":" (validate-vcpu! vcpu) "}")]
-    (curl-patch api-key (str "/sessions/" id) json)
+    (curl-post api-key (str "/sessions/" (validate-resource-id! id) "/boost") json)
     (println (str green "Session boosted to " vcpu " vCPU" reset))))
 
 (defn session-unboost [id]
   (let [api-key (get-api-key)
-        json "{\"vcpu\":1}"]
-    (curl-patch api-key (str "/sessions/" id) json)
+        json "{}"]
+    (curl-post api-key (str "/sessions/" (validate-resource-id! id) "/unboost") json)
     (println (str green "Session unboosted to 1 vCPU" reset))))
 
 (defn session-execute [id command]
   (let [api-key (get-api-key)
-        json (str "{\"command\":\"" (escape-json command) "\"}")
-        response (curl-post api-key (str "/sessions/" id "/execute") json)
+        json (str "{\"language\":\"bash\",\"code\":\"" (escape-json command) "\"}")
+        response (curl-post api-key (str "/sessions/" (validate-resource-id! id) "/execute") json)
         stdout-val (extract-field "stdout" response)]
     (when stdout-val
       (print (str blue (unescape-json stdout-val) reset))
@@ -1503,12 +1517,12 @@
 ;; Service additional functions
 (defn service-lock [id]
   (let [api-key (get-api-key)]
-    (curl-post api-key (str "/services/" id "/lock") "{}")
+    (curl-post api-key (str "/services/" (validate-resource-id! id) "/lock") "{}")
     (println (str green "Service locked: " id reset))))
 
 (defn service-unlock [id]
   (let [api-key (get-api-key)
-        result (curl-post-with-sudo api-key (str "/services/" id "/unlock") "{}")]
+        result (curl-post-with-sudo api-key (str "/services/" (validate-resource-id! id) "/unlock") "{}")]
     (if (:success result)
       (println (str green "Service unlocked: " id reset))
       (do
@@ -1521,7 +1535,7 @@
         json (if bootstrap
                (str "{\"bootstrap\":\"" (escape-json bootstrap) "\"}")
                "{}")]
-    (curl-post api-key (str "/services/" id "/redeploy") json)
+    (curl-post api-key (str "/services/" (validate-resource-id! id) "/redeploy") json)
     (println (str green "Service redeploying: " id reset))))
 
 ;; PaaS logs: GET {portal}/logs/{source}[/stream], HMAC over the path only.

@@ -393,6 +393,27 @@ let os_json = function
      | Ok v -> Printf.sprintf ",\"os\":\"%s\"" (escape_json v)
      | Error msg -> failwith msg)
 
+(** Validate a resource ID (job, session, service, snapshot, image) before
+    it is placed in a URL path. Accepts 1..256 chars from A-Z a-z 0-9 . _ -
+    and rejects any ".." sequence. Returns the ID unchanged.
+    @raise Invalid_argument "Invalid resource ID: X" otherwise *)
+let validate_resource_id id =
+  let n = String.length id in
+  let ok_char = function
+    | 'A'..'Z' | 'a'..'z' | '0'..'9' | '.' | '_' | '-' -> true
+    | _ -> false in
+  let bad = ref (n = 0 || n > 256) in
+  String.iteri (fun i c ->
+    if not (ok_char c) || (c = '.' && i + 1 < n && id.[i + 1] = '.') then bad := true) id;
+  if !bad then invalid_arg ("Invalid resource ID: " ^ String.escaped id);
+  id
+
+(** CLI wrapper for [validate_resource_id]: prints our error and exits 1 *)
+let cli_resource_id id =
+  try validate_resource_id id with Invalid_argument msg ->
+    Printf.fprintf stderr "%sError: %s (expected 1-256 chars of A-Z a-z 0-9 . _ -)%s\n" red msg reset;
+    exit 1
+
 (** Parse accounts from CSV content, return list of (pk, sk) pairs *)
 let parse_accounts_csv content =
   let lines = String.split_on_char '\n' content in
@@ -1059,7 +1080,7 @@ let poll_delays = [|300; 450; 700; 900; 650; 1600; 2000|]
    @return Job status
 *)
 let get_job ?public_key ?secret_key job_id =
-  let response = api_get ?public_key ?secret_key (Printf.sprintf "/jobs/%s" job_id) in
+  let response = api_get ?public_key ?secret_key (Printf.sprintf "/jobs/%s" (validate_resource_id job_id)) in
 
   let status = match extract_json_value response "status" with Some s -> s | None -> "unknown" in
   let result = if status = "completed" || status = "failed" then
@@ -1111,7 +1132,7 @@ let wait ?public_key ?secret_key ?(max_polls=100) job_id =
    @return Partial result with output collected before cancellation
 *)
 let cancel_job ?public_key ?secret_key job_id =
-  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/jobs/%s" job_id) in
+  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/jobs/%s" (validate_resource_id job_id)) in
 
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
   let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
@@ -1263,7 +1284,7 @@ let session_list ?public_key ?secret_key () =
 
 (** Get session details *)
 let session_get ?public_key ?secret_key session_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/sessions/%s" session_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/sessions/%s" (validate_resource_id session_id))
 
 (** Create a new session *)
 let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os () =
@@ -1276,37 +1297,35 @@ let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os ()
 
 (** Destroy a session *)
 let session_destroy ?public_key ?secret_key session_id =
-  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/sessions/%s" session_id) in
+  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/sessions/%s" (validate_resource_id session_id)) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Freeze a session *)
 let session_freeze ?public_key ?secret_key session_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/freeze" session_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/freeze" (validate_resource_id session_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unfreeze a session *)
 let session_unfreeze ?public_key ?secret_key session_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/unfreeze" session_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/unfreeze" (validate_resource_id session_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Boost session resources *)
 let session_boost ?public_key ?secret_key session_id vcpu =
-  let (pk, sk) = get_credentials ?public_key ?secret_key () in
+  if vcpu < 1 then invalid_arg (Printf.sprintf "Invalid vcpu: %d (expected a positive integer)" vcpu);
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
-  let endpoint = Printf.sprintf "/sessions/%s" session_id in
-  let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
-  let (_, response) = curl_request ~config:auth_headers ~data:json
-    (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/boost" (validate_resource_id session_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
-(** Unboost session *)
+(** Unboost session (return to default resources) *)
 let session_unboost ?public_key ?secret_key session_id =
-  session_boost ?public_key ?secret_key session_id 1
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/unboost" (validate_resource_id session_id)) "{}" in
+  not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Execute a command in a session *)
 let session_execute ?public_key ?secret_key session_id command =
-  let json = Printf.sprintf "{\"command\":\"%s\"}" (escape_json command) in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/execute" session_id) json in
+  let json = Printf.sprintf "{\"language\":\"bash\",\"code\":\"%s\"}" (escape_json command) in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/execute" (validate_resource_id session_id)) json in
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
   let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
   let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
@@ -1322,7 +1341,7 @@ let service_list ?public_key ?secret_key () =
 
 (** Get service details *)
 let service_get ?public_key ?secret_key service_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/services/%s" service_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/services/%s" (validate_resource_id service_id))
 
 (** Validate a ports CSV such as "80,443": every entry must be decimal
     digits in 1..65535 (whitespace around entries is ignored). Returns the
@@ -1358,28 +1377,28 @@ let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu
 
 (** Destroy a service *)
 let service_destroy ?public_key ?secret_key service_id =
-  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/services/%s" service_id) with
+  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/services/%s" (validate_resource_id service_id)) with
   | SudoSuccess _ -> true
   | _ -> false
 
 (** Freeze a service *)
 let service_freeze ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/freeze" service_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/freeze" (validate_resource_id service_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unfreeze a service *)
 let service_unfreeze ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/unfreeze" service_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/unfreeze" (validate_resource_id service_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Lock a service *)
 let service_lock ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/lock" service_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/lock" (validate_resource_id service_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unlock a service *)
 let service_unlock ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/unlock" service_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/unlock" (validate_resource_id service_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Set unfreeze-on-demand for a service *)
@@ -1387,7 +1406,7 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let enabled_str = if enabled then "true" else "false" in
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
-  let endpoint = Printf.sprintf "/services/%s" service_id in
+  let endpoint = Printf.sprintf "/services/%s" (validate_resource_id service_id) in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
   let (_, response) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
@@ -1397,14 +1416,14 @@ let service_set_unfreeze_on_demand ?public_key ?secret_key service_id enabled =
 let service_redeploy ?public_key ?secret_key service_id ?bootstrap () =
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf "\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
   let json = "{" ^ bootstrap_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/redeploy" service_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/redeploy" (validate_resource_id service_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Get service logs *)
 let service_logs ?public_key ?secret_key ?(all_logs=false) service_id =
   let endpoint = if all_logs
-    then Printf.sprintf "/services/%s/logs?all=true" service_id
-    else Printf.sprintf "/services/%s/logs" service_id
+    then Printf.sprintf "/services/%s/logs?all=true" (validate_resource_id service_id)
+    else Printf.sprintf "/services/%s/logs" (validate_resource_id service_id)
   in
   api_get ?public_key ?secret_key endpoint
 
@@ -1412,7 +1431,7 @@ let service_logs ?public_key ?secret_key ?(all_logs=false) service_id =
 let service_execute ?public_key ?secret_key ?timeout_ms service_id command =
   let timeout_json = match timeout_ms with Some t -> Printf.sprintf ",\"timeout_ms\":%d" t | None -> "" in
   let json = Printf.sprintf "{\"command\":\"%s\"%s}" (escape_json command) timeout_json in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/execute" service_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/execute" (validate_resource_id service_id)) json in
   let stdout_val = match extract_json_value response "stdout" with Some s -> unescape_json s | None -> "" in
   let stderr_val = match extract_json_value response "stderr" with Some s -> unescape_json s | None -> "" in
   let exit_code = match extract_json_int response "exit_code" with Some i -> i | None -> 0 in
@@ -1420,12 +1439,12 @@ let service_execute ?public_key ?secret_key ?timeout_ms service_id command =
 
 (** Get service environment vault *)
 let service_env_get_lib ?public_key ?secret_key service_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/services/%s/env" service_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/services/%s/env" (validate_resource_id service_id))
 
 (** Set service environment vault *)
 let service_env_set_lib ?public_key ?secret_key service_id env_content =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
-  let endpoint = Printf.sprintf "/services/%s/env" service_id in
+  let endpoint = Printf.sprintf "/services/%s/env" (validate_resource_id service_id) in
   let auth_headers = build_auth_headers pk sk "PUT" endpoint env_content in
   let (code, _) = curl_request ~config:auth_headers ~data:env_content
     (Printf.sprintf " -X PUT %s -H 'Content-Type: text/plain'" (Filename.quote (api_base ^ endpoint))) in
@@ -1433,12 +1452,12 @@ let service_env_set_lib ?public_key ?secret_key service_id env_content =
 
 (** Delete service environment vault *)
 let service_env_delete_lib ?public_key ?secret_key service_id =
-  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/services/%s/env" service_id) in
+  let response = api_delete ?public_key ?secret_key (Printf.sprintf "/services/%s/env" (validate_resource_id service_id)) in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Export service environment vault *)
 let service_env_export_lib ?public_key ?secret_key service_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/env/export" service_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/env/export" (validate_resource_id service_id)) "{}" in
   match extract_json_value response "content" with
   | Some content -> unescape_json content
   | None -> ""
@@ -1447,7 +1466,7 @@ let service_env_export_lib ?public_key ?secret_key service_id =
 let service_resize ?public_key ?secret_key service_id vcpu =
   let (pk, sk) = get_credentials ?public_key ?secret_key () in
   let json = Printf.sprintf "{\"vcpu\":%d}" vcpu in
-  let endpoint = Printf.sprintf "/services/%s" service_id in
+  let endpoint = Printf.sprintf "/services/%s" (validate_resource_id service_id) in
   let auth_headers = build_auth_headers pk sk "PATCH" endpoint json in
   let (_, response) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
@@ -1463,14 +1482,14 @@ let snapshot_list ?public_key ?secret_key () =
 
 (** Get snapshot details *)
 let snapshot_get ?public_key ?secret_key snapshot_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/snapshots/%s" snapshot_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/snapshots/%s" (validate_resource_id snapshot_id))
 
 (** Create a snapshot of a session *)
 let snapshot_session ?public_key ?secret_key ?name ?(hot=false) session_id =
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"," (escape_json n) | None -> "" in
   let hot_json = if hot then "\"hot\":true" else "\"hot\":false" in
   let json = "{" ^ name_json ^ hot_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/snapshot" session_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/snapshot" (validate_resource_id session_id)) json in
   extract_json_value response "id"
 
 (** Create a snapshot of a service *)
@@ -1478,28 +1497,28 @@ let snapshot_service ?public_key ?secret_key ?name ?(hot=false) service_id =
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"," (escape_json n) | None -> "" in
   let hot_json = if hot then "\"hot\":true" else "\"hot\":false" in
   let json = "{" ^ name_json ^ hot_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/snapshot" service_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/services/%s/snapshot" (validate_resource_id service_id)) json in
   extract_json_value response "id"
 
 (** Restore from a snapshot *)
 let snapshot_restore ?public_key ?secret_key snapshot_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/restore" snapshot_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/restore" (validate_resource_id snapshot_id)) "{}" in
   extract_json_value response "id"
 
 (** Delete a snapshot *)
 let snapshot_delete ?public_key ?secret_key snapshot_id =
-  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/snapshots/%s" snapshot_id) with
+  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/snapshots/%s" (validate_resource_id snapshot_id)) with
   | SudoSuccess _ -> true
   | _ -> false
 
 (** Lock a snapshot *)
 let snapshot_lock ?public_key ?secret_key snapshot_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/lock" snapshot_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/lock" (validate_resource_id snapshot_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unlock a snapshot *)
 let snapshot_unlock ?public_key ?secret_key snapshot_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/unlock" snapshot_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/unlock" (validate_resource_id snapshot_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Clone a snapshot to create a new session or service *)
@@ -1509,7 +1528,7 @@ let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports 
   let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (validate_ports p) | None -> "" in
   let shell_json = match shell with Some s -> Printf.sprintf ",\"shell\":\"%s\"" (escape_json s) | None -> "" in
   let json = "{" ^ type_json ^ name_json ^ ports_json ^ shell_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/clone" snapshot_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/clone" (validate_resource_id snapshot_id)) json in
   extract_json_value response "id"
 
 (* ============================================================================
@@ -1523,7 +1542,7 @@ let image_list ?public_key ?secret_key ?filter () =
 
 (** Get image details *)
 let image_get ?public_key ?secret_key image_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s" image_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s" (validate_resource_id image_id))
 
 (** Publish an image *)
 let image_publish ?public_key ?secret_key source_type source_id ?name ?description () =
@@ -1535,47 +1554,47 @@ let image_publish ?public_key ?secret_key source_type source_id ?name ?descripti
 
 (** Delete an image *)
 let image_delete ?public_key ?secret_key image_id =
-  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/images/%s" image_id) with
+  match api_delete_with_sudo ?public_key ?secret_key (Printf.sprintf "/images/%s" (validate_resource_id image_id)) with
   | SudoSuccess _ -> true
   | _ -> false
 
 (** Lock an image *)
 let image_lock ?public_key ?secret_key image_id =
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/lock" image_id) "{}" in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/lock" (validate_resource_id image_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Unlock an image *)
 let image_unlock ?public_key ?secret_key image_id =
-  match api_post_with_sudo ?public_key ?secret_key (Printf.sprintf "/images/%s/unlock" image_id) "{}" with
+  match api_post_with_sudo ?public_key ?secret_key (Printf.sprintf "/images/%s/unlock" (validate_resource_id image_id)) "{}" with
   | SudoSuccess _ -> true
   | _ -> false
 
 (** Set image visibility *)
 let image_set_visibility ?public_key ?secret_key image_id visibility =
   let json = Printf.sprintf "{\"visibility\":\"%s\"}" (escape_json visibility) in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/visibility" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/visibility" (validate_resource_id image_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Grant access to an image *)
 let image_grant_access ?public_key ?secret_key image_id trusted_api_key =
   let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json trusted_api_key) in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/grant" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/grant" (validate_resource_id image_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Revoke access to an image *)
 let image_revoke_access ?public_key ?secret_key image_id trusted_api_key =
   let json = Printf.sprintf "{\"api_key\":\"%s\"}" (escape_json trusted_api_key) in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/revoke" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/revoke" (validate_resource_id image_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** List trusted API keys for an image *)
 let image_list_trusted ?public_key ?secret_key image_id =
-  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s/trusted" image_id)
+  api_get ?public_key ?secret_key (Printf.sprintf "/images/%s/trusted" (validate_resource_id image_id))
 
 (** Transfer image ownership *)
 let image_transfer ?public_key ?secret_key image_id to_api_key =
   let json = Printf.sprintf "{\"to_api_key\":\"%s\"}" (escape_json to_api_key) in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/transfer" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/transfer" (validate_resource_id image_id)) json in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
 (** Spawn a service from an image *)
@@ -1585,7 +1604,7 @@ let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?networ
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/spawn" (validate_resource_id image_id)) json in
   extract_json_value response "id"
 
 (** Clone an image *)
@@ -1593,7 +1612,7 @@ let image_clone ?public_key ?secret_key image_id ?name ?description () =
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "" in
   let desc_json = match description with Some d -> Printf.sprintf "%s\"description\":\"%s\"" (if name_json <> "" then "," else "") (escape_json d) | None -> "" in
   let json = "{" ^ name_json ^ desc_json ^ "}" in
-  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/clone" image_id) json in
+  let response = api_post ?public_key ?secret_key (Printf.sprintf "/images/%s/clone" (validate_resource_id image_id)) json in
   extract_json_value response "id"
 
 (** Validate API keys *)
@@ -1858,19 +1877,19 @@ let build_env_content envs env_file =
 
 let service_env_status service_id =
   let api_key = get_api_key () in
-  curl_get api_key (Printf.sprintf "/services/%s/env" service_id)
+  curl_get api_key (Printf.sprintf "/services/%s/env" (cli_resource_id service_id))
 
 let service_env_set service_id env_content =
   if String.length env_content > max_env_content_size then begin
     Printf.fprintf stderr "%sError: Env content exceeds maximum size of 64KB%s\n" red reset;
     false
   end else
-    curl_put_text (Printf.sprintf "/services/%s/env" service_id) env_content
+    curl_put_text (Printf.sprintf "/services/%s/env" (cli_resource_id service_id)) env_content
 
 let service_env_export service_id =
   let api_key = get_api_key () in
   let (public_key, secret_key) = get_api_keys () in
-  let endpoint = Printf.sprintf "/services/%s/env/export" service_id in
+  let endpoint = Printf.sprintf "/services/%s/env/export" (cli_resource_id service_id) in
   let auth_headers = build_auth_headers public_key secret_key "POST" endpoint "{}" in
   let (_, response) = curl_request ~config:auth_headers ~data:"{}"
     (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
@@ -1879,7 +1898,7 @@ let service_env_export service_id =
 let service_env_delete service_id =
   let api_key = get_api_key () in
   try
-    let _ = curl_delete api_key (Printf.sprintf "/services/%s/env" service_id) in
+    let _ = curl_delete api_key (Printf.sprintf "/services/%s/env" (cli_resource_id service_id)) in
     true
   with
   | Api_error _ as e -> raise e
@@ -2377,7 +2396,7 @@ let session_command action shell network vcpu input_files =
   | "kill" ->
     (match shell with
      | Some sid ->
-       let _ = curl_delete api_key ("/sessions/" ^ sid) in
+       let _ = curl_delete api_key ("/sessions/" ^ cli_resource_id sid) in
        Printf.printf "%sSession terminated: %s%s\n" green sid reset
      | None ->
        Printf.fprintf stderr "Error: --kill requires session ID\n";
@@ -2398,7 +2417,7 @@ let set_service_unfreeze_on_demand service_id enabled =
   let (public_key, secret_key) = get_api_keys () in
   let enabled_str = if enabled then "true" else "false" in
   let json = Printf.sprintf "{\"unfreeze_on_demand\":%s}" enabled_str in
-  let endpoint = Printf.sprintf "/services/%s" service_id in
+  let endpoint = Printf.sprintf "/services/%s" (cli_resource_id service_id) in
   let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
   let (_, body) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X PATCH %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ endpoint))) in
@@ -2423,7 +2442,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "info" ->
     (match name with
      | Some sid ->
-       let response = curl_get api_key ("/services/" ^ sid) in
+       let response = curl_get api_key ("/services/" ^ cli_resource_id sid) in
        Printf.printf "%s\n" response
      | None ->
        Printf.fprintf stderr "Error: --info requires service ID\n";
@@ -2431,7 +2450,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "logs" ->
     (match name with
      | Some sid ->
-       let response = curl_get api_key ("/services/" ^ sid ^ "/logs") in
+       let response = curl_get api_key ("/services/" ^ cli_resource_id sid ^ "/logs") in
        Printf.printf "%s\n" response
      | None ->
        Printf.fprintf stderr "Error: --logs requires service ID\n";
@@ -2439,7 +2458,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "sleep" ->
     (match name with
      | Some sid ->
-       let _ = curl_post api_key ("/services/" ^ sid ^ "/freeze") "{}" in
+       let _ = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/freeze") "{}" in
        Printf.printf "%sService frozen: %s%s\n" green sid reset
      | None ->
        Printf.fprintf stderr "Error: --freeze requires service ID\n";
@@ -2447,7 +2466,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "wake" ->
     (match name with
      | Some sid ->
-       let _ = curl_post api_key ("/services/" ^ sid ^ "/unfreeze") "{}" in
+       let _ = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/unfreeze") "{}" in
        Printf.printf "%sService unfreezing: %s%s\n" green sid reset
      | None ->
        Printf.fprintf stderr "Error: --unfreeze requires service ID\n";
@@ -2455,7 +2474,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "destroy" ->
     (match name with
      | Some sid ->
-       (match api_delete_with_sudo ("/services/" ^ sid) with
+       (match api_delete_with_sudo ("/services/" ^ cli_resource_id sid) with
         | SudoSuccess _ -> Printf.printf "%sService destroyed: %s%s\n" green sid reset
         | SudoCancelled -> exit 1
         | SudoError msg ->
@@ -2472,7 +2491,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
          exit 1
        end;
        let json = Printf.sprintf "{\"vcpu\":%d}" v in
-       let endpoint = Printf.sprintf "/services/%s" sid in
+       let endpoint = Printf.sprintf "/services/%s" (cli_resource_id sid) in
        let (public_key, secret_key) = get_api_keys () in
        let auth_headers = build_auth_headers public_key secret_key "PATCH" endpoint json in
        let (_, body) = curl_request ~config:auth_headers ~data:json
@@ -2502,7 +2521,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        (match bootstrap with
         | Some cmd ->
           let json = Printf.sprintf "{\"command\":\"%s\"}" (escape_json cmd) in
-          let response = curl_post api_key ("/services/" ^ sid ^ "/execute") json in
+          let response = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/execute") json in
           (match extract_field "stdout" response with
            | Some s -> Printf.printf "%s%s%s" blue (unescape_json s) reset
            | None -> ())
@@ -2517,7 +2536,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
      | Some sid ->
        Printf.fprintf stderr "Fetching bootstrap script from %s...\n" sid;
        let json = "{\"command\":\"cat /tmp/bootstrap.sh\"}" in
-       let response = curl_post api_key ("/services/" ^ sid ^ "/execute") json in
+       let response = curl_post api_key ("/services/" ^ cli_resource_id sid ^ "/execute") json in
        (match extract_field "stdout" response with
         | Some s ->
           let script = unescape_json s in
@@ -2635,11 +2654,11 @@ let image_command args =
         Printf.printf "%s\n" response
       end
       else if info_id <> "" then begin
-        let response = curl_get api_key (Printf.sprintf "/images/%s" info_id) in
+        let response = curl_get api_key (Printf.sprintf "/images/%s" (cli_resource_id info_id)) in
         Printf.printf "%s\n" response
       end
       else if delete_id <> "" then begin
-        (match api_delete_with_sudo (Printf.sprintf "/images/%s" delete_id) with
+        (match api_delete_with_sudo (Printf.sprintf "/images/%s" (cli_resource_id delete_id)) with
          | SudoSuccess _ -> Printf.printf "%sImage deleted: %s%s\n" green delete_id reset
          | SudoCancelled -> exit 1
          | SudoError msg ->
@@ -2647,11 +2666,11 @@ let image_command args =
            exit 1)
       end
       else if lock_id <> "" then begin
-        let _ = curl_post api_key (Printf.sprintf "/images/%s/lock" lock_id) "{}" in
+        let _ = curl_post api_key (Printf.sprintf "/images/%s/lock" (cli_resource_id lock_id)) "{}" in
         Printf.printf "%sImage locked: %s%s\n" green lock_id reset
       end
       else if unlock_id <> "" then begin
-        (match api_post_with_sudo (Printf.sprintf "/images/%s/unlock" unlock_id) "{}" with
+        (match api_post_with_sudo (Printf.sprintf "/images/%s/unlock" (cli_resource_id unlock_id)) "{}" with
          | SudoSuccess _ -> Printf.printf "%sImage unlocked: %s%s\n" green unlock_id reset
          | SudoCancelled -> exit 1
          | SudoError msg ->
@@ -2671,20 +2690,20 @@ let image_command args =
       end
       else if visibility_id <> "" && visibility_mode <> "" then begin
         let json = Printf.sprintf "{\"visibility\":\"%s\"}" (escape_json visibility_mode) in
-        let _ = curl_post api_key (Printf.sprintf "/images/%s/visibility" visibility_id) json in
+        let _ = curl_post api_key (Printf.sprintf "/images/%s/visibility" (cli_resource_id visibility_id)) json in
         Printf.printf "%sImage visibility set to %s: %s%s\n" green visibility_mode visibility_id reset
       end
       else if spawn_id <> "" then begin
         let name_json = if name <> "" then Printf.sprintf "\"name\":\"%s\"" (escape_json name) else "" in
         let ports_json = if ports <> "" then Printf.sprintf "%s\"ports\":[%s]" (if name <> "" then "," else "") (cli_ports ports) else "" in
         let json = Printf.sprintf "{%s%s}" name_json ports_json in
-        let response = curl_post api_key (Printf.sprintf "/images/%s/spawn" spawn_id) json in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/spawn" (cli_resource_id spawn_id)) json in
         Printf.printf "%sService spawned from image%s\n" green reset;
         Printf.printf "%s\n" response
       end
       else if clone_id <> "" then begin
         let name_json = if name <> "" then Printf.sprintf "{\"name\":\"%s\"}" (escape_json name) else "{}" in
-        let response = curl_post api_key (Printf.sprintf "/images/%s/clone" clone_id) name_json in
+        let response = curl_post api_key (Printf.sprintf "/images/%s/clone" (cli_resource_id clone_id)) name_json in
         Printf.printf "%sImage cloned%s\n" green reset;
         Printf.printf "%s\n" response
       end

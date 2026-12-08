@@ -1518,18 +1518,17 @@ Future<void> sessionInfo(String id, String publicKey, String? secretKey) async {
 
 Future<void> sessionBoost(String id, int vcpu, String publicKey, String? secretKey) async {
   final payload = {'vcpu': vcpu};
-  await apiRequestCurl('/sessions/$id', 'PATCH', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/sessions/$id/boost', 'POST', jsonEncode(payload), publicKey, secretKey);
   print('${green}Session boosted to $vcpu vCPU$reset');
 }
 
 Future<void> sessionUnboost(String id, String publicKey, String? secretKey) async {
-  final payload = {'vcpu': 1};
-  await apiRequestCurl('/sessions/$id', 'PATCH', jsonEncode(payload), publicKey, secretKey);
+  await apiRequestCurl('/sessions/$id/unboost', 'POST', '{}', publicKey, secretKey);
   print('${green}Session unboosted to 1 vCPU$reset');
 }
 
 Future<void> sessionExecuteCmd(String id, String command, String publicKey, String? secretKey) async {
-  final payload = {'command': command};
+  final payload = {'language': 'bash', 'code': command};
   final result = await apiRequestCurl('/sessions/$id/execute', 'POST', jsonEncode(payload), publicKey, secretKey);
   final stdoutText = result['stdout'] as String?;
   final stderrText = result['stderr'] as String?;
