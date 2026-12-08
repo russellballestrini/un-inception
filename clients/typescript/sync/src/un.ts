@@ -1009,6 +1009,23 @@ async function cmdServiceEnv(action: string, target: string, envs: string[], env
   }
 }
 
+
+// Process exit code for a finished execute/service exec job: failed/timeout/
+// cancelled never exit 0, and codes outside 1..255 (or non-integral) map to 1.
+function jobExitCode(result: any): number {
+  let raw: any = result && typeof result === 'object' ? result.exit_code : undefined;
+  if ((raw === undefined || raw === null) && result && typeof result.result === 'object' && result.result !== null) {
+    raw = result.result.exit_code;
+  }
+  let rc = 0;
+  if (raw !== undefined && raw !== null) {
+    const n = Number(raw);
+    rc = Number.isInteger(n) ? n : 1;
+  }
+  const status = result && typeof result === 'object' ? result.status : undefined;
+  if (rc === 0 && (status === 'failed' || status === 'timeout' || status === 'cancelled')) rc = 1;
+  return rc;
+}
 async function cmdExecute(args: Args): Promise<void> {
   const keys = getApiKeys(args.publicKey, args.apiKey, args.account);
 
@@ -1093,7 +1110,9 @@ async function cmdExecute(args: Args): Promise<void> {
     });
   }
 
-  process.exit(result.exit_code || 0);
+  const rc = jobExitCode(result);
+  const finalCode = rc === 0 ? 0 : (rc >= 1 && rc <= 255 ? rc : 1);
+  process.exit(finalCode);
 }
 
 async function cmdSession(args: Args): Promise<void> {
@@ -1293,8 +1312,9 @@ async function cmdService(args: Args): Promise<void> {
     }
     if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
     if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
-    const rc = Number(result && result.exit_code);
-    if (Number.isFinite(rc) && rc !== 0) process.exit(rc);
+    const rc = jobExitCode(result);
+    const finalCode = rc === 0 ? 0 : (rc >= 1 && rc <= 255 ? rc : 1);
+    if (finalCode !== 0) process.exit(finalCode);
     return;
   }
 
@@ -2574,7 +2594,7 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '-a') {
       args.artifacts = true;
       i++;
-    } else if (arg === '-o') {
+    } else if (arg === '-o' || arg === '--output' || arg === '--output-dir') {
       args.outputDir = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '-n') {

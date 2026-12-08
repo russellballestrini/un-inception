@@ -944,6 +944,40 @@ proc jobOutStr(j: JsonNode, key: string): string =
     j[key].getStr()
   else: ""
 
+proc jobExitCode(res: JsonNode): int =
+  ## exit_code of a finished job: top-level, else nested under "result".
+  ## Non-integral or string codes that do not parse count as failure (1).
+  proc codeOf(n: JsonNode): int =
+    if n.isNil or n.kind == JNull:
+      return 0
+    if n.kind == JInt:
+      return n.getInt()
+    if n.kind == JFloat:
+      let f = n.getFloat()
+      if f >= 0.0 and f <= 255.0 and f == float(int(f)):
+        return int(f)
+      return 1
+    if n.kind == JString:
+      try:
+        return parseInt(n.getStr().strip())
+      except ValueError:
+        return 1
+    return 1
+  if res.isNil or res.kind != JObject: return 0
+  if res.hasKey("exit_code"): return codeOf(res["exit_code"])
+  if res.hasKey("result") and res["result"].kind == JObject and
+      res["result"].hasKey("exit_code"):
+    return codeOf(res["result"]["exit_code"])
+  0
+
+proc jobFailedStatus(res: JsonNode): string =
+  ## "failed"/"timeout"/"cancelled" when our job ended that way, else "".
+  if res.isNil or res.kind != JObject: return ""
+  if res.hasKey("status") and res["status"].kind == JString and
+      res["status"].getStr() in ["failed", "timeout", "cancelled"]:
+    return res["status"].getStr()
+  ""
+
 proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: string, network: string, vcpu: int, publicKey: string, secretKey: string) =
   let lang = detectLanguage(sourceFile)
   if lang == "":
@@ -980,13 +1014,14 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: 
   var artifactFailures = 0
   if artifacts:
     artifactFailures = saveArtifacts(res, outDir)
-  let exitCode = if res.hasKey("exit_code"): jsonInt(res["exit_code"]) else: 0
-  if exitCode != 0:
-    quit(exitCode)
-  if res.hasKey("status") and res["status"].kind == JString and
-      res["status"].getStr() in ["failed", "timeout", "cancelled"]:
-    stderr.writeLine(RED & "Error: job " & res["status"].getStr() & RESET)
-    quit(1)
+  var exitCode = jobExitCode(res)
+  let failedStatus = jobFailedStatus(res)
+  if exitCode == 0 and failedStatus != "":
+    stderr.writeLine(RED & "Error: job " & failedStatus & RESET)
+    exitCode = 1
+  let finalCode = if exitCode == 0: 0 elif exitCode >= 1 and exitCode <= 255: exitCode else: 1
+  if finalCode != 0:
+    quit(finalCode)
   if artifactFailures > 0:
     stderr.writeLine(RED & "Error: " & $artifactFailures & " artifact(s) could not be saved" & RESET)
     quit(1)
@@ -1109,7 +1144,7 @@ proc setServiceUnfreezeOnDemand(serviceId: string, enabled: bool, publicKey: str
     return false
   return true
 
-proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string) =
+proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list: bool, info, logs, tail, sleep, wake, destroy, resize: string, resizeVcpu: int, execute, command, dumpBootstrap, dumpFile, network: string, vcpu: int, unfreezeOnDemand: bool, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy: string, inputFiles: seq[string], svcEnvs: seq[string], svcEnvFile, envAction, envTarget: string, publicKey: string, secretKey: string, domains = "") =
   # Handle env subcommand
   if envAction != "":
     cmdServiceEnv(envAction, envTarget, svcEnvs, svcEnvFile, publicKey, secretKey)
@@ -1244,13 +1279,14 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     let res = resolveServiceExec(response, publicKey, secretKey)
     stdout.write(jobOutStr(res, "stdout"))
     stderr.write(jobOutStr(res, "stderr"))
-    let exitCode = if res.hasKey("exit_code"): jsonInt(res["exit_code"]) else: 0
-    if exitCode != 0:
-      quit(exitCode)
-    if res.hasKey("status") and res["status"].kind == JString and
-        res["status"].getStr() in ["failed", "timeout", "cancelled"]:
-      stderr.writeLine(RED & "Error: job " & res["status"].getStr() & RESET)
-      quit(1)
+    var exitCode = jobExitCode(res)
+    let failedStatus = jobFailedStatus(res)
+    if exitCode == 0 and failedStatus != "":
+      stderr.writeLine(RED & "Error: job " & failedStatus & RESET)
+      exitCode = 1
+    let finalCode = if exitCode == 0: 0 elif exitCode >= 1 and exitCode <= 255: exitCode else: 1
+    if finalCode != 0:
+      quit(finalCode)
     return
 
   if dumpBootstrap != "":
@@ -1284,6 +1320,13 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
   if name != "":
     var json = fmt"""{{"name":"{escapeJson(name)}""""
     if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
+    if domains != "":
+      var domainItems: seq[string] = @[]
+      for d in domains.split(','):
+        let dd = d.strip()
+        if dd != "": domainItems.add("\"" & escapeJson(dd) & "\"")
+      if domainItems.len > 0:
+        json.add(""","custom_domains":[""" & domainItems.join(",") & "]")
     if bootstrap != "":
       json.add(fmt""","bootstrap":"{escapeJson(bootstrap)}"""")
     if bootstrapFile != "":
@@ -2557,6 +2600,7 @@ proc main() =
     var svcEnvs: seq[string] = @[]
     var svcEnvFile = ""
     var envAction, envTarget = ""
+    var domains = ""
     var i = 1
 
     # Check for env subcommand
@@ -2580,6 +2624,7 @@ proc main() =
       case args[i]
       of "--name": name = args[i+1]; inc i
       of "--ports": ports = args[i+1]; inc i
+      of "--domains": domains = args[i+1]; inc i
       of "--bootstrap": bootstrap = args[i+1]; inc i
       of "--bootstrap-file": bootstrapFile = args[i+1]; inc i
       of "--type": serviceType = args[i+1]; inc i
@@ -2619,7 +2664,7 @@ proc main() =
         inc i
       else: discard
       inc i
-    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey)
+    cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains)
     return
 
   # Execute mode

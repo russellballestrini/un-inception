@@ -429,8 +429,23 @@ fun cmdExecute(args: Args) {
         }
     }
 
-    val exitCode = (result["exit_code"] as? Number)?.toInt() ?: 0
-    exitProcess(exitCode)
+    val rawCode = result["exit_code"]
+    var exitCode = when (rawCode) {
+        null -> 0
+        is Int -> rawCode
+        is Long -> if (rawCode in 0L..255L) rawCode.toInt() else 1
+        is Number -> {
+            val d = rawCode.toDouble()
+            if (d == Math.floor(d) && d >= 0.0 && d <= 255.0) d.toInt() else 1
+        }
+        else -> rawCode.toString().trim().toIntOrNull() ?: 1
+    }
+    val jobStatus = result["status"] as? String
+    if (exitCode == 0 && (jobStatus == "failed" || jobStatus == "timeout" || jobStatus == "cancelled")) {
+        exitCode = 1
+    }
+    val finalExit = if (exitCode == 0) 0 else if (exitCode in 1..255) exitCode else 1
+    exitProcess(finalExit)
 }
 
 fun cmdSession(args: Args) {

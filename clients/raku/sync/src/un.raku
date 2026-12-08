@@ -1184,6 +1184,16 @@ sub wait(
         my $status = %result<status> // '';
 
         if $status (elem) @terminal-states {
+            # Some job payloads nest stdout/stderr/exit_code under "result";
+            # flatten them to top level, keeping our job's status & job_id.
+            if !(%result<stdout>:exists) && %result<result> ~~ Hash {
+                my %nested = %result<result>;
+                my $keep-status = %result<status>;
+                my $keep-job-id = %result<job_id>;
+                %result{$_} = %nested{$_} for %nested.keys;
+                %result<status> = $keep-status if $keep-status.defined;
+                %result<job_id> = $keep-job-id if $keep-job-id.defined;
+            }
             if $status eq 'failed' {
                 die ExecutionError.new(
                     "Job failed: " ~ (%result<error> // 'Unknown error'),
@@ -2088,7 +2098,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
             when '-a' {
                 $artifacts = True;
             }
-            when '-o' {
+            when '-o' | '--output' | '--output-dir' {
                 # -o DIR implies -a
                 $i++;
                 $output-dir = @args[$i];
@@ -2211,7 +2221,16 @@ sub cmd-execute(@args, Int :$account-index = -1) {
         }
     }
 
-    exit %result<exit_code> // 0;
+    my $raw-code = %result<exit_code>;
+    my Int $exit-code = 0;
+    if $raw-code.defined {
+        my $num = try { +$raw-code };
+        $exit-code = ($num.defined && $num == $num.Int) ?? $num.Int !! 1;
+    }
+    my $job-status = %result<status> // '';
+    $exit-code = 1 if $exit-code == 0 && $job-status eq any(<failed timeout cancelled>);
+    my $final-code = $exit-code == 0 ?? 0 !! (1 <= $exit-code <= 255 ?? $exit-code !! 1);
+    exit $final-code;
 }
 
 sub cmd-session(@args, Int :$account-index = -1) {

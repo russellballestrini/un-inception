@@ -159,12 +159,31 @@ function await_service_exec_job(result, pk, sk)
     path = "/jobs/$(validate_resource_id(job_id))"
     delays = (0.3, 0.45, 0.7, 0.9, 0.65, 1.6, 2.0)
     polls = 0
+    deadline = time() + 600.0
     while true
+        if time() >= deadline
+            println(stderr, "$(RED)Error: timed out waiting for job $(job_id) after 600s$(RESET)")
+            exit(1)
+        end
         sleep(delays[min(polls + 1, length(delays))])
         polls += 1
         job = api_request(path, pk, sk)
         status = first_id(job, "status")
         if status !== nothing && status in JOB_TERMINAL_STATUSES
+            # Some job payloads nest stdout/stderr/exit_code under "result";
+            # flatten them to top level, keeping our job's status & job_id.
+            if job isa AbstractDict && !haskey(job, "stdout") && haskey(job, "result") && job["result"] isa AbstractDict
+                merged = Dict{String,Any}()
+                for (k, v) in job
+                    merged[string(k)] = v
+                end
+                for (k, v) in job["result"]
+                    merged[string(k)] = v
+                end
+                haskey(job, "status") && (merged["status"] = job["status"])
+                haskey(job, "job_id") && (merged["job_id"] = job["job_id"])
+                return merged
+            end
             return job
         end
     end
@@ -795,8 +814,17 @@ function cmd_execute(args)
         end
     end
 
-    exit_code = get(result, "exit_code", 0)
-    exit(exit_code)
+    raw_code = get(result, "exit_code", 0)
+    exit_code = raw_code === nothing ? 0 :
+        raw_code isa Integer ? Int(raw_code) :
+        raw_code isa AbstractFloat ? (isinteger(raw_code) ? Int(raw_code) : 1) :
+        something(tryparse(Int, string(raw_code)), 1)
+    status = get(result, "status", nothing)
+    if exit_code == 0 && status !== nothing && string(status) in ("failed", "timeout", "cancelled")
+        exit_code = 1
+    end
+    final_code = exit_code == 0 ? 0 : (1 <= exit_code <= 255 ? exit_code : 1)
+    exit(final_code)
 end
 
 function cmd_session(args)
@@ -1473,7 +1501,7 @@ end
 
 # First positional token of argv, skipping global options and their values.
 function first_positional(argv)
-    takes_value = ("-k", "--api-key", "--account", "-n", "--network", "-e", "--env", "-f", "--files", "-o", "--output-dir", "-s", "--language")
+    takes_value = ("-k", "--api-key", "--account", "-n", "--network", "-e", "--env", "-f", "--files", "-o", "--output", "--output-dir", "-s", "--language")
     i = 1
     while i <= length(argv)
         a = argv[i]
@@ -1554,7 +1582,7 @@ function main()
         "--artifacts", "-a"
             help = "Return artifacts"
             action = :store_true
-        "--output-dir", "-o"
+        "--output-dir", "--output", "-o"
             help = "Output directory for artifacts"
         "session"
             help = "Manage interactive sessions"
