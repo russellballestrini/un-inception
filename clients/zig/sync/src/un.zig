@@ -1049,11 +1049,10 @@ pub fn serviceRedeploy(allocator: std.mem.Allocator, service_id: []const u8, boo
 }
 
 pub fn serviceLogs(allocator: std.mem.Allocator, service_id: []const u8, all: bool, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    if (!validPathId(service_id)) return error.InvalidPathId;
     const path = if (all)
-        if (!validPathId(service_id)) return error.InvalidPathId;
         try std.fmt.allocPrint(allocator, "/services/{s}/logs?all=true", .{service_id})
     else
-        if (!validPathId(service_id)) return error.InvalidPathId;
         try std.fmt.allocPrint(allocator, "/services/{s}/logs", .{service_id});
     defer allocator.free(path);
     return try makeApiRequest(allocator, "GET", path, "", public_key, secret_key);
