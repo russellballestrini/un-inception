@@ -1257,7 +1257,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
         (force-output (current-error-port))
         (cond
           ((and (integer? code) (not (= code 0)))
-           (exit code))
+           (exit (if (and (> code 0) (< code 256)) (inexact->exact code) 1)))
           ((and (string? final-status) (member final-status '("failed" "timeout" "cancelled")))
            (let ((err (json-get result "error")))
              (if (string? err)
@@ -1806,7 +1806,7 @@ Any other filter is rejected with an error."
     (force-output (current-error-port))
     (cond
       ((and (integer? code) (not (= code 0)))
-       (exit code))
+       (exit (if (and (> code 0) (< code 256)) (inexact->exact code) 1)))
       ((and (string? status) (member status '("failed" "timeout" "cancelled")))
        (let ((err (json-get obj "error")))
          (if (string? err)

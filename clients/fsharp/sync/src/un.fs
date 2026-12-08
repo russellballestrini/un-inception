@@ -166,6 +166,7 @@ type Args = {
     mutable ServiceDumpBootstrap: string option
     mutable ServiceDumpFile: string option
     mutable ServiceResize: string option
+    mutable ServiceRedeploy: string option
     mutable ServiceSetUnfreezeOnDemand: string option
     mutable ServiceUnfreezeOnDemandValue: string option
     mutable ServiceSnapshot: string option
@@ -327,14 +328,18 @@ let rec toJson (obj: obj) =
     | :? float as f -> f.ToString()
     | :? bool as b -> b.ToString().ToLower()
     | :? Map<string, obj> as m ->
-        let entries = m |> Map.toSeq |> Seq.map (fun (k, v) -> sprintf "\"%s\":%s" k (toJson v)) |> String.concat ","
+        let entries = m |> Map.toSeq |> Seq.map (fun (k, v) -> sprintf "%s:%s" (jsonEscape k) (toJson v)) |> String.concat ","
         sprintf "{%s}" entries
     | :? ResizeArray<obj> as lst ->
         let items = lst |> Seq.map toJson |> String.concat ","
         sprintf "[%s]" items
     | :? list<string * obj> as lst ->
-        let entries = lst |> List.map (fun (k, v) -> sprintf "\"%s\":%s" k (toJson v)) |> String.concat ","
+        let entries = lst |> List.map (fun (k, v) -> sprintf "%s:%s" (jsonEscape k) (toJson v)) |> String.concat ","
         sprintf "{%s}" entries
+    | :? System.Collections.IEnumerable as sq ->
+        // Any other list/array/seq (e.g. input_files list<list<...>>, ports obj[])
+        let items = sq |> Seq.cast<obj> |> Seq.map toJson |> String.concat ","
+        sprintf "[%s]" items
     | _ -> jsonEscape (obj.ToString())
 
 let extractJsonValue (json: string) (key: string) =
@@ -1123,7 +1128,8 @@ let cmdExecute (args: Args) =
                     | Some status when terminal.Contains status -> finished <- Some jobRaw
                     | _ -> ()
                 finished.Value
-    let result = parseJson rawResponse
+    // Job payloads may nest stdout/stderr/exit_code/artifacts under "result"
+    let result = unwrapJobResult rawResponse (parseJson rawResponse)
 
     match result.TryFind "stdout" with
     | Some stdout when not (String.IsNullOrEmpty(stdout.ToString())) ->
@@ -1135,7 +1141,14 @@ let cmdExecute (args: Args) =
         eprintf "%s%s%s" red (stderr.ToString()) reset
     | _ -> ()
 
-    match (if wantArtifacts then jsonTopRaw rawResponse "artifacts" else None) with
+    let artifactsTop =
+        match jsonTopRaw rawResponse "artifacts" with
+        | Some a -> Some a
+        | None ->
+            match jsonTopRaw rawResponse "result" with
+            | Some r when r.StartsWith("{") -> jsonTopRaw r "artifacts"
+            | _ -> None
+    match (if wantArtifacts then artifactsTop else None) with
     | Some artifactsRaw ->
         let outDir = match args.OutputDir with | Some d -> d | None -> "."
         Directory.CreateDirectory(outDir) |> ignore
@@ -2157,6 +2170,28 @@ let cmdService (args: Args) =
         let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceResize.Value)) payload publicKey secretKey
         let ram = args.Vcpu * 2
         printfn "%sService resized to %d vCPU, %d GB RAM%s" green args.Vcpu ram reset
+    elif args.ServiceRedeploy.IsSome then
+        let mutable payload : list<string * obj> = []
+        if args.ServiceBootstrap.IsSome then
+            payload <- payload @ [("bootstrap", box args.ServiceBootstrap.Value)]
+        if args.ServiceBootstrapFile.IsSome then
+            if File.Exists(args.ServiceBootstrapFile.Value) then
+                let content = File.ReadAllText(args.ServiceBootstrapFile.Value)
+                payload <- payload @ [("bootstrap_content", box content)]
+            else
+                eprintfn "%sError: Bootstrap file not found: %s%s" red args.ServiceBootstrapFile.Value reset
+                exit 1
+        if args.Files.Count > 0 then
+            let inputFiles =
+                args.Files
+                |> Seq.map (fun filepath ->
+                    let content = File.ReadAllBytes(filepath)
+                    [("filename", box (Path.GetFileName(filepath))); ("content", box (Convert.ToBase64String(content)))])
+                |> Seq.toList
+            payload <- payload @ [("input_files", box inputFiles)]
+        let result = apiRequest (sprintf "/services/%s/redeploy" (validatePathId args.ServiceRedeploy.Value)) "POST" (Some payload) publicKey secretKey
+        printfn "%sService redeployed: %s%s" green args.ServiceRedeploy.Value reset
+        printfn "%s" (toJson (box result))
     elif args.ServiceSetUnfreezeOnDemand.IsSome then
         let enabledStr = args.ServiceUnfreezeOnDemandValue.Value.ToLower()
         let enabled = enabledStr = "true" || enabledStr = "1" || enabledStr = "yes" || enabledStr = "on"
@@ -2332,6 +2367,7 @@ let parseArgs (argv: string[]) =
         ServiceDumpBootstrap = None
         ServiceDumpFile = None
         ServiceResize = None
+        ServiceRedeploy = None
         ServiceSetUnfreezeOnDemand = None
         ServiceUnfreezeOnDemandValue = None
         ServiceSnapshot = None
@@ -2458,13 +2494,19 @@ let parseArgs (argv: string[]) =
             i <- i + 1
             match args.Command with
             | Some "snapshot" -> args.SnapshotInfo <- Some argv.[i]
+            | Some "image" -> args.ImageInfo <- Some argv.[i]
             | _ -> args.ServiceInfo <- Some argv.[i]
         | "--delete" ->
             i <- i + 1
             match args.Command with
             | Some "snapshot" -> args.SnapshotDelete <- Some argv.[i]
+            | Some "image" -> args.ImageDelete <- Some argv.[i]
             | _ -> ()
-        | "--clone" -> i <- i + 1; args.SnapshotClone <- Some argv.[i]
+        | "--clone" ->
+            i <- i + 1
+            match args.Command with
+            | Some "image" -> args.ImageClone <- Some argv.[i]
+            | _ -> args.SnapshotClone <- Some argv.[i]
         | "--type" ->
             i <- i + 1
             match args.Command with
@@ -2491,6 +2533,7 @@ let parseArgs (argv: string[]) =
         | "--unfreeze" -> i <- i + 1; args.ServiceWake <- Some argv.[i]
         | "--destroy" -> i <- i + 1; args.ServiceDestroy <- Some argv.[i]
         | "--resize" -> i <- i + 1; args.ServiceResize <- Some argv.[i]
+        | "--redeploy" -> i <- i + 1; args.ServiceRedeploy <- Some argv.[i]
         | "--set-unfreeze-on-demand" ->
             i <- i + 1
             args.ServiceSetUnfreezeOnDemand <- Some argv.[i]
@@ -2506,17 +2549,6 @@ let parseArgs (argv: string[]) =
         | "--otp" ->
             i <- i + 1
             args.KeyOtp <- Some argv.[i]
-        | "--info" ->
-            i <- i + 1
-            match args.Command with
-            | Some "image" -> args.ImageInfo <- Some argv.[i]
-            | _ -> args.ServiceInfo <- Some argv.[i]
-        | "--delete" ->
-            i <- i + 1
-            match args.Command with
-            | Some "image" -> args.ImageDelete <- Some argv.[i]
-            | Some "snapshot" -> args.SnapshotDelete <- Some argv.[i]
-            | _ -> ()
         | "--lock" ->
             i <- i + 1
             if args.Command = Some "image" then
@@ -2563,12 +2595,6 @@ let parseArgs (argv: string[]) =
         | "--trusted" when args.Command = Some "image" ->
             i <- i + 1
             args.ImageTrusted <- Some argv.[i]
-        | "--clone" ->
-            i <- i + 1
-            match args.Command with
-            | Some "image" -> args.ImageClone <- Some argv.[i]
-            | Some "snapshot" -> args.SnapshotClone <- Some argv.[i]
-            | _ -> ()
         | arg when not (arg.StartsWith("-")) -> args.SourceFile <- Some arg
         | arg ->
             if arg.StartsWith("-") && args.Command = Some "session" then

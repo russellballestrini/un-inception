@@ -711,6 +711,15 @@ service_resize(ServiceId, Vcpu) :-
         [Vcpu, Vcpu, Ram]),
     signed_shell(SecretKey, Cmd, 0).
 
+% Service redeploy (re-run bootstrap in place)
+service_redeploy(ServiceId) :-
+    get_secret_key(SecretKey),
+    set_path_id(ServiceId),
+    format(atom(Cmd),
+        'BODY=\'{}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/redeploy:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/services/$UN_ID/redeploy" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mService redeployed: $UN_ID\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Service set unfreeze on demand
 service_set_unfreeze_on_demand(ServiceId, Enabled) :-
     get_secret_key(SecretKey),
@@ -1285,7 +1294,7 @@ parse_service_args([], Name, Ports, Bootstrap, BootstrapFile, ServiceType, Input
 parse_service_args([], _, _, _, _, _, InputFiles, _, _, Action, InputFiles) :-
     (   Action = list
     ->  service_list
-    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --name, or env\n'),
+    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --name, or env\n'),
         halt(1)
     ).
 parse_service_args(['--list'|_], _, _, _, _, _, _, _, _, _, _) :- !, service_list.
@@ -1295,6 +1304,7 @@ parse_service_args(['--logs', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, 
 parse_service_args(['--freeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_sleep(ServiceId).
 parse_service_args(['--unfreeze', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_wake(ServiceId).
 parse_service_args(['--destroy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, or_halt(service_destroy(ServiceId)).
+parse_service_args(['--redeploy', ServiceId|_], _, _, _, _, _, _, _, _, _, _) :- !, service_redeploy(ServiceId).
 parse_service_args(['--resize', ServiceId, '--vcpu', VcpuAtom|_], _, _, _, _, _, _, _, _, _, _) :-
     atom_number(VcpuAtom, Vcpu),
     !,

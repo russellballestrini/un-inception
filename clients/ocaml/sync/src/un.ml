@@ -1749,7 +1749,7 @@ let image_clone ?public_key ?secret_key image_id ?name ?description () =
 
 (** Validate API keys *)
 let validate_keys ?public_key ?secret_key () =
-  api_post ?public_key ?secret_key "/keys/validate" "{}"
+  api_post ?public_key ?secret_key "/keys/validate" ""
 
 (* ============================================================================
    Library API - Platform Logs (paas logs, partner keys)

@@ -530,6 +530,15 @@ function Build-EnvContent {
 
 $MAX_ENV_CONTENT_SIZE = 65536
 
+function Invoke-ServiceRedeploy {
+    param($ServiceId, $Bootstrap = $null)
+
+    $payload = @{}
+    if ($Bootstrap) { $payload["bootstrap"] = $Bootstrap }
+    $body = if ($payload.Count -gt 0) { $payload | ConvertTo-Json -Compress } else { "{}" }
+    return Invoke-Api -Endpoint "/services/$(Assert-PathId $ServiceId)/redeploy" -Method "POST" -Body $body
+}
+
 function Invoke-ServiceEnvStatus {
     param($ServiceId)
 
@@ -1893,6 +1902,27 @@ function Invoke-Service {
         return
     }
 
+    if ($CmdArgs -contains "--redeploy") {
+        $idx = [array]::IndexOf($CmdArgs, "--redeploy")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --redeploy requires a service ID"
+            exit 1
+        }
+        $serviceId = $CmdArgs[$idx + 1]
+        $bootstrap = $null
+        if ($CmdArgs -contains "--bootstrap") {
+            $bIdx = [array]::IndexOf($CmdArgs, "--bootstrap")
+            if ($bIdx + 1 -ge $CmdArgs.Count) {
+                Write-Error "Error: --bootstrap requires a command"
+                exit 1
+            }
+            $bootstrap = $CmdArgs[$bIdx + 1]
+        }
+        Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap | Out-Null
+        Write-Host "`e[32mService redeployed: $serviceId`e[0m"
+        return
+    }
+
     if ($CmdArgs -contains "--resize") {
         $idx = [array]::IndexOf($CmdArgs, "--resize")
         $serviceId = $CmdArgs[$idx + 1]
@@ -2573,6 +2603,7 @@ Service options:
   --freeze ID          Freeze service
   --unfreeze ID        Unfreeze service
   --destroy ID         Destroy service
+  --redeploy ID        Redeploy service (re-run bootstrap; optional --bootstrap CMD)
   --resize ID          Resize service (requires --vcpu or -v)
   --set-unfreeze-on-demand ID true|false  Enable/disable unfreeze-on-demand
   --dump-bootstrap ID  Dump bootstrap script from service

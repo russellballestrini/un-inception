@@ -1516,10 +1516,10 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 	println(exec_curl_body(cmd, json))
 }
 
-fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
+fn cmd_service(name string, ports string, service_type string, bootstrap string, bootstrap_file string, list bool, info string, logs string, tail string, sleep string, wake string, destroy string, resize string, redeploy string, execute string, command string, dump_bootstrap string, dump_file string, network string, vcpu int, target_os string, input_files []string, svc_envs []string, svc_env_file string, unfreeze_on_demand bool, set_unfreeze_on_demand_id string, set_unfreeze_on_demand_enabled string, api_key string, domains string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([info, logs, tail, sleep, wake, destroy, resize, execute, dump_bootstrap,
+	require_path_ids([info, logs, tail, sleep, wake, destroy, resize, redeploy, execute, dump_bootstrap,
 		set_unfreeze_on_demand_id])
 
 	if list {
@@ -1589,6 +1589,33 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 		exec_curl_body(cmd, json)
 		ram := vcpu * 2
 		println('${green}Service resized to ${vcpu} vCPU, ${ram} GB RAM${reset}')
+		return
+	}
+
+	if redeploy != '' {
+		mut parts := []string{}
+		if bootstrap != '' {
+			parts << '"bootstrap":"${escape_json(bootstrap)}"'
+		}
+		if bootstrap_file != '' {
+			boot_code := os.read_file(bootstrap_file) or {
+				eprintln('${red}Error: Bootstrap file not found: ${bootstrap_file}${reset}')
+				exit(1)
+			}
+			parts << '"bootstrap_content":"${escape_json(boot_code)}"'
+		}
+		mut json := '{' + parts.join(',')
+		files_json := build_input_files_json(input_files)
+		if files_json != '' {
+			// files_json starts with ','; drop it when it is our first field
+			json += if parts.len == 0 { files_json[1..] } else { files_json }
+		}
+		json += '}'
+		sig_prefix := signed_shell_prefix('POST', '/services/${redeploy}/redeploy', json, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/services/' + redeploy + '/redeploy', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		result := exec_curl_body(cmd, json)
+		println('${green}Service redeployed: ${redeploy}${reset}')
+		println(result)
 		return
 	}
 
@@ -3182,6 +3209,7 @@ fn main() {
 		mut wake := ''
 		mut destroy := ''
 		mut resize := ''
+		mut redeploy := ''
 		mut execute := ''
 		mut command := ''
 		mut dump_bootstrap := ''
@@ -3263,6 +3291,10 @@ fn main() {
 					i++
 					resize = args[i]
 				}
+				'--redeploy' {
+					i++
+					redeploy = args[i]
+				}
 				'--execute' {
 					i++
 					execute = args[i]
@@ -3332,7 +3364,7 @@ fn main() {
 			return
 		}
 
-		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, resize, execute, command, dump_bootstrap, dump_file, network,
+		cmd_service(name, ports, service_type, bootstrap, bootstrap_file, list, info, logs, tail, sleep, wake, destroy, resize, redeploy, execute, command, dump_bootstrap, dump_file, network,
 			vcpu, target_os, input_files, svc_envs, svc_env_file, unfreeze_on_demand, set_unfreeze_on_demand_id, set_unfreeze_on_demand_enabled, api_key, domains)
 		return
 	}

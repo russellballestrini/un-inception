@@ -1092,17 +1092,30 @@ def firstId(result, List keys) {
  * POST /services/:id/execute may answer 202 with only a job_id; poll
  * GET /jobs/:job_id until a terminal status before reading stdout/stderr.
  */
-def awaitServiceExecJob(result, String publicKey, String secretKey) {
+def awaitServiceExecJob(result, String publicKey, String secretKey, int maxPolls = 600) {
     if (!(result instanceof Map) || result.containsKey('stdout')) return result
     def jobId = firstId(result, ['job_id'])
     if (!jobId) return result
     def path = "/jobs/${pathId(jobId, 'job ID')}"
     def terminalStates = ['completed', 'failed', 'timeout', 'cancelled'] as Set
-    for (int i = 0; ; i++) {
+    long deadline = System.nanoTime() + 600L * 1000000000L
+    for (int i = 0; i < maxPolls; i++) {
+        if (System.nanoTime() > deadline) break
         Thread.sleep(POLL_DELAYS[Math.min(i, POLL_DELAYS.size() - 1)])
         def job = apiRequest(path, 'GET', null, publicKey, secretKey)
-        if ((job?.status ?: '') in terminalStates) return job
+        if ((job?.status ?: '') in terminalStates) {
+            // Merge a nested "result" object up to top level when "stdout" is absent,
+            // keeping top-level status/job_id authoritative
+            if (job instanceof Map && !job.containsKey('stdout') && job.result instanceof Map) {
+                def merged = job + job.result
+                merged.status = job.status
+                if (job.containsKey('job_id')) merged.job_id = job.job_id
+                job = merged
+            }
+            return job
+        }
     }
+    throw new TimeoutError("Timed out waiting for service execute job ${jobId}")
 }
 
 /**
@@ -2053,8 +2066,8 @@ def validateKeys(Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
 
     def timestamp = (System.currentTimeMillis() / 1000) as long
-    def message = "${timestamp}:POST:/keys/validate:{}"
-    def signature = signRequest(secretKey, timestamp, 'POST', '/keys/validate', '{}')
+    // Empty body: sign "timestamp:POST:/keys/validate:" and send Content-Length: 0
+    def signature = signRequest(secretKey, timestamp, 'POST', '/keys/validate', '')
 
     def url = new URL("${API_BASE}/keys/validate")
     def connection = url.openConnection() as java.net.HttpURLConnection
@@ -2069,7 +2082,8 @@ def validateKeys(Map options = [:]) {
     connection.connectTimeout = 30000
     connection.readTimeout = 30000
     connection.doOutput = true
-    connection.outputStream.withWriter { it.write('{}') }
+    connection.setFixedLengthStreamingMode(0)
+    connection.outputStream.close()
 
     int vcode = connection.responseCode
     if (!(vcode in 200..299)) {

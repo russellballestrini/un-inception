@@ -1083,5 +1083,179 @@ if [ -n "$w38_vk_hits" ]; then
     fail=1
 fi
 
+# Wave 39 helpers: print a function body. w39_brace_body follows braces
+# from the first non-prototype line matching START (C#, Groovy, ObjC, R);
+# w39_indent_body runs until our next column-0 line (F#).
+w39_brace_body() {
+    W39_RE="$2" awk '
+        BEGIN { re = ENVIRON["W39_RE"] }
+        !on && $0 ~ re && $0 !~ /;[[:space:]]*$/ { on = 1 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ((seen && d <= 0) || ++n > 400) exit
+        }' "$1" 2>/dev/null
+}
+w39_indent_body() {
+    W39_RE="$2" awk '
+        BEGIN { re = ENVIRON["W39_RE"] }
+        on && /^[^[:space:]]/ { exit }
+        !on && $0 ~ re { on = 1; print; next }
+        on { print }' "$1" 2>/dev/null
+}
+
+# Wave 39-1: every primary SDK exposes service resize (--resize) and
+# redeploy (POST /services/ID/redeploy).
+w39_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in '--resize' '/redeploy'; do
+        grep -qF -- "$tok" "$f" 2>/dev/null || w39_parity_missing="$w39_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w39_parity_missing" ]; then
+    echo "FAIL: primary SDK sources missing --resize / /redeploy parity"
+    printf '%s' "$w39_parity_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 39-2: POST /keys/validate takes an empty body ("") -- never "{}",
+# [], an empty map or a LinkedHashMap (our signature covers our body).
+w39_kv_hits=""
+for f in $w35_sdk_files; do
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] !~ /keys\/validate/) continue
+                if (L[i] ~ /^[[:space:]]*(\/\/|#|;|\*|\/\*|--|%|\(\*|!|\*>)/) continue
+                if (L[i] ~ /failed|Error/) continue
+                win = L[i] " " (i < NR ? L[i + 1] : "")
+                if (win ~ /keys\/validate:\{\}|"\{\}"|\x27\{\}\x27|,[[:space:]]*\{\}[[:space:]]*\)|,[[:space:]]*\[\][[:space:]]*[,)]|new LinkedHashMap|map\[string\]interface\{\}\{\}/)
+                    print FILENAME ":" i ":" L[i]
+            }
+        }' "$f")
+    [ -n "$res" ] && w39_kv_hits="$w39_kv_hits$res
+"
+done
+if [ -n "$w39_kv_hits" ]; then
+    echo "FAIL: POST /keys/validate must send an empty body, not {} / [] / an empty map"
+    printf '%s' "$w39_kv_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 39-3: F# toJson serializes any IEnumerable (string lists, arrays) and
+# parseArgs has one unguarded arm per flag; C# ToJson/ValueToJson handle
+# IEnumerable or List<string> (else lists serialize as their type name).
+w39_ser_hits=""
+fs_src=clients/fsharp/sync/src/un.fs
+if [ -f "$fs_src" ]; then
+    w39_indent_body "$fs_src" '^let rec toJson' | grep -q 'IEnumerable' \
+        || w39_ser_hits="$w39_ser_hits$fs_src: toJson has no IEnumerable case
+"
+    dup=$(w39_indent_body "$fs_src" '^let parseArgs' \
+        | grep -oE '^[[:space:]]*\|[[:space:]]*"--(info|delete|clone)"[[:space:]]*->' \
+        | tr -d ' |' | sort | uniq -d | tr '\n' ' ')
+    [ -n "$dup" ] && w39_ser_hits="$w39_ser_hits$fs_src: parseArgs duplicate match arms: $dup
+"
+fi
+for cs_src in clients/csharp/sync/src/Un.cs clients/csharp/async/src/Un.cs; do
+    [ -f "$cs_src" ] || continue
+    for fn in ToJson ValueToJson; do
+        body=$(w39_brace_body "$cs_src" "static string $fn\\(object ")
+        if [ -z "$body" ]; then
+            w39_ser_hits="$w39_ser_hits$cs_src: $fn(object) not found (lint cannot verify)
+"
+            continue
+        fi
+        printf '%s\n' "$body" | grep -qE 'IEnumerable|List<string>' \
+            || w39_ser_hits="$w39_ser_hits$cs_src: $fn(object) has no IEnumerable / List<string> case
+"
+    done
+done
+if [ -n "$w39_ser_hits" ]; then
+    echo "FAIL: JSON serializers drop lists / F# parseArgs has unreachable duplicate arms"
+    printf '%s' "$w39_ser_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 39-4: job waiters are bounded and flatten our nested .result.
+w39_wait_hits=""
+gr_src=clients/groovy/sync/src/un.groovy
+if [ -f "$gr_src" ]; then
+    body=$(w39_brace_body "$gr_src" '^def awaitServiceExecJob\(')
+    printf '%s\n' "$body" | grep -qE 'for \(int i = 0; *; *i\+\+\)' \
+        && w39_wait_hits="$w39_wait_hits$gr_src: awaitServiceExecJob polls forever (for (int i = 0; ; i++))
+"
+    printf '%s\n' "$body" | grep -qE "\\.result|\\['result'\\]|\\[\"result\"\\]" \
+        || w39_wait_hits="$w39_wait_hits$gr_src: awaitServiceExecJob never flattens nested result
+"
+fi
+m_src=clients/objective-c/sync/src/un.m
+if [ -f "$m_src" ]; then
+    w39_brace_body "$m_src" '^- \(NSDictionary\*\)wait:\(NSString\*\)jobId maxPolls:' | grep -q '@"result"' \
+        || w39_wait_hits="$w39_wait_hits$m_src: wait:maxPolls: never flattens nested @\"result\"
+"
+fi
+r_src=clients/r/sync/src/un.r
+if [ -f "$r_src" ]; then
+    w39_brace_body "$r_src" '^wait <- function' | grep -qE '\$result|\[\["result"\]\]' \
+        || w39_wait_hits="$w39_wait_hits$r_src: wait() never flattens nested \$result
+"
+fi
+if [ -f "$fs_src" ]; then
+    w39_indent_body "$fs_src" '^let cmdExecute' | grep -q 'unwrapJobResult' \
+        || w39_wait_hits="$w39_wait_hits$fs_src: cmdExecute never calls unwrapJobResult
+"
+fi
+if [ -n "$w39_wait_hits" ]; then
+    echo "FAIL: job waiters unbounded or not flattening nested result"
+    printf '%s' "$w39_wait_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 39-5: clamp remote exit codes in C++/Scheme (256 wraps to 0), and
+# COBOL job polling treats "queued" like pending/running.
+w39_x5_hits=$( { grep -nH 'exit(exit_code);' clients/cpp/sync/src/un.cpp 2>/dev/null
+    grep -nHF '(exit code))' clients/scheme/sync/src/un.scm 2>/dev/null; } \
+    | grep -vE -- "$COMMENT_LINE_PAT" || true)
+cob_src=clients/cobol/sync/src/un.cob
+if [ -f "$cob_src" ]; then
+    res=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\*/) continue
+                if (L[i] !~ /""pending""/) continue
+                win = L[i] " " (i < NR ? L[i + 1] : "") " " (i + 1 < NR ? L[i + 2] : "")
+                if (win ~ /""running""/ && win !~ /""queued""/) print FILENAME ":" i ":" L[i]
+            }
+        }' "$cob_src")
+    [ -n "$res" ] && w39_x5_hits="${w39_x5_hits:+$w39_x5_hits
+}$res"
+fi
+if [ -n "$w39_x5_hits" ]; then
+    echo "FAIL: unclamped exit code (C++/Scheme) or COBOL polling misses queued"
+    echo "$w39_x5_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 39-6: C# ImageTransfer goes through ApiCallWithSudo (our API may
+# answer 428 and demand an OTP), never plain ApiCall.
+w39_xfer_hits=""
+for cs_src in clients/csharp/sync/src/Un.cs clients/csharp/async/src/Un.cs; do
+    [ -f "$cs_src" ] || continue
+    res=$(w39_brace_body "$cs_src" 'public static [A-Za-z<>]+ ImageTransfer\(' \
+        | grep -E '(^|[^A-Za-z])ApiCall\(.*/transfer' || true)
+    [ -n "$res" ] && w39_xfer_hits="$w39_xfer_hits$cs_src: $res
+"
+done
+if [ -n "$w39_xfer_hits" ]; then
+    echo "FAIL: C# ImageTransfer must use ApiCallWithSudo, not ApiCall"
+    printf '%s' "$w39_xfer_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

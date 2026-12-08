@@ -797,6 +797,9 @@
            ELSE IF WS-ARG2 = "--destroy"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-DESTROY
+           ELSE IF WS-ARG2 = "--redeploy"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM SERVICE-REDEPLOY
            ELSE IF WS-ARG2 = "--dump-bootstrap"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-DUMP-BOOTSTRAP
@@ -820,7 +823,7 @@
            ELSE
                DISPLAY "Error: Use --list, --info, --logs, "
                    "--freeze, --unfreeze, --destroy, --snapshot, "
-                   "--dump-bootstrap, "
+                   "--redeploy, --dump-bootstrap, "
                    "--resize, --set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -982,7 +985,8 @@
       *> status, giving up loudly after 600 s
                "JID=$(jq -r 'if (.stdout // .result.stdout) == null or "
                ".status == ""pending"" "
-               "or .status == ""running"" then .job_id // empty "
+               "or .status == ""running"" "
+               "or .status == ""queued"" then .job_id // empty "
                "else empty end' ""$RF""); "
                "if [ -n ""$JID"" ]; then "
                "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
@@ -1164,6 +1168,20 @@
                """$UN_API/services/$UN_ID/unfreeze"" "
                ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Service unfreezing: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-REDEPLOY.
+      *> POST /services/ID/redeploy re-runs our bootstrap in place
+           STRING "TS=$(date +%s); BODY='{}'; "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/redeploy:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services/$UN_ID/redeploy"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Service redeployed: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
