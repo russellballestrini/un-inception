@@ -637,6 +637,13 @@ Future<bool> handleSudoChallenge(String responseBody, String endpoint, String me
     return false;
   }
 
+  // Never read an OTP from piped stdin: refuse rather than hang or
+  // consume script input as the code.
+  if (!stdinIsTerminal()) {
+    stderr.writeln('${red}Error: sudo OTP required but stdin is not a terminal; re-run interactively$reset');
+    return false;
+  }
+
   // Prompt user for OTP
   stderr.writeln('${yellow}Confirmation required. Check your email for a one-time code.$reset');
   stderr.write('Enter OTP: ');

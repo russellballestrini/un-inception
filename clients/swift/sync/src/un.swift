@@ -490,6 +490,14 @@ func signRequest(secretKey: String, timestamp: Int, method: String, path: String
 func handleSudoChallenge(responseData: [String: Any], publicKey: String, secretKey: String, method: String, path: String, body: String?) throws -> [String: Any] {
     let challengeId = responseData["challenge_id"] as? String
 
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    if isatty(STDIN_FILENO) == 0 {
+        let msg = "sudo OTP required but stdin is not a terminal; re-run interactively"
+        fputs("\u{001B}[31mError: \(msg)\u{001B}[0m\n", stderr)
+        throw UnsandboxError.invalidArgument(msg)
+    }
+
     fputs("\u{001B}[33mConfirmation required. Check your email for a one-time code.\u{001B}[0m\n", stderr)
     fputs("Enter OTP: ", stderr)
 

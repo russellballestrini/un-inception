@@ -855,7 +855,11 @@ async function makeRequestWithSudo(method, urlPath, publicKey, secretKey, data) 
     throw new SudoChallengeError('Sudo OTP challenge not supported in browser environment', challengeId);
   }
   if (!process.stdin?.isTTY) {
-    throw new SudoChallengeError('Sudo OTP confirmation required in a non-interactive environment', challengeId);
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    const msg = 'sudo OTP required but stdin is not a terminal; re-run interactively';
+    console.error(`Error: ${msg}`);
+    throw new SudoChallengeError(msg, challengeId);
   }
 
   console.error('\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m');

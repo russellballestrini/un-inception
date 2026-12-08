@@ -835,6 +835,13 @@ sub handle-sudo-challenge(
         return False;
     }
 
+    # Never read an OTP from piped stdin: refuse rather than hang or
+    # consume script input as the code.
+    unless $*IN.t {
+        note "{$RED}Error: sudo OTP required but stdin is not a terminal; re-run interactively{$RESET}";
+        return False;
+    }
+
     # Prompt user for OTP
     note "{$YELLOW}Confirmation required. Check your email for a one-time code.{$RESET}";
     $*ERR.print("Enter OTP: ");

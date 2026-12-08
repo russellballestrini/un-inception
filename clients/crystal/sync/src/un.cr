@@ -328,6 +328,13 @@ end
 def handle_sudo_challenge(response_body : String, public_key : String, secret_key : String?, method : String, endpoint : String, body : String?) : JSON::Any
   challenge_id = extract_challenge_id(response_body)
 
+  # Never read an OTP from piped stdin: refuse rather than hang or
+  # consume script input as the code.
+  unless STDIN.tty?
+    STDERR.puts "#{RED}Error: sudo OTP required but stdin is not a terminal; re-run interactively#{RESET}"
+    exit 1
+  end
+
   STDERR.puts "#{YELLOW}Confirmation required. Check your email for a one-time code.#{RESET}"
   STDERR.print "Enter OTP: "
 

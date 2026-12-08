@@ -432,6 +432,15 @@ handle_sudo_challenge <- function(endpoint, public_key, secret_key, method, data
     parsed <- fromJSON(response_body)
     challenge_id <- parsed$challenge_id
 
+    # Never read an OTP from piped stdin: refuse rather than hang or
+    # consume script input as the code. Rscript's interactive() is always
+    # FALSE, so ask the shell whether fd 0 is a terminal.
+    if (system("test -t 0") != 0) {
+        cat(sprintf("%sError: sudo OTP required but stdin is not a terminal; re-run interactively%s\n",
+                    RED, RESET), file = stderr())
+        quit(status = 1)
+    }
+
     cat(sprintf("%sConfirmation required. Check your email for a one-time code.%s\n", YELLOW, RESET), file = stderr())
     cat("Enter OTP: ", file = stderr())
     otp <- trimws(readLines(stdin(), n = 1))

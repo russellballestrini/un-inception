@@ -1817,7 +1817,9 @@ contains
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
                 'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
-                'echo -n "Enter OTP: " >&2; read OTP; ', &
+                'if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; ' // &
+                    're-run interactively" >&2; exit 1; fi; ' // &
+                    'echo -n "Enter OTP: " >&2; read OTP; ', &
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/services/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
@@ -2261,7 +2263,9 @@ contains
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$BODY" | jq -r ".challenge_id // empty"); ', &
                 'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
-                'echo -n "Enter OTP: " >&2; read OTP; ', &
+                'if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; ' // &
+                    're-run interactively" >&2; exit 1; fi; ' // &
+                    'echo -n "Enter OTP: " >&2; read OTP; ', &
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:DELETE:/images/$UN_ID:" | sh -c "$UNSB_HMAC"); ', &
@@ -2296,7 +2300,9 @@ contains
                 'if [ "$HTTP_CODE" = "428" ]; then ', &
                 'CHALLENGE_ID=$(echo "$RESPBODY" | jq -r ".challenge_id // empty"); ', &
                 'printf "\033[33m%s\033[0m\n" "Confirmation required. Check your email for a one-time code." >&2; ', &
-                'echo -n "Enter OTP: " >&2; read OTP; ', &
+                'if [ ! -t 0 ]; then echo "Error: sudo OTP required but stdin is not a terminal; ' // &
+                    're-run interactively" >&2; exit 1; fi; ' // &
+                    'echo -n "Enter OTP: " >&2; read OTP; ', &
                 'if [ -z "$OTP" ]; then printf "\033[31m%s\033[0m\n" "Error: Operation cancelled" >&2; exit 1; fi; ', &
                 'TS2=$(date +%s); ', &
                 'SIG2=$(printf %s "$TS2:POST:/images/$UN_ID/unlock:$BODY" | sh -c "$UNSB_HMAC"); ', &

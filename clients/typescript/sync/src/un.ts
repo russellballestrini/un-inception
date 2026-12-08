@@ -577,6 +577,13 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
             // Ignore JSON parse errors
           }
 
+          // Never read an OTP from piped stdin: refuse rather than hang or
+          // consume script input as the code.
+          if (!process.stdin.isTTY) {
+            console.error(`${RED}Error: sudo OTP required but stdin is not a terminal; re-run interactively${RESET}`);
+            process.exit(1);
+          }
+
           console.error(`${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}`);
 
           const rl = readline.createInterface({

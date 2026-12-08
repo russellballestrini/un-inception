@@ -390,9 +390,38 @@
         (cons (string-join (reverse (cdr (reverse lines))) "\n") code)
         (cons response 0))))
 
+(define (validate-ports ports)
+  "Validate a ports CSV such as 80,443: every entry must be decimal digits in
+1..65535. Returns our normalized CSV, or prints an error and exits 1."
+  (let* ((parts (map string-trim-both (string-split ports #\,)))
+         (digit? (lambda (c) (and (char>=? c #\0) (char<=? c #\9))))
+         (ok? (lambda (p)
+                (and (> (string-length p) 0)
+                     (<= (string-length p) 5)
+                     (string-every digit? p)
+                     (let ((n (string->number p)))
+                       (and (>= n 1) (<= n 65535)))))))
+    (let loop ((rest parts))
+      (cond
+       ((null? rest)
+        (string-join (map (lambda (p) (number->string (string->number p))) parts) ","))
+       ((ok? (car rest)) (loop (cdr rest)))
+       (else
+        (format (current-error-port)
+                "~aError: Invalid ports: ~a (expected comma-separated ports 1-65535)~a\n"
+                red ports reset)
+        (exit 1))))))
+
 (define (handle-sudo-challenge response-data public-key secret-key method endpoint body)
   "Handle 428 sudo OTP challenge - prompts user for OTP and retries"
   (let ((challenge-id (json-extract-string response-data "challenge_id")))
+    ;; Never read an OTP from piped stdin: refuse rather than hang or
+    ;; consume script input as our code.
+    (unless (isatty? (current-input-port))
+      (format (current-error-port)
+              "~aError: sudo OTP required but stdin is not a terminal; re-run interactively~a\n"
+              red reset)
+      (exit 1))
     (format (current-error-port) "~aConfirmation required. Check your email for a one-time code.~a\n" yellow reset)
     (display "Enter OTP: " (current-error-port))
     (force-output (current-error-port))
@@ -1056,7 +1085,7 @@
                  (format (current-error-port) "~aError: Failed to fetch bootstrap (service not running or no bootstrap file)~a\n" red reset)
                  (exit 1))))))
       ((and (equal? action "create") name)
-       (let* ((ports-json (if ports (format #f ",\"ports\":[~a]" ports) ""))
+       (let* ((ports-json (if ports (format #f ",\"ports\":[~a]" (validate-ports ports)) ""))
               (bootstrap-json (if bootstrap (format #f ",\"bootstrap\":\"~a\"" (escape-json bootstrap)) ""))
               (bootstrap-content-json (if bootstrap-file
                                           (format #f ",\"bootstrap_content\":\"~a\"" (escape-json (read-file bootstrap-file)))
@@ -1164,7 +1193,7 @@
   (let* ((api-key (get-api-key))
          (type-json (format #f "\"clone_type\":\"~a\"" (escape-json clone-type)))
          (name-json (if name (format #f ",\"name\":\"~a\"" (escape-json name)) ""))
-         (ports-json (if ports (format #f ",\"ports\":[~a]" ports) ""))
+         (ports-json (if ports (format #f ",\"ports\":[~a]" (validate-ports ports)) ""))
          (shell-json (if shell (format #f ",\"shell\":\"~a\"" (escape-json shell)) ""))
          (json (format #f "{~a~a~a~a}" type-json name-json ports-json shell-json)))
     (format #t "~aSnapshot cloned~a\n" green reset)
@@ -1618,7 +1647,7 @@
              (format #t "~aImage visibility set to ~a~a\n" green visibility-mode reset))))
       ((equal? action "spawn")
        (let* ((name-json (if name (format #f "\"name\":\"~a\"" (escape-json name)) ""))
-              (ports-json (if ports (format #f "~a\"ports\":[~a]" (if name "," "") ports) ""))
+              (ports-json (if ports (format #f "~a\"ports\":[~a]" (if name "," "") (validate-ports ports)) ""))
               (json (format #f "{~a~a}" name-json ports-json))
               (response (curl-post api-key (format #f "/images/~a/spawn" id) json))
               (service-id (json-extract-string response "id")))
