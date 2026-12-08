@@ -697,7 +697,7 @@ function cmd_execute(args)
         payload["return_artifacts"] = true
     end
     if args["network"] !== nothing
-        payload["network"] = args["network"]
+        payload["network_mode"] = args["network"]
     end
 
     # Execute
@@ -770,7 +770,7 @@ function cmd_session(args)
     payload = with_os!(Dict{String,Any}("shell" => "bash"), TARGET_OS[])
 
     if args["network"] !== nothing
-        payload["network"] = args["network"]
+        payload["network_mode"] = args["network"]
     end
 
     # Add input files
@@ -941,7 +941,7 @@ function cmd_service(args)
         end
 
         if args["network"] !== nothing
-            payload["network"] = args["network"]
+            payload["network_mode"] = args["network"]
         end
 
         if args["vcpu"] !== nothing
@@ -1971,7 +1971,7 @@ function execute(language::String, code::String;
         payload["env"] = env
     end
     if network != "zerotrust"
-        payload["network"] = network
+        payload["network_mode"] = network
     end
 
     return api_request("/execute", pk, sk, method="POST", data=payload)
@@ -2002,7 +2002,7 @@ function execute_async(language::String, code::String;
         payload["env"] = env
     end
     if network != "zerotrust"
-        payload["network"] = network
+        payload["network_mode"] = network
     end
 
     result = api_request("/execute", pk, sk, method="POST", data=payload)
@@ -2167,7 +2167,7 @@ function session_create(;
     end
 
     if network != "zerotrust"
-        payload["network"] = network
+        payload["network_mode"] = network
     end
 
     return api_request("/sessions", pk, sk, method="POST", data=payload)
@@ -2345,7 +2345,7 @@ function service_create(name::String;
         payload["bootstrap"] = bootstrap
     end
     if network != "semitrusted"
-        payload["network"] = network
+        payload["network_mode"] = network
     end
 
     return api_request("/services", pk, sk, method="POST", data=payload)
@@ -3041,7 +3041,7 @@ function image_spawn(image_id::String;
         payload["bootstrap"] = bootstrap
     end
     if network !== nothing
-        payload["network"] = network
+        payload["network_mode"] = network
     end
 
     result = api_request("/images/$image_id/spawn", pk, sk, method="POST", data=payload)

@@ -603,7 +603,7 @@ sessionCreateWithOs targetOs shell network = do
   osJson <- osJsonFor targetOs
   apiKey <- getApiKey
   let shellVal = maybe "bash" id shell
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
+  let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{\"shell\":\"" ++ escapeJSON shellVal ++ "\"" ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
   return $ extractJsonString stdout "id"
@@ -674,7 +674,7 @@ serviceCreateWithOs targetOs name ports bootstrap network = do
   apiKey <- getApiKey
   let portsJson = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") ports
   let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
+  let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJson ++ bootstrapJson ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
   return $ extractJsonString stdout "id"
@@ -930,7 +930,7 @@ imageSpawn imageId name ports bootstrap network = do
   let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") name
   let portsJson = maybe "" (\p -> (if null nameJson then "" else ",") ++ "\"ports\":[" ++ portsCsv p ++ "]") ports
   let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
+  let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{" ++ nameJson ++ portsJson ++ bootstrapJson ++ networkJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/spawn") json
   return $ extractJsonString stdout "id"
@@ -1293,7 +1293,7 @@ executeCommand opts = do
                   where fileToJSON _ = "" -- simplified for now
 
   let artifactsJSON = if exArtifacts opts then ",\"return_artifacts\":true" else ""
-  let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (exNetwork opts)
+  let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (exNetwork opts)
   let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (exVcpu opts)
 
   osJSON <- cliOsJson
@@ -1338,7 +1338,7 @@ sessionCommand opts = do
       putStrLn stdout
     SessionCreate -> do
       let shell = maybe "bash" id (sessShell opts)
-      let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (sessNetwork opts)
+      let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (sessNetwork opts)
       let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (sessVcpu opts)
       -- Input files
       filesJSON <- if null (sessFiles opts)
@@ -1508,7 +1508,7 @@ serviceCommand opts = do
               content <- readFile f
               return $ ",\"bootstrap_content\":\"" ++ escapeJSON content ++ "\""
             Nothing -> return ""
-          let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (svcNetwork opts)
+          let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (svcNetwork opts)
           let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (svcVcpu opts)
           -- Input files
           filesJSON <- if null (svcFiles opts)

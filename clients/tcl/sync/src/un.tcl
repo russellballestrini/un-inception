@@ -833,9 +833,12 @@ namespace eval Un {
         set body [with_os $body $target_os]
         if {$network ne ""} {
             set body [string trimright $body "\}"]
-            append body ",\"network\":[::json::write string $network]\}"
+            append body ",\"network_mode\":[::json::write string $network]\}"
         }
         if {$vcpu ne ""} {
+            if {![string is integer -strict $vcpu] || $vcpu <= 0} {
+                error "Invalid vcpu: must be a positive integer"
+            }
             set body [string trimright $body "\}"]
             append body ",\"vcpu\":$vcpu\}"
         }
@@ -855,6 +858,9 @@ namespace eval Un {
     }
 
     proc session_boost {session_id {vcpu 2} {public_key ""} {secret_key ""}} {
+        if {![string is integer -strict $vcpu] || $vcpu <= 0} {
+            error "Invalid vcpu: must be a positive integer"
+        }
         set body "\{\"vcpu\":$vcpu\}"
         return [api_request_json "/sessions/$session_id/boost" "POST" $body $public_key $secret_key]
     }
@@ -958,6 +964,9 @@ namespace eval Un {
     }
 
     proc service_resize {service_id vcpu {public_key ""} {secret_key ""}} {
+        if {![string is integer -strict $vcpu] || $vcpu <= 0} {
+            error "Invalid vcpu: must be a positive integer"
+        }
         set body "\{\"vcpu\":$vcpu\}"
         return [api_request_json "/services/$service_id" "PATCH" $body $public_key $secret_key]
     }
@@ -1013,7 +1022,7 @@ namespace eval Un {
     }
 
     proc snapshot_clone {snapshot_id {clone_type "session"} {name ""} {public_key ""} {secret_key ""}} {
-        set parts [list "\"clone_type\":[::json::write string $clone_type]"]
+        set parts [list "\"type\":[::json::write string $clone_type]"]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/snapshots/$snapshot_id/clone" "POST" $body $public_key $secret_key]

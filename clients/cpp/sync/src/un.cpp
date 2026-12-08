@@ -1183,7 +1183,7 @@ string session_create(const string& shell, const string& network, const string& 
     string os_field, os_err;
     if (!os_json_field(os, os_field, os_err)) return "{\"error\":\"" + escape_json(os_err) + "\"}";
     string body = "{\"shell\":\"" + escape_json(shell.empty() ? string("bash") : shell) + "\"";
-    if (!network.empty()) body += ",\"network\":\"" + escape_json(network) + "\"";
+    if (!network.empty()) body += ",\"network_mode\":\"" + escape_json(network) + "\"";
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/sessions", body, public_key, secret_key);
@@ -1272,7 +1272,7 @@ string service_create(const string& name, const string& ports, const string& boo
         body += ",\"ports\":" + ports_arr;
     }
     if (!bootstrap.empty()) body += ",\"bootstrap\":\"" + escape_json(bootstrap) + "\"";
-    if (!network.empty()) body += ",\"network\":\"" + escape_json(network) + "\"";
+    if (!network.empty()) body += ",\"network_mode\":\"" + escape_json(network) + "\"";
     body += os_field;
     body += "}";
     string auth_headers = build_auth_headers("POST", "/services", body, public_key, secret_key);
@@ -1601,7 +1601,7 @@ string image_spawn(const string& image_id, const string& name, const string& por
         body += string(has_field ? "," : "") + "\"ports\":" + ports_arr; has_field = true;
     }
     if (!bootstrap.empty()) { body += string(has_field ? "," : "") + "\"bootstrap\":\"" + escape_json(bootstrap) + "\""; has_field = true; }
-    if (!network.empty()) { body += string(has_field ? "," : "") + "\"network\":\"" + escape_json(network) + "\""; }
+    if (!network.empty()) { body += string(has_field ? "," : "") + "\"network_mode\":\"" + escape_json(network) + "\""; }
     body += "}";
     string auth_headers = build_auth_headers("POST", path, body, public_key, secret_key);
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
@@ -2137,7 +2137,7 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
     }
 
     if (artifacts) json << ",\"return_artifacts\":true";
-    if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+    if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
     if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
     json << "}";
@@ -2209,7 +2209,7 @@ void cmd_session(bool list, const string& kill, const string& shell, const strin
 
     ostringstream json;
     json << "{\"shell\":\"" << escape_json(shell.empty() ? string("bash") : shell) << "\"";
-    if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+    if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
     if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
     if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
     if (tmux) json << ",\"persistence\":\"tmux\"";
@@ -2515,7 +2515,7 @@ void cmd_service(const string& name, const string& ports, const string& type, co
             }
             json << "]";
         }
-        if (!network.empty()) json << ",\"network\":\"" << escape_json(network) << "\"";
+        if (!network.empty()) json << ",\"network_mode\":\"" << escape_json(network) << "\"";
         if (!TARGET_OS.empty()) json << ",\"os\":\"" << escape_json(TARGET_OS) << "\"";
         if (vcpu > 0) json << ",\"vcpu\":" << vcpu;
         if (unfreeze_on_demand >= 0) json << ",\"unfreeze_on_demand\":" << (unfreeze_on_demand ? "true" : "false");

@@ -376,7 +376,7 @@ defmodule Un do
     vcpu = Keyword.get(opts, :vcpu)
     input_files = Keyword.get(opts, :input_files, [])
 
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -505,7 +505,7 @@ defmodule Un do
     ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     domains_json = if domains, do: ",\"domains\":\"#{escape_json(domains)}\"", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -915,7 +915,7 @@ defmodule Un do
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
     ports_json = if ports, do: "#{if name, do: ",", else: ""}\"ports\":[#{ports_json_list(ports)}]", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     json = "{#{name_json}#{ports_json}#{bootstrap_json}#{network_json}}"
     response = api_post("/images/#{image_id}/spawn", json, opts)
     extract_json_value(response, "id")
@@ -1430,7 +1430,7 @@ defmodule Un do
     input_files = Keyword.get(opts, :input_files, [])
     return_artifacts = Keyword.get(opts, :return_artifacts, false)
 
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     ttl_json = if ttl, do: ",\"ttl\":#{ttl}", else: ""
     env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{escape_json(k)}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
@@ -1652,7 +1652,7 @@ defmodule Un do
     vcpu = get_opt(args, "-v", nil, nil)
     input_files = get_all_opts(args, "-f")
 
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -1910,7 +1910,7 @@ defmodule Un do
     else
       ""
     end
-    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
+    network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
     input_files_json = build_input_files_json(input_files)

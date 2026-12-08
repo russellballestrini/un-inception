@@ -2560,7 +2560,7 @@ def cmdSession(args) {
     }
 
     def payload = [shell: args.sessionShell ?: 'bash']
-    if (args.network) payload.network = args.network
+    if (args.network) payload.network_mode = args.network
     if (args.vcpu > 0) payload.vcpu = args.vcpu
     if (args.targetOs) payload.os = args.targetOs
 
@@ -3220,7 +3220,7 @@ def cmdService(args) {
                 System.exit(1)
             }
         }
-        if (args.network) payload.network = args.network
+        if (args.network) payload.network_mode = args.network
         if (args.vcpu > 0) payload.vcpu = args.vcpu
         if (args.targetOs) payload.os = args.targetOs
 

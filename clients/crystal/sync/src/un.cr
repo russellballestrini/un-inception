@@ -702,7 +702,7 @@ def cmd_execute(args)
     payload.as_h["return_artifacts"] = JSON::Any.new(true)
   end
   if network = args[:network]?.as?(String)
-    payload.as_h["network"] = JSON::Any.new(network)
+    payload.as_h["network_mode"] = JSON::Any.new(network)
   end
   if target_os = args[:target_os]?.as?(String)
     payload.as_h["os"] = JSON::Any.new(target_os)
@@ -820,7 +820,7 @@ def cmd_session(args)
   payload = JSON.parse({shell: "bash"}.to_json)
 
   if network = args[:network]?.as?(String)
-    payload.as_h["network"] = JSON::Any.new(network)
+    payload.as_h["network_mode"] = JSON::Any.new(network)
   end
   if target_os = args[:target_os]?.as?(String)
     payload.as_h["os"] = JSON::Any.new(target_os)
@@ -1497,7 +1497,7 @@ def cmd_snapshot(args)
 
   if clone_id = args[:snapshot_clone]?.as?(String)
     clone_type = args[:snapshot_clone_type]?.as?(String) || "session"
-    payload = JSON.parse({clone_type: clone_type}.to_json)
+    payload = JSON.parse({type: clone_type}.to_json)
     if name = args[:snapshot_name]?.as?(String)
       payload.as_h["name"] = JSON::Any.new(name)
     end
@@ -2013,7 +2013,7 @@ def cmd_service(args)
 
     # Add network
     if network = args[:network]?.as?(String)
-      payload.as_h["network"] = JSON::Any.new(network)
+      payload.as_h["network_mode"] = JSON::Any.new(network)
     end
 
     # Add target OS (only when --os was given)
