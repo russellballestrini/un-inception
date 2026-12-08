@@ -182,6 +182,7 @@ type Args = {
     mutable ImageUnlock: string option
     mutable ImagePublish: string option
     mutable ImageSourceType: string option
+    mutable ImageDescription: string option
     mutable ImageVisibility: string option
     mutable ImageVisibilityMode: string option
     mutable ImageSpawn: string option
@@ -1014,7 +1015,7 @@ let cmdExecute (args: Args) =
     if args.Artifacts then
         payload <- payload @ [("return_artifacts", box true)]
     if args.Network.IsSome then
-        payload <- payload @ [("network", box args.Network.Value)]
+        payload <- payload @ [("network_mode", box args.Network.Value)]
     if args.Os.IsSome then
         payload <- payload @ [("os", box args.Os.Value)]
     if args.Vcpu > 0 then
@@ -1094,7 +1095,7 @@ let cmdSession (args: Args) =
     else
         let mutable payload = [("shell", box (match args.SessionShell with | Some s -> s | None -> "bash"))]
         if args.Network.IsSome then
-            payload <- payload @ [("network", box args.Network.Value)]
+            payload <- payload @ [("network_mode", box args.Network.Value)]
         if args.Os.IsSome then
             payload <- payload @ [("os", box args.Os.Value)]
         if args.Vcpu > 0 then
@@ -1911,6 +1912,8 @@ let cmdImage (args: Args) =
         let mutable payload = [("source_type", box args.ImageSourceType.Value); ("source_id", box args.ImagePublish.Value)]
         if args.ImageName.IsSome then
             payload <- payload @ [("name", box args.ImageName.Value)]
+        if args.ImageDescription.IsSome then
+            payload <- payload @ [("description", box args.ImageDescription.Value)]
         let result = apiRequest "/images" "POST" (Some payload) publicKey secretKey
         printfn "%sImage published%s" green reset
         printfn "%s" (toJson (box result))
@@ -2102,7 +2105,7 @@ let cmdService (args: Args) =
                 |> Seq.toList
             payload <- payload @ [("input_files", box inputFiles)]
         if args.Network.IsSome then
-            payload <- payload @ [("network", box args.Network.Value)]
+            payload <- payload @ [("network_mode", box args.Network.Value)]
         if args.Os.IsSome then
             payload <- payload @ [("os", box args.Os.Value)]
         if args.Vcpu > 0 then
@@ -2210,6 +2213,7 @@ let parseArgs (argv: string[]) =
         ImageUnlock = None
         ImagePublish = None
         ImageSourceType = None
+        ImageDescription = None
         ImageVisibility = None
         ImageVisibilityMode = None
         ImageSpawn = None
@@ -2380,6 +2384,10 @@ let parseArgs (argv: string[]) =
         | "--source-type" ->
             i <- i + 1
             args.ImageSourceType <- Some argv.[i]
+        | "--description" ->
+            i <- i + 1
+            if args.Command = Some "image" then
+                args.ImageDescription <- Some argv.[i]
         | "--visibility" ->
             i <- i + 1
             if args.Command = Some "image" then
@@ -2488,6 +2496,7 @@ let printHelp () =
     printfn "  --unlock ID           Unlock image"
     printfn "  --publish ID          Publish image (requires --source-type)"
     printfn "  --source-type TYPE    Source type: service or snapshot"
+    printfn "  --description TEXT    Image description (with --publish)"
     printfn "  --visibility ID MODE  Set visibility: private, unlisted, or public"
     printfn "  --spawn ID            Spawn new service from image"
     printfn "  --clone ID            Clone an image"

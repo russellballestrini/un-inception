@@ -654,7 +654,7 @@ session_create() {
     body=$(_with_os "$body" "$target_os") || return 1
 
     if [ -n "$network" ]; then
-        body=$(echo "$body" | jq --arg net "$network" '. + {network: $net}')
+        body=$(echo "$body" | jq --arg net "$network" '. + {network_mode: $net}')
     fi
     if [ -n "$vcpu" ]; then
         body=$(echo "$body" | jq --argjson vcpu "$vcpu" '. + {vcpu: $vcpu}')
@@ -915,7 +915,7 @@ snapshot_clone() {
 
     local body
     body=$(jq -n --arg type "$clone_type" --arg name "$name" \
-        '{clone_type: $type, name: (if $name != "" then $name else null end)}')
+        '{type: $type, name: (if $name != "" then $name else null end)}')
 
     api_request "POST" "/snapshots/$snapshot_id/clone" "$body"
 }

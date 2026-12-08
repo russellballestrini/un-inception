@@ -778,7 +778,7 @@ proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, network:
     json.add("}")
 
   if artifacts: json.add(""","return_artifacts":true""")
-  if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
+  if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   json.add("}")
@@ -879,7 +879,7 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
 
   let shellName = if shell != "": shell else: "bash"
   var json = fmt"""{{"shell":"{escapeJson(shellName)}""""
-  if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
+  if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   if tmux: json.add(""","persistence":"tmux"""")
@@ -1115,7 +1115,7 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
         stderr.writeLine(RED & "Error: Bootstrap file not found: " & bootstrapFile & RESET)
         quit(1)
     if serviceType != "": json.add(fmt""","service_type":"{escapeJson(serviceType)}"""")
-    if network != "": json.add(fmt""","network":"{escapeJson(network)}"""")
+    if network != "": json.add(fmt""","network_mode":"{escapeJson(network)}"""")
     if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
     if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
     if unfreezeOnDemand: json.add(""","unfreeze_on_demand":true""")
@@ -1403,7 +1403,7 @@ proc cmdSnapshot(list: bool, infoId, sessionId, serviceId, restoreId, deleteId, 
 
   if cloneId != "":
     let cloneTypeName = if cloneType != "": cloneType else: "session"
-    var json = fmt"""{{"clone_type":"{escapeJson(cloneTypeName)}""""
+    var json = fmt"""{{"type":"{escapeJson(cloneTypeName)}""""
     if name != "": json.add(fmt""","name":"{escapeJson(name)}"""")
     if ports != "": json.add(fmt""","ports":[{portsCsv(ports)}]""")
     json.add("}")

@@ -876,7 +876,7 @@ Future<void> cmdExecute(Args args) async {
     payload['return_artifacts'] = true;
   }
   if (args.network != null) {
-    payload['network'] = args.network;
+    payload['network_mode'] = args.network;
   }
   if (args.targetOs != null) {
     payload['os'] = args.targetOs;
@@ -956,7 +956,7 @@ Future<void> cmdSession(Args args) async {
     'shell': args.sessionShell ?? 'bash',
   };
   if (args.network != null) {
-    payload['network'] = args.network;
+    payload['network_mode'] = args.network;
   }
   if (args.targetOs != null) {
     payload['os'] = args.targetOs;
@@ -1160,7 +1160,7 @@ Future<void> cmdService(Args args) async {
       }
     }
     if (args.network != null) {
-      payload['network'] = args.network;
+      payload['network_mode'] = args.network;
     }
     if (args.targetOs != null) {
       payload['os'] = args.targetOs;
@@ -1489,7 +1489,7 @@ Future<void> cmdSnapshot(Args args) async {
 
   if (args.snapshotClone != null) {
     final payload = <String, dynamic>{
-      'clone_type': args.snapshotCloneType ?? 'session',
+      'type': args.snapshotCloneType ?? 'session',
     };
     if (args.snapshotName != null) {
       payload['name'] = args.snapshotName;

@@ -913,7 +913,7 @@ string sessionGet(string sessionId, string publicKey, string secretKey) {
 
 string sessionCreate(string shell, string network, string publicKey, string secretKey, string os = "") {
     string body_ = format(`{"shell":"%s"`, escapeJson(shell.empty ? "bash" : shell));
-    if (!network.empty) body_ ~= format(`,"network":"%s"`, escapeJson(network));
+    if (!network.empty) body_ ~= format(`,"network_mode":"%s"`, escapeJson(network));
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/sessions", body_, publicKey, secretKey);
@@ -983,7 +983,7 @@ string serviceCreate(string name, string ports, string bootstrap, string network
     string body_ = format(`{"name":"%s"`, escapeJson(name));
     if (!ports.empty) body_ ~= `,"ports":` ~ portsJson(ports);
     if (!bootstrap.empty) body_ ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
-    if (!network.empty) body_ ~= format(`,"network":"%s"`, escapeJson(network));
+    if (!network.empty) body_ ~= format(`,"network_mode":"%s"`, escapeJson(network));
     body_ ~= osJsonField(os);
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", "/services", body_, publicKey, secretKey);
@@ -1226,7 +1226,7 @@ string imageSpawn(string imageId, string name, string ports, string bootstrap, s
     if (!name.empty) fields ~= format(`"name":"%s"`, escapeJson(name));
     if (!ports.empty) fields ~= `"ports":` ~ portsJson(ports);
     if (!bootstrap.empty) fields ~= format(`"bootstrap":"%s"`, escapeJson(bootstrap));
-    if (!network.empty) fields ~= format(`"network":"%s"`, escapeJson(network));
+    if (!network.empty) fields ~= format(`"network_mode":"%s"`, escapeJson(network));
     import std.array : join;
     body_ ~= fields.join(",") ~ "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
@@ -1705,7 +1705,7 @@ void cmdExecute(string sourceFile, string[] envs, bool artifacts, string network
     }
 
     if (artifacts) json ~= `,"return_artifacts":true`;
-    if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
+    if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
     json ~= "}";
@@ -1735,7 +1735,7 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     }
 
     string json = format(`{"shell":"%s"`, escapeJson(shell.empty ? "bash" : shell));
-    if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
+    if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
     if (tmux) json ~= `,"persistence":"tmux"`;
@@ -1925,7 +1925,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
                 exit(1);
             }
         }
-        if (!network.empty) json ~= format(`,"network":"%s"`, escapeJson(network));
+        if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
         if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
         json ~= osJsonField(g_targetOs);
         if (createUnfreezeOnDemand) json ~= `,"unfreeze_on_demand":true`;

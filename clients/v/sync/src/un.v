@@ -965,7 +965,7 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, network string
 		json += ',"return_artifacts":true'
 	}
 	if network != '' {
-		json += ',"network":"${escape_json(network)}"'
+		json += ',"network_mode":"${escape_json(network)}"'
 	}
 	if vcpu > 0 {
 		json += ',"vcpu":${vcpu}'
@@ -1004,7 +1004,7 @@ fn cmd_session(list bool, kill string, shell string, network string, vcpu int, t
 	sh := if shell != '' { shell } else { 'bash' }
 	mut json := '{"shell":"${escape_json(sh)}"'
 	if network != '' {
-		json += ',"network":"${escape_json(network)}"'
+		json += ',"network_mode":"${escape_json(network)}"'
 	}
 	if vcpu > 0 {
 		json += ',"vcpu":${vcpu}'
@@ -1185,7 +1185,7 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 			}
 		}
 		if network != '' {
-			json += ',"network":"${escape_json(network)}"'
+			json += ',"network_mode":"${escape_json(network)}"'
 		}
 		if vcpu > 0 {
 			json += ',"vcpu":${vcpu}'
@@ -1379,7 +1379,7 @@ fn cmd_snapshot(list bool, info string, session string, service string, restore 
 
 	if clone != '' {
 		ct := if clone_type != '' { clone_type } else { 'session' }
-		mut json := '{"clone_type":"${escape_json(ct)}"'
+		mut json := '{"type":"${escape_json(ct)}"'
 		if name != '' { json += ',"name":"${escape_json(name)}"' }
 		if ports != '' { json += ',"ports":[${json_ports(ports)}]' }
 		json += '}'

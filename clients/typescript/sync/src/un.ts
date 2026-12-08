@@ -320,6 +320,7 @@ interface Args {
   imageUnlock: string | null;
   imagePublish: string | null;
   sourceType: string | null;
+  imageDescription: string | null;
   imageVisibility: string | null;
   visibilityMode: string | null;
   imageSpawn: string | null;
@@ -1006,7 +1007,7 @@ async function cmdExecute(args: Args): Promise<void> {
   }
 
   if (args.artifacts) payload.return_artifacts = true;
-  if (args.network) payload.network = args.network;
+  if (args.network) payload.network_mode = args.network;
   if (args.vcpu) payload.vcpu = args.vcpu;
   if (args.os) payload.os = args.os;
 
@@ -1079,7 +1080,7 @@ async function cmdSession(args: Args): Promise<void> {
   }
 
   const payload: any = { shell: args.shell || "bash" };
-  if (args.network) payload.network = args.network;
+  if (args.network) payload.network_mode = args.network;
   if (args.vcpu) payload.vcpu = args.vcpu;
   if (args.tmux) payload.persistence = "tmux";
   if (args.screen) payload.persistence = "screen";
@@ -1294,7 +1295,7 @@ async function cmdService(args: Args): Promise<void> {
         }
       });
     }
-    if (args.network) payload.network = args.network;
+    if (args.network) payload.network_mode = args.network;
     if (args.vcpu) payload.vcpu = args.vcpu;
     if (args.unfreezeOnDemand) payload.unfreeze_on_demand = true;
     if (args.os) payload.os = args.os;
@@ -1556,6 +1557,7 @@ async function cmdImage(args: Args): Promise<void> {
     }
     const payload: any = { source_type: args.sourceType, source_id: args.imagePublish };
     if (args.name) payload.name = args.name;
+    if (args.imageDescription) payload.description = args.imageDescription;
     const result = await apiRequest("/images", "POST", payload, keys);
     console.log(`${GREEN}Image published successfully${RESET}`);
     console.log(`Image ID: ${result.id || 'N/A'}`);
@@ -2416,6 +2418,7 @@ function parseArgs(argv: string[]): Args {
     imageUnlock: null,
     imagePublish: null,
     sourceType: null,
+    imageDescription: null,
     imageVisibility: null,
     visibilityMode: null,
     imageSpawn: null,
@@ -2594,6 +2597,9 @@ function parseArgs(argv: string[]): Args {
       i++;
     } else if (arg === '--source-type' && i + 1 < argv.length) {
       args.sourceType = argv[++i];
+      i++;
+    } else if (arg === '--description' && i + 1 < argv.length) {
+      args.imageDescription = argv[++i];
       i++;
     } else if (arg === '--visibility' && i + 1 < argv.length) {
       args.imageVisibility = argv[++i];
@@ -2818,6 +2824,7 @@ Image options:
   --unlock ID      Unlock image
   --publish ID     Publish image from service/snapshot
   --source-type TYPE  Source type: service or snapshot
+  --description TEXT  Image description (with --publish)
   --visibility ID MODE  Set visibility: private, unlisted, public
   --spawn ID       Spawn new service from image
   --clone ID       Clone an image

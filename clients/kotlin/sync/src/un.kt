@@ -376,7 +376,7 @@ fun cmdExecute(args: Args) {
         payload["return_artifacts"] = true
     }
     if (args.network != null) {
-        payload["network"] = args.network!!
+        payload["network_mode"] = args.network!!
     }
     if (args.vcpu > 0) {
         payload["vcpu"] = args.vcpu
@@ -455,7 +455,7 @@ fun cmdSession(args: Args) {
         "shell" to (args.sessionShell ?: "bash")
     )
     if (args.network != null) {
-        payload["network"] = args.network!!
+        payload["network_mode"] = args.network!!
     }
     if (args.vcpu > 0) {
         payload["vcpu"] = args.vcpu
@@ -668,7 +668,7 @@ fun cmdService(args: Args) {
             payload["input_files"] = inputFiles
         }
         if (args.network != null) {
-            payload["network"] = args.network!!
+            payload["network_mode"] = args.network!!
         }
         if (args.vcpu > 0) {
             payload["vcpu"] = args.vcpu

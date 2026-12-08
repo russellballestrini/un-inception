@@ -2059,7 +2059,7 @@ void cmdExecute(NSArray* args) {
     }
 
     if (artifacts) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"return_artifacts"];
-    if (network) [payload setObject:network forKey:@"network"];
+    if (network) [payload setObject:network forKey:@"network_mode"];
     if (g_targetOS) [payload setObject:g_targetOS forKey:@"os"];
     if (vcpu > 0) [payload setObject:[NSNumber numberWithInt:vcpu] forKey:@"vcpu"];
 
@@ -2176,7 +2176,7 @@ void cmdSession(NSArray* args) {
     NSMutableDictionary* payload = [NSMutableDictionary dictionaryWithDictionary:[NSDictionary dictionaryWithObjectsAndKeys:
         shell ?: @"bash", @"shell",
         nil]];
-    if (network) [payload setObject:network forKey:@"network"];
+    if (network) [payload setObject:network forKey:@"network_mode"];
     if (g_targetOS) [payload setObject:g_targetOS forKey:@"os"];
     if (vcpu > 0) [payload setObject:[NSNumber numberWithInt:vcpu] forKey:@"vcpu"];
 
@@ -2471,7 +2471,7 @@ void cmdService(NSArray* args) {
             [payload setObject:files forKey:@"input_files"];
         }
 
-        if (network) [payload setObject:network forKey:@"network"];
+        if (network) [payload setObject:network forKey:@"network_mode"];
         if (g_targetOS) [payload setObject:g_targetOS forKey:@"os"];
         if (vcpu > 0) [payload setObject:[NSNumber numberWithInt:vcpu] forKey:@"vcpu"];
         if (unfreezeOnDemand) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"unfreeze_on_demand"];
@@ -3413,7 +3413,7 @@ void cmdSnapshot(NSArray* args) {
     if (cloneId) {
         NSString* endpoint = [NSString stringWithFormat:@"/snapshots/%@/clone", cloneId];
         NSMutableDictionary* payload = [NSMutableDictionary dictionary];
-        [payload setObject:(cloneType ?: @"session") forKey:@"clone_type"];
+        [payload setObject:(cloneType ?: @"session") forKey:@"type"];
         if (name) [payload setObject:name forKey:@"name"];
         if (ports) {
             NSArray* portStrings = [ports componentsSeparatedByString:@","];

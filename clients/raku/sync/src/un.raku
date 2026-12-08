@@ -1467,7 +1467,7 @@ sub snapshot-clone(
     Str :$public-key,
     Str :$secret-key
 ) returns Str is export {
-    my %payload = clone_type => $clone-type;
+    my %payload = type => $clone-type;
     %payload<name> = $name if $name;
     %payload<ports> = $ports.split(',')>>.Int if $ports;
     %payload<shell> = $shell if $shell;
@@ -2053,7 +2053,7 @@ sub cmd-execute(@args, Int :$account-index = -1) {
 
     # Add options
     %payload<return_artifacts> = True if $artifacts;
-    %payload<network> = $network if $network;
+    %payload<network_mode> = $network if $network;
     %payload<vcpu> = $vcpu if $vcpu > 0;
 
     # Execute
@@ -2160,7 +2160,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
     # Create new session
     my %payload = shell => ($shell || 'bash');
     with-os(%payload, $TARGET-OS);
-    %payload<network> = $network if $network;
+    %payload<network_mode> = $network if $network;
     %payload<vcpu> = $vcpu if $vcpu > 0;
 
     # Add input files
@@ -2389,7 +2389,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
             }
         }
 
-        %payload<network> = $network if $network;
+        %payload<network_mode> = $network if $network;
         %payload<vcpu> = $vcpu if $vcpu > 0;
         %payload<unfreeze_on_demand> = True if $unfreeze-on-demand;
 
