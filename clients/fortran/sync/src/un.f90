@@ -1733,19 +1733,23 @@ contains
         character(len=1024) :: session_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: public_key, secret_key, input_files
         character(len=256) :: snap_name
-        integer :: i, stat
-        logical :: list_mode, kill_mode, snap_mode, hot_mode
+        integer :: i, stat, boost_vcpu, ios
+        logical :: list_mode, kill_mode, snap_mode, hot_mode, boost_mode, unboost_mode
 
         list_mode = .false.
         kill_mode = .false.
         snap_mode = .false.
         hot_mode = .false.
+        boost_mode = .false.
+        unboost_mode = .false.
+        boost_vcpu = 0
         session_id = ''
         input_files = ''
         snap_name = ''
 
         ! Parse session arguments
-        do i = 2, arg_count()
+        i = 2
+        do while (i <= arg_count())
             call get_arg(i, arg)
             if (trim(arg) == '-l' .or. trim(arg) == '--list') then
                 list_mode = .true.
@@ -1753,21 +1757,50 @@ contains
                 kill_mode = .true.
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, session_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--boost') then
+                boost_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--unboost') then
+                unboost_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '-v' .or. trim(arg) == '--vcpu') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, arg)
+                    i = i + 1
+                    read(arg, *, iostat=ios) boost_vcpu
+                    if (ios /= 0 .or. boost_vcpu < 1 .or. boost_vcpu > 8) then
+                        write(0, '(A)') 'Error: --vcpu must be between 1 and 8'
+                        stop 1
+                    end if
+                else
+                    write(0, '(A)') 'Error: --vcpu requires a value'
+                    stop 1
                 end if
             else if (trim(arg) == '--snapshot') then
                 snap_mode = .true.
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, session_id)
+                    i = i + 1
                 end if
             else if (trim(arg) == '--snapshot-name') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, snap_name)
+                    i = i + 1
                 end if
             else if (trim(arg) == '--hot') then
                 hot_mode = .true.
             else if (trim(arg) == '-f') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
+                    i = i + 1
                     if (len_trim(input_files) > 0) then
                         input_files = trim(input_files) // ',' // trim(arg)
                     else
@@ -1776,6 +1809,7 @@ contains
                 end if
             else if (trim(arg) == '--account') then
                 ! already processed in main pre-scan; skip this token and its value
+                if (i+1 <= arg_count()) i = i + 1
             else
                 if (len_trim(arg) > 0) then
                     if (arg(1:1) == '-') then
@@ -1785,6 +1819,7 @@ contains
                     end if
                 end if
             end if
+            i = i + 1
         end do
 
         ! Get API keys
@@ -1823,6 +1858,48 @@ contains
                 ') || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Session terminated: $UN_ID"'
             call run_cli(full_cmd)
+        else if (boost_mode) then
+            if (len_trim(session_id) == 0) then
+                write(0, '(A)') 'Error: --boost requires a session ID'
+                stop 1
+            end if
+            if (boost_vcpu > 0) then
+                write(full_cmd, '(A,I0,20A)') &
+                    'BODY="{\"vcpu\":', boost_vcpu, '}"; ', &
+                    'TS=$(date +%s); ', &
+                    'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/boost:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                    'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                    'sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/boost" ', &
+                    '-H "Content-Type: application/json" ', &
+                    '--data-binary @-) || exit 1; ', &
+                    'printf "\033[32m%s\033[0m\n" "Session boosted: $UN_ID"'
+            else
+                write(full_cmd, '(20A)') &
+                    'BODY="{}"; ', &
+                    'TS=$(date +%s); ', &
+                    'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/boost:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                    'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                    'sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/boost" ', &
+                    '-H "Content-Type: application/json" ', &
+                    '--data-binary @-) || exit 1; ', &
+                    'printf "\033[32m%s\033[0m\n" "Session boosted: $UN_ID"'
+            end if
+            call run_cli(full_cmd)
+        else if (unboost_mode) then
+            if (len_trim(session_id) == 0) then
+                write(0, '(A)') 'Error: --unboost requires a session ID'
+                stop 1
+            end if
+            write(full_cmd, '(20A)') &
+                'BODY="{}"; ', &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/unboost:$BODY" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/unboost" ', &
+                '-H "Content-Type: application/json" ', &
+                '--data-binary @-) || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Session unboosted: $UN_ID"'
+            call run_cli(full_cmd)
         else if (snap_mode .and. len_trim(session_id) > 0) then
             ! Live snapshot: --hot sends "hot": true (no freeze)
             write(full_cmd, '(20A)') &
@@ -1860,7 +1937,9 @@ contains
 
     subroutine handle_service()
         character(len=8192) :: full_cmd
-        character(len=256) :: arg, operation, service_type, service_name
+        character(len=256) :: arg, operation, service_type, service_name, op_arg
+        character(len=4096) :: exec_cmd
+        character(len=16) :: vcpu_str
         character(len=1024) :: service_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: input_files, public_key, secret_key
         character(len=2048) :: svc_envs, svc_env_file, env_action, env_target
@@ -1878,6 +1957,9 @@ contains
         operation = ''
         service_id = ''
         service_type = ''
+        op_arg = ''
+        exec_cmd = ''
+        vcpu_str = ''
         service_name = ''
         input_files = ''
         svc_envs = ''
@@ -2026,7 +2108,17 @@ contains
                 ! Only records our output path (UN_ARG); --dump-bootstrap
                 ! keeps operation = 'dump-bootstrap' in either flag order
                 if (i+1 <= arg_count()) then
-                    call get_arg(i+1, service_type)
+                    call get_arg(i+1, op_arg)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--execute') then
+                operation = 'execute'
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, service_id)
+                    i = i + 1
+                end if
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, exec_cmd)
                     i = i + 1
                 end if
             else if (trim(arg) == '--set-unfreeze-on-demand') then
@@ -2036,7 +2128,7 @@ contains
                     i = i + 1
                 end if
                 if (i+1 <= arg_count()) then
-                    call get_arg(i+1, service_type)
+                    call get_arg(i+1, op_arg)
                     i = i + 1
                 end if
             end if
@@ -2059,7 +2151,13 @@ contains
         call set_env('UN_ENVS', trim(svc_envs))
         call set_env('UN_ENV_FILE', trim(svc_env_file))
         call set_env('UN_NAME', trim(service_name))
-        call set_env('UN_ARG', trim(service_type))   ! dump file or unfreeze value
+        call set_env('UN_ARG', trim(op_arg))         ! dump file or unfreeze value
+        call set_env('UN_STYPE', trim(service_type))
+        call set_env('UN_EXEC_CMD', trim(exec_cmd))
+        if (resize_vcpu > 0) then
+            write(vcpu_str, '(I0)') resize_vcpu
+        end if
+        call set_env('UN_VCPU', trim(vcpu_str))
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_DOMAINS', trim(svc_domains))
         call set_env('UN_BOOT_FILE', trim(boot_file))
@@ -2295,25 +2393,71 @@ contains
                 'else echo "$STDOUT"; fi; ', &
                 'else printf "\033[31m%s\033[0m\n" "Error: Failed to fetch bootstrap" >&2; exit 1; fi'
             call run_cli(full_cmd)
+        else if (trim(operation) == 'execute') then
+            if (len_trim(service_id) == 0 .or. len_trim(exec_cmd) == 0) then
+                write(0, '(A)') 'Error: --execute requires ID and CMD'
+                stop 1
+            end if
+            full_cmd = &
+                'BODY=$(jq -cn --arg c "$UN_EXEC_CMD" ''{command: $c}'') || exit 1; ' // &
+                'TS=$(date +%s); ' // &
+                'SIG=$(printf %s "$TS:POST:/services/$UN_ID/execute:$BODY" | sh -c "$UNSB_HMAC"); ' // &
+                'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/execute" ' // &
+                '-H "Content-Type: application/json" ' // &
+                '--data-binary @-) || exit 1; ' // &
+                'JID=$(printf "%s\n" "$RESP" | ' // &
+                'jq -r ''if (.stdout // .result.stdout) == null or .status == "pending" ' // &
+                'or .status == "running" or .status == "queued" ' // &
+                'then .job_id // empty else empty end''); ' // &
+                'if [ -n "$JID" ]; then ' // &
+                'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ' // &
+                'if [ -z "$JID" ] || [ ${#JID} -gt 128 ]; then ' // &
+                'echo "Error: server returned an invalid job id" >&2; exit 1; fi; ' // &
+                'D=1; W=0; ST=; ' // &
+                'while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); ' // &
+                'D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); ' // &
+                'SIG=$(printf %s "$TS:GET:/jobs/$JID:" | sh -c "$UNSB_HMAC"); ' // &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET ' // &
+                '"$UN_API/jobs/$JID") || continue; ' // &
+                'ST=$(printf "%s\n" "$R" | jq -r ".status // empty"); ' // &
+                'case "$ST" in completed|failed|timeout|cancelled) RESP=$R; break;; esac; done; ' // &
+                'case "$ST" in completed|failed|timeout|cancelled) ;; ' // &
+                '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ' // &
+                'printf "%s\n" "$RESP" | jq -j ".stdout // .result.stdout // empty"; ' // &
+                'printf "%s\n" "$RESP" | jq -j ".stderr // .result.stderr // empty" >&2; ' // &
+                'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // .result.exit_code // 0" 2>/dev/null); ' // &
+                'case "$EC" in ''''|-|*[!0-9-]*) EC=1;; esac; ' // &
+                'ST2=$(printf "%s\n" "$RESP" | jq -r ".status // .result.status // empty" 2>/dev/null); ' // &
+                'if [ "$EC" = 0 ]; then case "$ST2" in failed|timeout|cancelled) ' // &
+                'echo "Error: job $ST2" >&2; EC=1;; esac; fi; ' // &
+                'if [ "$EC" -ne 0 ] 2>/dev/null; then ' // &
+                '[ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi'
+            call run_cli(full_cmd)
         else if (trim(operation) == 'create' .and. len_trim(service_name) > 0) then
             ! --bootstrap-file contents ride along as bootstrap_content
             write(full_cmd, '(60A)') &
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
                 'BODY=$(jq -cn --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
-                '--arg bc "$BC" ''{name: $n} + ', &
+                '--arg bc "$BC" --arg t "$UN_STYPE" --arg v "$UN_VCPU" ''{name: $n} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
+                '(if $t != "" then {service_type: $t} else {} end) + ', &
+                '(if $v != "" then {vcpu: ($v | tonumber)} else {} end) + ', &
                 '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
-                '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
-                '| map(select(. != "")))} else {} end)'') || exit 1; ', &
+                '(if $d != "" then {custom_domains: ($d | split(",") | ', &
+                'map(ltrimstr(" ") | rtrimstr(" ")) | map(select(. != "")))} else {} end)'') ', &
+                '|| exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/services:$BODY" | sh -c "$UNSB_HMAC"); ', &
-                'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services" ', &
+                'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ', &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services" ', &
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; ', &
                 'SVC_ID=$(echo "$RESP" | jq -r ".service_id // .id // empty"); ', &
                 'if [ -n "$SVC_ID" ]; then ', &
-                'case "$SVC_ID" in *[!A-Za-z0-9._-]*|*..*) echo "Error: invalid service ID in response" >&2; exit 1;; esac; ', &
+                'case "$SVC_ID" in *[!A-Za-z0-9._-]*|*..*) ', &
+                'echo "Error: invalid service ID in response" >&2; exit 1;; esac; ', &
                 'printf "\033[32m%s\033[0m\n" "$SVC_ID created"; ', &
                 'ENV_CONTENT=""; ', &
                 'ENV_LINES="$UN_ENVS"; ', &
@@ -2336,7 +2480,9 @@ contains
                 'else echo "$RESP" | jq .; fi'
             call run_cli(full_cmd)
         else
-            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --snapshot, --set-unfreeze-on-demand, --dump-bootstrap, --name, or env'
+            write(0, '(A)') 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, ' // &
+                '--redeploy, --resize, --execute, --snapshot, --set-unfreeze-on-demand, ' // &
+                '--dump-bootstrap, --name, or env'
             stop 1
         end if
     end subroutine handle_service

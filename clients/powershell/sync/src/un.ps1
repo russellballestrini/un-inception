@@ -870,6 +870,45 @@ function Invoke-Session {
         return
     }
 
+    if ($CmdArgs -contains "--boost") {
+        $idx = [array]::IndexOf($CmdArgs, "--boost")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --boost requires a session ID"
+            exit 1
+        }
+        $sessionId = $CmdArgs[$idx + 1]
+        $payload = @{}
+        if ($CmdArgs -contains "--vcpu" -or $CmdArgs -contains "-v") {
+            $vIdx = if ($CmdArgs -contains "--vcpu") { [array]::IndexOf($CmdArgs, "--vcpu") } else { [array]::IndexOf($CmdArgs, "-v") }
+            if ($vIdx + 1 -ge $CmdArgs.Count) {
+                Write-Error "Error: --vcpu requires a value"
+                exit 1
+            }
+            $vcpuValue = [int]$CmdArgs[$vIdx + 1]
+            if ($vcpuValue -lt 1 -or $vcpuValue -gt 8) {
+                Write-Error "Error: vCPU must be between 1 and 8"
+                exit 1
+            }
+            $payload["vcpu"] = $vcpuValue
+        }
+        $body = $payload | ConvertTo-Json -Compress
+        Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)/boost" -Method "POST" -Body $body | Out-Null
+        Write-Host "`e[32mSession boosted: $sessionId`e[0m"
+        return
+    }
+
+    if ($CmdArgs -contains "--unboost") {
+        $idx = [array]::IndexOf($CmdArgs, "--unboost")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {
+            Write-Error "Error: --unboost requires a session ID"
+            exit 1
+        }
+        $sessionId = $CmdArgs[$idx + 1]
+        Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)/unboost" -Method "POST" -Body "{}" | Out-Null
+        Write-Host "`e[32mSession unboosted: $sessionId`e[0m"
+        return
+    }
+
     if ($CmdArgs -contains "--snapshot") {
         Invoke-LiveSnapshot -CmdArgs $CmdArgs -Kind "sessions"
         return
@@ -1559,7 +1598,7 @@ function Invoke-Image {
         }
         # POST /images/:id/transfer with {"to_api_key": KEY}
         $body = @{ to_api_key = $transferKey } | ConvertTo-Json
-        Invoke-Api -Endpoint "/images/$(Assert-PathId $transferId)/transfer" -Method "POST" -Body $body | Out-Null
+        Invoke-ApiWithSudo -Endpoint "/images/$(Assert-PathId $transferId)/transfer" -Method "POST" -Body $body | Out-Null
         Write-Host "`e[32mImage $transferId transferred to $transferKey`e[0m"
         return
     }
@@ -1921,6 +1960,40 @@ function Invoke-Service {
         Invoke-ServiceRedeploy -ServiceId $serviceId -Bootstrap $bootstrap | Out-Null
         Write-Host "`e[32mService redeployed: $serviceId`e[0m"
         return
+    }
+
+    if ($CmdArgs -contains "--execute") {
+        $idx = [array]::IndexOf($CmdArgs, "--execute")
+        if ($idx + 2 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or -not $CmdArgs[$idx + 2]) {
+            Write-Error "Error: --execute requires ID and CMD"
+            exit 1
+        }
+        $serviceId = $CmdArgs[$idx + 1]
+        $execCmd = $CmdArgs[$idx + 2]
+        $payload = @{ command = $execCmd } | ConvertTo-Json -Compress
+        $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/execute" -Method "POST" -Body $payload
+        $result = Resolve-ServiceExecResult $result
+
+        if ($result.stdout) {
+            [Console]::Out.Write("$($result.stdout)")
+        }
+        if ($result.stderr) {
+            [Console]::Error.Write("$($result.stderr)")
+        }
+
+        $names = @($result.PSObject.Properties.Name)
+        $rc = 0
+        $hasExit = ($names -contains "exit_code" -and $null -ne $result.exit_code)
+        if ($hasExit) {
+            try { $rc = [long]$result.exit_code } catch { $rc = 1 }
+            if ($rc -ne 0 -and ($rc -lt 1 -or $rc -gt 255)) { $rc = 1 }
+            $rc = [int]$rc
+        }
+        if ($rc -eq 0 -and @("failed", "timeout", "cancelled") -contains "$($result.status)") {
+            [Console]::Error.WriteLine("Error: job $($result.status)")
+            $rc = 1
+        }
+        exit $rc
     }
 
     if ($CmdArgs -contains "--resize") {

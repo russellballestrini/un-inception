@@ -86,6 +86,7 @@
        01  WS-SERVICE-TYPE     PIC X(64).
        01  WS-BOOTSTRAP        PIC X(2048).
        01  WS-BOOTSTRAP-FILE   PIC X(256).
+       01  WS-EXEC-CMD         PIC X(2048).
        01  WS-INPUT-FILES      PIC X(1024).
        01  WS-PORTAL-BASE      PIC X(256) VALUE
            "https://unsandbox.com".
@@ -730,21 +731,47 @@
 
            IF WS-ARG2 = "-l" OR WS-ARG2 = "--list"
                PERFORM SESSION-LIST
-           ELSE
-               IF WS-ARG2 = "--kill"
-                   ACCEPT WS-ID FROM ARGUMENT-VALUE
-                   PERFORM SESSION-KILL
-               ELSE
-                   IF WS-ARG2 = "--snapshot"
-                       ACCEPT WS-ID FROM ARGUMENT-VALUE
-                       MOVE "sessions" TO WS-TYPE
-                       PERFORM PARSE-SNAPSHOT-CREATE-ARGS
-                       PERFORM SNAPSHOT-CREATE
-                   ELSE
-                       PERFORM PARSE-SESSION-CREATE-ARGS
-                       PERFORM SESSION-CREATE
+           ELSE IF WS-ARG2 = "--kill"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               PERFORM SESSION-KILL
+           ELSE IF WS-ARG2 = "--boost"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               MOVE 0 TO WS-VCPU
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG3
+               END-ACCEPT
+               IF WS-ARG3 = "-v" OR WS-ARG3 = "--vcpu"
+                   MOVE SPACES TO WS-VCPU-STR
+                   ACCEPT WS-VCPU-STR FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-VCPU-STR
+                   END-ACCEPT
+                   MOVE FUNCTION NUMVAL(WS-VCPU-STR) TO WS-VCPU
+                   IF WS-VCPU < 1 OR WS-VCPU > 8
+                       DISPLAY "Error: vCPU must be between 1 and 8"
+                           UPON SYSERR
+                       MOVE 1 TO RETURN-CODE
+                       STOP RUN
                    END-IF
                END-IF
+               PERFORM SESSION-BOOST
+           ELSE IF WS-ARG2 = "--unboost"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               PERFORM SESSION-UNBOOST
+           ELSE IF WS-ARG2 = "--snapshot"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               MOVE "sessions" TO WS-TYPE
+               PERFORM PARSE-SNAPSHOT-CREATE-ARGS
+               PERFORM SNAPSHOT-CREATE
+           ELSE
+               PERFORM PARSE-SESSION-CREATE-ARGS
+               PERFORM SESSION-CREATE
            END-IF.
 
        HANDLE-SERVICE.
@@ -758,6 +785,7 @@
            MOVE SPACES TO WS-SERVICE-TYPE.
            MOVE SPACES TO WS-BOOTSTRAP.
            MOVE SPACES TO WS-BOOTSTRAP-FILE.
+           MOVE SPACES TO WS-EXEC-CMD.
            MOVE SPACES TO WS-INPUT-FILES.
            MOVE SPACES TO WS-SVC-ENVS.
            MOVE SPACES TO WS-SVC-ENV-FILE.
@@ -803,6 +831,22 @@
            ELSE IF WS-ARG2 = "--dump-bootstrap"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SERVICE-DUMP-BOOTSTRAP
+           ELSE IF WS-ARG2 = "--execute"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               MOVE SPACES TO WS-EXEC-CMD
+               ACCEPT WS-EXEC-CMD FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-EXEC-CMD
+               END-ACCEPT
+               IF WS-ID = SPACES OR WS-EXEC-CMD = SPACES
+                   DISPLAY "Error: --execute requires ID and CMD"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SERVICE-EXECUTE
            ELSE IF WS-ARG2 = "--resize"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM PARSE-SERVICE-RESIZE-ARGS
@@ -823,7 +867,7 @@
            ELSE
                DISPLAY "Error: Use --list, --info, --logs, "
                    "--freeze, --unfreeze, --destroy, --snapshot, "
-                   "--redeploy, --dump-bootstrap, "
+                   "--redeploy, --execute, --dump-bootstrap, "
                    "--resize, --set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -1050,6 +1094,37 @@
                """$UN_API/sessions/$UN_ID"" "
                ">/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Session terminated: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SESSION-BOOST.
+           STRING "TS=$(date +%s); "
+               "V=$(jq -n --arg v ""$UN_VCPU"" '$v | tonumber') || exit 1; "
+               "if [ ""$V"" -gt 0 ]; then BODY=""{\""vcpu\"":$V}""; "
+               "else BODY='{}'; fi; "
+               "SIG=$(printf %s ""$TS:POST:/sessions/$UN_ID/boost:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/sessions/$UN_ID/boost"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Session boosted: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SESSION-UNBOOST.
+           STRING "TS=$(date +%s); BODY='{}'; "
+               "SIG=$(printf %s ""$TS:POST:/sessions/$UN_ID/unboost:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/sessions/$UN_ID/unboost"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @- >/dev/null && "
+               "printf '\033[32m%s\033[0m\n' ""Session unboosted: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1311,6 +1386,54 @@
            STRING FUNCTION TRIM(WS-CURL-CMD)
                "else printf '\033[31m%s\033[0m\n' 'Error: Failed to fetch "
                "bootstrap' >&2; exit 1; fi"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SERVICE-EXECUTE.
+           STRING "BODY=$(jq -cn --arg c ""$UN_EXEC_CMD"" "
+               "'{command: $c}') || exit 1; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:POST:/services/$UN_ID/execute:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/services/$UN_ID/execute"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @-) || exit 1; "
+               "JID=$(printf '%s\n' ""$RESP"" | jq -r 'if (.stdout // "
+               ".result.stdout) == null or .status == ""pending"" or "
+               ".status == ""running"" or .status == ""queued"" then "
+               ".job_id // empty else empty end'); "
+               "if [ -n ""$JID"" ]; then "
+               "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
+               "if [ -z ""$JID"" ] || [ ${#JID} -gt 128 ]; then "
+               "echo 'Error: server returned an invalid job id' >&2; "
+               "exit 1; fi; D=1; W=0; ST=; "
+               "while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); "
+               "D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/jobs/$JID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X GET ""$UN_API/jobs/$JID"") || continue; "
+               "ST=$(printf '%s\n' ""$R"" | jq -r '.status // empty'); "
+               "case ""$ST"" in completed|failed|timeout|cancelled) "
+               "RESP=$R; break;; esac; done; "
+               "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
+               "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
+               "exit 1;; esac; fi; "
+               "printf '%s\n' ""$RESP"" | jq -j '.stdout // .result.stdout // empty'; "
+               "printf '%s\n' ""$RESP"" | jq -j '.stderr // .result.stderr // empty' >&2; "
+               "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // "
+               ".result.exit_code // 0'); "
+               "case ""$EC"" in ''|-|*[!0-9-]*) EC=1;; esac; "
+               "case ""$(printf '%s\n' ""$RESP"" | jq -r '.status // "
+               ".result.status // empty')"" in failed|timeout|cancelled) "
+               "[ ""$EC"" -ne 0 ] 2>/dev/null || EC=1;; esac; "
+               "if [ ""$EC"" -ne 0 ] 2>/dev/null; then "
+               "[ ""$EC"" -gt 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
+               "exit ""$EC""; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -3090,6 +3213,8 @@
            DISPLAY WS-TARGET-OS UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_VCPU" UPON ENVIRONMENT-NAME.
            DISPLAY WS-VCPU UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_EXEC_CMD" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-EXEC-CMD UPON ENVIRONMENT-VALUE.
 
        RUN-SYSTEM-CMD.
       *> Run WS-CURL-CMD through /bin/sh and propagate its exit status.

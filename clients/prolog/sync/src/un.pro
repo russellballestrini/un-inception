@@ -619,6 +619,32 @@ session_kill(SessionId) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Session boost
+session_boost(SessionId) :-
+    session_boost(SessionId, 0).
+
+session_boost(SessionId, Vcpu) :-
+    get_secret_key(SecretKey),
+    set_path_id(SessionId),
+    (   Vcpu > 0
+    ->  format(atom(Body), '{"vcpu":~w}', [Vcpu])
+    ;   Body = '{}'
+    ),
+    setenv('UN_BODY', Body),
+    format(atom(Cmd),
+        'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions/$UN_ID/boost:$UN_BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions/$UN_ID/boost" -H "Content-Type: application/json" --un-auth --un-body "$UN_BODY" >/dev/null && echo -e "\\x1b[32mSession boosted: $UN_ID\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Session unboost
+session_unboost(SessionId) :-
+    get_secret_key(SecretKey),
+    set_path_id(SessionId),
+    format(atom(Cmd),
+        'BODY=\'{}\'; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions/$UN_ID/unboost:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions/$UN_ID/unboost" -H "Content-Type: application/json" --un-auth --un-body "$BODY" >/dev/null && echo -e "\\x1b[32mSession unboosted: $UN_ID\\x1b[0m"',
+        []),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Session create with optional input files
 session_create(Shell, InputFiles) :-
     get_secret_key(SecretKey),
@@ -784,6 +810,30 @@ service_dump_bootstrap(ServiceId, DumpFile) :-
             [])
     ),
     signed_shell(SecretKey, Cmd, 0).
+
+% Service execute command
+service_execute(ServiceId, Command) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_ID'=ServiceId, 'UN_EXEC_CMD'=Command]),
+    atomic_list_concat([
+    'BODY=$(jq -cn --arg c "$UN_EXEC_CMD" \'{command: $c}\') || exit 1',
+    'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/services/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
+    'RESP=$(curl -s -X POST "$UN_API/services/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1',
+    'RESP=$(un_exec_resolve "$RESP") || exit 1',
+    'printf \'%s\\n\' "$RESP" | jq -j ".stdout // .result.stdout // empty"',
+    'printf \'%s\\n\' "$RESP" | jq -j ".stderr // .result.stderr // empty" >&2',
+    'EC=$(printf \'%s\\n\' "$RESP" | jq -r ".exit_code // .result.exit_code // 0" 2>/dev/null)',
+    'case "$EC" in ""|-|*[!0-9-]*) EC=1 ;; esac',
+    'ST=$(printf \'%s\\n\' "$RESP" | jq -r ".status // .result.status // empty" 2>/dev/null)',
+    'if [ "$EC" = 0 ]; then case "$ST" in failed|timeout|cancelled) EC=1 ;; esac; fi',
+    'if [ "$EC" -ne 0 ] 2>/dev/null; then [ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi',
+    'exit 0'
+    ], '\n', Cmd),
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
 
 % Service create JSON: our values travel as UN_* environment variables and
 % jq builds the body, so names, ports, bootstrap text and types can neither
@@ -1222,11 +1272,41 @@ handle_session(['-l'|_]) :- !, session_list.
 handle_session(['--kill', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
 handle_session(['--destroy', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
 handle_session(Args) :-
+    append(_, ['--boost', SessionId|_], Args), !,
+    parse_boost_vcpu(Args, Vcpu),
+    or_halt(session_boost(SessionId, Vcpu)).
+handle_session(Args) :-
+    memberchk('--boost', Args), !,
+    write(user_error, 'Error: --boost requires session ID\n'),
+    halt(1).
+handle_session(Args) :-
+    append(_, ['--unboost', SessionId|_], Args), !,
+    or_halt(session_unboost(SessionId)).
+handle_session(Args) :-
+    memberchk('--unboost', Args), !,
+    write(user_error, 'Error: --unboost requires session ID\n'),
+    halt(1).
+handle_session(Args) :-
     append(_, ['--snapshot', SessionId|_], Args), !,
     or_halt(snapshot_create(sessions, SessionId, Args)).
 handle_session(Args) :-
     parse_session_args(Args, '', [], Shell, InputFiles),
     session_create(Shell, InputFiles).
+
+parse_boost_vcpu([], 0) :- !.
+parse_boost_vcpu([Flag], _) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    write(user_error, 'Error: --vcpu requires a value\n'),
+    halt(1).
+parse_boost_vcpu([Flag, VcpuAtom|_], Vcpu) :-
+    memberchk(Flag, ['-v', '--vcpu']), !,
+    (   atom_number(VcpuAtom, Vcpu), integer(Vcpu), Vcpu >= 1, Vcpu =< 8
+    ->  true
+    ;   write(user_error, '\x1b[31mError: vCPU must be between 1 and 8\x1b[0m\n'),
+        halt(1)
+    ).
+parse_boost_vcpu([_|Rest], Vcpu) :-
+    parse_boost_vcpu(Rest, Vcpu).
 
 % Parse session arguments for -f and --shell
 parse_session_args([], Shell, Files, Shell, Files).
@@ -1294,7 +1374,7 @@ parse_service_args([], Name, Ports, Bootstrap, BootstrapFile, ServiceType, Input
 parse_service_args([], _, _, _, _, _, InputFiles, _, _, Action, InputFiles) :-
     (   Action = list
     ->  service_list
-    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --resize, --name, or env\n'),
+    ;   write(user_error, 'Error: Use --list, --info, --logs, --freeze, --unfreeze, --destroy, --redeploy, --execute, --resize, --name, or env\n'),
         halt(1)
     ).
 parse_service_args(['--list'|_], _, _, _, _, _, _, _, _, _, _) :- !, service_list.
@@ -1340,6 +1420,13 @@ parse_service_args(['--dump-bootstrap', ServiceId|Rest], _, _, _, _, _, _, _, _,
     ->  service_dump_bootstrap(ServiceId, DumpFile)
     ;   service_dump_bootstrap(ServiceId, '')
     ).
+parse_service_args(['--execute', ServiceId, Command|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    service_execute(ServiceId, Command).
+parse_service_args(['--execute'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, 'Error: --execute requires ID and CMD\n'),
+    halt(1).
 parse_service_args(['--name', Name|Rest], _, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, _, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, create, InputFilesOut).
 parse_service_args(['--ports', PortsList|Rest], Name, _, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-

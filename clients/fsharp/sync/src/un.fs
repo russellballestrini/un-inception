@@ -142,6 +142,8 @@ type Args = {
     mutable SessionList: bool
     mutable SessionShell: string option
     mutable SessionKill: string option
+    mutable SessionBoost: string option
+    mutable SessionUnboost: string option
     mutable SessionSnapshot: string option
     mutable SessionRestore: string option
     mutable SessionFrom: string option
@@ -1215,6 +1217,22 @@ let cmdSession (args: Args) =
     elif args.SessionKill.IsSome then
         let result = apiRequestWithSudo (sprintf "/sessions/%s" (validatePathId args.SessionKill.Value)) "DELETE" None publicKey secretKey
         printfn "%sSession terminated: %s%s" green args.SessionKill.Value reset
+    elif args.SessionBoost.IsSome then
+        let id = args.SessionBoost.Value
+        let payload : (string * obj) list =
+            if args.Vcpu > 0 then
+                if args.Vcpu > 8 then
+                    eprintfn "%sError: vCPU must be between 1 and 8%s" red reset
+                    exit 1
+                [("vcpu", box args.Vcpu)]
+            else
+                []
+        let _ = apiRequest (sprintf "/sessions/%s/boost" (validatePathId id)) "POST" (Some payload) publicKey secretKey
+        printfn "%sSession boosted: %s%s" green id reset
+    elif args.SessionUnboost.IsSome then
+        let id = args.SessionUnboost.Value
+        let _ = apiRequest (sprintf "/sessions/%s/unboost" (validatePathId id)) "POST" (Some ([] : (string * obj) list)) publicKey secretKey
+        printfn "%sSession unboosted: %s%s" green id reset
     else
         let mutable payload = [("shell", box (match args.SessionShell with | Some s -> s | None -> "bash"))]
         if args.Network.IsSome then
@@ -2343,6 +2361,8 @@ let parseArgs (argv: string[]) =
         SessionList = false
         SessionShell = None
         SessionKill = None
+        SessionBoost = None
+        SessionUnboost = None
         SessionSnapshot = None
         SessionRestore = None
         SessionFrom = None
@@ -2461,6 +2481,20 @@ let parseArgs (argv: string[]) =
             | Some "snapshot" -> args.SnapshotShell <- Some argv.[i]
             | _ -> args.SessionShell <- Some argv.[i]
         | "--kill" -> i <- i + 1; args.SessionKill <- Some argv.[i]
+        | "--boost" ->
+            if i + 1 < argv.Length then
+                i <- i + 1
+                args.SessionBoost <- Some argv.[i]
+            else
+                eprintfn "%sError: --boost requires a session ID%s" red reset
+                exit 1
+        | "--unboost" ->
+            if i + 1 < argv.Length then
+                i <- i + 1
+                args.SessionUnboost <- Some argv.[i]
+            else
+                eprintfn "%sError: --unboost requires a session ID%s" red reset
+                exit 1
         | "--snapshot" ->
             i <- i + 1
             match args.Command with
