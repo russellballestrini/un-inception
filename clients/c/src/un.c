@@ -533,6 +533,27 @@ int parse_account_index(const char *str, int *out_index) {
     return 0;
 }
 
+// Parse a decimal integer strictly into [min, max]: the whole string must be
+// digits (optional leading '-'), so "80abc", "", " 8" and overflow all fail
+// instead of silently becoming 0 or 80 the way atoi() would.
+// Returns 0 on success (storing into *out), -1 on invalid input.
+int un_parse_int_range(const char *str, long min, long max, int *out) {
+    if (!str || str[0] == '\0') return -1;
+    const unsigned char *p = (const unsigned char *)str;
+    if (*p == '-') p++;
+    if (!*p) return -1;
+    for (; *p; p++) {
+        if (!isdigit(*p)) return -1;
+    }
+    errno = 0;
+    char *endptr = NULL;
+    long val = strtol(str, &endptr, 10);
+    if (errno == ERANGE || endptr == str || *endptr != '\0') return -1;
+    if (val < min || val > max || val < INT_MIN || val > INT_MAX) return -1;
+    if (out) *out = (int)val;
+    return 0;
+}
+
 // fopen(path, "r") that refuses to follow a symlink at path (O_NOFOLLOW).
 // Returns NULL with errno set (ELOOP for a symlink) on failure.
 static FILE* fopen_read_nofollow(const char *path) {
@@ -718,9 +739,18 @@ static UnsandboxCredentials* get_credentials(const char *cli_pk, const char *cli
     return load_credentials_from_csv(csv_index);
 }
 
+// Overwrite a secret before freeing it; the volatile pointer keeps the
+// compiler from eliding the stores as dead.
+static void wipe_string(char *p) {
+    if (!p) return;
+    volatile char *v = p;
+    while (*v) *v++ = '\0';
+}
+
 static void free_credentials(UnsandboxCredentials *creds) {
     if (!creds) return;
     free(creds->public_key);
+    wipe_string(creds->secret_key);
     free(creds->secret_key);
     free(creds);
 }
@@ -1096,12 +1126,30 @@ const char* detect_language_from_shebang(const char *code) {
 }
 
 // Detect language from file extension
+// Compound suffixes (".deno.ts", ".dotnet.cs") are checked before the
+// single extension, and all matching is case-insensitive (".PY", ".F90").
 const char* detect_language_from_extension(const char *filename) {
+    if (!filename) return NULL;
     const char *ext = strrchr(filename, '.');
     if (!ext) return NULL;
     ext++;
     // A dot in a directory name ("pkg.d/run") is not an extension
     if (strchr(ext, '/')) return NULL;
+
+    const char *slash = strrchr(filename, '/');
+    const char *basename = slash ? slash + 1 : filename;
+    size_t blen = strlen(basename);
+    static const struct { const char *suffix; const char *lang; } compound[] = {
+        {".deno.ts", "deno"},
+        {".dotnet.cs", "dotnet"},
+        {NULL, NULL}
+    };
+    for (int i = 0; compound[i].suffix; i++) {
+        size_t slen = strlen(compound[i].suffix);
+        // Need a stem before the suffix: "x.deno.ts", not ".deno.ts" alone
+        if (blen > slen && strcasecmp(basename + blen - slen, compound[i].suffix) == 0)
+            return compound[i].lang;
+    }
 
     static const struct { const char *ext; const char *lang; } map[] = {
         {"py", "python"},
@@ -1112,7 +1160,7 @@ const char* detect_language_from_extension(const char *filename) {
         {"pl", "perl"}, {"pm", "perl"},
         {"raku", "raku"}, {"rakumod", "raku"}, {"p6", "raku"}, {"pl6", "raku"},
         {"sh", "bash"}, {"bash", "bash"},
-        {"r", "r"}, {"R", "r"},
+        {"r", "r"},
         {"lua", "lua"},
         {"go", "go"},
         {"rs", "rust"},
@@ -1150,7 +1198,7 @@ const char* detect_language_from_extension(const char *filename) {
         {NULL, NULL}
     };
     for (int i = 0; map[i].ext; i++) {
-        if (strcmp(ext, map[i].ext) == 0) return map[i].lang;
+        if (strcasecmp(ext, map[i].ext) == 0) return map[i].lang;
     }
 
     return NULL;
@@ -1420,8 +1468,17 @@ static void jb_append_ports_array(JsonBuilder *jb, int *first, const char *key, 
     char *tok = strtok_r(ports_copy, ",", &saveptr);
     int pfirst = 1;
     while (tok) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        size_t tl = strlen(tok);
+        while (tl > 0 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) tok[--tl] = '\0';
+        int port = 0;
+        if (un_parse_int_range(tok, 1, 65535, &port) != 0) {
+            fprintf(stderr, "Error: invalid port '%s' (expected integer 1-65535)\n", tok);
+            jb->error = 1;
+            break;
+        }
         if (!pfirst) jb_append_char(jb, ',');
-        jb_append_fmt(jb, "%d", atoi(tok));
+        jb_append_fmt(jb, "%d", port);
         pfirst = 0;
         tok = strtok_r(NULL, ",", &saveptr);
     }
@@ -2182,6 +2239,35 @@ static char* json_top_raw(const char *json, const char *key) {
     return s;
 }
 
+// Top-level JSON number as a double; 1 when present and numeric.
+__attribute__((unused))
+static int json_top_double(const char *json, const char *key, double *out) {
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v || n == 0 || n >= 64) return 0;
+    if (*v != '-' && !isdigit((unsigned char)*v)) return 0;
+    char buf[64];
+    memcpy(buf, v, n);
+    buf[n] = '\0';
+    char *end = NULL;
+    errno = 0;
+    double d = strtod(buf, &end);
+    if (end == buf || *end != '\0' || errno == ERANGE) return 0;
+    *out = d;
+    return 1;
+}
+
+// Top-level JSON boolean: 1 / 0, or -1 when absent, null, or not a boolean.
+__attribute__((unused))
+static int json_top_bool(const char *json, const char *key) {
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v) return -1;
+    if (n == 4 && strncmp(v, "true", 4) == 0) return 1;
+    if (n == 5 && strncmp(v, "false", 5) == 0) return 0;
+    return -1;
+}
+
 // Iterate the elements of a JSON array. *cursor starts at the '['; each call
 // returns the next element (copied, caller frees) or NULL when done.
 static char* json_array_next(const char **cursor) {
@@ -2198,6 +2284,67 @@ static char* json_array_next(const char **cursor) {
     memcpy(s, p, n);
     s[n] = '\0';
     return s;
+}
+
+// Top-level field rendered as comma-joined text (caller frees): a JSON array
+// of strings/numbers (["a.example.com","b.example.com"], [8080, 8443]) becomes
+// "a.example.com,b.example.com" / "8080,8443"; a plain string or number is
+// returned as-is. NULL when absent, null, empty, or on OOM.
+char* un_json_csv_field(const char *json, const char *key) {
+    size_t n = 0;
+    const char *v = json_top_value(json, key, &n);
+    if (!v || n == 0) return NULL;
+    if (*v != '[') return json_top_text(json, key);
+
+    char *raw = malloc(n + 1);
+    if (!raw) return NULL;
+    memcpy(raw, v, n);
+    raw[n] = '\0';
+
+    size_t cap = n + 1, len = 0;
+    char *out = malloc(cap);
+    if (!out) { free(raw); return NULL; }
+    out[0] = '\0';
+
+    const char *cursor = raw;
+    char *elem;
+    while ((elem = json_array_next(&cursor)) != NULL) {
+        size_t elen = strlen(elem);
+        char *wrapped = malloc(elen + 8);
+        char *text = NULL;
+        if (wrapped) {
+            snprintf(wrapped, elen + 8, "{\"v\":%s}", elem);
+            text = json_top_text(wrapped, "v");
+            free(wrapped);
+        }
+        free(elem);
+        if (!wrapped) { free(out); free(raw); return NULL; }
+        if (!text || !text[0]) { free(text); continue; }
+        size_t tlen = strlen(text);
+        if (len + tlen + 2 > cap) {
+            size_t ncap = (len + tlen + 2) * 2;
+            char *tmp = realloc(out, ncap);
+            if (!tmp) { free(text); free(out); free(raw); return NULL; }
+            out = tmp;
+            cap = ncap;
+        }
+        if (len > 0) out[len++] = ',';
+        memcpy(out + len, text, tlen);
+        len += tlen;
+        out[len] = '\0';
+        free(text);
+    }
+    free(raw);
+    if (len == 0) { free(out); return NULL; }
+    return out;
+}
+
+// Service domains: the API sends "custom_domains" (array); older bodies used
+// "domains". Comma-joined, caller frees.
+__attribute__((unused))
+static char* un_service_domains_field(const char *json) {
+    char *d = un_json_csv_field(json, "custom_domains");
+    return d ? d : un_json_csv_field(json, "domains");
 }
 
 // GET /jobs returns a bare top-level JSON array ([{"job_id":...}, ...]);
@@ -4289,11 +4436,16 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
 // Signed shell WebSocket path. The API requires the service owner's HMAC for
 // service shells (2026-10-21); the handshake carries it as query parameters,
 // signed over "GET" + /sessions/<id>/shell with an empty body (as the console does).
-static void shell_ws_path(char *out, size_t out_len, const UnsandboxCredentials *creds, const char *session_id) {
+// The public key is percent-encoded. If the signed path does not fit in out,
+// out is left empty so the caller aborts instead of sending a truncated
+// signature. Callers pass a UN_SHELL_WS_PATH_MAX buffer.
+#define UN_SHELL_WS_PATH_MAX 1024
+void shell_ws_path(char *out, size_t out_len, const UnsandboxCredentials *creds, const char *session_id) {
     if (out && out_len) out[0] = '\0';
     if (!out || !out_len || !is_safe_path_segment(session_id)) return;
     char base[256];
-    snprintf(base, sizeof(base), "/sessions/%s/shell", session_id);
+    int bl = snprintf(base, sizeof(base), "/sessions/%s/shell", session_id);
+    if (bl < 0 || (size_t)bl >= sizeof(base) || (size_t)bl >= out_len) return;
     if (!creds || !creds->public_key || !creds->secret_key) {
         snprintf(out, out_len, "%s", base);
         return;
@@ -4304,8 +4456,30 @@ static void shell_ws_path(char *out, size_t out_len, const UnsandboxCredentials 
         snprintf(out, out_len, "%s", base);
         return;
     }
-    snprintf(out, out_len, "%s?auth=%s&timestamp=%ld&signature=%s", base, creds->public_key, timestamp, signature);
+
+    // Exact length of the finished path, so truncation is detected up front
+    // (append_query_param clamps silently).
+    char ts[32];
+    snprintf(ts, sizeof(ts), "%ld", timestamp);
+    size_t need = (size_t)bl;
+    const char *vals[3] = {creds->public_key, ts, signature};
+    const char *keys[3] = {"auth", "timestamp", "signature"};
+    for (int i = 0; i < 3; i++) {
+        need += 2 + strlen(keys[i]);  // '?'/'&' + key + '='
+        for (const unsigned char *c = (const unsigned char *)vals[i]; *c; c++)
+            need += (isalnum(*c) || *c == '-' || *c == '_' || *c == '.' || *c == '~') ? 1 : 3;
+    }
+    // append_query_param keeps 4 bytes of headroom per encoded char.
+    if (need + 4 >= out_len) {
+        free(signature);
+        out[0] = '\0';
+        return;
+    }
+
+    int off = snprintf(out, out_len, "%s", base);
+    for (int i = 0; i < 3; i++) append_query_param(out, out_len, &off, keys[i], vals[i]);
     free(signature);
+    if (off < 0 || (size_t)off != need) out[0] = '\0';
 }
 
 __attribute__((unused))
@@ -4359,7 +4533,7 @@ static int shell_command(const UnsandboxCredentials *creds, const char *network_
     ccinfo.address = api_ws_host(&ws_port, &ws_ssl);
     ccinfo.port = ws_port;
 
-    char path[512];
+    char path[UN_SHELL_WS_PATH_MAX];
     shell_ws_path(path, sizeof(path), creds, session_id);
     ccinfo.path = path;
 
@@ -4516,7 +4690,7 @@ static int reconnect_session(const UnsandboxCredentials *creds, const char *sess
     ccinfo.address = api_ws_host(&ws_port, &ws_ssl);
     ccinfo.port = ws_port;
 
-    char path[512];
+    char path[UN_SHELL_WS_PATH_MAX];
     shell_ws_path(path, sizeof(path), creds, session_id);
     ccinfo.path = path;
 
@@ -5124,6 +5298,7 @@ struct PaasStreamCtx {
 
 static size_t paas_stream_write_callback(void *contents, size_t size, size_t nmemb, void *userp) {
     struct PaasStreamCtx *ctx = (struct PaasStreamCtx *)userp;
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) return 0;
     size_t realsize = size * nmemb;
     long code = 0;
     if (ctx && ctx->curl) curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &code);
@@ -7012,7 +7187,7 @@ static int service_env_status(const UnsandboxCredentials *creds, const char *ser
         }
 
         // Extract updated_at
-        long long updated_at = extract_json_number(response.data, "updated_at");
+        long long updated_at = json_time_field(response.data, "updated_at");
         if (updated_at > 0) {
             time_t ts = (time_t)updated_at;
             struct tm *tm_info = localtime(&ts);
@@ -7906,7 +8081,7 @@ static int get_snapshot_info(const UnsandboxCredentials *creds, const char *snap
     char *container_name = extract_json_string(response.data, "container_name");
     char *status = extract_json_string(response.data, "status");
     long long size_bytes = extract_json_number(response.data, "size_bytes");
-    long long created_at = extract_json_number(response.data, "created_at");
+    long long created_at = json_time_field(response.data, "created_at");
 
     char size_str[16];
     format_bytes(size_bytes, size_str, sizeof(size_str));
@@ -11421,10 +11596,102 @@ unsandbox_key_info_t *unsandbox_validate_keys(const char *public_key, const char
         return NULL;
     }
 
-    int result = validate_api_key(creds);
-    info->valid = (result == 0) ? 1 : 0;
+    // Silent POST /keys/validate: library callers get the fields, never CLI text.
+    CURL *curl = un_curl_init(UN_CURL_API_TIMEOUT_S);
+    if (!curl) {
+        free_credentials(creds);
+        set_last_error("Failed to initialize curl");
+        info->error_message = strdup("Failed to initialize curl");
+        return info;
+    }
+    struct ResponseBuffer response = {0};
+    if (!response_buffer_init(&response)) {
+        curl_easy_cleanup(curl);
+        free_credentials(creds);
+        set_last_error("Out of memory");
+        unsandbox_free_key_info(info);
+        return NULL;
+    }
 
+    char url[1024];
+    snprintf(url, sizeof(url), "%s/keys/validate", API_BASE);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = add_hmac_auth_headers(headers, creds, "POST", "/keys/validate", "");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = un_signed_perform(curl, headers, creds);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
     free_credentials(creds);
+
+    const char *body = response.data ? response.data : "";
+    if (res != CURLE_OK) {
+        set_last_error("Key validation failed: %s", curl_easy_strerror(res));
+        info->error_message = strdup(curl_easy_strerror(res));
+        free(response.data);
+        return info;
+    }
+
+    if (http_code >= 200 && http_code < 300) {
+        int valid = json_top_bool(body, "valid");
+        char *status = json_top_text(body, "status");
+        if (status)
+            info->valid = strcmp(status, "active") == 0;
+        else
+            info->valid = valid == 1;
+        if (!info->valid) {
+            char *why = json_top_text(body, "error");
+            if (!why) why = json_top_text(body, "message");
+            if (!why && status) {
+                size_t l = strlen(status) + 8;
+                why = malloc(l);
+                if (why) snprintf(why, l, "status %s", status);
+            }
+            info->error_message = why ? why : strdup("invalid");
+        }
+        free(status);
+    } else {
+        info->valid = 0;
+        char *why = json_top_text(body, "error");
+        if (!why) why = json_top_text(body, "message");
+        if (!why) {
+            char tmp[64];
+            snprintf(tmp, sizeof(tmp), "HTTP %ld", http_code);
+            why = strdup(tmp);
+        }
+        info->error_message = why;
+        set_last_error("Key validation failed: HTTP %ld", http_code);
+    }
+
+    // "billing" (free/credit/demo) supersedes the deprecated numeric "tier".
+    info->tier = json_top_text(body, "billing");
+    if (!info->tier) info->tier = json_top_text(body, "tier");
+
+    static const char *const rate_keys[] = {"rate_limit_per_minute", "rate_per_minute", "rate_limit", NULL};
+    static const char *const burst_keys[] = {"rate_limit_burst", "burst", NULL};
+    static const char *const conc_keys[] = {"concurrency_limit", "concurrency", "concurrency_max", NULL};
+    const char *const *groups[] = {rate_keys, burst_keys, conc_keys};
+    int *dest[] = {&info->rate_limit_per_minute, &info->rate_limit_burst, &info->concurrency_limit};
+    for (int g = 0; g < 3; g++) {
+        for (int k = 0; groups[g][k]; k++) {
+            double d = 0.0;
+            if (json_top_double(body, groups[g][k], &d)) {
+                *dest[g] = (d > INT_MAX || d < INT_MIN) ? 0 : (int)d;
+                break;
+            }
+        }
+    }
+
+    free(response.data);
     return info;
 }
 
@@ -11514,6 +11781,7 @@ static void sse_lib_payload(const char *payload, size_t plen, void *ud) {
 }
 
 static size_t stream_lib_sse_callback(void *contents, size_t size, size_t nmemb, void *userp) {
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) return 0;
     size_t realsize = size * nmemb;
     struct StreamCallbackCtx *ctx = (struct StreamCallbackCtx *)userp;
 
@@ -11531,7 +11799,9 @@ static size_t stream_lib_sse_callback(void *contents, size_t size, size_t nmemb,
 
     sse_feed(&ctx->sse, (const char *)contents, realsize, sse_lib_payload, ctx);
 
-    if (stream_interrupted) return 0; // abort
+    // No global stream_interrupted here: that flag belongs to the CLI's
+    // SIGINT handler. The library neither reads nor resets it, so a library
+    // stream never clobbers or inherits CLI signal state.
     return realsize;
 }
 
@@ -11588,11 +11858,7 @@ int unsandbox_logs_stream(
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stream_xferinfo_callback);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
 
-    stream_interrupted = 0;
     CURLcode res = un_signed_perform(curl, headers, creds);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -11632,8 +11898,13 @@ int unsandbox_logs_stream(
 
 /* Execution - full library implementations */
 
-// Helper to parse execute response into result struct
-static unsandbox_result_t *parse_execute_response(const char *json) {
+// Parse an execute / job response into a result struct. Only top-level keys
+// are read, so text such as "exit_code": 99 inside "stdout" can never shadow
+// the real fields. An explicit "success" boolean wins; otherwise success means
+// exit_code == 0 with no "error". A success body that omits "exit_code" means
+// exit 0 (but a failed/error/timeout/cancelled job "status" means -1). Timing: "execution_time_ms" (milliseconds) or "execution_time"
+// (seconds, may be fractional).
+unsandbox_result_t *parse_execute_response(const char *json) {
     if (!json) return NULL;
 
     unsandbox_result_t *result = calloc(1, sizeof(unsandbox_result_t));
@@ -11642,14 +11913,39 @@ static unsandbox_result_t *parse_execute_response(const char *json) {
         return NULL;
     }
 
-    result->stdout_str = extract_json_string(json, "stdout");
-    result->stderr_str = extract_json_string(json, "stderr");
-    result->error_message = extract_json_string(json, "error");
-    result->language = extract_json_string(json, "language");
-    result->exit_code = (int)extract_json_number(json, "exit_code");
-    long long exec_time_ms = extract_json_number(json, "execution_time");
-    result->execution_time = exec_time_ms >= 0 ? exec_time_ms / 1000.0 : 0.0;
-    result->success = (result->exit_code == 0 && !result->error_message);
+    result->stdout_str = json_top_text(json, "stdout");
+    result->stderr_str = json_top_text(json, "stderr");
+    result->error_message = json_top_text(json, "error");
+    result->language = json_top_text(json, "language");
+
+    int success_flag = json_top_bool(json, "success");
+    // A job body with a failed terminal status but no exit_code is a failure.
+    char *status = json_top_text(json, "status");
+    int failed_status = status && (strcmp(status, "failed") == 0 || strcmp(status, "error") == 0 ||
+                                   strcmp(status, "timeout") == 0 || strcmp(status, "cancelled") == 0);
+    free(status);
+    double code = 0.0;
+    if (json_top_double(json, "exit_code", &code)) {
+        result->exit_code = (code > INT_MAX || code < INT_MIN) ? -1 : (int)code;
+    } else if (success_flag == 0 || result->error_message || failed_status) {
+        result->exit_code = -1;
+    } else {
+        result->exit_code = 0;
+    }
+
+    double t = 0.0;
+    if (json_top_double(json, "execution_time_ms", &t) && t >= 0) {
+        result->execution_time = t / 1000.0;
+    } else if (json_top_double(json, "execution_time", &t) && t >= 0) {
+        result->execution_time = t;
+    } else {
+        result->execution_time = 0.0;
+    }
+
+    if (success_flag >= 0)
+        result->success = success_flag;
+    else
+        result->success = (result->exit_code == 0 && !result->error_message);
 
     return result;
 }
@@ -11958,8 +12254,8 @@ unsandbox_job_t *unsandbox_get_job(
     if (!job->id) job->id = strdup(job_id);
     job->language = extract_json_string(response.data, "language");
     job->status = extract_json_string(response.data, "status");
-    job->created_at = extract_json_number(response.data, "created_at");
-    job->completed_at = extract_json_number(response.data, "completed_at");
+    job->created_at = json_time_field(response.data, "created_at");
+    job->completed_at = json_time_field(response.data, "completed_at");
     job->error_message = extract_json_string(response.data, "error");
 
     free(response.data);
@@ -12343,8 +12639,8 @@ unsandbox_session_list_t *unsandbox_session_list(
                 ss->status = extract_json_string(elem, "status");
                 ss->network_mode = extract_json_string(elem, "network_mode");
                 ss->vcpu = (int)extract_json_number(elem, "vcpu");
-                ss->created_at = extract_json_number(elem, "created_at");
-                ss->last_activity = extract_json_number(elem, "last_activity");
+                ss->created_at = json_time_field(elem, "created_at");
+                ss->last_activity = json_time_field(elem, "last_activity");
             }
             free(elem);
         }
@@ -12432,8 +12728,8 @@ unsandbox_session_t *unsandbox_session_get(
     session->status = extract_json_string(response.data, "status");
     session->network_mode = extract_json_string(response.data, "network_mode");
     session->vcpu = (int)extract_json_number(response.data, "vcpu");
-    session->created_at = extract_json_number(response.data, "created_at");
-    session->last_activity = extract_json_number(response.data, "last_activity");
+    session->created_at = json_time_field(response.data, "created_at");
+    session->last_activity = json_time_field(response.data, "last_activity");
 
     free(response.data);
     return session;
@@ -12528,8 +12824,8 @@ unsandbox_session_t *unsandbox_session_create(
     session->status = extract_json_string(response.data, "status");
     session->network_mode = extract_json_string(response.data, "network_mode");
     session->vcpu = (int)extract_json_number(response.data, "vcpu");
-    session->created_at = extract_json_number(response.data, "created_at");
-    session->last_activity = extract_json_number(response.data, "last_activity");
+    session->created_at = json_time_field(response.data, "created_at");
+    session->last_activity = json_time_field(response.data, "last_activity");
 
     free(response.data);
     return session;
@@ -12728,13 +13024,13 @@ unsandbox_service_list_t *unsandbox_service_list(
                 sv->status = extract_json_string(elem, "status");
                 sv->container_name = extract_json_string(elem, "container_name");
                 sv->network_mode = extract_json_string(elem, "network_mode");
-                sv->ports = extract_json_string(elem, "ports");
-                sv->domains = extract_json_string(elem, "domains");
+                sv->ports = un_json_csv_field(elem, "ports");
+                sv->domains = un_service_domains_field(elem);
                 sv->vcpu = (int)extract_json_number(elem, "vcpu");
                 sv->locked = extract_json_bool(elem, "locked") == 1;
                 sv->unfreeze_on_demand = extract_json_bool(elem, "unfreeze_on_demand") == 1;
-                sv->created_at = extract_json_number(elem, "created_at");
-                sv->last_activity = extract_json_number(elem, "last_activity");
+                sv->created_at = json_time_field(elem, "created_at");
+                sv->last_activity = json_time_field(elem, "last_activity");
             }
             free(elem);
         }
@@ -12821,13 +13117,13 @@ unsandbox_service_t *unsandbox_service_get(
     service->status = extract_json_string(response.data, "status");
     service->container_name = extract_json_string(response.data, "container_name");
     service->network_mode = extract_json_string(response.data, "network_mode");
-    service->ports = extract_json_string(response.data, "ports");
-    service->domains = extract_json_string(response.data, "domains");
+    service->ports = un_json_csv_field(response.data, "ports");
+    service->domains = un_service_domains_field(response.data);
     service->vcpu = (int)extract_json_number(response.data, "vcpu");
     service->locked = extract_json_bool(response.data, "locked") == 1;
     service->unfreeze_on_demand = extract_json_bool(response.data, "unfreeze_on_demand") == 1;
-    service->created_at = extract_json_number(response.data, "created_at");
-    service->last_activity = extract_json_number(response.data, "last_activity");
+    service->created_at = json_time_field(response.data, "created_at");
+    service->last_activity = json_time_field(response.data, "last_activity");
 
     free(response.data);
     return service;
@@ -13186,7 +13482,7 @@ unsandbox_snapshot_list_t *unsandbox_snapshot_list(
                 sn->source_id = extract_json_string(elem, "source_id");
                 sn->hot = extract_json_bool(elem, "hot") == 1;
                 sn->locked = extract_json_bool(elem, "locked") == 1;
-                sn->created_at = extract_json_number(elem, "created_at");
+                sn->created_at = json_time_field(elem, "created_at");
                 sn->size_bytes = extract_json_number(elem, "size_bytes");
             }
             free(elem);
@@ -13275,7 +13571,7 @@ unsandbox_snapshot_t *unsandbox_snapshot_get(
     snapshot->source_id = extract_json_string(response.data, "source_id");
     snapshot->hot = extract_json_bool(response.data, "hot") == 1;
     snapshot->locked = extract_json_bool(response.data, "locked") == 1;
-    snapshot->created_at = extract_json_number(response.data, "created_at");
+    snapshot->created_at = json_time_field(response.data, "created_at");
     snapshot->size_bytes = extract_json_number(response.data, "size_bytes");
 
     free(response.data);
@@ -13682,7 +13978,7 @@ unsandbox_image_list_t *unsandbox_image_list(
                 im->source_id = extract_json_string(elem, "source_id");
                 im->owner_api_key = extract_json_string(elem, "owner_api_key");
                 im->locked = extract_json_bool(elem, "locked") == 1;
-                im->created_at = extract_json_number(elem, "created_at");
+                im->created_at = json_time_field(elem, "created_at");
                 im->size_bytes = extract_json_number(elem, "size_bytes");
             }
             free(elem);
@@ -13773,7 +14069,7 @@ unsandbox_image_t *unsandbox_image_get(
     image->source_id = extract_json_string(response.data, "source_id");
     image->owner_api_key = extract_json_string(response.data, "owner_api_key");
     image->locked = extract_json_bool(response.data, "locked") == 1;
-    image->created_at = extract_json_number(response.data, "created_at");
+    image->created_at = json_time_field(response.data, "created_at");
     image->size_bytes = extract_json_number(response.data, "size_bytes");
 
     free(response.data);
@@ -14126,6 +14422,27 @@ static int extract_os_flag(int *argc, char *argv[]) {
     *argc = out;
     argv[out] = NULL;
     return 0;
+}
+
+// Free the strings held by an InputFile / EnvVar array and reset the count.
+static void cli_free_input_files(struct InputFile *files, int *count) {
+    for (int k = 0; k < *count; k++) {
+        free(files[k].filename);
+        free(files[k].content_base64);
+        files[k].filename = NULL;
+        files[k].content_base64 = NULL;
+    }
+    *count = 0;
+}
+
+static void cli_free_env_vars(struct EnvVar *vars, int *count) {
+    for (int k = 0; k < *count; k++) {
+        free(vars[k].key);
+        free(vars[k].value);
+        vars[k].key = NULL;
+        vars[k].value = NULL;
+    }
+    *count = 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -14981,7 +15298,14 @@ int main(int argc, char *argv[]) {
                     fprintf(stderr, "Error: failed to encode file '%s'\n", argv[i]);
                     return 1;
                 }
-                service_input_files[service_input_file_count].filename = strdup(get_basename(argv[i]));
+                char *fname = strdup(get_basename(argv[i]));
+                if (!fname) {
+                    fprintf(stderr, "Error: out of memory\n");
+                    free(b64);
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    return 1;
+                }
+                service_input_files[service_input_file_count].filename = fname;
                 service_input_files[service_input_file_count].content_base64 = b64;
                 service_input_file_count++;
             } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
@@ -15005,7 +15329,14 @@ int main(int argc, char *argv[]) {
                     return 1;
                 }
                 // Use full path instead of basename
-                service_input_files[service_input_file_count].filename = strdup(argv[i]);
+                char *fname = strdup(argv[i]);
+                if (!fname) {
+                    fprintf(stderr, "Error: out of memory\n");
+                    free(b64);
+                    cli_free_input_files(service_input_files, &service_input_file_count);
+                    return 1;
+                }
+                service_input_files[service_input_file_count].filename = fname;
                 service_input_files[service_input_file_count].content_base64 = b64;
                 service_input_file_count++;
             } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
@@ -15124,8 +15455,7 @@ int main(int argc, char *argv[]) {
                 }
             } else if ((strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--vcpu") == 0) && i + 1 < argc) {
                 i++;
-                vcpu = atoi(argv[i]);
-                if (vcpu < 1 || vcpu > 8) {
+                if (un_parse_int_range(argv[i], 1, 8, &vcpu) != 0) {
                     fprintf(stderr, "Error: -v/--vcpu must be 1-8\n");
                     return 1;
                 }
@@ -15706,8 +16036,8 @@ int main(int argc, char *argv[]) {
                 char *jstatus = extract_json_string(resp.data, "status");
                 char *jlang = extract_json_string(resp.data, "language");
                 char *jerror = extract_json_string(resp.data, "error");
-                int64_t created = extract_json_number(resp.data, "created_at");
-                int64_t completed = extract_json_number(resp.data, "completed_at");
+                int64_t created = json_time_field(resp.data, "created_at");
+                int64_t completed = json_time_field(resp.data, "completed_at");
 
                 printf("%-12s %s\n", "Job ID:", jid ? jid : get_id);
                 printf("%-12s %s\n", "Status:", jstatus ? jstatus : "unknown");
@@ -15815,32 +16145,45 @@ jobs_cleanup:
             int json_output = 0;
             int show_help = 0;
 
-            // Parse options (start at argv[3])
+            // Parse options (start at argv[3]). Value options fail loudly when
+            // the value is missing, and unknown options are rejected.
+#define PAAS_NEED_VALUE(opt) do { \
+                if (i + 1 >= argc) { \
+                    fprintf(stderr, "Error: %s requires a value\n", (opt)); \
+                    return 1; \
+                } \
+            } while (0)
             for (int i = 3; i < argc; i++) {
-                if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
-                    i++;
-                    cli_public_key = argv[i];
-                } else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
-                    i++;
-                    cli_secret_key = argv[i];
-                } else if (strcmp(argv[i], "--account") == 0) {
+                const char *opt = argv[i];
+                if (strcmp(opt, "-p") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    cli_public_key = argv[++i];
+                } else if (strcmp(opt, "-k") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    cli_secret_key = argv[++i];
+                } else if (strcmp(opt, "--account") == 0) {
                     if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
                         fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
                                 (i + 1 < argc) ? argv[i + 1] : "");
                         return 1;
                     }
                     i++;
-                } else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
-                    i++;
-                    source = argv[i];
-                } else if (strcmp(argv[i], "--all") == 0) {
+                } else if (strcmp(opt, "--source") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    source = argv[++i];
+                } else if (strcmp(opt, "--all") == 0) {
                     source = "all";
-                } else if (strcmp(argv[i], "--api") == 0) {
+                } else if (strcmp(opt, "--api") == 0) {
                     source = "api";
-                } else if (strcmp(argv[i], "--portal") == 0) {
+                } else if (strcmp(opt, "--portal") == 0) {
                     source = "portal";
-                } else if (strcmp(argv[i], "--pool") == 0 && i + 1 < argc) {
+                } else if (strcmp(opt, "--pool") == 0) {
+                    PAAS_NEED_VALUE(opt);
                     i++;
+                    if (argv[i][0] == '\0') {
+                        fprintf(stderr, "Error: --pool requires a non-empty node name\n");
+                        return 1;
+                    }
                     static char pool_source[128];
                     int pn = snprintf(pool_source, sizeof(pool_source), "pool/%s", argv[i]);
                     if (pn < 0 || (size_t)pn >= sizeof(pool_source)) {
@@ -15848,37 +16191,41 @@ jobs_cleanup:
                         return 1;
                     }
                     source = pool_source;
-                } else if (strcmp(argv[i], "--lines") == 0 && i + 1 < argc) {
+                } else if (strcmp(opt, "--lines") == 0 || strcmp(opt, "-n") == 0) {
+                    PAAS_NEED_VALUE(opt);
                     i++;
-                    lines = atoi(argv[i]);
+                    if (un_parse_int_range(argv[i], INT_MIN, INT_MAX, &lines) != 0) {
+                        fprintf(stderr, "Error: %s requires an integer (got '%s')\n", opt, argv[i]);
+                        return 1;
+                    }
                     if (lines < 1) lines = 1;
                     if (lines > 10000) lines = 10000;
-                } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
-                    i++;
-                    lines = atoi(argv[i]);
-                    if (lines < 1) lines = 1;
-                    if (lines > 10000) lines = 10000;
-                } else if (strcmp(argv[i], "--since") == 0 && i + 1 < argc) {
-                    i++;
-                    since = argv[i];
+                } else if (strcmp(opt, "--since") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    since = argv[++i];
                     since_explicit = 1;
-                } else if (strcmp(argv[i], "--grep") == 0 && i + 1 < argc) {
-                    i++;
-                    grep_filter = argv[i];
-                } else if ((strcmp(argv[i], "--level") == 0 || strcmp(argv[i], "-l") == 0) && i + 1 < argc) {
-                    i++;
-                    level = argv[i];
-                } else if (strcmp(argv[i], "--follow") == 0 || strcmp(argv[i], "-f") == 0) {
+                } else if (strcmp(opt, "--grep") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    grep_filter = argv[++i];
+                } else if (strcmp(opt, "--level") == 0 || strcmp(opt, "-l") == 0) {
+                    PAAS_NEED_VALUE(opt);
+                    level = argv[++i];
+                } else if (strcmp(opt, "--follow") == 0 || strcmp(opt, "-f") == 0) {
                     do_stream = 1;
-                } else if (strcmp(argv[i], "--json") == 0) {
+                } else if (strcmp(opt, "--json") == 0) {
                     json_output = 1;
-                } else if (strcmp(argv[i], "--cursor-file") == 0 ||
-                           strncmp(argv[i], "--cursor-file=", 14) == 0) {
+                } else if (strcmp(opt, "--cursor-file") == 0 ||
+                           strncmp(opt, "--cursor-file=", 14) == 0) {
                     if (un_parse_cursor_file_arg(argc, argv, &i, &g_paas_cursor_file) < 0) return 1;
-                } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                } else if (strcmp(opt, "-h") == 0 || strcmp(opt, "--help") == 0) {
                     show_help = 1;
+                } else {
+                    fprintf(stderr, "Error: unknown option '%s' for paas logs (see '%s paas logs -h')\n",
+                            opt, argv[0]);
+                    return 1;
                 }
             }
+#undef PAAS_NEED_VALUE
 
             if (show_help) {
                 fprintf(stderr, "Usage: %s paas logs [options]\n\n", argv[0]);
@@ -15964,6 +16311,11 @@ jobs_cleanup:
 
     // Check for session command
     if (argc >= 2 && strcmp(argv[1], "session") == 0) {
+        // Every exit from session mode frees the -f/-F input files.
+#define SESSION_RETURN(code) do { \
+            cli_free_input_files(session_input_files, &session_input_file_count); \
+            return (code); \
+        } while (0)
         int audit_history = 0;
         int list_only = 0;
         const char *shell = NULL;
@@ -15993,7 +16345,7 @@ jobs_cleanup:
                 if (i + 1 >= argc || parse_account_index(argv[i + 1], &cli_account_index) != 0) {
                     fprintf(stderr, "Error: --account requires a non-negative integer index (got '%s')\n",
                             (i + 1 < argc) ? argv[i + 1] : "");
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 i++;
             } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
@@ -16030,7 +16382,10 @@ jobs_cleanup:
                 boost_target = argv[i];
             } else if (strcmp(argv[i], "--boost-vcpu") == 0 && i + 1 < argc) {
                 i++;
-                boost_vcpu = atoi(argv[i]);
+                if (un_parse_int_range(argv[i], 1, 8, &boost_vcpu) != 0) {
+                    fprintf(stderr, "Error: --boost-vcpu must be an integer 1-8\n");
+                    SESSION_RETURN(1);
+                }
             } else if (strcmp(argv[i], "--unboost") == 0 && i + 1 < argc) {
                 i++;
                 unboost_target = argv[i];
@@ -16042,22 +16397,28 @@ jobs_cleanup:
                 i++;
                 if (session_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 size_t fsize;
                 char *content = read_file(argv[i], &fsize);
                 if (!content) {
                     fprintf(stderr, "Error: cannot read file '%s'\n", argv[i]);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 size_t b64_len;
                 char *b64 = base64_encode((unsigned char *)content, fsize, &b64_len);
                 free(content);
                 if (!b64) {
                     fprintf(stderr, "Error: failed to encode file '%s'\n", argv[i]);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
-                session_input_files[session_input_file_count].filename = strdup(get_basename(argv[i]));
+                char *fname = strdup(get_basename(argv[i]));
+                if (!fname) {
+                    fprintf(stderr, "Error: out of memory\n");
+                    free(b64);
+                    SESSION_RETURN(1);
+                }
+                session_input_files[session_input_file_count].filename = fname;
                 session_input_files[session_input_file_count].content_base64 = b64;
                 session_input_file_count++;
             } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
@@ -16065,31 +16426,36 @@ jobs_cleanup:
                 i++;
                 if (session_input_file_count >= MAX_INPUT_FILES) {
                     fprintf(stderr, "Error: too many input files (max %d)\n", MAX_INPUT_FILES);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 size_t fsize;
                 char *content = read_file(argv[i], &fsize);
                 if (!content) {
                     fprintf(stderr, "Error: cannot read file '%s'\n", argv[i]);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 size_t b64_len;
                 char *b64 = base64_encode((unsigned char *)content, fsize, &b64_len);
                 free(content);
                 if (!b64) {
                     fprintf(stderr, "Error: failed to encode file '%s'\n", argv[i]);
-                    return 1;
+                    SESSION_RETURN(1);
                 }
                 // Use full path instead of basename
-                session_input_files[session_input_file_count].filename = strdup(argv[i]);
+                char *fname = strdup(argv[i]);
+                if (!fname) {
+                    fprintf(stderr, "Error: out of memory\n");
+                    free(b64);
+                    SESSION_RETURN(1);
+                }
+                session_input_files[session_input_file_count].filename = fname;
                 session_input_files[session_input_file_count].content_base64 = b64;
                 session_input_file_count++;
             } else if ((strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--vcpu") == 0) && i + 1 < argc) {
                 i++;
-                vcpu = atoi(argv[i]);
-                if (vcpu < 1 || vcpu > 8) {
+                if (un_parse_int_range(argv[i], 1, 8, &vcpu) != 0) {
                     fprintf(stderr, "Error: -v/--vcpu must be 1-8\n");
-                    return 1;
+                    SESSION_RETURN(1);
                 }
             } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
                 i++;
@@ -16104,11 +16470,11 @@ jobs_cleanup:
                 hot_snapshot = 1;
             } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                 print_usage(argv[0]);
-                return 0;
+                SESSION_RETURN(0);
             } else if (argv[i][0] == '-') {
                 fprintf(stderr, "Unknown option: %s\n", argv[i]);
                 print_usage(argv[0]);
-                return 1;
+                SESSION_RETURN(1);
             }
         }
 
@@ -16120,7 +16486,7 @@ jobs_cleanup:
             fprintf(stderr, "  Use -p PUBLIC_KEY -k SECRET_KEY flags, or\n");
             fprintf(stderr, "  Create ~/.unsandbox/accounts.csv with: public_key,secret_key\n");
             free_credentials(creds);
-            return 1;
+            SESSION_RETURN(1);
         }
 
         curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -16149,7 +16515,8 @@ jobs_cleanup:
         }
         curl_global_cleanup();
         free_credentials(creds);
-        return ret;
+        SESSION_RETURN(ret);
+#undef SESSION_RETURN
     }
 
     // Parse arguments for execute command (default)
@@ -16174,8 +16541,18 @@ jobs_cleanup:
                 fprintf(stderr, "Error: too many env vars (max %d)\n", MAX_ENV_VARS);
                 return 1;
             }
-            env_vars[env_var_count].key = strndup(argv[i], eq - argv[i]);
-            env_vars[env_var_count].value = strdup(eq + 1);
+            char *ekey = strndup(argv[i], (size_t)(eq - argv[i]));
+            char *evalue = strdup(eq + 1);
+            if (!ekey || !evalue) {
+                fprintf(stderr, "Error: out of memory\n");
+                free(ekey);
+                free(evalue);
+                cli_free_env_vars(env_vars, &env_var_count);
+                cli_free_input_files(input_files, &input_file_count);
+                return 1;
+            }
+            env_vars[env_var_count].key = ekey;
+            env_vars[env_var_count].value = evalue;
             env_var_count++;
         } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
             i++;
@@ -16203,7 +16580,15 @@ jobs_cleanup:
                 return 1;
             }
 
-            input_files[input_file_count].filename = strdup(get_basename(argv[i]));
+            char *fname = strdup(get_basename(argv[i]));
+            if (!fname) {
+                fprintf(stderr, "Error: out of memory\n");
+                free(b64);
+                cli_free_input_files(input_files, &input_file_count);
+                cli_free_env_vars(env_vars, &env_var_count);
+                return 1;
+            }
+            input_files[input_file_count].filename = fname;
             input_files[input_file_count].content_base64 = b64;
             input_file_count++;
         } else if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
@@ -16234,7 +16619,15 @@ jobs_cleanup:
             }
 
             // Use full path instead of basename
-            input_files[input_file_count].filename = strdup(argv[i]);
+            char *fname = strdup(argv[i]);
+            if (!fname) {
+                fprintf(stderr, "Error: out of memory\n");
+                free(b64);
+                cli_free_input_files(input_files, &input_file_count);
+                cli_free_env_vars(env_vars, &env_var_count);
+                return 1;
+            }
+            input_files[input_file_count].filename = fname;
             input_files[input_file_count].content_base64 = b64;
             input_file_count++;
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--artifacts") == 0) {
@@ -16244,6 +16637,7 @@ jobs_cleanup:
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             i++;
             artifact_dir = argv[i];
+            save_artifacts = 1;  // -o implies -a (matches `un session`)
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             i++;
             cli_public_key = argv[i];
@@ -16259,15 +16653,13 @@ jobs_cleanup:
             i++;
         } else if ((strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--vcpu") == 0) && i + 1 < argc) {
             i++;
-            vcpu = atoi(argv[i]);
-            if (vcpu < 1 || vcpu > 8) {
+            if (un_parse_int_range(argv[i], 1, 8, &vcpu) != 0) {
                 fprintf(stderr, "Error: -v/--vcpu must be 1-8\n");
                 return 1;
             }
         } else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--ttl") == 0) && i + 1 < argc) {
             i++;
-            ttl = atoi(argv[i]);
-            if (ttl < 1 || ttl > 900) {
+            if (un_parse_int_range(argv[i], 1, 900, &ttl) != 0) {
                 fprintf(stderr, "Error: -t/--ttl must be 1-900 seconds\n");
                 return 1;
             }
@@ -16333,6 +16725,13 @@ jobs_cleanup:
         if (inline_mode) {
             // Inline code mode: argument is the code itself
             code = strdup(filename);
+            if (!code) {
+                fprintf(stderr, "Error: out of memory\n");
+                free_credentials(creds);
+                cli_free_input_files(input_files, &input_file_count);
+                cli_free_env_vars(env_vars, &env_var_count);
+                return 1;
+            }
             code_size = strlen(code);
         } else {
             // File mode: read code from file
@@ -16429,6 +16828,7 @@ jobs_cleanup:
         fprintf(stderr, "Error: failed to initialize curl\n");
         free(json_payload);
         curl_global_cleanup();
+        free_credentials(creds);
         return 1;
     }
 
@@ -16473,6 +16873,7 @@ jobs_cleanup:
         free(json_payload);
         free(response.data);
         curl_global_cleanup();
+        free_credentials(creds);
         return 1;
     }
 

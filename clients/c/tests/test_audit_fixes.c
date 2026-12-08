@@ -48,6 +48,18 @@ extern int un_write_log_cursor(const char *custom_path);
 extern int un_parse_cursor_file_arg(int argc, char **argv, int *i, const char **out);
 extern char *un_invoice_status_url_for(const char *portal, const char *status_url);
 extern char **un_json_string_array(const char *json, const char *key, size_t *count);
+extern char *un_json_csv_field(const char *json, const char *key);
+extern int64_t json_time_field(const char *json, const char *key);
+extern unsandbox_result_t *parse_execute_response(const char *json);
+extern const char *detect_language_from_extension(const char *filename);
+extern int un_parse_int_range(const char *str, long min, long max, int *out);
+
+/* Layout-compatible with un.c's UnsandboxCredentials (two heap strings). */
+typedef struct {
+    char *public_key;
+    char *secret_key;
+} test_creds_t;
+extern void shell_ws_path(char *out, size_t out_len, const test_creds_t *creds, const char *session_id);
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -501,7 +513,8 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK",
                             "{\"sessions\":[{\"id\":\"sess-bare\"},"
                             "{\"id\":\"sess-full\",\"container_name\":\"c-full\",\"status\":\"running\","
-                            "\"network_mode\":\"semitrusted\",\"vcpu\":4}]}");
+                            "\"network_mode\":\"semitrusted\",\"vcpu\":4,"
+                            "\"created_at\":\"2026-12-06T12:34:56Z\",\"last_activity\":\"2025-01-02T03:04:05Z\"}]}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-1/execute") == 0) {
             send_http_reply(cfd, 202, "Accepted", "{\"job_id\":\"job-svc-1\",\"status\":\"pending\"}");
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/services/svc-busy/execute") == 0) {
@@ -586,6 +599,10 @@ static void run_mock_server(int listen_fd) {
                 } else {
                     send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"Invalid HMAC signature (account 1)\"}");
                 }
+            } else if (strstr(auth, "unsb-pk-info-0001") != NULL) {
+                send_http_reply(cfd, 200, "OK",
+                                "{\"valid\":true,\"status\":\"active\",\"billing\":\"credit\","
+                                "\"rate_per_minute\":120,\"burst\":20,\"concurrency\":4}");
             } else if (strstr(auth, "unsb-pk-expired") != NULL) {
                 send_http_reply(cfd, 401, "Unauthorized", "{\"error\":\"API key has expired\"}");
             } else if (strstr(auth, "unsb-pk-suspended") != NULL) {
@@ -614,6 +631,15 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK",
                             "{\"id\":\"svc-bool-false\",\"status\":\"frozen\",\"vcpu\":1,"
                             "\"locked\":false,\"unfreeze_on_demand\":null}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services/svc-arrays") == 0) {
+            /* W30: live API shape — ports/custom_domains are arrays, times are ISO-8601 */
+            send_http_reply(cfd, 200, "OK",
+                            "{\"id\":\"svc-arrays\",\"status\":\"running\","
+                            "\"note\":\"\\\"ports\\\":\\\"spoof\\\"\","
+                            "\"ports\":[8080,8443],"
+                            "\"custom_domains\":[\"a.example.com\",\"b.example.com\"],"
+                            "\"created_at\":\"2026-12-06T12:34:56.789+02:00\","
+                            "\"last_activity\":\"2025-01-02T03:04:05Z\"}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/services/svc-unsigned") == 0) {
             /* Reached only if a request went out despite failed HMAC signing */
             send_http_reply(cfd, 200, "OK", "{\"id\":\"svc-unsigned\",\"status\":\"running\"}");
@@ -621,11 +647,15 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK",
                             "{\"services\":[{\"id\":\"svc-bare\"},"
                             "{\"id\":\"svc-a\",\"name\":\"alpha\",\"network_mode\":\"semitrusted\","
-                            "\"locked\":true,\"unfreeze_on_demand\":true},"
-                            "{\"id\":\"svc-b\",\"locked\":false,\"unfreeze_on_demand\":false}]}");
+                            "\"locked\":true,\"unfreeze_on_demand\":true,"
+                            "\"ports\": [8080, 8443],\"custom_domains\":[\"a.example.com\"],"
+                            "\"created_at\":\"2026-12-06T12:34:56Z\",\"last_activity\":1735787045},"
+                            "{\"id\":\"svc-b\",\"locked\":false,\"unfreeze_on_demand\":false,"
+                            "\"ports\":\"9000\",\"domains\":[\"old.example.com\",\"b.example.com\"]}]}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots/snap-bool") == 0) {
             send_http_reply(cfd, 200, "OK",
-                            "{\"id\":\"snap-bool\",\"hot\":true,\"locked\":true,\"size_bytes\":4096}");
+                            "{\"id\":\"snap-bool\",\"hot\":true,\"locked\":true,\"size_bytes\":4096,"
+                            "\"created_at\":\"2026-12-06T12:34:56Z\"}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/snapshots") == 0) {
             send_http_reply(cfd, 200, "OK",
                             "{\"snapshots\":[{\"id\":\"snap-bare\"},"
@@ -642,7 +672,8 @@ static void run_mock_server(int listen_fd) {
             send_http_reply(cfd, 200, "OK",
                             "{\"images\":[{\"id\":\"img-bare\"},"
                             "{\"id\":\"img-full\",\"name\":\"full\",\"description\":\"desc\","
-                            "\"visibility\":\"public\",\"locked\":true}]}");
+                            "\"visibility\":\"public\",\"locked\":true,"
+                            "\"created_at\":\"2025-01-02T03:04:05Z\"}]}");
         } else if (strcmp(method, "GET") == 0 && strcmp(path, "/images") == 0) {
             send_http_reply(cfd, 503, "Service Unavailable",
                             "{\"error\":\"image_store_busy\",\"message\":\"Image registry maintenance\"}");
@@ -925,7 +956,62 @@ static void test_http_and_library_contracts(void) {
           svc_list->services[0].locked == 0 && svc_list->services[0].unfreeze_on_demand == 0 &&
           svc_list->services[1].name && strcmp(svc_list->services[1].name, "alpha") == 0,
           "W27 unsandbox_service_list: item 0 missing name/locked/unfreeze_on_demand does not bleed from item 1");
+    CHECK(svc_list != NULL && svc_list->count == 3 &&
+          svc_list->services[1].ports && strcmp(svc_list->services[1].ports, "8080,8443") == 0 &&
+          svc_list->services[1].domains && strcmp(svc_list->services[1].domains, "a.example.com") == 0,
+          "W30 unsandbox_service_list joins \"ports\": [8080, 8443] and \"custom_domains\" arrays");
+    CHECK(svc_list != NULL && svc_list->count == 3 &&
+          svc_list->services[2].ports && strcmp(svc_list->services[2].ports, "9000") == 0 &&
+          svc_list->services[2].domains &&
+          strcmp(svc_list->services[2].domains, "old.example.com,b.example.com") == 0 &&
+          svc_list->services[0].ports == NULL && svc_list->services[0].domains == NULL,
+          "W30 unsandbox_service_list: string ports, legacy \"domains\" fallback, absent -> NULL");
+    CHECK(svc_list != NULL && svc_list->count == 3 &&
+          svc_list->services[1].created_at == 1796560496LL &&
+          svc_list->services[1].last_activity == 1735787045LL &&
+          svc_list->services[0].created_at == 0,
+          "W30 unsandbox_service_list parses ISO-8601 created_at and epoch last_activity");
     unsandbox_free_service_list(svc_list);
+
+    unsandbox_service_t *svc_arr = unsandbox_service_get("svc-arrays", pk, sk);
+    CHECK(svc_arr != NULL && svc_arr->ports && strcmp(svc_arr->ports, "8080,8443") == 0,
+          "W30 unsandbox_service_get joins \"ports\": [8080,8443] (spoofed key inside a string ignored)");
+    CHECK(svc_arr != NULL && svc_arr->domains &&
+          strcmp(svc_arr->domains, "a.example.com,b.example.com") == 0,
+          "W30 unsandbox_service_get prefers \"custom_domains\" array");
+    CHECK(svc_arr != NULL && svc_arr->created_at == 1796553296LL &&
+          svc_arr->last_activity == 1735787045LL,
+          "W30 unsandbox_service_get parses ISO-8601 timestamps (fraction + offset)");
+    unsandbox_free_service(svc_arr);
+
+    /* W30: validate_keys populates the struct silently from POST /keys/validate */
+    {
+        fflush(stdout);
+        FILE *cap = tmpfile();
+        int saved_out = dup(STDOUT_FILENO);
+        if (cap) dup2(fileno(cap), STDOUT_FILENO);
+        unsandbox_key_info_t *ki = unsandbox_validate_keys("unsb-pk-info-0001", sk);
+        unsandbox_key_info_t *kx = unsandbox_validate_keys("unsb-pk-expired-0002", sk);
+        fflush(stdout);
+        dup2(saved_out, STDOUT_FILENO);
+        close(saved_out);
+        long printed = 0;
+        if (cap) {
+            fseek(cap, 0, SEEK_END);
+            printed = ftell(cap);
+            fclose(cap);
+        }
+        CHECK(ki != NULL && ki->valid == 1 && ki->tier && strcmp(ki->tier, "credit") == 0 &&
+              ki->rate_limit_per_minute == 120 && ki->rate_limit_burst == 20 &&
+              ki->concurrency_limit == 4 && ki->error_message == NULL,
+              "W30 unsandbox_validate_keys fills valid/tier/rate limits/concurrency from JSON");
+        CHECK(kx != NULL && kx->valid == 0 && kx->error_message &&
+              strstr(kx->error_message, "expired") != NULL,
+              "W30 unsandbox_validate_keys reports 401 reason in error_message");
+        CHECK(printed == 0, "W30 unsandbox_validate_keys prints nothing to stdout");
+        unsandbox_free_key_info(ki);
+        unsandbox_free_key_info(kx);
+    }
 
     unsandbox_session_list_t *sess_list = unsandbox_session_list(pk, sk);
     CHECK(sess_list != NULL && sess_list->count == 2 &&
@@ -936,11 +1022,18 @@ static void test_http_and_library_contracts(void) {
           strcmp(sess_list->sessions[1].network_mode, "semitrusted") == 0 &&
           sess_list->sessions[1].vcpu == 4,
           "W27 unsandbox_session_list: item 0 missing optional fields does not bleed from item 1");
+    CHECK(sess_list != NULL && sess_list->count == 2 &&
+          sess_list->sessions[1].created_at == 1796560496LL &&
+          sess_list->sessions[1].last_activity == 1735787045LL &&
+          sess_list->sessions[0].created_at == 0,
+          "W30 unsandbox_session_list parses ISO-8601 created_at / last_activity");
     unsandbox_free_session_list(sess_list);
 
     unsandbox_snapshot_t *snap_b = unsandbox_snapshot_get("snap-bool", pk, sk);
     CHECK(snap_b != NULL && snap_b->hot == 1 && snap_b->locked == 1 && snap_b->size_bytes == 4096,
           "W26 unsandbox_snapshot_get parses \"hot\":true / \"locked\":true as 1");
+    CHECK(snap_b != NULL && snap_b->created_at == 1796560496LL,
+          "W30 unsandbox_snapshot_get parses ISO-8601 created_at");
     unsandbox_free_snapshot(snap_b);
 
     unsandbox_snapshot_list_t *snap_list = unsandbox_snapshot_list(pk, sk);
@@ -964,6 +1057,9 @@ static void test_http_and_library_contracts(void) {
           img_list->images[1].name && strcmp(img_list->images[1].name, "full") == 0 &&
           img_list->images[1].locked == 1,
           "W27 unsandbox_image_list: item 0 missing name/locked does not bleed from item 1");
+    CHECK(img_list != NULL && img_list->count == 2 &&
+          img_list->images[1].created_at == 1735787045LL && img_list->images[0].created_at == 0,
+          "W30 unsandbox_image_list parses ISO-8601 created_at");
     unsandbox_free_image_list(img_list);
 
     /* W28: service fork sends "network_mode" (the API ignores/rejects "network") */
@@ -1155,6 +1251,48 @@ static void test_http_and_library_contracts(void) {
                   strstr(err, "Hint: add credit") != NULL &&
                   strstr(err, "buy-credit?key=jobs") != NULL,
                   "un jobs --list 403 prints API message and upgrade hint");
+
+            /* W30: strict integer parsing and paas logs option validation */
+            const char *cmd_vcpu_bad[] = { cli_bin, "-v", "2abc", "-s", "bash", "echo hi", NULL };
+            rc = run_cli_capture(cmd_vcpu_bad, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "--vcpu") != NULL,
+                  "W30 un -v 2abc is rejected instead of atoi() -> 2");
+
+            const char *cmd_ttl_bad[] = { cli_bin, "-t", "60s", "-s", "bash", "echo hi", NULL };
+            rc = run_cli_capture(cmd_ttl_bad, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "--ttl") != NULL,
+                  "W30 un -t 60s is rejected instead of atoi() -> 60");
+
+            const char *cmd_boost_bad[] = { cli_bin, "session", "--boost", "sess-1", "--boost-vcpu", "4x", NULL };
+            rc = run_cli_capture(cmd_boost_bad, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "--boost-vcpu") != NULL,
+                  "W30 un session --boost-vcpu 4x is rejected");
+
+            const char *cmd_paas_unknown[] = { cli_bin, "paas", "logs", "--bogus", NULL };
+            rc = run_cli_capture(cmd_paas_unknown, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "unknown option '--bogus'") != NULL,
+                  "W30 un paas logs rejects unknown options");
+
+            const char *paas_value_opts[] = { "--lines", "--pool", "--since", "--grep", "--level" };
+            for (size_t k = 0; k < sizeof(paas_value_opts) / sizeof(paas_value_opts[0]); k++) {
+                const char *cmd_paas_missing[] = { cli_bin, "paas", "logs", paas_value_opts[k], NULL };
+                rc = run_cli_capture(cmd_paas_missing, home_dir, api_url, pk, sk, NULL,
+                                     out, sizeof(out), err, sizeof(err));
+                char label[128];
+                snprintf(label, sizeof(label), "W30 un paas logs %s without a value fails loudly",
+                         paas_value_opts[k]);
+                CHECK(rc != 0 && strstr(err, "requires a value") != NULL, label);
+            }
+
+            const char *cmd_paas_lines_bad[] = { cli_bin, "paas", "logs", "--lines", "80abc", NULL };
+            rc = run_cli_capture(cmd_paas_lines_bad, home_dir, api_url, pk, sk, NULL,
+                                 out, sizeof(out), err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "requires an integer") != NULL,
+                  "W30 un paas logs --lines 80abc is rejected");
 
             /* 15. un key detects "API key has expired" and "API key is suspended" */
             const char *cmd_key_exp[] = { cli_bin, "key", NULL };
@@ -1750,6 +1888,172 @@ static void test_json_string_array(void) {
     free(v);
 }
 
+/* ============================================================================
+ * W30: execute response parsing, array/ISO fields, shell WS path, extensions
+ * ============================================================================ */
+
+static void test_parse_execute_response(void) {
+    printf("\nTesting W30: parse_execute_response() top-level parsing...\n");
+
+    /* Nested fake keys inside stdout must not shadow the real fields */
+    const char *j1 = "{\"stdout\":\"{\\\"exit_code\\\": 99, \\\"error\\\": \\\"fake\\\"}\\n\","
+                     "\"stderr\":\"\",\"exit_code\":0,\"execution_time\":1.25,\"language\":\"python\"}";
+    unsandbox_result_t *r1 = parse_execute_response(j1);
+    CHECK(r1 != NULL && r1->exit_code == 0 && r1->error_message == NULL && r1->success == 1,
+          "\"exit_code\": 99 / \"error\" inside stdout do not shadow top-level fields");
+    CHECK(r1 != NULL && r1->stdout_str && strstr(r1->stdout_str, "\"exit_code\": 99") != NULL,
+          "stdout keeps the user text verbatim");
+    CHECK(r1 != NULL && r1->execution_time > 1.24 && r1->execution_time < 1.26,
+          "fractional execution_time parsed with strtod (1.25 s)");
+    CHECK(r1 != NULL && r1->language && strcmp(r1->language, "python") == 0, "language parsed");
+    unsandbox_free_result(r1);
+
+    /* Fake exit_code only inside stdout, real one omitted on a success body */
+    const char *j2 = "{\"stdout\":\"\\\"exit_code\\\":99\",\"stderr\":\"\"}";
+    unsandbox_result_t *r2 = parse_execute_response(j2);
+    CHECK(r2 != NULL && r2->exit_code == 0 && r2->success == 1,
+          "omitted exit_code on a success body defaults to 0 (nested 99 ignored)");
+    unsandbox_free_result(r2);
+
+    /* Explicit success boolean wins */
+    unsandbox_result_t *r3 = parse_execute_response("{\"success\":false,\"stdout\":\"\",\"exit_code\":0}");
+    CHECK(r3 != NULL && r3->success == 0, "explicit \"success\": false is respected");
+    unsandbox_free_result(r3);
+
+    unsandbox_result_t *r4 = parse_execute_response("{\"exit_code\":3,\"stderr\":\"boom\"}");
+    CHECK(r4 != NULL && r4->exit_code == 3 && r4->success == 0, "non-zero exit_code -> not success");
+    unsandbox_free_result(r4);
+
+    unsandbox_result_t *r5 = parse_execute_response("{\"error\":\"timeout\"}");
+    CHECK(r5 != NULL && r5->success == 0 && r5->exit_code == -1 && r5->error_message &&
+          strcmp(r5->error_message, "timeout") == 0,
+          "top-level error with no exit_code -> failure, exit_code -1");
+    unsandbox_free_result(r5);
+
+    unsandbox_result_t *r7 = parse_execute_response("{\"job_id\":\"j\",\"status\":\"timeout\",\"stdout\":\"\"}");
+    CHECK(r7 != NULL && r7->success == 0 && r7->exit_code == -1,
+          "job status timeout with no exit_code -> failure");
+    unsandbox_free_result(r7);
+
+    unsandbox_result_t *r6 = parse_execute_response("{\"exit_code\":0,\"execution_time_ms\":250}");
+    CHECK(r6 != NULL && r6->execution_time > 0.24 && r6->execution_time < 0.26,
+          "execution_time_ms converted to seconds");
+    unsandbox_free_result(r6);
+}
+
+static void test_json_csv_and_time_fields(void) {
+    printf("\nTesting W30: un_json_csv_field() and json_time_field()...\n");
+
+    char *p1 = un_json_csv_field("{\"ports\": [8080, 8443]}", "ports");
+    CHECK(p1 && strcmp(p1, "8080,8443") == 0, "numeric array joined as 8080,8443");
+    free(p1);
+    char *p2 = un_json_csv_field("{\"custom_domains\":[\"a.example.com\"]}", "custom_domains");
+    CHECK(p2 && strcmp(p2, "a.example.com") == 0, "string array joined");
+    free(p2);
+    char *p3 = un_json_csv_field("{\"ports\":\"80,443\"}", "ports");
+    CHECK(p3 && strcmp(p3, "80,443") == 0, "plain string passes through");
+    free(p3);
+    CHECK(un_json_csv_field("{\"ports\":[]}", "ports") == NULL, "empty array -> NULL");
+    CHECK(un_json_csv_field("{\"ports\":null}", "ports") == NULL, "null -> NULL");
+    CHECK(un_json_csv_field("{\"x\":{\"ports\":[1]}}", "ports") == NULL,
+          "nested key does not shadow a missing top-level key");
+
+    CHECK(json_time_field("{\"created_at\":\"2026-12-06T12:34:56Z\"}", "created_at") == 1796560496LL,
+          "ISO-8601 Z timestamp");
+    CHECK(json_time_field("{\"created_at\":\"2026-12-06T12:34:56.789+02:00\"}", "created_at") == 1796553296LL,
+          "ISO-8601 with fraction and +02:00 offset");
+    CHECK(json_time_field("{\"created_at\":1735787045}", "created_at") == 1735787045LL, "epoch number");
+    CHECK(json_time_field("{\"other\":1}", "created_at") == 0, "absent -> 0");
+}
+
+static void test_shell_ws_path(void) {
+    printf("\nTesting W30: shell_ws_path() encoding and truncation...\n");
+
+    char pk[] = "unsb-pk-a+b/c=d&e";
+    char sk[] = "unsb-sk-ws-secret";
+    test_creds_t creds = { pk, sk };
+
+    char out[1024];
+    shell_ws_path(out, sizeof(out), &creds, "sess-1");
+    const char *want_prefix = "/sessions/sess-1/shell?auth=unsb-pk-a%2Bb%2Fc%3Dd%26e&timestamp=";
+    CHECK(strncmp(out, want_prefix, strlen(want_prefix)) == 0,
+          "public key is percent-encoded in the auth query parameter");
+    const char *sig = strstr(out, "&signature=");
+    CHECK(sig != NULL && strlen(sig + 11) == 64, "full 64-char HMAC signature present");
+    const char *tsp = strstr(out, "&timestamp=");
+    if (tsp && sig) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%.*s:GET:/sessions/sess-1/shell:",
+                 (int)(sig - (tsp + 11)), tsp + 11);
+        char *expected = unsandbox_hmac_sign(sk, msg);
+        CHECK(expected && strcmp(expected, sig + 11) == 0, "signature matches HMAC over GET + shell path");
+        free(expected);
+    }
+
+    char small[100];
+    memset(small, 'Z', sizeof(small));
+    shell_ws_path(small, sizeof(small), &creds, "sess-1");
+    CHECK(small[0] == '\0', "buffer too small -> empty path (no truncated signature)");
+
+    char big_pk[700];
+    memset(big_pk, '&', sizeof(big_pk) - 1);
+    big_pk[sizeof(big_pk) - 1] = '\0';
+    test_creds_t big = { big_pk, sk };
+    shell_ws_path(out, sizeof(out), &big, "sess-1");
+    CHECK(out[0] == '\0', "encoded key overflowing 1024 bytes -> empty path");
+
+    shell_ws_path(out, sizeof(out), &creds, "../evil");
+    CHECK(out[0] == '\0', "unsafe session id -> empty path");
+
+    shell_ws_path(out, sizeof(out), NULL, "sess-1");
+    CHECK(strcmp(out, "/sessions/sess-1/shell") == 0, "no credentials -> bare path");
+}
+
+static void test_extension_detection(void) {
+    printf("\nTesting W30: detect_language_from_extension() compound + case-insensitive...\n");
+    struct { const char *f; const char *lang; } cases[] = {
+        {"app.deno.ts", "deno"},
+        {"src/APP.DENO.TS", "deno"},
+        {"Prog.dotnet.cs", "dotnet"},
+        {"x.Dotnet.CS", "dotnet"},
+        {"plain.ts", "typescript"},
+        {"plain.cs", "csharp"},
+        {".deno.ts", "typescript"},
+        {"MAIN.PY", "python"},
+        {"solver.F90", "fortran"},
+        {"core.LSP", "lumbda"},
+        {"stats.R", "r"},
+        {"stats.r", "r"},
+        {"Build.Groovy", "groovy"},
+        {"run.PS1", "powershell"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *got = detect_language_from_extension(cases[i].f);
+        char label[128];
+        snprintf(label, sizeof(label), "%s -> %s", cases[i].f, cases[i].lang);
+        CHECK(got && strcmp(got, cases[i].lang) == 0, label);
+    }
+    CHECK(detect_language_from_extension("pkg.deno.ts/run") == NULL, "dot in directory is not an extension");
+    CHECK(detect_language_from_extension("README") == NULL, "no extension -> NULL");
+    const char *lib = unsandbox_detect_language("tool.DENO.ts");
+    CHECK(lib && strcmp(lib, "deno") == 0, "unsandbox_detect_language uses the same detection");
+}
+
+static void test_parse_int_range(void) {
+    printf("\nTesting W30: un_parse_int_range() strict integer parsing...\n");
+    int v = -7;
+    CHECK(un_parse_int_range("80", 1, 65535, &v) == 0 && v == 80, "accepts 80");
+    CHECK(un_parse_int_range("-5", -10, 10, &v) == 0 && v == -5, "accepts -5 in range");
+    CHECK(un_parse_int_range("80abc", 1, 65535, &v) != 0, "rejects 80abc");
+    CHECK(un_parse_int_range("abc", 1, 65535, &v) != 0, "rejects abc");
+    CHECK(un_parse_int_range("", 1, 65535, &v) != 0, "rejects empty");
+    CHECK(un_parse_int_range(" 8", 1, 8, &v) != 0, "rejects leading space");
+    CHECK(un_parse_int_range("-", -10, 10, &v) != 0, "rejects lone '-'");
+    CHECK(un_parse_int_range("9", 1, 8, &v) != 0, "rejects out of range");
+    CHECK(un_parse_int_range("99999999999999999999", 1, 8, &v) != 0, "rejects overflow");
+    CHECK(un_parse_int_range(NULL, 1, 8, &v) != 0, "rejects NULL");
+}
+
 int main(void) {
     printf("=====================================\n");
     printf("UN C SDK - Audit Fixes Test Suite\n");
@@ -1772,6 +2076,11 @@ int main(void) {
     test_http_and_library_contracts();
     test_invoice_status_url_origin();
     test_json_string_array();
+    test_parse_execute_response();
+    test_json_csv_and_time_fields();
+    test_shell_ws_path();
+    test_extension_detection();
+    test_parse_int_range();
 
     printf("\n=====================================\n");
     printf("Passed: \033[32m%d\033[0m  Failed: \033[31m%d\033[0m\n", tests_passed, tests_failed);
