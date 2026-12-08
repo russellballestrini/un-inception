@@ -2022,8 +2022,8 @@ void cmdSession(bool list, string kill, string shell, string network, int vcpu, 
     if (!network.empty) json ~= format(`,"network_mode":"%s"`, escapeJson(network));
     if (vcpu > 0) json ~= format(`,"vcpu":%d`, vcpu);
     json ~= osJsonField(g_targetOs);
-    if (tmux) json ~= `,"persistence":"tmux"`;
-    if (screen) json ~= `,"persistence":"screen"`;
+    if (tmux) json ~= `,"multiplexer":"tmux"`;
+    if (screen) json ~= `,"multiplexer":"screen"`;
     json ~= buildInputFilesJson(inputFiles);
     json ~= "}";
 
@@ -2992,7 +2992,7 @@ int main(string[] args) {
     if (args.length < 2) {
         stderr.writefln("Usage: %s [options] <source_file>", args[0]);
         stderr.writefln("       %s languages [--json]", args[0]);
-        stderr.writefln("       %s session [options]", args[0]);
+        stderr.writefln("       %s session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]", args[0]);
         stderr.writefln("       %s service [options]", args[0]);
         stderr.writefln("       %s service env <action> <service_id> [options]", args[0]);
         stderr.writefln("       %s image [options]", args[0]);
@@ -3025,21 +3025,67 @@ int main(string[] args) {
     if (args[1] == "session") {
         bool list = false;
         string kill, shell, network;
+        string boost, unboost;
         int vcpu = 0;
+        bool vcpuSet = false;
         bool tmux = false, screen = false;
         string[] inputFiles;
 
         for (size_t i = 2; i < args.length; i++) {
             if (args[i] == "--list") list = true;
             else if (args[i] == "--kill" && i+1 < args.length) kill = args[++i];
+            else if (args[i] == "--boost") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --boost requires a session ID%s", RED, RESET);
+                    return 1;
+                }
+                boost = args[++i];
+            }
+            else if (args[i] == "--unboost") {
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: --unboost requires a session ID%s", RED, RESET);
+                    return 1;
+                }
+                unboost = args[++i];
+            }
             else if (args[i] == "--shell" && i+1 < args.length) shell = args[++i];
             else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
-            else if (args[i] == "-v" && i+1 < args.length) vcpu = to!int(args[++i]);
+            else if (args[i] == "-v" || args[i] == "--vcpu") {
+                string flag = args[i];
+                if (i + 1 >= args.length) {
+                    stderr.writefln("%sError: %s requires an integer 1-8%s", RED, flag, RESET);
+                    return 1;
+                }
+                string val = args[++i];
+                int parsed = 0;
+                try {
+                    parsed = to!int(val);
+                } catch (Exception) {
+                    stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
+                    return 1;
+                }
+                if (parsed < 1 || parsed > 8) {
+                    stderr.writefln("%sError: %s requires an integer 1-8, got: %s%s", RED, flag, val, RESET);
+                    return 1;
+                }
+                vcpu = parsed;
+                vcpuSet = true;
+            }
             else if (args[i] == "--tmux") tmux = true;
             else if (args[i] == "--screen") screen = true;
             else if (args[i] == "-f" && i+1 < args.length) inputFiles ~= args[++i];
             else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];
             else if (args[i] == "--account" && i+1 < args.length) i++;  // already handled in first pass
+        }
+
+        if (!boost.empty) {
+            int boostVcpu = vcpuSet ? vcpu : 2;
+            writeln(sessionBoost(boost, boostVcpu, publicKey, secretKey));
+            return 0;
+        }
+        if (!unboost.empty) {
+            writeln(sessionUnboost(unboost, publicKey, secretKey));
+            return 0;
         }
 
         cmdSession(list, kill, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey);

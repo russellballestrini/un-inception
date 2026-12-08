@@ -854,11 +854,32 @@ function cmd_session(args)
         return
     end
 
+    if args["boost"] !== nothing
+        vcpu = args["vcpu"] !== nothing ? args["vcpu"] : 2
+        if vcpu < 1 || vcpu > 8
+            println(stderr, "$(RED)Error: vCPU must be between 1 and 8$(RESET)")
+            exit(1)
+        end
+        session_boost(args["boost"], vcpu; public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Session boosted: $(args["boost"])$(RESET)")
+        return
+    end
+
+    if args["unboost"] !== nothing
+        session_unboost(args["unboost"]; public_key=public_key, secret_key=secret_key)
+        println("$(GREEN)Session unboosted: $(args["unboost"])$(RESET)")
+        return
+    end
+
     # Create new session
     payload = with_os!(Dict{String,Any}("shell" => "bash"), TARGET_OS[])
 
     if args["network"] !== nothing
         payload["network_mode"] = args["network"]
+    end
+
+    if args["vcpu"] !== nothing
+        payload["vcpu"] = args["vcpu"]
     end
 
     # Add input files
@@ -1684,6 +1705,14 @@ function main()
             action = :store_true
         "--kill"
             help = "Terminate session"
+        "--boost"
+            help = "Boost session vCPU (1-8, default 2; combine with --vcpu/-v)"
+        "--unboost"
+            help = "Remove session vCPU boost"
+        "--vcpu", "-v"
+            help = "vCPU count (1-8)"
+            arg_type = Int
+            range_tester = x -> x >= 1 && x <= 8
         "--files", "-f"
             help = "Add input file"
             action = :append_arg

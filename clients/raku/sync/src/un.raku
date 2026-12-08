@@ -2236,9 +2236,12 @@ sub cmd-session(@args, Int :$account-index = -1) {
     my ($public-key, $secret-key) = get-credentials(:$account-index);
     my $list-mode = False;
     my $kill-id = '';
+    my $boost-id = '';
+    my $unboost-id = '';
     my $shell = '';
     my $network = '';
     my $vcpu = 0;
+    my $vcpu-set = False;
     my @input-files;
 
     # Parse arguments
@@ -2252,6 +2255,22 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $i++;
                 $kill-id = @args[$i];
             }
+            when '--boost' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --boost requires a session ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $boost-id = @args[$i];
+            }
+            when '--unboost' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --unboost requires a session ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $unboost-id = @args[$i];
+            }
             when '--shell' {
                 $i++;
                 $shell = @args[$i];
@@ -2260,9 +2279,20 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 $i++;
                 $network = @args[$i];
             }
-            when '-v' {
+            when '-v' | '--vcpu' {
+                my $flag = @args[$i];
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: $flag requires an integer 1-8{$RESET}";
+                    exit 1;
+                }
                 $i++;
-                $vcpu = @args[$i].Int;
+                my $raw = @args[$i];
+                unless $raw ~~ /^ \d+ $/ && 1 <= $raw.Int <= 8 {
+                    note "{$RED}Error: $flag requires an integer 1-8, got: $raw{$RESET}";
+                    exit 1;
+                }
+                $vcpu = $raw.Int;
+                $vcpu-set = True;
             }
             when '-f' {
                 $i++;
@@ -2290,6 +2320,19 @@ sub cmd-session(@args, Int :$account-index = -1) {
     if $kill-id {
         api-request("/sessions/{cli-path-id($kill-id)}", 'DELETE', :$public-key, :$secret-key);
         say "{$GREEN}Session terminated: $kill-id{$RESET}";
+        return;
+    }
+
+    if $boost-id {
+        my Int $boost-vcpu = $vcpu-set ?? $vcpu !! 2;
+        session-boost(cli-path-id($boost-id), $boost-vcpu, :$public-key, :$secret-key);
+        say "{$GREEN}Session boosted: $boost-id{$RESET}";
+        return;
+    }
+
+    if $unboost-id {
+        session-unboost(cli-path-id($unboost-id), :$public-key, :$secret-key);
+        say "{$GREEN}Session unboosted: $unboost-id{$RESET}";
         return;
     }
 
@@ -3492,7 +3535,7 @@ sub MAIN(*@args is copy) is export {
     unless @args {
         note "Usage: un.raku [options] <source_file>";
         note "       un.raku -s <language> '<code>'";
-        note "       un.raku session [options]";
+        note "       un.raku session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]";
         note "       un.raku service [options]";
         note "       un.raku snapshot [options]";
         note "       un.raku image [options]";

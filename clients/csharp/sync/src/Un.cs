@@ -326,6 +326,27 @@ class Un
             return;
         }
 
+        if (args.SessionBoost != null)
+        {
+            int vcpu = args.VcpuSpecified ? args.Vcpu : 2;
+            if (vcpu < 1 || vcpu > 8)
+            {
+                Console.Error.WriteLine($"{RED}Error: vCPU must be between 1 and 8{RESET}");
+                Environment.Exit(1);
+            }
+            var boostPayload = new Dictionary<string, object> { ["vcpu"] = vcpu };
+            ApiRequest($"/sessions/{Un.Seg(args.SessionBoost)}/boost", "POST", boostPayload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Session boosted to {vcpu} vCPU: {args.SessionBoost}{RESET}");
+            return;
+        }
+
+        if (args.SessionUnboost != null)
+        {
+            ApiRequest($"/sessions/{Un.Seg(args.SessionUnboost)}/unboost", "POST", null, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Session unboosted: {args.SessionUnboost}{RESET}");
+            return;
+        }
+
         var payload = new Dictionary<string, object>
         {
             ["shell"] = args.SessionShell ?? "bash"
@@ -2335,6 +2356,7 @@ class Un
         public string Network = null;
         public string Os = null;  // --os, normalized: null (omitted), "linux" or "freebsd"
         public int Vcpu = 0;
+        public bool VcpuSpecified = false;
         public List<string> Env = new List<string>();
         public List<string> Files = new List<string>();
         public bool Artifacts = false;
@@ -2342,6 +2364,8 @@ class Un
         public bool SessionList = false;
         public string SessionShell = null;
         public string SessionKill = null;
+        public string SessionBoost = null;
+        public string SessionUnboost = null;
         public bool ServiceList = false;
         public string ServiceName = null;
         public string ServicePorts = null;
@@ -2432,7 +2456,22 @@ class Un
             else if (arg == "-n" || arg == "--network") result.Network = args[++i];
             else if (arg == "--os") result.Os = Unsandbox.NormalizeOs(i + 1 < args.Length ? args[++i] : "");
             else if (arg.StartsWith("--os=")) result.Os = Unsandbox.NormalizeOs(arg.Substring(5));
-            else if (arg == "-v" || arg == "--vcpu") result.Vcpu = int.Parse(args[++i]);
+            else if (arg == "-v" || arg == "--vcpu")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"{RED}Error: {arg} requires a vCPU count (1-8){RESET}");
+                    Environment.Exit(1);
+                }
+                int parsedVcpu;
+                if (!int.TryParse(args[++i], out parsedVcpu))
+                {
+                    Console.Error.WriteLine($"{RED}Error: vCPU must be an integer between 1 and 8{RESET}");
+                    Environment.Exit(1);
+                }
+                result.Vcpu = parsedVcpu;
+                result.VcpuSpecified = true;
+            }
             else if (arg == "-e" || arg == "--env") result.Env.Add(args[++i]);
             else if (arg == "--env-file") result.EnvFile = args[++i];
             else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
@@ -2457,6 +2496,24 @@ class Un
             }
             else if (arg == "-s" || arg == "--shell") result.SessionShell = args[++i];
             else if (arg == "--kill") result.SessionKill = args[++i];
+            else if (arg == "--boost")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"{RED}Error: --boost requires a session ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.SessionBoost = args[++i];
+            }
+            else if (arg == "--unboost")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"{RED}Error: --unboost requires a session ID{RESET}");
+                    Environment.Exit(1);
+                }
+                result.SessionUnboost = args[++i];
+            }
             else if (arg == "--name") result.ServiceName = args[++i];
             else if (arg == "--ports") result.ServicePorts = args[++i];
             else if (arg == "--domains") result.ServiceDomains = args[++i];
@@ -2976,6 +3033,8 @@ Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
   --kill ID         Terminate session
+  --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
+  --unboost ID      Unboost session back to 1 vCPU
 
 Service options:
   --list            List services

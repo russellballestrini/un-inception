@@ -618,10 +618,10 @@ sub session_create {
     my $body = {
         shell => $opts{shell} || 'bash',
     };
-    $body->{network} = $opts{network} if $opts{network};
+    $body->{network_mode} = $opts{network_mode} || $opts{network} if $opts{network_mode} || $opts{network};
     $body->{vcpu} = $opts{vcpu} if $opts{vcpu};
     $body->{input_files} = $opts{input_files} if $opts{input_files};
-    $body->{persistence} = $opts{persistence} if $opts{persistence};
+    $body->{multiplexer} = $opts{multiplexer} || $opts{persistence} if $opts{multiplexer} || $opts{persistence};
     _with_os($body, %opts) or return undef;
     delete $opts{os};
     return api_request('POST', '/sessions', $body, %opts);
@@ -685,7 +685,7 @@ sub service_create {
     $body->{custom_domains} = $opts{domains} if $opts{domains};
     $body->{bootstrap} = $opts{bootstrap} if $opts{bootstrap};
     $body->{bootstrap_content} = $opts{bootstrap_content} if $opts{bootstrap_content};
-    $body->{network} = $opts{network} if $opts{network};
+    $body->{network_mode} = $opts{network_mode} || $opts{network} if $opts{network_mode} || $opts{network};
     $body->{vcpu} = $opts{vcpu} if $opts{vcpu};
     $body->{service_type} = $opts{service_type} if $opts{service_type};
     $body->{input_files} = $opts{input_files} if $opts{input_files};
@@ -1535,8 +1535,8 @@ sub cmd_session {
     my %opts = (shell => $options->{shell} || 'bash');
     $opts{network} = $options->{network} if $options->{network};
     $opts{vcpu} = $options->{vcpu} if $options->{vcpu};
-    $opts{persistence} = 'tmux' if $options->{tmux};
-    $opts{persistence} = 'screen' if $options->{screen};
+    $opts{multiplexer} = 'tmux' if $options->{tmux};
+    $opts{multiplexer} = 'screen' if $options->{screen};
     $opts{os} = $options->{os} if $options->{os};
 
     if ($options->{files} && @{$options->{files}}) {

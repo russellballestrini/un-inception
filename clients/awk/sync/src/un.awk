@@ -890,11 +890,16 @@ function session_unfreeze(id    , timestamp, signature, sig_input, sig_cmd, endp
     print GREEN "Session unfreezing: " id RESET
 }
 
-function session_boost(id, vcpu    , timestamp, signature, sig_input, sig_cmd, endpoint, json) {
+function session_boost(id, vcpu    , timestamp, signature, sig_input, sig_cmd, endpoint, json, vcpu_val) {
     get_api_keys()
     endpoint = "/sessions/" path_id(id) "/boost"
     if (vcpu == "") vcpu = 2
-    json = "{\"vcpu\":" vcpu_int(vcpu) "}"
+    vcpu_val = vcpu_int(vcpu)
+    if (vcpu_val < 1 || vcpu_val > 8) {
+        print RED "Error: vCPU must be between 1 and 8" RESET > "/dev/stderr"
+        exit 1
+    }
+    json = "{\"vcpu\":" vcpu_val "}"
     timestamp = systime()
     if (GLOBAL_SECRET_KEY != "") {
         sig_input = timestamp ":POST:" endpoint ":" json
@@ -2594,17 +2599,15 @@ function wait_job(job_id    , delays, i, job_response, status, delay) {
         }
         close(cmd); http_check()
         # Check status
-        if (match(job_response, /"status":"([^"]+)"/, arr)) {
-            status = arr[1]
-            if (status == "completed") {
-                print job_response
-                return
-            }
-            if (status == "failed") {
-                set_error("Job failed")
-                print RED "Error: Job failed" RESET > "/dev/stderr"
-                exit 1
-            }
+        status = json_str_field(job_response, "status")
+        if (status == "completed") {
+            print job_response
+            return
+        }
+        if (status == "failed" || status == "timeout" || status == "cancelled") {
+            set_error("Job " status)
+            print RED "Error: Job " status RESET > "/dev/stderr"
+            exit 1
         }
 
         # Sleep with jitter
@@ -3268,6 +3271,8 @@ function show_help() {
     print "       awk -f un.awk languages [--json]"
     print "       awk -f un.awk session --list"
     print "       awk -f un.awk session --kill ID"
+    print "       awk -f un.awk session --boost ID [-v|--vcpu N]"
+    print "       awk -f un.awk session --unboost ID"
     print "       awk -f un.awk session [-s SHELL] [-f FILE]..."
     print "       awk -f un.awk session --snapshot SESSION_ID [--snapshot-name NAME] [--hot]"
     print "       awk -f un.awk session --restore SNAPSHOT_ID"
@@ -3306,6 +3311,8 @@ function show_help() {
     print ""
     print "Session options:"
     print "  -s, --shell SHELL      Shell to use (default: bash)"
+    print "  --boost ID             Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)"
+    print "  --unboost ID           Unboost session back to 1 vCPU"
     print "  -f FILE                Input file to upload (can be repeated)"
     print "  --snapshot SESSION_ID  Create snapshot of session"
     print "  --restore SNAPSHOT_ID  Restore from snapshot ID"
@@ -3435,6 +3442,34 @@ END {
             session_list()
         } else if (ARGC >= 4 && ARGV[2] == "--kill") {
             session_kill(ARGV[3])
+        } else if (ARGC >= 3 && ARGV[2] == "--boost") {
+            if (ARGC < 4 || ARGV[3] == "" || substr(ARGV[3], 1, 1) == "-") {
+                print RED "Error: --boost requires a session ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            boost_id = ARGV[3]
+            boost_vcpu = ""
+            i = 4
+            while (i < ARGC) {
+                if (ARGV[i] == "-v" || ARGV[i] == "--vcpu") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: " ARGV[i] " requires a vCPU count (1-8)" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    boost_vcpu = ARGV[i + 1]
+                    i += 2
+                } else {
+                    i++
+                }
+            }
+            if (boost_vcpu == "") boost_vcpu = 2
+            session_boost(boost_id, boost_vcpu)
+        } else if (ARGC >= 3 && ARGV[2] == "--unboost") {
+            if (ARGC < 4 || ARGV[3] == "" || substr(ARGV[3], 1, 1) == "-") {
+                print RED "Error: --unboost requires a session ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            session_unboost(ARGV[3])
         } else if (ARGC >= 4 && ARGV[2] == "--snapshot") {
             # Parse snapshot options
             snapshot_name = ""
@@ -3456,11 +3491,13 @@ END {
             # --restore takes snapshot ID directly
             session_restore(ARGV[3])
         } else {
-            # Parse session creation arguments
+            # Parse session creation or reordered boost/unboost arguments
             shell = ""
             network = ""
             vcpu = ""
             input_files = ""
+            boost_id = ""
+            unboost_id = ""
 
             i = 2
             while (i < ARGC) {
@@ -3470,24 +3507,50 @@ END {
                 } else if (ARGV[i] == "-n" && i + 1 < ARGC) {
                     network = ARGV[i + 1]
                     i += 2
-                } else if (ARGV[i] == "-v" && i + 1 < ARGC) {
+                } else if (ARGV[i] == "-v" || ARGV[i] == "--vcpu") {
+                    if (i + 1 >= ARGC) {
+                        print RED "Error: " ARGV[i] " requires a vCPU count (1-8)" RESET > "/dev/stderr"
+                        exit 1
+                    }
                     vcpu = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--boost") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --boost requires a session ID" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    boost_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--unboost") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --unboost requires a session ID" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    unboost_id = ARGV[i + 1]
                     i += 2
                 } else if (ARGV[i] == "-f" && i + 1 < ARGC) {
                     if (input_files != "") input_files = input_files ","
                     input_files = input_files ARGV[i + 1]
                     i += 2
+                } else if ((ARGV[i] == "--account" || ARGV[i] == "-p" || ARGV[i] == "-k") && i + 1 < ARGC) {
+                    i += 2
                 } else {
                     if (substr(ARGV[i], 1, 1) == "-") {
                         print "Unknown option: " ARGV[i] > "/dev/stderr"
-                        usage()
+                        show_help()
                         exit 1
                     }
                     i++
                 }
             }
 
-            session_create(shell, network, vcpu, input_files)
+            if (boost_id != "") {
+                session_boost(boost_id, (vcpu != "" ? vcpu : 2))
+            } else if (unboost_id != "") {
+                session_unboost(unboost_id)
+            } else {
+                session_create(shell, network, vcpu, input_files)
+            }
         }
         exit 0
     }

@@ -1732,11 +1732,12 @@ Requires a partner API key with log access enabled."
     }
 
     proc cmd_session {args} {
-        variable GREEN; variable RESET
+        variable GREEN; variable RED; variable RESET
         set action ""
         set target ""
         set snap_name ""
         set hot false
+        set vcpu ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -1749,6 +1750,33 @@ Requires a partner API key with log access enabled."
                 --kill { set action "kill"; incr i; set target [lindex $args $i] }
                 --freeze { set action "freeze"; incr i; set target [lindex $args $i] }
                 --unfreeze { set action "unfreeze"; incr i; set target [lindex $args $i] }
+                --boost {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --boost requires a session ID${RESET}"
+                        exit 1
+                    }
+                    set action "boost"; incr i; set target [lindex $args $i]
+                }
+                --unboost {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: --unboost requires a session ID${RESET}"
+                        exit 1
+                    }
+                    set action "unboost"; incr i; set target [lindex $args $i]
+                }
+                -v - --vcpu {
+                    if {$i + 1 >= [llength $args]} {
+                        puts stderr "${RED}Error: $arg requires an integer 1-8${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set val [lindex $args $i]
+                    if {![string is integer -strict $val] || $val < 1 || $val > 8} {
+                        puts stderr "${RED}Error: $arg requires an integer 1-8, got: $val${RESET}"
+                        exit 1
+                    }
+                    set vcpu $val
+                }
             }
         }
 
@@ -1774,13 +1802,22 @@ Requires a partner API key with log access enabled."
                 session_unfreeze $target
                 puts "${GREEN}Session unfreezing: $target${RESET}"
             }
+            boost {
+                set boost_vcpu [expr {$vcpu ne "" ? $vcpu : 2}]
+                session_boost $target $boost_vcpu
+                puts "${GREEN}Session boosted: $target${RESET}"
+            }
+            unboost {
+                session_unboost $target
+                puts "${GREEN}Session unboosted: $target${RESET}"
+            }
             snapshot {
                 set result [snapshot_session $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
                 puts $result
             }
             default {
-                puts stderr "Usage: un.tcl session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
+                puts stderr "Usage: un.tcl session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
                 exit 1
             }
         }
@@ -2303,7 +2340,7 @@ Requires a partner API key with log access enabled."
 Usage:
   tclsh un.tcl [options] <source_file>
   tclsh un.tcl -s <language> '<code>'
-  tclsh un.tcl session [options]
+  tclsh un.tcl session [--list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]
   tclsh un.tcl service [options]
   tclsh un.tcl snapshot [options]
   tclsh un.tcl image [options]

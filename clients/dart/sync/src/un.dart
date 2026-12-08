@@ -157,6 +157,7 @@ class Args {
   String? network;
   String? targetOs;
   int vcpu = 0;
+  bool vcpuSpecified = false;
   List<String> env = [];
   List<String> files = [];
   bool artifacts = false;
@@ -164,6 +165,8 @@ class Args {
   bool sessionList = false;
   String? sessionShell;
   String? sessionKill;
+  String? sessionBoost;
+  String? sessionUnboost;
   bool serviceList = false;
   bool languagesJson = false;
   String? serviceName;
@@ -1073,6 +1076,21 @@ Future<void> cmdSession(Args args) async {
       stderr.writeln('${red}Error: Failed to terminate session (HTTP $statusCode)$reset');
       exit(1);
     }
+    return;
+  }
+
+  if (args.sessionBoost != null) {
+    final vcpu = args.vcpuSpecified ? args.vcpu : 2;
+    if (vcpu < 1 || vcpu > 8) {
+      stderr.writeln('${red}Error: vCPU must be between 1 and 8$reset');
+      exit(1);
+    }
+    await sessionBoost(args.sessionBoost!, vcpu, publicKey, secretKey);
+    return;
+  }
+
+  if (args.sessionUnboost != null) {
+    await sessionUnboost(args.sessionUnboost!, publicKey, secretKey);
     return;
   }
 
@@ -2494,7 +2512,18 @@ Args parseArgs(List<String> argv) {
         break;
       case '-v':
       case '--vcpu':
-        args.vcpu = int.parse(argv[++i]);
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: ${argv[i]} requires a vCPU count (1-8)$reset');
+          exit(1);
+        }
+        final parsedVcpu = int.tryParse(argv[++i]);
+        if (parsedVcpu == null) {
+          stderr.writeln('${red}Error: vCPU must be an integer between 1 and 8$reset');
+          exit(1);
+        }
+        args.vcpu = parsedVcpu;
+        args.vcpuSpecified = true;
+        args.serviceResizeVcpu = parsedVcpu;
         break;
       case '-e':
       case '--env':
@@ -2541,6 +2570,20 @@ Args parseArgs(List<String> argv) {
         break;
       case '--kill':
         args.sessionKill = argv[++i];
+        break;
+      case '--boost':
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --boost requires a session ID$reset');
+          exit(1);
+        }
+        args.sessionBoost = argv[++i];
+        break;
+      case '--unboost':
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --unboost requires a session ID$reset');
+          exit(1);
+        }
+        args.sessionUnboost = argv[++i];
         break;
       case '--name':
         if (args.command == 'image') {
@@ -2590,9 +2633,6 @@ Args parseArgs(List<String> argv) {
         break;
       case '--resize':
         args.serviceResize = argv[++i];
-        break;
-      case '--vcpu':
-        args.serviceResizeVcpu = int.parse(argv[++i]);
         break;
       case '--execute':
         args.serviceExecute = argv[++i];
@@ -2811,6 +2851,8 @@ Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
   --kill ID         Terminate session
+  --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
+  --unboost ID      Unboost session back to 1 vCPU
 
 Service options:
   --list            List services

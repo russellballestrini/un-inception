@@ -830,7 +830,7 @@ variable pa-i
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
-    s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
     s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
@@ -1962,7 +1962,7 @@ variable rot-len
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
-    s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
     s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
@@ -2028,7 +2028,7 @@ variable rot-len
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
-    s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
     s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
@@ -2358,7 +2358,7 @@ variable rot-len
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
-    s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
     s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
@@ -2424,7 +2424,7 @@ variable rot-len
     s\" HTTP_CODE=$(echo \"$RESP\" | tail -1)" r@ write-line throw
     s\" BODY=$(echo \"$RESP\" | sed '$d')" r@ write-line throw
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
-    s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
+    s\"   CHALLENGE_ID=$(printf '%s' \"$BODY\" | jq -r '.challenge_id // empty')" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
     s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw

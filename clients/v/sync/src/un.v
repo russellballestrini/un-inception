@@ -1524,10 +1524,10 @@ fn cmd_session(list bool, kill string, boost string, unboost string, shell strin
 		json += ',"os":"${escape_json(target_os)}"'
 	}
 	if tmux {
-		json += ',"persistence":"tmux"'
+		json += ',"multiplexer":"tmux"'
 	}
 	if screen {
-		json += ',"persistence":"screen"'
+		json += ',"multiplexer":"screen"'
 	}
 	json += build_input_files_json(input_files)
 	json += '}'

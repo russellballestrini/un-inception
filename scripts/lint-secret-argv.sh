@@ -1561,5 +1561,168 @@ if [ -n "$w41_json_hits" ]; then
     fail=1
 fi
 
+# Wave 42-1: all 51 primary SDKs must expose CLI session --boost and --unboost.
+w42_boost_missing=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    miss=""
+    grep -qF -- '--boost' "$f" 2>/dev/null || miss="--boost"
+    grep -qF -- '--unboost' "$f" 2>/dev/null || miss="${miss:+$miss, }--unboost"
+    if [ -n "$miss" ]; then
+        w42_boost_missing="$w42_boost_missing$f (missing $miss)
+"
+    fi
+done
+if [ -n "$w42_boost_missing" ]; then
+    echo "FAIL: primary SDK sources missing --boost / --unboost CLI parity"
+    printf '%s' "$w42_boost_missing" | sed 's/^/    /'
+    fail=1
+fi
+
+# Wave 42-2: no retired "persistence" wire key or Perl $body->{network} across all 51 SDKs.
+w42_wire_hits=$(grep -nHE '(,"persistence"|\\"persistence\\":|(body|payload)\.persistence[[:space:]]*=|\$body->\{(persistence|network)\}[[:space:]]*=)' \
+    $w35_sdk_files 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+if [ -n "$w42_wire_hits" ]; then
+    echo "FAIL: retired \"persistence\" wire key or Perl \$body->{network} (use \"multiplexer\" / \"network_mode\")"
+    echo "$w42_wire_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 42-3: all 13 core SDKs must write "audit" to the POST /sessions payload,
+# and Rust sync/async must read opts.service_resize, opts.clone_type, and opts.clone_ports.
+w42_drop_hits=""
+W42_POST_RE='["'"'"']POST["'"'"']'
+W42_SESS_RE='["'"'"']/sessions["'"'"']'
+W42_AUDIT_RE='([A-Za-z_][A-Za-z0-9_]*\[[[:space:]]*["'"'"':]audit["'"'"']?[[:space:]]*\]|(data|body|payload|req|request)\.audit)[[:space:]]*=|["'"'"']audit["'"'"'][[:space:]]*(=>|:)'
+for f in \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/go/sync/src/un.go \
+    clients/go/async/src/un_async.go \
+    clients/javascript/sync/src/un.js \
+    clients/javascript/async/src/un_async.js \
+    clients/php/sync/src/un.php \
+    clients/php/async/src/UnsandboxAsync.php \
+    clients/ruby/sync/src/un.rb \
+    clients/ruby/async/src/un_async.rb \
+    clients/rust/sync/src/lib.rs \
+    clients/rust/async/src/lib.rs \
+    clients/swift/sync/src/un.swift; do
+    [ -f "$f" ] || continue
+    res=$(W42_POST="$W42_POST_RE" W42_SESS="$W42_SESS_RE" W42_AUDIT="$W42_AUDIT_RE" awk '
+        BEGIN { post_re = ENVIRON["W42_POST"]; sess_re = ENVIRON["W42_SESS"]; audit_re = ENVIRON["W42_AUDIT"] }
+        function iscomment(s) { return s ~ /^[[:space:]]*(\/\/|\/\*|#|;|\*)/ }
+        { L[NR] = $0 }
+        END {
+            found_post = 0; has_audit = 0
+            for (i = 1; i <= NR; i++) {
+                if (iscomment(L[i])) continue
+                if (L[i] ~ post_re && (L[i] ~ sess_re || (i < NR && L[i + 1] ~ sess_re))) {
+                    found_post = 1
+                    start = (i > 45 ? i - 45 : 1)
+                    for (j = start; j <= i; j++) {
+                        if (iscomment(L[j])) continue
+                        if (L[j] ~ audit_re) { has_audit = 1; break }
+                    }
+                }
+            }
+            if (!found_post || !has_audit) print FILENAME ": POST /sessions payload never writes \"audit\""
+        }' "$f")
+    [ -n "$res" ] && w42_drop_hits="$w42_drop_hits$res
+"
+done
+for rs_src in clients/rust/sync/src/lib.rs clients/rust/async/src/lib.rs; do
+    [ -f "$rs_src" ] || continue
+    for field in service_resize clone_type clone_ports; do
+        res=$(W42_FIELD="$field" awk '
+            BEGIN { f = ENVIRON["W42_FIELD"]; pat = "opts\\." f "([^A-Za-z0-9_]|$)"; asn = "opts\\." f "[[:space:]]*=([^=]|$)" }
+            /^[[:space:]]*(\/\/|\/\*|\*)/ { next }
+            $0 ~ pat && $0 !~ asn { found = 1 }
+            END { if (!found) print FILENAME ": opts." f " is never read" }' "$rs_src")
+        [ -n "$res" ] && w42_drop_hits="$w42_drop_hits$res
+"
+    done
+done
+if [ -n "$w42_drop_hits" ]; then
+    echo "FAIL: core SDKs drop \"audit\" on POST /sessions or Rust drops service_resize/clone_type/clone_ports"
+    printf '%s' "$w42_drop_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 42-4: FP image_spawn / imageSpawn in Elixir/Erlang/Haskell/OCaml must not
+# emit unconditional leading commas before "bootstrap" or "network_mode".
+w42_spawn_hits=""
+W42_SPAWN_RE=',\\"(bootstrap|network_mode)\\"'
+if [ -f "$ex_src" ]; then
+    body=$(awk '
+        /^[[:space:]]*def image_spawn\(/ { on = 1; print; next }
+        on && /^[[:space:]]*(defp?|@[a-z_]+) / { exit }
+        on { print }' "$ex_src")
+    printf '%s\n' "$body" | grep -qE "$W42_SPAWN_RE" \
+        && w42_spawn_hits="$w42_spawn_hits$ex_src: image_spawn emits unconditional leading comma before bootstrap/network_mode
+"
+fi
+if [ -f "$erl_src" ]; then
+    w39_indent_body "$erl_src" '^image_spawn\([^,]+,' | grep -qE "$W42_SPAWN_RE" \
+        && w42_spawn_hits="$w42_spawn_hits$erl_src: image_spawn emits unconditional leading comma before bootstrap/network_mode
+"
+fi
+if [ -f "$hs_src" ]; then
+    w39_indent_body "$hs_src" '^imageSpawn[[:space:]]+[a-z]' | grep -qE "$W42_SPAWN_RE" \
+        && w42_spawn_hits="$w42_spawn_hits$hs_src: imageSpawn emits unconditional leading comma before bootstrap/network_mode
+"
+fi
+if [ -f "$ml_src" ]; then
+    w39_indent_body "$ml_src" '^let image_spawn ' | grep -qE "$W42_SPAWN_RE" \
+        && w42_spawn_hits="$w42_spawn_hits$ml_src: image_spawn emits unconditional leading comma before bootstrap/network_mode
+"
+fi
+if [ -n "$w42_spawn_hits" ]; then
+    echo "FAIL: FP image_spawn / imageSpawn builds invalid leading-comma JSON"
+    printf '%s' "$w42_spawn_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 42-5: AWK wait_job must not use /"status":"([^"]+)"/ and must check
+# "timeout" and "cancelled"; C execute_service_capture must check strcmp(status, "timeout").
+w42_poll_hits=""
+if [ -f "$awk_src" ]; then
+    body=$(w39_brace_body "$awk_src" '^function wait_job\(')
+    printf '%s\n' "$body" | grep -qF '/"status":"([^"]+)"/' \
+        && w42_poll_hits="$w42_poll_hits$awk_src: wait_job uses naive /\"status\":\"([^\"]+)\"/ regex
+"
+    printf '%s\n' "$body" | grep -qF '"timeout"' \
+        || w42_poll_hits="$w42_poll_hits$awk_src: wait_job never checks \"timeout\"
+"
+    printf '%s\n' "$body" | grep -qF '"cancelled"' \
+        || w42_poll_hits="$w42_poll_hits$awk_src: wait_job never checks \"cancelled\"
+"
+fi
+c_src=clients/c/src/un.c
+if [ -f "$c_src" ]; then
+    w39_brace_body "$c_src" '^static char\* execute_service_capture\(' \
+        | grep -qE 'strcmp\([[:space:]]*status,[[:space:]]*"timeout"[[:space:]]*\)' \
+        || w42_poll_hits="$w42_poll_hits$c_src: execute_service_capture never checks strcmp(status, \"timeout\")
+"
+fi
+if [ -n "$w42_poll_hits" ]; then
+    echo "FAIL: AWK wait_job / C execute_service_capture missing terminal status checks"
+    printf '%s' "$w42_poll_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 42-6: Forth un.forth must not extract challenge_id with fragile grep -o regex.
+w42_forth_hits=""
+forth_src=clients/forth/sync/src/un.forth
+if [ -f "$forth_src" ]; then
+    w42_forth_hits=$(grep -nHE 'grep -o .*challenge_id.*\[\^' "$forth_src" 2>/dev/null \
+        | grep -vE -- "$COMMENT_LINE_PAT" || true)
+fi
+if [ -n "$w42_forth_hits" ]; then
+    echo "FAIL: Forth un.forth extracts challenge_id with fragile grep -o regex (use jq)"
+    echo "$w42_forth_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

@@ -2388,6 +2388,11 @@ Any other filter is rejected with an error."
         (display "\nGlobal options:\n")
         (display "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n")
         (display "  -n, --network MODE  Network mode: zerotrust or semitrusted (execute, session, service)\n")
+        (display "\nSession options:\n")
+        (display "  --list              List active sessions\n")
+        (display "  --kill ID           Terminate a session\n")
+        (display "  --boost ID [-v N]   Boost session vCPU (optional -v/--vcpu N, default 2, 1-8)\n")
+        (display "  --unboost ID        Reset session to default resources\n")
         (display "\nLanguages options:\n")
         (display "  --json              Output as JSON array\n")
         (display "\nImage options:\n")
@@ -2547,29 +2552,63 @@ Any other filter is rejected with an error."
              (display "Error: Invalid image command\n" (current-error-port))
              (exit 1))))
         ((equal? (car args) "session")
-         (if (and (> (length args) 1) (equal? (cadr args) "--list"))
-             (session-cmd "list" #f #f '())
-             (if (and (> (length args) 2) (equal? (cadr args) "--kill"))
-                 (session-cmd "kill" (caddr args) #f '())
-                 ;; Parse session create options including -f
-                 (let* ((rest-args (cdr args))
-                        (input-files (parse-input-files rest-args))
-                        (shell #f))
-                   ;; Parse --shell option
-                   (let loop ((args rest-args))
-                     (when (pair? args)
-                       (cond
-                         ((and (or (equal? (car args) "--shell") (equal? (car args) "-s")) (pair? (cdr args)))
-                          (set! shell (cadr args))
-                          (loop (cddr args)))
-                         ((equal? (car args) "-f")
-                          (loop (cdr args)))  ; skip -f, already parsed
-                         ((and (string? (car args)) (> (string-length (car args)) 0) (char=? (string-ref (car args) 0) #\-))
-                          (format (current-error-port) "~aUnknown option: ~a~a\n" red (car args) reset)
-                          (format (current-error-port) "Usage: un.scm session [options]\n")
-                          (exit 1))
-                         (else (loop (cdr args))))))
-                   (session-cmd "create" #f shell input-files)))))
+         (cond
+           ((and (> (length args) 1) (equal? (cadr args) "--list"))
+            (session-cmd "list" #f #f '()))
+           ((and (> (length args) 2) (equal? (cadr args) "--kill"))
+            (session-cmd "kill" (caddr args) #f '()))
+           ((and (> (length args) 1) (equal? (cadr args) "--boost"))
+            (if (< (length args) 3)
+                (begin
+                  (format (current-error-port) "~aError: --boost requires session ID~a\n" red reset)
+                  (exit 1))
+                (let* ((boost-id (caddr args))
+                       (rest-args (cdddr args))
+                       (vcpu-val 2))
+                  (let loop ((a rest-args))
+                    (when (pair? a)
+                      (cond
+                        ((or (equal? (car a) "-v") (equal? (car a) "--vcpu"))
+                         (if (pair? (cdr a))
+                             (let ((parsed (string->number (cadr a))))
+                               (if (and (exact-integer? parsed) (>= parsed 1) (<= parsed 8))
+                                   (begin
+                                     (set! vcpu-val parsed)
+                                     (loop (cddr a)))
+                                   (begin
+                                     (format (current-error-port) "~aError: --vcpu must be between 1 and 8~a\n" red reset)
+                                     (exit 1))))
+                             (begin
+                               (format (current-error-port) "~aError: ~a requires a value (1-8)~a\n" red (car a) reset)
+                               (exit 1))))
+                        (else (loop (cdr a))))))
+                  (session-boost boost-id vcpu-val))))
+           ((and (> (length args) 1) (equal? (cadr args) "--unboost"))
+            (if (< (length args) 3)
+                (begin
+                  (format (current-error-port) "~aError: --unboost requires session ID~a\n" red reset)
+                  (exit 1))
+                (session-unboost (caddr args))))
+           (else
+             ;; Parse session create options including -f
+             (let* ((rest-args (cdr args))
+                    (input-files (parse-input-files rest-args))
+                    (shell #f))
+               ;; Parse --shell option
+               (let loop ((args rest-args))
+                 (when (pair? args)
+                   (cond
+                     ((and (or (equal? (car args) "--shell") (equal? (car args) "-s")) (pair? (cdr args)))
+                      (set! shell (cadr args))
+                      (loop (cddr args)))
+                     ((equal? (car args) "-f")
+                      (loop (cdr args)))  ; skip -f, already parsed
+                     ((and (string? (car args)) (> (string-length (car args)) 0) (char=? (string-ref (car args) 0) #\-))
+                      (format (current-error-port) "~aUnknown option: ~a~a\n" red (car args) reset)
+                      (format (current-error-port) "Usage: un.scm session [options]\n")
+                      (exit 1))
+                     (else (loop (cdr args))))))
+               (session-cmd "create" #f shell input-files)))))
         ((equal? (car args) "service")
          (cond
            ((and (> (length args) 1) (equal? (cadr args) "--list"))
