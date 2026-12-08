@@ -1421,6 +1421,18 @@ func SetUnfreezeOnDemand(creds *Credentials, serviceID string, enabled bool) (ma
 	})
 }
 
+// SetShowFreezePage enables or disables the freeze page display for a service.
+// When enabled, frozen services show a branded "waking up" page instead of an error.
+func SetShowFreezePage(creds *Credentials, serviceID string, enabled bool) (map[string]interface{}, error) {
+	id, err := validatePathSegment(serviceID, "serviceID")
+	if err != nil {
+		return nil, err
+	}
+	return makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, map[string]interface{}{
+		"show_freeze_page": enabled,
+	})
+}
+
 // GetServiceLogs retrieves logs from a service.
 //
 // Args:

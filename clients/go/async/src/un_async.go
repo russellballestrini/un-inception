@@ -1972,6 +1972,35 @@ func RedeployService(creds *Credentials, serviceID string, bootstrap string) <-c
 	return resultChan
 }
 
+// ResizeService changes the vCPU count for a running service
+// (PATCH /services/{id} with {"vcpu": n}; memory = vcpu * 2048MB).
+// Returns a channel that receives exactly one ServiceResult then closes.
+//
+// Args:
+//
+//	creds: API credentials
+//	serviceID: Service ID
+//	vcpu: New vCPU count (1-8)
+func ResizeService(creds *Credentials, serviceID string, vcpu int) <-chan ServiceResult {
+	resultChan := make(chan ServiceResult, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		id, err := validatePathSegment(serviceID, "serviceID")
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		response, err := makeRequest("PATCH", fmt.Sprintf("/services/%s", id), creds, map[string]interface{}{
+			"vcpu": vcpu,
+		})
+		resultChan <- ServiceResult{Data: response, Err: err}
+	}()
+
+	return resultChan
+}
+
 // ExecuteInService executes a command in a running service.
 // Returns a channel that receives exactly one ServiceResult then closes.
 func ExecuteInService(creds *Credentials, serviceID, command string) <-chan ServiceResult {
@@ -2242,6 +2271,47 @@ func CloneSnapshot(creds *Credentials, snapshotID, cloneType string, opts *Clone
 	}()
 
 	return resultChan
+}
+
+// ============================================================================
+// Utility Functions
+// ============================================================================
+
+// SDKVersion is the version of this SDK (keep in sync with go/sync SDKVersion).
+const SDKVersion = "4.4.0"
+
+// HmacSign computes an HMAC-SHA256 signature for the given message using the secret key.
+// Returns the signature as a lowercase hex string.
+func HmacSign(secretKey, message string) string {
+	mac := hmac.New(sha256.New, []byte(secretKey))
+	mac.Write([]byte(message))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// HealthCheck checks if our API is reachable and responding (GET /health == 200).
+// Returns a channel that receives exactly one bool (true if healthy) then closes.
+func HealthCheck() <-chan bool {
+	resultChan := make(chan bool, 1)
+
+	go func() {
+		defer close(resultChan)
+
+		client := noRedirectClient(10 * time.Second)
+		resp, err := client.Get(APIBase + "/health")
+		if err != nil {
+			resultChan <- false
+			return
+		}
+		defer resp.Body.Close()
+		resultChan <- resp.StatusCode == 200
+	}()
+
+	return resultChan
+}
+
+// Version returns the SDK version string.
+func Version() string {
+	return SDKVersion
 }
 
 // ============================================================================
@@ -2878,6 +2948,24 @@ func ImagePublish(creds *Credentials, sourceType, sourceID string, opts *ImagePu
 	}()
 
 	return resultChan
+}
+
+// ListOwnedImages lists images owned by this API key (GET /images/owned).
+// Returns a channel that receives exactly one ImageListResult then closes.
+func ListOwnedImages(creds *Credentials) <-chan ImageListResult {
+	return ListImages(creds, "owned")
+}
+
+// ListSharedImages lists images shared with this API key (GET /images/shared).
+// Returns a channel that receives exactly one ImageListResult then closes.
+func ListSharedImages(creds *Credentials) <-chan ImageListResult {
+	return ListImages(creds, "shared")
+}
+
+// ListPublicImages lists images marked public (GET /images/public).
+// Returns a channel that receives exactly one ImageListResult then closes.
+func ListPublicImages(creds *Credentials) <-chan ImageListResult {
+	return ListImages(creds, "public")
 }
 
 // ListImages lists images accessible to this API key. filterType may be

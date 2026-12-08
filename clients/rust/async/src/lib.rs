@@ -380,10 +380,20 @@ pub struct Job {
 }
 
 /// Snapshot information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Every field defaults (and tolerates `null`): `GET /snapshots/:id` uses `id`,
+/// `POST /snapshots/:id/clone` returns the new `service_id` / `session_id`, and
+/// `POST /snapshots/:id/lock|unlock` returns only `{"success", "locked"}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// Snapshot ID
-    #[serde(alias = "id")]
+    /// Snapshot ID (or, for clone responses, the new service/session ID)
+    #[serde(
+        default,
+        alias = "id",
+        alias = "service_id",
+        alias = "session_id",
+        deserialize_with = "null_default"
+    )]
     pub snapshot_id: String,
     /// Snapshot name
     #[serde(default, deserialize_with = "null_default")]
@@ -397,8 +407,11 @@ pub struct Snapshot {
     /// Whether this is a hot (ephemeral) snapshot
     #[serde(default, deserialize_with = "null_default")]
     pub hot: bool,
-    /// Created timestamp
+    /// Whether the snapshot is locked (cannot be deleted)
     #[serde(default, deserialize_with = "null_default")]
+    pub locked: bool,
+    /// Created timestamp (API may send UNIX seconds or a string)
+    #[serde(default, deserialize_with = "string_or_int")]
     pub created_at: String,
     /// Size in bytes
     #[serde(default, deserialize_with = "null_default")]
@@ -419,80 +432,91 @@ pub struct RestoreResult {
 }
 
 /// Session information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Our API sends `id` (not `session_id`) and UNIX-second integer timestamps;
+/// every field defaults and tolerates `null`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     /// Session ID
+    #[serde(default, alias = "id", deserialize_with = "null_default")]
     pub session_id: String,
     /// Container name (e.g., "unsb-vm-abc123")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub container_name: String,
     /// Session status: "running", "frozen", "stopped"
-    #[serde(default)]
+    #[serde(default, alias = "state", deserialize_with = "null_default")]
     pub status: String,
     /// Network mode: "zerotrust" or "semitrusted"
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub network_mode: String,
     /// Shell type (e.g., "bash", "python3")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub shell: String,
     /// Number of vCPUs
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub vcpu: u32,
     /// Memory in MB
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub memory_mb: u32,
     /// Whether the session is boosted
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub boosted: bool,
-    /// Created timestamp
-    #[serde(default)]
+    /// Created timestamp (API sends UNIX seconds; kept as a string)
+    #[serde(default, deserialize_with = "string_or_int")]
     pub created_at: String,
-    /// Last activity timestamp
-    #[serde(default)]
+    /// Last activity timestamp (API sends UNIX seconds; kept as a string)
+    #[serde(default, deserialize_with = "string_or_int")]
     pub last_activity: String,
 }
 
 /// Service information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Our API sends `id` (not `service_id`), `state` (not `status`) and UNIX-second
+/// integer timestamps; every field defaults and tolerates `null`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Service {
     /// Service ID
+    #[serde(default, alias = "id", deserialize_with = "null_default")]
     pub service_id: String,
     /// Service name
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub name: String,
     /// Container name
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub container_name: String,
     /// Service status: "running", "frozen", "stopped", "locked"
-    #[serde(default)]
+    #[serde(default, alias = "state", deserialize_with = "null_default")]
     pub status: String,
     /// Exposed ports
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub ports: Vec<u16>,
     /// Custom domains
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub domains: Vec<String>,
     /// Network mode
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub network_mode: String,
     /// Number of vCPUs
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub vcpu: u32,
     /// Memory in MB
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub memory_mb: u32,
     /// Whether the service is locked (cannot be modified)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub locked: bool,
     /// Whether the service automatically unfreezes on incoming HTTP requests
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unfreeze_on_demand: bool,
     /// Public URL for the service
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub url: String,
-    /// Created timestamp
-    #[serde(default)]
+    /// Created timestamp (API sends UNIX seconds; kept as a string)
+    #[serde(default, deserialize_with = "string_or_int")]
     pub created_at: String,
+    /// Last activity timestamp (API sends UNIX seconds; kept as a string)
+    #[serde(default, deserialize_with = "string_or_int")]
+    pub last_activity: String,
 }
 
 /// Result of shell command execution in a session
@@ -583,6 +607,89 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Deserialize a timestamp our API may send as a string, an integer (UNIX
+/// seconds), or `null` into a `String` (`null` / missing -> empty string).
+fn string_or_int<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(s)) => Ok(s),
+        Some(serde_json::Value::Number(n)) => Ok(n.to_string()),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string or integer timestamp, got {}",
+            other
+        ))),
+    }
+}
+
+/// Deserialize an optional timestamp our API may send as a string, an integer
+/// (UNIX seconds), or `null` into an `Option<String>`.
+#[allow(dead_code)]
+fn string_or_int_opt<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = string_or_int(deserializer)?;
+    Ok(if s.is_empty() { None } else { Some(s) })
+}
+
+/// Unwrap an optional `{"<key>": {...}}` response envelope, trying each key in
+/// order; falls back to the response itself when no key holds an object.
+fn unwrap_envelope(mut v: serde_json::Value, keys: &[&str]) -> serde_json::Value {
+    for key in keys {
+        if matches!(v.get(*key), Some(inner) if inner.is_object()) {
+            return v[*key].take();
+        }
+    }
+    v
+}
+
+/// Parse a snapshot response. `POST /snapshots/:id/lock|unlock` return only
+/// `{"success", "locked"}`, so the ID falls back to the requested `snapshot_id`.
+fn parse_snapshot_response(v: serde_json::Value, snapshot_id: &str) -> Result<Snapshot> {
+    let mut snapshot: Snapshot = serde_json::from_value(unwrap_envelope(v, &["snapshot"]))?;
+    if snapshot.snapshot_id.is_empty() {
+        snapshot.snapshot_id = snapshot_id.to_string();
+    }
+    Ok(snapshot)
+}
+
+/// Parse a session response. freeze/unfreeze/boost/unboost wrap the session
+/// as `{"success": true, "session": {...}}` (or `"service"` for service-backed
+/// sessions); the ID falls back to the requested `session_id`.
+fn parse_session_response(v: serde_json::Value, session_id: &str) -> Result<Session> {
+    let mut session: Session =
+        serde_json::from_value(unwrap_envelope(v, &["session", "service"]))?;
+    if session.session_id.is_empty() {
+        session.session_id = session_id.to_string();
+    }
+    Ok(session)
+}
+
+/// Parse a service response. lock/unlock return only `{"success", "locked"}`
+/// and some routes wrap as `{"service": {...}}`; the ID falls back to the
+/// requested `service_id`.
+fn parse_service_response(v: serde_json::Value, service_id: &str) -> Result<Service> {
+    let mut service: Service = serde_json::from_value(unwrap_envelope(v, &["service"]))?;
+    if service.service_id.is_empty() {
+        service.service_id = service_id.to_string();
+    }
+    Ok(service)
+}
+
+/// Parse an image response. lock/unlock/visibility/grant/revoke/transfer return
+/// `{"success": true, "message": "...", "image": {...}}`; `image_id` falls back
+/// to `id` when only that is populated.
+fn parse_image_response(v: serde_json::Value) -> Result<LxdImage> {
+    let mut image: LxdImage = serde_json::from_value(unwrap_envelope(v, &["image"]))?;
+    if image.image_id.is_empty() && !image.id.is_empty() {
+        image.image_id = image.id.clone();
+    }
+    Ok(image)
+}
+
 /// LXD container image information (`/images` API)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LxdImage {
@@ -623,7 +730,7 @@ pub struct LxdImage {
     #[serde(default, deserialize_with = "null_default")]
     pub fingerprint: String,
     /// Created timestamp
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "string_or_int")]
     pub created_at: String,
     /// Size in bytes
     #[serde(default, deserialize_with = "null_default")]
@@ -1962,6 +2069,7 @@ pub async fn session_snapshot(
         hot: response.hot,
         created_at: response.created_at,
         size_bytes: response.size_bytes,
+        ..Default::default()
     })
 }
 
@@ -1999,6 +2107,7 @@ pub async fn service_snapshot(
         hot: response.hot,
         created_at: response.created_at,
         size_bytes: response.size_bytes,
+        ..Default::default()
     })
 }
 
@@ -2012,6 +2121,20 @@ pub async fn service_snapshot(
 pub async fn list_snapshots(creds: &Credentials) -> Result<Vec<Snapshot>> {
     let response: SnapshotsListResponse = make_request("GET", "/snapshots", creds, None::<&()>).await?;
     Ok(response.snapshots)
+}
+
+/// Get details of a specific snapshot.
+///
+/// # Arguments
+/// * `snapshot_id` - Snapshot ID to retrieve
+/// * `creds` - API credentials
+///
+/// # Returns
+/// Snapshot information
+pub async fn get_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
+    let path = format!("/snapshots/{}", validate_path_segment(snapshot_id, "snapshot_id")?);
+    let v: serde_json::Value = make_request("GET", &path, creds, None::<&()>).await?;
+    parse_snapshot_response(v, snapshot_id)
 }
 
 /// Restore a snapshot to create a new session or service.
@@ -2052,7 +2175,8 @@ pub async fn delete_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<(
 pub async fn lock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
     let path = format!("/snapshots/{}/lock", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_snapshot_response(v, snapshot_id)
 }
 
 /// Unlock a snapshot to allow deletion.
@@ -2068,7 +2192,8 @@ pub async fn lock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Sna
 pub async fn unlock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapshot> {
     let path = format!("/snapshots/{}/unlock", validate_path_segment(snapshot_id, "snapshot_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_snapshot_response(v, snapshot_id)
 }
 
 /// Clone a snapshot to create a new snapshot with a different name.
@@ -2138,7 +2263,8 @@ pub async fn list_images(filter_type: Option<&str>, creds: &Credentials) -> Resu
 /// Get details of an image (`GET /images/{id}`).
 pub async fn get_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
     let path = format!("/images/{}", validate_path_segment(image_id, "image_id")?);
-    make_request("GET", &path, creds, None::<&()>).await
+    let v: serde_json::Value = make_request("GET", &path, creds, None::<&()>).await?;
+    parse_image_response(v)
 }
 
 /// Delete an image (`DELETE /images/{id}`).
@@ -2154,7 +2280,8 @@ pub async fn delete_image(image_id: &str, creds: &Credentials) -> Result<()> {
 pub async fn lock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
     let path = format!("/images/{}/lock", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// Unlock an image (`POST /images/{id}/unlock`).
@@ -2163,7 +2290,8 @@ pub async fn lock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage>
 pub async fn unlock_image(image_id: &str, creds: &Credentials) -> Result<LxdImage> {
     let path = format!("/images/{}/unlock", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// Set image visibility (`POST /images/{id}/visibility`).
@@ -2182,7 +2310,8 @@ pub async fn set_image_visibility(
         });
     }
     let body = serde_json::json!({ "visibility": visibility });
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// Grant another API key access to an image (`POST /images/{id}/grant`).
@@ -2193,7 +2322,8 @@ pub async fn grant_image_access(
 ) -> Result<LxdImage> {
     let path = format!("/images/{}/grant", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({ "api_key": trusted_api_key });
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// Revoke an API key's access to an image (`POST /images/{id}/revoke`).
@@ -2204,7 +2334,8 @@ pub async fn revoke_image_access(
 ) -> Result<LxdImage> {
     let path = format!("/images/{}/revoke", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({ "api_key": trusted_api_key });
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// List API keys trusted to access an image (`GET /images/{id}/trusted`).
@@ -2218,7 +2349,8 @@ pub async fn list_image_trusted(image_id: &str, creds: &Credentials) -> Result<V
 pub async fn transfer_image(image_id: &str, to_api_key: &str, creds: &Credentials) -> Result<LxdImage> {
     let path = format!("/images/{}/transfer", validate_path_segment(image_id, "image_id")?);
     let body = serde_json::json!({ "to_api_key": to_api_key });
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_image_response(v)
 }
 
 /// Spawn a new service from an image (`POST /images/{id}/spawn`).
@@ -2298,7 +2430,8 @@ pub async fn list_sessions(creds: &Credentials) -> Result<Vec<Session>> {
 /// Session information
 pub async fn get_session(session_id: &str, creds: &Credentials) -> Result<Session> {
     let path = format!("/sessions/{}", validate_path_segment(session_id, "session_id")?);
-    make_request("GET", &path, creds, None::<&()>).await
+    let v: serde_json::Value = make_request("GET", &path, creds, None::<&()>).await?;
+    parse_session_response(v, session_id)
 }
 
 /// Create a new interactive session.
@@ -2381,7 +2514,8 @@ pub async fn delete_session(session_id: &str, creds: &Credentials) -> Result<()>
 pub async fn freeze_session(session_id: &str, creds: &Credentials) -> Result<Session> {
     let path = format!("/sessions/{}/freeze", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_session_response(v, session_id)
 }
 
 /// Unfreeze a frozen session to resume work.
@@ -2395,7 +2529,8 @@ pub async fn freeze_session(session_id: &str, creds: &Credentials) -> Result<Ses
 pub async fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<Session> {
     let path = format!("/sessions/{}/unfreeze", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_session_response(v, session_id)
 }
 
 /// Boost a session's resources (increase vCPU and memory).
@@ -2411,7 +2546,8 @@ pub async fn unfreeze_session(session_id: &str, creds: &Credentials) -> Result<S
 pub async fn boost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
     let path = format!("/sessions/{}/boost", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_session_response(v, session_id)
 }
 
 /// Remove boost from a session (return to base resources).
@@ -2425,7 +2561,8 @@ pub async fn boost_session(session_id: &str, creds: &Credentials) -> Result<Sess
 pub async fn unboost_session(session_id: &str, creds: &Credentials) -> Result<Session> {
     let path = format!("/sessions/{}/unboost", validate_path_segment(session_id, "session_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_session_response(v, session_id)
 }
 
 /// Execute a shell command in a session.
@@ -2560,7 +2697,8 @@ pub async fn create_service(
 /// Service information
 pub async fn get_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
-    make_request("GET", &path, creds, None::<&()>).await
+    let v: serde_json::Value = make_request("GET", &path, creds, None::<&()>).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Update a service's configuration.
@@ -2620,7 +2758,8 @@ pub async fn delete_service(service_id: &str, creds: &Credentials) -> Result<()>
 pub async fn freeze_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}/freeze", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Unfreeze a frozen service to resume operation.
@@ -2634,7 +2773,8 @@ pub async fn freeze_service(service_id: &str, creds: &Credentials) -> Result<Ser
 pub async fn unfreeze_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}/unfreeze", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Lock a service to prevent modifications.
@@ -2648,7 +2788,8 @@ pub async fn unfreeze_service(service_id: &str, creds: &Credentials) -> Result<S
 pub async fn lock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}/lock", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Unlock a service to allow modifications.
@@ -2664,7 +2805,8 @@ pub async fn lock_service(service_id: &str, creds: &Credentials) -> Result<Servi
 pub async fn unlock_service(service_id: &str, creds: &Credentials) -> Result<Service> {
     let path = format!("/services/{}/unlock", validate_path_segment(service_id, "service_id")?);
     let body = serde_json::json!({});
-    make_request("POST", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Set the unfreeze_on_demand flag for a service.
@@ -2684,7 +2826,8 @@ pub async fn set_unfreeze_on_demand(service_id: &str, enabled: bool, creds: &Cre
     let body = serde_json::json!({
         "unfreeze_on_demand": enabled
     });
-    make_request("PATCH", &path, creds, Some(&body)).await
+    let v: serde_json::Value = make_request("PATCH", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
 }
 
 /// Get bootstrap logs for a service.
@@ -2848,6 +2991,24 @@ pub async fn redeploy_service(service_id: &str, creds: &Credentials) -> Result<S
     make_request("POST", &path, creds, Some(&body)).await
 }
 
+/// Resize a service's vCPU allocation (`PATCH /services/{id}` with `{"vcpu": n}`).
+///
+/// Memory is derived from vCPU: vcpu * 2048MB.
+///
+/// # Arguments
+/// * `service_id` - Service ID to resize
+/// * `vcpu` - New vCPU count
+/// * `creds` - API credentials
+///
+/// # Returns
+/// Updated Service information
+pub async fn resize_service(service_id: &str, vcpu: u32, creds: &Credentials) -> Result<Service> {
+    let path = format!("/services/{}", validate_path_segment(service_id, "service_id")?);
+    let body = serde_json::json!({ "vcpu": vcpu });
+    let v: serde_json::Value = make_request("PATCH", &path, creds, Some(&body)).await?;
+    parse_service_response(v, service_id)
+}
+
 /// Execute a command in a service container.
 ///
 /// # Arguments
@@ -2965,6 +3126,48 @@ const INVOICE_MINIMUMS: &[(&str, f64)] = &[
     ("XMR", 10.0),
     ("DOGE", 10.0),
 ];
+
+/// SDK version (tracks this crate's Cargo.toml version).
+pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Sign a message with HMAC-SHA256.
+///
+/// # Returns
+/// Lowercase hex-encoded signature string
+pub fn hmac_sign(secret_key: &str, message: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret_key.as_bytes())
+        .expect("HMAC can take key of any size");
+    mac.update(message.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Check if our API is reachable and responding (`GET /health` == 200).
+///
+/// # Returns
+/// true if healthy, false otherwise
+pub async fn health_check() -> bool {
+    let client = match Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    match client.get(format!("{}/health", api_base())).send().await {
+        Ok(resp) => resp.status().as_u16() == 200,
+        Err(_) => false,
+    }
+}
+
+/// Get the SDK version string.
+///
+/// # Returns
+/// Version string (e.g., "4.4.0")
+pub fn version() -> &'static str {
+    SDK_VERSION
+}
 
 /// Buy-credit page URL: `{portal}/buy-credit?key={percent-encoded public_key}`,
 /// or `{portal}/buy-credit` when `public_key` is empty. Portal base is
@@ -5843,6 +6046,180 @@ pub fn cli_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Wave 33: serde response contracts ----
+
+    #[test]
+    fn test_snapshot_lock_unlock_response_fills_id() {
+        let v = serde_json::json!({"success": true, "message": "Snapshot locked", "locked": true});
+        let s = parse_snapshot_response(v, "snap-abc").unwrap();
+        assert_eq!(s.snapshot_id, "snap-abc");
+        assert!(s.locked);
+
+        let v = serde_json::json!({"success": true, "locked": false});
+        let s = parse_snapshot_response(v, "snap-abc").unwrap();
+        assert_eq!(s.snapshot_id, "snap-abc");
+        assert!(!s.locked);
+    }
+
+    #[test]
+    fn test_snapshot_clone_response_ids() {
+        let v = serde_json::json!({"service_id": "svc-new", "container_name": "c1", "source_snapshot": "snap-1"});
+        let s: Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.snapshot_id, "svc-new");
+
+        let v = serde_json::json!({"session_id": "sess-new", "container_name": "c2", "source_snapshot": "snap-1"});
+        let s: Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.snapshot_id, "sess-new");
+    }
+
+    #[test]
+    fn test_snapshot_get_shape() {
+        let v = serde_json::json!({
+            "id": "snap-1", "name": null, "source_type": "session", "source_id": "sess-1",
+            "size_bytes": 1024, "created_at": 1700000000, "locked": true, "status": "ready"
+        });
+        let s = parse_snapshot_response(v, "ignored").unwrap();
+        assert_eq!(s.snapshot_id, "snap-1");
+        assert_eq!(s.name, "");
+        assert_eq!(s.created_at, "1700000000");
+        assert_eq!(s.size_bytes, 1024);
+        assert!(s.locked);
+    }
+
+    #[test]
+    fn test_session_list_shape() {
+        let body = r#"{"sessions": [{
+            "id": "sess-1", "container_name": "unsb-vm-1", "network_mode": "zerotrust",
+            "status": "running", "created_at": 1700000000, "last_activity": 1700000100,
+            "shell": null, "vcpu": null, "ttl": 3600
+        }]}"#;
+        let r: SessionsListResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(r.sessions.len(), 1);
+        let s = &r.sessions[0];
+        assert_eq!(s.session_id, "sess-1");
+        assert_eq!(s.status, "running");
+        assert_eq!(s.created_at, "1700000000");
+        assert_eq!(s.last_activity, "1700000100");
+        assert_eq!(s.shell, "");
+        assert_eq!(s.vcpu, 0);
+    }
+
+    #[test]
+    fn test_session_wrapped_responses() {
+        let v = serde_json::json!({
+            "success": true, "message": "Session frozen",
+            "session": {"id": "sess-1", "status": "frozen", "created_at": 1700000000}
+        });
+        let s = parse_session_response(v, "fallback").unwrap();
+        assert_eq!(s.session_id, "sess-1");
+        assert_eq!(s.status, "frozen");
+        assert_eq!(s.created_at, "1700000000");
+
+        // service-backed session freeze wraps under "service" with "state"
+        let v = serde_json::json!({"success": true, "service": {"id": "svc-1", "state": "frozen"}});
+        let s = parse_session_response(v, "fallback").unwrap();
+        assert_eq!(s.session_id, "svc-1");
+        assert_eq!(s.status, "frozen");
+
+        // bare success body -> ID from argument
+        let v = serde_json::json!({"success": true});
+        let s = parse_session_response(v, "sess-arg").unwrap();
+        assert_eq!(s.session_id, "sess-arg");
+
+        // session_id key (create response) still works
+        let v = serde_json::json!({"session_id": "sess-2", "container_name": "c"});
+        let s = parse_session_response(v, "fallback").unwrap();
+        assert_eq!(s.session_id, "sess-2");
+    }
+
+    #[test]
+    fn test_service_shapes() {
+        let body = r#"{"services": [{
+            "id": "svc-1", "name": "web", "state": "running", "ports": [80, 443],
+            "domains": null, "network_mode": "semitrusted",
+            "created_at": 1700000000, "last_activity": null, "unfreeze_on_demand": true
+        }]}"#;
+        let r: ServicesListResponse = serde_json::from_str(body).unwrap();
+        let s = &r.services[0];
+        assert_eq!(s.service_id, "svc-1");
+        assert_eq!(s.status, "running");
+        assert_eq!(s.ports, vec![80, 443]);
+        assert!(s.domains.is_empty());
+        assert_eq!(s.created_at, "1700000000");
+        assert_eq!(s.last_activity, "");
+        assert!(s.unfreeze_on_demand);
+
+        // create response uses service_id
+        let v = serde_json::json!({"service_id": "svc-2", "name": "api", "state": "starting"});
+        let s = parse_service_response(v, "fallback").unwrap();
+        assert_eq!(s.service_id, "svc-2");
+        assert_eq!(s.status, "starting");
+    }
+
+    #[test]
+    fn test_service_lock_unlock_response_fills_id() {
+        let v = serde_json::json!({"success": true, "message": "Service locked", "locked": true});
+        let s = parse_service_response(v, "svc-arg").unwrap();
+        assert_eq!(s.service_id, "svc-arg");
+        assert!(s.locked);
+
+        let v = serde_json::json!({"success": true, "service": {"id": "svc-9", "state": "frozen"}});
+        let s = parse_service_response(v, "svc-arg").unwrap();
+        assert_eq!(s.service_id, "svc-9");
+        assert_eq!(s.status, "frozen");
+    }
+
+    #[test]
+    fn test_image_wrapped_and_flat_responses() {
+        let v = serde_json::json!({
+            "success": true, "message": "Image locked",
+            "image": {"id": "unsb-image-1", "name": "img", "locked": true, "visibility": "public", "created_at": 1700000000}
+        });
+        let img = parse_image_response(v).unwrap();
+        assert_eq!(img.image_id, "unsb-image-1");
+        assert_eq!(img.name, "img");
+        assert!(img.locked);
+        assert_eq!(img.visibility, "public");
+        assert_eq!(img.effective_id(), "unsb-image-1");
+
+        let v = serde_json::json!({"image_id": "unsb-image-2", "name": "flat", "visibility": null});
+        let img = parse_image_response(v).unwrap();
+        assert_eq!(img.image_id, "unsb-image-2");
+        assert_eq!(img.visibility, "");
+    }
+
+    #[test]
+    fn test_string_or_int_timestamps() {
+        let v = serde_json::json!({"id": "s", "created_at": "2026-01-01T00:00:00Z", "last_activity": 42});
+        let s: Session = serde_json::from_value(v).unwrap();
+        assert_eq!(s.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(s.last_activity, "42");
+
+        let v = serde_json::json!({"id": "s", "created_at": true});
+        assert!(serde_json::from_value::<Session>(v).is_err());
+
+        #[derive(Deserialize)]
+        struct Opt {
+            #[serde(default, deserialize_with = "string_or_int_opt")]
+            t: Option<String>,
+        }
+        let o: Opt = serde_json::from_value(serde_json::json!({"t": 7})).unwrap();
+        assert_eq!(o.t.as_deref(), Some("7"));
+        let o: Opt = serde_json::from_value(serde_json::json!({"t": null})).unwrap();
+        assert_eq!(o.t, None);
+        let o: Opt = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(o.t, None);
+    }
+
+    #[test]
+    fn test_utility_exports() {
+        assert_eq!(
+            hmac_sign("key", "The quick brown fox jumps over the lazy dog"),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+        assert!(!version().is_empty());
+    }
 
     #[test]
     fn test_is_safe_browser_url() {
