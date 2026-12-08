@@ -1443,7 +1443,7 @@ fun getApiKeys(argsKey: String?, accountIndex: Int = -1): Pair<String?, String> 
             creds = loadAccountsCSV("accounts.csv", accountIndex)
         }
         if (creds != null) {
-            publicKey = if (argsKey != null) argsKey else creds.first
+            publicKey = creds.first
             secretKey = creds.second
         }
     } else if (argsKey != null) {

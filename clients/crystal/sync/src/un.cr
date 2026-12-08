@@ -928,6 +928,20 @@ def cmd_session(args)
     return
   end
 
+  if snapshot_id = args[:snapshot]?.as?(String)
+    payload = JSON.parse("{}")
+    if name = args[:snapshot_name]?.as?(String)
+      payload.as_h["name"] = JSON::Any.new(name)
+    end
+    if args[:snapshot_hot]?.as?(Bool)
+      payload.as_h["hot"] = JSON::Any.new(true)
+    end
+    result = api_request("/sessions/#{path_id(snapshot_id)}/snapshot", public_key, secret_key, method: "POST", data: payload)
+    puts "#{GREEN}Snapshot created#{RESET}"
+    puts result.to_pretty_json
+    return
+  end
+
   # Create new session
   payload = JSON.parse({shell: "bash"}.to_json)
 
@@ -2114,8 +2128,39 @@ def cmd_service(args)
         exit 1
       end
     end
+    if files = args[:files]?.as?(Array(String))
+      input_files = [] of JSON::Any
+      files.each do |filepath|
+        unless File.exists?(filepath)
+          STDERR.puts "#{RED}Error: Input file not found: #{filepath}#{RESET}"
+          exit 1
+        end
+        content = Base64.strict_encode(File.read(filepath))
+        input_files << JSON.parse({
+          filename: File.basename(filepath),
+          content: content
+        }.to_json)
+      end
+      unless input_files.empty?
+        payload.as_h["input_files"] = JSON.parse(input_files.to_json)
+      end
+    end
     result = api_request("/services/#{path_id(redeploy_id)}/redeploy", public_key, secret_key, method: "POST", data: payload)
     puts "#{GREEN}Service redeployed: #{redeploy_id}#{RESET}"
+    puts result.to_pretty_json
+    return
+  end
+
+  if snapshot_id = args[:snapshot]?.as?(String)
+    payload = JSON.parse("{}")
+    if name = args[:snapshot_name]?.as?(String)
+      payload.as_h["name"] = JSON::Any.new(name)
+    end
+    if args[:snapshot_hot]?.as?(Bool)
+      payload.as_h["hot"] = JSON::Any.new(true)
+    end
+    result = api_request("/services/#{path_id(snapshot_id)}/snapshot", public_key, secret_key, method: "POST", data: payload)
+    puts "#{GREEN}Snapshot created#{RESET}"
     puts result.to_pretty_json
     return
   end
@@ -2341,6 +2386,7 @@ def main
     :image_public => false,
     :image_description => nil,
     # Snapshot options
+    :snapshot => nil,
     :snapshot_info => nil,
     :snapshot_session => nil,
     :snapshot_service => nil,
@@ -2413,6 +2459,8 @@ def main
     opts.on("--boost=ID", "Boost session vCPU") { |id| args[:session_boost] = id }
     opts.on("--unboost=ID", "Unboost session") { |id| args[:session_unboost] = id }
     # Snapshot options
+    opts.on("--snapshot=ID", "Create snapshot from session/service") { |id| args[:snapshot] = id }
+    opts.on("--snapshot-name=NAME", "Snapshot name (with --snapshot)") { |n| args[:snapshot_name] = n }
     opts.on("--snapshot-session=ID", "Create snapshot from session") { |id| args[:snapshot_session] = id }
     opts.on("--snapshot-service=ID", "Create snapshot from service") { |id| args[:snapshot_service] = id }
     opts.on("--restore=ID", "Restore snapshot") { |id| args[:snapshot_restore] = id }
@@ -2500,6 +2548,23 @@ def main
               else
                 i += 1
               end
+            when "--snapshot"
+              if i + 1 < before.size
+                args[:snapshot] = before[i + 1]
+                i += 2
+              else
+                i += 1
+              end
+            when "--snapshot-name"
+              if i + 1 < before.size
+                args[:snapshot_name] = before[i + 1]
+                i += 2
+              else
+                i += 1
+              end
+            when "--hot"
+              args[:snapshot_hot] = true
+              i += 1
             else
               i += 1
             end
@@ -2550,6 +2615,23 @@ def main
                 else
                   i += 1
                 end
+              when "--snapshot"
+                if i + 1 < before.size
+                  args[:snapshot] = before[i + 1]
+                  i += 2
+                else
+                  i += 1
+                end
+              when "--snapshot-name"
+                if i + 1 < before.size
+                  args[:snapshot_name] = before[i + 1]
+                  i += 2
+                else
+                  i += 1
+                end
+              when "--hot"
+                args[:snapshot_hot] = true
+                i += 1
               else
                 i += 1
               end

@@ -2238,6 +2238,9 @@ sub cmd-session(@args, Int :$account-index = -1) {
     my $kill-id = '';
     my $boost-id = '';
     my $unboost-id = '';
+    my $snapshot-id = '';
+    my $snapshot-name = '';
+    my $hot = False;
     my $shell = '';
     my $network = '';
     my $vcpu = 0;
@@ -2270,6 +2273,25 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 }
                 $i++;
                 $unboost-id = @args[$i];
+            }
+            when '--snapshot' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --snapshot requires a session ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $snapshot-id = @args[$i];
+            }
+            when '--snapshot-name' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --snapshot-name requires a name{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $snapshot-name = @args[$i];
+            }
+            when '--hot' {
+                $hot = True;
             }
             when '--shell' {
                 $i++;
@@ -2336,6 +2358,12 @@ sub cmd-session(@args, Int :$account-index = -1) {
         return;
     }
 
+    if $snapshot-id {
+        my $snap-id = snapshot-session(cli-path-id($snapshot-id, 'session ID'), :name($snapshot-name), :$hot, :$public-key, :$secret-key);
+        say "{$GREEN}Snapshot created: $snap-id{$RESET}";
+        return;
+    }
+
     # Create new session
     my %payload = shell => ($shell || 'bash');
     with-os(%payload, $TARGET-OS);
@@ -2376,6 +2404,9 @@ sub cmd-service(@args, Int :$account-index = -1) {
     my $wake-id = '';
     my $destroy-id = '';
     my $resize-id = '';
+    my $snapshot-id = '';
+    my $snapshot-name = '';
+    my $hot = False;
     my $set-unfreeze-on-demand-id = '';
     my $set-unfreeze-on-demand-val = False;
     my $name = '';
@@ -2439,6 +2470,25 @@ sub cmd-service(@args, Int :$account-index = -1) {
             when '--resize' {
                 $i++;
                 $resize-id = @args[$i];
+            }
+            when '--snapshot' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --snapshot requires a service ID{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $snapshot-id = @args[$i];
+            }
+            when '--snapshot-name' {
+                if $i + 1 >= @args.elems {
+                    note "{$RED}Error: --snapshot-name requires a name{$RESET}";
+                    exit 1;
+                }
+                $i++;
+                $snapshot-name = @args[$i];
+            }
+            when '--hot' {
+                $hot = True;
             }
             when '--set-unfreeze-on-demand' {
                 $i++;
@@ -2632,6 +2682,12 @@ sub cmd-service(@args, Int :$account-index = -1) {
         api-request("/services/{cli-path-id($set-unfreeze-on-demand-id)}", 'PATCH', %payload, :$public-key, :$secret-key);
         my $status = $set-unfreeze-on-demand-val ?? 'enabled' !! 'disabled';
         say "{$GREEN}Unfreeze-on-demand $status for service: $set-unfreeze-on-demand-id{$RESET}";
+        return;
+    }
+
+    if $snapshot-id {
+        my $snap-id = snapshot-service(cli-path-id($snapshot-id, 'service ID'), :name($snapshot-name), :$hot, :$public-key, :$secret-key);
+        say "{$GREEN}Snapshot created: $snap-id{$RESET}";
         return;
     }
 

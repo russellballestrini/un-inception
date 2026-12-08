@@ -1113,6 +1113,7 @@ func createSession(
     vcpu: Int = 1,
     os: String? = nil,
     audit: Bool = false,
+    inputFiles: [[String: String]]? = nil,
     publicKey: String? = nil,
     secretKey: String? = nil
 ) throws -> [String: Any] {
@@ -1142,6 +1143,9 @@ func createSession(
     }
     if audit {
         data["audit"] = true
+    }
+    if let inputFiles = inputFiles, !inputFiles.isEmpty {
+        data["input_files"] = inputFiles
     }
 
     return try makeRequest(method: "POST", path: "/sessions", publicKey: pk, secretKey: sk, data: data)
@@ -1216,6 +1220,7 @@ func createService(
     serviceType: String? = nil,
     unfreezeOnDemand: Bool = false,
     os: String? = nil,
+    inputFiles: [[String: String]]? = nil,
     publicKey: String? = nil,
     secretKey: String? = nil
 ) throws -> [String: Any] {
@@ -1250,6 +1255,9 @@ func createService(
     }
     if unfreezeOnDemand {
         data["unfreeze_on_demand"] = unfreezeOnDemand
+    }
+    if let inputFiles = inputFiles, !inputFiles.isEmpty {
+        data["input_files"] = inputFiles
     }
 
     return try makeRequest(method: "POST", path: "/services", publicKey: pk, secretKey: sk, data: data)
@@ -1376,7 +1384,7 @@ func exportServiceEnv(_ serviceId: String, publicKey: String? = nil, secretKey: 
 }
 
 /// Redeploy a service (re-run bootstrap script)
-func redeployService(_ serviceId: String, bootstrap: String? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
+func redeployService(_ serviceId: String, bootstrap: String? = nil, inputFiles: [[String: String]]? = nil, publicKey: String? = nil, secretKey: String? = nil) throws -> [String: Any] {
     let sid = try validatePathSegment(serviceId, name: "serviceId")
     let (pk, sk) = try resolveCredentials(publicKey: publicKey, secretKey: secretKey)
     var data: [String: Any] = [:]
@@ -1386,6 +1394,9 @@ func redeployService(_ serviceId: String, bootstrap: String? = nil, publicKey: S
         } else {
             data["bootstrap_content"] = bootstrap
         }
+    }
+    if let inputFiles = inputFiles, !inputFiles.isEmpty {
+        data["input_files"] = inputFiles
     }
     return try makeRequest(method: "POST", path: "/services/\(sid)/redeploy", publicKey: pk, secretKey: sk, data: data)
 }
@@ -2096,6 +2107,7 @@ class CLIArgs {
     var publicKey: String?
     var secretKey: String?
     var networkMode: String = "zerotrust"
+    var networkModeExplicit: Bool = false
     var os: String?            // --os value as given (validated in main)
     var vcpu: Int = 1
     var vcpuExplicit: Bool = false
@@ -2223,7 +2235,10 @@ class CLIArgs {
                 if i < args.count { otp = args[i] }
             case "-n", "--network":
                 i += 1
-                if i < args.count { networkMode = args[i] }
+                if i < args.count {
+                    networkMode = args[i]
+                    networkModeExplicit = true
+                }
             case "--os":
                 // A missing value becomes "" so validation rejects it
                 i += 1
@@ -2426,6 +2441,24 @@ class CLIArgs {
     }
 }
 
+/// Encode local file paths as API `input_files` entries (`[{"filename": ..., "content": ...}]`).
+func encodeInputFiles(_ paths: [String]) throws -> [[String: String]]? {
+    guard !paths.isEmpty else { return nil }
+    var encoded: [[String: String]] = []
+    for path in paths {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw UnsandboxError.fileNotFound("File not found: \(path)")
+        }
+        let data = try Data(contentsOf: url)
+        encoded.append([
+            "filename": url.lastPathComponent,
+            "content": data.base64EncodedString()
+        ])
+    }
+    return encoded
+}
+
 /// Handle execute command
 func handleExecuteCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     var language: String
@@ -2558,12 +2591,15 @@ func handleSessionCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         if args.tmux { multiplexer = "tmux" }
         else if args.screen { multiplexer = "screen" }
 
+        let inputFiles = try encodeInputFiles(args.files)
         let result = try createSession(
             networkMode: args.networkMode,
             shell: args.shell,
             multiplexer: multiplexer,
+            vcpu: args.vcpu,
             os: args.os,
             audit: args.audit,
+            inputFiles: inputFiles,
             publicKey: pk,
             secretKey: sk
         )
@@ -2614,7 +2650,8 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         } else if let bootstrap = args.bootstrap {
             bootstrapContent = bootstrap
         }
-        _ = try redeployService(redeployId, bootstrap: bootstrapContent, publicKey: pk, secretKey: sk)
+        let inputFiles = try encodeInputFiles(args.files)
+        _ = try redeployService(redeployId, bootstrap: bootstrapContent, inputFiles: inputFiles, publicKey: pk, secretKey: sk)
         print("Service \(redeployId) redeployed")
     } else if let (serviceId, command) = args.execute {
         // executeInService polls our job_id until terminal
@@ -2655,14 +2692,17 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             customDomains = domains.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         }
 
+        let inputFiles = try encodeInputFiles(args.files)
         let result = try createService(
             name: name,
             ports: ports,
             bootstrap: bootstrapContent,
+            networkMode: args.networkModeExplicit ? args.networkMode : "semitrusted",
             customDomains: customDomains,
             vcpu: args.vcpu,
             serviceType: args.serviceType,
             os: args.os,
+            inputFiles: inputFiles,
             publicKey: pk,
             secretKey: sk
         )

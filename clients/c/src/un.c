@@ -3487,7 +3487,7 @@ static int kill_session(const UnsandboxCredentials *creds, const char *session_i
         return 1;
     }
 
-    if (http_code == 200) {
+    if (http_code >= 200 && http_code < 300) {
         fprintf(stderr, " done\n");
         fprintf(stderr, "\033[32mSession terminated successfully\033[0m\n");
     } else if (http_code == 404) {
@@ -6031,7 +6031,7 @@ static int adopt_service(const UnsandboxCredentials *creds, const char *service_
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         char *err = extract_json_string(response.data, "error");
         fprintf(stderr, "Error: HTTP %ld: %s\n", http_code, err ? err : response.data);
         free(err);
@@ -6387,7 +6387,7 @@ static int lock_service(const UnsandboxCredentials *creds, const char *service_i
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error(http_code, response.data);
         free(response.data);
         return 1;
@@ -6459,7 +6459,7 @@ static int unlock_service(const UnsandboxCredentials *creds, const char *service
         return result;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error(http_code, response.data);
         free(response.data);
         return 1;
@@ -6569,7 +6569,7 @@ static int update_service_domains(const UnsandboxCredentials *creds, const char 
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error(http_code, response.data);
         free(response.data);
         return 1;
@@ -6652,7 +6652,7 @@ static int set_unfreeze_on_demand(const UnsandboxCredentials *creds, const char 
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);
@@ -6722,7 +6722,7 @@ static int set_show_freeze_page(const UnsandboxCredentials *creds, const char *s
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);
@@ -6798,7 +6798,7 @@ static int resize_service(const UnsandboxCredentials *creds, const char *service
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         print_http_error(http_code, response.data);
         free(response.data);
         return 1;
@@ -7306,7 +7306,7 @@ static int service_env_set(const UnsandboxCredentials *creds, const char *servic
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);
@@ -8290,7 +8290,7 @@ static int lock_snapshot(const UnsandboxCredentials *creds, const char *snapshot
         return 1;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);
@@ -8363,7 +8363,7 @@ static int unlock_snapshot(const UnsandboxCredentials *creds, const char *snapsh
         return result;
     }
 
-    if (http_code != 200) {
+    if (http_code < 200 || http_code >= 300) {
         fprintf(stderr, "Error: HTTP %ld\n", http_code);
         if (response.data) fprintf(stderr, "%s\n", response.data);
         free(response.data);

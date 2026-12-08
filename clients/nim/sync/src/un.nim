@@ -2568,6 +2568,8 @@ proc main() =
   if args[0] == "session":
     var list = false
     var kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network = ""
+    var snapshotId, snapshotName = ""
+    var hot = false
     var vcpu = 0
     var tmux, screen = false
     var inputFiles: seq[string] = @[]
@@ -2583,6 +2585,11 @@ proc main() =
       of "--unboost": unboost = args[i+1]; inc i
       of "--execute": execute = args[i+1]; inc i
       of "--command": command = args[i+1]; inc i
+      of "--snapshot":
+        if i + 1 < args.len: snapshotId = args[i+1]; inc i
+      of "--snapshot-name":
+        if i + 1 < args.len: snapshotName = args[i+1]; inc i
+      of "--hot": hot = true
       of "--shell": shell = args[i+1]; inc i
       of "-n", "--network": network = args[i+1]; inc i
       of "-v", "--vcpu": vcpu = parseInt(args[i+1]); inc i
@@ -2602,6 +2609,9 @@ proc main() =
         inc i
       else: discard
       inc i
+    if snapshotId != "":
+      cmdSnapshot(false, "", snapshotId, "", "", "", "", "", "", "", snapshotName, "", hot, publicKey, secretKey)
+      return
     cmdSession(list, kill, info, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, tmux, screen, inputFiles, publicKey, secretKey)
     return
 
@@ -2610,6 +2620,8 @@ proc main() =
     var list = false
     var info, logs, tail, sleep, wake, destroy, resize, execute, command, dumpBootstrap, dumpFile, network = ""
     var lock, unlock, redeploy = ""
+    var snapshotId, snapshotName = ""
+    var hot = false
     var vcpu = 0
     var resizeVcpu = 0
     var unfreezeOnDemand = false
@@ -2664,6 +2676,11 @@ proc main() =
       of "--lock": lock = args[i+1]; inc i
       of "--unlock": unlock = args[i+1]; inc i
       of "--redeploy": redeploy = args[i+1]; inc i
+      of "--snapshot":
+        if i + 1 < args.len: snapshotId = args[i+1]; inc i
+      of "--snapshot-name":
+        if i + 1 < args.len: snapshotName = args[i+1]; inc i
+      of "--hot": hot = true
       of "-n", "--network": network = args[i+1]; inc i
       of "-v", "--vcpu": vcpu = parseInt(args[i+1]); resizeVcpu = vcpu; inc i
       of "-k":
@@ -2687,6 +2704,9 @@ proc main() =
         inc i
       else: discard
       inc i
+    if snapshotId != "":
+      cmdSnapshot(false, "", "", snapshotId, "", "", "", "", "", "", snapshotName, "", hot, publicKey, secretKey)
+      return
     cmdService(name, ports, bootstrap, bootstrapFile, serviceType, list, info, logs, tail, sleep, wake, destroy, resize, resizeVcpu, execute, command, dumpBootstrap, dumpFile, network, vcpu, unfreezeOnDemand, setUnfreezeOnDemand, setUnfreezeOnDemandEnabled, lock, unlock, redeploy, inputFiles, svcEnvs, svcEnvFile, envAction, envTarget, publicKey, secretKey, domains = domains)
     return
 

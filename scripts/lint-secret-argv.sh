@@ -2977,5 +2977,200 @@ if [ -n "$w48_c_hits" ]; then
     fail=1
 fi
 
+# Wave 49-1: all 51 primary SDKs expose word-bounded --snapshot and --snapshot-name.
+w49_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in --snapshot --snapshot-name; do
+        grep -qE -- "(^|[^A-Za-z0-9_-])${tok}([^A-Za-z0-9_-]|$)" "$f" 2>/dev/null \
+            || w49_parity_missing="$w49_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w49_parity_missing" ]; then
+    echo "FAIL: primary SDK missing --snapshot or --snapshot-name"
+    printf '%s' "$w49_parity_missing" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-2: V has zero unguarded '-k' -> api_key = args[i] overwrites and
+# session parser accepts '--network'.
+w49_v_hits=""
+if [ -f clients/v/sync/src/un.v ]; then
+    w49_v_k=$(awk '
+        /^[[:space:]]*\/\// { next }
+        in_k {
+            line = $0; sub(/\/\/.*$/, "", line); sub(/\/\*.*\*\//, "", line)
+            if (d == 1 && line ~ /api_key[[:space:]]*=/ && line !~ /(^|[^A-Za-z0-9_])if[[:space:]]/) {
+                print FILENAME ":" NR ": unguarded -k api_key overwrite"
+            }
+            t = line; o = gsub(/\{/, "", t); t = line; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d <= 0) { in_k = 0; d = 0 }
+            next
+        }
+        /^[[:space:]]*[^\/]*'\''-k'\''[^\/]*\{/ && $0 !~ /^[[:space:]]*(else[[:space:]]+)?if[[:space:]]/ {
+            line = $0; sub(/\/\/.*$/, "", line); sub(/\/\*.*\*\//, "", line)
+            pos = index(line, "{")
+            tail = substr(line, pos)
+            if (tail ~ /api_key[[:space:]]*=/ && tail !~ /(^|[^A-Za-z0-9_])if[[:space:]]/) {
+                print FILENAME ":" NR ": unguarded -k api_key overwrite"
+            }
+            t = tail; o = gsub(/\{/, "", t); t = tail; c = gsub(/\}/, "", t)
+            if (o > c) { in_k = 1; d = o - c }
+        }
+    ' clients/v/sync/src/un.v 2>/dev/null)
+    [ -n "$w49_v_k" ] && w49_v_hits="${w49_v_hits}${w49_v_k}
+"
+    w39_brace_body clients/v/sync/src/un.v "^[[:space:]]*if args\\[1\\] == 'session'" \
+        | grep -vE '^[[:space:]]*//' | grep -qF "'--network'" \
+        || w49_v_hits="${w49_v_hits}clients/v/sync/src/un.v: session parser does not accept '--network'
+"
+fi
+if [ -n "$w49_v_hits" ]; then
+    echo "FAIL: V unguarded -k api_key overwrite or session parser missing '--network'"
+    printf '%s' "$w49_v_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-3: Kotlin getApiKeys never clobbers publicKey with argsKey in --account branch.
+w49_kt_hits=""
+if [ -f clients/kotlin/sync/src/un.kt ]; then
+    w49_kt_body=$(w39_brace_body clients/kotlin/sync/src/un.kt '^fun getApiKeys\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w49_kt_body" ]; then
+        w49_kt_hits="clients/kotlin/sync/src/un.kt: getApiKeys( not found
+"
+    elif printf '%s\n' "$w49_kt_body" | grep -qE 'publicKey[[:space:]]*=[[:space:]]*(if[[:space:]]*\([^)]*argsKey|argsKey([^A-Za-z0-9_]|$))'; then
+        w49_kt_hits="clients/kotlin/sync/src/un.kt: getApiKeys clobbers publicKey with argsKey
+"
+    fi
+fi
+if [ -n "$w49_kt_hits" ]; then
+    echo "FAIL: Kotlin getApiKeys clobbers publicKey with argsKey"
+    printf '%s' "$w49_kt_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-4: Swift createSession, createService, and redeployService emit "input_files";
+# handleServiceCommand forwards networkMode to createService;
+# handleSessionCommand forwards vcpu to createSession.
+w49_swift_hits=""
+if [ -f clients/swift/sync/src/un.swift ]; then
+    for sfn in createSession createService redeployService; do
+        w39_brace_body clients/swift/sync/src/un.swift "^func ${sfn}\\(" \
+            | grep -vE '^[[:space:]]*(//|\*)' | grep -qF '"input_files"' \
+            || w49_swift_hits="${w49_swift_hits}clients/swift/sync/src/un.swift: ${sfn} never emits \"input_files\"
+"
+    done
+    w39_brace_body clients/swift/sync/src/un.swift '^func handleServiceCommand\(' \
+        | awk '
+            /^[[:space:]]*\/\// { next }
+            { line = $0; sub(/\/\/.*$/, "", line) }
+            !in_call && line ~ /createService\(/ {
+                in_call = 1; pd = 0
+                sub(/^.*createService/, "createService", line)
+            }
+            in_call {
+                print line
+                t = line; o = gsub(/\(/, "", t); t = line; c = gsub(/\)/, "", t)
+                pd += o - c
+                if (pd <= 0) in_call = 0
+            }
+        ' | grep -qE 'networkMode[[:space:]]*:' \
+        || w49_swift_hits="${w49_swift_hits}clients/swift/sync/src/un.swift: handleServiceCommand never forwards networkMode to createService
+"
+    w39_brace_body clients/swift/sync/src/un.swift '^func handleSessionCommand\(' \
+        | awk '
+            /^[[:space:]]*\/\// { next }
+            { line = $0; sub(/\/\/.*$/, "", line) }
+            !in_call && line ~ /createSession\(/ {
+                in_call = 1; pd = 0
+                sub(/^.*createSession/, "createSession", line)
+            }
+            in_call {
+                print line
+                t = line; o = gsub(/\(/, "", t); t = line; c = gsub(/\)/, "", t)
+                pd += o - c
+                if (pd <= 0) in_call = 0
+            }
+        ' | grep -qE 'vcpu[[:space:]]*:' \
+        || w49_swift_hits="${w49_swift_hits}clients/swift/sync/src/un.swift: handleSessionCommand never forwards vcpu to createSession
+"
+fi
+if [ -n "$w49_swift_hits" ]; then
+    echo "FAIL: Swift input_files, networkMode, or vcpu forwarding regression"
+    printf '%s' "$w49_swift_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-5: Crystal and Objective-C --redeploy handlers emit "input_files".
+w49_redeploy_hits=""
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    awk '
+        !on && /^[[:space:]]*if[[:space:]].*\[:redeploy\]/ {
+            on = 1; ind = match($0, /[^[:space:]]/) - 1; print; next
+        }
+        on {
+            print
+            if ($0 ~ /^[[:space:]]*end([[:space:]]|$)/ && match($0, /[^[:space:]]/) - 1 == ind) exit
+        }
+    ' clients/crystal/sync/src/un.cr 2>/dev/null \
+        | grep -vE '^[[:space:]]*#' | grep -qF '"input_files"' \
+        || w49_redeploy_hits="${w49_redeploy_hits}clients/crystal/sync/src/un.cr: --redeploy handler never emits \"input_files\"
+"
+fi
+if [ -f clients/objective-c/sync/src/un.m ]; then
+    w39_brace_body clients/objective-c/sync/src/un.m '^[[:space:]]*if[[:space:]]*\([[:space:]]*redeployId[[:space:]]*\)' \
+        | grep -vE '^[[:space:]]*(//|\*)' | grep -qF '"input_files"' \
+        || w49_redeploy_hits="${w49_redeploy_hits}clients/objective-c/sync/src/un.m: --redeploy handler never emits \"input_files\"
+"
+fi
+if [ -n "$w49_redeploy_hits" ]; then
+    echo "FAIL: Crystal or Objective-C --redeploy handler missing \"input_files\""
+    printf '%s' "$w49_redeploy_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-6: C kill_session, adopt_service, lock_service, unlock_service,
+# update_service_domains, set_unfreeze_on_demand, set_show_freeze_page,
+# resize_service, service_env_set, lock_snapshot, and unlock_snapshot accept
+# any 2xx HTTP status, never strict == 200 / != 200.
+w49_c_hits=""
+if [ -f "$c_src" ]; then
+    for cfn in \
+        kill_session adopt_service lock_service unlock_service \
+        update_service_domains set_unfreeze_on_demand set_show_freeze_page \
+        resize_service service_env_set lock_snapshot unlock_snapshot; do
+        w49_c_body=$(w39_brace_body "$c_src" "^static int ${cfn}\\(" | grep -vE '^[[:space:]]*(//|\*)')
+        if printf '%s\n' "$w49_c_body" | grep -qE 'http_code[[:space:]]*[!=]=[[:space:]]*200'; then
+            w49_c_hits="$w49_c_hits$c_src: ${cfn} uses strict http_code == 200 / != 200
+"
+        fi
+        if ! printf '%s\n' "$w49_c_body" | grep -qE 'http_code[[:space:]]*<[[:space:]]*200[[:space:]]*\|\|[[:space:]]*http_code[[:space:]]*>=[[:space:]]*300|http_code[[:space:]]*>=[[:space:]]*300[[:space:]]*\|\|[[:space:]]*http_code[[:space:]]*<[[:space:]]*200|http_code[[:space:]]*>=[[:space:]]*200[[:space:]]*&&[[:space:]]*http_code[[:space:]]*<[[:space:]]*300|http_code[[:space:]]*<[[:space:]]*300[[:space:]]*&&[[:space:]]*http_code[[:space:]]*>=[[:space:]]*200'; then
+            w49_c_hits="$w49_c_hits$c_src: ${cfn} missing 2xx range check
+"
+        fi
+    done
+fi
+if [ -n "$w49_c_hits" ]; then
+    echo "FAIL: C CLI mutating/delete/patch/put functions reject non-200 2xx status codes"
+    printf '%s' "$w49_c_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 49-7: R CLI reads args$api_key (no dead -k flag).
+w49_r_hits=""
+if [ -f clients/r/sync/src/un.r ]; then
+    grep -vE '^[[:space:]]*#' clients/r/sync/src/un.r 2>/dev/null \
+        | grep -E 'args\$api_key([^A-Za-z0-9_]|$)' \
+        | grep -qvE 'args\$api_key[[:space:]]*(<-|=[^=])' \
+        || w49_r_hits="clients/r/sync/src/un.r: CLI never reads args\$api_key (-k flag is dead)
+"
+fi
+if [ -n "$w49_r_hits" ]; then
+    echo "FAIL: R CLI never reads args\$api_key (-k flag is dead)"
+    printf '%s' "$w49_r_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

@@ -2470,6 +2470,9 @@ void cmdSession(NSArray* args) {
     NSString* killId = nil;
     NSString* boostId = nil;
     NSString* unboostId = nil;
+    NSString* snapshotId = nil;
+    NSString* snapshotName = nil;
+    BOOL hot = NO;
     NSString* shell = nil;
     NSString* network = nil;
     int vcpu = 0;
@@ -2495,6 +2498,12 @@ void cmdSession(NSArray* args) {
                     exit(1);
                 }
                 unboostId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--snapshot"] && i + 1 < [args count]) {
+                snapshotId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--snapshot-name"] && i + 1 < [args count]) {
+                snapshotName = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--hot"]) {
+                hot = YES;
             } else if ([arg isEqualToString:@"--shell"] && i + 1 < [args count]) {
                 shell = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
@@ -2576,6 +2585,21 @@ void cmdSession(NSArray* args) {
         return;
     }
 
+    if (snapshotId) {
+        UNRequirePathId(snapshotId);
+        NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/snapshot", snapshotId];
+        NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+        if (snapshotName) [payload setObject:snapshotName forKey:@"name"];
+        if (hot) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"hot"];
+
+        NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
+        NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+        printf("%sSnapshot created%s\n", [GREEN UTF8String], [RESET UTF8String]);
+        printf("%s\n", [jsonString UTF8String]);
+        return;
+    }
+
     NSMutableDictionary* payload = [NSMutableDictionary dictionaryWithDictionary:[NSDictionary dictionaryWithObjectsAndKeys:
         shell ?: @"bash", @"shell",
         nil]];
@@ -2638,6 +2662,9 @@ void cmdService(NSArray* args) {
     NSString* unlockId = nil;
     NSString* resizeId = nil;
     NSString* redeployId = nil;
+    NSString* snapshotId = nil;
+    NSString* snapshotName = nil;
+    BOOL hot = NO;
     NSString* executeId = nil;
     NSString* executeCmd = nil;
     NSString* name = nil;
@@ -2721,6 +2748,12 @@ void cmdService(NSArray* args) {
                 resizeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--redeploy"] && i + 1 < [args count]) {
                 redeployId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--snapshot"] && i + 1 < [args count]) {
+                snapshotId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--snapshot-name"] && i + 1 < [args count]) {
+                snapshotName = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--hot"]) {
+                hot = YES;
             } else if ([arg isEqualToString:@"--execute"]) {
                 if (i + 2 >= [args count]) {
                     fprintf(stderr, "%sError: --execute requires ID and CMD%s\n", [RED UTF8String], [RESET UTF8String]);
@@ -2922,8 +2955,45 @@ void cmdService(NSArray* args) {
             }
             [payload setObject:content forKey:@"bootstrap_content"];
         }
+        if ([inputFiles count] > 0) {
+            NSFileManager* fm = [NSFileManager defaultManager];
+            NSMutableArray* files = [NSMutableArray array];
+            {
+                NSEnumerator* filepathEnum = [inputFiles objectEnumerator];
+                NSString* filepath;
+                while ((filepath = [filepathEnum nextObject]) != nil) {
+                    if (![fm fileExistsAtPath:filepath]) {
+                        fprintf(stderr, "%sError: Input file not found: %s%s\n",
+                                [RED UTF8String], [filepath UTF8String], [RESET UTF8String]);
+                        exit(1);
+                    }
+                    NSData* content = [NSData dataWithContentsOfFile:filepath];
+                    NSString* b64Content = [content base64EncodedStringWithOptions:0];
+                    [files addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                        [filepath lastPathComponent], @"filename",
+                        b64Content, @"content",
+                        nil]];
+                }
+            }
+            [payload setObject:files forKey:@"input_files"];
+        }
         apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
         printf("%sService redeployed: %s%s\n", [GREEN UTF8String], [redeployId UTF8String], [RESET UTF8String]);
+        return;
+    }
+
+    if (snapshotId) {
+        UNRequirePathId(snapshotId);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/snapshot", snapshotId];
+        NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+        if (snapshotName) [payload setObject:snapshotName forKey:@"name"];
+        if (hot) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"hot"];
+
+        NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
+        NSData* jsonData = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingPrettyPrinted error:NULL];
+        NSString* jsonString = UN_AUTORELEASE([[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding]);
+        printf("%sSnapshot created%s\n", [GREEN UTF8String], [RESET UTF8String]);
+        printf("%s\n", [jsonString UTF8String]);
         return;
     }
 

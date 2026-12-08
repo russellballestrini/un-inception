@@ -3192,6 +3192,9 @@ fn main() {
 		mut vcpu := 0
 		mut tmux := false
 		mut screen := false
+		mut snapshot_id := ''
+		mut snapshot_name := ''
+		mut hot := false
 
 		mut input_files := []string{}
 		mut i := 2
@@ -3222,7 +3225,11 @@ fn main() {
 					i++
 					shell = args[i]
 				}
-				'-n' {
+				'-n', '--network' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --network requires a value${reset}')
+						exit(1)
+					}
 					i++
 					network = args[i]
 				}
@@ -3236,9 +3243,34 @@ fn main() {
 				}
 				'--tmux' { tmux = true }
 				'--screen' { screen = true }
+				'--snapshot' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --snapshot requires a session ID${reset}')
+						exit(1)
+					}
+					i++
+					snapshot_id = args[i]
+				}
+				'--snapshot-name' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --snapshot-name requires a value${reset}')
+						exit(1)
+					}
+					i++
+					snapshot_name = args[i]
+				}
+				'--hot' { hot = true }
 				'-k' {
 					i++
-					api_key = args[i]
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' {
+					i++  // already handled in first pass
 				}
 				'--account' {
 					i++  // already handled in first pass
@@ -3256,6 +3288,11 @@ fn main() {
 				else {}
 			}
 			i++
+		}
+
+		if snapshot_id != '' {
+			cmd_snapshot(false, '', snapshot_id, '', '', '', '', '', '', '', snapshot_name, '', hot, api_key)
+			return
 		}
 
 		cmd_session(list, kill, boost, unboost, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
@@ -3294,6 +3331,9 @@ fn main() {
 		mut set_unfreeze_on_demand_id := ''
 		mut set_unfreeze_on_demand_enabled := ''
 		mut domains := ''
+		mut snapshot_id := ''
+		mut snapshot_name := ''
+		mut hot := false
 
 		mut i := 2
 		for i < args.len {
@@ -3421,9 +3461,34 @@ fn main() {
 					i++
 					vcpu = args[i].int()
 				}
+				'--snapshot' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --snapshot requires a service ID${reset}')
+						exit(1)
+					}
+					i++
+					snapshot_id = args[i]
+				}
+				'--snapshot-name' {
+					if i + 1 >= args.len {
+						eprintln('${red}Error: --snapshot-name requires a value${reset}')
+						exit(1)
+					}
+					i++
+					snapshot_name = args[i]
+				}
+				'--hot' { hot = true }
 				'-k' {
 					i++
-					api_key = args[i]
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' {
+					i++  // already handled in first pass
 				}
 				'--account' {
 					i++  // already handled in first pass
@@ -3446,6 +3511,11 @@ fn main() {
 		// Handle env subcommand
 		if env_action != '' && env_target != '' {
 			cmd_service_env(env_action, env_target, svc_envs, svc_env_file, api_key)
+			return
+		}
+
+		if snapshot_id != '' {
+			cmd_snapshot(false, '', '', snapshot_id, '', '', '', '', '', '', snapshot_name, '', hot, api_key)
 			return
 		}
 
@@ -3472,7 +3542,15 @@ fn main() {
 				}
 				'-k' {
 					i++
-					api_key = args[i]
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' {
+					i++  // already handled in first pass
 				}
 				'--account' {
 					i++  // already handled in first pass
@@ -3499,7 +3577,15 @@ fn main() {
 				'--json' { json_output = true }
 				'-k' {
 					i++
-					api_key = args[i]
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' {
+					i++  // already handled in first pass
 				}
 				'--account' {
 					i++  // already handled in first pass
@@ -3632,7 +3718,15 @@ fn main() {
 				}
 				'-k' {
 					i++
-					api_key = args[i]
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' {
+					i++  // already handled in first pass
 				}
 				'--account' {
 					i++  // already handled in first pass
@@ -3677,7 +3771,16 @@ fn main() {
 				'--name' { i++; name = args[i] }
 				'--ports' { i++; ports = args[i] }
 				'--hot' { hot = true }
-				'-k' { i++; api_key = args[i] }
+				'-k' {
+					i++
+					if i < args.len {
+						kv := args[i]
+						if sec_key == '' {
+							api_key = kv
+						}
+					}
+				}
+				'-p' { i++  /* already handled in first pass */ }
 				'--account' { i++  /* already handled in first pass */ }
 				else {}
 			}
@@ -3760,7 +3863,15 @@ fn main() {
 			}
 			'-k' {
 				i++
-				api_key = args[i]
+				if i < args.len {
+					kv := args[i]
+					if sec_key == '' {
+						api_key = kv
+					}
+				}
+			}
+			'-p' {
+				i++  // already handled in first pass
 			}
 			'--account' {
 				i++  // already handled in first pass

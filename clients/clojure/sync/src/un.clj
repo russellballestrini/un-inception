@@ -2271,12 +2271,46 @@
                        (System/exit 1))))
 
       (= (first args) "session")
-      (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key :session)
+      (let [rest-args (rest args)]
+        (if (and (some #{"--snapshot"} rest-args)
+                 (#{"--snapshot" "--snapshot-name" "--hot"} (first rest-args)))
+          (let [snap-id (second (drop-while #(not= % "--snapshot") rest-args))
+                snap-name (second (drop-while #(not= % "--snapshot-name") rest-args))
+                snap-hot (boolean (some #{"--hot"} rest-args))]
+            (when (or (nil? snap-id) (.startsWith ^String snap-id "-"))
+              (binding [*out* *err*]
+                (println (str red "Error: --snapshot requires session ID" reset)))
+              (System/exit 1))
+            (when (and (some #{"--snapshot-name"} rest-args)
+                       (or (nil? snap-name) (.startsWith ^String snap-name "-")))
+              (binding [*out* *err*]
+                (println (str red "Error: --snapshot-name requires a name" reset)))
+              (System/exit 1))
+            (snapshot-session snap-id snap-name snap-hot)
+            (System/exit 0))
+          (recur rest-args file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key :session)))
 
       (= (first args) "service")
-      (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key :service)
+      (let [rest-args (rest args)]
+        (if (and (some #{"--snapshot"} rest-args)
+                 (#{"--snapshot" "--snapshot-name" "--hot"} (first rest-args)))
+          (let [snap-id (second (drop-while #(not= % "--snapshot") rest-args))
+                snap-name (second (drop-while #(not= % "--snapshot-name") rest-args))
+                snap-hot (boolean (some #{"--hot"} rest-args))]
+            (when (or (nil? snap-id) (.startsWith ^String snap-id "-"))
+              (binding [*out* *err*]
+                (println (str red "Error: --snapshot requires service ID" reset)))
+              (System/exit 1))
+            (when (and (some #{"--snapshot-name"} rest-args)
+                       (or (nil? snap-name) (.startsWith ^String snap-name "-")))
+              (binding [*out* *err*]
+                (println (str red "Error: --snapshot-name requires a name" reset)))
+              (System/exit 1))
+            (snapshot-service snap-id snap-name snap-hot)
+            (System/exit 0))
+          (recur rest-args file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+                 service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key :service)))
 
       (= (first args) "key")
       (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files

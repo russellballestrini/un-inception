@@ -222,6 +222,7 @@ class Args {
   String? imageTransferKey;
   String? imageDescription;
   // Snapshot command options
+  String? snapshot;
   bool snapshotList = false;
   String? snapshotInfo;
   String? snapshotSession;
@@ -1094,6 +1095,20 @@ Future<void> cmdSession(Args args) async {
     return;
   }
 
+  if (args.snapshot != null) {
+    final sessionId = validatePathSegment(args.snapshot);
+    final payload = <String, dynamic>{
+      'hot': args.snapshotHot,
+    };
+    if (args.snapshotName != null) {
+      payload['name'] = args.snapshotName;
+    }
+    final result = await apiRequestCurl('/sessions/$sessionId/snapshot', 'POST', jsonEncode(payload), publicKey, secretKey);
+    print('${green}Snapshot created$reset');
+    print(jsonEncode(result));
+    return;
+  }
+
   final payload = <String, dynamic>{
     'shell': args.sessionShell ?? 'bash',
   };
@@ -1220,6 +1235,20 @@ Future<void> cmdService(Args args) async {
       stderr.writeln('${red}Error: Failed to destroy service (HTTP $statusCode)$reset');
       exit(1);
     }
+    return;
+  }
+
+  if (args.snapshot != null) {
+    final serviceId = validatePathSegment(args.snapshot);
+    final payload = <String, dynamic>{
+      'hot': args.snapshotHot,
+    };
+    if (args.snapshotName != null) {
+      payload['name'] = args.snapshotName;
+    }
+    final result = await apiRequestCurl('/services/$serviceId/snapshot', 'POST', jsonEncode(payload), publicKey, secretKey);
+    print('${green}Snapshot created$reset');
+    print(jsonEncode(result));
     return;
   }
 
@@ -2790,10 +2819,22 @@ Args parseArgs(List<String> argv) {
           args.snapshotCloneType = argv[++i];
         }
         break;
-      case '--hot':
-        if (args.command == 'snapshot') {
-          args.snapshotHot = true;
+      case '--snapshot':
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --snapshot requires an ID$reset');
+          exit(1);
         }
+        args.snapshot = argv[++i];
+        break;
+      case '--snapshot-name':
+        if (i + 1 >= argv.length) {
+          stderr.writeln('${red}Error: --snapshot-name requires a name$reset');
+          exit(1);
+        }
+        args.snapshotName = argv[++i];
+        break;
+      case '--hot':
+        args.snapshotHot = true;
         break;
       case 'env':
         if (args.command == 'service' && i + 1 < argv.length) {

@@ -228,9 +228,27 @@ is_symlink <- function(path) {
 #' creds <- get_credentials(public_key = "unsb-pk-xxxx", secret_key = "unsb-sk-xxxx")
 #' }
 get_credentials <- function(public_key = NULL, secret_key = NULL, account_index = -1) {
+    has_pk <- !is.null(public_key) && length(public_key) == 1 && !is.na(public_key) && nzchar(public_key)
+    has_sk <- !is.null(secret_key) && length(secret_key) == 1 && !is.na(secret_key) && nzchar(secret_key)
+    explicit_empty_sk <- !is.null(secret_key) && length(secret_key) == 1 && !is.na(secret_key) && !nzchar(secret_key)
+
     # Priority 1: Function arguments
-    if (!is.null(public_key) && !is.null(secret_key)) {
+    if (has_pk && (has_sk || explicit_empty_sk)) {
         return(list(public_key = public_key, secret_key = secret_key))
+    }
+    if (has_pk) {
+        env_secret <- Sys.getenv("UNSANDBOX_SECRET_KEY")
+        if (nzchar(env_secret)) {
+            return(list(public_key = public_key, secret_key = env_secret))
+        }
+        return(list(public_key = public_key, secret_key = ""))
+    }
+    if (has_sk) {
+        env_public <- Sys.getenv("UNSANDBOX_PUBLIC_KEY")
+        if (nzchar(env_public)) {
+            return(list(public_key = env_public, secret_key = secret_key))
+        }
+        stop("Secret key provided without public key. Set UNSANDBOX_PUBLIC_KEY or pass -p/--public-key.")
     }
 
     # Priority 2: --account N => accounts.csv row N (bypasses env vars)
@@ -297,6 +315,38 @@ get_credentials <- function(public_key = NULL, secret_key = NULL, account_index 
     }
 
     stop("No credentials found. Set UNSANDBOX_PUBLIC_KEY and UNSANDBOX_SECRET_KEY environment variables or provide as arguments.")
+}
+
+resolve_cli_credentials <- function(args) {
+    account_index <- if (!is.null(args$account_index)) args$account_index else -1L
+    public_key <- if (!is.null(args$public_key) && length(args$public_key) == 1 && !is.na(args$public_key) && nzchar(args$public_key)) args$public_key else NULL
+    api_key <- if (!is.null(args$api_key) && length(args$api_key) == 1 && !is.na(args$api_key) && nzchar(args$api_key)) args$api_key else NULL
+
+    if (!is.null(public_key) && !is.null(api_key)) {
+        return(get_credentials(public_key = public_key, secret_key = api_key, account_index = account_index))
+    }
+    if (!is.null(public_key)) {
+        return(get_credentials(public_key = public_key, secret_key = NULL, account_index = account_index))
+    }
+    if (!is.null(api_key)) {
+        env_public <- Sys.getenv("UNSANDBOX_PUBLIC_KEY")
+        env_secret <- Sys.getenv("UNSANDBOX_SECRET_KEY")
+        if (nzchar(env_public)) {
+            return(get_credentials(public_key = env_public, secret_key = api_key, account_index = account_index))
+        }
+        if (nzchar(env_secret)) {
+            if (startsWith(api_key, "unsb-sk-")) {
+                return(get_credentials(public_key = NULL, secret_key = api_key, account_index = account_index))
+            }
+            return(get_credentials(public_key = api_key, secret_key = env_secret, account_index = account_index))
+        }
+        if (startsWith(api_key, "unsb-sk-")) {
+            return(get_credentials(public_key = NULL, secret_key = api_key, account_index = account_index))
+        }
+        return(get_credentials(public_key = api_key, secret_key = "", account_index = account_index))
+    }
+
+    get_credentials(account_index = account_index)
 }
 
 # =============================================================================
@@ -2180,7 +2230,7 @@ build_env_content <- function(envs, env_file) {
 }
 
 cmd_service_env <- function(args) {
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -2259,7 +2309,7 @@ cmd_service_env <- function(args) {
 }
 
 cmd_execute <- function(args) {
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -2384,7 +2434,7 @@ cmd_execute <- function(args) {
 }
 
 cmd_session <- function(args) {
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -2569,7 +2619,7 @@ cmd_languages <- function(args) {
 
     if (is.null(langs)) {
         # Cache miss or expired, fetch from API
-        keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+        keys <- resolve_cli_credentials(args)
         public_key <- keys$public_key
         secret_key <- keys$secret_key
 
@@ -2676,7 +2726,7 @@ rotate_secret_request <- function(public_key, secret_key, otp = NULL, challenge 
 # un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md).
 cmd_key_rotate <- function(args) {
     account_index <- if (!is.null(args$account_index)) args$account_index else -1
-    keys <- tryCatch(get_credentials(account_index = account_index), error = function(e) NULL)
+    keys <- tryCatch(resolve_cli_credentials(args), error = function(e) NULL)
     if (is.null(keys) || keys$secret_key == "") {
         cat(sprintf("%sError: no credentials found%s\n", RED, RESET), file = stderr())
         quit(status = 3)
@@ -2790,7 +2840,7 @@ cmd_key <- function(args) {
     if (!is.null(args$rotate) && args$rotate) {
         return(invisible(cmd_key_rotate(args)))
     }
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -2913,7 +2963,7 @@ cmd_key <- function(args) {
 }
 
 cmd_snapshot <- function(args) {
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -2993,7 +3043,7 @@ cmd_snapshot <- function(args) {
 }
 
 cmd_image <- function(args) {
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -3175,7 +3225,7 @@ cmd_service <- function(args) {
         return()
     }
 
-    keys <- get_credentials(account_index = if (!is.null(args$account_index)) args$account_index else -1)
+    keys <- resolve_cli_credentials(args)
     public_key <- keys$public_key
     secret_key <- keys$secret_key
 
@@ -3455,6 +3505,7 @@ parse_args <- function() {
 
     result <- list(
         source_file = NULL,
+        public_key = NULL,
         api_key = NULL,
         account_index = -1L,
         network = NULL,
@@ -3560,8 +3611,20 @@ parse_args <- function() {
         } else if (arg == "image") {
             result$command <- "image"
             i <- i + 1
+        } else if (arg %in% c("-p", "--public-key")) {
+            i <- i + 1
+            if (i > length(args)) {
+                cat(sprintf("%sError: %s requires a value%s\n", RED, arg, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$public_key <- args[i]
+            i <- i + 1
         } else if (arg %in% c("-k", "--api-key")) {
             i <- i + 1
+            if (i > length(args)) {
+                cat(sprintf("%sError: %s requires a value%s\n", RED, arg, RESET), file = stderr())
+                quit(status = 1)
+            }
             result$api_key <- args[i]
             i <- i + 1
         } else if (arg == "--account") {
