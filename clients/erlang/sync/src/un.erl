@@ -981,9 +981,14 @@ write_private_atomic(Path, Data, Mode) ->
 %% @doc Validate API keys.
 validate_keys() -> validate_keys(#{}).
 validate_keys(Opts) ->
-    Response = api_post("/keys/validate", "{}", Opts),
+    %% Rejected keys answer 401/403: report valid => false, never raise.
+    Raw = signed_curl(get_api_keys_from_opts(Opts), "POST", "/keys/validate", "{}",
+                      #{check_status => false, curl_args => " -w '\\n%{http_code}'"}),
+    {Response, StatusCode} = split_status(Raw),
+    check_clock_drift_error(Response),
     #{
-        valid => extract_json_field(Response, "status") == "valid",
+        valid => StatusCode >= 200 andalso StatusCode < 300
+                 andalso extract_json_field(Response, "status") == "valid",
         tier => extract_json_field(Response, "tier"),
         rate_limit_per_minute => extract_json_number(Response, "rate_per_minute"),
         concurrency_limit => extract_json_number(Response, "concurrency"),
@@ -1016,7 +1021,8 @@ api_patch(Endpoint, Json, Opts) ->
 
 api_put_text(Endpoint, Body, Opts) ->
     Result = signed_curl(get_api_keys_from_opts(Opts), "PUT", Endpoint, Body,
-                         #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'"}),
+                         #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'",
+                           check_status => false}),
     case string:to_integer(string:trim(lists:last(string:split(Result, "\n", all)))) of
         {StatusCode, _} when is_integer(StatusCode) -> StatusCode >= 200 andalso StatusCode < 300;
         _ -> false
@@ -1225,33 +1231,24 @@ cli_os(Value) ->
 cli_os_json() -> os_json(erlang:get(target_os)).
 
 %% Execute command
-%% Inline code: un.erl -s LANG 'CODE'
-execute_command(["-s", Language, Code | _]) ->
-    ApiKey = get_api_key(),
-    Json = build_json(Language, Code),
-    TmpFile = write_temp_file(Json),
-    Response = curl_post(ApiKey, "/execute", TmpFile),
-    file:delete(TmpFile),
-    io:format("~s~n", [Response]);
+%% Inline code: un.erl [-a] [-o DIR] -s LANG 'CODE'
+%% File:        un.erl [-a] [-o DIR] FILE
+%% -a/--artifacts requests artifacts; -o/--output DIR implies -a.
 execute_command(Args) ->
-    {File, _Opts} = parse_exec_args(Args, #{file => undefined}),
-    case File of
-        undefined ->
+    {File, Opts} = parse_exec_args(Args, #{file => undefined}),
+    case {maps:get(inline, Opts, undefined), File} of
+        {{Language, Code}, _} ->
+            run_execute(Language, Code, Opts);
+        {undefined, undefined} ->
             io:format("Error: No source file specified~n"),
             halt(1);
-        _ ->
-            ApiKey = get_api_key(),
+        {undefined, _} ->
             Ext = filename:extension(File),
             case file_to_lang(File) of
                 {ok, Language} ->
                     case file:read_file(File) of
                         {ok, CodeBin} ->
-                            Code = binary_to_list(CodeBin),
-                            Json = build_json(Language, Code),
-                            TmpFile = write_temp_file(Json),
-                            Response = curl_post(ApiKey, "/execute", TmpFile),
-                            file:delete(TmpFile),
-                            io:format("~s~n", [Response]);
+                            run_execute(Language, binary_to_list(CodeBin), Opts);
                         {error, Reason} ->
                             io:format("Error reading file: ~p~n", [Reason]),
                             halt(1)
@@ -1261,6 +1258,203 @@ execute_command(Args) ->
                     halt(1)
             end
     end.
+
+%% POST /execute (return_artifact with -a), poll a 202 job_id to a terminal
+%% state, print stdout/stderr, save artifacts, and exit with the remote
+%% exit_code (1 if any artifact could not be saved).
+run_execute(Language, Code, Opts) ->
+    WantArtifacts = maps:get(artifacts, Opts, false),
+    ApiKey = get_api_key(),
+    TmpFile = write_temp_file(build_json(Language, Code, WantArtifacts)),
+    Response = try curl_post(ApiKey, "/execute", TmpFile)
+               after file:delete(TmpFile)
+               end,
+    Data = execute_await(ApiKey, json_map(Response)),
+    io:setopts(standard_io, [{encoding, unicode}]),
+    io:setopts(standard_error, [{encoding, unicode}]),
+    put_text(standard_io, maps:get("stdout", Data, "")),
+    put_text(standard_error, maps:get("stderr", Data, "")),
+    ExitCode = remote_exit_code(Data),
+    case maps:get("status", Data, undefined) of
+        S when S == "failed"; S == "timeout"; S == "cancelled" ->
+            io:format(standard_error, "\033[31mError: job ~ts~n\033[0m", [S]);
+        _ -> ok
+    end,
+    Failures = case WantArtifacts of
+        true -> save_artifacts(maps:get("artifacts", Data, []), maps:get(out_dir, Opts, undefined));
+        false -> 0
+    end,
+    if
+        ExitCode > 0, ExitCode < 256 -> halt(ExitCode);
+        ExitCode =/= 0 -> halt(1);
+        Failures > 0 -> halt(1);
+        true -> halt(0)
+    end.
+
+put_text(Dev, S) when is_list(S), S =/= [] ->
+    io:format(Dev, "~ts", [S]),
+    case lists:last(S) of
+        $\n -> ok;
+        _ -> io:format(Dev, "~n", [])
+    end;
+put_text(_Dev, _S) ->
+    ok.
+
+%% A 202 answer carries job_id and no stdout: poll GET /jobs/:id until
+%% completed / failed / timeout / cancelled. Never an empty success.
+execute_await(ApiKey, Data) ->
+    JobId = maps:get("job_id", Data, undefined),
+    case is_list(JobId) andalso JobId =/= "" andalso not maps:is_key("stdout", Data) of
+        true -> poll_execute_job(ApiKey, job_path_id(JobId), 0);
+        false ->
+            case maps:is_key("stdout", Data) orelse maps:is_key("exit_code", Data) of
+                true -> Data;
+                false ->
+                    io:format(standard_error, "\033[31mError: unexpected /execute response (no stdout, exit_code or job_id)\033[0m~n", []),
+                    halt(1)
+            end
+    end.
+
+poll_execute_job(_ApiKey, JobId, Polls) when Polls >= 100 ->
+    io:format(standard_error, "\033[31mError: job ~s did not finish while polling\033[0m~n", [JobId]),
+    halt(1);
+poll_execute_job(ApiKey, JobId, Polls) ->
+    Delays = [300, 450, 700, 900, 650, 1600, 2000],
+    timer:sleep(lists:nth(min(Polls, length(Delays) - 1) + 1, Delays)),
+    Data = json_map(curl_get(ApiKey, "/jobs/" ++ JobId)),
+    case maps:get("status", Data, undefined) of
+        S when S == "completed"; S == "failed"; S == "timeout"; S == "cancelled" -> Data;
+        _ -> poll_execute_job(ApiKey, JobId, Polls + 1)
+    end.
+
+%% Remote exit_code; failed / timeout / cancelled is never 0.
+remote_exit_code(Data) ->
+    Code = case maps:get("exit_code", Data, 0) of
+        N when is_integer(N) -> N;
+        F when is_float(F) -> trunc(F);
+        _ -> 0
+    end,
+    case maps:get("status", Data, undefined) of
+        S when (S == "failed" orelse S == "timeout" orelse S == "cancelled"), Code == 0 -> 1;
+        _ -> Code
+    end.
+
+%% Write execute-response artifacts into OutDir (default ".", created 0700 if
+%% missing). Unsafe names are skipped, a symlink at our target is refused, and
+%% each file goes to an exclusive temp file renamed into place. Returns our
+%% count of artifacts not saved.
+save_artifacts(Artifacts, OutDir) when is_list(Artifacts), Artifacts =/= [] ->
+    Dir = case OutDir of undefined -> "."; D -> D end,
+    case ensure_artifact_dir(Dir) of
+        ok -> lists:sum([save_artifact(A, Dir) || A <- Artifacts]);
+        error -> length(Artifacts)
+    end;
+save_artifacts(_Artifacts, _OutDir) ->
+    0.
+
+ensure_artifact_dir(Dir) ->
+    case file:read_file_info(Dir) of
+        {ok, Info} when element(3, Info) == directory -> ok;
+        {ok, _} ->
+            io:format(standard_error, "Error: artifact output path is not a directory: ~ts~n", [Dir]),
+            error;
+        {error, enoent} ->
+            case filelib:ensure_dir(filename:join(Dir, "x")) of
+                ok ->
+                    _ = file:change_mode(Dir, 8#700),
+                    ok;
+                {error, Why} ->
+                    io:format(standard_error, "Error: cannot create artifact directory ~ts: ~p~n", [Dir, Why]),
+                    error
+            end;
+        {error, Why} ->
+            io:format(standard_error, "Error: cannot use artifact directory ~ts: ~p~n", [Dir, Why]),
+            error
+    end.
+
+save_artifact(A, Dir) when is_map(A) ->
+    Name = maps:get("filename", A, undefined),
+    Enc = case maps:get("content_base64", A, undefined) of
+        E when is_list(E) -> E;
+        _ -> maps:get("content", A, undefined)
+    end,
+    case safe_artifact_name(Name) of
+        false ->
+            io:format(standard_error, "Warning: skipping artifact with unsafe filename ~p~n", [Name]),
+            1;
+        true when not is_list(Enc) ->
+            io:format(standard_error, "Warning: skipping artifact ~ts with no content~n", [Name]),
+            1;
+        true ->
+            case catch base64:mime_decode(Enc) of
+                Bin when is_binary(Bin) ->
+                    write_artifact(filename:join(Dir, Name), Dir, Bin);
+                _ ->
+                    io:format(standard_error, "Warning: skipping artifact ~ts: invalid base64~n", [Name]),
+                    1
+            end
+    end;
+save_artifact(A, _Dir) ->
+    io:format(standard_error, "Warning: skipping malformed artifact ~p~n", [A]),
+    1.
+
+write_artifact(Target, Dir, Bin) ->
+    case file:read_link_info(Target) of
+        {ok, Info} when element(3, Info) == symlink ->
+            io:format(standard_error, "Error: could not write artifact ~ts: refusing to write through symlink~n", [Target]),
+            1;
+        _ ->
+            Rand = lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(crypto:strong_rand_bytes(8))]),
+            Tmp = filename:join(Dir, ".un-artifact." ++ Rand ++ ".tmp"),
+            Result = case file:open(Tmp, [write, exclusive, raw, binary]) of
+                {ok, Fd} ->
+                    W = try
+                        case file:write(Fd, Bin) of
+                            ok -> file:sync(Fd);
+                            WErr -> WErr
+                        end
+                    after
+                        file:close(Fd)
+                    end,
+                    case W of
+                        ok ->
+                            case file:change_mode(Tmp, 8#700) of
+                                ok -> file:rename(Tmp, Target);
+                                CErr -> CErr
+                            end;
+                        _ -> W
+                    end;
+                {error, OWhy} -> {open_error, OWhy}
+            end,
+            case Result of
+                ok ->
+                    io:format(standard_error, "Saved: ~ts~n", [Target]),
+                    0;
+                {open_error, Why} ->
+                    io:format(standard_error, "Error: could not write artifact ~ts: ~p~n", [Target, Why]),
+                    1;
+                {error, Why} ->
+                    _ = file:delete(Tmp),
+                    io:format(standard_error, "Error: could not write artifact ~ts: ~p~n", [Target, Why]),
+                    1
+            end
+    end.
+
+%% Strict basename for a server-supplied artifact filename: non-empty, at
+%% most 255 UTF-8 bytes, not "." or "..", no leading "-", no "/" or "\",
+%% and no control characters (< 0x20) or DEL.
+safe_artifact_name(Name) when is_list(Name), Name =/= [], Name =/= ".", Name =/= ".." ->
+    hd(Name) =/= $-
+        andalso lists:all(fun(C) ->
+                              is_integer(C) andalso C >= 16#20 andalso C =/= 16#7F
+                                  andalso C =/= $/ andalso C =/= $\\
+                          end, Name)
+        andalso case unicode:characters_to_binary(Name) of
+                    B when is_binary(B) -> byte_size(B) =< 255;
+                    _ -> false
+                end;
+safe_artifact_name(_Name) ->
+    false.
 
 %% Session command
 session_command(["--list" | _]) ->
@@ -2564,7 +2758,9 @@ auth_lines(PublicKey, SecretKey, Method, Path, Body) ->
 %% Every authenticated request goes through here. Headers and body travel in
 %% 0600 files, never argv (where `ps` shows them); --data-binary sends the body
 %% byte-for-byte as signed (-d @file strips newlines); every shell word is quoted.
-%% Opts: content_type, headers (extra lines), curl_args (extra curl flags).
+%% Opts: content_type, headers (extra lines), curl_args (extra curl flags),
+%% check_status (default true: any non-2xx, or no HTTP response at all, raises
+%% {unsandbox_api_error, ...}; false for callers that read the status themselves).
 signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body0, Opts) ->
     %% One UTF-8 encoding of our body: these exact bytes are signed and sent.
     Body = case Body0 of undefined -> undefined; _ -> utf8_bytes(Body0) end,
@@ -2584,16 +2780,31 @@ signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body0, Opts) ->
     DumpFile = private_temp_file("resp", ""),
     Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X " ++ Method ++ " -D " ++ sh_quote(DumpFile) ++ maps:get(curl_args, Opts, "") ++
           " -H @" ++ sh_quote(HdrFile) ++ BodyArgs ++ " " ++ sh_quote(?API_BASE ++ Endpoint),
-    try
-        Output = os:cmd(Cmd),
-        {Status, RespHeaders} = last_response_head(file:read_file(DumpFile)),
-        raise_if_limited(Status, Output, RespHeaders),
-        Output
-    after
-        file:delete(HdrFile),
-        file:delete(DumpFile),
-        BodyFile =/= undefined andalso file:delete(BodyFile)
-    end.
+    %% Temp files are gone before any check below can raise or halt.
+    {Output, Status, RespHeaders} =
+        try
+            Out = os:cmd(Cmd),
+            {St, Hdrs} = last_response_head(file:read_file(DumpFile)),
+            {Out, St, Hdrs}
+        after
+            file:delete(HdrFile),
+            file:delete(DumpFile),
+            BodyFile =/= undefined andalso file:delete(BodyFile)
+        end,
+    raise_if_limited(Status, Output, RespHeaders),
+    case maps:get(check_status, Opts, true) of
+        true -> raise_if_not_2xx(Status, Output, RespHeaders);
+        false -> ok
+    end,
+    Output.
+
+%% Any non-2xx (or status 0: curl failed, no response) is an error, never a
+%% silent success. An expired-timestamp 401 still gets our clock-drift hint.
+raise_if_not_2xx(Status, _Body, _Headers) when Status >= 200, Status < 300 ->
+    ok;
+raise_if_not_2xx(Status, Body, Headers) ->
+    check_clock_drift_error(Body),
+    raise_limited(Status, Body, Headers).
 
 %% Status and headers (lowercased names) of our final response in a curl -D
 %% dump; earlier blocks (100 Continue) are discarded.
@@ -2965,7 +3176,12 @@ escape_json([C | Rest], Acc) ->
     escape_json(Rest, [C | Acc]).
 
 build_json(Language, Code) ->
-    "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\"" ++ cli_os_json() ++ "}".
+    build_json(Language, Code, false).
+
+build_json(Language, Code, WantArtifacts) ->
+    Artifact = case WantArtifacts of true -> ",\"return_artifact\":true"; false -> "" end,
+    "{\"language\":\"" ++ escape_json(Language) ++ "\",\"code\":\"" ++ escape_json(Code) ++ "\""
+        ++ Artifact ++ cli_os_json() ++ "}".
 
 read_and_base64(Filepath) ->
     case file:read_file(Filepath) of
@@ -3040,7 +3256,8 @@ handle_sudo_challenge(Response, Method, Endpoint, Body, Keys) ->
                     RetryBody = case Body of "" -> undefined; _ -> Body end,
                     RetryResult = signed_curl(Keys, Method, Endpoint, RetryBody,
                                               #{headers => ["X-Sudo-OTP: " ++ Otp] ++ ChallengeLines,
-                                                curl_args => " -w '\\n%{http_code}'"}),
+                                                curl_args => " -w '\\n%{http_code}'",
+                                                check_status => false}),
                     case split_status(RetryResult) of
                         {RetryBodyOut, RetryStatus} when RetryStatus >= 200, RetryStatus < 300 ->
                             {ok, RetryBodyOut};
@@ -3054,13 +3271,13 @@ handle_sudo_challenge(Response, Method, Endpoint, Body, Keys) ->
 curl_delete_with_sudo(ApiKey, Endpoint) ->
     {_, SecretKey} = get_api_keys(),
     Result = signed_curl({ApiKey, SecretKey}, "DELETE", Endpoint, undefined,
-                         #{curl_args => " -w '\\n%{http_code}'"}),
+                         #{curl_args => " -w '\\n%{http_code}'", check_status => false}),
     sudo_response(Result, "DELETE", Endpoint, "").
 
 curl_post_with_sudo(ApiKey, Endpoint, Json) ->
     {_, SecretKey} = get_api_keys(),
     Result = signed_curl({ApiKey, SecretKey}, "POST", Endpoint, Json,
-                         #{curl_args => " -w '\\n%{http_code}'"}),
+                         #{curl_args => " -w '\\n%{http_code}'", check_status => false}),
     sudo_response(Result, "POST", Endpoint, Json).
 
 %% Library destructive calls: a 428 asks for the emailed OTP and retries
@@ -3068,13 +3285,13 @@ curl_post_with_sudo(ApiKey, Endpoint, Json) ->
 api_delete_with_sudo(Endpoint, Opts) ->
     Keys = get_api_keys_from_opts(Opts),
     Result = signed_curl(Keys, "DELETE", Endpoint, undefined,
-                         #{curl_args => " -w '\\n%{http_code}'"}),
+                         #{curl_args => " -w '\\n%{http_code}'", check_status => false}),
     sudo_response(Result, "DELETE", Endpoint, "", Keys).
 
 api_post_with_sudo(Endpoint, Json, Opts) ->
     Keys = get_api_keys_from_opts(Opts),
     Result = signed_curl(Keys, "POST", Endpoint, Json,
-                         #{curl_args => " -w '\\n%{http_code}'"}),
+                         #{curl_args => " -w '\\n%{http_code}'", check_status => false}),
     sudo_response(Result, "POST", Endpoint, Json, Keys).
 
 sudo_ok({ok, _Body, StatusCode}) when StatusCode >= 200, StatusCode < 300 -> true;
@@ -3115,9 +3332,15 @@ curl_patch(ApiKey, Endpoint, TmpFile) ->
     Result.
 
 curl_put_text(Endpoint, Content) ->
-    Result = signed_curl(get_api_keys(), "PUT", Endpoint, Content, #{content_type => "text/plain"}),
-    check_clock_drift_error(Result),
-    Result.
+    Result = signed_curl(get_api_keys(), "PUT", Endpoint, Content,
+                         #{content_type => "text/plain", curl_args => " -w '\\n%{http_code}'",
+                           check_status => false}),
+    {Body, StatusCode} = split_status(Result),
+    check_clock_drift_error(Body),
+    case StatusCode >= 200 andalso StatusCode < 300 of
+        true -> Body;
+        false -> raise_limited(StatusCode, Body, [])
+    end.
 
 build_env_content(EnvVars, EnvFile) ->
     % Build env content from list of env vars and env file
@@ -3202,10 +3425,25 @@ cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr) ->
 %% Argument parsing
 parse_exec_args([], Opts) ->
     {maps:get(file, Opts), Opts};
+parse_exec_args(["-s", Language, Code | Rest], Opts) ->
+    parse_exec_args(Rest, Opts#{inline => {Language, Code}});
+parse_exec_args([Flag | Rest], Opts) when Flag == "-a"; Flag == "--artifacts" ->
+    parse_exec_args(Rest, Opts#{artifacts => true});
+parse_exec_args([Flag, Dir | Rest], Opts) when (Flag == "-o" orelse Flag == "--output"), Dir =/= "" ->
+    parse_exec_args(Rest, Opts#{artifacts => true, out_dir => Dir});
+parse_exec_args(["--output=" ++ Dir | Rest], Opts) when Dir =/= "" ->
+    parse_exec_args(Rest, Opts#{artifacts => true, out_dir => Dir});
+parse_exec_args([Flag | _], _Opts) when Flag == "-o"; Flag == "--output"; Flag == "--output=" ->
+    io:format(standard_error, "Error: ~s requires a directory~n", [Flag]),
+    halt(2);
 parse_exec_args([Arg | Rest], Opts) ->
     case Arg of
         "-" ++ _ -> parse_exec_args(Rest, Opts);
-        _ -> {Arg, Opts}
+        _ ->
+            case maps:get(file, Opts) of
+                undefined -> parse_exec_args(Rest, Opts#{file => Arg});
+                _ -> parse_exec_args(Rest, Opts)
+            end
     end.
 
 get_shell_opt([], Default) -> Default;

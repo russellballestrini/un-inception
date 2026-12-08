@@ -48,6 +48,7 @@
              (ice-9 rdelim)
              (ice-9 regex)
              (ice-9 format)
+             (ice-9 binary-ports)
              (rnrs bytevectors))
 
 (define blue "\x1b[34m")
@@ -1051,22 +1052,253 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
             (format #t "Reason: ~a\n" reason)
             (exit 3)))))))
 
-(define (execute-cmd file)
+(define (execute-cmd file . rest)
   (let* ((api-key (get-api-key))
          (ext (get-extension file))
          (language (detect-language file)))
     (when (not language)
       (format (current-error-port) "Error: Unknown extension: ~a\n" ext)
       (exit 1))
-    (execute-code api-key language (read-file file))))
+    (apply execute-code api-key language (read-file file) rest)))
 
-;; Shared by file and inline (un.scm -s LANG 'CODE', CLI_SPEC.md -s/--shell)
-(define (execute-code api-key language code)
-  (let* ((json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a}"
-                       (escape-json language) (escape-json code) (os-json)))
-         (response (curl-post api-key "/execute" json)))
-    (display response)
-    (newline)))
+;; ---------------------------------------------------------------------------
+;; Execute artifacts (-a/--artifacts, -o/--output DIR; -o implies -a)
+;; ---------------------------------------------------------------------------
+
+(define (base64-decode-string s)
+  "Decode standard or URL-safe base64 S (whitespace ignored, up to two trailing
+   '=' pads) into a bytevector, or #f when S is not valid base64."
+  (define (b64-val c)
+    (cond ((char<=? #\A c #\Z) (- (char->integer c) 65))
+          ((char<=? #\a c #\z) (+ 26 (- (char->integer c) 97)))
+          ((char<=? #\0 c #\9) (+ 52 (- (char->integer c) 48)))
+          ((memv c '(#\+ #\-)) 62)
+          ((memv c '(#\/ #\_)) 63)
+          (else #f)))
+  (let* ((chars (filter (lambda (c) (not (char-whitespace? c))) (string->list s)))
+         (rev (reverse chars))
+         (rev (if (and (pair? rev) (char=? (car rev) #\=)) (cdr rev) rev))
+         (rev (if (and (pair? rev) (char=? (car rev) #\=)) (cdr rev) rev))
+         (body (reverse rev)))
+    (if (= (modulo (length body) 4) 1)
+        #f
+        (let loop ((cs body) (acc 0) (nbits 0) (out '()))
+          (if (null? cs)
+              (u8-list->bytevector (reverse out))
+              (let ((v (b64-val (car cs))))
+                (if (not v)
+                    #f
+                    (let ((acc (logior (ash acc 6) v))
+                          (nbits (+ nbits 6)))
+                      (if (>= nbits 8)
+                          (loop (cdr cs)
+                                (logand acc (- (ash 1 (- nbits 8)) 1))
+                                (- nbits 8)
+                                (cons (ash acc (- 8 nbits)) out))
+                          (loop (cdr cs) acc nbits out))))))))))
+
+(define (safe-artifact-filename? name)
+  "Strict basename check for a server-supplied artifact filename: non-empty,
+   at most 255 UTF-8 bytes, not . or .., no leading -, no / or \\, and no
+   control bytes (< 0x20) or DEL."
+  (and (string? name)
+       (> (string-length name) 0)
+       (not (member name '("." "..")))
+       (not (char=? (string-ref name 0) #\-))
+       (let ((raw (bytevector->u8-list (string->utf8 name))))
+         (and (<= (length raw) 255)
+              (let check ((bs raw))
+                (or (null? bs)
+                    (and (>= (car bs) #x20)
+                         (not (memv (car bs) '(#x2F #x5C #x7F)))
+                         (check (cdr bs)))))))))
+
+(define (exn-message key args)
+  "Readable text for a caught Guile exception KEY / ARGS (system-error, error, ...)."
+  (catch #t
+    (lambda ()
+      (if (and (pair? args) (pair? (cdr args)) (string? (cadr args)))
+          (apply format #f (cadr args)
+                 (if (and (pair? (cddr args)) (list? (caddr args))) (caddr args) '()))
+          (format #f "~a" key)))
+    (lambda ignored (format #f "~a" key))))
+
+(define (ensure-artifact-dir dir)
+  "Create DIR (and parents) 0700 when missing. Returns #t when DIR is a
+   directory afterwards, else prints an error and returns #f."
+  (catch #t
+    (lambda ()
+      (let mk ((d dir))
+        (unless (or (string=? d "") (file-exists? d))
+          (let ((parent (dirname d)))
+            (unless (string=? parent d) (mk parent)))
+          (mkdir d #o700)))
+      (if (eq? (stat:type (stat dir)) 'directory)
+          #t
+          (begin
+            (format (current-error-port) "~aError: artifact output path is not a directory: ~a~a\n" red dir reset)
+            #f)))
+    (lambda (key . args)
+      (format (current-error-port) "~aError: cannot create artifact directory ~a: ~a~a\n" red dir
+              (exn-message key args)
+              reset)
+      #f)))
+
+(define (write-artifact-file dir filename data)
+  "Atomically write bytevector DATA to DIR/FILENAME: refuse a symlink at our
+   target (lstat), write a mkstemp! temp file in DIR, fsync, chmod 0700, then
+   rename-file into place. Returns #t on success, #f (after an error) on failure."
+  (let ((target (string-append dir "/" filename))
+        (tmp #f))
+    (catch #t
+      (lambda ()
+        (when (false-if-exception (eq? (stat:type (lstat target)) 'symlink))
+          (error "refusing to write through symlink"))
+        (let* ((port (mkstemp! (string-copy (string-append dir "/.un-artifact.XXXXXX")))))
+          (set! tmp (port-filename port))
+          (put-bytevector port data)
+          (force-output port)
+          (fsync port)
+          (close-port port))
+        (chmod tmp #o700)
+        (rename-file tmp target)
+        (set! tmp #f)
+        (format (current-error-port) "Saved: ~a\n" target)
+        #t)
+      (lambda (key . args)
+        (when tmp
+          (catch #t (lambda () (delete-file tmp)) (lambda ignored #f)))
+        (format (current-error-port) "~aError: could not write artifact ~a: ~a~a\n" red target
+                (exn-message key args)
+                reset)
+        #f))))
+
+(define (save-artifacts artifacts out-dir)
+  "Write execute-response ARTIFACTS into OUT-DIR (or \".\"). Unsafe names,
+   missing or invalid content, and write errors are reported loudly; returns
+   our count of artifacts not saved."
+  (let ((items (cond ((vector? artifacts) (vector->list artifacts))
+                     ((list? artifacts) artifacts)
+                     (else '())))
+        (dir (if (and (string? out-dir) (> (string-length out-dir) 0))
+                 (if (and (> (string-length out-dir) 1) (string-suffix? "/" out-dir))
+                     (string-trim-right out-dir #\/)
+                     out-dir)
+                 ".")))
+    (cond
+      ((null? items) 0)
+      ((not (ensure-artifact-dir dir)) (length items))
+      (else
+       (let loop ((items items) (failures 0))
+         (if (null? items)
+             failures
+             (let* ((artifact (car items))
+                    (filename (json-get artifact "filename"))
+                    (encoded (let ((b (json-get artifact "content_base64")))
+                               (if (string? b) b (json-get artifact "content")))))
+               (cond
+                 ((not (safe-artifact-filename? filename))
+                  (format (current-error-port) "~aWarning: skipping artifact with unsafe filename ~s~a\n"
+                          yellow filename reset)
+                  (loop (cdr items) (+ failures 1)))
+                 ((not (string? encoded))
+                  (format (current-error-port) "~aWarning: skipping artifact ~s with no content~a\n"
+                          yellow filename reset)
+                  (loop (cdr items) (+ failures 1)))
+                 (else
+                  (let ((data (base64-decode-string encoded)))
+                    (cond
+                      ((not data)
+                       (format (current-error-port) "~aWarning: skipping artifact ~s: invalid base64~a\n"
+                               yellow filename reset)
+                       (loop (cdr items) (+ failures 1)))
+                      ((write-artifact-file dir filename data)
+                       (loop (cdr items) failures))
+                      (else
+                       (loop (cdr items) (+ failures 1))))))))))))))
+
+;; Shared by file and inline (un.scm -s LANG 'CODE', CLI_SPEC.md -s/--shell).
+;; WANT-ARTIFACTS sends "return_artifact":true; OUT-DIR is where artifacts land.
+;; HTTP 202 with a job_id is polled via GET /jobs/:id until terminal.
+(define* (execute-code api-key language code #:optional want-artifacts out-dir)
+  (let* ((want (or want-artifacts (and out-dir #t)))
+         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a}"
+                       (escape-json language) (escape-json code)
+                       (if want ",\"return_artifact\":true" "")
+                       (os-json)))
+         (response (curl-post api-key "/execute" json))
+         (parsed (json-parse response))
+         (job-id (json-get parsed "job_id"))
+         (status (json-get parsed "status"))
+         (result (if (and (string? job-id)
+                          (not (and (string? status) (member status job-terminal-statuses))))
+                     (wait-for-job api-key job-id)
+                     parsed)))
+    (unless (and (pair? result) (eq? (car result) 'obj))
+      (format (current-error-port) "~aError: unexpected execute response: ~a~a\n" red response reset)
+      (exit 1))
+    (let* ((stdout (job-result-field result "stdout"))
+           (stderr (job-result-field result "stderr"))
+           (raw-code (job-result-field result "exit_code"))
+           (code (cond ((integer? raw-code) (inexact->exact raw-code))
+                       ((string? raw-code) (string->number raw-code))
+                       (else #f)))
+           (final-status (json-get result "status")))
+      (when (and (string? stdout) (> (string-length stdout) 0))
+        (display stdout)
+        (unless (string-suffix? "\n" stdout) (newline)))
+      (when (and (string? stderr) (> (string-length stderr) 0))
+        (display stderr (current-error-port))
+        (unless (string-suffix? "\n" stderr) (newline (current-error-port))))
+      (force-output (current-output-port))
+      (force-output (current-error-port))
+      (let ((failures (if want (save-artifacts (job-result-field result "artifacts") out-dir) 0)))
+        (force-output (current-error-port))
+        (cond
+          ((and (integer? code) (not (= code 0)))
+           (exit code))
+          ((and (string? final-status) (member final-status '("failed" "timeout" "cancelled")))
+           (let ((err (json-get result "error")))
+             (if (string? err)
+                 (format (current-error-port) "~aError: job ~a: ~a~a\n" red final-status err reset)
+                 (format (current-error-port) "~aError: job ~a~a\n" red final-status reset)))
+           (exit 1))
+          ((> failures 0)
+           (format (current-error-port) "~aError: ~a artifact(s) not saved~a\n" red failures reset)
+           (exit 1)))))))
+
+(define (execute-main args)
+  "Execute entry: strip -a/--artifacts and -o/--output DIR (-o implies -a),
+   then run -s LANG 'CODE' inline or a source file."
+  (let loop ((in args) (out '()) (want #f) (out-dir #f))
+    (cond
+      ((null? in)
+       (let ((rest (reverse out)))
+         (cond
+           ((and (pair? rest) (member (car rest) '("-s" "--shell")) (> (length rest) 2))
+            (execute-code (get-api-key) (cadr rest) (caddr rest) want out-dir))
+           ((pair? rest)
+            (execute-cmd (car rest) want out-dir))
+           (else
+            (display "Error: Source file required\n" (current-error-port))
+            (exit 2)))))
+      ;; -s LANG CODE: take both values verbatim so CODE is never parsed as a flag
+      ((and (member (car in) '("-s" "--shell")) (pair? (cdr in)) (pair? (cddr in)))
+       (loop (cdddr in) (cons (caddr in) (cons (cadr in) (cons (car in) out))) want out-dir))
+      ((member (car in) '("-a" "--artifacts"))
+       (loop (cdr in) out #t out-dir))
+      ((member (car in) '("-o" "--output"))
+       (when (or (null? (cdr in)) (= (string-length (cadr in)) 0))
+         (format (current-error-port) "Error: ~a requires a directory\n" (car in))
+         (exit 2))
+       (loop (cddr in) out #t (cadr in)))
+      ((string-prefix? "--output=" (car in))
+       (let ((d (substring (car in) 9)))
+         (when (= (string-length d) 0)
+           (display "Error: --output requires a directory\n" (current-error-port))
+           (exit 2))
+         (loop (cdr in) out #t d)))
+      (else (loop (cdr in) (cons (car in) out) want out-dir)))))
 
 (define (session-cmd action id shell input-files)
   (let ((api-key (get-api-key)))
@@ -2141,6 +2373,9 @@ Any other filter is rejected with an error."
         (display "       un.scm languages [--json]\n")
         (display "       un.scm paas logs [options]\n")
         (display "       un.scm [options] -s LANG 'CODE'\n")
+        (display "\nExecute options:\n")
+        (display "  -a, --artifacts     Return compiled artifacts\n")
+        (display "  -o, --output DIR    Output directory for artifacts (implies -a)\n")
         (display "\nGlobal options:\n")
         (display "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)\n")
         (display "\nLanguages options:\n")
@@ -2427,10 +2662,8 @@ Any other filter is rejected with an error."
            (else
              (display "Error: Invalid service command\n" (current-error-port))
              (exit 1))))
-        ((and (or (equal? (car args) "-s") (equal? (car args) "--shell")) (> (length args) 2))
-         (execute-code (get-api-key) (cadr args) (caddr args)))
         (else
-          (execute-cmd (car args))))))
+          (execute-main args)))))
 
 (define (strip-account-flag args)
   "Remove --account N from args list, setting *account-index* as side-effect."

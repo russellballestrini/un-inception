@@ -792,18 +792,39 @@
   (list (secret-header (format nil "X-Sudo-OTP: ~a" (strip-header-ctl otp)))
         (secret-header (format nil "X-Sudo-Challenge: ~a" (strip-header-ctl challenge-id)))))
 
-(defun execute-cmd (file)
+(defun execute-cmd (file &key artifacts output-dir)
+  "Execute FILE via POST /execute. ARTIFACTS (-a) sends return_artifact:true;
+   OUTPUT-DIR (-o DIR) implies -a. An HTTP 202 job_id is polled to completion.
+   Prints stdout/stderr, saves artifacts, and exits with our remote exit_code
+   (or 1 when any artifact could not be saved)."
   (let* ((api-key (get-api-key))
          (ext (get-extension file))
-         (language (detect-language file)))
+         (language (detect-language file))
+         (want-artifacts (or artifacts output-dir)))
     (unless language
-      (format t "Error: Unknown extension: ~a~%" ext)
+      (format *error-output* "Error: Unknown extension: ~a~%" ext)
       (uiop:quit 1))
     (let* ((code (read-file file))
-           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a}"
-                         language (escape-json code) (os-json)))
-           (response (curl-post api-key "/execute" json)))
-      (format t "~a~%" response))))
+           (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a}"
+                         language (escape-json code) (os-json)
+                         (if want-artifacts ",\"return_artifact\":true" "")))
+           (response (curl-post api-key "/execute" json))
+           (parsed (json-parse response))
+           (job-id (json-get parsed "job_id"))
+           (status (json-get parsed "status")))
+      (unless (and (consp parsed) (eq (car parsed) :obj))
+        (format *error-output* "~aError: unexpected execute response: ~a~a~%" *red* response *reset*)
+        (uiop:quit 1))
+      ;; HTTP 202: our API queued our job and returned only a job_id -- poll it
+      (when (and (stringp job-id)
+                 (or (member status '("pending" "running" "queued") :test #'equal)
+                     (and (null (json-get parsed "stdout"))
+                          (null (json-get parsed "exit_code")))))
+        (setf parsed (wait-for-job api-key job-id)))
+      (print-exec-result parsed
+                         (and want-artifacts
+                              (lambda ()
+                                (save-artifacts (job-result-field parsed "artifacts") output-dir)))))))
 
 (defun session-cmd (action id shell input-files)
   (let ((api-key (get-api-key)))
@@ -1620,10 +1641,12 @@
         (incf waited pause)
         (setf delay (min 5 (1+ delay)))))))
 
-(defun print-exec-result (obj)
+(defun print-exec-result (obj &optional after-print)
   "Print stdout (blue) and stderr from an execute or job result, then exit
    non-zero when our command failed: its exit_code if non-zero, else 1 for a
-   failed/timeout/cancelled job status."
+   failed/timeout/cancelled job status. AFTER-PRINT, when given, runs after
+   printing (e.g. saving artifacts) and returns a failure count; a positive
+   count exits 1 when our remote command itself succeeded."
   (let* ((stdout (job-result-field obj "stdout"))
          (stderr (job-result-field obj "stderr"))
          (raw-code (job-result-field obj "exit_code"))
@@ -1637,13 +1660,151 @@
       (format *error-output* "~a~a~a" *red* stderr *reset*))
     (finish-output)
     (finish-output *error-output*)
-    (cond
-      ((and code (/= code 0))
-       (uiop:quit code))
-      ((and (stringp status) (member status '("failed" "timeout" "cancelled") :test #'string=))
-       (let ((err (json-get obj "error")))
-         (format *error-output* "~aError: job ~a~@[: ~a~]~a~%" *red* status (and (stringp err) err) *reset*))
-       (uiop:quit 1)))))
+    (let ((failures (if after-print (funcall after-print) 0)))
+      (finish-output)
+      (finish-output *error-output*)
+      (cond
+        ((and code (/= code 0))
+         (uiop:quit (if (<= 1 code 255) code 1)))
+        ((and (stringp status) (member status '("failed" "timeout" "cancelled") :test #'string=))
+         (let ((err (json-get obj "error")))
+           (format *error-output* "~aError: job ~a~@[: ~a~]~a~%" *red* status (and (stringp err) err) *reset*))
+         (uiop:quit 1))
+        ((and (integerp failures) (plusp failures))
+         (format *error-output* "~aError: ~a artifact(s) could not be saved~a~%" *red* failures *reset*)
+         (uiop:quit 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Artifacts (-a / -o DIR): base64-decoded, strict-basename, symlink-refusing,
+;; atomically written (O_CREAT|O_EXCL temp + rename) with mode 0700.
+;; ---------------------------------------------------------------------------
+
+(defun base64-decode-octets (text)
+  "Decode standard (and URL-safe) base64 TEXT into an octet vector. Whitespace
+   is ignored; decoding stops at '='. Signals an error on any other character."
+  (let ((out (make-array (floor (* 3 (length text)) 4)
+                         :element-type '(unsigned-byte 8) :fill-pointer 0))
+        (acc 0) (bits 0))
+    (loop for c across text
+          do (let ((v (cond ((char<= #\A c #\Z) (- (char-code c) 65))
+                            ((char<= #\a c #\z) (+ 26 (- (char-code c) 97)))
+                            ((char<= #\0 c #\9) (+ 52 (- (char-code c) 48)))
+                            ((or (char= c #\+) (char= c #\-)) 62)
+                            ((or (char= c #\/) (char= c #\_)) 63)
+                            ((member c '(#\Space #\Tab #\Newline #\Return)) nil)
+                            ((char= c #\=) :pad)
+                            (t (error "invalid base64 character ~s" c)))))
+               (cond ((eq v :pad) (loop-finish))
+                     (v (setf acc (logior (ash (logand acc #xffff) 6) v))
+                        (incf bits 6)
+                        (when (>= bits 8)
+                          (decf bits 8)
+                          (vector-push-extend (ldb (byte 8 bits) acc) out))))))
+    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+
+(defun safe-artifact-filename-p (name)
+  "Strict basename check for a server-supplied artifact filename: non-empty,
+   at most 255 UTF-8 bytes, not . or .., no leading -, no / or \\, and no
+   control characters or DEL."
+  (and (stringp name)
+       (plusp (length name))
+       (not (member name '("." "..") :test #'string=))
+       (char/= (char name 0) #\-)
+       (let ((octets (ignore-errors (sb-ext:string-to-octets name :external-format :utf-8))))
+         (and octets
+              (<= (length octets) 255)
+              (every (lambda (b) (and (>= b #x20) (/= b #x7f) (/= b #x2f) (/= b #x5c)))
+                     octets)))))
+
+(defun write-artifact-file (dir name octets)
+  "Write OCTETS to DIR/NAME with mode 0700: refuse a symlink at our target,
+   write a random O_CREAT|O_EXCL temp in DIR, then rename(2) it into place."
+  (let ((target (format nil "~a/~a" dir name))
+        (fd nil) (tmp nil) (done nil))
+    (when (symlink-path-p target)
+      (error "refusing to write through symlink ~a" target))
+    (loop for attempt from 1 to 8 do
+      (setf tmp (format nil "~a/.un-artifact.~a.~36r.tmp" dir (sb-posix:getpid)
+                        (random (expt 2 62) *private-file-random-state*)))
+      (handler-case
+          (progn
+            (setf fd (sb-posix:open tmp (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o700))
+            (return))
+        (sb-posix:syscall-error (c)
+          (unless (and (eql (sb-posix:syscall-errno c) sb-posix:eexist) (< attempt 8))
+            (error c)))))
+    (unwind-protect
+         (let ((stream (sb-sys:make-fd-stream fd :output t :element-type '(unsigned-byte 8)
+                                                 :buffering :full)))
+           (setf fd nil) ; closing the stream closes the fd
+           (unwind-protect
+                (progn
+                  (write-sequence octets stream)
+                  (finish-output stream))
+             (close stream))
+           (sb-posix:chmod tmp #o700)
+           (sb-posix:rename tmp target)
+           (setf done t))
+      (when fd (ignore-errors (sb-posix:close fd)))
+      (unless done (ignore-errors (sb-posix:unlink tmp))))
+    target))
+
+(defun ensure-artifact-dir (out-dir)
+  "Return our artifact directory path (OUT-DIR or \".\"), creating it 0700 when
+   missing. Returns nil (after printing an error) if it is not a directory."
+  (let ((dir (string-right-trim "/" (if (and (stringp out-dir) (plusp (length out-dir))) out-dir "."))))
+    (when (zerop (length dir)) (setf dir "/"))
+    (handler-case
+        (let ((st (handler-case (sb-posix:stat dir)
+                    (sb-posix:syscall-error (c)
+                      (unless (eql (sb-posix:syscall-errno c) sb-posix:enoent)
+                        (error c))
+                      nil))))
+          (cond
+            ((null st)
+             (ensure-directories-exist (format nil "~a/" dir))
+             (sb-posix:chmod dir #o700)
+             dir)
+            ((sb-posix:s-isdir (sb-posix:stat-mode st)) dir)
+            (t
+             (format *error-output* "~aError: artifact output path is not a directory: ~a~a~%" *red* dir *reset*)
+             nil)))
+      (error (e)
+        (format *error-output* "~aError: cannot create artifact directory ~a: ~a~a~%" *red* dir e *reset*)
+        nil))))
+
+(defun save-artifacts (artifacts out-dir)
+  "Write each artifact ({filename, content_base64|content}) into OUT-DIR.
+   Returns our count of artifacts that could not be saved."
+  (let ((items (if (vectorp artifacts) (coerce artifacts 'list) nil)))
+    (if (null items)
+        0
+        (let ((dir (ensure-artifact-dir out-dir))
+              (failures 0))
+          (if (null dir)
+              (length items)
+              (progn
+                (dolist (artifact items failures)
+                  (let* ((filename (json-get artifact "filename"))
+                         (b64 (json-get artifact "content_base64"))
+                         (encoded (if (stringp b64) b64 (json-get artifact "content"))))
+                    (cond
+                      ((not (safe-artifact-filename-p filename))
+                       (format *error-output* "~aWarning: skipping artifact with unsafe filename ~s~a~%"
+                               *yellow* filename *reset*)
+                       (incf failures))
+                      ((not (stringp encoded))
+                       (format *error-output* "~aWarning: skipping artifact ~s with no content~a~%"
+                               *yellow* filename *reset*)
+                       (incf failures))
+                      (t
+                       (handler-case
+                           (let ((path (write-artifact-file dir filename (base64-decode-octets encoded))))
+                             (format *error-output* "Saved: ~a~%" path))
+                         (error (e)
+                           (format *error-output* "~aError: could not write artifact ~a: ~a~a~%"
+                                   *red* filename e *reset*)
+                           (incf failures)))))))))))))
 
 (defun custom-cursor-file-p (cursor-file)
   (and (stringp cursor-file) (plusp (length cursor-file))))
@@ -2076,6 +2237,9 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
           (format t "       un.lisp languages [--json]~%")
           (format t "       un.lisp paas logs [options]~%")
           (format t "       un.lisp key [--buy-credit] (buy credit) | key --rotate [--otp CODE]~%")
+          (format t "~%Execute options:~%")
+          (format t "  -a, --artifacts     Return compiled artifacts (return_artifact)~%")
+          (format t "  -o, --output DIR    Save artifacts to DIR (created 0700; implies -a)~%")
           (format t "~%Global options:~%")
           (format t "  --os OS             Target OS: linux (default) or freebsd (execute, session, service)~%")
           (format t "~%Image options:~%")
@@ -2331,7 +2495,29 @@ Exits non-zero on a missing or invalid value, before any credential or HTTP use.
                (format t "~aError: Invalid image command~a~%" *red* *reset*)
                (uiop:quit 1))))
           (t
-            (execute-cmd (first args)))))))
+            ;; Execute: un.lisp [-a|--artifacts] [-o|--output DIR] <source_file>
+            ;; (-o DIR implies -a)
+            (let ((artifacts nil) (output-dir nil) (file nil))
+              (loop while args
+                    do (let ((opt (pop args)))
+                         (cond
+                           ((or (string= opt "-a") (string= opt "--artifacts"))
+                            (setf artifacts t))
+                           ((or (string= opt "-o") (string= opt "--output"))
+                            (unless (and args (plusp (length (first args))))
+                              (format *error-output* "Error: ~a requires DIR~%" opt)
+                              (uiop:quit 2))
+                            (setf output-dir (pop args) artifacts t))
+                           ((and (null file) (plusp (length opt)) (char/= (char opt 0) #\-))
+                            (setf file opt))
+                           (t
+                            (format *error-output* "Error: unexpected argument: ~a~%" opt)
+                            (format *error-output* "Usage: un.lisp [-a] [-o DIR] <source_file>~%")
+                            (uiop:quit 2)))))
+              (unless file
+                (format *error-output* "Error: source file required~%")
+                (uiop:quit 2))
+              (execute-cmd file :artifacts artifacts :output-dir output-dir)))))))
 
 (handler-case (main)
   (unsandbox-api-error (e)

@@ -408,6 +408,9 @@ let cli_account_index = ref (-1)
 (** Global target OS set by --os OS CLI flag; None means not set (API default linux) *)
 let cli_os : string option ref = ref None
 
+(** --domains a.com,b.com for `service` create -> "custom_domains":[...] *)
+let cli_service_domains : string option ref = ref None
+
 (** Validate a target OS: "linux" or "freebsd", case-insensitive.
     Returns the lowercase value, or Error with a message naming the value. *)
 let normalize_os value =
@@ -2262,6 +2265,8 @@ let execute_command file env_vars artifacts out_dir network vcpu =
     else ",\"env\":{" ^ (String.concat "," (List.map (fun (k, v) ->
       Printf.sprintf "\"%s\":\"%s\"" (escape_json k) (escape_json v)) env_vars)) ^ "}"
   in
+  (* -o DIR implies -a: an output directory only makes sense with artifacts *)
+  let artifacts = artifacts || out_dir <> None in
   let artifacts_json = if artifacts then ",\"return_artifact\":true" else "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
@@ -2270,8 +2275,37 @@ let execute_command file env_vars artifacts out_dir network vcpu =
 
   let (public_key, secret_key) = get_api_keys () in
   let auth_headers = build_auth_headers public_key secret_key "POST" "/execute" json in
-  let (_, response) = curl_request ~config:auth_headers ~data:json
+  let (status, response) = curl_request ~config:auth_headers ~data:json
     (Printf.sprintf " -X POST %s -H 'Content-Type: application/json'" (Filename.quote (api_base ^ "/execute"))) in
+  check_clock_drift response;
+  check_http_status status response;
+
+  (* POST /execute may answer 202 {"job_id", "status": "pending"}; poll
+     GET /jobs/:job_id until a terminal status before reading output. *)
+  let terminal_states = ["completed"; "failed"; "timeout"; "cancelled"] in
+  let response =
+    match (if status = 202 || extract_field "stdout" response = None
+           then extract_json_value response "job_id" else None) with
+    | None -> response
+    | Some job_id ->
+      let path = Printf.sprintf "/jobs/%s" (validate_resource_id job_id) in
+      let max_polls = 900 in
+      let rec poll i =
+        if i >= max_polls then begin
+          Printf.fprintf stderr "%sError: job %s did not finish after %d polls%s\n"
+            red job_id max_polls reset;
+          exit 1
+        end else begin
+          Unix.sleepf (float_of_int poll_delays.(min i (Array.length poll_delays - 1)) /. 1000.0);
+          let job = api_get path in
+          match extract_json_value job "status" with
+          | Some st when List.mem st terminal_states -> job
+          | _ -> poll (i + 1)
+        end
+      in
+      poll 0
+  in
+  let job_status = extract_json_value response "status" in
 
   (* Parse response *)
   (match extract_field "stdout" response with
@@ -2283,6 +2317,11 @@ let execute_command file env_vars artifacts out_dir network vcpu =
   let exit_code = match extract_field "exit_code" response with
     | Some s -> Option.value ~default:0 (int_of_string_opt (String.trim s))
     | None -> 0
+  in
+  (* failed / timeout / cancelled is never a success, whatever exit_code says *)
+  let exit_code = match job_status with
+    | Some st when exit_code = 0 && List.mem st ["failed"; "timeout"; "cancelled"] -> 1
+    | _ -> exit_code
   in
   let artifact_failures = if artifacts then save_artifacts response out_dir else 0 in
   flush stdout;
@@ -2794,7 +2833,15 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
        let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
        let unfreeze_on_demand_json = if unfreeze_on_demand then ",\"unfreeze_on_demand\":true" else "" in
        let input_files_json = build_input_files_json input_files in
-       let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s%s%s%s%s}" (escape_json n) ports_json bootstrap_json bootstrap_content_json service_type_json network_json vcpu_json unfreeze_on_demand_json input_files_json (os_json !cli_os) in
+       let domains_json = match !cli_service_domains with
+         | Some d ->
+           let ds = List.filter (fun x -> x <> "")
+               (List.map String.trim (String.split_on_char ',' d)) in
+           if ds = [] then ""
+           else Printf.sprintf ",\"custom_domains\":[%s]"
+               (String.concat "," (List.map (fun x -> Printf.sprintf "\"%s\"" (escape_json x)) ds))
+         | None -> "" in
+       let json = Printf.sprintf "{\"name\":\"%s\"%s%s%s%s%s%s%s%s%s%s}" (escape_json n) ports_json bootstrap_json bootstrap_content_json service_type_json network_json vcpu_json unfreeze_on_demand_json input_files_json domains_json (os_json !cli_os) in
        let response = curl_post api_key "/services" json in
        Printf.printf "%sService created%s\n" green reset;
        Printf.printf "%s\n" response;
@@ -3407,7 +3454,7 @@ let main () =
     Printf.printf "Global options:\n";
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
-    Printf.printf "Service options: --name, --ports, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
+    Printf.printf "Service options: --name, --ports, --domains, --bootstrap, --bootstrap-file, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
     Printf.printf "               --lock ID, --unlock ID, --publish ID --source-type TYPE,\n";
@@ -3484,6 +3531,7 @@ let main () =
       | "-n" :: net :: rest -> parse_service action name ports bootstrap bootstrap_file service_type (Some net) vcpu unfreeze_on_demand env_file rest
       | "-v" :: v :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network (Some (int_of_string v)) unfreeze_on_demand env_file rest
       | "--env-file" :: f :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand (Some f) rest
+      | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
       | "--set-unfreeze-on-demand" :: id :: enabled :: rest -> parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "-e" :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e, already parsed *)
@@ -3501,8 +3549,8 @@ let main () =
           let v = String.sub kv (eq_pos + 1) (String.length kv - eq_pos - 1) in
           parse_execute file ((k, v) :: env_vars) artifacts out_dir network vcpu rest
         with Not_found -> parse_execute file env_vars artifacts out_dir network vcpu rest)
-      | "-a" :: rest -> parse_execute file env_vars true out_dir network vcpu rest
-      | "-o" :: dir :: rest -> parse_execute file env_vars artifacts (Some dir) network vcpu rest
+      | ("-a" | "--artifacts") :: rest -> parse_execute file env_vars true out_dir network vcpu rest
+      | ("-o" | "--output") :: dir :: rest -> parse_execute file env_vars true (Some dir) network vcpu rest
       | "-n" :: net :: rest -> parse_execute file env_vars artifacts out_dir (Some net) vcpu rest
       | "-v" :: v :: rest -> parse_execute file env_vars artifacts out_dir network (Some (int_of_string v)) rest
       | arg :: rest ->
