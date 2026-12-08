@@ -887,7 +887,7 @@ function Un.execute(language, code, opts)
     }
     if opts.env then body.env = opts.env end
     if opts.input_files then body.input_files = opts.input_files end
-    if opts.return_artifacts then body.return_artifacts = true end
+    if opts.return_artifact or opts.return_artifacts then body.return_artifact = true end
     if not with_os(body, opts) then return nil end
     return Un.api_request("POST", "/execute", body, opts)
 end
@@ -1116,7 +1116,7 @@ function Un.service_create(opts)
     opts = opts or {}
     local body = { name = opts.name }
     if opts.ports then body.ports = opts.ports end
-    if opts.domains then body.domains = opts.domains end
+    if opts.custom_domains or opts.domains then body.custom_domains = opts.custom_domains or opts.domains end
     if opts.bootstrap then body.bootstrap = opts.bootstrap end
     if opts.bootstrap_content then body.bootstrap_content = opts.bootstrap_content end
     if opts.network then body.network_mode = opts.network end
@@ -1283,7 +1283,18 @@ end
 function Un.image_list(opts)
     opts = opts or {}
     local endpoint = "/images"
-    if opts.filter ~= nil and opts.filter ~= "" then endpoint = endpoint .. "/" .. pct_encode(opts.filter) end
+    local filter = opts.filter
+    if filter ~= nil and filter ~= "" then
+        if filter ~= "owned" and filter ~= "shared" and filter ~= "public" then
+            Un.set_error("invalid image filter '" .. tostring(filter) .. "' (expected owned, shared or public)")
+            if Un.CLI_MODE then
+                io.stderr:write(RED .. "Error: " .. Un.LAST_ERROR .. RESET .. "\n")
+                os.exit(1)
+            end
+            return nil
+        end
+        endpoint = endpoint .. "/" .. pct_encode(filter)
+    end
     return Un.api_request("GET", endpoint, nil, opts)
 end
 
@@ -2197,7 +2208,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                     print(string.format("%-20s %-15s %-10s %-15s %s", "ID", "Name", "Status", "Ports", "Domains"))
                     for _, s in ipairs(result.services) do
                         local ports = table.concat(s.ports or {}, ",")
-                        local domains = table.concat(s.domains or {}, ",")
+                        local domains = table.concat(s.custom_domains or s.domains or {}, ",")
                         print(string.format("%-20s %-15s %-10s %-15s %s",
                             s.id or "N/A", s.name or "N/A",
                             s.status or "N/A", ports, domains))
@@ -2282,10 +2293,28 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local ports = nil
         local source_type = nil
         local visibility_mode = nil
+        local description = nil
+        local filter = nil
+        local key_arg = nil
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
                 action = "list"
+            elseif args[i] == "--owned" or args[i] == "--shared" or args[i] == "--public" then
+                action = "list"
+                filter = args[i]:sub(3)
+            elseif args[i] == "--grant" or args[i] == "--revoke" or args[i] == "--transfer" then
+                action = args[i]:sub(3)
+                target = args[i + 1]
+                key_arg = args[i + 2]
+                i = i + 2
+            elseif args[i] == "--trusted" then
+                action = "trusted"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--description" then
+                i = i + 1
+                description = args[i]
             elseif args[i] == "--info" then
                 action = "info"
                 i = i + 1
@@ -2337,7 +2366,11 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         end
 
         if action == "list" then
-            local result = Un.image_list()
+            local result = Un.image_list({ filter = filter })
+            if not result then
+                io.stderr:write(RED .. "Error: " .. Un.last_error() .. RESET .. "\n")
+                os.exit(1)
+            end
             if result and result.images then
                 if #result.images == 0 then
                     print("No images")
@@ -2367,7 +2400,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 io.stderr:write(RED .. "Error: --source-type required" .. RESET .. "\n")
                 os.exit(1)
             end
-            local result = Un.image_publish({ source_type = source_type, source_id = target, name = name })
+            local result = Un.image_publish({ source_type = source_type, source_id = target, name = name, description = description })
             print(GREEN .. "Image published" .. RESET)
             print(json.encode(result))
         elseif action == "visibility" then
@@ -2381,8 +2414,58 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             local result = Un.image_clone(target, { name = name })
             print(GREEN .. "Image cloned" .. RESET)
             print(json.encode(result))
+        elseif action == "grant" or action == "revoke" or action == "transfer" then
+            if not key_arg or key_arg == "" then
+                io.stderr:write(RED .. "Error: --" .. action .. " requires ID KEY" .. RESET .. "\n")
+                os.exit(1)
+            end
+            local result
+            if action == "grant" then
+                result = Un.image_grant_access(target, key_arg)
+            elseif action == "revoke" then
+                result = Un.image_revoke_access(target, key_arg)
+            else
+                result = Un.image_transfer(target, key_arg)
+            end
+            if not result then
+                io.stderr:write(RED .. "Error: " .. Un.last_error() .. RESET .. "\n")
+                os.exit(1)
+            end
+            if action == "grant" then
+                print(GREEN .. "Image " .. target .. " access granted to " .. key_arg .. RESET)
+            elseif action == "revoke" then
+                print(GREEN .. "Image " .. target .. " access revoked from " .. key_arg .. RESET)
+            else
+                print(GREEN .. "Image " .. target .. " transferred to " .. key_arg .. RESET)
+            end
+        elseif action == "trusted" then
+            local result = Un.image_list_trusted(target)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. Un.last_error() .. RESET .. "\n")
+                os.exit(1)
+            end
+            local keys = result
+            if type(result) == "table" and (result.trusted_keys or result.trusted) then
+                keys = result.trusted_keys or result.trusted
+            elseif type(result) == "table" and #result == 0 then
+                keys = {}
+            end
+            if type(keys) ~= "table" or #keys == 0 then
+                print("No trusted API keys.")
+            else
+                for _, k in ipairs(keys) do
+                    if type(k) == "table" then
+                        print(k.api_key or k.trusted_api_key or json.encode(k))
+                    else
+                        print(tostring(k))
+                    end
+                end
+            end
         else
-            print("Usage: lua un.lua image --list|--info ID|--delete ID|--lock ID|--unlock ID|--publish ID|--visibility ID MODE|--spawn ID|--clone ID")
+            print("Usage: lua un.lua image --list|--owned|--shared|--public|--info ID|--delete ID|--lock ID|--unlock ID")
+            print("       lua un.lua image --publish ID --source-type TYPE [--name NAME] [--description TEXT]")
+            print("       lua un.lua image --visibility ID MODE|--spawn ID|--clone ID")
+            print("       lua un.lua image --grant ID KEY|--revoke ID KEY|--trusted ID|--transfer ID KEY")
         end
     elseif cmd == "-s" then
         -- Inline code execution
@@ -2415,6 +2498,28 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         print("Global options:")
         print("  --os OS       Target OS: linux (default) or freebsd (execute, session, service)")
         print("  --account N   Use account N from accounts.csv")
+        print("")
+        print("Image options:")
+        print("  --list               List all images")
+        print("  --owned              List images owned by this key")
+        print("  --shared             List images shared with this key")
+        print("  --public             List public images")
+        print("  --info ID            Get image details")
+        print("  --delete ID          Delete image")
+        print("  --lock ID            Lock image")
+        print("  --unlock ID          Unlock image")
+        print("  --publish ID         Publish from service/snapshot (needs --source-type)")
+        print("  --source-type TYPE   Source type (service or snapshot)")
+        print("  --description TEXT   Description for published image")
+        print("  --visibility ID MODE Set visibility (private|unlisted|public)")
+        print("  --spawn ID           Spawn service from image")
+        print("  --clone ID           Clone image")
+        print("  --name NAME          Name for spawned service or cloned image")
+        print("  --ports PORTS        Ports for spawned service")
+        print("  --grant ID KEY       Grant an API key access to an image")
+        print("  --revoke ID KEY      Revoke an API key's access to an image")
+        print("  --trusted ID         List API keys with access to an image")
+        print("  --transfer ID KEY    Transfer image ownership to another API key")
     else
         -- Assume it's a file to execute
         run_file(cmd, target_os)

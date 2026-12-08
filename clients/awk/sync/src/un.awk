@@ -1229,9 +1229,9 @@ function service_create(name, ports, domains, service_type, bootstrap, bootstrap
     if (domains != "") {
         # Split domains by comma and build array
         # Numeric order: for (i in arr) walks in hash order and could emit
-        # a leading comma (,"domains":[,"b","a"]).
+        # a leading comma (,"custom_domains":[,"b","a"]).
         n_dom = split(domains, domain_arr, ",")
-        json = json ",\"domains\":["
+        json = json ",\"custom_domains\":["
         for (i = 1; i <= n_dom; i++) {
             if (i > 1) json = json ","
             json = json "\"" escape_json(domain_arr[i]) "\""
@@ -1880,6 +1880,10 @@ function snapshot_clone(id, clone_type, name    , timestamp, signature, sig_inpu
 # Image functions
 # GET /images, or GET /images/{filter} when a filter is given.
 function image_list(filter    , timestamp, signature, sig_input, sig_cmd, endpoint) {
+    if (filter != "" && filter != "owned" && filter != "shared" && filter != "public") {
+        print RED "Error: image filter must be owned, shared or public: " filter RESET > "/dev/stderr"
+        exit 1
+    }
     get_api_keys()
     endpoint = (filter != "" ? "/images/" path_id(filter) : "/images")
     timestamp = systime()
@@ -2005,12 +2009,16 @@ function image_unlock(id    , endpoint, json, tmp, timestamp, signature, sig_inp
     print GREEN "Image unlocked: " id RESET
 }
 
-function image_publish(source_id, source_type, name    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
+function image_publish(source_id, source_type, name, description    , endpoint, json, tmp, timestamp, signature, sig_input, sig_cmd, line, response) {
+    path_id(source_id, "source ID")
     get_api_keys()
     endpoint = "/images"
     json = "{\"source_type\":\"" escape_json(source_type) "\",\"source_id\":\"" escape_json(source_id) "\""
     if (name != "") {
         json = json ",\"name\":\"" escape_json(name) "\""
+    }
+    if (description != "") {
+        json = json ",\"description\":\"" escape_json(description) "\""
     }
     json = json "}"
     tmp = body_file(json)
@@ -2169,6 +2177,53 @@ function image_list_trusted(image_id    , timestamp, signature, sig_input, sig_c
     cmd = CURL " -s " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
     while ((cmd | getline line) > 0) print line
     close(cmd); http_check()
+}
+
+# CLI --trusted: GET /images/{id}/trusted and print one API key per line,
+# reading "trusted_keys" with a "trusted" fallback (strings or
+# {"api_key": ...} objects).
+function image_print_trusted(image_id    , timestamp, signature, sig_input, endpoint, line, response, seg, rest, n) {
+    get_api_keys()
+    endpoint = "/images/" path_id(image_id) "/trusted"
+    timestamp = systime()
+    if (GLOBAL_SECRET_KEY != "") {
+        sig_input = timestamp ":GET:" endpoint ":"
+        signature = hmac_sign_stdin(GLOBAL_SECRET_KEY, sig_input)
+    }
+    cmd = CURL " -s " shq(API_BASE endpoint) " " auth_k(timestamp, signature)
+    response = ""
+    while ((cmd | getline line) > 0) response = response line
+    close(cmd); http_check()
+    seg = ""
+    if (match(response, /"trusted_keys"[ \t]*:[ \t]*\[[^\]]*\]/)) {
+        seg = substr(response, RSTART, RLENGTH)
+    } else if (match(response, /"trusted"[ \t]*:[ \t]*\[[^\]]*\]/)) {
+        seg = substr(response, RSTART, RLENGTH)
+    } else if (match(response, /^[ \t]*\[[^\]]*\]/)) {
+        seg = substr(response, RSTART, RLENGTH)
+    }
+    # Keep only the array body.
+    seg = substr(seg, index(seg, "[") + 1)
+    n = 0
+    if (index(seg, "\"api_key\"") > 0) {
+        rest = seg
+        while (match(rest, /"api_key"[ \t]*:[ \t]*"[^"]*"/)) {
+            line = substr(rest, RSTART, RLENGTH)
+            rest = substr(rest, RSTART + RLENGTH)
+            sub(/^"api_key"[ \t]*:[ \t]*"/, "", line)
+            sub(/"$/, "", line)
+            print line
+            n++
+        }
+    } else {
+        rest = seg
+        while (match(rest, /"[^"]*"/)) {
+            print substr(rest, RSTART + 1, RLENGTH - 2)
+            rest = substr(rest, RSTART + RLENGTH)
+            n++
+        }
+    }
+    if (n == 0) print "No trusted API keys."
 }
 
 function image_transfer(image_id, to_key    , timestamp, signature, sig_input, sig_cmd, endpoint, json, line, response) {
@@ -2975,10 +3030,13 @@ function show_help() {
     print "       awk -f un.awk image --delete ID"
     print "       awk -f un.awk image --lock ID"
     print "       awk -f un.awk image --unlock ID"
-    print "       awk -f un.awk image --publish ID --source-type TYPE [--name NAME]"
+    print "       awk -f un.awk image --owned|--shared|--public"
+    print "       awk -f un.awk image --publish ID --source-type TYPE [--name NAME] [--description TEXT]"
     print "       awk -f un.awk image --visibility ID MODE"
     print "       awk -f un.awk image --spawn ID [--name NAME] [--ports PORTS]"
     print "       awk -f un.awk image --clone ID [--name NAME]"
+    print "       awk -f un.awk image --grant ID KEY | --revoke ID KEY"
+    print "       awk -f un.awk image --trusted ID | --transfer ID KEY"
     print ""
     print "Global options:"
     print "  --os OS                Target OS: linux (default) or freebsd (execute, session, service)"
@@ -3025,17 +3083,25 @@ function show_help() {
     print ""
     print "Image options:"
     print "  -l, --list         List all images"
+    print "  --owned            List images owned by this key"
+    print "  --shared           List images shared with this key"
+    print "  --public           List public images"
     print "  --info ID          Get image details"
     print "  --delete ID        Delete an image"
     print "  --lock ID          Lock image to prevent deletion"
     print "  --unlock ID        Unlock image"
     print "  --publish ID       Publish image from service/snapshot (requires --source-type)"
     print "  --source-type TYPE Source type: service or snapshot"
+    print "  --description TEXT Description for published image"
     print "  --visibility ID MODE  Set visibility: private, unlisted, or public"
     print "  --spawn ID         Spawn new service from image"
     print "  --clone ID         Clone an image"
     print "  --name NAME        Name for spawned service or cloned image"
     print "  --ports PORTS      Ports for spawned service"
+    print "  --grant ID KEY     Grant an API key access to an image"
+    print "  --revoke ID KEY    Revoke an API key's access to an image"
+    print "  --trusted ID       List API keys with access to an image"
+    print "  --transfer ID KEY  Transfer image ownership to another API key"
     print ""
     print "Requires: UNSANDBOX_API_KEY environment variable"
 }
@@ -3203,6 +3269,16 @@ END {
     if (ARGV[1] == "image") {
         if (ARGC >= 3 && (ARGV[2] == "--list" || ARGV[2] == "-l")) {
             image_list((ARGC >= 4 && ARGV[3] !~ /^-/) ? ARGV[3] : "")
+        } else if (ARGC >= 3 && (ARGV[2] == "--owned" || ARGV[2] == "--shared" || ARGV[2] == "--public")) {
+            image_list(substr(ARGV[2], 3))
+        } else if (ARGC >= 5 && ARGV[2] == "--grant") {
+            image_grant_access(ARGV[3], ARGV[4])
+        } else if (ARGC >= 5 && ARGV[2] == "--revoke") {
+            image_revoke_access(ARGV[3], ARGV[4])
+        } else if (ARGC >= 4 && ARGV[2] == "--trusted") {
+            image_print_trusted(ARGV[3])
+        } else if (ARGC >= 5 && ARGV[2] == "--transfer") {
+            image_transfer(ARGV[3], ARGV[4])
         } else if (ARGC >= 4 && ARGV[2] == "--info") {
             image_info(ARGV[3])
         } else if (ARGC >= 4 && ARGV[2] == "--delete") {
@@ -3216,6 +3292,7 @@ END {
             img_source_id = ARGV[3]
             img_source_type = ""
             img_name = ""
+            img_desc = ""
             i = 4
             while (i < ARGC) {
                 if (ARGV[i] == "--source-type" && i + 1 < ARGC) {
@@ -3223,6 +3300,9 @@ END {
                     i += 2
                 } else if (ARGV[i] == "--name" && i + 1 < ARGC) {
                     img_name = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--description" && i + 1 < ARGC) {
+                    img_desc = ARGV[i + 1]
                     i += 2
                 } else {
                     i++
@@ -3232,7 +3312,7 @@ END {
                 print RED "Error: --publish requires --source-type (service or snapshot)" RESET > "/dev/stderr"
                 exit 1
             }
-            image_publish(img_source_id, img_source_type, img_name)
+            image_publish(img_source_id, img_source_type, img_name, img_desc)
         } else if (ARGC >= 5 && ARGV[2] == "--visibility") {
             image_visibility(ARGV[3], ARGV[4])
         } else if (ARGC >= 4 && ARGV[2] == "--spawn") {
@@ -3268,8 +3348,9 @@ END {
             }
             image_clone(img_id, img_name)
         } else {
-            print "Usage: awk -f un.awk image --list|--info ID|--delete ID|--lock ID|--unlock ID"
-            print "       awk -f un.awk image --publish ID --source-type TYPE [--name NAME]"
+            print "Usage: awk -f un.awk image --list|--owned|--shared|--public|--info ID|--delete ID|--lock ID|--unlock ID"
+            print "       awk -f un.awk image --grant ID KEY|--revoke ID KEY|--trusted ID|--transfer ID KEY"
+            print "       awk -f un.awk image --publish ID --source-type TYPE [--name NAME] [--description TEXT]"
             print "       awk -f un.awk image --visibility ID MODE"
             print "       awk -f un.awk image --spawn ID [--name NAME] [--ports PORTS]"
             print "       awk -f un.awk image --clone ID [--name NAME]"

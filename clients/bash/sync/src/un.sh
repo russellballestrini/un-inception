@@ -790,6 +790,14 @@ service_set_unfreeze_on_demand() {
     local service_id="$1"
     _valid_id "$service_id" || return 1
     local enabled="$2"
+    # Spliced into JSON unquoted: only a literal boolean may pass.
+    case "$enabled" in
+        true|false) ;;
+        *)
+            set_error "Invalid unfreeze_on_demand value: $enabled"
+            echo "Error: unfreeze_on_demand must be true or false" >&2
+            return 1 ;;
+    esac
     api_request "PATCH" "/services/$service_id" "{\"unfreeze_on_demand\":$enabled}"
 }
 
@@ -946,6 +954,13 @@ image_list() {
     local filter="${1:-}"
     # GET /images/{filter}, or /images when no filter is given
     local endpoint="/images"
+    case "$filter" in
+        ""|owned|shared|public) ;;
+        *)
+            set_error "Invalid image filter: $filter"
+            echo "Error: image filter must be owned, shared or public" >&2
+            return 1 ;;
+    esac
     if [ -n "$filter" ]; then
         endpoint="/images/$filter"
     fi
@@ -962,10 +977,12 @@ image_publish() {
     local source_type="$1"
     local source_id="$2"
     local name="${3:-}"
+    local description="${4:-}"
+    _valid_id "$source_id" || return 1
 
     local body
-    body=$(jq -n --arg type "$source_type" --arg id "$source_id" --arg name "$name" \
-        '{source_type: $type, source_id: $id} + (if $name != "" then {name: $name} else {} end)')
+    body=$(jq -n --arg type "$source_type" --arg id "$source_id" --arg name "$name" --arg desc "$description" \
+        '{source_type: $type, source_id: $id} + (if $name != "" then {name: $name} else {} end) + (if $desc != "" then {description: $desc} else {} end)') || return 1
 
     api_request "POST" "/images" "$body"
 }
@@ -2019,10 +2036,21 @@ cmd_image() {
     local visibility_mode=""
     local name=""
     local ports=""
+    local description=""
+    local filter=""
+    local key_arg=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --list|-l) action="list" ;;
+            --owned) action="list"; filter="owned" ;;
+            --shared) action="list"; filter="shared" ;;
+            --public) action="list"; filter="public" ;;
+            --grant) action="grant"; target="${2:-}"; key_arg="${3:-}"; shift 2 ;;
+            --revoke) action="revoke"; target="${2:-}"; key_arg="${3:-}"; shift 2 ;;
+            --trusted) action="trusted"; target="${2:-}"; shift ;;
+            --transfer) action="transfer"; target="${2:-}"; key_arg="${3:-}"; shift 2 ;;
+            --description) description="${2:-}"; shift ;;
             --info) action="info"; target="$2"; shift ;;
             --delete) action="delete"; target="$2"; shift ;;
             --lock) action="lock"; target="$2"; shift ;;
@@ -2042,7 +2070,7 @@ cmd_image() {
     case "$action" in
         list)
             local result
-            result=$(image_list)
+            result=$(image_list "$filter") || exit 1
             echo "$result" | jq -r '.images[] | "\(.id)\t\(.name // "-")\t\(.visibility)\t\(.created_at)"' 2>/dev/null || echo "No images"
             ;;
         info)
@@ -2066,7 +2094,7 @@ cmd_image() {
                 exit 1
             fi
             local result
-            result=$(image_publish "$source_type" "$target" "$name")
+            result=$(image_publish "$source_type" "$target" "$name" "$description") || exit 1
             echo -e "${GREEN}Image published${RESET}"
             echo "$result" | jq -r '"Image ID: \(.id)"'
             ;;
@@ -2086,8 +2114,43 @@ cmd_image() {
             echo -e "${GREEN}Image cloned${RESET}"
             echo "$result" | jq -r '"Image ID: \(.id)"'
             ;;
+        grant)
+            if [ -z "$key_arg" ]; then
+                echo -e "${RED}Error: --grant requires ID KEY${RESET}" >&2
+                exit 1
+            fi
+            image_grant_access "$target" "$key_arg" >/dev/null || exit 1
+            echo -e "${GREEN}Image $target access granted to $key_arg${RESET}"
+            ;;
+        revoke)
+            if [ -z "$key_arg" ]; then
+                echo -e "${RED}Error: --revoke requires ID KEY${RESET}" >&2
+                exit 1
+            fi
+            image_revoke_access "$target" "$key_arg" >/dev/null || exit 1
+            echo -e "${GREEN}Image $target access revoked from $key_arg${RESET}"
+            ;;
+        trusted)
+            local result
+            result=$(image_list_trusted "$target") || exit 1
+            local keys
+            keys=$(echo "$result" | jq -r '(if type == "array" then . else (.trusted_keys // .trusted // []) end)[] | if type == "object" then (.api_key // .trusted_api_key // tostring) else tostring end')
+            if [ -z "$keys" ]; then
+                echo "No trusted API keys."
+            else
+                echo "$keys"
+            fi
+            ;;
+        transfer)
+            if [ -z "$key_arg" ]; then
+                echo -e "${RED}Error: --transfer requires ID KEY${RESET}" >&2
+                exit 1
+            fi
+            image_transfer "$target" "$key_arg" >/dev/null || exit 1
+            echo -e "${GREEN}Image $target transferred to $key_arg${RESET}"
+            ;;
         *)
-            echo "Usage: bash un.sh image --list|--info ID|--delete ID|--publish ID|--spawn ID|--clone ID" >&2
+            echo "Usage: bash un.sh image --list|--owned|--shared|--public|--info ID|--delete ID|--publish ID|--spawn ID|--clone ID|--grant ID KEY|--revoke ID KEY|--trusted ID|--transfer ID KEY" >&2
             exit 1
             ;;
     esac
@@ -2156,17 +2219,25 @@ Snapshot options:
 
 Image options:
   --list        List all images
+  --owned       List images owned by this key
+  --shared      List images shared with this key
+  --public      List public images
   --info ID     Get image details
   --delete ID   Delete image
   --lock ID     Lock image
   --unlock ID   Unlock image
   --publish ID  Publish from service/snapshot (needs --source-type)
   --source-type TYPE   Source type (service or snapshot)
+  --description TEXT   Description for published image
   --visibility ID MODE Set visibility (private|unlisted|public)
   --spawn ID    Spawn service from image
   --clone ID    Clone image
   --name NAME   Name for spawned service or cloned image
   --ports PORTS Ports for spawned service
+  --grant ID KEY       Grant an API key access to an image
+  --revoke ID KEY      Revoke an API key's access to an image
+  --trusted ID         List API keys with access to an image
+  --transfer ID KEY    Transfer image ownership to another API key
 
 Environment:
   UNSANDBOX_PUBLIC_KEY  API public key
