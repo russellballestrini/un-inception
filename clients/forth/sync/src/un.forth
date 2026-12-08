@@ -855,7 +855,7 @@ variable sa-fid
     s\" [ -z \"$NAME\" ] && echo 'Error: --name required' && exit 1" r@ write-line throw
     s\" PAYLOAD=$(jq -cn --arg n \"$NAME\" '{name: $n}')" r@ write-line throw
     s\" [ -n \"$PORTS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
-    s\" [ -n \"$DOMAINS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg d \"$DOMAINS\" '. + {domains: ($d | split(\",\"))}')" r@ write-line throw
+    s\" [ -n \"$DOMAINS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg d \"$DOMAINS\" '. + {custom_domains: ($d | split(\",\"))}')" r@ write-line throw
     s\" [ -n \"$TYPE\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg t \"$TYPE\" '. + {service_type: $t}')" r@ write-line throw
     s\" [ -n \"$BOOTSTRAP\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg b \"$BOOTSTRAP\" '. + {bootstrap: $b}')" r@ write-line throw
     s\" if [ -n \"$BOOTSTRAP_FILE\" ]; then" r@ write-line throw
@@ -1402,21 +1402,32 @@ variable rot-len
     last-rc @ (bye)
 ;
 
-\ Image list
-: image-list ( -- )
+\ Image list with filter: "" (all), owned, shared or public.
+\ GET /images or /images/{filter}; any other filter is refused.
+: image-list-filter ( addr len -- )
     get-api-key
     script-begin >r
     s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" FILTER=" r@ write-file throw
+    r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" case \"$FILTER\" in ''|owned|shared|public) ;; *) echo 'Error: image filter must be owned, shared or public' >&2; exit 1 ;; esac" r@ write-line throw
+    s\" EP=\"/images${FILTER:+/$FILTER}\"" r@ write-line throw
     s\" PUBLIC_KEY=" r@ write-file throw
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
-    s\" MESSAGE=\"$TIMESTAMP:GET:/images:\"" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:GET:$EP:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/images\" --un-auth | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API$EP\" --un-auth | jq ." r@ write-line throw
     r> close-file throw
     script-run
+;
+
+\ Image list (all accessible images)
+: image-list ( -- )
+    s\" " image-list-filter
 ;
 
 \ Image info
@@ -1651,19 +1662,22 @@ variable rot-len
     get-public-key r@ write-sh-quoted
     s\" \n" r@ write-file throw
     r@ write-sk
-    s\" SOURCE_ID=''; SOURCE_TYPE=''; NAME=''" r@ write-line throw
+    s\" SOURCE_ID=''; SOURCE_TYPE=''; NAME=''; DESCRIPTION=''" r@ write-line throw
     2 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
     s\"     --publish) shift; SOURCE_ID=${1-} ;;" r@ write-line throw
     s\"     --source-type) shift; SOURCE_TYPE=${1-} ;;" r@ write-line throw
     s\"     --name) shift; NAME=${1-} ;;" r@ write-line throw
+    s\"     --description) shift; DESCRIPTION=${1-} ;;" r@ write-line throw
     s\"   esac" r@ write-line throw
     s\"   shift" r@ write-line throw
     s\" done" r@ write-line throw
+    s\" unsb_pid \"$SOURCE_ID\" source" r@ write-line throw
     s\" [ -z \"$SOURCE_TYPE\" ] && echo -e '\\x1b[31mError: --source-type required (service or snapshot)\\x1b[0m' >&2 && exit 1" r@ write-line throw
     s\" BODY=$(jq -cn --arg t \"$SOURCE_TYPE\" --arg i \"$SOURCE_ID\" '{source_type: $t, source_id: $i}')" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
+    s\" [ -n \"$DESCRIPTION\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg d \"$DESCRIPTION\" '. + {description: $d}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -1741,8 +1755,35 @@ variable rot-len
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:GET:/images/$IMAGE_ID/trusted:\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
-    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID/trusted\" --un-auth | jq ." r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/images/$IMAGE_ID/trusted\" --un-auth | jq -r '(if type == \"array\" then . else (.trusted_keys // .trusted // []) end) as $k | if ($k | length) == 0 then \"No trusted API keys.\" else ($k[] | if type == \"object\" then (.api_key // .trusted_api_key // tojson) else tostring end) end'" r@ write-line throw
     r> close-file throw
+    script-run
+;
+
+\ Image transfer: POST /images/{id}/transfer {"to_api_key": KEY}. Our body
+\ reaches curl on stdin and our auth via --un-auth, never on argv.
+: image-transfer ( image-id-addr image-id-len key-addr key-len -- )
+    get-api-key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" IMAGE_ID=" r@ write-file throw
+    2over r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$IMAGE_ID\" image" r@ write-line throw
+    s\" TO_KEY=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY=$(printf '%s' \"$TO_KEY\" | jq -cRs '{to_api_key: .}')" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/transfer:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/images/$IMAGE_ID/transfer\" -H 'Content-Type: application/json' --un-auth --data-binary @- >/dev/null && echo -e \"\\x1b[32mImage $IMAGE_ID transferred to $TO_KEY\\x1b[0m\"" r@ write-line throw
+    r> close-file throw
+    2drop 2drop \ clean up the stack
     script-run
 ;
 
@@ -2038,7 +2079,7 @@ variable rot-len
 \ Handle image subcommand
 : handle-image ( -- )
     argc @ 3 < if
-        s\" Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID" type cr
+        s\" Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY" type cr
         1 (bye)
     then
 
@@ -2049,6 +2090,61 @@ variable rot-len
 
     2dup s\" -l" compare 0= if
         2drop image-list
+        last-rc @ (bye)
+    then
+
+    2dup s\" --owned" compare 0= if
+        2drop s\" owned" image-list-filter
+        last-rc @ (bye)
+    then
+
+    2dup s\" --shared" compare 0= if
+        2drop s\" shared" image-list-filter
+        last-rc @ (bye)
+    then
+
+    2dup s\" --public" compare 0= if
+        2drop s\" public" image-list-filter
+        last-rc @ (bye)
+    then
+
+    2dup s\" --grant" compare 0= if
+        2drop
+        argc @ 5 < if
+            s\" Error: --grant requires image ID and API key" type cr
+            1 (bye)
+        then
+        3 sarg 4 sarg image-grant-access
+        last-rc @ (bye)
+    then
+
+    2dup s\" --revoke" compare 0= if
+        2drop
+        argc @ 5 < if
+            s\" Error: --revoke requires image ID and API key" type cr
+            1 (bye)
+        then
+        3 sarg 4 sarg image-revoke-access
+        last-rc @ (bye)
+    then
+
+    2dup s\" --trusted" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --trusted requires image ID" type cr
+            1 (bye)
+        then
+        3 sarg image-list-trusted
+        last-rc @ (bye)
+    then
+
+    2dup s\" --transfer" compare 0= if
+        2drop
+        argc @ 5 < if
+            s\" Error: --transfer requires image ID and API key" type cr
+            1 (bye)
+        then
+        3 sarg 4 sarg image-transfer
         last-rc @ (bye)
     then
 
@@ -2133,7 +2229,7 @@ variable rot-len
     then
 
     2drop
-    s\" Error: Use --list, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, or --clone ID" type cr
+    s\" Error: Use --list, --owned, --shared, --public, --info ID, --delete ID, --lock ID, --unlock ID, --publish ID, --visibility ID MODE, --spawn ID, --clone ID, --grant ID KEY, --revoke ID KEY, --trusted ID, or --transfer ID KEY" type cr
     1 (bye)
 ;
 
@@ -2313,6 +2409,25 @@ variable rot-len
     s\"        gforth un.forth key --rotate [--otp CODE]" type cr
     s\"        gforth un.forth languages [--json]" type cr
     s\"        gforth un.forth paas logs [options]" type cr
+    s\" Image options:" type cr
+    s\"   --list               List all images" type cr
+    s\"   --owned              List images owned by this key" type cr
+    s\"   --shared             List images shared with this key" type cr
+    s\"   --public             List public images" type cr
+    s\"   --info ID            Get image details" type cr
+    s\"   --delete ID          Delete image" type cr
+    s\"   --lock ID            Lock image" type cr
+    s\"   --unlock ID          Unlock image" type cr
+    s\"   --publish ID         Publish from service/snapshot (needs --source-type)" type cr
+    s\"   --source-type TYPE   Source type (service or snapshot)" type cr
+    s\"   --description TEXT   Description for published image" type cr
+    s\"   --visibility ID MODE Set visibility (private|unlisted|public)" type cr
+    s\"   --spawn ID           Spawn service from image" type cr
+    s\"   --clone ID           Clone image" type cr
+    s\"   --grant ID KEY       Grant an API key access to an image" type cr
+    s\"   --revoke ID KEY      Revoke an API key's access to an image" type cr
+    s\"   --trusted ID         List API keys with access to an image" type cr
+    s\"   --transfer ID KEY    Transfer image ownership to another API key" type cr
     s\" Commands:" type cr
     s\"   paas logs     Fetch or stream platform logs (partner keys; see paas logs -h)" type cr
     s\" Global: --os OS   Target OS: linux (default) or freebsd (execute, session, service)" type cr

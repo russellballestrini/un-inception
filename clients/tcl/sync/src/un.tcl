@@ -934,6 +934,11 @@ namespace eval Un {
     }
 
     proc service_set_unfreeze_on_demand {service_id enabled {public_key ""} {secret_key ""}} {
+        # Spliced into JSON unquoted: only a literal boolean may pass.
+        if {$enabled ne "true" && $enabled ne "false"} {
+            set_error "invalid unfreeze_on_demand value: must be true or false"
+            error "invalid unfreeze_on_demand value: must be true or false"
+        }
         set body "\{\"unfreeze_on_demand\":$enabled\}"
         return [api_request_json "/services/[path_id $service_id]" "PATCH" $body $public_key $secret_key]
     }
@@ -1047,6 +1052,10 @@ namespace eval Un {
 
     proc image_list {{filter ""} {public_key ""} {secret_key ""}} {
         set endpoint "/images"
+        if {$filter ni {"" owned shared public}} {
+            set_error "invalid image filter: must be owned, shared or public"
+            error "invalid image filter: must be owned, shared or public"
+        }
         if {$filter ne ""} {
             append endpoint "/[uri_escape $filter]"
         }
@@ -1057,9 +1066,11 @@ namespace eval Un {
         return [api_request_json "/images/[path_id $image_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc image_publish {source_type source_id {name ""} {public_key ""} {secret_key ""}} {
+    proc image_publish {source_type source_id {name ""} {public_key ""} {secret_key ""} {description ""}} {
+        path_id $source_id "source ID"
         set parts [list "\"source_type\":[::json::write string $source_type]" "\"source_id\":[::json::write string $source_id]"]
         if {$name ne ""} { lappend parts "\"name\":[::json::write string $name]" }
+        if {$description ne ""} { lappend parts "\"description\":[::json::write string $description]" }
         set body "\{[join $parts ","]\}"
         return [api_request_json "/images" "POST" $body $public_key $secret_key]
     }
@@ -1818,11 +1829,25 @@ Requires a partner API key with log access enabled."
         set visibility_mode ""
         set name ""
         set ports ""
+        set description ""
+        set filter ""
+        set key_arg ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
             switch -exact -- $arg {
                 --list - -l { set action "list" }
+                --owned - --shared - --public {
+                    set action "list"
+                    set filter [string range $arg 2 end]
+                }
+                --grant - --revoke - --transfer {
+                    set action [string range $arg 2 end]
+                    incr i; set target [lindex $args $i]
+                    incr i; set key_arg [lindex $args $i]
+                }
+                --trusted { set action "trusted"; incr i; set target [lindex $args $i] }
+                --description { incr i; set description [lindex $args $i] }
                 --info { set action "info"; incr i; set target [lindex $args $i] }
                 --delete { set action "delete"; incr i; set target [lindex $args $i] }
                 --lock { set action "lock"; incr i; set target [lindex $args $i] }
@@ -1843,7 +1868,7 @@ Requires a partner API key with log access enabled."
 
         switch -exact -- $action {
             list {
-                set result [image_list]
+                set result [image_list $filter]
                 if {[dict exists $result images]} {
                     foreach img [dict get $result images] {
                         set img_name "-"
@@ -1870,7 +1895,7 @@ Requires a partner API key with log access enabled."
                     puts stderr "Error: --source-type required"
                     exit 1
                 }
-                set result [image_publish $source_type $target $name]
+                set result [image_publish $source_type $target $name "" "" $description]
                 puts "${GREEN}Image published${RESET}"
                 puts $result
             }
@@ -1888,8 +1913,50 @@ Requires a partner API key with log access enabled."
                 puts "${GREEN}Image cloned${RESET}"
                 puts $result
             }
+            grant - revoke - transfer {
+                if {$key_arg eq ""} {
+                    puts stderr "Error: --$action requires ID KEY"
+                    exit 1
+                }
+                switch -exact -- $action {
+                    grant {
+                        image_grant_access $target $key_arg
+                        puts "${GREEN}Image $target access granted to $key_arg${RESET}"
+                    }
+                    revoke {
+                        image_revoke_access $target $key_arg
+                        puts "${GREEN}Image $target access revoked from $key_arg${RESET}"
+                    }
+                    transfer {
+                        image_transfer $target $key_arg
+                        puts "${GREEN}Image $target transferred to $key_arg${RESET}"
+                    }
+                }
+            }
+            trusted {
+                set result [image_list_trusted $target]
+                set keys {}
+                if {![catch {dict size $result}]} {
+                    if {[dict exists $result trusted_keys]} {
+                        set keys [dict get $result trusted_keys]
+                    } elseif {[dict exists $result trusted]} {
+                        set keys [dict get $result trusted]
+                    }
+                }
+                if {[llength $keys] == 0} {
+                    puts "No trusted API keys."
+                }
+                foreach k $keys {
+                    if {![catch {dict size $k}] && [dict exists $k api_key]} {
+                        puts [dict get $k api_key]
+                    } else {
+                        puts $k
+                    }
+                }
+            }
             default {
-                puts stderr "Usage: un.tcl image --list|--info ID|--delete ID|--publish ID|--spawn ID|--clone ID"
+                puts stderr "Usage: un.tcl image --list|--owned|--shared|--public|--info ID|--delete ID|--publish ID|--spawn ID|--clone ID"
+                puts stderr "       un.tcl image --grant ID KEY|--revoke ID KEY|--trusted ID|--transfer ID KEY"
                 exit 1
             }
         }
@@ -1954,6 +2021,28 @@ Commands:
   service       Manage persistent services
   snapshot      Manage snapshots
   image         Manage images
+
+Image options:
+  --list               List all images
+  --owned              List images owned by this key
+  --shared             List images shared with this key
+  --public             List public images
+  --info ID            Get image details
+  --delete ID          Delete image
+  --lock ID            Lock image
+  --unlock ID          Unlock image
+  --publish ID         Publish from service/snapshot (needs --source-type)
+  --source-type TYPE   Source type (service or snapshot)
+  --description TEXT   Description for published image
+  --visibility ID MODE Set visibility (private|unlisted|public)
+  --spawn ID           Spawn service from image
+  --clone ID           Clone image
+  --name NAME          Name for spawned service or cloned image
+  --ports PORTS        Ports for spawned service
+  --grant ID KEY       Grant an API key access to an image
+  --revoke ID KEY      Revoke an API key's access to an image
+  --trusted ID         List API keys with access to an image
+  --transfer ID KEY    Transfer image ownership to another API key
 
 Environment:
   UNSANDBOX_PUBLIC_KEY  API public key
