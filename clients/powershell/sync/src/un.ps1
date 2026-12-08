@@ -1220,6 +1220,32 @@ function Invoke-Key {
     Write-Host "Time Remaining: $remaining"
 }
 
+# Parse a comma-separated port list ("80,443") into an int array. Every
+# token must be all digits within 1..65535; anything else fails cleanly.
+function ConvertTo-PortList {
+    param([string]$Ports)
+    $list = @()
+    foreach ($tok in ($Ports -split ",")) {
+        $t = $tok.Trim()
+        if ($t -notmatch '^[0-9]{1,5}\z' -or [int]$t -lt 1 -or [int]$t -gt 65535) {
+            Write-Host "`e[31mError: invalid port (must be 1-65535): $t`e[0m"
+            exit 1
+        }
+        $list += [int]$t
+    }
+    return ,$list
+}
+
+# Reject resource IDs that could change our URL path or query.
+function Assert-PathId {
+    param([string]$Id)
+    if ([string]::IsNullOrEmpty($Id) -or $Id.Contains("..") -or $Id -match '[\x00-\x20\x7f/\\?#%]') {
+        Write-Host "`e[31mError: invalid resource ID: $Id`e[0m"
+        exit 1
+    }
+    return $Id
+}
+
 function Invoke-Image {
     param($CmdArgs)
 
@@ -1237,9 +1263,38 @@ function Invoke-Image {
     $cloneId = $null
     $name = $null
     $ports = $null
+    $description = $null
+    $listFilter = $null
+    $grantId = $null
+    $grantKey = $null
+    $revokeId = $null
+    $revokeKey = $null
+    $trustedId = $null
+    $transferId = $null
+    $transferKey = $null
 
     for ($i = 0; $i -lt $CmdArgs.Count; $i++) {
         switch ($CmdArgs[$i]) {
+            "--owned" { $listFilter = "owned" }
+            "--shared" { $listFilter = "shared" }
+            "--public" { $listFilter = "public" }
+            "--grant" {
+                $grantId = $CmdArgs[$i + 1]
+                $grantKey = $CmdArgs[$i + 2]
+                $i += 2
+            }
+            "--revoke" {
+                $revokeId = $CmdArgs[$i + 1]
+                $revokeKey = $CmdArgs[$i + 2]
+                $i += 2
+            }
+            "--trusted" { $trustedId = $CmdArgs[$i + 1]; $i++ }
+            "--transfer" {
+                $transferId = $CmdArgs[$i + 1]
+                $transferKey = $CmdArgs[$i + 2]
+                $i += 2
+            }
+            "--description" { $description = $CmdArgs[$i + 1]; $i++ }
             "--info" { $infoId = $CmdArgs[$i + 1]; $i++ }
             "--delete" { $deleteId = $CmdArgs[$i + 1]; $i++ }
             "--lock" { $lockId = $CmdArgs[$i + 1]; $i++ }
@@ -1256,6 +1311,65 @@ function Invoke-Image {
             "--name" { $name = $CmdArgs[$i + 1]; $i++ }
             "--ports" { $ports = $CmdArgs[$i + 1]; $i++ }
         }
+    }
+
+    foreach ($imgId in @($infoId, $deleteId, $lockId, $unlockId, $publishId, $visibilityId, $spawnId, $cloneId, $grantId, $revokeId, $trustedId, $transferId)) {
+        if ($null -ne $imgId) { [void](Assert-PathId $imgId) }
+    }
+
+    if ($grantId -or $revokeId) {
+        # POST /images/:id/grant|revoke with {"api_key": KEY}
+        $isGrant = [bool]$grantId
+        $imgId = if ($isGrant) { $grantId } else { $revokeId }
+        $key = if ($isGrant) { $grantKey } else { $revokeKey }
+        if (-not $key) {
+            Write-Host "`e[31mError: --grant/--revoke require ID KEY`e[0m"
+            exit 1
+        }
+        $action = if ($isGrant) { "grant" } else { "revoke" }
+        $body = @{ api_key = $key } | ConvertTo-Json
+        Invoke-Api -Endpoint "/images/$imgId/$action" -Method "POST" -Body $body | Out-Null
+        if ($isGrant) {
+            Write-Host "`e[32mAccess granted to $key for image $imgId`e[0m"
+        } else {
+            Write-Host "`e[32mAccess revoked from $key for image $imgId`e[0m"
+        }
+        return
+    }
+
+    if ($trustedId) {
+        $result = Invoke-Api -Endpoint "/images/$trustedId/trusted"
+        # Prefer trusted_keys, fall back to trusted.
+        $keys = $result.trusted_keys
+        if ($null -eq $keys) { $keys = $result.trusted }
+        $keys = @($keys | Where-Object { $null -ne $_ })
+        if ($keys.Count -eq 0) {
+            Write-Host "No trusted keys for image $trustedId"
+        } else {
+            Write-Host "Trusted keys for image ${trustedId}:"
+            foreach ($k in $keys) {
+                if ($k -is [string]) { Write-Host "  $k" } elseif ($k.api_key) { Write-Host "  $($k.api_key)" }
+            }
+        }
+        return
+    }
+
+    if ($transferId) {
+        if (-not $transferKey) {
+            Write-Host "`e[31mError: --transfer requires ID KEY`e[0m"
+            exit 1
+        }
+        # POST /images/:id/transfer with {"to_api_key": KEY}
+        $body = @{ to_api_key = $transferKey } | ConvertTo-Json
+        Invoke-Api -Endpoint "/images/$transferId/transfer" -Method "POST" -Body $body | Out-Null
+        Write-Host "`e[32mImage $transferId transferred to $transferKey`e[0m"
+        return
+    }
+
+    if ($listFilter) {
+        $result = Invoke-Api -Endpoint "/images/$listFilter"
+        $result | ConvertTo-Json -Depth 5
+        return
     }
 
     if ($listMode) {
@@ -1298,6 +1412,7 @@ function Invoke-Image {
             source_id = $publishId
         }
         if ($name) { $payload["name"] = $name }
+        if ($description) { $payload["description"] = $description }
         $body = $payload | ConvertTo-Json
         $result = Invoke-Api -Endpoint "/images" -Method "POST" -Body $body
         Write-Host "`e[32mImage published`e[0m"
@@ -1316,8 +1431,9 @@ function Invoke-Image {
         $payload = @{}
         if ($name) { $payload["name"] = $name }
         if ($ports) {
-            $portList = $ports -split "," | ForEach-Object { [int]$_ }
-            $payload["ports"] = $portList
+            # @(...) so a single port still serializes as a JSON array ([8080])
+            $portList = ConvertTo-PortList $ports
+            $payload["ports"] = @($portList)
         }
         $body = $payload | ConvertTo-Json
         $result = Invoke-Api -Endpoint "/images/$spawnId/spawn" -Method "POST" -Body $body
@@ -1336,7 +1452,7 @@ function Invoke-Image {
         return
     }
 
-    Write-Error "Error: Use --list, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, or --clone"
+    Write-Error "Error: Use --list, --owned, --shared, --public, --info, --delete, --lock, --unlock, --publish, --visibility, --spawn, --clone, --grant, --revoke, --trusted, or --transfer"
     exit 1
 }
 
@@ -1417,8 +1533,9 @@ function Invoke-Snapshot {
         if ($name) { $payload["name"] = $name }
         if ($shell) { $payload["shell"] = $shell }
         if ($ports) {
-            $portList = $ports -split "," | ForEach-Object { [int]$_ }
-            $payload["ports"] = $portList
+            # @(...) so a single port still serializes as a JSON array ([8080])
+            $portList = ConvertTo-PortList $ports
+            $payload["ports"] = @($portList)
         }
         $body = $payload | ConvertTo-Json
         $result = Invoke-Api -Endpoint "/snapshots/$cloneId/clone" -Method "POST" -Body $body
@@ -1611,8 +1728,9 @@ function Invoke-Service {
 
         if ($CmdArgs -contains "--ports") {
             $pIdx = [array]::IndexOf($CmdArgs, "--ports")
-            $ports = $CmdArgs[$pIdx + 1] -split "," | ForEach-Object { [int]$_ }
-            $payload["ports"] = $ports
+            # @(...) so a single port still serializes as a JSON array ([8080])
+            $ports = ConvertTo-PortList $CmdArgs[$pIdx + 1]
+            $payload["ports"] = @($ports)
         }
 
         if ($CmdArgs -contains "--bootstrap") {
@@ -2135,17 +2253,25 @@ Languages options:
 
 Image options:
   --list, -l          List all images
+  --owned             List images you own
+  --shared            List images shared with you
+  --public            List public images
   --info ID           Get image details
   --delete ID         Delete an image
   --lock ID           Lock image to prevent deletion
   --unlock ID         Unlock image
   --publish ID        Publish image from service/snapshot
   --source-type TYPE  Source type: service or snapshot
+  --description TEXT  Description for published image
   --visibility ID MODE  Set visibility: private, unlisted, or public
   --spawn ID          Spawn new service from image
   --clone ID          Clone an image
   --name NAME         Name for spawned service or cloned image
   --ports PORTS       Ports for spawned service
+  --grant ID KEY      Grant an API key access to an image
+  --revoke ID KEY     Revoke an API key's access to an image
+  --trusted ID        List API keys trusted for an image
+  --transfer ID KEY   Transfer image ownership to an API key
 
 Execute options:
   -e KEY=VALUE    Environment variable

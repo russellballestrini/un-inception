@@ -681,6 +681,44 @@ fn jsonEscapeAlloc(allocator: std.mem.Allocator, v: []const u8) ![]u8 {
     return list.toOwnedSlice();
 }
 
+/// Write a comma-separated port list ("80,443") as a JSON int array
+/// ("[80,443]"). Every token must be all digits within 1..65535; returns
+/// false (writing nothing usable) on any invalid token so raw input never
+/// lands inside our JSON body.
+fn writePortsJson(writer: anytype, csv: []const u8) !bool {
+    var buf: [8192]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    const w = fbs.writer();
+    w.writeByte('[') catch return false;
+    var it = mem.splitScalar(u8, csv, ',');
+    var first = true;
+    while (it.next()) |raw| {
+        const tok = mem.trim(u8, raw, " \t");
+        if (tok.len == 0 or tok.len > 5) return false;
+        for (tok) |c| {
+            if (c < '0' or c > '9') return false;
+        }
+        const v = std.fmt.parseInt(u32, tok, 10) catch return false;
+        if (v < 1 or v > 65535) return false;
+        if (!first) w.writeByte(',') catch return false;
+        w.print("{d}", .{v}) catch return false;
+        first = false;
+    }
+    w.writeByte(']') catch return false;
+    try writer.writeAll(fbs.getWritten());
+    return true;
+}
+
+/// Reject resource IDs that could change our URL path or query.
+fn validPathId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 256) return false;
+    if (mem.indexOf(u8, id, "..") != null) return false;
+    for (id) |c| {
+        if (c <= 0x20 or c == 0x7f or c == '/' or c == '\\' or c == '?' or c == '#' or c == '%') return false;
+    }
+    return true;
+}
+
 /// Append `"key":"<escaped value>"` (with a leading comma when `comma`).
 fn appendJsonField(list: *std.ArrayList(u8), comma: bool, key: []const u8, value: []const u8) !void {
     const writer = list.writer();
@@ -761,9 +799,10 @@ pub fn waitForJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: 
 
 // Cancel a job
 pub fn cancelJob(allocator: std.mem.Allocator, job_id: []const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "/jobs/{s}/cancel", .{job_id});
+    // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+    const path = try std.fmt.allocPrint(allocator, "/jobs/{s}", .{job_id});
     defer allocator.free(path);
-    return try makeApiRequest(allocator, "POST", path, "", public_key, secret_key);
+    return try makeApiRequest(allocator, "DELETE", path, "", public_key, secret_key);
 }
 
 // List all jobs
@@ -1005,11 +1044,12 @@ pub fn serviceExecute(allocator: std.mem.Allocator, service_id: []const u8, comm
 }
 
 pub fn serviceResize(allocator: std.mem.Allocator, service_id: []const u8, vcpu: u32, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "/services/{s}/resize", .{service_id});
+    // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+    const path = try std.fmt.allocPrint(allocator, "/services/{s}", .{service_id});
     defer allocator.free(path);
     const body = try std.fmt.allocPrint(allocator, "{{\"vcpu\":{d}}}", .{vcpu});
     defer allocator.free(body);
-    return try makeApiRequest(allocator, "POST", path, body, public_key, secret_key);
+    return try makeApiRequest(allocator, "PATCH", path, body, public_key, secret_key);
 }
 
 // Snapshot functions
@@ -2187,14 +2227,21 @@ pub fn main() !u8 {
         std.debug.print("  service env delete <id>   Delete vault\n", .{});
         std.debug.print("\nImage commands:\n", .{});
         std.debug.print("  image --list              List all images\n", .{});
+        std.debug.print("  image --owned             List images you own\n", .{});
+        std.debug.print("  image --shared            List images shared with you\n", .{});
+        std.debug.print("  image --public            List public images\n", .{});
         std.debug.print("  image --info ID           Get image details\n", .{});
         std.debug.print("  image --delete ID         Delete an image\n", .{});
         std.debug.print("  image --lock ID           Lock image to prevent deletion\n", .{});
         std.debug.print("  image --unlock ID         Unlock image\n", .{});
-        std.debug.print("  image --publish ID --source-type TYPE  Publish from service/snapshot\n", .{});
+        std.debug.print("  image --publish ID --source-type TYPE [--name N] [--description TEXT]  Publish from service/snapshot\n", .{});
         std.debug.print("  image --visibility ID MODE  Set visibility (private/unlisted/public)\n", .{});
         std.debug.print("  image --spawn ID --name NAME  Spawn service from image\n", .{});
         std.debug.print("  image --clone ID --name NAME  Clone an image\n", .{});
+        std.debug.print("  image --grant ID KEY      Grant an API key access to an image\n", .{});
+        std.debug.print("  image --revoke ID KEY     Revoke an API key's access to an image\n", .{});
+        std.debug.print("  image --trusted ID        List API keys trusted for an image\n", .{});
+        std.debug.print("  image --transfer ID KEY   Transfer image ownership to an API key\n", .{});
         std.debug.print("\nCredential options (global):\n", .{});
         std.debug.print("  -p PUBLIC_KEY       Explicit public key\n", .{});
         std.debug.print("  -k SECRET_KEY       Explicit secret key\n", .{});
@@ -2494,7 +2541,11 @@ pub fn main() !u8 {
             try writeJsonEscaped(writer, n);
             try writer.writeAll("\"");
             if (ports) |p| {
-                try writer.print(",\"ports\":[{s}]", .{p});
+                try writer.writeAll(",\"ports\":");
+                if (!try writePortsJson(writer, p)) {
+                    std.debug.print("{s}Error: invalid --ports (comma-separated integers 1-65535): {s}{s}\n", .{ RED, p, RESET });
+                    return 1;
+                }
             }
             if (service_type) |t| {
                 try writer.writeAll(",\"service_type\":\"");
@@ -2710,10 +2761,49 @@ pub fn main() !u8 {
         var clone: ?[]const u8 = null;
         var name: ?[]const u8 = null;
         var ports: ?[]const u8 = null;
+        var description: ?[]const u8 = null;
+        var list_filter: ?[]const u8 = null;
+        var grant_id: ?[]const u8 = null;
+        var grant_key: ?[]const u8 = null;
+        var revoke_id: ?[]const u8 = null;
+        var revoke_key: ?[]const u8 = null;
+        var trusted_id: ?[]const u8 = null;
+        var transfer_id: ?[]const u8 = null;
+        var transfer_key: ?[]const u8 = null;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (mem.eql(u8, args[i], "--list") or mem.eql(u8, args[i], "-l")) {
                 list = true;
+            } else if (mem.eql(u8, args[i], "--owned")) {
+                list = true;
+                list_filter = "owned";
+            } else if (mem.eql(u8, args[i], "--shared")) {
+                list = true;
+                list_filter = "shared";
+            } else if (mem.eql(u8, args[i], "--public")) {
+                list = true;
+                list_filter = "public";
+            } else if (mem.eql(u8, args[i], "--grant") and i + 2 < args.len) {
+                i += 1;
+                grant_id = args[i];
+                i += 1;
+                grant_key = args[i];
+            } else if (mem.eql(u8, args[i], "--revoke") and i + 2 < args.len) {
+                i += 1;
+                revoke_id = args[i];
+                i += 1;
+                revoke_key = args[i];
+            } else if (mem.eql(u8, args[i], "--trusted") and i + 1 < args.len) {
+                i += 1;
+                trusted_id = args[i];
+            } else if (mem.eql(u8, args[i], "--transfer") and i + 2 < args.len) {
+                i += 1;
+                transfer_id = args[i];
+                i += 1;
+                transfer_key = args[i];
+            } else if (mem.eql(u8, args[i], "--description") and i + 1 < args.len) {
+                i += 1;
+                description = args[i];
             } else if (mem.eql(u8, args[i], "--info") and i + 1 < args.len) {
                 i += 1;
                 info = args[i];
@@ -2756,8 +2846,84 @@ pub fn main() !u8 {
             }
         }
 
-        if (list) {
-            if (!try cliCall(allocator, "GET", "/images", "", public_key, secret_key)) return 1;
+        // Every image ID we splice into a URL path must be a plain segment.
+        for ([_]?[]const u8{ info, delete, lock, unlock, publish, visibility_id, spawn, clone, grant_id, revoke_id, trusted_id, transfer_id }) |maybe_id| {
+            if (maybe_id) |id| {
+                if (!validPathId(id)) {
+                    std.debug.print("{s}Error: invalid resource ID: {s}{s}\n", .{ RED, id, RESET });
+                    return 1;
+                }
+            }
+        }
+
+        if (grant_id != null or revoke_id != null) {
+            // POST /images/:id/grant|revoke with {"api_key": KEY}
+            const is_grant = grant_id != null;
+            const img_id = if (is_grant) grant_id.? else revoke_id.?;
+            const key = if (is_grant) grant_key.? else revoke_key.?;
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "api_key", key);
+            try body.append('}');
+            const action: []const u8 = if (is_grant) "grant" else "revoke";
+            const path = try std.fmt.allocPrint(allocator, "/images/{s}/{s}", .{ img_id, action });
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "POST", path, body.items, public_key, secret_key)) orelse return 1;
+            allocator.free(resp);
+            if (is_grant) {
+                std.debug.print("{s}Access granted to {s} for image {s}{s}\n", .{ GREEN, key, img_id, RESET });
+            } else {
+                std.debug.print("{s}Access revoked from {s} for image {s}{s}\n", .{ GREEN, key, img_id, RESET });
+            }
+        } else if (trusted_id) |tid| {
+            const path = try std.fmt.allocPrint(allocator, "/images/{s}/trusted", .{tid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "GET", path, "", public_key, secret_key)) orelse return 1;
+            defer allocator.free(resp);
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch {
+                std.debug.print("{s}Error: Failed to parse trusted keys response{s}\n", .{ RED, RESET });
+                return 1;
+            };
+            defer parsed.deinit();
+            // Prefer trusted_keys, fall back to trusted.
+            var keys: ?std.json.Value = null;
+            if (parsed.value == .object) {
+                keys = parsed.value.object.get("trusted_keys") orelse parsed.value.object.get("trusted");
+            }
+            const out = std.io.getStdOut().writer();
+            if (keys != null and keys.? == .array and keys.?.array.items.len > 0) {
+                out.print("Trusted keys for image {s}:\n", .{tid}) catch {};
+                for (keys.?.array.items) |k| {
+                    if (k == .string) {
+                        out.print("  {s}\n", .{k.string}) catch {};
+                    } else if (jsonStr(k, "api_key")) |ak| {
+                        out.print("  {s}\n", .{ak}) catch {};
+                    }
+                }
+            } else {
+                out.print("No trusted keys for image {s}\n", .{tid}) catch {};
+            }
+        } else if (transfer_id) |xid| {
+            // POST /images/:id/transfer with {"to_api_key": KEY}
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "to_api_key", transfer_key.?);
+            try body.append('}');
+            const path = try std.fmt.allocPrint(allocator, "/images/{s}/transfer", .{xid});
+            defer allocator.free(path);
+            const resp = (try cliFetch(allocator, "POST", path, body.items, public_key, secret_key)) orelse return 1;
+            allocator.free(resp);
+            std.debug.print("{s}Image {s} transferred to {s}{s}\n", .{ GREEN, xid, transfer_key.?, RESET });
+        } else if (list) {
+            if (list_filter) |lf| {
+                const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{lf});
+                defer allocator.free(path);
+                if (!try cliCall(allocator, "GET", path, "", public_key, secret_key)) return 1;
+            } else {
+                if (!try cliCall(allocator, "GET", "/images", "", public_key, secret_key)) return 1;
+            }
         } else if (info) |inf| {
             const path = try std.fmt.allocPrint(allocator, "/images/{s}", .{inf});
             defer allocator.free(path);
@@ -2785,15 +2951,15 @@ pub fn main() !u8 {
                 std.debug.print("{s}Error: --publish requires --source-type (service or snapshot){s}\n", .{ RED, RESET });
                 return 1;
             }
-            const nm = try jsonEscapeAlloc(allocator, name orelse "");
-            defer allocator.free(nm);
-            const st_esc = try jsonEscapeAlloc(allocator, source_type.?);
-            defer allocator.free(st_esc);
-            const id_esc = try jsonEscapeAlloc(allocator, pub_id);
-            defer allocator.free(id_esc);
-            const json = try std.fmt.allocPrint(allocator, "{{\"source_type\":\"{s}\",\"source_id\":\"{s}\",\"name\":\"{s}\"}}", .{ st_esc, id_esc, nm });
-            defer allocator.free(json);
-            if (!try cliCall(allocator, "POST", "/images", json, public_key, secret_key)) return 1;
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "source_type", source_type.?);
+            try appendJsonField(&body, true, "source_id", pub_id);
+            try appendJsonField(&body, true, "name", name orelse "");
+            if (description) |d| try appendJsonField(&body, true, "description", d);
+            try body.append('}');
+            if (!try cliCall(allocator, "POST", "/images", body.items, public_key, secret_key)) return 1;
         } else if (visibility_id) |vis_id| {
             if (visibility_mode == null) {
                 std.debug.print("{s}Error: --visibility requires a mode (private, unlisted, or public){s}\n", .{ RED, RESET });
@@ -2808,14 +2974,21 @@ pub fn main() !u8 {
             if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
             std.debug.print("{s}Image visibility set to {s}: {s}{s}\n", .{ GREEN, visibility_mode.?, vis_id, RESET });
         } else if (spawn) |spawn_id| {
-            const nm = try jsonEscapeAlloc(allocator, name orelse "");
-            defer allocator.free(nm);
-            const pt = ports orelse "";
-            const json = try std.fmt.allocPrint(allocator, "{{\"name\":\"{s}\",\"ports\":[{s}]}}", .{ nm, pt });
-            defer allocator.free(json);
+            var body = std.ArrayList(u8).init(allocator);
+            defer body.deinit();
+            try body.append('{');
+            try appendJsonField(&body, false, "name", name orelse "");
+            if (ports) |p| {
+                try body.appendSlice(",\"ports\":");
+                if (!try writePortsJson(body.writer(), p)) {
+                    std.debug.print("{s}Error: invalid --ports (comma-separated integers 1-65535): {s}{s}\n", .{ RED, p, RESET });
+                    return 1;
+                }
+            }
+            try body.append('}');
             const path = try std.fmt.allocPrint(allocator, "/images/{s}/spawn", .{spawn_id});
             defer allocator.free(path);
-            if (!try cliCall(allocator, "POST", path, json, public_key, secret_key)) return 1;
+            if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
         } else if (clone) |clone_id| {
             const nm = try jsonEscapeAlloc(allocator, name orelse "");
             defer allocator.free(nm);

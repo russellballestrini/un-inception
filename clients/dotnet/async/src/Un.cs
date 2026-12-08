@@ -765,10 +765,15 @@ async Task CmdServiceAsync(Args args)
 
     if (args.ServiceResize != null)
     {
-        var payload = new Dictionary<string, object>();
-        if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
+        if (args.Vcpu <= 0)
+        {
+            Console.Error.WriteLine($"{RED}Error: --resize requires --vcpu N{RESET}");
+            Environment.Exit(1);
+        }
+        var payload = new Dictionary<string, object> { ["vcpu"] = args.Vcpu };
 
-        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceResize)}/resize", HttpMethod.Post, payload, publicKey, secretKey);
+        // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+        await ApiRequestAsync($"/services/{ValidatePathSegment(args.ServiceResize)}", new HttpMethod("PATCH"), payload, publicKey, secretKey);
         Console.WriteLine($"{GREEN}Service resized: {args.ServiceResize}{RESET}");
         return;
     }

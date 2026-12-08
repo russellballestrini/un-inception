@@ -447,6 +447,30 @@ string pathId(string id) {
     return id;
 }
 
+// Parse a comma-separated port list ("80,443") into a JSON int array
+// ("[80,443]"). Every token must be all digits within 1..65535; anything
+// else is rejected so raw input never lands inside our JSON body.
+string portsJson(string ports) {
+    string[] outPorts;
+    foreach (tok; ports.split(",")) {
+        string t = tok.strip();
+        bool ok = t.length > 0 && t.length <= 5;
+        foreach (char c; t) {
+            if (c < '0' || c > '9') { ok = false; break; }
+        }
+        if (ok) {
+            int v = to!int(t);
+            if (v < 1 || v > 65535) ok = false;
+            else outPorts ~= to!string(v);
+        }
+        if (!ok) {
+            stderr.writefln("%sError: invalid port (must be 1-65535): %s%s", RED, curlConfigQuote(t), RESET);
+            exit(1);
+        }
+    }
+    return "[" ~ outPorts.join(",") ~ "]";
+}
+
 // $HOME/.unsandbox, or "" when HOME is unset or empty (never "." or "/").
 string unsandboxDir() {
     string home = environment.get("HOME", "");
@@ -656,6 +680,13 @@ bool handleSudoChallenge(string method, string path, string bodyContent, string 
     // Extract challenge_id from response
     string challengeId = extractJsonField(response, "challenge_id");
 
+    // Never block on (or consume) piped stdin for an OTP: fail cleanly.
+    import core.sys.posix.unistd : isatty;
+    if (!isatty(0)) {
+        stderr.writefln("%sError: Confirmation required but stdin is not a terminal; re-run interactively to enter the OTP%s", RED, RESET);
+        return false;
+    }
+
     stderr.writefln("%sConfirmation required. Check your email for a one-time code.%s", YELLOW, RESET);
     stderr.write("Enter OTP: ");
     stderr.flush();
@@ -845,9 +876,10 @@ string waitForJob(string jobId, string publicKey, string secretKey) {
 
 // Cancel a job
 string cancelJob(string jobId, string publicKey, string secretKey) {
-    string path = format("/jobs/%s/cancel", pathId(jobId));
-    string authHeaders = buildAuthHeaders("POST", path, "", publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s %s`, shellQuote(API_BASE ~ path), authHeaders);
+    // DELETE /jobs/:id cancels (there is no POST /jobs/:id/cancel route)
+    string path = format("/jobs/%s", pathId(jobId));
+    string authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey);
+    string cmd = format(`curl -s -X DELETE %s %s`, shellQuote(API_BASE ~ path), authHeaders);
     return execCurl(cmd);
 }
 
@@ -949,7 +981,7 @@ string serviceGet(string serviceId, string publicKey, string secretKey) {
 
 string serviceCreate(string name, string ports, string bootstrap, string network, string publicKey, string secretKey, string os = "") {
     string body_ = format(`{"name":"%s"`, escapeJson(name));
-    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, escapeJson(ports));
+    if (!ports.empty) body_ ~= `,"ports":` ~ portsJson(ports);
     if (!bootstrap.empty) body_ ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
     if (!network.empty) body_ ~= format(`,"network":"%s"`, escapeJson(network));
     body_ ~= osJsonField(os);
@@ -1020,10 +1052,11 @@ string serviceExecute(string serviceId, string command, int timeoutMs, string pu
 }
 
 string serviceResize(string serviceId, int vcpu, string publicKey, string secretKey) {
-    string path = format("/services/%s/resize", pathId(serviceId));
+    // PATCH /services/:id with {"vcpu": N} (there is no /resize route)
+    string path = format("/services/%s", pathId(serviceId));
     string body_ = format(`{"vcpu":%d}`, vcpu);
-    string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
-    string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
+    string authHeaders = buildAuthHeaders("PATCH", path, body_, publicKey, secretKey);
+    string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
     return execCurl(cmd);
 }
 
@@ -1093,7 +1126,7 @@ string snapshotClone(string snapshotId, string cloneType, string name, string po
     string path = format("/snapshots/%s/clone", pathId(snapshotId));
     string body_ = format(`{"type":"%s"`, escapeJson(cloneType));
     if (!name.empty) body_ ~= format(`,"name":"%s"`, escapeJson(name));
-    if (!ports.empty) body_ ~= format(`,"ports":"%s"`, escapeJson(ports));
+    if (!ports.empty) body_ ~= `,"ports":` ~ portsJson(ports);
     if (!shell.empty) body_ ~= format(`,"shell":"%s"`, escapeJson(shell));
     body_ ~= "}";
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
@@ -1191,7 +1224,7 @@ string imageSpawn(string imageId, string name, string ports, string bootstrap, s
     string body_ = "{";
     string[] fields;
     if (!name.empty) fields ~= format(`"name":"%s"`, escapeJson(name));
-    if (!ports.empty) fields ~= format(`"ports":"%s"`, escapeJson(ports));
+    if (!ports.empty) fields ~= `"ports":` ~ portsJson(ports);
     if (!bootstrap.empty) fields ~= format(`"bootstrap":"%s"`, escapeJson(bootstrap));
     if (!network.empty) fields ~= format(`"network":"%s"`, escapeJson(network));
     import std.array : join;
@@ -1878,7 +1911,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
 
     if (!name.empty) {
         string json = format(`{"name":"%s"`, escapeJson(name));
-        if (!ports.empty) json ~= format(`,"ports":[%s]`, ports);
+        if (!ports.empty) json ~= `,"ports":` ~ portsJson(ports);
         if (!type.empty) json ~= format(`,"service_type":"%s"`, escapeJson(type));
         if (!bootstrap.empty) {
             json ~= format(`,"bootstrap":"%s"`, escapeJson(bootstrap));
@@ -2006,7 +2039,7 @@ void cmdImage(bool list, string info, string del, string lock, string unlock,
         }
         if (!ports.empty) {
             if (hasField) json ~= ",";
-            json ~= format(`"ports":[%s]`, ports);
+            json ~= `"ports":` ~ portsJson(ports);
         }
         json ~= "}";
         string path = format("/images/%s/spawn", pathId(spawn));
