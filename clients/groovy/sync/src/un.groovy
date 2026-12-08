@@ -2371,6 +2371,7 @@ class Args {
     Integer accountIndex = -1
     String network = null
     Integer vcpu = 0
+    Boolean vcpuSpecified = false
     List<String> env = []
     List<String> files = []
     Boolean artifacts = false
@@ -2378,6 +2379,8 @@ class Args {
     Boolean sessionList = false
     String sessionShell = null
     String sessionKill = null
+    String sessionBoost = null
+    String sessionUnboost = null
     String sessionSnapshot = null
     String sessionRestore = null
     String sessionFrom = null
@@ -2662,6 +2665,23 @@ def cmdSession(args) {
     if (args.sessionKill) {
         executeDestructive("/sessions/${pathId(args.sessionKill, 'session ID')}", 'DELETE', null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
+        return
+    }
+
+    if (args.sessionBoost) {
+        int vcpu = args.vcpuSpecified ? args.vcpu : 2
+        if (vcpu < 1 || vcpu > 8) {
+            System.err.println("${RED}Error: vCPU must be between 1 and 8${RESET}")
+            System.exit(1)
+        }
+        apiRequest("/sessions/${pathId(args.sessionBoost, 'session ID')}/boost", 'POST', [vcpu: vcpu], publicKey, secretKey)
+        println("${GREEN}Session boosted to ${vcpu} vCPU: ${args.sessionBoost}${RESET}")
+        return
+    }
+
+    if (args.sessionUnboost) {
+        apiRequest("/sessions/${pathId(args.sessionUnboost, 'session ID')}/unboost", 'POST', null, publicKey, secretKey)
+        println("${GREEN}Session unboosted: ${args.sessionUnboost}${RESET}")
         return
     }
 
@@ -3475,7 +3495,17 @@ def parseArgs(argv) {
                 break
             case '-v':
             case '--vcpu':
-                args.vcpu = argv[++i].toInteger()
+                if (i + 1 >= argv.size()) {
+                    System.err.println("${RED}Error: ${argv[i]} requires a vCPU count (1-8)${RESET}")
+                    System.exit(1)
+                }
+                def rawVcpu = argv[++i]
+                if (!rawVcpu.isInteger()) {
+                    System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                    System.exit(1)
+                }
+                args.vcpu = rawVcpu.toInteger()
+                args.vcpuSpecified = true
                 break
             case '-e':
             case '--env':
@@ -3514,6 +3544,20 @@ def parseArgs(argv) {
                 break
             case '--kill':
                 args.sessionKill = argv[++i]
+                break
+            case '--boost':
+                if (i + 1 >= argv.size()) {
+                    System.err.println("${RED}Error: --boost requires a session ID${RESET}")
+                    System.exit(1)
+                }
+                args.sessionBoost = argv[++i]
+                break
+            case '--unboost':
+                if (i + 1 >= argv.size()) {
+                    System.err.println("${RED}Error: --unboost requires a session ID${RESET}")
+                    System.exit(1)
+                }
+                args.sessionUnboost = argv[++i]
                 break
             case '--snapshot':
                 if (args.command == 'session') args.sessionSnapshot = argv[++i]
@@ -3716,6 +3760,8 @@ Session options:
   --list              List active sessions
   --shell NAME        Shell/REPL to use
   --kill ID           Terminate session
+  --boost ID          Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
+  --unboost ID        Unboost session back to 1 vCPU
   --snapshot ID       Create snapshot of session
   --restore ID        Restore session from snapshot
 

@@ -231,6 +231,7 @@ data class Args(
     var apiKey: String? = null,
     var network: String? = null,
     var vcpu: Int = 0,
+    var vcpuSpecified: Boolean = false,
     val env: MutableList<String> = mutableListOf(),
     val files: MutableList<String> = mutableListOf(),
     var artifacts: Boolean = false,
@@ -238,6 +239,8 @@ data class Args(
     var sessionList: Boolean = false,
     var sessionShell: String? = null,
     var sessionKill: String? = null,
+    var sessionBoost: String? = null,
+    var sessionUnboost: String? = null,
     var serviceList: Boolean = false,
     var serviceName: String? = null,
     var servicePorts: String? = null,
@@ -474,6 +477,23 @@ fun cmdSession(args: Args) {
     if (args.sessionKill != null) {
         apiRequestDestructive("/sessions/${pathSeg(args.sessionKill)}", "DELETE", null, publicKey, secretKey)
         println("${GREEN}Session terminated: ${args.sessionKill}${RESET}")
+        return
+    }
+
+    if (args.sessionBoost != null) {
+        val vcpu = if (args.vcpuSpecified) args.vcpu else 2
+        if (vcpu < 1 || vcpu > 8) {
+            System.err.println("${RED}Error: vCPU must be between 1 and 8${RESET}")
+            exitProcess(1)
+        }
+        apiRequest("/sessions/${pathSeg(args.sessionBoost)}/boost", "POST", mapOf("vcpu" to vcpu), publicKey, secretKey)
+        println("${GREEN}Session boosted to $vcpu vCPU: ${args.sessionBoost}${RESET}")
+        return
+    }
+
+    if (args.sessionUnboost != null) {
+        apiRequest("/sessions/${pathSeg(args.sessionUnboost)}/unboost", "POST", null, publicKey, secretKey)
+        println("${GREEN}Session unboosted: ${args.sessionUnboost}${RESET}")
         return
     }
 
@@ -2000,7 +2020,19 @@ fun parseArgs(args: Array<String>): Args {
             "--json" -> result.jsonOutput = true
             "-k", "--api-key" -> result.apiKey = args[++i]
             "-n", "--network" -> result.network = args[++i]
-            "-v", "--vcpu" -> result.vcpu = args[++i].toInt()
+            "-v", "--vcpu" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: ${args[i]} requires a vCPU count (1-8)${RESET}")
+                    exitProcess(1)
+                }
+                val parsedVcpu = args[++i].toIntOrNull()
+                if (parsedVcpu == null) {
+                    System.err.println("${RED}Error: vCPU must be an integer between 1 and 8${RESET}")
+                    exitProcess(1)
+                }
+                result.vcpu = parsedVcpu
+                result.vcpuSpecified = true
+            }
             "-e", "--env" -> result.env.add(args[++i])
             "-f", "--files" -> result.files.add(args[++i])
             "-a", "--artifacts" -> result.artifacts = true
@@ -2022,6 +2054,20 @@ fun parseArgs(args: Array<String>): Args {
             }
             "-s", "--shell" -> result.sessionShell = args[++i]
             "--kill" -> result.sessionKill = args[++i]
+            "--boost" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --boost requires a session ID${RESET}")
+                    exitProcess(1)
+                }
+                result.sessionBoost = args[++i]
+            }
+            "--unboost" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("${RED}Error: --unboost requires a session ID${RESET}")
+                    exitProcess(1)
+                }
+                result.sessionUnboost = args[++i]
+            }
             "--name" -> {
                 when (result.command) {
                     "image" -> result.imageName = args[++i]
@@ -2968,6 +3014,8 @@ Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
   --kill ID         Terminate session
+  --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
+  --unboost ID      Unboost session back to 1 vCPU
 
 Service options:
   --list            List services
