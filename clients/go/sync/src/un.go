@@ -1526,7 +1526,20 @@ func ExecuteInService(creds *Credentials, serviceID, command string) (map[string
 	data := map[string]interface{}{
 		"command": command,
 	}
-	return makeRequest("POST", fmt.Sprintf("/services/%s/execute", id), creds, data)
+	result, err := makeRequest("POST", fmt.Sprintf("/services/%s/execute", id), creds, data)
+	if err != nil {
+		return nil, err
+	}
+	// POST /services/:id/execute answers 202 {"job_id", "status": "pending"};
+	// poll our job to a terminal status so callers receive real output.
+	jobID, _ := result["job_id"].(string)
+	if jobID != "" && result["stdout"] == nil {
+		if _, err := validatePathSegment(jobID, "jobID"); err != nil {
+			return nil, err
+		}
+		return WaitForJob(creds, jobID)
+	}
+	return result, nil
 }
 
 // ResizeService changes the vCPU count for a running service.
@@ -3940,7 +3953,9 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
-		if content, ok := env["content"].(string); ok {
+		if content, ok := env["env"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := env["content"].(string); ok {
 			fmt.Print(content)
 		}
 

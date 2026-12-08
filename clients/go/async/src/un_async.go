@@ -1989,7 +1989,23 @@ func ExecuteInService(creds *Credentials, serviceID, command string) <-chan Serv
 			"command": command,
 		}
 		response, err := makeRequest("POST", fmt.Sprintf("/services/%s/execute", id), creds, data)
-		resultChan <- ServiceResult{Data: response, Err: err}
+		if err != nil {
+			resultChan <- ServiceResult{Err: err}
+			return
+		}
+		// POST /services/:id/execute answers 202 {"job_id", "status": "pending"};
+		// poll our job to a terminal status so callers receive real output.
+		jobID, _ := response["job_id"].(string)
+		if jobID != "" && response["stdout"] == nil {
+			if _, err := validatePathSegment(jobID, "jobID"); err != nil {
+				resultChan <- ServiceResult{Err: err}
+				return
+			}
+			job := <-WaitForJob(creds, jobID, 0)
+			resultChan <- ServiceResult{Data: job.Data, Err: job.Err}
+			return
+		}
+		resultChan <- ServiceResult{Data: response}
 	}()
 
 	return resultChan
@@ -4191,7 +4207,9 @@ func runServiceEnv(creds *Credentials, fs *serviceFlags, opts *CLIOptions) int {
 		if result.Err != nil {
 			return cliErrorFrom(result.Err, ExitAPIError)
 		}
-		if content, ok := result.Data["content"].(string); ok {
+		if content, ok := result.Data["env"].(string); ok {
+			fmt.Print(content)
+		} else if content, ok := result.Data["content"].(string); ok {
 			fmt.Print(content)
 		}
 

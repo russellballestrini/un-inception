@@ -2504,7 +2504,16 @@ public class Un {
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/services/" + sid + "/execute", creds[0], creds[1], data);
+        Map<String, Object> response = makeRequest("POST", "/services/" + sid + "/execute", creds[0], creds[1], data);
+        // POST /services/:id/execute answers 202 {"job_id", "status": "pending"};
+        // poll our job to a terminal status so callers receive real output.
+        Object jobIdObj = response.get("job_id");
+        if (jobIdObj instanceof String && !((String) jobIdObj).isEmpty() && response.get("stdout") == null) {
+            String jobId = (String) jobIdObj;
+            validatePathSegment(jobId, "jobId");
+            return waitForJob(jobId, creds[0], creds[1], 0);
+        }
+        return response;
     }
 
     // ========================================================================

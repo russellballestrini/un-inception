@@ -2363,7 +2363,20 @@ public class UnsandboxAsync {
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("command", command);
-        return makeRequest("POST", "/services/" + sid + "/execute", creds[0], creds[1], data);
+        final String pk = creds[0];
+        final String sk = creds[1];
+        // POST /services/:id/execute answers 202 {"job_id", "status": "pending"};
+        // poll our job to a terminal status so callers receive real output.
+        return makeRequest("POST", "/services/" + sid + "/execute", pk, sk, data)
+            .thenCompose(response -> {
+                Object jobIdObj = response.get("job_id");
+                if (jobIdObj instanceof String && !((String) jobIdObj).isEmpty()
+                        && response.get("stdout") == null) {
+                    String jobId = validatePathSegment((String) jobIdObj, "jobId");
+                    return waitForJob(jobId, pk, sk, 0);
+                }
+                return CompletableFuture.completedFuture(response);
+            });
     }
 
     // ========================================================================

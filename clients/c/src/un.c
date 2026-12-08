@@ -14312,8 +14312,15 @@ char *unsandbox_image_spawn(
         return NULL;
     }
 
-    char *service_id = extract_json_string(result, "id");
+    /* POST /images/:id/spawn answers {"service_id", ...}; "id" is legacy */
+    char *service_id = extract_json_string(result, "service_id");
+    if (!service_id) {
+        service_id = extract_json_string(result, "id");
+    }
     free(result);
+    if (!service_id) {
+        set_last_error("Spawn response missing service_id");
+    }
     return service_id;
 }
 

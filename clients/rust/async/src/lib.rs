@@ -2874,7 +2874,23 @@ pub async fn execute_in_service(
         "command": command,
         "timeout": 30000
     });
-    make_request("POST", &path, creds, Some(&body)).await
+    // POST /services/:id/execute answers 202 {"job_id", "status": "pending"};
+    // poll our job to a terminal status so callers receive real output.
+    let raw: serde_json::Value = make_request("POST", &path, creds, Some(&body)).await?;
+    let has_output = ["stdout", "output"]
+        .iter()
+        .any(|k| raw.get(*k).map_or(false, |v| !v.is_null()));
+    let job_id = raw
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !job_id.is_empty() && !has_output {
+        validate_path_segment(&job_id, "job_id")?;
+        return wait_for_job(&job_id, creds, None).await;
+    }
+    let response: ExecuteResponse = serde_json::from_value(raw)?;
+    Ok(execute_response_into_result(response))
 }
 
 // =============================================================================
