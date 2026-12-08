@@ -212,10 +212,10 @@ session_create(Opts) ->
     Shell = maps:get(shell, Opts, "bash"),
     Network = maps:get(network, Opts, undefined),
     Vcpu = maps:get(vcpu, Opts, undefined),
-    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ N ++ "\"" end,
+    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
     OsJson = os_json(maps:get(os, Opts, undefined)),
-    Json = "{\"shell\":\"" ++ Shell ++ "\"" ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
+    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
     Response = api_post("/sessions", Json, Opts),
     extract_json_field(Response, "id").
 
@@ -288,9 +288,9 @@ service_create(Name, Opts) ->
     Bootstrap = maps:get(bootstrap, Opts, undefined),
     Network = maps:get(network, Opts, undefined),
     Vcpu = maps:get(vcpu, Opts, undefined),
-    PortsJson = case Ports of undefined -> ""; P -> ",\"ports\":[" ++ P ++ "]" end,
+    PortsJson = case Ports of undefined -> ""; P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]" end,
     BootstrapJson = case Bootstrap of undefined -> ""; B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
-    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ N ++ "\"" end,
+    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
     OsJson = os_json(maps:get(os, Opts, undefined)),
     Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
@@ -464,10 +464,10 @@ snapshot_clone(SnapshotId, Opts) ->
     Name = maps:get(name, Opts, undefined),
     Ports = maps:get(ports, Opts, undefined),
     Shell = maps:get(shell, Opts, undefined),
-    TypeJson = "\"type\":\"" ++ CloneType ++ "\"",
+    TypeJson = "\"type\":\"" ++ escape_json(CloneType) ++ "\"",
     NameJson = case Name of undefined -> ""; N -> ",\"name\":\"" ++ escape_json(N) ++ "\"" end,
-    PortsJson = case Ports of undefined -> ""; P -> ",\"ports\":[" ++ P ++ "]" end,
-    ShellJson = case Shell of undefined -> ""; S -> ",\"shell\":\"" ++ S ++ "\"" end,
+    PortsJson = case Ports of undefined -> ""; P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]" end,
+    ShellJson = case Shell of undefined -> ""; S -> ",\"shell\":\"" ++ escape_json(S) ++ "\"" end,
     Json = "{" ++ TypeJson ++ NameJson ++ PortsJson ++ ShellJson ++ "}",
     Response = api_post("/snapshots/" ++ SnapshotId ++ "/clone", Json, Opts),
     extract_json_field(Response, "id").
@@ -537,7 +537,7 @@ image_unlock(ImageId, Opts) ->
 %% @doc Set image visibility.
 image_set_visibility(ImageId, Visibility) -> image_set_visibility(ImageId, Visibility, #{}).
 image_set_visibility(ImageId, Visibility, Opts) ->
-    Json = "{\"visibility\":\"" ++ Visibility ++ "\"}",
+    Json = "{\"visibility\":\"" ++ escape_json(Visibility) ++ "\"}",
     Response = api_post("/images/" ++ ImageId ++ "/visibility", Json, Opts),
     not_contains_error(Response).
 
@@ -564,7 +564,7 @@ image_list_trusted(ImageId, Opts) ->
 %% @doc Transfer image ownership.
 image_transfer(ImageId, ToApiKey) -> image_transfer(ImageId, ToApiKey, #{}).
 image_transfer(ImageId, ToApiKey, Opts) ->
-    Json = "{\"to_api_key\":\"" ++ ToApiKey ++ "\"}",
+    Json = "{\"to_api_key\":\"" ++ escape_json(ToApiKey) ++ "\"}",
     Response = api_post("/images/" ++ ImageId ++ "/transfer", Json, Opts),
     not_contains_error(Response).
 
@@ -576,9 +576,9 @@ image_spawn(ImageId, Opts) ->
     Bootstrap = maps:get(bootstrap, Opts, undefined),
     Network = maps:get(network, Opts, undefined),
     NameJson = case Name of undefined -> ""; N -> "\"name\":\"" ++ escape_json(N) ++ "\"" end,
-    PortsJson = case Ports of undefined -> ""; P -> (if Name =/= undefined -> ","; true -> "" end) ++ "\"ports\":[" ++ P ++ "]" end,
+    PortsJson = case Ports of undefined -> ""; P -> (if Name =/= undefined -> ","; true -> "" end) ++ "\"ports\":[" ++ ports_json_list(P) ++ "]" end,
     BootstrapJson = case Bootstrap of undefined -> ""; B -> ",\"bootstrap\":\"" ++ escape_json(B) ++ "\"" end,
-    NetworkJson = case Network of undefined -> ""; Nn -> ",\"network\":\"" ++ Nn ++ "\"" end,
+    NetworkJson = case Network of undefined -> ""; Nn -> ",\"network\":\"" ++ escape_json(Nn) ++ "\"" end,
     Json = "{" ++ NameJson ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ "}",
     Response = api_post("/images/" ++ ImageId ++ "/spawn", Json, Opts),
     extract_json_field(Response, "id").
@@ -637,7 +637,7 @@ portal_curl_args(Path, Url, Extra, Opts) ->
     {PublicKey, SecretKey} = get_api_keys_from_opts(Opts),
     HeaderLines = [header_line_clean(L) || L <- ["User-Agent: un-cli/2.0" |
                        auth_lines(PublicKey, SecretKey, "GET", Path, "")]],
-    HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
+    HdrFile = private_temp_file("hdr", string:join([strip_header_ctl(L) || L <- HeaderLines], "\n") ++ "\n"),
     {["-s" | Extra] ++ ["-H", "@" ++ HdrFile, "-w", "\n__UN_HTTP__%{http_code}\n", Url], HdrFile}.
 
 %% Drop CR/LF and other control characters so a header value can never
@@ -936,7 +936,7 @@ build_execute_json_full(Language, Code, Opts) ->
     Vcpu = maps:get(vcpu, Opts, undefined),
     Ttl = maps:get(ttl, Opts, undefined),
     ReturnArtifacts = maps:get(return_artifacts, Opts, false),
-    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ N ++ "\"" end,
+    NetworkJson = case Network of undefined -> ""; N -> ",\"network\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
     TtlJson = case Ttl of undefined -> ""; T -> ",\"ttl\":" ++ integer_to_list(T) end,
     ArtifactsJson = if ReturnArtifacts -> ",\"return_artifacts\":true"; true -> "" end,
@@ -1161,7 +1161,7 @@ session_command(Args) ->
     Shell = get_shell_opt(Args, "bash"),
     InputFiles = get_input_files(Args),
     InputFilesJson = build_input_files_json(InputFiles),
-    Json = "{\"shell\":\"" ++ Shell ++ "\"" ++ InputFilesJson ++ cli_os_json() ++ "}",
+    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ InputFilesJson ++ cli_os_json() ++ "}",
     TmpFile = write_temp_file(Json),
     Response = curl_post(ApiKey, "/sessions", TmpFile),
     file:delete(TmpFile),
@@ -1369,7 +1369,7 @@ service_command(Args) ->
             EnvFile = get_env_file(Args),
             PortsJson = case Ports of
                 undefined -> "";
-                P -> ",\"ports\":[" ++ P ++ "]"
+                P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]"
             end,
             BootstrapJson = case Bootstrap of
                 undefined -> "";
@@ -1389,10 +1389,10 @@ service_command(Args) ->
             end,
             TypeJson = case Type of
                 undefined -> "";
-                T -> ",\"service_type\":\"" ++ T ++ "\""
+                T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
             end,
             InputFilesJson = build_input_files_json(InputFiles),
-            Json = "{\"name\":\"" ++ Name ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ TypeJson ++ InputFilesJson ++ cli_os_json() ++ "}",
+            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ TypeJson ++ InputFilesJson ++ cli_os_json() ++ "}",
             TmpFile = write_temp_file(Json),
             Response = curl_post(ApiKey, "/services", TmpFile),
             file:delete(TmpFile),
@@ -1477,18 +1477,18 @@ build_clone_json(undefined, _, _, _) ->
     io:format(standard_error, "\033[31mError: --type required (session or service)\033[0m~n", []),
     halt(1);
 build_clone_json(Type, Name, Shell, Ports) ->
-    TypeJson = "{\"type\":\"" ++ Type ++ "\"",
+    TypeJson = "{\"type\":\"" ++ escape_json(Type) ++ "\"",
     NameJson = case Name of
         undefined -> "";
         N -> ",\"name\":\"" ++ escape_json(N) ++ "\""
     end,
     ShellJson = case Shell of
         undefined -> "";
-        S -> ",\"shell\":\"" ++ S ++ "\""
+        S -> ",\"shell\":\"" ++ escape_json(S) ++ "\""
     end,
     PortsJson = case Ports of
         undefined -> "";
-        P -> ",\"ports\":[" ++ P ++ "]"
+        P -> ",\"ports\":[" ++ ports_json_list(P) ++ "]"
     end,
     TypeJson ++ NameJson ++ ShellJson ++ PortsJson ++ "}".
 
@@ -1563,7 +1563,7 @@ image_command(["--publish", SourceId | Rest]) ->
 
 image_command(["--visibility", ImageId, Mode | _]) ->
     {PublicKey, SecretKey} = get_api_keys(),
-    Payload = "{\"visibility\":\"" ++ Mode ++ "\"}",
+    Payload = "{\"visibility\":\"" ++ escape_json(Mode) ++ "\"}",
     api_request("/images/" ++ ImageId ++ "/visibility", "POST", Payload, PublicKey, SecretKey),
     io:format("\033[32mImage visibility set to ~s\033[0m~n", [Mode]),
     halt(0);
@@ -1622,7 +1622,7 @@ build_spawn_json(Name, Ports) ->
     end,
     Parts2 = case Ports of
         undefined -> Parts1;
-        P -> ["\"ports\":[" ++ P ++ "]" | Parts1]
+        P -> ["\"ports\":[" ++ ports_json_list(P) ++ "]" | Parts1]
     end,
     "{" ++ string:join(lists:reverse(Parts2), ",") ++ "}".
 
@@ -1765,7 +1765,7 @@ key_validate_post(PublicKey, SecretKey) ->
     end,
     HeaderLines = ["Authorization: Bearer " ++ PublicKey,
                    "Content-Type: application/json"] ++ SigLines,
-    HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
+    HdrFile = private_temp_file("hdr", string:join([strip_header_ctl(L) || L <- HeaderLines], "\n") ++ "\n"),
     DumpFile = private_temp_file("resp", ""),
     Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
           sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
@@ -2148,7 +2148,7 @@ rotate_post(PublicKey, SecretKey, Otp, Challenge) ->
                    "X-Timestamp: " ++ Timestamp,
                    "X-Signature: " ++ Signature,
                    "Content-Type: application/json"] ++ SudoLines,
-    HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
+    HdrFile = private_temp_file("hdr", string:join([strip_header_ctl(L) || L <- HeaderLines], "\n") ++ "\n"),
     DumpFile = private_temp_file("resp", ""),
     Cmd = "curl -s --connect-timeout 30 --max-time " ++ ?CURL_MAX_TIME ++ " -X POST -w '\\n%{http_code}' -D " ++
           sh_quote(DumpFile) ++ " -H @" ++ sh_quote(HdrFile) ++
@@ -2338,7 +2338,7 @@ signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body, Opts) ->
     end,
     HeaderLines = auth_lines(PublicKey, SecretKey, Method, Endpoint, BodyStr)
                   ++ maps:get(headers, Opts, []) ++ TypeLines,
-    HdrFile = private_temp_file("hdr", string:join(HeaderLines, "\n") ++ "\n"),
+    HdrFile = private_temp_file("hdr", string:join([strip_header_ctl(L) || L <- HeaderLines], "\n") ++ "\n"),
     BodyFile = case Body of undefined -> undefined; _ -> private_temp_file("body", Body) end,
     BodyArgs = case BodyFile of
         undefined -> "";
@@ -2668,8 +2668,27 @@ ext_to_lang(".fth") -> {ok, "forth"};
 ext_to_lang(".ps1") -> {ok, "powershell"};
 ext_to_lang(Ext) -> {error, Ext}.
 
+escape_json(Str) when is_binary(Str) ->
+    escape_json(binary_to_list(Str), []);
 escape_json(Str) ->
     escape_json(Str, []).
+
+%% Ports go into JSON unquoted, so every CSV token must be an integer 1..65535.
+ports_json_list(Ports) when is_binary(Ports) ->
+    ports_json_list(binary_to_list(Ports));
+ports_json_list(Ports) ->
+    Tokens = [string:trim(T) || T <- string:split(Ports, ",", all)],
+    case Tokens =/= [] andalso lists:all(fun valid_port_token/1, Tokens) of
+        true -> string:join([integer_to_list(list_to_integer(T)) || T <- Tokens], ",");
+        false ->
+            io:format(standard_error, "\033[31mError: invalid --ports value (expected comma-separated integers 1-65535)\033[0m~n", []),
+            halt(1)
+    end.
+
+valid_port_token(T) ->
+    length(T) >= 1 andalso length(T) =< 5
+        andalso lists:all(fun(C) -> C >= $0 andalso C =< $9 end, T)
+        andalso list_to_integer(T) >= 1 andalso list_to_integer(T) =< 65535.
 
 escape_json([], Acc) ->
     lists:reverse(Acc);
@@ -2737,6 +2756,12 @@ curl_delete(ApiKey, Endpoint) ->
 %% Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 handle_sudo_challenge(Response, Method, Endpoint, Body) ->
     ChallengeId = extract_json_field(Response, "challenge_id"),
+    case stdin_is_tty() of
+        true -> ok;
+        false ->
+            io:format(standard_error, "\033[31mError: confirmation required but stdin is not a terminal; re-run interactively\033[0m~n", []),
+            halt(1)
+    end,
     io:format(standard_error, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m~n", []),
     io:format(standard_error, "Enter OTP: ", []),
     case io:get_line("") of

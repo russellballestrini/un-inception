@@ -97,6 +97,21 @@ namespace eval Un {
         return $LAST_ERROR
     }
 
+    # Strip control characters (CR/LF/NUL/DEL...) from every header name and
+    # value so a key, OTP or challenge id can never inject extra headers.
+    proc header_clean {val} {
+        regsub -all {[\x00-\x1f\x7f]} $val "" val
+        return $val
+    }
+
+    proc clean_headers {headers} {
+        set out {}
+        foreach item $headers {
+            lappend out [header_clean $item]
+        }
+        return $out
+    }
+
     proc set_error {msg} {
         variable LAST_ERROR
         set LAST_ERROR $msg
@@ -260,7 +275,7 @@ namespace eval Un {
             lappend headers X-Sudo-OTP $otp X-Sudo-Challenge $challenge
         }
         if {[catch {
-            set token [::http::geturl "${API_BASE}${endpoint}" -method POST -headers $headers \
+            set token [::http::geturl "${API_BASE}${endpoint}" -method POST -headers [clean_headers $headers] \
                 -type application/json -query $body -timeout 120000]
         } err]} {
             return [list 0 "{\"error\": \"[string map {\\ \\\\ \" \\\"} $err]\"}" ""]
@@ -477,11 +492,11 @@ namespace eval Un {
         set url "${API_BASE}${endpoint}"
 
         if {$method eq "GET"} {
-            set token [::http::geturl $url -headers $headers -timeout 300000]
+            set token [::http::geturl $url -headers [clean_headers $headers] -timeout 300000]
         } elseif {$method eq "DELETE" && $body eq ""} {
-            set token [::http::geturl $url -method DELETE -headers $headers -timeout 300000]
+            set token [::http::geturl $url -method DELETE -headers [clean_headers $headers] -timeout 300000]
         } else {
-            set token [::http::geturl $url -method $method -headers $headers -query $body -timeout 300000]
+            set token [::http::geturl $url -method $method -headers [clean_headers $headers] -query $body -timeout 300000]
         }
 
         set ncode [::http::ncode $token]
@@ -1124,7 +1139,7 @@ namespace eval Un {
         set path "/logs/$source"
         set headers [portal_headers $path $public_key $secret_key]
         set url "${PORTAL_BASE}${path}[logs_query lines $lines since $since grep $grep level $level]"
-        set token [::http::geturl $url -headers $headers -timeout 120000 -binary 1]
+        set token [::http::geturl $url -headers [clean_headers $headers] -timeout 120000 -binary 1]
         set status [::http::status $token]
         set ncode [::http::ncode $token]
         set body [encoding convertfrom utf-8 [::http::data $token]]
@@ -1255,7 +1270,7 @@ namespace eval Un {
             set stream_seen [clock seconds]
             set started [clock seconds]
             # HTTP/1.0 so the stream arrives unchunked, closed by the server.
-            if {[catch {::http::geturl $url -headers $headers -protocol 1.0 -binary 1 \
+            if {[catch {::http::geturl $url -headers [clean_headers $headers] -protocol 1.0 -binary 1 \
                     -handler [list ::Un::stream_handler $callback] -command ::Un::stream_done} token]} {
                 puts stderr "Error: Stream error: $token"
                 return 1
@@ -1443,7 +1458,7 @@ Requires a partner API key with log access enabled."
             lappend headers X-Signature $signature
         }
 
-        set token [::http::geturl "$API_BASE/keys/validate" -method POST -headers $headers -timeout 30000]
+        set token [::http::geturl "$API_BASE/keys/validate" -method POST -headers [clean_headers $headers] -timeout 30000]
         set ncode [::http::ncode $token]
         set response [::http::data $token]
         ::http::cleanup $token

@@ -392,6 +392,18 @@ fn curl_capture(cmd string, body string) CurlResponse {
 // Quote a value for a curl -K config file: double-quoted with \ and "
 // escaped; CR/LF and every other control byte (< 0x20, 0x7f) are dropped so
 // a value can never start a new directive or smuggle terminal escapes.
+// Drop control bytes (< 0x20 and 0x7f) so a header value can never carry CR/LF.
+fn strip_header_ctl(s string) string {
+	mut b := []u8{cap: s.len}
+	for c in s.bytes() {
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b << c
+	}
+	return b.bytestr()
+}
+
 fn curl_cfg_quote(s string) string {
 	mut b := []u8{cap: s.len + 2}
 	b << `"`
@@ -548,6 +560,12 @@ fn extract_json_string(json string, key string) string {
 
 fn handle_sudo_challenge(response_data string, meth string, endpoint string, body string, public_key string, secret_key string) bool {
 	challenge_id := extract_json_string(response_data, 'challenge_id')
+
+	// Never read an OTP from piped / redirected stdin.
+	if os.is_atty(0) <= 0 {
+		eprintln('${red}Error: confirmation required but stdin is not a terminal; re-run interactively${reset}')
+		return false
+	}
 
 	eprintln('${yellow}Confirmation required. Check your email for a one-time code.${reset}')
 	eprint('Enter OTP: ')
@@ -2302,13 +2320,13 @@ fn post_rotate_secret(pub_key string, secret_key string, otp string, challenge s
 	message := '${ts}:POST:${path}:${body}'
 	signature := hmac.new(secret_key.bytes(), message.bytes(), sha256.sum, sha256.block_size).hex()
 	mut header := http.new_header()
-	header.add_custom('Authorization', 'Bearer ${pub_key}') or {}
+	header.add_custom('Authorization', 'Bearer ${strip_header_ctl(pub_key)}') or {}
 	header.add_custom('X-Timestamp', '${ts}') or {}
 	header.add_custom('X-Signature', signature) or {}
 	header.add_custom('Content-Type', 'application/json') or {}
 	if otp != '' {
-		header.add_custom('X-Sudo-OTP', otp) or {}
-		header.add_custom('X-Sudo-Challenge', challenge) or {}
+		header.add_custom('X-Sudo-OTP', strip_header_ctl(otp)) or {}
+		header.add_custom('X-Sudo-Challenge', strip_header_ctl(challenge)) or {}
 	}
 	resp := http.fetch(http.FetchConfig{
 		url:            '${api_base}${path}'

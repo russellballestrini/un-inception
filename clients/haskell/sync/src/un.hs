@@ -184,6 +184,21 @@ extToLang ext = lookup ext extMap
              , (".fth", "forth"), (".ps1", "powershell")
              ]
 
+-- Ports go into JSON unquoted, so every CSV token must be an integer 1..65535.
+-- Anything else aborts (stderr, exit 1) before a request body is built.
+portsCsv :: String -> String
+portsCsv raw
+  | not (null toks) && all validPort toks = intercalate "," (map (show . (read :: String -> Int)) toks)
+  | otherwise = errorWithoutStackTrace "Error: invalid --ports value (expected comma-separated integers 1-65535)"
+  where
+    toks = map trimSp (splitComma raw)
+    trimSp = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
+    splitComma str = case break (== ',') str of
+      (a, ',' : rest) -> a : splitComma rest
+      (a, _) -> [a]
+    validPort t = not (null t) && length t <= 5 && all isDigit t
+                  && let n = read t :: Int in n >= 1 && n <= 65535
+
 -- Escape JSON string
 escapeJSON :: String -> String
 escapeJSON = concatMap escape
@@ -588,8 +603,8 @@ sessionCreateWithOs targetOs shell network = do
   osJson <- osJsonFor targetOs
   apiKey <- getApiKey
   let shellVal = maybe "bash" id shell
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") network
-  let json = "{\"shell\":\"" ++ shellVal ++ "\"" ++ networkJson ++ osJson ++ "}"
+  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
+  let json = "{\"shell\":\"" ++ escapeJSON shellVal ++ "\"" ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
   return $ extractJsonString stdout "id"
 
@@ -657,9 +672,9 @@ serviceCreateWithOs :: Maybe String -> String -> Maybe String -> Maybe String ->
 serviceCreateWithOs targetOs name ports bootstrap network = do
   osJson <- osJsonFor targetOs
   apiKey <- getApiKey
-  let portsJson = maybe "" (\p -> ",\"ports\":[" ++ p ++ "]") ports
+  let portsJson = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") ports
   let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") network
+  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJson ++ bootstrapJson ++ networkJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
   return $ extractJsonString stdout "id"
@@ -811,10 +826,10 @@ snapshotUnlock snapshotId = do
 snapshotClone :: String -> String -> Maybe String -> Maybe String -> Maybe String -> IO (Maybe String)
 snapshotClone snapshotId cloneType name ports shell = do
   apiKey <- getApiKey
-  let typeJson = "\"type\":\"" ++ cloneType ++ "\""
+  let typeJson = "\"type\":\"" ++ escapeJSON cloneType ++ "\""
   let nameJson = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") name
-  let portsJson = maybe "" (\p -> ",\"ports\":[" ++ p ++ "]") ports
-  let shellJson = maybe "" (\s -> ",\"shell\":\"" ++ s ++ "\"") shell
+  let portsJson = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") ports
+  let shellJson = maybe "" (\s -> ",\"shell\":\"" ++ escapeJSON s ++ "\"") shell
   let json = "{" ++ typeJson ++ nameJson ++ portsJson ++ shellJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/snapshots/" ++ snapshotId ++ "/clone") json
   return $ extractJsonString stdout "id"
@@ -842,7 +857,7 @@ imagePublish sourceType sourceId name description = do
   apiKey <- getApiKey
   let nameJson = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") name
   let descJson = maybe "" (\d -> ",\"description\":\"" ++ escapeJSON d ++ "\"") description
-  let json = "{\"source_type\":\"" ++ sourceType ++ "\",\"source_id\":\"" ++ sourceId ++ "\"" ++ nameJson ++ descJson ++ "}"
+  let json = "{\"source_type\":\"" ++ escapeJSON sourceType ++ "\",\"source_id\":\"" ++ escapeJSON sourceId ++ "\"" ++ nameJson ++ descJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
   return $ extractJsonString stdout "id"
 
@@ -873,7 +888,7 @@ imageUnlock imageId = do
 imageSetVisibility :: String -> String -> IO Bool
 imageSetVisibility imageId visibility = do
   apiKey <- getApiKey
-  let json = "{\"visibility\":\"" ++ visibility ++ "\"}"
+  let json = "{\"visibility\":\"" ++ escapeJSON visibility ++ "\"}"
   (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/visibility") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
@@ -904,7 +919,7 @@ imageListTrusted imageId = do
 imageTransfer :: String -> String -> IO Bool
 imageTransfer imageId toApiKey = do
   apiKey <- getApiKey
-  let json = "{\"to_api_key\":\"" ++ toApiKey ++ "\"}"
+  let json = "{\"to_api_key\":\"" ++ escapeJSON toApiKey ++ "\"}"
   (exitCode, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/transfer") json
   return $ exitCode == ExitSuccess && not ("\"error\"" `isPrefixOf` dropWhile (/= '"') stdout)
 
@@ -913,9 +928,9 @@ imageSpawn :: String -> Maybe String -> Maybe String -> Maybe String -> Maybe St
 imageSpawn imageId name ports bootstrap network = do
   apiKey <- getApiKey
   let nameJson = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") name
-  let portsJson = maybe "" (\p -> (if null nameJson then "" else ",") ++ "\"ports\":[" ++ p ++ "]") ports
+  let portsJson = maybe "" (\p -> (if null nameJson then "" else ",") ++ "\"ports\":[" ++ portsCsv p ++ "]") ports
   let bootstrapJson = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") bootstrap
-  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") network
+  let networkJson = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") network
   let json = "{" ++ nameJson ++ portsJson ++ bootstrapJson ++ networkJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images/" ++ imageId ++ "/spawn") json
   return $ extractJsonString stdout "id"
@@ -1278,11 +1293,11 @@ executeCommand opts = do
                   where fileToJSON _ = "" -- simplified for now
 
   let artifactsJSON = if exArtifacts opts then ",\"return_artifacts\":true" else ""
-  let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") (exNetwork opts)
+  let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (exNetwork opts)
   let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (exVcpu opts)
 
   osJSON <- cliOsJson
-  let json = "{\"language\":\"" ++ lang ++ "\",\"code\":\"" ++ escapeJSON code ++ "\""
+  let json = "{\"language\":\"" ++ escapeJSON lang ++ "\",\"code\":\"" ++ escapeJSON code ++ "\""
              ++ envJSON ++ filesJSON ++ artifactsJSON ++ networkJSON ++ vcpuJSON ++ osJSON ++ "}"
 
   -- Call API
@@ -1323,7 +1338,7 @@ sessionCommand opts = do
       putStrLn stdout
     SessionCreate -> do
       let shell = maybe "bash" id (sessShell opts)
-      let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") (sessNetwork opts)
+      let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (sessNetwork opts)
       let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (sessVcpu opts)
       -- Input files
       filesJSON <- if null (sessFiles opts)
@@ -1333,11 +1348,11 @@ sessionCommand opts = do
             content <- BS.readFile f
             let b64 = BSC.unpack $ B64.encode content
             let fname = takeFileName f
-            return $ "{\"filename\":\"" ++ fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
+            return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
             ) (sessFiles opts)
           return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
       osJSON <- cliOsJson
-      let json = "{\"shell\":\"" ++ shell ++ "\"" ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
+      let json = "{\"shell\":\"" ++ escapeJSON shell ++ "\"" ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
       (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
       putStrLn $ yellow ++ "Session created (WebSocket required for interactivity)" ++ reset
       putStrLn stdout
@@ -1485,15 +1500,15 @@ serviceCommand opts = do
           hPutStrLn stderr "Error: --name required to create service"
           exitFailure
         Just name -> do
-          let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ p ++ "]") (svcPorts opts)
-          let typeJSON = maybe "" (\t -> ",\"service_type\":\"" ++ t ++ "\"") (svcType opts)
+          let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") (svcPorts opts)
+          let typeJSON = maybe "" (\t -> ",\"service_type\":\"" ++ escapeJSON t ++ "\"") (svcType opts)
           let bootstrapJSON = maybe "" (\b -> ",\"bootstrap\":\"" ++ escapeJSON b ++ "\"") (svcBootstrap opts)
           bootstrapContentJSON <- case svcBootstrapFile opts of
             Just f -> do
               content <- readFile f
               return $ ",\"bootstrap_content\":\"" ++ escapeJSON content ++ "\""
             Nothing -> return ""
-          let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ n ++ "\"") (svcNetwork opts)
+          let networkJSON = maybe "" (\n -> ",\"network\":\"" ++ escapeJSON n ++ "\"") (svcNetwork opts)
           let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (svcVcpu opts)
           -- Input files
           filesJSON <- if null (svcFiles opts)
@@ -1503,11 +1518,11 @@ serviceCommand opts = do
                 content <- BS.readFile f
                 let b64 = BSC.unpack $ B64.encode content
                 let fname = takeFileName f
-                return $ "{\"filename\":\"" ++ fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
+                return $ "{\"filename\":\"" ++ escapeJSON fname ++ "\",\"content_base64\":\"" ++ b64 ++ "\"}"
                 ) (svcFiles opts)
               return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
           osJSON <- cliOsJson
-          let json = "{\"name\":\"" ++ name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
+          let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
           (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
           putStrLn $ green ++ "Service created" ++ reset
           putStrLn stdout
@@ -1748,6 +1763,13 @@ data SudoResult = SudoSuccess String | SudoError String | SudoCancelled
 handleSudoChallenge :: String -> String -> String -> String -> IO SudoResult
 handleSudoChallenge response method endpoint body = do
   let challengeId = extractJsonString response "challenge_id"
+
+  isTty <- hIsTerminalDevice stdin
+  if not isTty
+    then do
+      hPutStrLn stderr $ red ++ "Error: confirmation required but stdin is not a terminal; re-run interactively" ++ reset
+      exitFailure
+    else return ()
 
   hPutStrLn stderr $ yellow ++ "Confirmation required. Check your email for a one-time code." ++ reset
   hPutStr stderr "Enter OTP: "
@@ -2049,8 +2071,8 @@ snapshotCommand opts = do
           exitFailure
         Just cloneType -> do
           let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\",") (snapCloneName opts)
-          let portsJSON = maybe "" (\p -> "\"ports\":[" ++ p ++ "],") (snapClonePorts opts)
-          let json = "{\"type\":\"" ++ cloneType ++ "\"," ++ nameJSON ++ portsJSON ++ "}"
+          let portsJSON = maybe "" (\p -> "\"ports\":[" ++ portsCsv p ++ "],") (snapClonePorts opts)
+          let json = "{\"type\":\"" ++ escapeJSON cloneType ++ "\"," ++ nameJSON ++ portsJSON ++ "}"
           hPutStrLn stderr $ "Cloning snapshot " ++ sid ++ " to create new " ++ cloneType ++ "..."
           (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/snapshots/") ++ sid ++ "/clone") json
           putStrLn $ green ++ "Snapshot cloned" ++ reset
@@ -2093,7 +2115,7 @@ imageCommand opts = do
           exitFailure
         Just sourceType -> do
           let nameJSON = maybe "" (\n -> ",\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
-          let json = "{\"source_type\":\"" ++ sourceType ++ "\",\"source_id\":\"" ++ sourceId ++ "\"" ++ nameJSON ++ "}"
+          let json = "{\"source_type\":\"" ++ escapeJSON sourceType ++ "\",\"source_id\":\"" ++ escapeJSON sourceId ++ "\"" ++ nameJSON ++ "}"
           (_, stdout, _) <- curlPost apiKey (apiBase ++ "/images") json
           putStrLn $ green ++ "Image published" ++ reset
           putStrLn stdout
@@ -2103,12 +2125,12 @@ imageCommand opts = do
           hPutStrLn stderr $ red ++ "Error: --visibility requires MODE (private, unlisted, or public)" ++ reset
           exitFailure
         Just mode -> do
-          let json = "{\"visibility\":\"" ++ mode ++ "\"}"
+          let json = "{\"visibility\":\"" ++ escapeJSON mode ++ "\"}"
           (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/visibility") json
           putStrLn $ green ++ "Image visibility set to " ++ mode ++ ": " ++ iid ++ reset
     ImageSpawn iid -> do
       let nameJSON = maybe "" (\n -> "\"name\":\"" ++ escapeJSON n ++ "\"") (imgName opts)
-      let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ p ++ "]") (imgPorts opts)
+      let portsJSON = maybe "" (\p -> ",\"ports\":[" ++ portsCsv p ++ "]") (imgPorts opts)
       let json = if null nameJSON then "{" ++ (if null portsJSON then "" else drop 1 portsJSON) ++ "}"
                  else "{" ++ nameJSON ++ portsJSON ++ "}"
       (_, stdout, _) <- curlPost apiKey ((apiBase ++ "/images/") ++ iid ++ "/spawn") json

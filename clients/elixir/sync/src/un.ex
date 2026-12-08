@@ -376,7 +376,7 @@ defmodule Un do
     vcpu = Keyword.get(opts, :vcpu)
     input_files = Keyword.get(opts, :input_files, [])
 
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -502,10 +502,10 @@ defmodule Un do
     vcpu = Keyword.get(opts, :vcpu)
     input_files = Keyword.get(opts, :input_files, [])
 
-    ports_json = if ports, do: ",\"ports\":[#{ports}]", else: ""
+    ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     domains_json = if domains, do: ",\"domains\":\"#{escape_json(domains)}\"", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -754,10 +754,10 @@ defmodule Un do
     ports = Keyword.get(opts, :ports)
     shell = Keyword.get(opts, :shell)
 
-    type_json = "\"type\":\"#{clone_type}\""
+    type_json = "\"type\":\"#{escape_json(clone_type)}\""
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
-    ports_json = if ports, do: ",\"ports\":[#{ports}]", else: ""
-    shell_json = if shell, do: ",\"shell\":\"#{shell}\"", else: ""
+    ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
+    shell_json = if shell, do: ",\"shell\":\"#{escape_json(shell)}\"", else: ""
     json = "{#{type_json}#{name_json}#{ports_json}#{shell_json}}"
     response = api_post("/snapshots/#{snapshot_id}/clone", json, opts)
     extract_json_value(response, "id")
@@ -913,9 +913,9 @@ defmodule Un do
     network = Keyword.get(opts, :network)
 
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
-    ports_json = if ports, do: "#{if name, do: ",", else: ""}\"ports\":[#{ports}]", else: ""
+    ports_json = if ports, do: "#{if name, do: ",", else: ""}\"ports\":[#{ports_json_list(ports)}]", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     json = "{#{name_json}#{ports_json}#{bootstrap_json}#{network_json}}"
     response = api_post("/images/#{image_id}/spawn", json, opts)
     extract_json_value(response, "id")
@@ -1430,7 +1430,7 @@ defmodule Un do
     input_files = Keyword.get(opts, :input_files, [])
     return_artifacts = Keyword.get(opts, :return_artifacts, false)
 
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     ttl_json = if ttl, do: ",\"ttl\":#{ttl}", else: ""
     env_json = if env != [], do: ",\"env\":{" <> Enum.map_join(env, ",", fn {k, v} -> "\"#{escape_json(k)}\":\"#{escape_json(v)}\"" end) <> "}", else: ""
@@ -1652,7 +1652,7 @@ defmodule Un do
     vcpu = get_opt(args, "-v", nil, nil)
     input_files = get_all_opts(args, "-f")
 
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
     input_files_json = build_input_files_json(input_files)
 
@@ -1898,7 +1898,7 @@ defmodule Un do
     envs = get_all_opts(args, "-e")
     env_file = get_opt(args, "--env-file", nil, nil)
 
-    ports_json = if ports, do: ",\"ports\":[#{ports}]", else: ""
+    ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     bootstrap_json = if bootstrap, do: ",\"bootstrap\":\"#{escape_json(bootstrap)}\"", else: ""
     bootstrap_content_json = if bootstrap_file do
       case File.read(bootstrap_file) do
@@ -1910,9 +1910,9 @@ defmodule Un do
     else
       ""
     end
-    network_json = if network, do: ",\"network\":\"#{network}\"", else: ""
+    network_json = if network, do: ",\"network\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{vcpu}", else: ""
-    type_json = if service_type, do: ",\"service_type\":\"#{service_type}\"", else: ""
+    type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Process.get(:target_os))
@@ -1980,10 +1980,10 @@ defmodule Un do
       System.halt(1)
     end
 
-    type_json = "\"type\":\"#{clone_type}\""
+    type_json = "\"type\":\"#{escape_json(clone_type)}\""
     name_json = if name, do: ",\"name\":\"#{escape_json(name)}\"", else: ""
-    shell_json = if shell, do: ",\"shell\":\"#{shell}\"", else: ""
-    ports_json = if ports, do: ",\"ports\":[#{ports}]", else: ""
+    shell_json = if shell, do: ",\"shell\":\"#{escape_json(shell)}\"", else: ""
+    ports_json = if ports, do: ",\"ports\":[#{ports_json_list(ports)}]", else: ""
     json = "{#{type_json}#{name_json}#{shell_json}#{ports_json}}"
 
     response = curl_post(api_key, "/snapshots/#{snapshot_id}/clone", json)
@@ -2076,7 +2076,7 @@ defmodule Un do
     name = get_opt(rest, "--name", nil, nil)
     ports = get_opt(rest, "--ports", nil, nil)
     name_json = if name, do: "\"name\":\"#{escape_json(name)}\"", else: ""
-    ports_json = if ports, do: "\"ports\":[#{ports}]", else: ""
+    ports_json = if ports, do: "\"ports\":[#{ports_json_list(ports)}]", else: ""
     parts = [name_json, ports_json] |> Enum.filter(&(&1 != "")) |> Enum.join(",")
     json = "{#{parts}}"
     response = curl_post(api_key, "/images/#{image_id}/spawn", json)
@@ -2792,6 +2792,29 @@ defmodule Un do
     end)
   end
 
+  # Ports go into JSON unquoted, so every token must be an integer 1..65535.
+  defp ports_json_list(ports) do
+    tokens =
+      case ports do
+        l when is_list(l) -> Enum.map(l, &to_string/1)
+        p -> p |> to_string() |> String.split(",")
+      end
+      |> Enum.map(&String.trim/1)
+
+    valid =
+      tokens != [] and
+        Enum.all?(tokens, fn t ->
+          Regex.match?(~r/\A[0-9]{1,5}\z/, t) and String.to_integer(t) in 1..65535
+        end)
+
+    if valid do
+      tokens |> Enum.map(&Integer.to_string(String.to_integer(&1))) |> Enum.join(",")
+    else
+      IO.puts(:stderr, "#{@red}Error: invalid --ports value (expected comma-separated integers 1-65535)#{@reset}")
+      System.halt(1)
+    end
+  end
+
   defp read_and_base64(filepath) do
     case File.read(filepath) do
       {:ok, content} -> Base.encode64(content)
@@ -2845,7 +2868,7 @@ defmodule Un do
       auth_lines(public_key, secret_key, method, endpoint, body || "") ++
         Keyword.get(opts, :headers, []) ++ type_lines
 
-    hdr_file = private_temp_file("hdr", Enum.join(header_lines, "\n") <> "\n")
+    hdr_file = private_temp_file("hdr", Enum.join(Enum.map(header_lines, &header_value/1), "\n") <> "\n")
     body_file = if body, do: private_temp_file("body", body)
     dump_file = private_temp_file("resp", "")
 
@@ -3105,6 +3128,11 @@ defmodule Un do
   defp handle_sudo_challenge(response, method, endpoint, body) do
     challenge_id = extract_json_value(response, "challenge_id")
 
+    if not stdin_is_tty?() do
+      IO.puts(:stderr, "#{@red}Error: confirmation required but stdin is not a terminal; re-run interactively#{@reset}")
+      System.halt(1)
+    end
+
     IO.puts(:stderr, "#{@yellow}Confirmation required. Check your email for a one-time code.#{@reset}")
     IO.write(:stderr, "Enter OTP: ")
 
@@ -3118,7 +3146,7 @@ defmodule Un do
       {:error, :cancelled}
     else
       # Retry the same request: same body, fresh signature, sudo headers.
-      sudo_lines = ["X-Sudo-OTP: #{otp}"] ++ if(challenge_id, do: ["X-Sudo-Challenge: #{challenge_id}"], else: [])
+      sudo_lines = ["X-Sudo-OTP: #{header_value(otp)}"] ++ if(challenge_id, do: ["X-Sudo-Challenge: #{header_value(challenge_id)}"], else: [])
       retry_body = if body in [nil, ""], do: nil, else: body
       output = signed_curl(get_api_keys(), method, endpoint, retry_body, headers: sudo_lines)
 
