@@ -2582,7 +2582,7 @@ void cmd_execute(const string& source_file, const vector<string>& envs, const ve
             if (exit_code == 0) exit_code = 1;
         }
     }
-    exit(exit_code);
+    exit(exit_code == 0 ? 0 : (exit_code >= 1 && exit_code <= 255 ? exit_code : 1));
 }
 
 void cmd_session(bool list, const string& kill, const string& shell, const string& network, int vcpu, bool tmux, bool screen, const vector<string>& files, const string& public_key, const string& secret_key) {

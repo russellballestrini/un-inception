@@ -1331,6 +1331,19 @@ class Un
             return;
         }
 
+        if (args.ServiceResize != null)
+        {
+            if (args.Vcpu < 1 || args.Vcpu > 8)
+            {
+                Console.Error.WriteLine($"{RED}Error: --resize requires --vcpu N (1-8){RESET}");
+                Environment.Exit(1);
+            }
+            var payload = new Dictionary<string, object> { ["vcpu"] = args.Vcpu };
+            ApiRequest($"/services/{Un.Seg(args.ServiceResize)}", "PATCH", payload, publicKey, secretKey);
+            Console.WriteLine($"{GREEN}Service resized to {args.Vcpu} vCPU, {args.Vcpu * 2} GB RAM{RESET}");
+            return;
+        }
+
         if (args.ServiceRedeploy != null)
         {
             var payload = new Dictionary<string, object>();
@@ -2077,6 +2090,34 @@ class Un
             sb.Append("]");
             return sb.ToString();
         }
+        // Any other map (after string): keys are escaped as JSON strings
+        if (obj is System.Collections.IDictionary anyDict)
+        {
+            var sb = new StringBuilder("{");
+            bool first = true;
+            foreach (System.Collections.DictionaryEntry de in anyDict)
+            {
+                if (!first) sb.Append(",");
+                first = false;
+                sb.Append(JsonEscape(Convert.ToString(de.Key))).Append(":").Append(ToJson(de.Value));
+            }
+            sb.Append("}");
+            return sb.ToString();
+        }
+        // Any other list/array/seq (List<string>, string[], ...) -> JSON array
+        if (obj is System.Collections.IEnumerable seq)
+        {
+            var sb = new StringBuilder("[");
+            bool first = true;
+            foreach (object item in seq)
+            {
+                if (!first) sb.Append(",");
+                first = false;
+                sb.Append(ToJson(item));
+            }
+            sb.Append("]");
+            return sb.ToString();
+        }
         return JsonEscape(obj.ToString());
     }
 
@@ -2285,6 +2326,7 @@ class Un
         public string ServiceSleep = null;
         public string ServiceWake = null;
         public string ServiceDestroy = null;
+        public string ServiceResize = null;
         public string ServiceType = null;
         public string ServiceExecute = null;
         public string ServiceCommand = null;
@@ -2458,6 +2500,7 @@ class Un
             else if (arg == "--freeze") result.ServiceSleep = args[++i];
             else if (arg == "--unfreeze") result.ServiceWake = args[++i];
             else if (arg == "--destroy") result.ServiceDestroy = args[++i];
+            else if (arg == "--resize") result.ServiceResize = args[++i];
             else if (arg == "--execute") result.ServiceExecute = args[++i];
             else if (arg == "--command") result.ServiceCommand = args[++i];
             else if (arg == "--dump-bootstrap") result.ServiceDumpBootstrap = args[++i];
@@ -3799,7 +3842,7 @@ public static class Unsandbox
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["to_api_key"] = toApiKey };
-        try { ApiCall($"/images/{Un.Seg(imageId)}/transfer", "POST", payload, pk, sk); return true; }
+        try { ApiCallWithSudo($"/images/{Un.Seg(imageId)}/transfer", "POST", payload, pk, sk); return true; }
         catch (Exception ex) { _lastError = ex.Message; return false; }
     }
 
@@ -4185,7 +4228,7 @@ public static class Unsandbox
         {
             if (!first) sb.Append(",");
             first = false;
-            sb.Append($"\"{kv.Key}\":");
+            sb.Append(Un.JsonEscape(kv.Key)).Append(":");
             sb.Append(ValueToJson(kv.Value));
         }
         sb.Append("}");
@@ -4195,9 +4238,9 @@ public static class Unsandbox
     private static string ValueToJson(object val)
     {
         if (val == null) return "null";
-        if (val is string s) return $"\"{s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r")}\"";
+        if (val is string s) return Un.JsonEscape(s);
         if (val is bool b) return b.ToString().ToLower();
-        if (val is int || val is long || val is double) return val.ToString();
+        if (val is int || val is long || val is double || val is float) return val.ToString();
         if (val is List<int> intList)
         {
             var sb = new StringBuilder("[");
@@ -4210,7 +4253,36 @@ public static class Unsandbox
             return sb.ToString();
         }
         if (val is Dictionary<string, object> dict) return ToJson(dict);
-        return $"\"{val}\"";
+        // Any other map (Dictionary<string, string>, ...): keys escaped
+        if (val is System.Collections.IDictionary anyDict)
+        {
+            var sb = new StringBuilder("{");
+            bool first = true;
+            foreach (System.Collections.DictionaryEntry de in anyDict)
+            {
+                if (!first) sb.Append(",");
+                first = false;
+                sb.Append(Un.JsonEscape(Convert.ToString(de.Key))).Append(":").Append(ValueToJson(de.Value));
+            }
+            sb.Append("}");
+            return sb.ToString();
+        }
+        // Any other list/array (List<string>, List<object>,
+        // List<Dictionary<string, string>>, ...) -> JSON array
+        if (val is System.Collections.IEnumerable seq)
+        {
+            var sb = new StringBuilder("[");
+            bool first = true;
+            foreach (object item in seq)
+            {
+                if (!first) sb.Append(",");
+                first = false;
+                sb.Append(ValueToJson(item));
+            }
+            sb.Append("]");
+            return sb.ToString();
+        }
+        return Un.JsonEscape(val.ToString());
     }
 
     /// <summary>Parse an error body as a JSON object; empty on anything else.</summary>

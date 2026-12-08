@@ -1382,6 +1382,24 @@ NSString* UNDetectLanguage(NSString* filename) {
  */
 - (NSDictionary*)apiRequestText:(NSString*)endpoint method:(NSString*)method body:(NSString*)body;
 
+/**
+ * Resize a service (PATCH /services/:id with {"vcpu": N}).
+ *
+ * @param serviceId Service ID to resize
+ * @param vcpu Number of vCPUs (1-8); RAM is 2GB per vCPU
+ * @return Response dictionary
+ */
+- (NSDictionary*)resizeService:(NSString*)serviceId vcpu:(int)vcpu;
+
+/**
+ * Redeploy a service (POST /services/:id/redeploy).
+ *
+ * @param serviceId Service ID to redeploy
+ * @param bootstrap Optional new bootstrap command (or nil)
+ * @return Response dictionary
+ */
+- (NSDictionary*)redeployService:(NSString*)serviceId bootstrap:(NSString*)bootstrap;
+
 @end
 
 @implementation UNClient
@@ -1667,6 +1685,19 @@ NSString* UNDetectLanguage(NSString* filename) {
             NSString* status = [result objectForKey:@"status"];
 
             if ([terminalStates containsObject:status]) {
+                id nested = [result objectForKey:@"result"];
+                if ([result objectForKey:@"stdout"] == nil && [nested isKindOfClass:[NSDictionary class]]) {
+                    // Job payload nests stdout/stderr/exit_code/artifacts under "result":
+                    // flatten it, keeping our top-level status/job_id authoritative.
+                    // Autoreleased factory: correct under both ARC and MRC.
+                    NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:result];
+                    [merged addEntriesFromDictionary:(NSDictionary*)nested];
+                    id topStatus = [result objectForKey:@"status"];
+                    id topJobId = [result objectForKey:@"job_id"];
+                    if (topStatus) [merged setObject:topStatus forKey:@"status"];
+                    if (topJobId) [merged setObject:topJobId forKey:@"job_id"];
+                    return merged;
+                }
                 return result;
             }
         }
@@ -1709,6 +1740,26 @@ NSString* UNDetectLanguage(NSString* filename) {
     }
 
     return result;
+}
+
+- (NSDictionary*)resizeService:(NSString*)serviceId vcpu:(int)vcpu {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    if (vcpu < 1 || vcpu > 8) {
+        return [NSDictionary dictionaryWithObjectsAndKeys:@"vcpu must be between 1 and 8", @"error", nil];
+    }
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@", serviceId];
+    NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:vcpu], @"vcpu", nil];
+    return [self apiRequest:endpoint method:@"PATCH" data:payload];
+}
+
+- (NSDictionary*)redeployService:(NSString*)serviceId bootstrap:(NSString*)bootstrap {
+    NSDictionary* idError = UNPathIdError(serviceId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/services/%@/redeploy", serviceId];
+    NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+    if (bootstrap) [payload setObject:bootstrap forKey:@"bootstrap"];
+    return [self apiRequest:endpoint method:@"POST" data:payload];
 }
 
 @end
@@ -2424,6 +2475,8 @@ void cmdService(NSArray* args) {
     NSString* sleepId = nil;
     NSString* wakeId = nil;
     NSString* destroyId = nil;
+    NSString* resizeId = nil;
+    NSString* redeployId = nil;
     NSString* name = nil;
     NSString* ports = nil;
     NSString* domains = nil;
@@ -2497,6 +2550,10 @@ void cmdService(NSArray* args) {
                 wakeId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--destroy"] && i + 1 < [args count]) {
                 destroyId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--resize"] && i + 1 < [args count]) {
+                resizeId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--redeploy"] && i + 1 < [args count]) {
+                redeployId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--name"] && i + 1 < [args count]) {
                 name = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
@@ -2517,7 +2574,7 @@ void cmdService(NSArray* args) {
                 envFile = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
-            } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
+            } else if (([arg isEqualToString:@"-v"] || [arg isEqualToString:@"--vcpu"]) && i + 1 < [args count]) {
                 vcpu = [[args objectAtIndex:++i] intValue];
             } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
                 unfreezeOnDemand = YES;
@@ -2629,6 +2686,39 @@ void cmdService(NSArray* args) {
             }
             exit(1);
         }
+        return;
+    }
+
+    if (resizeId) {
+        UNRequirePathId(resizeId);
+        if (vcpu < 1 || vcpu > 8) {
+            fprintf(stderr, "%sError: --resize requires --vcpu N (1-8)%s\n", [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@", resizeId];
+        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:[NSNumber numberWithInt:vcpu], @"vcpu", nil];
+        apiRequestCLI(endpoint, @"PATCH", payload, publicKey, secretKey);
+        printf("%sService resized to %d vCPU, %d GB RAM%s\n",
+               [GREEN UTF8String], vcpu, vcpu * 2, [RESET UTF8String]);
+        return;
+    }
+
+    if (redeployId) {
+        UNRequirePathId(redeployId);
+        NSString* endpoint = [NSString stringWithFormat:@"/services/%@/redeploy", redeployId];
+        NSMutableDictionary* payload = [NSMutableDictionary dictionary];
+        if (bootstrap) [payload setObject:bootstrap forKey:@"bootstrap"];
+        if (bootstrapFile) {
+            NSString* content = [NSString stringWithContentsOfFile:bootstrapFile encoding:NSUTF8StringEncoding error:NULL];
+            if (!content) {
+                fprintf(stderr, "%sError: Bootstrap file not found: %s%s\n",
+                        [RED UTF8String], [bootstrapFile UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            [payload setObject:content forKey:@"bootstrap_content"];
+        }
+        apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
+        printf("%sService redeployed: %s%s\n", [GREEN UTF8String], [redeployId UTF8String], [RESET UTF8String]);
         return;
     }
 
