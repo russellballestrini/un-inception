@@ -1334,7 +1334,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
        (display (curl-get api-key (format #f "/services/~a" (validate-resource-id id))))
        (newline))
       ((equal? action "logs")
-       (display (curl-get api-key (format #f "/services/~a/logs" (validate-resource-id id))))
+       (display (curl-get api-key (format #f "/services/~a/logs?all=true" (validate-resource-id id))))
        (newline))
       ((equal? action "sleep")
        (curl-post api-key (format #f "/services/~a/freeze" (validate-resource-id id)) "{}")
@@ -1437,7 +1437,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
               (type-json (if type (format #f ",\"service_type\":\"~a\"" (escape-json type)) ""))
               (unfreeze-on-demand-json (if unfreeze-on-demand ",\"unfreeze_on_demand\":true" ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json input-files-json (os-json) (network-json)))
+              (json (format #f "{\"name\":\"~a\"~a~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json unfreeze-on-demand-json (domains-json) input-files-json (os-json) (network-json)))
               (response (curl-post api-key "/services" json))
               (service-id (or (json-extract-string response "service_id")
                               (json-extract-string response "id"))))
@@ -2425,9 +2425,19 @@ Any other filter is rejected with an error."
            ((and (> (length args) 2) (equal? (cadr args) "--info"))
             (snapshot-cmd "info" (caddr args) #f #f #f #f))
            ((and (> (length args) 2) (equal? (cadr args) "--session"))
-            (snapshot-cmd "session" (caddr args) #f #f #f #f))
+            ;; --session ID [--name NAME] [--hot]: --hot -> "hot": true
+            (let* ((rest-args (cdddr args))
+                   (name-tail (member "--name" rest-args))
+                   (snap-name (and name-tail (pair? (cdr name-tail)) (cadr name-tail)))
+                   (hot (and (member "--hot" rest-args) #t)))
+              (snapshot-cmd "session" (caddr args) snap-name #f #f hot)))
            ((and (> (length args) 2) (equal? (cadr args) "--service"))
-            (snapshot-cmd "service" (caddr args) #f #f #f #f))
+            ;; --service ID [--name NAME] [--hot]: --hot -> "hot": true
+            (let* ((rest-args (cdddr args))
+                   (name-tail (member "--name" rest-args))
+                   (snap-name (and name-tail (pair? (cdr name-tail)) (cadr name-tail)))
+                   (hot (and (member "--hot" rest-args) #t)))
+              (snapshot-cmd "service" (caddr args) snap-name #f #f hot)))
            ((and (> (length args) 2) (equal? (cadr args) "--restore"))
             (snapshot-cmd "restore" (caddr args) #f #f #f #f))
            ((and (> (length args) 2) (equal? (cadr args) "--delete"))
@@ -2648,6 +2658,9 @@ Any other filter is rejected with an error."
                     ((and (pair? (cdr args)) (equal? (car args) "--type"))
                      (set! type (cadr args))
                      (loop (cddr args)))
+                    ((and (pair? (cdr args)) (equal? (car args) "--domains"))
+                     (set! *service-domains* (cadr args))
+                     (loop (cddr args)))
                     ((and (pair? (cdr args)) (equal? (car args) "-e"))
                      (set! env-vars (cons (cadr args) env-vars))
                      (loop (cddr args)))
@@ -2685,6 +2698,19 @@ Any other filter is rejected with an error."
 
 (define (os-json)
   (if *target-os* (format #f ",\"os\":\"~a\"" (escape-json *target-os*)) ""))
+
+;; service --domains a.com,b.com -> "custom_domains":["a.com","b.com"]
+(define *service-domains* #f)
+
+(define (domains-json)
+  (let ((domains (filter (lambda (d) (not (string-null? d)))
+                         (map string-trim-both
+                              (if *service-domains* (string-split *service-domains* #\,) '())))))
+    (if (null? domains)
+        ""
+        (string-append ",\"custom_domains\":["
+                       (string-join (map (lambda (d) (format #f "\"~a\"" (escape-json d))) domains) ",")
+                       "]"))))
 
 (define (normalize-os value)
   (let ((lower (string-downcase value)))

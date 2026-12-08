@@ -1423,14 +1423,17 @@ defmodule Un do
   @spec validate_keys(keyword()) :: key_info()
   def validate_keys(opts \\ []) do
     # Invalid keys answer non-2xx with a JSON status body we report, not raise on.
-    response = signed_curl(get_api_keys_from_opts(opts), "POST", "/keys/validate", "{}", check_status: false)
+    # POST /keys/validate takes an empty body; an active key answers
+    # "valid": true and/or "status": "active", with "valid_through" (ms).
+    response = signed_curl(get_api_keys_from_opts(opts), "POST", "/keys/validate", "", check_status: false)
     check_clock_drift(response)
+    valid_flag = Regex.match?(~r/"valid"\s*:\s*true/, response)
     %{
-      valid: extract_json_value(response, "status") == "valid",
+      valid: valid_flag or extract_json_value(response, "status") == "active",
       tier: extract_json_value(response, "tier"),
       rate_limit_per_minute: extract_json_int(response, "rate_per_minute"),
       concurrency_limit: extract_json_int(response, "concurrency"),
-      expires_at: extract_json_int(response, "expires_at")
+      expires_at: extract_json_int(response, "valid_through")
     }
   end
 
@@ -1769,7 +1772,7 @@ defmodule Un do
     exit_code = if exit_code == 0 and status in ["failed", "timeout", "cancelled"], do: 1, else: exit_code
 
     cond do
-      exit_code != 0 -> System.halt(exit_code)
+      exit_code != 0 -> System.halt(if exit_code > 0 and exit_code < 256, do: exit_code, else: 1)
       artifact_failures > 0 -> System.halt(1)
       true -> :ok
     end

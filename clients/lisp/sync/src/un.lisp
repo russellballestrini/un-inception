@@ -644,6 +644,18 @@
 ;; -n/--network MODE: zerotrust | semitrusted for execute/session/service, nil = API default
 (defparameter *network-mode* nil)
 
+;; service --domains a.com,b.com -> "custom_domains":["a.com","b.com"]
+(defparameter *service-domains* nil)
+
+(defun domains-json ()
+  "JSON fragment adding \"custom_domains\" to a service create body only when --domains was given."
+  (let ((domains (remove "" (mapcar (lambda (d) (string-trim '(#\Space #\Tab) d))
+                                    (uiop:split-string (or *service-domains* "") :separator '(#\,)))
+                         :test #'string=)))
+    (if domains
+        (format nil ",\"custom_domains\":[~{\"~a\"~^,~}]" (mapcar #'escape-json domains))
+        "")))
+
 (defun normalize-network (value)
   "Validate a network mode. Returns \"zerotrust\" or \"semitrusted\", nil on invalid."
   (when (member (or value "") '("zerotrust" "semitrusted") :test #'string=)
@@ -866,7 +878,7 @@
       ((string= action "info")
        (format t "~a~%" (curl-get api-key (format nil "/services/~a" (validate-resource-id id)))))
       ((string= action "logs")
-       (format t "~a~%" (curl-get api-key (format nil "/services/~a/logs" (validate-resource-id id)))))
+       (format t "~a~%" (curl-get api-key (format nil "/services/~a/logs?all=true" (validate-resource-id id)))))
       ((string= action "sleep")
        (curl-post api-key (format nil "/services/~a/freeze" (validate-resource-id id)) "{}")
        (format t "~aService frozen: ~a~a~%" *green* id *reset*))
@@ -969,7 +981,7 @@
                                           ""))
               (type-json (if service-type (format nil ",\"service_type\":\"~a\"" (escape-json service-type)) ""))
               (input-files-json (build-input-files-json input-files))
-              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (os-json) (network-json) input-files-json))
+              (json (format nil "{\"name\":\"~a\"~a~a~a~a~a~a~a~a}" (escape-json name) ports-json bootstrap-json bootstrap-content-json type-json (domains-json) (os-json) (network-json) input-files-json))
               (response (curl-post api-key "/services" json))
               (service-id (or (parse-json-field response "service_id")
                               (parse-json-field response "id"))))
@@ -2418,6 +2430,7 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                              ((string= opt "--bootstrap") (setf bootstrap val))
                              ((string= opt "--bootstrap-file") (setf bootstrap-file val))
                              ((string= opt "--type") (setf service-type val))
+                             ((string= opt "--domains") (setf *service-domains* val))
                              ((string= opt "-e") (push val env-vars))
                              ((string= opt "--env-file") (setf env-file val)))))
                 (service-cmd "create" nil name ports bootstrap bootstrap-file service-type input-files (nreverse env-vars) env-file)))
@@ -2441,9 +2454,19 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
              ((and (> (length args) 2) (string= (second args) "--info"))
               (snapshot-cmd "info" (third args) nil nil nil nil))
              ((and (> (length args) 2) (string= (second args) "--session"))
-              (snapshot-cmd "session" (third args) nil nil nil nil))
+              ;; --session ID [--name NAME] [--hot]: --hot -> "hot": true
+              (let ((rest-args (nthcdr 3 args)))
+                (snapshot-cmd "session" (third args)
+                              (second (member "--name" rest-args :test #'string=))
+                              nil nil
+                              (and (member "--hot" rest-args :test #'string=) t))))
              ((and (> (length args) 2) (string= (second args) "--service"))
-              (snapshot-cmd "service" (third args) nil nil nil nil))
+              ;; --service ID [--name NAME] [--hot]: --hot -> "hot": true
+              (let ((rest-args (nthcdr 3 args)))
+                (snapshot-cmd "service" (third args)
+                              (second (member "--name" rest-args :test #'string=))
+                              nil nil
+                              (and (member "--hot" rest-args :test #'string=) t))))
              ((and (> (length args) 2) (string= (second args) "--restore"))
               (snapshot-cmd "restore" (third args) nil nil nil nil))
              ((and (> (length args) 2) (string= (second args) "--delete"))
