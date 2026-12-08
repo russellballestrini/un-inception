@@ -2060,8 +2060,14 @@ void cmdExecute(NSArray* args) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
             } else if ([arg isEqualToString:@"-a"]) {
                 artifacts = YES;
-            } else if ([arg isEqualToString:@"-o"] && i + 1 < [args count]) {
+            } else if ([arg isEqualToString:@"-o"] || [arg isEqualToString:@"--output"] || [arg isEqualToString:@"--output-dir"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "Error: %s requires a directory argument\n", [arg UTF8String]);
+                    exit(2);
+                }
                 outputDir = [args objectAtIndex:++i];
+                /* -o DIR implies -a: ask the API to return artifacts */
+                artifacts = YES;
             } else if ([arg isEqualToString:@"-n"] && i + 1 < [args count]) {
                 network = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"-v"] && i + 1 < [args count]) {
@@ -2137,6 +2143,40 @@ void cmdExecute(NSArray* args) {
 
     NSDictionary* result = apiRequestCLI(@"/execute", @"POST", payload, publicKey, secretKey);
 
+    /* HTTP 202 answers with only a job_id: poll GET /jobs/:id (600s deadline) */
+    if ([result objectForKey:@"stdout"] == nil && [[result objectForKey:@"job_id"] isKindOfClass:[NSString class]]) {
+        NSString* jobId = [result objectForKey:@"job_id"];
+        NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
+        NSDate* started = [NSDate date];
+        int pollCount = 0;
+        if (UNPathIdError(jobId)) {
+            fprintf(stderr, "%sError: invalid job_id from API%s\n", [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        while (1) {
+            NSDictionary* job;
+            id status;
+            if ([[NSDate date] timeIntervalSinceDate:started] >= 600.0) {
+                fprintf(stderr, "%sError: job %s did not finish within 600s%s\n", [RED UTF8String], [jobId UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            usleep(UN_POLL_DELAYS[MIN(pollCount, UN_POLL_DELAYS_COUNT - 1)] * 1000);
+            pollCount++;
+            job = apiRequestCLI([NSString stringWithFormat:@"/jobs/%@", jobId], @"GET", nil, publicKey, secretKey);
+            status = [job objectForKey:@"status"];
+            if ([status isKindOfClass:[NSString class]] && [terminalStates containsObject:status]) {
+                result = job;
+                break;
+            }
+        }
+    }
+    /* Merge a nested "result" object up to top level when "stdout" is absent */
+    if ([result objectForKey:@"stdout"] == nil && [[result objectForKey:@"result"] isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:result];
+        [merged addEntriesFromDictionary:[result objectForKey:@"result"]];
+        result = merged;
+    }
+
     NSString* stdoutText = [result objectForKey:@"stdout"] ?: @"";
     NSString* stderrText = [result objectForKey:@"stderr"] ?: @"";
 
@@ -2182,8 +2222,12 @@ void cmdExecute(NSArray* args) {
         }
     }
 
-    int exitCode = [[result objectForKey:@"exit_code"] intValue];
-    exit(exitCode);
+    {
+        int exitCode = [[result objectForKey:@"exit_code"] intValue];
+        /* Clamp non-zero exit codes into 1..255 so they never wrap to 0 */
+        if (exitCode != 0 && (exitCode < 1 || exitCode > 255)) exitCode = exitCode < 0 ? 1 : 255;
+        exit(exitCode);
+    }
 }
 
 void cmdSession(NSArray* args) {
@@ -2321,6 +2365,7 @@ void cmdService(NSArray* args) {
     NSString* destroyId = nil;
     NSString* name = nil;
     NSString* ports = nil;
+    NSString* domains = nil;
     NSString* type = nil;
     NSString* bootstrap = nil;
     NSString* bootstrapFile = nil;
@@ -2395,6 +2440,8 @@ void cmdService(NSArray* args) {
                 name = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--ports"] && i + 1 < [args count]) {
                 ports = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--domains"] && i + 1 < [args count]) {
+                domains = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--type"] && i + 1 < [args count]) {
                 type = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--bootstrap"] && i + 1 < [args count]) {
@@ -2534,6 +2581,17 @@ void cmdService(NSArray* args) {
                 }
             }
             [payload setObject:portNumbers forKey:@"ports"];
+        }
+
+        if (domains) {
+            NSMutableArray* domainList = [NSMutableArray array];
+            NSEnumerator* dEnum = [[domains componentsSeparatedByString:@","] objectEnumerator];
+            NSString* d;
+            while ((d = [dEnum nextObject]) != nil) {
+                NSString* t = [d stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if ([t length] > 0) [domainList addObject:t];
+            }
+            if ([domainList count] > 0) [payload setObject:domainList forKey:@"custom_domains"];
         }
 
         if (type) [payload setObject:type forKey:@"service_type"];

@@ -114,6 +114,8 @@ void CmdExecute(Args args)
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
     var result = ApiRequest("/execute", HttpMethod.Post, payload, publicKey, secretKey);
+    // HTTP 202 answers with only a job_id: poll until terminal
+    result = Unsandbox.AwaitServiceExecJob(result, jobPath => ApiRequest(jobPath, HttpMethod.Get, null, publicKey, secretKey));
     var artifactErrors = 0;
 
     if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl)
@@ -1474,7 +1476,17 @@ Args ParseArgs(string[] args)
         else if (arg == "--env-file") result.EnvFile = args[++i];
         else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
         else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
-        else if (arg == "-o" || arg == "--output-dir") result.OutputDir = args[++i];
+        else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
+        {
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine($"Error: {arg} requires a directory argument");
+                Environment.Exit(2);
+            }
+            result.OutputDir = args[++i];
+            // -o DIR implies -a: ask the API to return artifacts
+            result.Artifacts = true;
+        }
         else if (arg == "-l" || arg == "--list")
         {
             if (result.Command == "session") result.SessionList = true;
@@ -1997,19 +2009,33 @@ public static class Unsandbox
     {
         if (result.ContainsKey("stdout")) return result;
         var jobId = FirstString(result, "job_id");
-        if (jobId == null) return result;
+        if (jobId == null) return UnwrapJobResult(result);
         var path = $"/jobs/{ValidatePathSegment(jobId)}";
         int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
         int pollCount = 0;
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
+            if (deadline.Elapsed.TotalSeconds >= 600)
+                throw new TimeoutException($"Job {jobId} did not finish within 600s");
             Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
             pollCount++;
             var job = getJob(path);
             var status = FirstString(job, "status");
             if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
-                return job;
+                return UnwrapJobResult(job);
         }
+    }
+
+    /// <summary>Merge a nested "result" object up to top level when "stdout" is absent.</summary>
+    public static Dictionary<string, object> UnwrapJobResult(Dictionary<string, object> job)
+    {
+        if (job.ContainsKey("stdout")) return job;
+        if (!job.TryGetValue("result", out var inner) || inner is not JsonElement innerEl || innerEl.ValueKind != JsonValueKind.Object)
+            return job;
+        var merged = new Dictionary<string, object>(job);
+        foreach (var prop in innerEl.EnumerateObject()) merged[prop.Name] = prop.Value.Clone();
+        return merged;
     }
 
     /// <summary>Validate a platform log source: all, api, portal or pool/NODE (NODE a safe path segment).</summary>
@@ -2062,6 +2088,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/execute", HttpMethod.Post, payload, pk, sk);
+            result = AwaitServiceExecJob(result, jobPath => ApiCall(jobPath, HttpMethod.Get, null, pk, sk));
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),

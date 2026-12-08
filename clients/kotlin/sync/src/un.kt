@@ -241,6 +241,7 @@ data class Args(
     var serviceList: Boolean = false,
     var serviceName: String? = null,
     var servicePorts: String? = null,
+    var serviceDomains: String? = null,
     var serviceType: String? = null,
     var serviceBootstrap: String? = null,
     var serviceBootstrapFile: String? = null,
@@ -392,7 +393,8 @@ fun cmdExecute(args: Args) {
     }
     args.targetOs?.let { payload["os"] = it }
 
-    val result = apiRequest("/execute", "POST", payload, publicKey, secretKey)
+    // HTTP 202 answers with only a job_id: poll GET /jobs/:id until terminal
+    val result = awaitServiceExecJob(apiRequest("/execute", "POST", payload, publicKey, secretKey), publicKey, secretKey)
 
     val stdout = result["stdout"] as? String
     val stderr = result["stderr"] as? String
@@ -659,6 +661,10 @@ fun cmdService(args: Args) {
         val payload = mutableMapOf<String, Any>("name" to args.serviceName!!)
         if (args.servicePorts != null) {
             payload["ports"] = args.servicePorts!!.split(",").map { it.trim().toInt() }
+        }
+        args.serviceDomains?.let { d ->
+            val domainList = d.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            if (domainList.isNotEmpty()) payload["custom_domains"] = domainList
         }
         if (args.serviceType != null) {
             payload["service_type"] = args.serviceType!!
@@ -1975,7 +1981,15 @@ fun parseArgs(args: Array<String>): Args {
             "-e", "--env" -> result.env.add(args[++i])
             "-f", "--files" -> result.files.add(args[++i])
             "-a", "--artifacts" -> result.artifacts = true
-            "-o", "--output-dir" -> result.outputDir = args[++i]
+            "-o", "--output", "--output-dir" -> {
+                if (i + 1 >= args.size) {
+                    System.err.println("Error: ${args[i]} requires a directory argument")
+                    exitProcess(2)
+                }
+                result.outputDir = args[++i]
+                // -o DIR implies -a: ask the API to return artifacts
+                result.artifacts = true
+            }
             "-l", "--list" -> {
                 when (result.command) {
                     "session" -> result.sessionList = true
@@ -1997,6 +2011,7 @@ fun parseArgs(args: Array<String>): Args {
                     else -> result.servicePorts = args[++i]
                 }
             }
+            "--domains" -> result.serviceDomains = args[++i]
             "--type" -> result.serviceType = args[++i]
             "--bootstrap" -> result.serviceBootstrap = args[++i]
             "--bootstrap-file" -> result.serviceBootstrapFile = args[++i]
@@ -2216,17 +2231,34 @@ fun firstId(result: Map<String, Any?>?, vararg keys: String): String? {
  */
 fun awaitServiceExecJob(result: Map<String, Any>, publicKey: String?, secretKey: String): Map<String, Any> {
     if (result.containsKey("stdout")) return result
-    val jobId = firstId(result, "job_id") ?: return result
+    val jobId = firstId(result, "job_id") ?: return unwrapJobResult(result)
     pathSeg(jobId)
     val pollDelays = intArrayOf(300, 450, 700, 900, 650, 1600, 2000)
     val terminalStates = setOf("completed", "failed", "timeout", "cancelled")
     var pollCount = 0
+    val deadline = System.currentTimeMillis() + 600_000L
     while (true) {
+        if (System.currentTimeMillis() >= deadline) {
+            throw RuntimeException("Job $jobId did not finish within 600s")
+        }
         Thread.sleep(pollDelays[minOf(pollCount, pollDelays.size - 1)].toLong())
         pollCount++
         val job = getJobRateLimited(jobId, publicKey, secretKey)
-        if ((job["status"]?.toString() ?: "") in terminalStates) return job
+        if ((job["status"]?.toString() ?: "") in terminalStates) return unwrapJobResult(job)
     }
+}
+
+/**
+ * Merge a nested "result" object up to top level when "stdout" is absent.
+ */
+fun unwrapJobResult(job: Map<String, Any>): Map<String, Any> {
+    if (job.containsKey("stdout")) return job
+    val inner = job["result"] as? Map<*, *> ?: return job
+    val merged = LinkedHashMap<String, Any>(job)
+    for ((k, v) in inner) {
+        if (k is String && v != null) merged[k] = v
+    }
+    return merged
 }
 
 /**
@@ -2255,7 +2287,7 @@ fun waitJob(jobId: String, publicKey: String? = null, secretKey: String? = null,
         val result = getJobRateLimited(jobId, pk, sk)
         val status = result["status"]?.toString() ?: ""
         if (status in terminalStates) {
-            return result
+            return unwrapJobResult(result)
         }
     }
 }

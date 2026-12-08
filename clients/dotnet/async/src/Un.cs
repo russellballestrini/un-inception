@@ -160,6 +160,8 @@ async Task CmdExecuteAsync(Args args)
     if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
 
     var result = await ApiRequestAsync("/execute", HttpMethod.Post, payload, publicKey, secretKey);
+    // HTTP 202 answers with only a job_id: poll until terminal
+    result = await AwaitServiceExecJobAsync(result, publicKey, secretKey);
     var artifactErrors = 0;
 
     if (result.TryGetValue("stdout", out var stdout) && stdout is JsonElement stdoutEl)
@@ -449,23 +451,39 @@ static string? FirstString(Dictionary<string, object>? result, params string[] k
 
 // POST /services/:id/execute may answer 202 with only a job_id; poll
 // GET /jobs/:job_id until a terminal status before reading stdout/stderr.
+// Bounded by a 600s deadline; a job whose output sits under a nested "result"
+// object is flattened so stdout/stderr/exit_code read the same either way.
 async Task<Dictionary<string, object>> AwaitServiceExecJobAsync(Dictionary<string, object> result, string publicKey, string secretKey)
 {
     if (result.ContainsKey("stdout")) return result;
     var jobId = FirstString(result, "job_id");
-    if (jobId == null) return result;
+    if (jobId == null) return UnwrapJobResult(result);
     var jobPath = $"/jobs/{ValidatePathSegment(jobId)}";
     int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
     int pollCount = 0;
+    var deadline = DateTime.UtcNow.AddSeconds(600);
     while (true)
     {
+        if (DateTime.UtcNow >= deadline)
+            throw new TimeoutException($"Job {jobId} did not finish within 600s");
         await Task.Delay(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
         pollCount++;
         var job = await ApiRequestAsync(jobPath, HttpMethod.Get, null, publicKey, secretKey);
         var status = FirstString(job, "status");
         if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
-            return job;
+            return UnwrapJobResult(job);
     }
+}
+
+// Merge a nested "result" object up to top level when "stdout" is absent.
+static Dictionary<string, object> UnwrapJobResult(Dictionary<string, object> job)
+{
+    if (job.ContainsKey("stdout")) return job;
+    if (!job.TryGetValue("result", out var inner) || inner is not JsonElement innerEl || innerEl.ValueKind != JsonValueKind.Object)
+        return job;
+    var merged = new Dictionary<string, object>(job);
+    foreach (var prop in innerEl.EnumerateObject()) merged[prop.Name] = prop.Value.Clone();
+    return merged;
 }
 
 // A server-returned artifact filename, or null when it is unsafe to join onto
@@ -2327,6 +2345,9 @@ public static class UnsandboxAsync
     };
     private static string? _lastError;
 
+    /// <summary>SDK version string.</summary>
+    public static string Version() => "4.4.0";
+
     /// <summary>Last error message recorded by a library call, or null.</summary>
     public static string? LastError() => _lastError;
 
@@ -2390,17 +2411,8 @@ public static class UnsandboxAsync
     }
 
     /// <summary>Show or hide our freeze page when a frozen service is visited</summary>
-    public static async Task<bool> SetShowFreezePageAsync(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
-    {
-        var (pk, sk) = ResolveKeys(publicKey, secretKey);
-        var payload = new Dictionary<string, object> { ["show_freeze_page"] = enabled };
-        try
-        {
-            await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}", new HttpMethod("PATCH"), payload, pk, sk).ConfigureAwait(false);
-            return true;
-        }
-        catch (Exception ex) { _lastError = ex.Message; return false; }
-    }
+    public static Task<bool> SetShowFreezePageAsync(string serviceId, bool enabled, string? publicKey = null, string? secretKey = null)
+        => ServiceSetShowFreezePageAsync(serviceId, enabled, publicKey, secretKey);
 
     // --- Execution, Session, Service, Snapshot, Image, Logs, Key Functions ---
     // Async ports of our dotnet/sync Unsandbox methods (sync Name -> NameAsync;
@@ -2416,6 +2428,7 @@ public static class UnsandboxAsync
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = await ApiCallAsync("/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            result = await AwaitServiceExecJobAsync(result, pk, sk).ConfigureAwait(false);
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
@@ -3189,19 +3202,33 @@ public static class UnsandboxAsync
     {
         if (result.ContainsKey("stdout")) return result;
         var jobId = FirstString(result, "job_id");
-        if (jobId == null) return result;
+        if (jobId == null) return UnwrapJobResult(result);
         var path = $"/jobs/{ValidatePathSegment(jobId)}";
         int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
         int pollCount = 0;
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
+            if (deadline.Elapsed.TotalSeconds >= 600)
+                throw new TimeoutException($"Job {jobId} did not finish within 600s");
             await Task.Delay(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]).ConfigureAwait(false);
             pollCount++;
             var job = await ApiCallAsync(path, HttpMethod.Get, null, publicKey, secretKey).ConfigureAwait(false);
             var status = FirstString(job, "status");
             if (status == "completed" || status == "failed" || status == "timeout" || status == "cancelled")
-                return job;
+                return UnwrapJobResult(job);
         }
+    }
+
+    /// <summary>Merge a nested "result" object up to top level when "stdout" is absent.</summary>
+    private static Dictionary<string, object> UnwrapJobResult(Dictionary<string, object> job)
+    {
+        if (job.ContainsKey("stdout")) return job;
+        if (!job.TryGetValue("result", out var inner) || inner is not JsonElement innerEl || innerEl.ValueKind != JsonValueKind.Object)
+            return job;
+        var merged = new Dictionary<string, object>(job);
+        foreach (var prop in innerEl.EnumerateObject()) merged[prop.Name] = prop.Value.Clone();
+        return merged;
     }
 
     /// <summary>Portal base URL: UNSANDBOX_PORTAL_URL (default https://unsandbox.com, no trailing slash)</summary>

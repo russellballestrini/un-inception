@@ -228,6 +228,8 @@ class Un
         }
 
         var result = ApiRequest("/execute", "POST", payload, publicKey, secretKey);
+        // HTTP 202 answers with only a job_id: poll until terminal
+        result = AwaitServiceExecJob(result, p => ApiRequest(p, "GET", null, publicKey, secretKey));
 
         if (result.ContainsKey("stdout") && !string.IsNullOrEmpty((string)result["stdout"]))
         {
@@ -890,18 +892,34 @@ class Un
     {
         if (result == null || result.ContainsKey("stdout")) return result;
         string jobId = FirstOf(result, "job_id");
-        if (jobId == null) return result;
+        if (jobId == null) return UnwrapJobResult(result);
         string path = $"/jobs/{Seg(jobId)}";
         int[] pollDelays = { 300, 450, 700, 900, 650, 1600, 2000 };
         int pollCount = 0;
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
+            if (deadline.Elapsed.TotalSeconds >= 600)
+                throw new TimeoutException($"Job {jobId} did not finish within 600s");
             System.Threading.Thread.Sleep(pollDelays[Math.Min(pollCount, pollDelays.Length - 1)]);
             pollCount++;
             var job = getJob(path);
             string status = FirstOf(job, "status");
-            if (status != null && Array.IndexOf(JobTerminalStatuses, status) >= 0) return job;
+            if (status != null && Array.IndexOf(JobTerminalStatuses, status) >= 0) return UnwrapJobResult(job);
         }
+    }
+
+    // Merge a nested "result" object up to top level when "stdout" is absent.
+    internal static Dictionary<string, object> UnwrapJobResult(Dictionary<string, object> job)
+    {
+        if (job == null || job.ContainsKey("stdout")) return job;
+        object inner;
+        if (!job.TryGetValue("result", out inner)) return job;
+        var innerObj = inner as Dictionary<string, object>;
+        if (innerObj == null) return job;
+        var merged = new Dictionary<string, object>(job);
+        foreach (var kv in innerObj) merged[kv.Key] = kv.Value;
+        return merged;
     }
 
     static string FieldOf(Dictionary<string, object> obj, string key)
@@ -1399,6 +1417,16 @@ class Un
                     ports.Add(int.Parse(p.Trim()));
                 }
                 payload["ports"] = ports;
+            }
+            if (args.ServiceDomains != null)
+            {
+                var domainList = new List<string>();
+                foreach (var d in args.ServiceDomains.Split(','))
+                {
+                    var t = d.Trim();
+                    if (t.Length > 0) domainList.Add(t);
+                }
+                if (domainList.Count > 0) payload["custom_domains"] = domainList;
             }
             if (args.ServiceType != null)
             {
@@ -2231,6 +2259,7 @@ class Un
         public bool ServiceList = false;
         public string ServiceName = null;
         public string ServicePorts = null;
+        public string ServiceDomains = null;
         public string ServiceBootstrap = null;
         public string ServiceInfo = null;
         public string ServiceLogs = null;
@@ -2320,7 +2349,17 @@ class Un
             else if (arg == "--env-file") result.EnvFile = args[++i];
             else if (arg == "-f" || arg == "--files") result.Files.Add(args[++i]);
             else if (arg == "-a" || arg == "--artifacts") result.Artifacts = true;
-            else if (arg == "-o" || arg == "--output-dir") result.OutputDir = args[++i];
+            else if (arg == "-o" || arg == "--output" || arg == "--output-dir")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    Console.Error.WriteLine($"Error: {arg} requires a directory argument");
+                    Environment.Exit(2);
+                }
+                result.OutputDir = args[++i];
+                // -o DIR implies -a: ask the API to return artifacts
+                result.Artifacts = true;
+            }
             else if (arg == "-l" || arg == "--list")
             {
                 if (result.Command == "session") result.SessionList = true;
@@ -2332,6 +2371,7 @@ class Un
             else if (arg == "--kill") result.SessionKill = args[++i];
             else if (arg == "--name") result.ServiceName = args[++i];
             else if (arg == "--ports") result.ServicePorts = args[++i];
+            else if (arg == "--domains") result.ServiceDomains = args[++i];
             else if (arg == "--type") result.ServiceType = args[++i];
             else if (arg == "--bootstrap") result.ServiceBootstrap = args[++i];
             else if (arg == "--info")
@@ -3007,6 +3047,7 @@ public static class Unsandbox
         {
             if (os != null) payload["os"] = NormalizeOs(os);
             var result = ApiCall("/execute", "POST", payload, pk, sk);
+            result = Un.AwaitServiceExecJob(result, p => ApiCall(p, "GET", null, pk, sk));
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
