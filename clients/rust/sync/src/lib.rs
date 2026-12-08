@@ -2255,9 +2255,10 @@ pub fn unlock_snapshot(snapshot_id: &str, creds: &Credentials) -> Result<Snapsho
 /// New Snapshot information
 pub fn clone_snapshot(snapshot_id: &str, name: &str, creds: &Credentials) -> Result<Snapshot> {
     let path = format!("/snapshots/{}/clone", validate_path_segment(snapshot_id, "snapshot_id")?);
-    let body = serde_json::json!({
-        "name": name
-    });
+    let mut body = serde_json::json!({});
+    if !name.is_empty() {
+        body["name"] = serde_json::json!(name);
+    }
     make_request("POST", &path, creds, Some(&body))
 }
 
@@ -2341,9 +2342,11 @@ pub fn image_publish(
 ) -> Result<LxdImage> {
     let mut body = serde_json::json!({
         "source_type": source_type,
-        "source_id": source_id,
-        "name": name
+        "source_id": source_id
     });
+    if !name.is_empty() {
+        body["name"] = serde_json::json!(name);
+    }
     if let Some(desc) = description {
         body["description"] = serde_json::json!(desc);
     }
@@ -2603,9 +2606,10 @@ pub fn spawn_from_image(
     creds: &Credentials,
 ) -> Result<SpawnFromImageResult> {
     let path = format!("/images/{}/spawn", validate_path_segment(image_id, "image_id")?);
-    let mut body = serde_json::json!({
-        "name": name
-    });
+    let mut body = serde_json::json!({});
+    if !name.is_empty() {
+        body["name"] = serde_json::json!(name);
+    }
     if let Some(p) = ports {
         body["ports"] = serde_json::json!(p);
     }
@@ -2635,9 +2639,10 @@ pub fn clone_image(
     creds: &Credentials,
 ) -> Result<LxdImage> {
     let path = format!("/images/{}/clone", validate_path_segment(image_id, "image_id")?);
-    let mut body = serde_json::json!({
-        "name": name
-    });
+    let mut body = serde_json::json!({});
+    if !name.is_empty() {
+        body["name"] = serde_json::json!(name);
+    }
     if let Some(desc) = description {
         body["description"] = serde_json::json!(desc);
     }

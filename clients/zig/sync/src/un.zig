@@ -2712,6 +2712,7 @@ pub fn main() !u8 {
         var snapshot_name: ?[]const u8 = null;
         var snapshot_hot = false;
         var session_vcpu: ?u32 = null;
+        var session_network: ?[]const u8 = null;
         var input_files = std.ArrayList([]const u8).init(allocator);
         defer input_files.deinit();
         var i: usize = 2;
@@ -2757,10 +2758,15 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--shell") and i + 1 < args.len) {
                 i += 1;
                 shell = args[i];
+            } else if ((mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) and i + 1 < args.len) {
+                i += 1;
+                session_network = args[i];
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
-                allocator.free(public_key);
-                public_key = try allocator.dupe(u8, args[i]);
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
             } else if (mem.eql(u8, args[i], "-f") and i + 1 < args.len) {
                 i += 1;
                 const file = args[i];
@@ -2816,14 +2822,25 @@ pub fn main() !u8 {
             const sh = shell orelse "bash";
             const input_files_json = try buildInputFilesJson(allocator, input_files);
             defer allocator.free(input_files_json);
-            const sh_esc = try jsonEscapeAlloc(allocator, sh);
-            defer allocator.free(sh_esc);
-            var vcpu_field_buf: [24]u8 = undefined;
-            const vcpu_field = if (session_vcpu) |vc| (std.fmt.bufPrint(&vcpu_field_buf, ",\"vcpu\":{d}", .{vc}) catch "") else "";
-            const json = try std.fmt.allocPrint(allocator, "{{\"shell\":\"{s}\"{s}{s}{s}}}", .{ sh_esc, vcpu_field, input_files_json, osJsonField(g_target_os) catch "" });
-            defer allocator.free(json);
+            var json_buf = std.ArrayList(u8).init(allocator);
+            defer json_buf.deinit();
+            const writer = json_buf.writer();
+            try writer.writeAll("{\"shell\":\"");
+            try writeJsonEscaped(writer, sh);
+            try writer.writeByte('"');
+            if (session_vcpu) |vc| try writer.print(",\"vcpu\":{d}", .{vc});
+            if (session_network) |nm| {
+                if (nm.len > 0) {
+                    try writer.writeAll(",\"network_mode\":\"");
+                    try writeJsonEscaped(writer, nm);
+                    try writer.writeByte('"');
+                }
+            }
+            try writer.writeAll(input_files_json);
+            try writer.writeAll(osJsonField(g_target_os) catch "");
+            try writer.writeByte('}');
             std.debug.print("\x1b[33mCreating session...\x1b[0m\n", .{});
-            if (!try cliCall(allocator, "POST", "/sessions", json, public_key, secret_key)) return 1;
+            if (!try cliCall(allocator, "POST", "/sessions", json_buf.items, public_key, secret_key)) return 1;
         }
         return 0;
     }
@@ -2964,8 +2981,10 @@ pub fn main() !u8 {
                 set_unfreeze_on_demand_enabled = args[i];
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
-                allocator.free(public_key);
-                public_key = try allocator.dupe(u8, args[i]);
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
             } else if (mem.eql(u8, args[i], "-f") and i + 1 < args.len) {
                 i += 1;
                 const file = args[i];
@@ -3051,6 +3070,18 @@ pub fn main() !u8 {
                 };
                 defer allocator.free(boot_content);
                 try appendJsonField(&body, has_field, "bootstrap_content", boot_content);
+                has_field = true;
+            }
+            if (input_files.items.len > 0) {
+                const input_files_json = try buildInputFilesJson(allocator, input_files);
+                defer allocator.free(input_files_json);
+                if (input_files_json.len > 0) {
+                    if (!has_field and input_files_json[0] == ',') {
+                        try body.appendSlice(input_files_json[1..]);
+                    } else {
+                        try body.appendSlice(input_files_json);
+                    }
+                }
             }
             try body.append('}');
             if (!try cliCall(allocator, "POST", path, body.items, public_key, secret_key)) return 1;
@@ -3305,8 +3336,10 @@ pub fn main() !u8 {
                 json_output = true;
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
-                allocator.free(public_key);
-                public_key = try allocator.dupe(u8, args[i]);
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
             }
         }
 
@@ -3516,8 +3549,10 @@ pub fn main() !u8 {
                 ports = args[i];
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
-                allocator.free(public_key);
-                public_key = try allocator.dupe(u8, args[i]);
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
             }
         }
 
@@ -3875,8 +3910,10 @@ pub fn main() !u8 {
                 otp_flag = args[i];
             } else if (mem.eql(u8, args[i], "-k") and i + 1 < args.len) {
                 i += 1;
-                allocator.free(public_key);
-                public_key = try allocator.dupe(u8, args[i]);
+                if (secret_key.len == 0) {
+                    allocator.free(public_key);
+                    public_key = try allocator.dupe(u8, args[i]);
+                }
             }
         }
 
@@ -3924,7 +3961,7 @@ pub fn main() !u8 {
             const takes_value = mem.eql(u8, arg, "--account") or mem.eql(u8, arg, "-p") or
                 mem.eql(u8, arg, "-k") or mem.eql(u8, arg, "-e") or
                 mem.eql(u8, arg, "-n") or mem.eql(u8, arg, "-v") or mem.eql(u8, arg, "--vcpu") or
-                mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "-f");
+                mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output") or mem.eql(u8, arg, "-f");
             if (takes_value) {
                 if (exec_i + 1 >= args.len) {
                     stderr.print("{s}Error: {s} requires a value{s}\n", .{ RED, arg, RESET }) catch {};
@@ -3948,8 +3985,9 @@ pub fn main() !u8 {
                         return 2;
                     }
                     exec_vcpu = n;
-                } else if (mem.eql(u8, arg, "-o")) {
+                } else if (mem.eql(u8, arg, "-o") or mem.eql(u8, arg, "--output")) {
                     artifact_dir = val;
+                    return_artifact = true;
                 } else if (mem.eql(u8, arg, "-f")) {
                     fs.cwd().access(val, .{}) catch {
                         stderr.print("{s}Error: File not found: {s}{s}\n", .{ RED, val, RESET }) catch {};

@@ -1806,8 +1806,10 @@ sub cmd_snapshot {
 
     if ($options->{clone}) {
         my $result = Un::snapshot_clone($options->{clone},
-            clone_type => $options->{clone_type} || 'session',
-            name => $options->{clone_name});
+            clone_type => $options->{clone_type} // $options->{type} // 'session',
+            name => $options->{clone_name} // $options->{name},
+            ports => $options->{ports} ? [map { int($_) } split(',', $options->{ports})] : undef,
+            shell => $options->{shell});
         print "${GREEN}Snapshot cloned${RESET}\n";
         print encode_json($result) . "\n";
         return;
@@ -1868,7 +1870,7 @@ sub cmd_image {
         my $result = Un::image_publish(
             source_type => $options->{source_type},
             source_id => $options->{publish},
-            name => $options->{pub_name},
+            name => $options->{pub_name} // $options->{name},
             description => $options->{description});
         print "${GREEN}Image published${RESET}\n";
         print encode_json($result) . "\n";
@@ -1907,15 +1909,18 @@ sub cmd_image {
 
     if ($options->{spawn}) {
         my $result = Un::image_spawn($options->{spawn},
-            name => $options->{spawn_name},
-            ports => $options->{spawn_ports} ? [map { int($_) } split(',', $options->{spawn_ports})] : undef);
+            name => $options->{spawn_name} // $options->{name},
+            ports => ($options->{spawn_ports} // $options->{ports}) ? [map { int($_) } split(',', $options->{spawn_ports} // $options->{ports})] : undef,
+            bootstrap => $options->{bootstrap},
+            network_mode => $options->{network});
         print "${GREEN}Service spawned from image${RESET}\n";
         print encode_json($result) . "\n";
         return;
     }
 
     if ($options->{clone}) {
-        my $result = Un::image_clone($options->{clone}, name => $options->{clone_name},
+        my $result = Un::image_clone($options->{clone},
+            name => $options->{clone_name} // $options->{name},
             description => $options->{description});
         print "${GREEN}Image cloned${RESET}\n";
         print encode_json($result) . "\n";
@@ -2378,15 +2383,16 @@ sub main {
             push @{$options{files}}, $ARGV[++$i];
         } elsif ($arg eq '-a') {
             $options{artifacts} = 1;
-        } elsif ($arg eq '-o') {
+        } elsif ($arg eq '-o' || $arg eq '--output') {
             $options{output_dir} = $ARGV[++$i];
         } elsif ($arg eq '-n' || $arg eq '--network') {
             $options{network} = $ARGV[++$i];
         } elsif ($arg eq '-v' || $arg eq '--vcpu') {
             $options{vcpu} = int($ARGV[++$i]);
         } elsif ($arg eq '-s' || $arg eq '--shell') {
-            $options{language} = $ARGV[++$i] if !$options{command};
-            $options{shell} = $ARGV[$i] if $options{command} && $options{command} eq 'session';
+            ++$i;
+            $options{language} = $ARGV[$i] if !$options{command};
+            $options{shell} = $ARGV[$i] if $options{command} && ($options{command} eq 'session' || $options{command} eq 'snapshot');
         } elsif ($arg eq '-l' || $arg eq '--list') {
             $options{list} = 1;
         } elsif ($arg eq '--info') {
@@ -2458,11 +2464,11 @@ sub main {
             $options{visibility_mode} = $ARGV[++$i];
         } elsif ($arg eq '--spawn') {
             $options{spawn} = $ARGV[++$i];
-        } elsif ($arg eq '--grant-access') {
+        } elsif ($arg eq '--grant-access' || $arg eq '--grant') {
             $options{grant_access} = $ARGV[++$i];
-        } elsif ($arg eq '--revoke-access') {
+        } elsif ($arg eq '--revoke-access' || $arg eq '--revoke') {
             $options{revoke_access} = $ARGV[++$i];
-        } elsif ($arg eq '--list-trusted') {
+        } elsif ($arg eq '--list-trusted' || $arg eq '--trusted') {
             $options{list_trusted} = $ARGV[++$i];
         } elsif ($arg eq '--trusted-key') {
             $options{trusted_key} = $ARGV[++$i];

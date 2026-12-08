@@ -16448,7 +16448,7 @@ jobs_cleanup:
             } else if (strcmp(argv[i], "--audit") == 0) {
                 audit_history = 1;
                 save_artifacts = 1;  // --audit implies -a
-            } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
                 i++;
                 artifact_dir = argv[i];
                 save_artifacts = 1;  // -o implies -a
@@ -16723,7 +16723,7 @@ jobs_cleanup:
             save_artifacts = 1;
         } else if (strcmp(argv[i], "-y") == 0 || strcmp(argv[i], "--yes") == 0) {
             skip_confirm = 1;
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
             i++;
             artifact_dir = argv[i];
             save_artifacts = 1;  // -o implies -a (matches `un session`)

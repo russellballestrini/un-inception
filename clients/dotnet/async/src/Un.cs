@@ -1050,6 +1050,20 @@ async Task CmdServiceAsync(Args args)
         if (args.Os != null) payload["os"] = args.Os;
         if (args.Vcpu > 0) payload["vcpu"] = args.Vcpu;
         if (args.ServiceCreateUnfreezeOnDemand) payload["unfreeze_on_demand"] = true;
+        if (args.Files.Count > 0)
+        {
+            var inputFiles = new List<Dictionary<string, string>>();
+            foreach (var filepath in args.Files)
+            {
+                var content = File.ReadAllBytes(filepath);
+                inputFiles.Add(new Dictionary<string, string>
+                {
+                    ["filename"] = Path.GetFileName(filepath),
+                    ["content"] = Convert.ToBase64String(content)
+                });
+            }
+            payload["input_files"] = inputFiles;
+        }
 
         var result = await ApiRequestAsync("/services", HttpMethod.Post, payload, publicKey, secretKey);
         var serviceId = FirstString(result, "service_id", "id");

@@ -3607,6 +3607,7 @@ contains
         end if
 
         call execute_command_line(trim(full_cmd), wait=.true., exitstat=stat)
+        if (stat /= 0) call exit(stat)
     end subroutine handle_languages
 
 end program unsandbox_cli

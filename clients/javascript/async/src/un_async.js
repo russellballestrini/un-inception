@@ -1520,6 +1520,7 @@ async function listServices(publicKey, secretKey) {
  *     - domains: Array of custom domains
  *     - serviceType: Service type for SRV records (minecraft, mumble, etc.)
  *     - unfreezeOnDemand: If true, frozen services wake automatically on HTTP traffic
+ *     - inputFiles: Array of {filename, content} objects (content is base64-encoded)
  *     - os: Target OS, "linux" or "freebsd" (omitted = API default, linux)
  *
  * Returns: Promise<Object> (service info with service_id)
@@ -1542,6 +1543,7 @@ async function createService(name, ports, bootstrap, opts = {}, publicKey, secre
   if (opts.domains) data.custom_domains = opts.domains;
   if (opts.serviceType) data.service_type = opts.serviceType;
   if (opts.unfreezeOnDemand) data.unfreeze_on_demand = true;
+  if (opts.inputFiles && opts.inputFiles.length > 0) data.input_files = opts.inputFiles;
   withOS(data, opts.os);
 
   return makeRequest('POST', '/services', publicKey, secretKey, data);
@@ -3553,6 +3555,17 @@ async function handleService(opts) {
       serviceOpts.serviceType = opts.type;
     }
     if (opts.os) serviceOpts.os = opts.os;
+    // Build input_files from -f args
+    if (opts.files && opts.files.length > 0) {
+      serviceOpts.inputFiles = [];
+      for (const fpath of opts.files) {
+        const content = fs.readFileSync(fpath);
+        serviceOpts.inputFiles.push({
+          filename: path.basename(fpath),
+          content: content.toString('base64'),
+        });
+      }
+    }
 
     const service = await createService(opts.name, ports, bootstrap, serviceOpts, pk, sk);
     console.log(`Service created: ${service.service_id}`);

@@ -1372,6 +1372,12 @@ def cmd_image(args)
     return
   end
 
+  if args[:image_public]?.as?(Bool)
+    result = api_request("/images/public", public_key, secret_key)
+    puts result.to_pretty_json
+    return
+  end
+
   if info_id = args[:image_info]?.as?(String)
     result = api_request("/images/#{path_id(info_id)}", public_key, secret_key)
     puts result.to_pretty_json
@@ -2332,6 +2338,7 @@ def main
     :image_to_key => nil,
     :image_owned => false,
     :image_shared => false,
+    :image_public => false,
     :image_description => nil,
     # Snapshot options
     :snapshot_info => nil,
@@ -2357,7 +2364,7 @@ def main
   } of Symbol => (String | Array(String) | Bool | Int32 | Nil)
 
   parser = OptionParser.new do |opts|
-    opts.banner = "Usage: un.cr [options] <source_file>\n       un.cr languages [--json]\n       un.cr session [options]\n       un.cr service [options]\n       un.cr service env <action> <service_id> [options]\n       un.cr snapshot [options]\n       un.cr image [options]\n       un.cr paas logs [options]\n       un.cr key [options]\n       un.cr health\n       un.cr version\n\nService env commands:\n  env status <id>     Show vault status\n  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n  env export <id>     Export vault contents\n  env delete <id>     Delete vault\n\nImage commands:\n  image --list                List all accessible images\n  image --owned               List only images you own\n  image --shared              List images shared with you\n  image --publish ID --source-type TYPE [--name NAME] [--description TEXT]\n                              Publish image (description optional)"
+    opts.banner = "Usage: un.cr [options] <source_file>\n       un.cr languages [--json]\n       un.cr session [options]\n       un.cr service [options]\n       un.cr service env <action> <service_id> [options]\n       un.cr snapshot [options]\n       un.cr image [options]\n       un.cr paas logs [options]\n       un.cr key [options]\n       un.cr health\n       un.cr version\n\nService env commands:\n  env status <id>     Show vault status\n  env set <id>        Set vault (-e KEY=VALUE or --env-file FILE)\n  env export <id>     Export vault contents\n  env delete <id>     Delete vault\n\nImage commands:\n  image --list                List all accessible images\n  image --owned               List only images you own\n  image --shared              List images shared with you\n  image --public              List public images\n  image --publish ID --source-type TYPE [--name NAME] [--description TEXT]\n                              Publish image (description optional)"
 
     opts.on("-k API_KEY", "--api-key=API_KEY", "Secret/API key") { |k| args[:api_key] = k }
     opts.on("-p PUBLIC_KEY", "--public-key=PUBLIC_KEY", "Public key (use with -k for secret key)") { |k| args[:public_key] = k }
@@ -2429,6 +2436,7 @@ def main
     opts.on("--to-key=KEY", "Target API key for transfer") { |k| args[:image_to_key] = k }
     opts.on("--owned", "image: list only images you own") { args[:image_owned] = true }
     opts.on("--shared", "image: list images shared with you") { args[:image_shared] = true }
+    opts.on("--public", "image: list public images") { args[:image_public] = true }
     opts.on("--description=TEXT", "image --publish: image description") { |d| args[:image_description] = d }
 
     opts.unknown_args do |before, after|
@@ -2833,6 +2841,9 @@ def main
               i += 1
             when "--shared"
               args[:image_shared] = true
+              i += 1
+            when "--public"
+              args[:image_public] = true
               i += 1
             when "--description"
               if i + 1 < before.size

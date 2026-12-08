@@ -484,7 +484,7 @@ parseExecute args =
       exitWith (ExitFailure code)
   where
     defaultExecOpts = ExecuteOpts "" [] [] False Nothing Nothing Nothing
-    valueFlags = ["-e", "-f", "-o", "-n", "-v", "--vcpu"]
+    valueFlags = ["-e", "-f", "-o", "--output", "-n", "-v", "--vcpu"]
     parseExecArgs :: [String] -> ExecuteOpts -> Either (Int, String) (Maybe ExecuteOpts)
     parseExecArgs [] opts = Right (if null (exFile opts) then Nothing else Just opts)
     parseExecArgs [flag] _
@@ -492,7 +492,7 @@ parseExecute args =
     parseExecArgs (flag:val:rest) opts
       | flag == "-e" = parseExecArgs rest opts { exEnv = parseEnv val : exEnv opts }
       | flag == "-f" = parseExecArgs rest opts { exFiles = val : exFiles opts }
-      | flag == "-o" = parseExecArgs rest opts { exOutDir = Just val }
+      | flag == "-o" || flag == "--output" = parseExecArgs rest opts { exOutDir = Just val }
       | flag == "-n" = parseExecArgs rest opts { exNetwork = Just val }
       | flag == "-v" || flag == "--vcpu" = case reads val :: [(Int, String)] of
           [(n, "")] | n >= 1 && n <= 8 -> parseExecArgs rest opts { exVcpu = Just n }

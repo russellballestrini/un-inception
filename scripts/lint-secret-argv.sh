@@ -2407,5 +2407,232 @@ if [ -n "$w46_u4_hits" ]; then
     fail=1
 fi
 
+# Wave 47-1: all 51 primary SDKs expose --grant, --revoke, --trusted, --public,
+# and --output (word-bounded so --grant-access / --output-dir do not mask them).
+w47_parity_missing=""
+for f in $w35_sdk_files; do
+    for tok in --grant --revoke --trusted --public --output; do
+        grep -qE -- "(^|[^A-Za-z0-9_-])${tok}([^A-Za-z0-9_-]|$)" "$f" 2>/dev/null \
+            || w47_parity_missing="$w47_parity_missing$f (no $tok)
+"
+    done
+done
+if [ -n "$w47_parity_missing" ]; then
+    echo "FAIL: primary SDK missing --grant, --revoke, --trusted, --public, or --output"
+    printf '%s' "$w47_parity_missing" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 47-2: Zig has zero unguarded -k -> public_key = overwrites, session emits
+# network_mode, redeploy calls buildInputFilesJson, and -o/--output sets
+# return_artifact = true.
+w47_zig_hits=""
+if [ -f clients/zig/sync/src/un.zig ]; then
+    w47_zig_k=$(awk '
+        /mem\.eql\(u8, args\[i\], "-k"\)/ { in_k = 1; d = 1; next }
+        in_k {
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d <= 0) { in_k = 0; next }
+            if (d == 1 && /public_key[[:space:]]*=/ && !/^[[:space:]]*\/\// && !/if[[:space:]]*\(/) {
+                print "clients/zig/sync/src/un.zig:" NR ": unguarded -k public_key overwrite"
+            }
+        }
+    ' clients/zig/sync/src/un.zig 2>/dev/null)
+    [ -n "$w47_zig_k" ] && w47_zig_hits="${w47_zig_hits}${w47_zig_k}
+"
+    w39_brace_body clients/zig/sync/src/un.zig 'if \(mem\.eql\(u8, args\[1\], "session"\)\)' \
+        | grep -qF 'network_mode' \
+        || w47_zig_hits="${w47_zig_hits}clients/zig/sync/src/un.zig: session CLI block never emits network_mode
+"
+    awk '
+        /else if \(redeploy\) \|redeploy_id\|/ { on = 1; d = 1; print; next }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d <= 0) exit
+        }
+    ' clients/zig/sync/src/un.zig 2>/dev/null | grep -qF 'buildInputFilesJson' \
+        || w47_zig_hits="${w47_zig_hits}clients/zig/sync/src/un.zig: redeploy block never calls buildInputFilesJson
+"
+    awk '
+        /else if \(.*mem\.eql\(u8, arg, "-o"\)/ { on = 1; d = 1; print; next }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c
+            if (d <= 0) exit
+        }
+    ' clients/zig/sync/src/un.zig 2>/dev/null | grep -qE 'return_artifact[[:space:]]*=[[:space:]]*true' \
+        || w47_zig_hits="${w47_zig_hits}clients/zig/sync/src/un.zig: -o/--output block never sets return_artifact = true
+"
+fi
+if [ -n "$w47_zig_hits" ]; then
+    echo "FAIL: Zig -k guard, session network_mode, redeploy input_files, or -o/--output return_artifact regression"
+    printf '%s' "$w47_zig_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 47-3: Fortran handle_languages checks if (stat /= 0) after execute_command_line.
+w47_f90_hits=""
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    awk '
+        /subroutine handle_languages\(/ { in_hl = 1; next }
+        in_hl && /end subroutine handle_languages/ { exit }
+        in_hl && /call execute_command_line\(/ { after_exec = 1; next }
+        after_exec { print }
+    ' clients/fortran/sync/src/un.f90 2>/dev/null \
+        | grep -vE '^[[:space:]]*!' \
+        | grep -qE 'if[[:space:]]*\([[:space:]]*stat[[:space:]]*/=[[:space:]]*0[[:space:]]*\)' \
+        || w47_f90_hits="clients/fortran/sync/src/un.f90: handle_languages missing if (stat /= 0) after call execute_command_line(
+"
+fi
+if [ -n "$w47_f90_hits" ]; then
+    echo "FAIL: Fortran handle_languages missing exit status check"
+    printf '%s' "$w47_f90_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 47-4: Java sync & async createService( emit "network_mode" and
+# handleService( forwards networkMode to createService(.
+w47_java_hits=""
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    awk '
+        !on && /public static .* createService\(/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) { on = 0 }
+        }
+    ' "$jf" 2>/dev/null | grep -vE '^[[:space:]]*(//|\*)' | grep -qF '"network_mode"' \
+        || w47_java_hits="$w47_java_hits$jf: createService( never emits \"network_mode\"
+"
+    awk '
+        !on && /private static void handleService\(/ { on = 1; d = 0; seen = 0 }
+        on {
+            if (!in_call && /createService\(/) in_call = 1
+            if (in_call) {
+                print
+                if (/;/) in_call = 0
+            }
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) exit
+        }
+    ' "$jf" 2>/dev/null | grep -qF 'networkMode' \
+        || w47_java_hits="$w47_java_hits$jf: handleService( never forwards networkMode to createService(
+"
+done
+if [ -n "$w47_java_hits" ]; then
+    echo "FAIL: Java createService / handleService missing network_mode forwarding"
+    printf '%s' "$w47_java_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 47-5: Rust sync guards "name" with !name.is_empty() in clone_snapshot,
+# image_publish, spawn_from_image, clone_image; Rust async emits "input_files"
+# in create_service( and passes input_files in cmd_service( create.
+w47_rust_hits=""
+if [ -f clients/rust/sync/src/lib.rs ]; then
+    for rfn in clone_snapshot image_publish spawn_from_image clone_image; do
+        w47_rs_body=$(w39_brace_body clients/rust/sync/src/lib.rs "^pub fn ${rfn}\\(")
+        printf '%s\n' "$w47_rs_body" | grep -qF '!name.is_empty()' \
+            || w47_rust_hits="${w47_rust_hits}clients/rust/sync/src/lib.rs: ${rfn} does not guard \"name\" with !name.is_empty()
+"
+    done
+fi
+if [ -f clients/rust/async/src/lib.rs ]; then
+    w39_brace_body clients/rust/async/src/lib.rs '^pub async fn create_service\(' \
+        | grep -qF '"input_files"' \
+        || w47_rust_hits="${w47_rust_hits}clients/rust/async/src/lib.rs: create_service( never emits \"input_files\"
+"
+    awk '
+        !in_cs && /^async fn cmd_service\(/ { in_cs = 1 }
+        in_cs && !on && /if let Some\(ref name\) = opts\.service_name/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) exit
+        }
+    ' clients/rust/async/src/lib.rs 2>/dev/null | grep -qF 'input_files' \
+        || w47_rust_hits="${w47_rust_hits}clients/rust/async/src/lib.rs: cmd_service( create never passes input_files
+"
+fi
+if [ -n "$w47_rust_hits" ]; then
+    echo "FAIL: Rust sync name guard or Rust async service create input_files regression"
+    printf '%s' "$w47_rust_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 47-6: JS async, Ruby async, and .NET async service create emit input_files;
+# Perl cmd_image reads $options->{name} & $options->{ports} and cmd_snapshot
+# reads $options->{name}.
+w47_w6_hits=""
+if [ -f clients/javascript/async/src/un_async.js ]; then
+    w39_brace_body clients/javascript/async/src/un_async.js '^async function createService\(' \
+        | grep -qF 'input_files' \
+        || w47_w6_hits="${w47_w6_hits}clients/javascript/async/src/un_async.js: createService never emits input_files
+"
+    awk '
+        !in_hs && /^async function handleService\(/ { in_hs = 1 }
+        in_hs && !on && /if \(opts\.name\)/ { on = 1; d = 0; seen = 0 }
+        on {
+            print
+            t = $0; o = gsub(/\{/, "", t); t = $0; c = gsub(/\}/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if (seen && d <= 0) exit
+        }
+    ' clients/javascript/async/src/un_async.js 2>/dev/null | grep -qE 'input_files|inputFiles' \
+        || w47_w6_hits="${w47_w6_hits}clients/javascript/async/src/un_async.js: handleService create never passes input_files
+"
+fi
+if [ -f clients/ruby/async/src/un_async.rb ]; then
+    awk '
+        !on && /^    def create_service\(/ { on = 1; print; next }
+        on {
+            print
+            if (/^    end[[:space:]]*$/) exit
+        }
+    ' clients/ruby/async/src/un_async.rb 2>/dev/null | grep -qF 'input_files' \
+        || w47_w6_hits="${w47_w6_hits}clients/ruby/async/src/un_async.rb: create_service never emits input_files
+"
+    awk '
+        !on && /^      elsif service_opts\[:name\]/ { on = 1; print; next }
+        on {
+            if (/^      (else|end)([[:space:]]|$)/) exit
+            print
+        }
+    ' clients/ruby/async/src/un_async.rb 2>/dev/null | grep -qF 'input_files' \
+        || w47_w6_hits="${w47_w6_hits}clients/ruby/async/src/un_async.rb: CLI service create never passes input_files
+"
+fi
+if [ -f clients/dotnet/async/src/Un.cs ]; then
+    w39_brace_body clients/dotnet/async/src/Un.cs 'if \(args\.ServiceName != null\)' \
+        | grep -qF '"input_files"' \
+        || w47_w6_hits="${w47_w6_hits}clients/dotnet/async/src/Un.cs: CLI if (args.ServiceName != null) never emits \"input_files\"
+"
+fi
+if [ -f clients/perl/sync/src/un.pl ]; then
+    w47_pl_img=$(w39_brace_body clients/perl/sync/src/un.pl '^sub cmd_image')
+    for tok in '$options->{name}' '$options->{ports}'; do
+        printf '%s\n' "$w47_pl_img" | grep -qF -- "$tok" \
+            || w47_w6_hits="${w47_w6_hits}clients/perl/sync/src/un.pl: cmd_image never reads $tok
+"
+    done
+    w39_brace_body clients/perl/sync/src/un.pl '^sub cmd_snapshot' \
+        | grep -qF -- '$options->{name}' \
+        || w47_w6_hits="${w47_w6_hits}clients/perl/sync/src/un.pl: cmd_snapshot never reads \$options->{name}
+"
+fi
+if [ -n "$w47_w6_hits" ]; then
+    echo "FAIL: JS/Ruby/.NET async service create input_files or Perl cmd_image/cmd_snapshot regression"
+    printf '%s' "$w47_w6_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

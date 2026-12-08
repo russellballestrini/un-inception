@@ -3308,7 +3308,7 @@ int main(string[] args) {
     for (size_t i = 1; i < args.length; i++) {
         if (args[i] == "-e" && i+1 < args.length) envs ~= args[++i];
         else if (args[i] == "-a") artifacts = true;
-        else if (args[i] == "-o" && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
+        else if ((args[i] == "-o" || args[i] == "--output") && i+1 < args.length) { outputDir = args[++i]; artifacts = true; }
         else if (args[i] == "-n" && i+1 < args.length) network = args[++i];
         else if ((args[i] == "-v" || args[i] == "--vcpu") && i+1 < args.length) vcpu = to!int(args[++i]);
         else if (args[i] == "-k" && i+1 < args.length) publicKey = args[++i];

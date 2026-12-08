@@ -2229,6 +2229,36 @@ public class Un {
         String publicKey,
         String secretKey
     ) throws IOException {
+        return createService(name, ports, bootstrap, unfreezeOnDemand, inputFiles, targetOs,
+            customDomains, serviceType, bootstrapContent, vcpu, env, envFile, null, publicKey, secretKey);
+    }
+
+    /**
+     * Create a new service with optional vCPU count, environment variables, env file content, and network mode.
+     *
+     * @param vcpu Optional vCPU count (1-8; null or <= 0 = omit)
+     * @param env Optional environment variables map (null/empty = omit)
+     * @param envFile Optional .env file content (sent as env_file; null/empty = omit)
+     * @param networkMode Optional network mode: "zerotrust" or "semitrusted" (null/empty = omit)
+     * @see #createService(String, String, String, boolean, List, String, List, String, String, Integer, Map, String, String, String)
+     */
+    public static Map<String, Object> createService(
+        String name,
+        String ports,
+        String bootstrap,
+        boolean unfreezeOnDemand,
+        List<Map<String, String>> inputFiles,
+        String targetOs,
+        List<String> customDomains,
+        String serviceType,
+        String bootstrapContent,
+        Integer vcpu,
+        Map<String, String> env,
+        String envFile,
+        String networkMode,
+        String publicKey,
+        String secretKey
+    ) throws IOException {
         String os = normalizeOs(targetOs);
         String[] creds = resolveCredentials(publicKey, secretKey);
 
@@ -2275,6 +2305,9 @@ public class Un {
         }
         if (envFile != null && !envFile.isEmpty()) {
             data.put("env_file", envFile);
+        }
+        if (networkMode != null && !networkMode.isEmpty()) {
+            data.put("network_mode", networkMode);
         }
 
         return makeRequest("POST", "/services", creds[0], creds[1], data);
@@ -5357,7 +5390,7 @@ public class Un {
             }
             Map<String, Object> result = createService(name, ports, bootstrap, false, inputFiles, targetOs,
                 domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent,
-                createVcpu, envMap.isEmpty() ? null : envMap, envFileContent,
+                createVcpu, envMap.isEmpty() ? null : envMap, envFileContent, networkMode,
                 publicKey, secretKey);
             System.out.println("Service created:");
             printMap(result);

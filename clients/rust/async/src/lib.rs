@@ -680,6 +680,8 @@ pub struct ServiceCreateOptions {
     pub bootstrap_url: Option<String>,
     /// Whether to enable automatic unfreezing on incoming HTTP requests
     pub unfreeze_on_demand: Option<bool>,
+    /// Input files to upload (filename + base64-encoded content)
+    pub input_files: Option<Vec<InputFile>>,
     /// Service type (e.g., "minecraft", "mumble", "teamspeak", "source", "tcp", "udp")
     pub service_type: Option<String>,
     /// Target OS: "linux" (API default) or "freebsd"
@@ -2913,6 +2915,11 @@ pub async fn create_service(
         }
         if let Some(unfreeze_on_demand) = opts.unfreeze_on_demand {
             body["unfreeze_on_demand"] = serde_json::json!(unfreeze_on_demand);
+        }
+        if let Some(input_files) = opts.input_files {
+            if !input_files.is_empty() {
+                body["input_files"] = serde_json::json!(input_files);
+            }
         }
         if let Some(service_type) = opts.service_type {
             if !service_type.is_empty() {
@@ -5524,6 +5531,9 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
             String::new()
         };
 
+        // Build input_files from -f args
+        let service_input_files = build_input_files(&opts.files);
+
         let service_opts = ServiceCreateOptions {
             network_mode: opts.network.clone(),
             vcpu: opts.vcpu,
@@ -5531,6 +5541,7 @@ async fn cmd_service(opts: &CliOptions) -> i32 {
                 d.split(',').map(|s| s.trim().to_string()).collect()
             }),
             service_type: opts.service_type.clone(),
+            input_files: service_input_files,
             os: opts.os.clone(),
             ..Default::default()
         };
