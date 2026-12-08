@@ -1684,6 +1684,14 @@ NSDictionary* UNLanguages(void) {
 BOOL handleSudoChallenge(NSDictionary* responseData, NSString* meth, NSString* endpoint, NSString* body, NSString* publicKey, NSString* secretKey) {
     NSString* challengeId = [responseData objectForKey:@"challenge_id"];
 
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    if (!isatty(STDIN_FILENO)) {
+        fprintf(stderr, "%sError: sudo OTP required but stdin is not a terminal; re-run interactively%s\n",
+                [RED UTF8String], [RESET UTF8String]);
+        return NO;
+    }
+
     fprintf(stderr, "%sConfirmation required. Check your email for a one-time code.%s\n",
             [YELLOW UTF8String], [RESET UTF8String]);
     fprintf(stderr, "Enter OTP: ");

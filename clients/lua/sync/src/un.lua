@@ -776,6 +776,16 @@ function Un.api_request_with_sudo(method, endpoint, body, opts)
         pcall(function() response_data = json.decode(response_text) end)
         local challenge_id = response_data.challenge_id or ""
 
+        -- Never read an OTP from piped stdin: refuse rather than hang or
+        -- consume script input as the code. Lua 5.1 returns 0, 5.2+ true.
+        local tty = os.execute("test -t 0")
+        if tty ~= true and tty ~= 0 then
+            local msg = "sudo OTP required but stdin is not a terminal; re-run interactively"
+            io.stderr:write(RED .. "Error: " .. msg .. RESET .. "\n")
+            Un.set_error(msg)
+            return nil
+        end
+
         io.stderr:write(YELLOW .. "Confirmation required. Check your email for a one-time code." .. RESET .. "\n")
         io.stderr:write("Enter OTP: ")
         io.stderr:flush()

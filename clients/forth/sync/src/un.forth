@@ -602,6 +602,7 @@ variable sa-fid
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
     s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
     s\"   read OTP" r@ write-line throw
     s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw
@@ -1445,6 +1446,7 @@ variable rot-len
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
     s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
     s\"   read OTP" r@ write-line throw
     s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw
@@ -1508,6 +1510,7 @@ variable rot-len
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
     s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
     s\"   read OTP" r@ write-line throw
     s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw
@@ -1798,6 +1801,7 @@ variable rot-len
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
     s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
     s\"   read OTP" r@ write-line throw
     s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw
@@ -1861,6 +1865,7 @@ variable rot-len
     s\" if [ \"$HTTP_CODE\" = \"428\" ]; then" r@ write-line throw
     s\"   CHALLENGE_ID=$(echo \"$BODY\" | grep -o '\"challenge_id\":\"[^\"]*\"' | cut -d'\"' -f4)" r@ write-line throw
     s\"   echo -e '\\x1b[33mConfirmation required. Check your email for a one-time code.\\x1b[0m' >&2" r@ write-line throw
+    s\"   if [ ! -t 0 ]; then echo 'Error: sudo OTP required but stdin is not a terminal; re-run interactively' >&2; exit 1; fi" r@ write-line throw
     s\"   echo -n 'Enter OTP: ' >&2" r@ write-line throw
     s\"   read OTP" r@ write-line throw
     s\"   if [ -z \"$OTP\" ]; then echo 'Error: Operation cancelled' >&2; exit 1; fi" r@ write-line throw

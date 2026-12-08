@@ -1234,6 +1234,17 @@ fn handle_sudo_challenge<T: for<'de> Deserialize<'de>>(
 
     let challenge_id = challenge.challenge_id.unwrap_or_default();
 
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    {
+        use std::io::IsTerminal;
+        if !io::stdin().is_terminal() {
+            let msg = "sudo OTP required but stdin is not a terminal; re-run interactively";
+            eprintln!("Error: {}", msg);
+            return Err(api_error(428, msg.to_string(), None));
+        }
+    }
+
     // Prompt user for OTP
     eprintln!("\x1b[33mConfirmation required. Check your email for a one-time code.\x1b[0m");
     eprint!("Enter OTP: ");

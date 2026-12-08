@@ -832,6 +832,13 @@ type sudo_result = SudoSuccess of string | SudoError of string | SudoCancelled
 let handle_sudo_challenge response method_ endpoint body =
   let challenge_id = extract_json_value response "challenge_id" in
 
+  (* Never read an OTP from piped stdin: refuse rather than hang or
+     consume script input as the code. *)
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.fprintf stderr
+      "%sError: sudo OTP required but stdin is not a terminal; re-run interactively%s\n" red reset;
+    SudoCancelled
+  end else begin
   Printf.fprintf stderr "%sConfirmation required. Check your email for a one-time code.%s\n" yellow reset;
   Printf.fprintf stderr "Enter OTP: ";
   flush stderr;
@@ -877,6 +884,7 @@ let handle_sudo_challenge response method_ endpoint body =
       SudoSuccess retry_output
     else
       SudoError retry_output
+  end
   end
 
 (** Make authenticated DELETE request with 428 handling *)
@@ -1316,10 +1324,31 @@ let service_list ?public_key ?secret_key () =
 let service_get ?public_key ?secret_key service_id =
   api_get ?public_key ?secret_key (Printf.sprintf "/services/%s" service_id)
 
+(** Validate a ports CSV such as "80,443": every entry must be decimal
+    digits in 1..65535 (whitespace around entries is ignored). Returns the
+    normalized CSV, safe to splice into a JSON array.
+    @raise Invalid_argument "Invalid ports: X" otherwise *)
+let validate_ports p =
+  let bad () = invalid_arg ("Invalid ports: " ^ p) in
+  let check s =
+    let s = String.trim s in
+    if s = "" || String.length s > 5 then bad ();
+    String.iter (fun c -> if c < '0' || c > '9' then bad ()) s;
+    let n = int_of_string s in
+    if n < 1 || n > 65535 then bad ();
+    string_of_int n in
+  String.concat "," (List.map check (String.split_on_char ',' p))
+
+(** CLI wrapper for [validate_ports]: prints our error and exits 1 *)
+let cli_ports p =
+  try validate_ports p with Invalid_argument msg ->
+    Printf.fprintf stderr "%sError: %s (expected comma-separated ports 1-65535)%s\n" red msg reset;
+    exit 1
+
 (** Create a new service *)
 let service_create ?public_key ?secret_key name ?ports ?bootstrap ?network ?vcpu ?os () =
   let os_json = os_json os in
-  let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" p | None -> "" in
+  let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (validate_ports p) | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
@@ -1477,7 +1506,7 @@ let snapshot_unlock ?public_key ?secret_key snapshot_id =
 let snapshot_clone ?public_key ?secret_key snapshot_id ~clone_type ?name ?ports ?shell () =
   let type_json = Printf.sprintf "\"type\":\"%s\"" (escape_json clone_type) in
   let name_json = match name with Some n -> Printf.sprintf ",\"name\":\"%s\"" (escape_json n) | None -> "" in
-  let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" p | None -> "" in
+  let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (validate_ports p) | None -> "" in
   let shell_json = match shell with Some s -> Printf.sprintf ",\"shell\":\"%s\"" (escape_json s) | None -> "" in
   let json = "{" ^ type_json ^ name_json ^ ports_json ^ shell_json ^ "}" in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/snapshots/%s/clone" snapshot_id) json in
@@ -1552,7 +1581,7 @@ let image_transfer ?public_key ?secret_key image_id to_api_key =
 (** Spawn a service from an image *)
 let image_spawn ?public_key ?secret_key image_id ?name ?ports ?bootstrap ?network () =
   let name_json = match name with Some n -> Printf.sprintf "\"name\":\"%s\"" (escape_json n) | None -> "" in
-  let ports_json = match ports with Some p -> Printf.sprintf "%s\"ports\":[%s]" (if name_json <> "" then "," else "") p | None -> "" in
+  let ports_json = match ports with Some p -> Printf.sprintf "%s\"ports\":[%s]" (if name_json <> "" then "," else "") (validate_ports p) | None -> "" in
   let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
   let network_json = match network with Some n -> Printf.sprintf ",\"network\":\"%s\"" (escape_json n) | None -> "" in
   let json = "{" ^ name_json ^ ports_json ^ bootstrap_json ^ network_json ^ "}" in
@@ -2509,7 +2538,7 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "create" ->
     (match name with
      | Some n ->
-       let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" p | None -> "" in
+       let ports_json = match ports with Some p -> Printf.sprintf ",\"ports\":[%s]" (cli_ports p) | None -> "" in
        let bootstrap_json = match bootstrap with Some b -> Printf.sprintf ",\"bootstrap\":\"%s\"" (escape_json b) | None -> "" in
        let bootstrap_content_json = match bootstrap_file with
          | Some f ->
@@ -2643,7 +2672,7 @@ let image_command args =
       end
       else if spawn_id <> "" then begin
         let name_json = if name <> "" then Printf.sprintf "\"name\":\"%s\"" (escape_json name) else "" in
-        let ports_json = if ports <> "" then Printf.sprintf "%s\"ports\":[%s]" (if name <> "" then "," else "") ports else "" in
+        let ports_json = if ports <> "" then Printf.sprintf "%s\"ports\":[%s]" (if name <> "" then "," else "") (cli_ports ports) else "" in
         let json = Printf.sprintf "{%s%s}" name_json ports_json in
         let response = curl_post api_key (Printf.sprintf "/images/%s/spawn" spawn_id) json in
         Printf.printf "%sService spawned from image%s\n" green reset;

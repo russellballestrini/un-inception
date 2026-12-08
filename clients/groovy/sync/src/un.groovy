@@ -784,6 +784,13 @@ def apiRequestWithSudo(String endpoint, String method, data, String publicKey, S
  * Handle sudo challenge by prompting for OTP and retrying.
  */
 def handleSudoChallenge(String challengeId, String method, String endpoint, data, String publicKey, String secretKey) {
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    if (!stdinIsTerminal()) {
+        def msg = 'sudo OTP required but stdin is not a terminal; re-run interactively'
+        System.err.println("Error: ${msg}")
+        throw new RuntimeException(msg)
+    }
     System.err.println("${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}")
     System.err.print("Enter OTP: ")
     System.err.flush()

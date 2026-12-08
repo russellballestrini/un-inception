@@ -445,6 +445,15 @@ api_request_with_sudo() {
             return 1
         fi
 
+        # Never read an OTP from piped stdin: refuse rather than hang or
+        # consume script input as the code.
+        if [ ! -t 0 ]; then
+            rm -f "$hdr_file"
+            echo "Error: sudo OTP required but stdin is not a terminal; re-run interactively" >&2
+            set_error "sudo OTP required but stdin is not a terminal; re-run interactively"
+            return 1
+        fi
+
         echo -e "${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}" >&2
         echo -n "Enter OTP: " >&2
         local otp=""

@@ -681,6 +681,13 @@ func handleSudoChallenge(method, path string, creds *Credentials, data interface
 
 	challengeID, _ := resp["challenge_id"].(string)
 
+	// Never read an OTP from piped stdin: refuse rather than hang or
+	// consume script input as the code.
+	if !stdinIsTerminal() {
+		fmt.Fprintln(os.Stderr, "Error: sudo OTP required but stdin is not a terminal; re-run interactively")
+		return nil, fmt.Errorf("sudo OTP required but stdin is not a terminal; re-run interactively")
+	}
+
 	// Prompt user for OTP
 	fmt.Fprintf(os.Stderr, "\033[33mConfirmation required. Check your email for a one-time code.\033[0m\n")
 	fmt.Fprintf(os.Stderr, "Enter OTP: ")

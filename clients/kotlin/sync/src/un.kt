@@ -1516,6 +1516,13 @@ fun apiRequestWithSudo(endpoint: String, method: String, data: Map<String, Any>?
 }
 
 fun handleSudoChallenge(challengeId: String?, method: String, endpoint: String, data: Map<String, Any>?, publicKey: String?, secretKey: String): Map<String, Any> {
+    // Never read an OTP from piped stdin: refuse rather than hang or
+    // consume script input as the code.
+    if (!stdinIsTerminal()) {
+        val msg = "sudo OTP required but stdin is not a terminal; re-run interactively"
+        System.err.println("Error: $msg")
+        throw RuntimeException(msg)
+    }
     System.err.println("${YELLOW}Confirmation required. Check your email for a one-time code.${RESET}")
     System.err.print("Enter OTP: ")
     System.err.flush()

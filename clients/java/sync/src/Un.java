@@ -742,6 +742,14 @@ public class Un {
         String secretKey,
         Map<String, Object> data
     ) throws IOException {
+        // Never read an OTP from piped stdin: refuse rather than hang or
+        // consume script input as the code.
+        if (!stdinIsTerminal()) {
+            String msg = "sudo OTP required but stdin is not a terminal; re-run interactively";
+            System.err.println("Error: " + msg);
+            throw new RuntimeException(msg);
+        }
+
         System.err.println("\033[33mConfirmation required. Check your email for a one-time code.\033[0m");
         System.err.print("Enter OTP: ");
         System.err.flush();
