@@ -497,9 +497,10 @@ function apiRequest(endpoint: string, method: string = "GET", data: any = null, 
     };
 
     const req = transport(url).request(options, (res) => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
+      const bodyChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', () => {
+        const body = Buffer.concat(bodyChunks).toString('utf8');
         if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
           try {
             resolve(JSON.parse(body));
@@ -565,9 +566,10 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
     };
 
     const req = transport(url).request(options, (res) => {
-      let responseBody = '';
-      res.on('data', chunk => responseBody += chunk);
+      const responseBodyChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { responseBodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', async () => {
+        const responseBody = Buffer.concat(responseBodyChunks).toString('utf8');
         // Handle 428 sudo OTP challenge
         if (res.statusCode === 428) {
           let challengeId = '';
@@ -624,9 +626,10 @@ function apiRequestWithSudo(endpoint: string, method: string = "GET", data: any 
             };
 
             const retryReq = transport(url).request(retryOptions, (retryRes) => {
-              let retryBody = '';
-              retryRes.on('data', chunk => retryBody += chunk);
+              const retryBodyChunks: Buffer[] = [];
+              retryRes.on('data', (chunk: Buffer | string) => { retryBodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
               retryRes.on('end', () => {
+                const retryBody = Buffer.concat(retryBodyChunks).toString('utf8');
                 if (retryRes.statusCode && retryRes.statusCode >= 200 && retryRes.statusCode < 300) {
                   try {
                     resolve(JSON.parse(retryBody));
@@ -721,9 +724,10 @@ function apiRequestSoft(endpoint: string, method: string = "GET", data: any = nu
     };
 
     const req = transport(url).request(options, (res) => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
+      const bodyChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', () => {
+        const body = Buffer.concat(bodyChunks).toString('utf8');
         try {
           const parsed = JSON.parse(body);
           resolve(parsed);
@@ -769,9 +773,10 @@ function apiRequestText(endpoint: string, method: string, body: string, keys: Ap
     };
 
     const req = transport(url).request(options, (res) => {
-      let responseBody = '';
-      res.on('data', chunk => responseBody += chunk);
+      const responseBodyChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { responseBodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', () => {
+        const responseBody = Buffer.concat(responseBodyChunks).toString('utf8');
         if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
           try {
             resolve(JSON.parse(responseBody));
@@ -1006,7 +1011,8 @@ async function cmdExecute(args: Args): Promise<void> {
     });
   }
 
-  if (args.artifacts) payload.return_artifact = true;
+  // -a requests artifacts; -o DIR implies -a
+  if (args.artifacts || args.outputDir) payload.return_artifact = true;
   if (args.network) payload.network_mode = args.network;
   if (args.vcpu) payload.vcpu = args.vcpu;
   if (args.os) payload.os = args.os;
@@ -1016,9 +1022,9 @@ async function cmdExecute(args: Args): Promise<void> {
   if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
   if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
 
-  if (args.artifacts && result.artifacts) {
+  if ((args.artifacts || args.outputDir) && result.artifacts) {
     const outDir = args.outputDir || '.';
-    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
     result.artifacts.forEach((artifact: any) => {
       const filename = artifact ? artifact.filename : undefined;
       if (!isSafeArtifactFilename(filename)) {
@@ -1063,7 +1069,7 @@ async function cmdSession(args: Args): Promise<void> {
     const payload: any = { hot: args.hot };
     if (args.snapshotName) payload.name = args.snapshotName;
     const result = await apiRequest(`/sessions/${validatePathSegment(args.snapshot)}/snapshot`, "POST", payload, keys);
-    console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
+    console.log(`${GREEN}Snapshot created: ${result.id || result.snapshot_id || 'N/A'}${RESET}`);
     return;
   }
 
@@ -1132,7 +1138,7 @@ async function cmdService(args: Args): Promise<void> {
     const payload: any = { hot: args.hot };
     if (args.snapshotName) payload.name = args.snapshotName;
     const result = await apiRequest(`/services/${validatePathSegment(args.snapshot)}/snapshot`, "POST", payload, keys);
-    console.log(`${GREEN}Snapshot created: ${result.snapshot_id || 'N/A'}${RESET}`);
+    console.log(`${GREEN}Snapshot created: ${result.id || result.snapshot_id || 'N/A'}${RESET}`);
     return;
   }
 
@@ -1391,9 +1397,10 @@ function keyValidatePost(keys: ApiKeys): Promise<{ status: number; data: any; re
       },
       timeout: 30000,
     }, (res) => {
-      let text = '';
-      res.on('data', chunk => text += chunk);
+      const textChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { textChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', () => {
+        const text = Buffer.concat(textChunks).toString('utf8');
         let data: any = {};
         try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
         resolve({ status: res.statusCode || 0, data, retryAfter: res.headers['retry-after'] });
@@ -1831,9 +1838,10 @@ function rotatePost(keys: ApiKeys, otp: string | null, challenge: string | null)
       headers,
       timeout: 120000,
     }, (res) => {
-      let text = '';
-      res.on('data', chunk => text += chunk);
+      const textChunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => { textChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       res.on('end', () => {
+        const text = Buffer.concat(textChunks).toString('utf8');
         let data: any = {};
         try { data = JSON.parse(text) || {}; } catch (e) { data = {}; }
         resolve({ status: res.statusCode || 0, data, retryAfter: res.headers['retry-after'] });
@@ -2374,6 +2382,30 @@ async function cmdPaas(argv: string[], pre: { pk: string | null; sk: string | nu
   return 0;
 }
 
+/**
+ * Return the value following a CLI flag, or exit(2) with a clear error when
+ * the flag is the last argument (instead of silently consuming undefined).
+ */
+function requireArg(args: string[], i: number, flag: string): string {
+  if (i + 1 >= args.length) {
+    console.error(`Error: ${flag} requires a value`);
+    process.exit(2);
+  }
+  return args[i + 1];
+}
+
+/**
+ * Like requireArg(), but the value must be a base-10 integer.
+ */
+function requireIntArg(args: string[], i: number, flag: string): number {
+  const raw = requireArg(args, i, flag);
+  if (!/^-?\d+$/.test(String(raw).trim())) {
+    console.error(`Error: ${flag} requires an integer value (got '${raw}')`);
+    process.exit(2);
+  }
+  return parseInt(raw, 10);
+}
+
 function parseArgs(argv: string[]): Args {
   const args: Args = {
     command: null,
@@ -2462,7 +2494,7 @@ function parseArgs(argv: string[]): Args {
       args.jsonOutput = true;
       i++;
     } else if (arg === '--os' || arg.startsWith('--os=')) {
-      const value = arg === '--os' ? argv[++i] : arg.slice(5);
+      const value = arg === '--os' ? requireArg(argv, i++, arg) : arg.slice(5);
       if (value === undefined) {
         console.error(`${RED}Error: --os requires a value: linux or freebsd${RESET}`);
         process.exit(2);
@@ -2474,44 +2506,44 @@ function parseArgs(argv: string[]): Args {
       }
       args.os = os;
       i++;
-    } else if (arg === '-e' && i + 1 < argv.length) {
-      args.env.push(argv[++i]);
+    } else if (arg === '-e') {
+      args.env.push(requireArg(argv, i++, arg));
       i++;
-    } else if (arg === '-f' && i + 1 < argv.length) {
-      args.files.push(argv[++i]);
+    } else if (arg === '-f') {
+      args.files.push(requireArg(argv, i++, arg));
       i++;
     } else if (arg === '-a') {
       args.artifacts = true;
       i++;
-    } else if (arg === '-o' && i + 1 < argv.length) {
-      args.outputDir = argv[++i];
+    } else if (arg === '-o') {
+      args.outputDir = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '-n' && i + 1 < argv.length) {
-      args.network = argv[++i];
+    } else if (arg === '-n') {
+      args.network = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '-v' && i + 1 < argv.length) {
-      args.vcpu = parseInt(argv[++i]);
+    } else if (arg === '-v') {
+      args.vcpu = requireIntArg(argv, i++, arg);
       i++;
-    } else if (arg === '-k' && i + 1 < argv.length) {
-      args.apiKey = argv[++i];
+    } else if (arg === '-k') {
+      args.apiKey = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '-p' && i + 1 < argv.length) {
-      args.publicKey = argv[++i];
+    } else if (arg === '-p') {
+      args.publicKey = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--account' && i + 1 < argv.length) {
-      args.account = parseInt(argv[++i]);
+    } else if (arg === '--account') {
+      args.account = requireIntArg(argv, i++, arg);
       i++;
     } else if (arg === '-s' || arg === '--shell') {
-      args.shell = argv[++i];
+      args.shell = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '-l' || arg === '--list') {
       args.list = true;
       i++;
-    } else if (arg === '--attach' && i + 1 < argv.length) {
-      args.attach = argv[++i];
+    } else if (arg === '--attach') {
+      args.attach = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--kill' && i + 1 < argv.length) {
-      args.kill = argv[++i];
+    } else if (arg === '--kill') {
+      args.kill = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--audit') {
       args.audit = true;
@@ -2522,26 +2554,26 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--screen') {
       args.screen = true;
       i++;
-    } else if (arg === '--name' && i + 1 < argv.length) {
-      args.name = argv[++i];
+    } else if (arg === '--name') {
+      args.name = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--ports' && i + 1 < argv.length) {
-      args.ports = argv[++i];
+    } else if (arg === '--ports') {
+      args.ports = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--domains' && i + 1 < argv.length) {
-      args.domains = argv[++i];
+    } else if (arg === '--domains') {
+      args.domains = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--type' && i + 1 < argv.length) {
-      args.type = argv[++i];
+    } else if (arg === '--type') {
+      args.type = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--bootstrap' && i + 1 < argv.length) {
-      args.bootstrap = argv[++i];
+    } else if (arg === '--bootstrap') {
+      args.bootstrap = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--bootstrap-file' && i + 1 < argv.length) {
-      args.bootstrapFile = argv[++i];
+    } else if (arg === '--bootstrap-file') {
+      args.bootstrapFile = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--env-file' && i + 1 < argv.length) {
-      args.envFile = argv[++i];
+    } else if (arg === '--env-file') {
+      args.envFile = requireArg(argv, i++, arg);
       i++;
     } else if (arg === 'env') {
       // Handle "service env <action> <target>" subcommand
@@ -2554,66 +2586,66 @@ function parseArgs(argv: string[]): Args {
         }
       }
       i++;
-    } else if (arg === '--info' && i + 1 < argv.length) {
+    } else if (arg === '--info') {
       if (args.command === 'image') {
-        args.imageInfo = argv[++i];
+        args.imageInfo = requireArg(argv, i++, arg);
       } else {
-        args.info = argv[++i];
+        args.info = requireArg(argv, i++, arg);
       }
       i++;
-    } else if (arg === '--delete' && i + 1 < argv.length) {
+    } else if (arg === '--delete') {
       if (args.command === 'image') {
-        args.imageDelete = argv[++i];
+        args.imageDelete = requireArg(argv, i++, arg);
       } else if (args.command === 'snapshot') {
-        args.deleteSnapshot = argv[++i];
+        args.deleteSnapshot = requireArg(argv, i++, arg);
       } else {
         i++;
       }
       i++;
-    } else if (arg === '--lock' && i + 1 < argv.length) {
+    } else if (arg === '--lock') {
       if (args.command === 'snapshot') {
-        args.snapshotLock = argv[++i];
+        args.snapshotLock = requireArg(argv, i++, arg);
       } else {
-        args.imageLock = argv[++i];
+        args.imageLock = requireArg(argv, i++, arg);
       }
       i++;
-    } else if (arg === '--unlock' && i + 1 < argv.length) {
+    } else if (arg === '--unlock') {
       if (args.command === 'snapshot') {
-        args.snapshotUnlock = argv[++i];
+        args.snapshotUnlock = requireArg(argv, i++, arg);
       } else {
-        args.imageUnlock = argv[++i];
+        args.imageUnlock = requireArg(argv, i++, arg);
       }
       i++;
-    } else if (arg === '--restore' && i + 1 < argv.length) {
-      args.restore = argv[++i];
+    } else if (arg === '--restore') {
+      args.restore = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--snapshot' && i + 1 < argv.length) {
-      args.snapshot = argv[++i];
+    } else if (arg === '--snapshot') {
+      args.snapshot = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--snapshot-name' && i + 1 < argv.length) {
-      args.snapshotName = argv[++i];
+    } else if (arg === '--snapshot-name') {
+      args.snapshotName = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--hot') {
       args.hot = true;
       i++;
-    } else if (arg === '--publish' && i + 1 < argv.length) {
-      args.imagePublish = argv[++i];
+    } else if (arg === '--publish') {
+      args.imagePublish = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--source-type' && i + 1 < argv.length) {
-      args.sourceType = argv[++i];
+    } else if (arg === '--source-type') {
+      args.sourceType = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--description' && i + 1 < argv.length) {
-      args.imageDescription = argv[++i];
+    } else if (arg === '--description') {
+      args.imageDescription = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--visibility' && i + 1 < argv.length) {
-      args.imageVisibility = argv[++i];
+    } else if (arg === '--visibility') {
+      args.imageVisibility = requireArg(argv, i++, arg);
       i++;
       if (i < argv.length && !argv[i].startsWith('-')) {
         args.visibilityMode = argv[i];
         i++;
       }
-    } else if (arg === '--spawn' && i + 1 < argv.length) {
-      args.imageSpawn = argv[++i];
+    } else if (arg === '--spawn') {
+      args.imageSpawn = requireArg(argv, i++, arg);
       i++;
     } else if (args.command === 'image' && (arg === '--owned' || arg === '--shared' || arg === '--public')) {
       args.imageFilter = arg.slice(2);
@@ -2624,69 +2656,69 @@ function parseArgs(argv: string[]): Args {
       else args.imageTransfer = argv[i + 1];
       args.imageAccessKey = argv[i + 2];
       i += 3;
-    } else if (args.command === 'image' && arg === '--trusted' && i + 1 < argv.length) {
-      args.imageTrusted = argv[++i];
+    } else if (args.command === 'image' && arg === '--trusted') {
+      args.imageTrusted = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--logs' && i + 1 < argv.length) {
-      args.logs = argv[++i];
+    } else if (arg === '--logs') {
+      args.logs = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--tail' && i + 1 < argv.length) {
-      args.tail = argv[++i];
+    } else if (arg === '--tail') {
+      args.tail = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--freeze' && i + 1 < argv.length) {
-      args.sleep = argv[++i];
+    } else if (arg === '--freeze') {
+      args.sleep = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--unfreeze' && i + 1 < argv.length) {
-      args.wake = argv[++i];
+    } else if (arg === '--unfreeze') {
+      args.wake = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--destroy' && i + 1 < argv.length) {
-      args.destroy = argv[++i];
+    } else if (arg === '--destroy') {
+      args.destroy = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--resize' && i + 1 < argv.length) {
-      args.resize = argv[++i];
+    } else if (arg === '--resize') {
+      args.resize = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--execute' && i + 1 < argv.length) {
-      args.execute = argv[++i];
+    } else if (arg === '--execute') {
+      args.execute = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--command' && i + 1 < argv.length) {
-      args.command_arg = argv[++i];
+    } else if (arg === '--command') {
+      args.command_arg = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--dump-bootstrap' && i + 1 < argv.length) {
-      args.dumpBootstrap = argv[++i];
+    } else if (arg === '--dump-bootstrap') {
+      args.dumpBootstrap = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--dump-file' && i + 1 < argv.length) {
-      args.dumpFile = argv[++i];
+    } else if (arg === '--dump-file') {
+      args.dumpFile = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--buy-credit') {
       args.buyCredit = true;
       i++;
-    } else if (arg === '--clone' && i + 1 < argv.length) {
+    } else if (arg === '--clone') {
       if (args.command === 'image') {
-        args.imageClone = argv[++i];
+        args.imageClone = requireArg(argv, i++, arg);
       } else {
-        args.clone = argv[++i];
+        args.clone = requireArg(argv, i++, arg);
       }
       i++;
     } else if (arg === '--unfreeze-on-demand') {
       args.unfreezeOnDemand = true;
       i++;
-    } else if (arg === '--set-unfreeze-on-demand' && i + 1 < argv.length) {
-      args.setUnfreezeOnDemand = argv[++i];
+    } else if (arg === '--set-unfreeze-on-demand') {
+      args.setUnfreezeOnDemand = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--show-freeze-page') {
       args.showFreezePage = true;
       i++;
-    } else if (arg === '--set-show-freeze-page' && i + 1 < argv.length) {
-      args.setShowFreezePage = argv[++i];
+    } else if (arg === '--set-show-freeze-page') {
+      args.setShowFreezePage = requireArg(argv, i++, arg);
       i++;
     } else if (arg === '--rotate') {
       args.rotate = true;
       i++;
-    } else if (arg === '--otp' && i + 1 < argv.length) {
-      args.otp = argv[++i];
+    } else if (arg === '--otp') {
+      args.otp = requireArg(argv, i++, arg);
       i++;
-    } else if (arg === '--redeploy' && i + 1 < argv.length) {
-      args.redeploy = argv[++i];
+    } else if (arg === '--redeploy') {
+      args.redeploy = requireArg(argv, i++, arg);
       i++;
     } else if (!arg.startsWith('-')) {
       args.sourceFile = arg;
