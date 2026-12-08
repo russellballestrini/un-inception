@@ -117,6 +117,7 @@
        01  WS-UOD-ENABLED      PIC X(8).
        01  WS-TYPE             PIC X(32).
        01  WS-SHELL            PIC X(32).
+       01  WS-HOT              PIC X(8) VALUE "false".
        01  WS-ACCOUNT-INDEX    PIC S9(4) VALUE -1.
        01  WS-ACCOUNT-STR      PIC X(16).
        01  WS-ACCT-POS         PIC 9(4) VALUE 0.
@@ -734,8 +735,15 @@
                    ACCEPT WS-ID FROM ARGUMENT-VALUE
                    PERFORM SESSION-KILL
                ELSE
-                   PERFORM PARSE-SESSION-CREATE-ARGS
-                   PERFORM SESSION-CREATE
+                   IF WS-ARG2 = "--snapshot"
+                       ACCEPT WS-ID FROM ARGUMENT-VALUE
+                       MOVE "sessions" TO WS-TYPE
+                       PERFORM PARSE-SNAPSHOT-CREATE-ARGS
+                       PERFORM SNAPSHOT-CREATE
+                   ELSE
+                       PERFORM PARSE-SESSION-CREATE-ARGS
+                       PERFORM SESSION-CREATE
+                   END-IF
                END-IF
            END-IF.
 
@@ -800,13 +808,19 @@
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM PARSE-SERVICE-UOD-ARGS
                PERFORM SERVICE-SET-UNFREEZE-ON-DEMAND
+           ELSE IF WS-ARG2 = "--snapshot"
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+               MOVE "services" TO WS-TYPE
+               PERFORM PARSE-SNAPSHOT-CREATE-ARGS
+               PERFORM SNAPSHOT-CREATE
            ELSE IF WS-ARG2 = "--name"
                ACCEPT WS-NAME FROM ARGUMENT-VALUE
                PERFORM PARSE-SERVICE-CREATE-ARGS
                PERFORM SERVICE-CREATE
            ELSE
                DISPLAY "Error: Use --list, --info, --logs, "
-                   "--freeze, --unfreeze, --destroy, --dump-bootstrap, "
+                   "--freeze, --unfreeze, --destroy, --snapshot, "
+                   "--dump-bootstrap, "
                    "--resize, --set-unfreeze-on-demand, --name, or env"
                    UPON SYSERR
                MOVE 1 TO RETURN-CODE
@@ -992,13 +1006,19 @@
                "jq -r '.stderr // .result.stderr // empty' ""$RF"" | "
                "sed 's/^/\x1b[31m/' | sed 's/$/\x1b[0m/' >&2; "
       *> Save artifacts even on a failed run, then exit with our remote
-      *> exit_code if non-zero, else 1 if any artifact failed
+      *> exit_code if non-zero (clamped into 1..255), else 1 for a
+      *> failed/timeout/cancelled job (even with exit_code 0), else 1 if
+      *> any artifact failed
                "AR=0; if [ ""$UN_ARTIFACTS"" = 1 ]; then "
                "sh -c ""$UNSB_SAVEART"" _ ""$RF"" ""${UN_OUT_DIR:-.}"" "
                "|| AR=1; fi; "
                "EC=$(jq -r '.exit_code // .result.exit_code // 0' ""$RF"" "
                "2>/dev/null); "
                "case ""$EC"" in ''|*[!0-9-]*) EC=1;; esac; "
+               "if [ ""$EC"" -eq 0 ] 2>/dev/null; then "
+               "case ""$(jq -r '.status // .result.status // empty' "
+               """$RF"" 2>/dev/null)"" in failed|timeout|cancelled) "
+               "echo ""Error: job did not complete"" >&2; EC=1;; esac; fi; "
                "if [ ""$EC"" -ne 0 ] 2>/dev/null; then "
                "[ ""$EC"" -gt 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
                "exit ""$EC""; fi; exit ""$AR"""
@@ -1118,7 +1138,7 @@
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/services/$UN_ID/logs:"" | sh -c ""$UNSB_HMAC""); "
                "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" _ -X GET "
-               """$UN_API/services/$UN_ID/logs"" "
+               """$UN_API/services/$UN_ID/logs?all=true"" "
                ") || exit 1; printf '%s\n' ""$R"" | jq -r '.log // .logs // empty'"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
@@ -1236,6 +1256,11 @@
                "exit 1;; esac; fi; "
                "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // "
                ".result.exit_code // 0'); "
+               "case ""$EC"" in ''|*[!0-9-]*) EC=1;; esac; "
+               "[ ""$EC"" -ge 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
+               "case ""$(printf '%s\n' ""$RESP"" | jq -r '.status // "
+               ".result.status // empty')"" in failed|timeout|cancelled) "
+               "[ ""$EC"" -ne 0 ] || EC=1;; esac; "
                "if [ ""$EC"" != 0 ]; then echo ""Error: Failed to fetch "
                "bootstrap (exit $EC)"" >&2; exit 1; fi; "
                "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // "
@@ -2565,6 +2590,48 @@
 
            PERFORM RUN-SYSTEM-CMD.
 
+       PARSE-SNAPSHOT-CREATE-ARGS.
+      *> Parse --snapshot-name NAME and --hot (live snapshot, no freeze)
+           MOVE SPACES TO WS-NAME.
+           MOVE "false" TO WS-HOT.
+           MOVE SPACES TO WS-ARG3.
+           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG3
+           END-ACCEPT.
+           PERFORM UNTIL WS-ARG3 = SPACES
+               EVALUATE TRUE
+                   WHEN WS-ARG3 = "--snapshot-name"
+                       ACCEPT WS-NAME FROM ARGUMENT-VALUE
+                   WHEN WS-ARG3 = "--hot"
+                       MOVE "true" TO WS-HOT
+               END-EVALUATE
+               MOVE SPACES TO WS-ARG3
+               ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG3
+               END-ACCEPT
+           END-PERFORM.
+
+       SNAPSHOT-CREATE.
+      *> POST /sessions|services/ID/snapshot (jq builds our body);
+      *> --hot sends "hot": true for a live snapshot without freezing
+           STRING "case ""$UN_TYPE"" in sessions*) K=sessions;; "
+               "*) K=services;; esac; "
+               "case ""$UN_HOT"" in true*) H=true;; *) H=false;; esac; "
+               "TS=$(date +%s); "
+               "BODY=$(jq -cn --arg n ""$UN_NAME"" --argjson h ""$H"" "
+               "'{""hot"": $h} + "
+               "(if $n != """" then {name: $n} else {} end)') || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/$K/$UN_ID/snapshot:$BODY"" | sh -c ""$UNSB_HMAC""); "
+               "R=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/$K/$UN_ID/snapshot"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @-) || exit 1; printf '%s\n' ""$R"" | jq . && "
+               "printf '\033[32m%s\033[0m\n' 'Snapshot created'"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
        HANDLE-PAAS.
       *> un paas logs [options]: fetch or stream platform logs from our
       *> portal (partner keys with log access). Flags are parsed here and
@@ -2999,6 +3066,8 @@
            DISPLAY WS-TYPE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_SHELL" UPON ENVIRONMENT-NAME.
            DISPLAY WS-SHELL UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_HOT" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-HOT UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_OS" UPON ENVIRONMENT-NAME.
            DISPLAY WS-TARGET-OS UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_VCPU" UPON ENVIRONMENT-NAME.

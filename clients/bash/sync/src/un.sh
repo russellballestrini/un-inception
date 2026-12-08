@@ -859,7 +859,11 @@ service_logs() {
     _valid_id "$service_id" || return 1
     local lines="${2:-}"
     local endpoint="/services/$service_id/logs"
-    [ -n "$lines" ] && endpoint="$endpoint?lines=$lines"
+    if [ -n "$lines" ]; then
+        endpoint="$endpoint?lines=$lines"
+    else
+        endpoint="$endpoint?all=true"
+    fi
     api_request "GET" "$endpoint" ""
 }
 
@@ -936,7 +940,7 @@ snapshot_session() {
     local body="{}"
     if [ -n "$name" ] || [ "$hot" = "true" ]; then
         body=$(jq -n --arg name "$name" --argjson hot "$hot" \
-            '{name: (if $name != "" then $name else null end), hot: $hot}')
+            '{name: (if $name != "" then $name else null end), "hot": $hot}')
     fi
 
     api_request "POST" "/sessions/$session_id/snapshot" "$body"
@@ -951,7 +955,7 @@ snapshot_service() {
     local body="{}"
     if [ -n "$name" ] || [ "$hot" = "true" ]; then
         body=$(jq -n --arg name "$name" --argjson hot "$hot" \
-            '{name: (if $name != "" then $name else null end), hot: $hot}')
+            '{name: (if $name != "" then $name else null end), "hot": $hot}')
     fi
 
     api_request "POST" "/services/$service_id/snapshot" "$body"
@@ -1973,10 +1977,15 @@ cmd_key() {
 cmd_session() {
     local action=""
     local target=""
+    local snapshot_name=""
+    local hot="false"
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --list|-l) action="list" ;;
+            --snapshot) action="snapshot"; target="$2"; shift ;;
+            --snapshot-name) snapshot_name="$2"; shift ;;
+            --hot) hot="true" ;;
             --info) action="info"; target="$2"; shift ;;
             --kill) action="kill"; target="$2"; shift ;;
             --freeze) action="freeze"; target="$2"; shift ;;
@@ -2017,6 +2026,12 @@ cmd_session() {
             session_unboost "$target"
             echo -e "${GREEN}Session unboosted: $target${RESET}"
             ;;
+        snapshot)
+            local result
+            result=$(snapshot_session "$target" "$snapshot_name" "$hot") || exit 1
+            echo -e "${GREEN}Snapshot created${RESET}"
+            echo "$result" | jq -r '"ID: \(.snapshot_id // .id)"'
+            ;;
         *)
             echo "Usage: bash un.sh session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID" >&2
             exit 1
@@ -2032,11 +2047,16 @@ cmd_service() {
     local bootstrap=""
     local bootstrap_file=""
     local domains=""
+    local snapshot_name=""
+    local hot="false"
     local -a files=()
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --list|-l) action="list" ;;
+            --snapshot) action="snapshot"; target="$2"; shift ;;
+            --snapshot-name) snapshot_name="$2"; shift ;;
+            --hot) hot="true" ;;
             --info) action="info"; target="$2"; shift ;;
             --destroy) action="destroy"; target="$2"; shift ;;
             --freeze) action="freeze"; target="$2"; shift ;;
@@ -2124,6 +2144,12 @@ cmd_service() {
             local result
             result=$(service_redeploy "$target" "$bootstrap" "$input_files_json")
             echo -e "${GREEN}Service redeployed: $target${RESET}"
+            ;;
+        snapshot)
+            local result
+            result=$(snapshot_service "$target" "$snapshot_name" "$hot") || exit 1
+            echo -e "${GREEN}Snapshot created${RESET}"
+            echo "$result" | jq -r '"ID: \(.snapshot_id // .id)"'
             ;;
         *)
             if [ -n "$name" ]; then
@@ -2351,11 +2377,15 @@ Session options:
   --unfreeze ID Unfreeze session
   --boost ID    Boost session CPU
   --unboost ID  Unboost session CPU
+  --snapshot ID         Create snapshot of session
+  --snapshot-name NAME  Name for snapshot
+  --hot                 Live snapshot (no freeze)
 
 Service options:
   --list        List all services
   --info ID     Get service details
   --destroy ID  Destroy service
+  --snapshot ID Create snapshot of service (with --snapshot-name, --hot)
   --freeze ID   Freeze service
   --unfreeze ID Unfreeze service
   --lock ID     Lock service

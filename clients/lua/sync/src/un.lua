@@ -1192,7 +1192,11 @@ function Un.service_logs(service_id, opts)
     opts = opts or {}
     if not Un.path_id(service_id, "service id") then return nil end
     local endpoint = "/services/" .. service_id .. "/logs"
-    if opts.lines then endpoint = endpoint .. "?lines=" .. opts.lines end
+    if opts.lines then
+        endpoint = endpoint .. "?lines=" .. opts.lines
+    else
+        endpoint = endpoint .. "?all=true"
+    end
     return Un.api_request("GET", endpoint, nil, opts)
 end
 
@@ -1254,7 +1258,7 @@ function Un.snapshot_session(session_id, opts)
     opts = opts or {}
     local body = {}
     if opts.name then body.name = opts.name end
-    if opts.hot then body.hot = true end
+    if opts.hot then body["hot"] = true end
     if not Un.path_id(session_id, "session id") then return nil end
     return Un.api_request("POST", "/sessions/" .. session_id .. "/snapshot", body, opts)
 end
@@ -1263,7 +1267,7 @@ function Un.snapshot_service(service_id, opts)
     opts = opts or {}
     local body = {}
     if opts.name then body.name = opts.name end
-    if opts.hot then body.hot = true end
+    if opts.hot then body["hot"] = true end
     if not Un.path_id(service_id, "service id") then return nil end
     return Un.api_request("POST", "/services/" .. service_id .. "/snapshot", body, opts)
 end
@@ -2286,10 +2290,20 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         i = 2
         local action = nil
         local target = nil
+        local snap = {}
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
                 action = "list"
+            elseif args[i] == "--snapshot" then
+                action = "snapshot"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--snapshot-name" then
+                i = i + 1
+                snap.name = args[i]
+            elseif args[i] == "--hot" then
+                snap.hot = true
             elseif args[i] == "--info" then
                 action = "info"
                 i = i + 1
@@ -2336,18 +2350,36 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         elseif action == "unfreeze" then
             Un.session_unfreeze(target)
             print(GREEN .. "Session unfreezing: " .. target .. RESET)
+        elseif action == "snapshot" then
+            local result = Un.snapshot_session(target, snap)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "snapshot failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Snapshot created" .. RESET)
+            print(json.encode(result))
         else
-            print("Usage: lua un.lua session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID")
+            print("Usage: lua un.lua session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--snapshot ID [--snapshot-name N] [--hot]")
         end
     elseif cmd == "service" then
         i = 2
         local action = nil
         local target = nil
         local create = {}
+        local snap = {}
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
                 action = "list"
+            elseif args[i] == "--snapshot" then
+                action = "snapshot"
+                i = i + 1
+                target = args[i]
+            elseif args[i] == "--snapshot-name" then
+                i = i + 1
+                snap.name = args[i]
+            elseif args[i] == "--hot" then
+                snap.hot = true
             elseif args[i] == "--name" then
                 i = i + 1
                 create.name = args[i]
@@ -2443,6 +2475,14 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             if log_out then
                 print(log_out)
             end
+        elseif action == "snapshot" then
+            local result = Un.snapshot_service(target, snap)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "snapshot failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Snapshot created" .. RESET)
+            print(json.encode(result))
         elseif create.name then
             create.os = target_os
             local result = Un.service_create(create)
@@ -2453,7 +2493,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--freeze ID|--unfreeze ID|--logs ID|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then
