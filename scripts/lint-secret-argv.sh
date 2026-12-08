@@ -1035,9 +1035,9 @@ for f in \
         END {
             for (i = 1; i <= NR; i++) {
                 if (L[i] ~ /^[[:space:]]*(\/\/|#|;|\*|\/\*|--|\(\*|"""|\x27\x27\x27)/) continue
-                pair = L[i] " " (i < NR ? L[i + 1] : "")
-                if (!((L[i] ~ /["\x27]pending["\x27]/ && pair ~ /["\x27]running["\x27]/) || L[i] ~ /%w\[pending[[:space:]]+running/)) continue
-                if (pair ~ /queued/ || pair ~ /completed/) continue
+                win = L[i] " " (i < NR ? L[i + 1] : "") " " (i + 1 < NR ? L[i + 2] : "")
+                if (!((L[i] ~ /["\x27]pending["\x27]/ && win ~ /["\x27]running["\x27]/) || L[i] ~ /%w\[pending[[:space:]]+running/)) continue
+                if (win ~ /queued/ || win ~ /completed/) continue
                 print FILENAME ":" i ":" L[i]
             }
         }' "$f")
