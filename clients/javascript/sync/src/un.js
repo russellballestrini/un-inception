@@ -1771,7 +1771,7 @@ function buildForkBody(opts = {}) {
     body.ports = forkPorts(opts.ports);
   }
   if (opts.vcpu !== undefined && opts.vcpu !== null && parseInt(opts.vcpu, 10) > 0) body.vcpu = parseInt(opts.vcpu, 10);
-  if (opts.network) body.network = opts.network;
+  if (opts.network) body.network_mode = opts.network;
   if (opts.start !== undefined && opts.start !== null) body.start = Boolean(opts.start);
   return body;
 }
@@ -1948,6 +1948,33 @@ async function listImages(filterType, publicKey, secretKey) {
   const path = filterType ? `/images/${validatePathSegment(filterType, 'filterType')}` : '/images';
   const response = await makeRequest('GET', path, publicKey, secretKey);
   return response.images || [];
+}
+
+/**
+ * List images owned by this API key (GET /images/owned).
+ *
+ * Returns: Promise<Array> (list of image objects)
+ */
+async function listOwnedImages(publicKey, secretKey) {
+  return listImages('owned', publicKey, secretKey);
+}
+
+/**
+ * List images shared with this API key (GET /images/shared).
+ *
+ * Returns: Promise<Array> (list of image objects)
+ */
+async function listSharedImages(publicKey, secretKey) {
+  return listImages('shared', publicKey, secretKey);
+}
+
+/**
+ * List images marked public (GET /images/public).
+ *
+ * Returns: Promise<Array> (list of image objects)
+ */
+async function listPublicImages(publicKey, secretKey) {
+  return listImages('public', publicKey, secretKey);
 }
 
 /**
@@ -2591,9 +2618,12 @@ export {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
-  // Images API (13)
+  // Images API (16)
   imagePublish,
   listImages,
+  listOwnedImages,
+  listSharedImages,
+  listPublicImages,
   getImage,
   deleteImage,
   lockImage,
@@ -2691,9 +2721,12 @@ export default {
   lockSnapshot,
   unlockSnapshot,
   cloneSnapshot,
-  // Images API (13)
+  // Images API (16)
   imagePublish,
   listImages,
+  listOwnedImages,
+  listSharedImages,
+  listPublicImages,
   getImage,
   deleteImage,
   lockImage,
@@ -2813,6 +2846,27 @@ SNAPSHOT COMMANDS:
   node un.js snapshot --unlock <id>      Allow deletion
   node un.js snapshot --clone <id>       Clone snapshot to new resource
 
+IMAGE COMMANDS:
+  node un.js image --list                List all accessible images
+  node un.js image --list --owned        List images we own (also --shared, --public)
+  node un.js image --info <id>           Get image details
+  node un.js image --publish <id> --source-type <service|snapshot>
+                   [--name <n>] [--description <d>]
+                                         Publish image from service/snapshot
+  node un.js image --delete <id>         Delete image
+  node un.js image --lock <id>           Prevent deletion
+  node un.js image --unlock <id>         Allow deletion
+  node un.js image --visibility <id> <mode>
+                                         Set visibility (private, unlisted, public)
+  node un.js image --grant <id> <key>    Grant an API key access
+  node un.js image --revoke <id> <key>   Revoke an API key's access
+  node un.js image --trusted <id>        List API keys with access
+  node un.js image --transfer <id> <key> Transfer ownership to an API key
+  node un.js image --spawn <id> --name <n> [--ports <p>]
+                                         Spawn new service from image
+  node un.js image --clone <id> [--name <n>] [--description <d>]
+                                         Clone an image
+
 EXAMPLES:
   node un.js script.py                   Execute Python script
   node un.js -s bash 'echo hello'        Run bash command
@@ -2886,6 +2940,13 @@ function parseArgs(args) {
     visibility: null,
     visibilityMode: null,
     spawn: null,
+    imageFilter: null,
+    description: null,
+    grant: null,
+    revoke: null,
+    trusted: null,
+    transfer: null,
+    trustedKey: null,
     // Languages options
     json: false,
   };
@@ -3119,6 +3180,22 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--spawn') {
       result.spawn = args[++i];
+      i++;
+    } else if (result.command === 'image' && (arg === '--owned' || arg === '--shared' || arg === '--public')) {
+      result.imageFilter = arg.slice(2);
+      i++;
+    } else if (result.command === 'image' && arg === '--description') {
+      result.description = args[++i];
+      i++;
+    } else if (result.command === 'image' && (arg === '--grant' || arg === '--revoke' || arg === '--transfer')) {
+      result[arg.slice(2)] = args[++i];
+      // Next arg is the API key
+      if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+        result.trustedKey = args[++i];
+      }
+      i++;
+    } else if (result.command === 'image' && arg === '--trusted') {
+      result.trusted = args[++i];
       i++;
     } else if (arg.startsWith('-')) {
       console.error(`Error: Unknown option: ${arg}`);
@@ -3576,9 +3653,11 @@ async function handleSnapshot(opts) {
 async function handleImage(opts) {
   let [pk, sk] = resolveCredentials(opts.publicKey, opts.secretKey, opts.accountIndex);
 
-  // List images
-  if (opts.list) {
-    const images = await listImages(null, pk, sk);
+  // List images (optionally filtered with --owned, --shared, --public)
+  const otherImageAction = opts.info || opts.delete || opts.lock || opts.unlock || opts.publish ||
+    opts.visibility || opts.spawn || opts.clone || opts.grant || opts.revoke || opts.trusted || opts.transfer;
+  if (opts.list || (opts.imageFilter && !otherImageAction)) {
+    const images = await listImages(opts.imageFilter, pk, sk);
     formatTable(images, [
       { key: 'image_id', label: 'ID' },
       { key: 'name', label: 'NAME' },
@@ -3625,6 +3704,7 @@ async function handleImage(opts) {
     }
     const pubOpts = { publicKey: pk, secretKey: sk };
     if (opts.name) pubOpts.name = opts.name;
+    if (opts.description) pubOpts.description = opts.description;
     const result = await imagePublish(opts.sourceType, opts.publish, pubOpts);
     const imageId = result.image_id || result.id;
     console.log(`Image published: ${imageId}`);
@@ -3662,14 +3742,60 @@ async function handleImage(opts) {
   if (opts.clone) {
     const cloneOpts = { publicKey: pk, secretKey: sk };
     if (opts.name) cloneOpts.name = opts.name;
+    if (opts.description) cloneOpts.description = opts.description;
     const result = await cloneImage(opts.clone, cloneOpts);
     const imageId = result.image_id || result.id;
     console.log(`Image cloned: ${imageId}`);
     return;
   }
 
+  const needKey = (flag, key) => {
+    if (!key) {
+      console.error(`Error: ${flag} requires <id> <api_key>`);
+      process.exit(2);
+    }
+  };
+
+  // Grant image access
+  if (opts.grant) {
+    needKey('--grant', opts.trustedKey);
+    await grantImageAccess(opts.grant, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.grant} access granted to ${opts.trustedKey}.`);
+    return;
+  }
+
+  // Revoke image access
+  if (opts.revoke) {
+    needKey('--revoke', opts.trustedKey);
+    await revokeImageAccess(opts.revoke, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.revoke} access revoked from ${opts.trustedKey}.`);
+    return;
+  }
+
+  // List trusted API keys
+  if (opts.trusted) {
+    const keys = await listImageTrusted(opts.trusted, pk, sk);
+    if (!keys || keys.length === 0) {
+      console.log('No trusted API keys.');
+    } else {
+      for (const k of keys) {
+        console.log(typeof k === 'string' ? k : (k.api_key || k.trusted_api_key || JSON.stringify(k)));
+      }
+    }
+    return;
+  }
+
+  // Transfer image ownership
+  if (opts.transfer) {
+    needKey('--transfer', opts.trustedKey);
+    await transferImage(opts.transfer, opts.trustedKey, pk, sk);
+    console.log(`Image ${opts.transfer} transferred to ${opts.trustedKey}.`);
+    return;
+  }
+
   // No action specified
-  console.error('Error: No image action specified. Use --list, --info, --delete, --publish, --spawn, --clone, etc.');
+  console.error('Error: No image action specified. Use --list [--owned|--shared|--public], --info, --delete, --publish,');
+  console.error('       --visibility, --grant, --revoke, --trusted, --transfer, --spawn, or --clone.');
   process.exit(2);
 }
 

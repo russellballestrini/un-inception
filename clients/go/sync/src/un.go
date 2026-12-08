@@ -1567,7 +1567,7 @@ func serviceForkBody(opts *ServiceForkOptions) map[string]interface{} {
 		data["vcpu"] = opts.Vcpu
 	}
 	if opts.Network != "" {
-		data["network"] = opts.Network
+		data["network_mode"] = opts.Network
 	}
 	if opts.Start != nil {
 		data["start"] = *opts.Start
@@ -1905,6 +1905,21 @@ func RevokeImageAccess(creds *Credentials, imageID, trustedKey string) (map[stri
 		"api_key": trustedKey,
 	}
 	return makeRequest("POST", fmt.Sprintf("/images/%s/revoke", id), creds, data)
+}
+
+// ListOwnedImages lists images owned by this API key (GET /images/owned).
+func ListOwnedImages(creds *Credentials) ([]map[string]interface{}, error) {
+	return ListImages(creds, "owned")
+}
+
+// ListSharedImages lists images shared with this API key (GET /images/shared).
+func ListSharedImages(creds *Credentials) ([]map[string]interface{}, error) {
+	return ListImages(creds, "shared")
+}
+
+// ListPublicImages lists images marked public (GET /images/public).
+func ListPublicImages(creds *Credentials) ([]map[string]interface{}, error) {
+	return ListImages(creds, "public")
 }
 
 // ListImageTrusted lists the API keys that have been granted access to an image.
@@ -2898,10 +2913,14 @@ Usage:
   un image --list                 List all images
   un image --info ID              Get details
   un image --delete ID            Delete image
-  un image --publish ID           Publish image from service/snapshot
+  un image --publish ID --source-type TYPE [--name N] [--description D]
+                                  Publish image from service/snapshot
 
 Options:
   -l, --list             List all images
+  --owned                List images owned by this key
+  --shared               List images shared with this key
+  --public               List public images
   --info ID              Get image details
   --delete ID            Delete image
   --lock ID              Prevent deletion
@@ -2911,7 +2930,12 @@ Options:
   --visibility ID MODE   Set visibility (private, unlisted, public)
   --spawn ID             Spawn new service from image
   --clone ID             Clone an image
+  --grant ID KEY         Grant API key access to image
+  --revoke ID KEY        Revoke API key access to image
+  --trusted ID           List API keys with access
+  --transfer ID KEY      Transfer ownership to API key
   --name NAME            Name for spawned service or cloned image
+  --description D        Description for published or cloned image
   --ports PORTS          Ports for spawned service
 
 Examples:
@@ -2920,6 +2944,9 @@ Examples:
   un image --publish svc123 --source-type service --name myimage
   un image --spawn img123 --name myservice --ports 80,443
   un image --visibility img123 public
+  un image --owned
+  un image --grant img123 unsb-pk-xxxx-xxxx-xxxx-xxxx
+  un image --trusted img123
 `)
 }
 
@@ -3951,20 +3978,27 @@ func parseSnapshotFlags(args []string, fs *snapshotFlags) {
 }
 
 type imageFlags struct {
-	list       bool
-	info       string
-	deleteID   string
-	lock       string
-	unlock     string
-	publish    string
-	sourceType string
-	visibility string
-	visMode    string
-	spawn      string
-	clone      string
-	name       string
-	ports      string
-	help       bool
+	list        bool
+	info        string
+	deleteID    string
+	lock        string
+	unlock      string
+	publish     string
+	sourceType  string
+	visibility  string
+	visMode     string
+	spawn       string
+	clone       string
+	name        string
+	ports       string
+	help        bool
+	filter      string
+	description string
+	grant       string
+	revoke      string
+	trusted     string
+	transfer    string
+	trustedKey  string
 }
 
 func parseImageFlags(args []string, fs *imageFlags) {
@@ -4032,6 +4066,36 @@ func parseImageFlags(args []string, fs *imageFlags) {
 				fs.ports = args[i+1]
 				i++
 			}
+		case "--owned", "--shared", "--public":
+			fs.filter = strings.TrimPrefix(arg, "--")
+		case "--description":
+			if i+1 < len(args) {
+				fs.description = args[i+1]
+				i++
+			}
+		case "--grant", "--revoke", "--transfer":
+			id := ""
+			if i+1 < len(args) {
+				id = args[i+1]
+				i++
+			}
+			switch arg {
+			case "--grant":
+				fs.grant = id
+			case "--revoke":
+				fs.revoke = id
+			default:
+				fs.transfer = id
+			}
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				fs.trustedKey = args[i+1]
+				i++
+			}
+		case "--trusted":
+			if i+1 < len(args) {
+				fs.trusted = args[i+1]
+				i++
+			}
 		case "-h", "--help":
 			fs.help = true
 		}
@@ -4047,9 +4111,12 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
-	// List images
-	if fs.list {
-		images, err := ListImages(creds, "")
+	// List images (optionally filtered with --owned, --shared, --public)
+	otherAction := fs.info != "" || fs.deleteID != "" || fs.lock != "" || fs.unlock != "" ||
+		fs.publish != "" || fs.visibility != "" || fs.spawn != "" || fs.clone != "" ||
+		fs.grant != "" || fs.revoke != "" || fs.trusted != "" || fs.transfer != ""
+	if fs.list || (fs.filter != "" && !otherAction) {
+		images, err := ListImages(creds, fs.filter)
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
 		}
@@ -4106,6 +4173,9 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		pubOpts := &ImagePublishOptions{}
 		if fs.name != "" {
 			pubOpts.Name = fs.name
+		}
+		if fs.description != "" {
+			pubOpts.Description = fs.description
 		}
 		result, err := ImagePublish(creds, fs.sourceType, fs.publish, pubOpts)
 		if err != nil {
@@ -4169,6 +4239,9 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 		if fs.name != "" {
 			cloneOpts.Name = fs.name
 		}
+		if fs.description != "" {
+			cloneOpts.Description = fs.description
+		}
 		result, err := CloneImage(creds, fs.clone, cloneOpts)
 		if err != nil {
 			return cliErrorFrom(err, ExitAPIError)
@@ -4180,6 +4253,64 @@ func runImage(creds *Credentials, args []string, opts *CLIOptions) int {
 			imageID = id
 		}
 		fmt.Printf("Image cloned: %s\n", imageID)
+		return ExitSuccess
+	}
+
+	// Grant image access
+	if fs.grant != "" {
+		if fs.trustedKey == "" {
+			return cliError("--grant requires ID KEY", ExitInvalidArgs)
+		}
+		if _, err := GrantImageAccess(creds, fs.grant, fs.trustedKey); err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Image %s access granted to %s\n", fs.grant, fs.trustedKey)
+		return ExitSuccess
+	}
+
+	// Revoke image access
+	if fs.revoke != "" {
+		if fs.trustedKey == "" {
+			return cliError("--revoke requires ID KEY", ExitInvalidArgs)
+		}
+		if _, err := RevokeImageAccess(creds, fs.revoke, fs.trustedKey); err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Image %s access revoked from %s\n", fs.revoke, fs.trustedKey)
+		return ExitSuccess
+	}
+
+	// List trusted API keys
+	if fs.trusted != "" {
+		keys, err := ListImageTrusted(creds, fs.trusted)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		if len(keys) == 0 {
+			fmt.Println("No trusted API keys.")
+		}
+		for _, k := range keys {
+			if v, ok := k["api_key"].(string); ok && v != "" {
+				fmt.Println(v)
+			} else if v, ok := k["trusted_api_key"].(string); ok && v != "" {
+				fmt.Println(v)
+			} else {
+				out, _ := json.Marshal(k)
+				fmt.Println(string(out))
+			}
+		}
+		return ExitSuccess
+	}
+
+	// Transfer image ownership
+	if fs.transfer != "" {
+		if fs.trustedKey == "" {
+			return cliError("--transfer requires ID KEY", ExitInvalidArgs)
+		}
+		if _, err := TransferImage(creds, fs.transfer, fs.trustedKey); err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Image %s transferred to %s\n", fs.transfer, fs.trustedKey)
 		return ExitSuccess
 	}
 

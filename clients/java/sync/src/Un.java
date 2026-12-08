@@ -2506,7 +2506,7 @@ public class Un {
         if (name != null && !name.isEmpty()) data.put("name", name);
         if (ports != null && !ports.isEmpty()) data.put("ports", new ArrayList<Object>(ports));
         if (vcpu != null && vcpu > 0) data.put("vcpu", vcpu);
-        if (network != null && !network.isEmpty()) data.put("network", network);
+        if (network != null && !network.isEmpty()) data.put("network_mode", network);
         if (start != null) data.put("start", start);
         return data;
     }
@@ -2882,6 +2882,42 @@ public class Un {
             return result;
         }
         return new ArrayList<>();
+    }
+
+    /**
+     * List images owned by this API key (GET /images/owned).
+     *
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return List of image maps
+     * @throws IOException on network errors
+     */
+    public static List<Map<String, Object>> listOwnedImages(String publicKey, String secretKey) throws IOException {
+        return listImages("owned", publicKey, secretKey);
+    }
+
+    /**
+     * List images shared with this API key (GET /images/shared).
+     *
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return List of image maps
+     * @throws IOException on network errors
+     */
+    public static List<Map<String, Object>> listSharedImages(String publicKey, String secretKey) throws IOException {
+        return listImages("shared", publicKey, secretKey);
+    }
+
+    /**
+     * List images marked public (GET /images/public).
+     *
+     * @param publicKey Optional API key
+     * @param secretKey Optional API secret
+     * @return List of image maps
+     * @throws IOException on network errors
+     */
+    public static List<Map<String, Object>> listPublicImages(String publicKey, String secretKey) throws IOException {
+        return listImages("public", publicKey, secretKey);
     }
 
     /**
@@ -4122,6 +4158,9 @@ public class Un {
         System.out.println();
         System.out.println("Image Options:");
         System.out.println("  --list, -l            List all images");
+        System.out.println("  --owned               List images owned by this key");
+        System.out.println("  --shared              List images shared with this key");
+        System.out.println("  --public              List public images");
         System.out.println("  --info ID             Get image details");
         System.out.println("  --delete ID           Delete an image");
         System.out.println("  --lock ID             Lock image to prevent deletion");
@@ -4131,7 +4170,12 @@ public class Un {
         System.out.println("  --visibility ID MODE  Set visibility (private/unlisted/public)");
         System.out.println("  --spawn ID            Spawn service from image");
         System.out.println("  --clone ID            Clone an image");
+        System.out.println("  --grant ID KEY        Grant an API key access to an image");
+        System.out.println("  --revoke ID KEY       Revoke an API key's access to an image");
+        System.out.println("  --trusted ID          List API keys with access to an image");
+        System.out.println("  --transfer ID KEY     Transfer image ownership to another API key");
         System.out.println("  --name NAME           Name for spawned service or cloned image");
+        System.out.println("  --description DESC    Description for published or cloned image");
         System.out.println("  --ports PORTS         Ports for spawned service");
         System.out.println();
         System.out.println("Languages Options:");
@@ -4770,6 +4814,13 @@ public class Un {
         String cloneId = null;
         String name = null;
         String ports = null;
+        String filter = null;
+        String description = null;
+        String grantId = null;
+        String revokeId = null;
+        String trustedId = null;
+        String transferId = null;
+        String trustedKey = null;
 
         int i = 1; // Skip "image" command
         while (i < args.size()) {
@@ -4855,13 +4906,48 @@ public class Un {
                 }
                 ports = args.get(++i);
                 i++;
+            } else if (arg.equals("--owned") || arg.equals("--shared") || arg.equals("--public")) {
+                filter = arg.substring(2);
+                i++;
+            } else if (arg.equals("--description")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --description requires a value");
+                    System.exit(2);
+                }
+                description = args.get(++i);
+                i++;
+            } else if (arg.equals("--grant") || arg.equals("--revoke") || arg.equals("--transfer")) {
+                if (i + 2 >= args.size()) {
+                    System.err.println("Error: " + arg + " requires ID and KEY");
+                    System.exit(2);
+                }
+                String id = args.get(++i);
+                trustedKey = args.get(++i);
+                if (arg.equals("--grant")) {
+                    grantId = id;
+                } else if (arg.equals("--revoke")) {
+                    revokeId = id;
+                } else {
+                    transferId = id;
+                }
+                i++;
+            } else if (arg.equals("--trusted")) {
+                if (i + 1 >= args.size()) {
+                    System.err.println("Error: --trusted requires an ID");
+                    System.exit(2);
+                }
+                trustedId = args.get(++i);
+                i++;
             } else {
                 i++;
             }
         }
 
-        if (list) {
-            List<Map<String, Object>> images = listImages(null, publicKey, secretKey);
+        boolean otherAction = infoId != null || deleteId != null || lockId != null || unlockId != null
+            || publishId != null || visibilityId != null || spawnId != null || cloneId != null
+            || grantId != null || revokeId != null || trustedId != null || transferId != null;
+        if (list || (filter != null && !otherAction)) {
+            List<Map<String, Object>> images = listImages(filter, publicKey, secretKey);
             printImageList(images);
         } else if (infoId != null) {
             Map<String, Object> image = getImage(infoId, publicKey, secretKey);
@@ -4880,7 +4966,7 @@ public class Un {
                 System.err.println("Error: --publish requires --source-type (service or snapshot)");
                 System.exit(2);
             }
-            Map<String, Object> result = publishImage(sourceType, publishId, name, publicKey, secretKey);
+            Map<String, Object> result = imagePublish(sourceType, publishId, name, description, publicKey, secretKey);
             System.out.println("Image published:");
             printMap(result);
         } else if (visibilityId != null) {
@@ -4897,11 +4983,31 @@ public class Un {
             printMap(result);
         } else if (cloneId != null) {
             String imgName = name != null ? name : cloneId + "-clone";
-            Map<String, Object> result = cloneImage(cloneId, imgName, null, publicKey, secretKey);
+            Map<String, Object> result = cloneImage(cloneId, imgName, description, publicKey, secretKey);
             System.out.println("Image cloned:");
             printMap(result);
+        } else if (grantId != null) {
+            grantImageAccess(grantId, trustedKey, publicKey, secretKey);
+            System.out.println("Image " + grantId + " access granted to " + trustedKey);
+        } else if (revokeId != null) {
+            revokeImageAccess(revokeId, trustedKey, publicKey, secretKey);
+            System.out.println("Image " + revokeId + " access revoked from " + trustedKey);
+        } else if (trustedId != null) {
+            List<Map<String, Object>> keys = listImageTrusted(trustedId, publicKey, secretKey);
+            if (keys.isEmpty()) {
+                System.out.println("No trusted API keys.");
+            }
+            for (Map<String, Object> k : keys) {
+                Object key = k.get("api_key");
+                if (key == null) key = k.get("trusted_api_key");
+                System.out.println(key != null ? key.toString() : k.toString());
+            }
+        } else if (transferId != null) {
+            transferImage(transferId, trustedKey, publicKey, secretKey);
+            System.out.println("Image " + transferId + " transferred to " + trustedKey);
         } else {
-            System.err.println("Error: No image action specified. Use --list, --info, --delete, --publish, etc.");
+            System.err.println("Error: No image action specified. Use --list [--owned|--shared|--public], --info, --delete,");
+            System.err.println("       --publish, --visibility, --grant, --revoke, --trusted, --transfer, --spawn, or --clone.");
             System.exit(2);
         }
     }
