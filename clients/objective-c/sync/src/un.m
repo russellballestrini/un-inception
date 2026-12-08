@@ -1201,6 +1201,20 @@ NSString* UNDetectLanguageFromShebang(NSString* code) {
  * @return Language identifier or nil if undetected
  */
 NSString* UNDetectLanguage(NSString* filename) {
+    // Compound suffixes are checked before the single extension, and need
+    // a stem before them ("x.deno.ts", not ".deno.ts" alone).
+    NSString* base = [filename lastPathComponent];
+    NSArray* compound = [NSArray arrayWithObjects:
+        [NSArray arrayWithObjects:@".deno.ts", @"deno", nil],
+        [NSArray arrayWithObjects:@".dotnet.cs", @"dotnet", nil],
+        nil];
+    for (NSArray* c in compound) {
+        NSString* suffix = [c objectAtIndex:0];
+        if ([base length] > [suffix length] && [base hasSuffix:suffix]) {
+            return [c objectAtIndex:1];
+        }
+    }
+
     NSString* ext = [filename pathExtension];
     NSDictionary* langMap = UNGetExtMap();
 
@@ -2264,7 +2278,9 @@ void cmdSession(NSArray* args) {
 
     printf("%sCreating session...%s\n", [YELLOW UTF8String], [RESET UTF8String]);
     NSDictionary* result = apiRequestCLI(@"/sessions", @"POST", payload, publicKey, secretKey);
-    printf("%sSession created: %s%s\n", [GREEN UTF8String], [[result objectForKey:@"id"] UTF8String], [RESET UTF8String]);
+    // POST /sessions returns session_id; fall back to id
+    NSString* sessionId = [result objectForKey:@"session_id"] ?: [result objectForKey:@"id"];
+    printf("%sSession created: %s%s\n", [GREEN UTF8String], [sessionId UTF8String], [RESET UTF8String]);
     printf("%s(Interactive sessions require WebSocket - use un2 for full support)%s\n",
            [YELLOW UTF8String], [RESET UTF8String]);
 }
@@ -2542,16 +2558,18 @@ void cmdService(NSArray* args) {
         if (unfreezeOnDemand) [payload setObject:[NSNumber numberWithBool:YES] forKey:@"unfreeze_on_demand"];
 
         NSDictionary* result = apiRequestCLI(@"/services", @"POST", payload, publicKey, secretKey);
-        printf("%sService created: %s%s\n", [GREEN UTF8String], [[result objectForKey:@"id"] UTF8String], [RESET UTF8String]);
+        // POST /services returns service_id; fall back to id
+        NSString* serviceId = [result objectForKey:@"service_id"] ?: [result objectForKey:@"id"];
+        printf("%sService created: %s%s\n", [GREEN UTF8String], [serviceId UTF8String], [RESET UTF8String]);
         printf("Name: %s\n", [[result objectForKey:@"name"] UTF8String]);
         if ([result objectForKey:@"url"]) {
             printf("URL: %s\n", [[result objectForKey:@"url"] UTF8String]);
         }
 
         NSString* envContent = buildEnvContent(envVars, envFile);
-        if ([envContent length] > 0 && [result objectForKey:@"id"]) {
+        if ([envContent length] > 0 && serviceId) {
             printf("%sSetting vault for service...%s\n", [YELLOW UTF8String], [RESET UTF8String]);
-            serviceEnvSet([result objectForKey:@"id"], envContent, publicKey, secretKey);
+            serviceEnvSet(serviceId, envContent, publicKey, secretKey);
         }
         return;
     }

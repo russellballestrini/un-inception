@@ -72,6 +72,28 @@ $EXT_MAP = @{
     ".ps1" = "powershell"
 }
 
+# Compound suffixes, checked before the single extension (mirrors C
+# detect_language_from_extension): x.deno.ts -> deno, x.ts -> typescript.
+$COMPOUND_EXT_MAP = [ordered]@{
+    ".deno.ts" = "deno"
+    ".dotnet.cs" = "dotnet"
+}
+
+# Language for a compound suffix (case-insensitive), or $null. A stem is
+# required: "x.deno.ts" matches, ".deno.ts" alone does not.
+function Get-CompoundLanguage {
+    param([string]$Path)
+    $base = [System.IO.Path]::GetFileName($Path)
+    if (-not $base) { return $null }
+    $lower = $base.ToLowerInvariant()
+    foreach ($suffix in $COMPOUND_EXT_MAP.Keys) {
+        if ($base.Length -gt $suffix.Length -and $lower.EndsWith($suffix)) {
+            return $COMPOUND_EXT_MAP[$suffix]
+        }
+    }
+    return $null
+}
+
 $script:AccountIndex = $null
 # Target OS from the global --os flag: $null = API default (linux)
 $script:TargetOs = $null
@@ -626,7 +648,10 @@ function Invoke-Execute {
         }
 
         $ext = [System.IO.Path]::GetExtension($SourceFile).ToLower()
-        $language = $EXT_MAP[$ext]
+        $language = Get-CompoundLanguage $SourceFile
+        if (-not $language) {
+            $language = $EXT_MAP[$ext]
+        }
 
         if (-not $language) {
             Write-Error "Error: Unknown extension: $ext"
@@ -1549,6 +1574,58 @@ function Invoke-Snapshot {
     exit 1
 }
 
+$JOB_TERMINAL_STATUSES = @("completed", "failed", "timeout", "cancelled")
+$JOB_POLL_MAX_SECONDS = 900
+
+# POST /services/:id/execute answers a synchronous run with stdout, but an
+# async run (HTTP 202) with only {job_id}. Then we poll GET /jobs/:job_id
+# until a terminal status and return our job result. Exits non-zero on an
+# unsafe job id, a non-retryable HTTP error, or when polling gives up.
+function Resolve-ServiceExecResult {
+    param($Result)
+    if ($null -eq $Result) {
+        [Console]::Error.WriteLine("Error: empty service execute response")
+        exit 1
+    }
+    $names = @($Result.PSObject.Properties.Name)
+    if ($names -contains "stdout" -or -not ($names -contains "job_id")) {
+        return $Result
+    }
+    $jobId = "$($Result.job_id)"
+    if ($jobId.Length -eq 0 -or $jobId.Length -gt 128 -or $jobId -cnotmatch '^[A-Za-z0-9_-]+\z') {
+        [Console]::Error.WriteLine("Error: invalid job_id in service execute response (expected 1-128 chars of A-Z a-z 0-9 _ -)")
+        exit 1
+    }
+    $deadline = (Get-Date).AddSeconds($JOB_POLL_MAX_SECONDS)
+    $delayMs = 500
+    while ($true) {
+        $r = Invoke-ApiInternal -Endpoint "/jobs/$jobId" -Method "GET"
+        if ($r.Success) {
+            $job = $r.Response
+            if ($job -and $JOB_TERMINAL_STATUSES -contains "$($job.status)") {
+                return $job
+            }
+        } else {
+            $code = [int]$r.StatusCode
+            if (Test-PaymentRateResponse -StatusCode $code -Body $r.ResponseBody) {
+                [void](Write-HttpErrorDetail -StatusCode $code -Body $r.ResponseBody -RetryAfter $r.RetryAfter)
+                exit 1
+            }
+            if ($code -ge 400 -and $code -lt 500) {
+                [Console]::Error.WriteLine("Error: polling job $jobId failed: HTTP $code")
+                if ($r.ResponseBody) { [Console]::Error.WriteLine("$($r.ResponseBody)") }
+                exit 1
+            }
+        }
+        if ((Get-Date) -ge $deadline) {
+            [Console]::Error.WriteLine("Error: job $jobId did not finish within ${JOB_POLL_MAX_SECONDS}s; giving up")
+            exit 1
+        }
+        Start-Sleep -Milliseconds $delayMs
+        $delayMs = [Math]::Min($delayMs * 2, 5000)
+    }
+}
+
 function Invoke-Service {
     param($CmdArgs)
 
@@ -1690,6 +1767,7 @@ function Invoke-Service {
 
         $payload = @{ command = "cat /tmp/bootstrap.sh" } | ConvertTo-Json
         $result = Invoke-Api -Endpoint "/services/$(Assert-PathId $serviceId)/execute" -Method "POST" -Body $payload
+        $result = Resolve-ServiceExecResult $result
 
         if ($result.stdout -and $result.stdout.Length -gt 0) {
             $bootstrap = $result.stdout
@@ -1783,7 +1861,7 @@ function Invoke-Service {
 
         $body = $payload | ConvertTo-Json -Depth 10
         $result = Invoke-Api -Endpoint "/services" -Method "POST" -Body $body
-        $serviceId = $result.id
+        $serviceId = if ($result.service_id) { "$($result.service_id)" } else { "$($result.id)" }
         Write-Host "`e[32mService created: $serviceId`e[0m"
         $result | ConvertTo-Json -Depth 5
 

@@ -78,6 +78,9 @@ detect_language() {
     local file="$1"
     # A dot in a directory name ("pkg.d/run") is not an extension
     case "${file##*/}" in
+        # Compound suffixes first; "?*" needs a stem ("x.deno.ts", not ".deno.ts")
+        ?*.deno.ts) echo "deno" ;;
+        ?*.dotnet.cs) echo "dotnet" ;;
         *.py) echo "python" ;;
         *.js|*.mjs|*.cjs) echo "javascript" ;;
         *.ts) echo "typescript" ;;

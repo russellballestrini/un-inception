@@ -660,11 +660,30 @@ contains
         character(len=*), intent(in) :: filename
         character(len=*), intent(out) :: language
         integer, intent(out) :: status
-        integer :: dot_pos
+        integer :: dot_pos, n, b
         character(len=16) :: ext
 
         status = 0
         language = 'unknown'
+
+        ! Compound suffixes (.deno.ts, .dotnet.cs) win over our single
+        ! extension, as in clients/c/src/un.c; our basename (after its last
+        ! '/') must be longer than its suffix: x.deno.ts, not .deno.ts alone.
+        ! Nested ifs: Fortran .and. does not short-circuit substrings.
+        n = len_trim(filename)
+        b = index(filename(1:n), '/', back=.true.)
+        if (n - b > 8) then
+            if (filename(n-7:n) == '.deno.ts') then
+                language = 'deno'
+                return
+            end if
+        end if
+        if (n - b > 10) then
+            if (filename(n-9:n) == '.dotnet.cs') then
+                language = 'dotnet'
+                return
+            end if
+        end if
 
         dot_pos = index(trim(filename), '.', back=.true.)
         if (dot_pos == 0) then
@@ -1930,7 +1949,10 @@ contains
                 'printf "\033[32m%s\033[0m\n" "Service unfreeze_on_demand set to $ENABLED: $UN_ID"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'dump-bootstrap' .and. len_trim(service_id) > 0) then
-            write(full_cmd, '(40A)') &
+            ! An async run answers HTTP 202 {job_id} with no stdout: poll
+            ! GET /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s backoff
+            ! until a terminal status, giving up loudly after 600 s
+            write(full_cmd, '(80A)') &
                 'echo "Fetching bootstrap script from $UN_ID..." >&2; ', &
                 'BODY=''{"command":"cat /tmp/bootstrap.sh"}''; ', &
                 'TS=$(date +%s); ', &
@@ -1939,6 +1961,22 @@ contains
                 'sh -c "$UNSB_CURL" _ -X POST "$UN_API/services/$UN_ID/execute" ', &
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; ', &
+                'JID=$(printf "%s\n" "$RESP" | jq -r "select(.stdout == null) | .job_id // empty"); ', &
+                'if [ -n "$JID" ]; then ', &
+                'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ', &
+                'if [ -z "$JID" ] || [ ${#JID} -gt 128 ]; then ', &
+                'echo "Error: server returned an invalid job id" >&2; exit 1; fi; ', &
+                'D=1; W=0; ST=; ', &
+                'while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); ', &
+                'D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:GET:/jobs/$JID:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET "$UN_API/jobs/$JID") || continue; ', &
+                'ST=$(printf "%s\n" "$R" | jq -r ".status // empty"); ', &
+                'case "$ST" in completed|failed|timeout|cancelled) RESP=$R; break;; esac; done; ', &
+                'case "$ST" in completed|failed|timeout|cancelled) ;; ', &
+                '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ', &
+                'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // 0"); ', &
+                'if [ "$EC" != 0 ]; then echo "Error: Failed to fetch bootstrap (exit $EC)" >&2; exit 1; fi; ', &
                 'STDOUT=$(echo "$RESP" | jq -r ".stdout // empty"); ', &
                 'if [ -n "$STDOUT" ]; then ', &
                 'if [ -n "$UN_ARG" ]; then ', &
@@ -1959,7 +1997,7 @@ contains
                 'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/services" ', &
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; ', &
-                'SVC_ID=$(echo "$RESP" | jq -r ".id // empty"); ', &
+                'SVC_ID=$(echo "$RESP" | jq -r ".service_id // .id // empty"); ', &
                 'if [ -n "$SVC_ID" ]; then ', &
                 'case "$SVC_ID" in *[!A-Za-z0-9._-]*|*..*) echo "Error: invalid service ID in response" >&2; exit 1;; esac; ', &
                 'printf "\033[32m%s\033[0m\n" "$SVC_ID created"; ', &

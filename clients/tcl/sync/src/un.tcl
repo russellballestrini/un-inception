@@ -133,6 +133,16 @@ namespace eval Un {
     proc detect_language {filename} {
         variable EXT_MAP
         if {$filename eq ""} { return "" }
+        # Compound suffixes are checked before the single extension, and
+        # need a stem before them ("x.deno.ts", not ".deno.ts" alone).
+        set base [file tail $filename]
+        foreach {suffix lang} {.deno.ts deno .dotnet.cs dotnet} {
+            set slen [string length $suffix]
+            if {[string length $base] > $slen \
+                    && [string range $base end-[expr {$slen - 1}] end] eq $suffix} {
+                return $lang
+            }
+        }
         set ext [file extension $filename]
         if {[info exists EXT_MAP($ext)]} {
             return $EXT_MAP($ext)
@@ -142,7 +152,10 @@ namespace eval Un {
 
     proc hmac_sign {secret message} {
         if {$secret eq "" || $message eq ""} { return "" }
-        return [::sha2::hmac -hex -key $secret $message]
+        # HMAC over UTF-8 bytes; callers send [encoding convertto utf-8 ...]
+        # of the same string, so signed bytes == sent bytes.
+        return [::sha2::hmac -hex -key [encoding convertto utf-8 $secret] \
+            [encoding convertto utf-8 $message]]
     }
 
     proc health_check {} {
@@ -509,7 +522,9 @@ namespace eval Un {
         } elseif {$method eq "DELETE" && $body eq ""} {
             set token [::http::geturl $url -method DELETE -headers [clean_headers $headers] -timeout 300000]
         } else {
-            set token [::http::geturl $url -method $method -headers [clean_headers $headers] -query $body -timeout 300000]
+            # http writes -query with binary translation (one byte per char),
+            # so hand it our UTF-8 bytes: exactly what hmac_sign signed.
+            set token [::http::geturl $url -method $method -headers [clean_headers $headers] -query [encoding convertto utf-8 $body] -timeout 300000]
         }
 
         set ncode [::http::ncode $token]

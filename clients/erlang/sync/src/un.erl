@@ -91,8 +91,7 @@ hmac_sign(SecretKey, Message) ->
 
 %% @doc Detect language from filename extension.
 detect_language(Filename) ->
-    Ext = filename:extension(Filename),
-    ext_to_lang(Ext).
+    file_to_lang(Filename).
 
 %% ============================================================================
 %% Execution Functions (8)
@@ -126,7 +125,8 @@ wait_job(JobId, Opts) ->
     do_wait_job(JobId, PollDelays, 0, MaxPolls, Opts).
 
 do_wait_job(JobId, _PollDelays, PollCount, MaxPolls, _Opts) when PollCount >= MaxPolls ->
-    #{success => false, stdout => "", stderr => "Max polls exceeded", exit_code => 1, job_id => JobId};
+    #{success => false, stdout => "", stderr => "Max polls exceeded", exit_code => 1, job_id => JobId,
+      poll_exhausted => true};
 do_wait_job(JobId, PollDelays, PollCount, MaxPolls, Opts) ->
     DelayIdx = min(PollCount, length(PollDelays) - 1),
     Delay = lists:nth(DelayIdx + 1, PollDelays),
@@ -136,7 +136,14 @@ do_wait_job(JobId, PollDelays, PollCount, MaxPolls, Opts) ->
     case lists:member(Status, ["completed", "failed", "timeout", "cancelled"]) of
         true ->
             Response = api_get("/jobs/" ++ rid(JobId), Opts),
-            parse_result(Response);
+            Result = maps:put(status, Status, parse_result(Response)),
+            %% failed / timeout / cancelled is never a success, whatever exit_code says
+            case Status of
+                "completed" -> Result;
+                _ ->
+                    Code = case maps:get(exit_code, Result) of 0 -> 1; C -> C end,
+                    Result#{success => false, exit_code => Code}
+            end;
         false ->
             do_wait_job(JobId, PollDelays, PollCount + 1, MaxPolls, Opts)
     end.
@@ -217,7 +224,7 @@ session_create(Opts) ->
     OsJson = os_json(maps:get(os, Opts, undefined)),
     Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
     Response = api_post("/sessions", Json, Opts),
-    extract_json_field(Response, "id").
+    json_id_field(Response, "session_id").
 
 %% @doc Destroy a session.
 session_destroy(SessionId) -> session_destroy(SessionId, #{}).
@@ -295,7 +302,7 @@ service_create(Name, Opts) ->
     OsJson = os_json(maps:get(os, Opts, undefined)),
     Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
     Response = api_post("/services", Json, Opts),
-    extract_json_field(Response, "id").
+    json_id_field(Response, "service_id").
 
 %% @doc Destroy a service.
 service_destroy(ServiceId) -> service_destroy(ServiceId, #{}).
@@ -362,7 +369,40 @@ service_execute(ServiceId, Command, Opts) ->
     end,
     Json = "{\"command\":\"" ++ escape_json(Command) ++ "\"" ++ TimeoutJson ++ "}",
     Response = api_post("/services/" ++ rid(ServiceId) ++ "/execute", Json, Opts),
-    parse_result(Response).
+    service_execute_result(Response, Opts).
+
+%% POST /services/:id/execute answers 202 {job_id} without stdout when the
+%% command runs async; poll GET /jobs/:job_id until terminal and return that
+%% result. An unsafe job_id errors (rid) instead of being put in a URL path.
+service_execute_result(Response, Opts) ->
+    JobId = extract_json_field(Response, "job_id"),
+    HasStdout = string:str(Response, "\"stdout\"") > 0,
+    case JobId =/= "" andalso not HasStdout of
+        true -> wait_job(job_path_id(JobId), Opts);
+        false -> parse_result(Response)
+    end.
+
+%% A job_id from a response, safe for a URL path: rid/1 plus no dots, so only
+%% [A-Za-z0-9_-] (1..256 chars) passes.
+job_path_id(JobId) ->
+    case lists:member($., JobId) of
+        true -> erlang:error({invalid_resource_id, JobId});
+        false -> rid(JobId)
+    end.
+
+%% CLI form of service_execute_result: reports a bad job_id or a poll that
+%% gives up on stderr and exits 1, never an empty success.
+cli_service_execute_result(Response) ->
+    try service_execute_result(Response, #{}) of
+        #{poll_exhausted := true, job_id := JobId} ->
+            io:format(standard_error, "\033[31mError: job ~s did not finish while polling\033[0m~n", [JobId]),
+            halt(1);
+        R -> R
+    catch
+        error:{invalid_resource_id, Bad} ->
+            io:format(standard_error, "\033[31mError: API returned an invalid job_id: ~p\033[0m~n", [Bad]),
+            halt(1)
+    end.
 
 %% @doc Get service environment vault.
 service_env_get(ServiceId) -> service_env_get(ServiceId, #{}).
@@ -521,7 +561,7 @@ image_publish(SourceType, SourceId, Opts) ->
     DescJson = case Description of undefined -> ""; D -> ",\"description\":\"" ++ escape_json(D) ++ "\"" end,
     Json = "{\"source_type\":\"" ++ escape_json(SourceType) ++ "\",\"source_id\":\"" ++ escape_json(SourceId) ++ "\"" ++ NameJson ++ DescJson ++ "}",
     Response = api_post("/images", Json, Opts),
-    extract_json_field(Response, "id").
+    json_id_field(Response, "job_id").
 
 %% @doc Delete an image.
 image_delete(ImageId) -> image_delete(ImageId, #{}).
@@ -651,7 +691,7 @@ image_spawn(ImageId, Opts) ->
     NetworkJson = case Network of undefined -> ""; Nn -> ",\"network_mode\":\"" ++ escape_json(Nn) ++ "\"" end,
     Json = "{" ++ NameJson ++ PortsJson ++ BootstrapJson ++ NetworkJson ++ "}",
     Response = api_post("/images/" ++ rid(ImageId) ++ "/spawn", Json, Opts),
-    extract_json_field(Response, "id").
+    json_id_field(Response, "service_id").
 
 %% @doc Clone an image.
 image_clone(ImageId) -> image_clone(ImageId, #{}).
@@ -1205,7 +1245,7 @@ execute_command(Args) ->
         _ ->
             ApiKey = get_api_key(),
             Ext = filename:extension(File),
-            case ext_to_lang(Ext) of
+            case file_to_lang(File) of
                 {ok, Language} ->
                     case file:read_file(File) of
                         {ok, CodeBin} ->
@@ -1367,9 +1407,19 @@ service_command(["--execute", ServiceId, "--command", Command | _]) ->
     TmpFile = write_temp_file(Json),
     Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
-    case extract_json_field(Response, "stdout") of
+    Result = cli_service_execute_result(Response),
+    case maps:get(stdout, Result) of
         "" -> ok;
         Stdout -> io:format("\033[34m~s\033[0m", [Stdout])
+    end,
+    case maps:get(stderr, Result) of
+        "" -> ok;
+        Stderr -> io:format(standard_error, "\033[31m~s\033[0m", [Stderr])
+    end,
+    case maps:get(exit_code, Result) of
+        0 -> ok;
+        ExitCode when is_integer(ExitCode), ExitCode > 0, ExitCode < 256 -> halt(ExitCode);
+        _ -> halt(1)
     end;
 
 service_command(["--dump-bootstrap", ServiceId, File | _]) ->
@@ -1379,7 +1429,7 @@ service_command(["--dump-bootstrap", ServiceId, File | _]) ->
     TmpFile = write_temp_file(Json),
     Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
-    case extract_json_field(Response, "stdout") of
+    case maps:get(stdout, cli_service_execute_result(Response)) of
         "" ->
             io:format(standard_error, "\033[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\033[0m~n", []),
             halt(1);
@@ -1400,7 +1450,7 @@ service_command(["--dump-bootstrap", ServiceId | _]) ->
     TmpFile = write_temp_file(Json),
     Response = curl_post(ApiKey, "/services/" ++ rid(ServiceId) ++ "/execute", TmpFile),
     file:delete(TmpFile),
-    case extract_json_field(Response, "stdout") of
+    case maps:get(stdout, cli_service_execute_result(Response)) of
         "" ->
             io:format(standard_error, "\033[31mError: Failed to fetch bootstrap (service not running or no bootstrap file)\033[0m~n", []),
             halt(1);
@@ -1505,9 +1555,11 @@ service_command(Args) ->
             case EnvContent of
                 "" -> ok;
                 _ ->
-                    ServiceId = extract_json_field(Response, "id"),
+                    ServiceId = json_id_field(Response, "service_id"),
                     case ServiceId of
-                        "" -> ok;
+                        "" ->
+                            io:format(standard_error, "\033[31mError: no service id in response; vault not set\033[0m~n", []),
+                            halt(1);
                         _ ->
                             io:format("Setting vault for ~s...~n", [ServiceId]),
                             cli_service_env_set(ServiceId, EnvContent)
@@ -2448,14 +2500,40 @@ key_rotate(Args) ->
     end.
 
 hmac_sha256(Secret, Message) ->
+    Mac = crypto:mac(hmac, sha256, utf8_bytes(Secret), utf8_bytes(Message)),
     string:lowercase(
-        lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(crypto:mac(hmac, sha256, Secret, Message))])
+        lists:flatten([io_lib:format("~2.16.0b", [X]) || X <- binary_to_list(Mac)])
     ).
+
+%% UTF-8 bytes of a string, as a binary. Binaries are taken as already UTF-8.
+%% A list whose elements are all 0..255 and that forms valid UTF-8 is already
+%% encoded bytes (file:read_file + binary_to_list) and is kept byte-for-byte;
+%% any other list is codepoints (argv, library callers) and is UTF-8 encoded,
+%% so a codepoint >255 never badargs and 128..255 is never sent as Latin-1.
+%% Errors loudly on data that cannot be encoded.
+utf8_bytes(B) when is_binary(B) -> B;
+utf8_bytes(L) when is_list(L) ->
+    IsByte = fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 255 end,
+    Encoded = case lists:all(IsByte, L) of
+        true ->
+            Raw = list_to_binary(L),
+            case unicode:characters_to_binary(Raw) of
+                Raw -> Raw;
+                _ -> unicode:characters_to_binary(L)
+            end;
+        false ->
+            unicode:characters_to_binary(L)
+    end,
+    case Encoded of
+        Bin when is_binary(Bin) -> Bin;
+        Bad -> erlang:error({invalid_unicode, Bad})
+    end.
 
 make_signature(SecretKey, Timestamp, Method, Path, Body) ->
     %% Server verifies against the request path without its query string (conn.request_path)
     SignPath = lists:takewhile(fun(C) -> C =/= $? end, Path),
-    Message = Timestamp ++ ":" ++ Method ++ ":" ++ SignPath ++ ":" ++ Body,
+    Prefix = utf8_bytes(Timestamp ++ ":" ++ Method ++ ":" ++ SignPath ++ ":"),
+    Message = <<Prefix/binary, (utf8_bytes(Body))/binary>>,
     hmac_sha256(SecretKey, Message).
 
 check_clock_drift_error(Response) ->
@@ -2490,8 +2568,10 @@ auth_lines(PublicKey, SecretKey, Method, Path, Body) ->
 %% 0600 files, never argv (where `ps` shows them); --data-binary sends the body
 %% byte-for-byte as signed (-d @file strips newlines); every shell word is quoted.
 %% Opts: content_type, headers (extra lines), curl_args (extra curl flags).
-signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body, Opts) ->
-    BodyStr = case Body of undefined -> ""; _ -> Body end,
+signed_curl({PublicKey, SecretKey}, Method, Endpoint, Body0, Opts) ->
+    %% One UTF-8 encoding of our body: these exact bytes are signed and sent.
+    Body = case Body0 of undefined -> undefined; _ -> utf8_bytes(Body0) end,
+    BodyStr = case Body of undefined -> <<>>; _ -> Body end,
     TypeLines = case Body of
         undefined -> [];
         _ -> ["Content-Type: " ++ maps:get(content_type, Opts, "application/json")]
@@ -2761,6 +2841,22 @@ private_temp_file(Kind, Data) ->
 sh_quote(S) ->
     "'" ++ lists:flatten(string:replace(S, "'", "'\\''", all)) ++ "'".
 
+%% Compound suffixes (".deno.ts", ".dotnet.cs") are checked before our
+%% single extension, and need a stem: "x.deno.ts" is deno, ".deno.ts" is not.
+file_to_lang(File) ->
+    Base = filename:basename(File),
+    case compound_ext_lang(Base, [{".deno.ts", "deno"}, {".dotnet.cs", "dotnet"}]) of
+        {ok, Lang} -> {ok, Lang};
+        none -> ext_to_lang(filename:extension(File))
+    end.
+
+compound_ext_lang(_Base, []) -> none;
+compound_ext_lang(Base, [{Suffix, Lang} | Rest]) ->
+    case length(Base) > length(Suffix) andalso lists:suffix(Suffix, Base) of
+        true -> {ok, Lang};
+        false -> compound_ext_lang(Base, Rest)
+    end.
+
 ext_to_lang(".py") -> {ok, "python"};
 ext_to_lang(".js") -> {ok, "javascript"};
 ext_to_lang(".mjs") -> {ok, "javascript"};
@@ -2892,7 +2988,8 @@ build_input_files_json(Files) ->
     ",\"input_files\":[" ++ string:join(FileJsons, ",") ++ "]".
 
 write_temp_file(Data) ->
-    private_temp_file("body", Data).
+    %% UTF-8 bytes on disk, so a codepoint >255 (argv --command) never badargs
+    private_temp_file("body", utf8_bytes(Data)).
 
 curl_post(ApiKey, Endpoint, TmpFile) ->
     {ok, Body} = file:read_file(TmpFile),
@@ -3123,6 +3220,14 @@ get_env_vars([_ | Rest], Acc) -> get_env_vars(Rest, Acc).
 get_env_file([]) -> undefined;
 get_env_file(["--env-file", EnvFile | _]) -> EnvFile;
 get_env_file([_ | Rest]) -> get_env_file(Rest).
+
+%% ID from a create response: our primary field (session_id, service_id,
+%% job_id), falling back to "id" for older responses.
+json_id_field(Json, Primary) ->
+    case extract_json_field(Json, Primary) of
+        "" -> extract_json_field(Json, "id");
+        Id -> Id
+    end.
 
 %% Simple JSON field extraction (works for simple string fields)
 extract_json_field(Json, Field) ->

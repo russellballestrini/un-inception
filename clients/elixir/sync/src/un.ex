@@ -211,8 +211,21 @@ defmodule Un do
   """
   @spec detect_language(String.t()) :: String.t() | nil
   def detect_language(filename) do
-    ext = Path.extname(filename) |> String.downcase()
-    Map.get(@ext_map, ext)
+    compound_language(filename, true) ||
+      Map.get(@ext_map, Path.extname(filename) |> String.downcase())
+  end
+
+  # Compound suffixes (".deno.ts", ".dotnet.cs") are checked before our single
+  # extension, and need a stem: "x.deno.ts" is deno, ".deno.ts" alone is not.
+  @compound_ext [{".deno.ts", "deno"}, {".dotnet.cs", "dotnet"}]
+
+  defp compound_language(filename, ignore_case) do
+    base = Path.basename(filename)
+    base = if ignore_case, do: String.downcase(base), else: base
+
+    Enum.find_value(@compound_ext, fn {suffix, lang} ->
+      if byte_size(base) > byte_size(suffix) and String.ends_with?(base, suffix), do: lang
+    end)
   end
 
   # ============================================================================
@@ -267,7 +280,8 @@ defmodule Un do
   end
 
   defp do_wait_job(job_id, _poll_delays, poll_count, max_polls, _opts) when poll_count >= max_polls do
-    %{success: false, stdout: "", stderr: "Max polls exceeded", exit_code: 1, job_id: job_id, language: nil, execution_time: nil}
+    %{success: false, stdout: "", stderr: "Max polls exceeded", exit_code: 1, job_id: job_id, language: nil, execution_time: nil,
+      poll_exhausted: true}
   end
 
   defp do_wait_job(job_id, poll_delays, poll_count, max_polls, opts) do
@@ -279,7 +293,14 @@ defmodule Un do
     case job.status do
       status when status in ["completed", "failed", "timeout", "cancelled"] ->
         response = api_get("/jobs/#{validate_resource_id!(job_id)}", opts)
-        parse_result(response)
+        result = Map.put(parse_result(response), :status, status)
+
+        # failed / timeout / cancelled is never a success, whatever exit_code says
+        if status == "completed" do
+          result
+        else
+          %{result | success: false, exit_code: if(result.exit_code == 0, do: 1, else: result.exit_code)}
+        end
       _ ->
         do_wait_job(job_id, poll_delays, poll_count + 1, max_polls, opts)
     end
@@ -386,7 +407,7 @@ defmodule Un do
     response = api_post("/sessions", json, opts)
 
     %{
-      id: extract_json_value(response, "id") || "",
+      id: extract_json_value(response, "session_id") || extract_json_value(response, "id") || "",
       status: extract_json_value(response, "status") || "created",
       container_name: extract_json_value(response, "container_name"),
       network_mode: extract_json_value(response, "network_mode"),
@@ -512,7 +533,7 @@ defmodule Un do
 
     json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
     response = api_post("/services", json, opts)
-    extract_json_value(response, "id")
+    extract_json_value(response, "service_id") || extract_json_value(response, "id")
   end
 
   @doc """
@@ -603,7 +624,49 @@ defmodule Un do
     timeout_json = if timeout, do: ",\"timeout\":#{validate_positive_int!(timeout, "timeout")}", else: ""
     json = "{\"command\":\"#{escape_json(command)}\"#{timeout_json}}"
     response = api_post("/services/#{validate_resource_id!(service_id)}/execute", json, opts)
-    parse_result(response)
+    service_execute_result(response, opts)
+  end
+
+  # POST /services/:id/execute answers 202 {job_id} without stdout when our
+  # command runs async; poll GET /jobs/:job_id until terminal and return that
+  # result. An unsafe job_id raises ArgumentError instead of reaching a URL path.
+  defp service_execute_result(response, opts) do
+    job_id = extract_json_value(response, "job_id")
+
+    if job_id && not Regex.match?(~r/"stdout"\s*:/, response) do
+      wait_job(validate_job_id!(job_id), opts)
+    else
+      parse_result(response)
+    end
+  end
+
+  # A job_id from a response, safe for a URL path: only [A-Za-z0-9_-], 1..256 chars.
+  defp validate_job_id!(job_id) do
+    if Regex.match?(~r/\A[A-Za-z0-9_-]{1,256}\z/, job_id) do
+      job_id
+    else
+      raise ArgumentError, "invalid job_id #{inspect(job_id)} in service execute response"
+    end
+  end
+
+  # CLI form of service_execute_result: a bad job_id or a poll that gives up is
+  # reported on stderr with exit 1, never an empty success.
+  defp cli_service_execute_result(response) do
+    result =
+      try do
+        service_execute_result(response, [])
+      rescue
+        e in ArgumentError ->
+          IO.puts(:stderr, "#{@red}Error: #{Exception.message(e)}#{@reset}")
+          System.halt(1)
+      end
+
+    if Map.get(result, :poll_exhausted) do
+      IO.puts(:stderr, "#{@red}Error: job #{result.job_id} did not finish while polling#{@reset}")
+      System.halt(1)
+    end
+
+    result
   end
 
   @doc """
@@ -821,7 +884,7 @@ defmodule Un do
     desc_json = if description, do: ",\"description\":\"#{escape_json(description)}\"", else: ""
     json = "{\"source_type\":\"#{escape_json(source_type)}\",\"source_id\":\"#{escape_json(source_id)}\"#{name_json}#{desc_json}}"
     response = api_post("/images", json, opts)
-    extract_json_value(response, "id")
+    extract_json_value(response, "job_id") || extract_json_value(response, "id")
   end
 
   @doc """
@@ -922,7 +985,7 @@ defmodule Un do
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     json = "{#{name_json}#{ports_json}#{bootstrap_json}#{network_json}}"
     response = api_post("/images/#{validate_resource_id!(image_id)}/spawn", json, opts)
-    extract_json_value(response, "id")
+    extract_json_value(response, "service_id") || extract_json_value(response, "id")
   end
 
   @doc """
@@ -1665,7 +1728,7 @@ defmodule Un do
     end
 
     ext = Path.extname(file)
-    language = Map.get(@ext_map, ext)
+    language = compound_language(file, false) || Map.get(@ext_map, ext)
 
     if is_nil(language) do
       IO.puts(:stderr, "Error: Unknown extension: #{ext}")
@@ -1858,10 +1921,15 @@ defmodule Un do
     api_key = get_api_key()
     json = "{\"command\":\"#{escape_json(command)}\"}"
     response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
+    result = cli_service_execute_result(response)
 
-    case extract_json_value(response, "stdout") do
-      nil -> :ok
-      stdout -> IO.write("#{@blue}#{stdout}#{@reset}")
+    if result.stdout != "", do: IO.write("#{@blue}#{result.stdout}#{@reset}")
+    if result.stderr != "", do: IO.write(:stderr, "#{@red}#{result.stderr}#{@reset}")
+
+    case result.exit_code do
+      0 -> :ok
+      code when is_integer(code) and code > 0 and code < 256 -> System.halt(code)
+      _ -> System.halt(1)
     end
   end
 
@@ -1871,8 +1939,8 @@ defmodule Un do
     json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
     response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
 
-    case extract_json_value(response, "stdout") do
-      nil ->
+    case cli_service_execute_result(response).stdout do
+      "" ->
         IO.puts(:stderr, "#{@red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)#{@reset}")
         System.halt(1)
       script ->
@@ -1893,8 +1961,8 @@ defmodule Un do
     json = "{\"command\":\"cat /tmp/bootstrap.sh\"}"
     response = curl_post(api_key, "/services/#{cli_resource_id(service_id)}/execute", json)
 
-    case extract_json_value(response, "stdout") do
-      nil ->
+    case cli_service_execute_result(response).stdout do
+      "" ->
         IO.puts(:stderr, "#{@red}Error: Failed to fetch bootstrap (service not running or no bootstrap file)#{@reset}")
         System.halt(1)
       script ->
@@ -1996,8 +2064,15 @@ defmodule Un do
     IO.puts(response)
 
     # Auto-set vault if env vars were provided
-    service_id = extract_json_value(response, "id")
-    if service_id and (not Enum.empty?(envs) or env_file) do
+    service_id = extract_json_value(response, "service_id") || extract_json_value(response, "id")
+    wants_vault = not Enum.empty?(envs) or env_file != nil
+
+    if wants_vault and is_nil(service_id) do
+      IO.puts(:stderr, "#{@red}Error: no service id in response; vault not set#{@reset}")
+      System.halt(1)
+    end
+
+    if service_id && wants_vault do
       env_content = build_env_content(envs, env_file)
       if String.length(env_content) > 0 do
         if cli_service_env_set(service_id, env_content) do

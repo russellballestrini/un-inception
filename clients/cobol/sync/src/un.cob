@@ -655,6 +655,24 @@
            END-IF.
 
        DETECT-LANGUAGE.
+      *> Compound suffixes (.deno.ts, .dotnet.cs) win over our single
+      *> extension, as in clients/c/src/un.c; our basename must be longer
+      *> than its suffix (x.deno.ts, not .deno.ts alone)
+           MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-FILENAME)) TO WS-LEN.
+           IF WS-LEN > 8
+               IF WS-FILENAME(WS-LEN - 7:8) = ".deno.ts"
+                   AND WS-FILENAME(WS-LEN - 8:1) NOT = "/"
+                   MOVE "deno" TO WS-LANGUAGE
+                   EXIT PARAGRAPH
+               END-IF
+           END-IF.
+           IF WS-LEN > 10
+               IF WS-FILENAME(WS-LEN - 9:10) = ".dotnet.cs"
+                   AND WS-FILENAME(WS-LEN - 10:1) NOT = "/"
+                   MOVE "dotnet" TO WS-LANGUAGE
+                   EXIT PARAGRAPH
+               END-IF
+           END-IF.
       *> Find last dot in filename
            MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-FILENAME)) TO WS-LEN.
            MOVE 0 TO WS-DOT-POS.
@@ -993,6 +1011,31 @@
                """$UN_API/services/$UN_ID/execute"" "
                "-H 'Content-Type: application/json' "
                "--data-binary @-) || exit 1; "
+      *> An async run answers HTTP 202 {job_id} with no stdout: poll
+      *> GET /jobs/ID (signed like every GET) with a 1,2,4,5,5.. s
+      *> backoff until a terminal status, giving up loudly after 600 s
+               "JID=$(printf '%s\n' ""$RESP"" | jq -r 'select(.stdout == "
+               "null) | .job_id // empty'); "
+               "if [ -n ""$JID"" ]; then "
+               "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
+               "if [ -z ""$JID"" ] || [ ${#JID} -gt 128 ]; then "
+               "echo 'Error: server returned an invalid job id' >&2; "
+               "exit 1; fi; D=1; W=0; ST=; "
+               "while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); "
+               "D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/jobs/$JID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X GET ""$UN_API/jobs/$JID"") || continue; "
+               "ST=$(printf '%s\n' ""$R"" | jq -r '.status // empty'); "
+               "case ""$ST"" in completed|failed|timeout|cancelled) "
+               "RESP=$R; break;; esac; done; "
+               "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
+               "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
+               "exit 1;; esac; fi; "
+               "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // 0'); "
+               "if [ ""$EC"" != 0 ]; then echo ""Error: Failed to fetch "
+               "bootstrap (exit $EC)"" >&2; exit 1; fi; "
                "STDOUT=$(echo ""$RESP"" | jq -r '.stdout // empty'); "
                "if [ -n ""$STDOUT"" ]; then "
                DELIMITED BY SIZE INTO WS-CURL-CMD
@@ -1205,7 +1248,11 @@
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/services"" "
                "-H 'Content-Type: application/json' "
                "--data-binary @-) || exit 1; "
-               "SVC_ID=$(echo ""$RESP"" | jq -r '.id // empty'); "
+               "SVC_ID=$(echo ""$RESP"" | "
+               "jq -r '.service_id // .id // empty'); "
+               "case ""$SVC_ID"" in *[!A-Za-z0-9._-]*|*..*) echo "
+               """Error: server returned an invalid service id"" >&2; "
+               "exit 1;; esac; "
                "if [ -n ""$SVC_ID"" ]; then "
                "printf '\033[32m%s\033[0m\n' ''""$SVC_ID""' created'; "
                DELIMITED BY SIZE INTO WS-CURL-CMD
