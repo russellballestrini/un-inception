@@ -532,6 +532,60 @@ inline_tmp_file(TmpFile, Stream) :-
 % Our exit status is our remote exit_code when non-zero, else 1 if any
 % artifact could not be saved, else 0.
 execute_source(Language, Filename) :-
+    (   getenv('UN_ASYNC', '1')
+    ->  execute_async_source(Language, Filename)
+    ;   execute_sync_source(Language, Filename)
+    ).
+
+% Async execution: POST /execute/async, prints JSON response (with job_id)
+execute_async(Language, Code) :-
+    setup_call_cleanup(
+        inline_tmp_file(TmpFile, Stream),
+        (   write(Stream, Code),
+            close(Stream),
+            execute_async_source(Language, TmpFile)
+        ),
+        (   catch(close(Stream), _, true),
+            catch(delete_file(TmpFile), _, true)
+        )).
+
+execute_async_source(Language, Filename) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
+    atomic_list_concat([
+    'BODY=$(jq -Rs \'{language: env.UN_LANG, code: ., ttl: 300} + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end)\' < "$UN_FILE") || exit 1',
+    'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/execute/async:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
+    'curl -s -X POST "$UN_API/execute/async" -H "Content-Type: application/json" --un-auth --un-body "$BODY"'
+    ], '\n', Cmd),
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
+
+% Get job status/result by ID: GET /jobs/ID
+job_get(JobId) :-
+    set_path_id(JobId),
+    get_secret_key(SecretKey),
+    Cmd = 'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:GET:/jobs/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X GET "$UN_API/jobs/$UN_ID" --un-auth',
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
+
+% Cancel a running/pending job by ID: DELETE /jobs/ID
+job_cancel(JobId) :-
+    set_path_id(JobId),
+    get_secret_key(SecretKey),
+    Cmd = 'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:DELETE:/jobs/$UN_ID:"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X DELETE "$UN_API/jobs/$UN_ID" --un-auth',
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
+
+execute_sync_source(Language, Filename) :-
     % Get API keys
     get_secret_key(SecretKey),
     un_env(['UN_LANG'=Language, 'UN_FILE'=Filename]),
@@ -589,6 +643,9 @@ parse_exec_flags([F, L, C|T], [F, L, C|R]) :-
 parse_exec_flags([F|T], R) :-
     memberchk(F, ['-a', '--artifacts']), !,
     setenv('UN_ARTIFACTS', '1'),
+    parse_exec_flags(T, R).
+parse_exec_flags(['--async'|T], R) :- !,
+    setenv('UN_ASYNC', '1'),
     parse_exec_flags(T, R).
 parse_exec_flags([F], _) :-
     memberchk(F, ['-o', '--output']), !,
@@ -729,7 +786,7 @@ session_create(Shell, InputFiles) :-
     % Build file arguments for bash script
     build_file_args(InputFiles, FileArgs),
     format(atom(Cmd),
-        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if (env.UN_VCPU // "") != "" then {vcpu: (env.UN_VCPU | tonumber)} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
+        'echo -e "\\x1b[33mCreating session...\\x1b[0m"; INPUT_FILES=""; ~w BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{shell: env.UN_SHELL} + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end) + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if (env.UN_MULTIPLEXER // "") != "" then {multiplexer: env.UN_MULTIPLEXER} else {} end) + (if (env.UN_VCPU // "") != "" then {vcpu: (env.UN_VCPU | tonumber)} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/sessions" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq .',
         [FileArgs]),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -1434,6 +1491,25 @@ parse_spawn_args([_|Rest], Name, Ports, NameOut, PortsOut) :-
 % instead of letting Prolog backtrack into some other command's clause.
 or_halt(Goal) :- ( call(Goal) -> true ; halt(1) ).
 
+% Handle jobs subcommand: jobs --get ID | jobs --cancel ID
+handle_jobs(['--get', JobId|_]) :-
+    JobId \= '',
+    \+ atom_chars(JobId, ['-'|_]), !,
+    job_get(JobId).
+handle_jobs(['--get'|_]) :- !,
+    write(user_error, 'Error: --get requires a job ID\n'),
+    halt(1).
+handle_jobs(['--cancel', JobId|_]) :-
+    JobId \= '',
+    \+ atom_chars(JobId, ['-'|_]), !,
+    job_cancel(JobId).
+handle_jobs(['--cancel'|_]) :- !,
+    write(user_error, 'Error: --cancel requires a job ID\n'),
+    halt(1).
+handle_jobs(_) :-
+    write(user_error, 'Usage: un.pro jobs --get ID | --cancel ID\n'),
+    halt(1).
+
 % Handle session subcommand
 handle_session(['--list'|_]) :- !, session_list.
 handle_session(['-l'|_]) :- !, session_list.
@@ -1486,6 +1562,7 @@ handle_session(Args) :-
     or_halt(snapshot_create(sessions, SessionId, Args)).
 handle_session(Args) :-
     setenv('UN_VCPU', ''),
+    setenv('UN_MULTIPLEXER', ''),
     parse_session_args(Args, '', [], Shell, InputFiles),
     session_create(Shell, InputFiles).
 
@@ -1512,12 +1589,18 @@ parse_boost_vcpu([Flag, VcpuAtom|_], Vcpu) :-
 parse_boost_vcpu([_|Rest], Vcpu) :-
     parse_boost_vcpu(Rest, Vcpu).
 
-% Parse session arguments for -f, -v/--vcpu, and --shell
+% Parse session arguments for -f, -v/--vcpu, --tmux/--screen, and --shell
 parse_session_args([], Shell, Files, Shell, Files).
 parse_session_args(['--shell', ShellVal|Rest], _, Files, Shell, InputFiles) :- !,
     parse_session_args(Rest, ShellVal, Files, Shell, InputFiles).
 parse_session_args(['-s', ShellVal|Rest], _, Files, Shell, InputFiles) :- !,
     parse_session_args(Rest, ShellVal, Files, Shell, InputFiles).
+parse_session_args(['--tmux'|Rest], Shell, Files, ShellOut, InputFiles) :- !,
+    setenv('UN_MULTIPLEXER', 'tmux'),
+    parse_session_args(Rest, Shell, Files, ShellOut, InputFiles).
+parse_session_args(['--screen'|Rest], Shell, Files, ShellOut, InputFiles) :- !,
+    setenv('UN_MULTIPLEXER', 'screen'),
+    parse_session_args(Rest, Shell, Files, ShellOut, InputFiles).
 parse_session_args([Flag], _, _, _, _) :-
     memberchk(Flag, ['-v', '--vcpu']), !,
     write(user_error, 'Error: --vcpu requires a value\n'),
@@ -1873,6 +1956,8 @@ main(Argv) :-
     strip_network_flag(ActualArgv1, ActualArgv, NetMode),
     setenv('UN_NETWORK', NetMode),
     setenv('UN_VCPU', ''),
+    setenv('UN_MULTIPLEXER', ''),
+    setenv('UN_ASYNC', '0'),
 
     % Check arguments
     (   ActualArgv = []
@@ -1943,6 +2028,8 @@ main(Argv) :-
     ->  handle_snapshot(Rest)
     ;   ActualArgv = ['image'|Rest]
     ->  handle_image(Rest)
+    ;   ActualArgv = ['jobs'|Rest]
+    ->  handle_jobs(Rest)
     ;   ActualArgv = ['languages'|Rest]
     ->  handle_languages(Rest)
     ;   ActualArgv = ['key'|Rest]

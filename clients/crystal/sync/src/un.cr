@@ -637,6 +637,25 @@ def await_service_exec_job(result : JSON::Any, public_key : String, secret_key :
   end
 end
 
+def execute_async(language : String, code : String, public_key : String, secret_key : String?, network_mode : String? = nil, target_os : String? = nil) : JSON::Any
+  payload = JSON.parse({language: language, code: code}.to_json)
+  if network_mode && !network_mode.empty?
+    payload.as_h["network_mode"] = JSON::Any.new(network_mode)
+  end
+  if target_os && !target_os.empty?
+    payload.as_h["os"] = JSON::Any.new(target_os)
+  end
+  api_request("/execute/async", public_key, secret_key, method: "POST", data: payload)
+end
+
+def get_job(job_id : String, public_key : String, secret_key : String?) : JSON::Any
+  api_request("/jobs/#{path_id(job_id, "job ID")}", public_key, secret_key)
+end
+
+def cancel_job(job_id : String, public_key : String, secret_key : String?) : JSON::Any
+  api_request("/jobs/#{path_id(job_id, "job ID")}", public_key, secret_key, method: "DELETE")
+end
+
 def api_request_text(endpoint : String, public_key : String, secret_key : String?, body : String) : Bool
   url = URI.parse(API_BASE + endpoint)
   headers = HTTP::Headers{
@@ -988,6 +1007,11 @@ def cmd_session(args)
 
   if shell = args[:shell]?.as?(String)
     payload.as_h["shell"] = JSON::Any.new(shell)
+  end
+  if args[:tmux]?.as?(Bool)
+    payload.as_h["multiplexer"] = JSON::Any.new("tmux")
+  elsif args[:screen]?.as?(Bool)
+    payload.as_h["multiplexer"] = JSON::Any.new("screen")
   end
 
   # Add input files
@@ -2457,6 +2481,8 @@ def main
     :env_target => nil,
     :json => false,
     :shell => nil,
+    :tmux => false,
+    :screen => false,
     # Session options
     :session_info => nil,
     :session_freeze => nil,
@@ -2577,6 +2603,8 @@ def main
     opts.on("--buy-credit", "Open browser to buy credit") { args[:buy_credit] = true }
     opts.on("--json", "Output as JSON array (for languages command)") { args[:json] = true }
     opts.on("-s SHELL", "--shell=SHELL", "Shell for session (bash, python3, etc.)") { |s| args[:shell] = s }
+    opts.on("--tmux", "Enable tmux persistence for session") { args[:tmux] = true }
+    opts.on("--screen", "Enable screen persistence for session") { args[:screen] = true }
     opts.on("--lock=ID", "Lock service/snapshot/image") { |id| args[:service_lock] = id }
     opts.on("--unlock=ID", "Unlock service/snapshot/image") { |id| args[:service_unlock] = id }
     opts.on("--redeploy=ID", "Redeploy service") { |id| args[:redeploy] = id }
@@ -2696,6 +2724,12 @@ def main
               end
             when "--hot"
               args[:snapshot_hot] = true
+              i += 1
+            when "--tmux"
+              args[:tmux] = true
+              i += 1
+            when "--screen"
+              args[:screen] = true
               i += 1
             else
               i += 1

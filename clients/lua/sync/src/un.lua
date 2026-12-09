@@ -2365,6 +2365,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local vcpu = nil
         local shell = nil
         local network = nil
+        local multiplexer = nil
         local input_files = nil
         local snap = {}
 
@@ -2378,6 +2379,10 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 end
                 shell = args[i + 1]
                 i = i + 1
+            elseif args[i] == "--tmux" then
+                multiplexer = "tmux"
+            elseif args[i] == "--screen" then
+                multiplexer = "screen"
             elseif args[i] == "-f" or args[i] == "--file" or args[i] == "--files" then
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
                     io.stderr:write(RED .. "Error: " .. args[i] .. " requires a file path" .. RESET .. "\n")
@@ -2525,8 +2530,8 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             end
             print(GREEN .. "Snapshot created" .. RESET)
             print(json.encode(result))
-        elseif shell or input_files then
-            local result = Un.session_create({ shell = shell, vcpu = vcpu, network = network, input_files = input_files, os = target_os })
+        elseif shell or input_files or multiplexer then
+            local result = Un.session_create({ shell = shell or "bash", vcpu = vcpu, network = network, input_files = input_files, multiplexer = multiplexer, os = target_os })
             if not result then
                 io.stderr:write(RED .. "Error: " .. (Un.last_error() or "request failed") .. RESET .. "\n")
                 os.exit(1)
@@ -2534,7 +2539,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Session created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua session --list|--shell/-s SHELL [--vcpu N] [--network M] [-f/--file PATH]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name N] [--hot]")
+            print("Usage: lua un.lua session --list|--shell/-s SHELL [--tmux|--screen] [--vcpu N] [--network M] [-f/--file PATH]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID [--snapshot-name N] [--hot]")
         end
     elseif cmd == "service" then
         i = 2

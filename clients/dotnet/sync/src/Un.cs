@@ -279,6 +279,8 @@ void CmdSession(Args args)
     if (args.Network != null) createPayload["network_mode"] = args.Network;
     if (args.Os != null) createPayload["os"] = args.Os;
     if (args.Vcpu > 0) createPayload["vcpu"] = args.Vcpu;
+    if (args.SessionTmux) createPayload["multiplexer"] = "tmux";
+    else if (args.SessionScreen) createPayload["multiplexer"] = "screen";
     if (args.Files.Count > 0)
     {
         var inputFiles = new List<Dictionary<string, string>>();
@@ -1627,6 +1629,8 @@ Args ParseArgs(string[] args)
             else if (result.Command == "image") result.ImageList = true;
         }
         else if (arg == "-s" || arg == "--shell") result.SessionShell = RequireArg(args, ref i, arg);
+        else if (arg == "--tmux") result.SessionTmux = true;
+        else if (arg == "--screen") result.SessionScreen = true;
         else if (arg == "--kill") result.SessionKill = RequireArg(args, ref i, arg);
         else if (arg == "--name") result.ServiceName = RequireArg(args, ref i, arg);
         else if (arg == "--snapshot-name") result.SnapshotName = RequireArg(args, ref i, arg);
@@ -2038,6 +2042,8 @@ Execute options:
 Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
+  --tmux            Enable persistence with tmux
+  --screen          Enable persistence with screen
   --kill ID         Terminate session
   --freeze ID       Freeze session
   --unfreeze ID     Unfreeze session
@@ -2501,11 +2507,12 @@ public static class Unsandbox
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
 
-    public static SessionInfo? SessionCreate(string? networkMode = null, string? shell = null, string? publicKey = null, string? secretKey = null, string? os = null)
+    public static SessionInfo? SessionCreate(string? networkMode = null, string? shell = null, string? publicKey = null, string? secretKey = null, string? os = null, string? multiplexer = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["shell"] = shell ?? "bash" };
         if (networkMode != null) payload["network_mode"] = networkMode;
+        if (!string.IsNullOrEmpty(multiplexer)) payload["multiplexer"] = multiplexer;
         try
         {
             if (os != null) payload["os"] = NormalizeOs(os);
@@ -3344,6 +3351,7 @@ class Args
     public bool VcpuSpecified;
     public List<string> Env = new(), Files = new();
     public bool Artifacts, SessionList, ServiceList;
+    public bool SessionTmux, SessionScreen;
     public string? SessionShell, SessionKill;
     public string? SessionFreeze, SessionUnfreeze, SessionBoost, SessionUnboost, SessionSnapshot;
     public string? ServiceName, ServicePorts, ServiceBootstrap, ServiceBootstrapFile, ServiceType;

@@ -1486,7 +1486,7 @@ function build_input_files_json(files_str    , n, files, i, fname, b64, json) {
     return json
 }
 
-function session_create(shell, network, vcpu, input_files    , json, tmp, timestamp, signature, sig_input, sig_cmd, line, response, input_files_json) {
+function session_create(shell, network, vcpu, input_files, multiplexer    , json, tmp, timestamp, signature, sig_input, sig_cmd, line, response, input_files_json) {
     get_api_keys()
 
     # Build JSON payload
@@ -1498,6 +1498,10 @@ function session_create(shell, network, vcpu, input_files    , json, tmp, timest
 
     if (vcpu != "") {
         json = json ",\"vcpu\":" vcpu_int(vcpu)
+    }
+
+    if (multiplexer != "") {
+        json = json ",\"multiplexer\":\"" escape_json(multiplexer) "\""
     }
 
     # Add input_files if provided
@@ -3414,6 +3418,8 @@ function show_help() {
     print ""
     print "Session options:"
     print "  -s, --shell SHELL      Shell to use (default: bash)"
+    print "  --tmux                 Enable tmux multiplexer persistence"
+    print "  --screen               Enable GNU screen multiplexer persistence"
     print "  --boost ID             Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)"
     print "  --unboost ID           Unboost session back to 1 vCPU"
     print "  -f FILE                Input file to upload (can be repeated)"
@@ -3644,6 +3650,7 @@ END {
             shell = ""
             network = ""
             vcpu = ""
+            multiplexer = ""
             input_files = ""
             freeze_id = ""
             unfreeze_id = ""
@@ -3655,6 +3662,12 @@ END {
                 if ((ARGV[i] == "--shell" || ARGV[i] == "-s") && i + 1 < ARGC) {
                     shell = ARGV[i + 1]
                     i += 2
+                } else if (ARGV[i] == "--tmux") {
+                    multiplexer = "tmux"
+                    i++
+                } else if (ARGV[i] == "--screen") {
+                    multiplexer = "screen"
+                    i++
                 } else if (ARGV[i] == "-n" && i + 1 < ARGC) {
                     network = ARGV[i + 1]
                     i += 2
@@ -3718,7 +3731,7 @@ END {
             } else if (unboost_id != "") {
                 session_unboost(unboost_id)
             } else {
-                session_create(shell, network, vcpu, input_files)
+                session_create(shell, network, vcpu, input_files, multiplexer)
             }
         }
         exit 0

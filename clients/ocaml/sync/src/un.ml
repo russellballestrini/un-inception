@@ -1525,11 +1525,15 @@ let session_get ?public_key ?secret_key session_id =
   api_get ?public_key ?secret_key (Printf.sprintf "/sessions/%s" (validate_resource_id session_id))
 
 (** Create a new session *)
-let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?os () =
+let session_create ?public_key ?secret_key ?(shell="bash") ?network ?vcpu ?multiplexer ?os () =
   let os_json = os_json os in
   let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
   let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
-  let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s}" (escape_json shell) network_json vcpu_json os_json in
+  let multiplexer_json = match multiplexer with
+    | Some m when String.length m > 0 -> Printf.sprintf ",\"multiplexer\":\"%s\"" (escape_json m)
+    | _ -> ""
+  in
+  let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s}" (escape_json shell) network_json vcpu_json multiplexer_json os_json in
   let response = api_post ?public_key ?secret_key "/sessions" json in
   extract_id response "session_id"
 
@@ -2854,7 +2858,7 @@ let key_rotate_command otp =
        end)
 
 (* Session command *)
-let session_command action shell network vcpu input_files =
+let session_command ?(multiplexer=None) action shell network vcpu input_files =
   let api_key = get_api_key () in
   match action with
   | "list" ->
@@ -2910,8 +2914,12 @@ let session_command action shell network vcpu input_files =
     let sh = match shell with Some s -> s | None -> "bash" in
     let network_json = match network with Some n -> Printf.sprintf ",\"network_mode\":\"%s\"" (escape_json n) | None -> "" in
     let vcpu_json = match vcpu with Some v -> Printf.sprintf ",\"vcpu\":%d" v | None -> "" in
+    let multiplexer_json = match multiplexer with
+      | Some m when String.length m > 0 -> Printf.sprintf ",\"multiplexer\":\"%s\"" (escape_json m)
+      | _ -> ""
+    in
     let input_files_json = build_input_files_json input_files in
-    let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s}" (escape_json sh) network_json vcpu_json input_files_json (os_json !cli_os) in
+    let json = Printf.sprintf "{\"shell\":\"%s\"%s%s%s%s%s}" (escape_json sh) network_json vcpu_json multiplexer_json input_files_json (os_json !cli_os) in
     let response = curl_post api_key "/sessions" json in
     Printf.printf "%sSession created (WebSocket required)%s\n" yellow reset;
     Printf.printf "%s\n" response
@@ -3890,7 +3898,7 @@ let main () =
     Printf.printf "Global options:\n";
     Printf.printf "  --account N    Use accounts.csv row N (bypasses env vars)\n";
     Printf.printf "  --os OS        Target OS: linux (default) or freebsd (execute, session, service)\n\n";
-    Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID\n";
+    Printf.printf "Session options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID\n";
     Printf.printf "Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --bootstrap-file, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE\n";
     Printf.printf "Service env commands: status, set, export, delete\n";
     Printf.printf "Image options: --list, --owned, --shared, --public, --info ID, --delete ID,\n";
@@ -3920,50 +3928,52 @@ let main () =
     else key_command buy_credit
   | "session" :: rest ->
     let input_files = parse_input_files [] rest in
-    let rec parse_session action shell network vcpu = function
+    let rec parse_session action shell network vcpu multiplexer = function
       | [] ->
         (match !cli_snapshot_id with
          | Some id -> cli_snapshot_create "session" id
-         | None -> session_command action shell network vcpu input_files)
-      | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_session action shell network vcpu rest
-      | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_session action shell network vcpu rest
-      | "--hot" :: rest -> cli_snapshot_hot := true; parse_session action shell network vcpu rest
-      | "--list" :: rest -> parse_session "list" shell network vcpu rest
-      | "--kill" :: id :: rest -> parse_session "kill" (Some id) network vcpu rest
-      | "--freeze" :: id :: rest -> parse_session "freeze" (Some id) network vcpu rest
+         | None -> session_command ~multiplexer action shell network vcpu input_files)
+      | "--snapshot" :: id :: rest -> cli_snapshot_id := Some id; parse_session action shell network vcpu multiplexer rest
+      | "--snapshot-name" :: n :: rest -> cli_snapshot_name := Some n; parse_session action shell network vcpu multiplexer rest
+      | "--hot" :: rest -> cli_snapshot_hot := true; parse_session action shell network vcpu multiplexer rest
+      | "--list" :: rest -> parse_session "list" shell network vcpu multiplexer rest
+      | "--kill" :: id :: rest -> parse_session "kill" (Some id) network vcpu multiplexer rest
+      | "--freeze" :: id :: rest -> parse_session "freeze" (Some id) network vcpu multiplexer rest
       | "--freeze" :: [] ->
         Printf.fprintf stderr "Error: --freeze requires session ID\n";
         exit 1
-      | "--unfreeze" :: id :: rest -> parse_session "unfreeze" (Some id) network vcpu rest
+      | "--unfreeze" :: id :: rest -> parse_session "unfreeze" (Some id) network vcpu multiplexer rest
       | "--unfreeze" :: [] ->
         Printf.fprintf stderr "Error: --unfreeze requires session ID\n";
         exit 1
-      | "--boost" :: id :: rest -> parse_session "boost" (Some id) network vcpu rest
+      | "--boost" :: id :: rest -> parse_session "boost" (Some id) network vcpu multiplexer rest
       | "--boost" :: [] ->
         Printf.fprintf stderr "Error: --boost requires session ID\n";
         exit 1
-      | "--unboost" :: id :: rest -> parse_session "unboost" (Some id) network vcpu rest
+      | "--unboost" :: id :: rest -> parse_session "unboost" (Some id) network vcpu multiplexer rest
       | "--unboost" :: [] ->
         Printf.fprintf stderr "Error: --unboost requires session ID\n";
         exit 1
-      | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu rest
-      | ("-n" | "--network") :: net :: rest -> parse_session action shell (Some net) vcpu rest
+      | "--shell" :: sh :: rest | "-s" :: sh :: rest -> parse_session action (Some sh) network vcpu multiplexer rest
+      | "--tmux" :: rest -> parse_session action shell network vcpu (Some "tmux") rest
+      | "--screen" :: rest -> parse_session action shell network vcpu (Some "screen") rest
+      | ("-n" | "--network") :: net :: rest -> parse_session action shell (Some net) vcpu multiplexer rest
       | ("-v" | "--vcpu") :: v :: rest ->
         let n = parse_vcpu_cli v in
-        parse_session action shell network (Some n) rest
+        parse_session action shell network (Some n) multiplexer rest
       | ("-v" | "--vcpu") :: [] ->
         Printf.fprintf stderr "Error: --vcpu requires a value (1-8)\n";
         exit 1
-      | "-f" :: _ :: rest -> parse_session action shell network vcpu rest (* skip -f, already parsed *)
+      | "-f" :: _ :: rest -> parse_session action shell network vcpu multiplexer rest (* skip -f, already parsed *)
       | arg :: rest ->
         if String.length arg > 0 && arg.[0] = '-' then begin
           Printf.fprintf stderr "Unknown option: %s\n" arg;
           Printf.fprintf stderr "Usage: un.ml session [options]\n";
           exit 1
         end else
-          parse_session action shell network vcpu rest
+          parse_session action shell network vcpu multiplexer rest
     in
-    parse_session "create" None None None rest
+    parse_session "create" None None None None rest
   | "service" :: rest ->
     let input_files = parse_input_files [] rest in
     let rec parse_envs acc = function

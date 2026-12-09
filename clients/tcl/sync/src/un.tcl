@@ -925,7 +925,7 @@ namespace eval Un {
         return [api_request_json "/sessions/[path_id $session_id]" "GET" "" $public_key $secret_key]
     }
 
-    proc session_create {{shell "bash"} {network ""} {vcpu ""} {public_key ""} {secret_key ""} {target_os ""} {input_files ""}} {
+    proc session_create {{shell "bash"} {network ""} {vcpu ""} {public_key ""} {secret_key ""} {target_os ""} {input_files ""} {multiplexer ""}} {
         set body [::json::write object shell [::json::write string $shell]]
         set body [with_os $body $target_os]
         if {$network ne ""} {
@@ -938,6 +938,10 @@ namespace eval Un {
             }
             set body [string trimright $body "\}"]
             append body ",\"vcpu\":$vcpu\}"
+        }
+        if {$multiplexer ne ""} {
+            set body [string range [string trimright $body] 0 end-1]
+            append body ",\"multiplexer\":[::json::write string $multiplexer]\}"
         }
         if {[llength $input_files] > 0} {
             set file_items {}
@@ -1898,6 +1902,7 @@ Requires a partner API key with log access enabled."
         set vcpu ""
         set shell ""
         set network ""
+        set multiplexer ""
         set input_files {}
 
         for {set i 0} {$i < [llength $args]} {incr i} {
@@ -1912,6 +1917,8 @@ Requires a partner API key with log access enabled."
                     incr i
                     set shell [lindex $args $i]
                 }
+                --tmux { set multiplexer "tmux" }
+                --screen { set multiplexer "screen" }
                 -n - --network {
                     if {$i + 1 >= [llength $args]} {
                         puts stderr "${RED}Error: $arg requires a network mode${RESET}"
@@ -2007,12 +2014,13 @@ Requires a partner API key with log access enabled."
                 puts $result
             }
             default {
-                if {$shell ne ""} {
-                    set result [session_create $shell $network $vcpu "" "" $TARGET_OS $input_files]
+                if {$shell ne "" || $multiplexer ne ""} {
+                    set effective_shell [expr {$shell ne "" ? $shell : "bash"}]
+                    set result [session_create $effective_shell $network $vcpu "" "" $TARGET_OS $input_files $multiplexer]
                     puts "${GREEN}Session created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl session --list|--shell SHELL \[--vcpu N\] \[--network M\] \[-f FILE\]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
+                    puts stderr "Usage: un.tcl session --list|--shell SHELL \[--tmux|--screen\] \[--vcpu N\] \[--network M\] \[-f FILE\]|--info ID|--kill ID|--freeze ID|--unfreeze ID|--boost ID \[--vcpu N\]|--unboost ID|--snapshot ID \[--snapshot-name NAME\] \[--hot\]"
                     exit 1
                 }
             }

@@ -167,6 +167,8 @@ class Args {
   String? sessionKill;
   String? sessionBoost;
   String? sessionUnboost;
+  bool sessionTmux = false;
+  bool sessionScreen = false;
   bool serviceList = false;
   bool languagesJson = false;
   String? serviceName;
@@ -418,6 +420,64 @@ Map<String, dynamic> unwrapJobResult(Map<String, dynamic> job) {
   return <String, dynamic>{...job, ...Map<String, dynamic>.from(inner)};
 }
 
+/// Execute code asynchronously. Returns immediately with job_id for polling.
+Future<Map<String, dynamic>> executeAsync(
+  String language,
+  String code, {
+  String? publicKey,
+  String? secretKey,
+  String? networkMode,
+  int? vcpu,
+  String? targetOs,
+  Map<String, String>? env,
+  List<Map<String, String>>? inputFiles,
+  bool returnArtifact = false,
+  int? ttl,
+  String? baseUrl,
+}) async {
+  final keys = (publicKey != null) ? [publicKey, secretKey] : getApiKeys(null);
+  final pk = keys[0]!;
+  final sk = keys[1];
+  final payload = <String, dynamic>{
+    'language': language,
+    'code': code,
+  };
+  if (networkMode != null) payload['network_mode'] = networkMode;
+  if (vcpu != null && vcpu > 0) payload['vcpu'] = vcpu;
+  if (targetOs != null) payload['os'] = targetOs;
+  if (env != null && env.isNotEmpty) payload['env'] = env;
+  if (inputFiles != null && inputFiles.isNotEmpty) payload['input_files'] = inputFiles;
+  if (returnArtifact) payload['return_artifact'] = true;
+  if (ttl != null && ttl > 0) payload['ttl'] = ttl;
+  return await apiRequestCurl('/execute/async', 'POST', jsonEncode(payload), pk, sk, baseUrl: baseUrl);
+}
+
+/// Get status and result of an async execution job.
+Future<Map<String, dynamic>> getJob(
+  String jobId, {
+  String? publicKey,
+  String? secretKey,
+  String? baseUrl,
+}) async {
+  final keys = (publicKey != null) ? [publicKey, secretKey] : getApiKeys(null);
+  final pk = keys[0]!;
+  final sk = keys[1];
+  return await apiRequestCurl('/jobs/${validatePathSegment(jobId)}', 'GET', null, pk, sk, baseUrl: baseUrl);
+}
+
+/// Cancel a running async execution job.
+Future<Map<String, dynamic>> cancelJob(
+  String jobId, {
+  String? publicKey,
+  String? secretKey,
+  String? baseUrl,
+}) async {
+  final keys = (publicKey != null) ? [publicKey, secretKey] : getApiKeys(null);
+  final pk = keys[0]!;
+  final sk = keys[1];
+  return await apiRequestCurl('/jobs/${validatePathSegment(jobId)}', 'DELETE', null, pk, sk, baseUrl: baseUrl);
+}
+
 String? getLanguagesCachePath() {
   final home = Platform.environment['HOME'];
   if (home == null || home.isEmpty) return null;
@@ -626,6 +686,7 @@ Future<Map<String, dynamic>> apiRequestCurl(String endpoint, String method, Stri
       throw Exception('HTTP $statusCode - $detail');
     }
 
+    if (response.trim().isEmpty) return <String, dynamic>{};
     final decoded = jsonDecode(response);
     // Bare JSON arrays (e.g. GET /jobs) are wrapped rather than crashing a Map cast
     if (decoded is List) return <String, dynamic>{'items': decoded};
@@ -1161,6 +1222,11 @@ Future<void> cmdSession(Args args) async {
   }
   if (args.vcpu > 0) {
     payload['vcpu'] = args.vcpu;
+  }
+  if (args.sessionTmux) {
+    payload['multiplexer'] = 'tmux';
+  } else if (args.sessionScreen) {
+    payload['multiplexer'] = 'screen';
   }
 
   // Add input files
@@ -2759,6 +2825,12 @@ Args parseArgs(List<String> argv) {
         }
         args.sessionUnboost = argv[++i];
         break;
+      case '--tmux':
+        args.sessionTmux = true;
+        break;
+      case '--screen':
+        args.sessionScreen = true;
+        break;
       case '--name':
         final nameVal = requireArg(flag);
         if (args.command == 'image') {
@@ -3070,6 +3142,8 @@ Execute options:
 Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
+  --tmux            Enable persistence with tmux
+  --screen          Enable persistence with screen
   --kill ID         Terminate session
   --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
   --unboost ID      Unboost session back to 1 vCPU

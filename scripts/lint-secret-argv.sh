@@ -7661,5 +7661,164 @@ if [ -n "$w62_lisp_hits" ]; then
     fail=1
 fi
 
+# Wave 63-1: all 51 primary SDKs must support POST /execute/async and DELETE /jobs/:id.
+w63_async_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w63_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        { L[NR] = $0 }
+        END {
+            has_async = 0
+            has_del_job = 0
+            for (i = 1; i <= NR; i++) {
+                if (is_comment(L[i])) continue
+                if (L[i] ~ /\/execute\/async/) has_async = 1
+                if (L[i] ~ /\/jobs\//) {
+                    lo = (i > 8 ? i - 8 : 1)
+                    hi = (i + 25 <= NR ? i + 25 : NR)
+                    for (j = lo; j <= hi; j++) {
+                        if (is_comment(L[j])) continue
+                        if (L[j] ~ /(DELETE|api_delete|curlDelete|curl-delete|HttpMethod\.Delete|Method::DELETE|DeleteAsync|delete_request|deleteRequest|-X[[:space:]]+DELETE|CUSTOMREQUEST.*DELETE)/) {
+                            has_del_job = 1
+                            break
+                        }
+                    }
+                }
+            }
+            miss = ""
+            if (!has_async) miss = "/execute/async"
+            if (!has_del_job) miss = (miss != "" ? miss ", " : "") "DELETE /jobs/:id"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w63_res" ] && w63_async_hits="${w63_async_hits}${w63_res}
+"
+done
+if [ -n "$w63_async_hits" ]; then
+    echo "FAIL: primary SDK missing POST /execute/async or DELETE /jobs/:id (Wave 63-1)"
+    printf '%s' "$w63_async_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 63-2: all 51 primary SDKs must support session --tmux / --screen + "multiplexer"
+# and must not write dead "tmux" / "screen" wire keys into request bodies.
+w63_mux_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w63_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /--tmux/) has_tmux = 1
+            if ($0 ~ /--screen/) has_screen = 1
+            if ($0 ~ /multiplexer/) has_mux = 1
+        }
+        END {
+            miss = ""
+            if (!has_tmux) miss = "--tmux"
+            if (!has_screen) miss = (miss != "" ? miss ", " : "") "--screen"
+            if (!has_mux) miss = (miss != "" ? miss ", " : "") "multiplexer"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w63_res" ] && w63_mux_hits="${w63_mux_hits}${w63_res}
+"
+done
+w63_dead_mux=$(grep -nHE '(body|payload|data|json)\[["'"'"']?(tmux|screen)["'"'"']?\][[:space:]]*=' \
+    $w35_sdk_files 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+[ -n "$w63_dead_mux" ] && w63_mux_hits="${w63_mux_hits}${w63_dead_mux}
+"
+if [ -n "$w63_mux_hits" ]; then
+    echo "FAIL: primary SDK missing --tmux/--screen/multiplexer or writing dead tmux/screen wire key (Wave 63-2)"
+    printf '%s' "$w63_mux_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 63-3: Elixir cli_poll_job, Erlang poll_execute_job, and Fortran client_wait
+# regression guards (validate job_id path interpolation; check terminal status/exit_code).
+w63_bug_hits=""
+if [ -f clients/elixir/sync/src/un.ex ]; then
+    w63_ex=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_raw = 0; has_val = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (line ~ /^[[:space:]]*defp?[[:space:]]+cli_poll_job\(/) { in_fn = 1; found = 1 }
+            else if (in_fn && line ~ /^[[:space:]]*defp?[[:space:]]+/) { in_fn = 0 }
+            if (in_fn) {
+                if (line ~ /"\/jobs\/#\{job_id\}"/) has_raw = 1
+                if (line ~ /validate_resource_id!/) has_val = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing cli_poll_job"
+            else if (has_raw && !has_val) print FILENAME ": cli_poll_job interpolates raw \"/jobs/#{job_id}\" without validate_resource_id!"
+        }
+    ' clients/elixir/sync/src/un.ex 2>/dev/null)
+    [ -n "$w63_ex" ] && w63_bug_hits="${w63_bug_hits}${w63_ex}
+"
+fi
+if [ -f clients/erlang/sync/src/un.erl ]; then
+    w63_erl=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_raw = 0; has_rid = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*%/) next
+            if (line ~ /^poll_execute_job\(/) { in_fn = 1; found = 1 }
+            else if (in_fn && line ~ /^[a-z][a-zA-Z0-9_]*\(/) { in_fn = 0 }
+            if (in_fn) {
+                if (line ~ /"\/jobs\/"[[:space:]]*\+\+[[:space:]]*JobId/) has_raw = 1
+                if (line ~ /rid\(/) has_rid = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing poll_execute_job"
+            else if (has_raw && !has_rid) print FILENAME ": poll_execute_job uses raw \"/jobs/\" ++ JobId without rid()"
+        }
+    ' clients/erlang/sync/src/un.erl 2>/dev/null)
+    [ -n "$w63_erl" ] && w63_bug_hits="${w63_bug_hits}${w63_erl}
+"
+fi
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    w63_f90=$(awk '
+        BEGIN { in_fn = 0; in_case = 0; found = 0; has_ec = 0; has_st = 0; bad_exit = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*!/) next
+            if (!in_fn && line ~ /subroutine[[:space:]]+client_wait\(/) { in_fn = 1; found = 1 }
+            else if (in_fn && line ~ /end[[:space:]]+subroutine[[:space:]]+client_wait/) { in_fn = 0; in_case = 0 }
+            if (in_fn) {
+                if (line ~ /completed\|failed\|timeout\|cancelled\)/) { in_case = 1; has_ec = 0; has_st = 0 }
+                if (in_case) {
+                    if (line ~ /exit_code/) has_ec = 1
+                    if (line ~ /\$STATUS/) has_st = 1
+                    if (line ~ /exit[[:space:]]+0;;/) {
+                        if (!has_ec || !has_st) bad_exit = 1
+                        in_case = 0
+                    } else if (line ~ /esac;/) {
+                        in_case = 0
+                    }
+                }
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing subroutine client_wait"
+            else if (bad_exit) print FILENAME ": client_wait unconditionally runs exit 0;; on completed|failed|timeout|cancelled without checking status/exit_code"
+        }
+    ' clients/fortran/sync/src/un.f90 2>/dev/null)
+    [ -n "$w63_f90" ] && w63_bug_hits="${w63_bug_hits}${w63_f90}
+"
+fi
+if [ -n "$w63_bug_hits" ]; then
+    echo "FAIL: Elixir/Erlang job_id validation or Fortran client_wait exit_code regression (Wave 63-3)"
+    printf '%s' "$w63_bug_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

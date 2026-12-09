@@ -978,6 +978,55 @@ proc jobFailedStatus(res: JsonNode): string =
     return res["status"].getStr()
   ""
 
+proc executeAsync*(language, code, publicKey, secretKey: string,
+                   network = "", vcpu = 0, osName = "", returnArtifact = false,
+                   envs: seq[string] = @[], inputFiles: seq[string] = @[],
+                   ttl = 0): JsonNode =
+  ## Execute code asynchronously via POST /execute/async. Returns response JSON containing job_id.
+  var payload = fmt"""{{"language":"{escapeJson(language)}","code":"{escapeJson(code)}""""
+  if envs.len > 0:
+    payload.add(""","env":{""")
+    var firstEnv = true
+    for e in envs:
+      let parts = e.split('=', 1)
+      if parts.len == 2:
+        if not firstEnv: payload.add(",")
+        firstEnv = false
+        payload.add(fmt""""{escapeJson(parts[0])}":"{escapeJson(parts[1])}"""")
+    payload.add("}")
+  if returnArtifact: payload.add(""","return_artifact":true""")
+  if network != "": payload.add(fmt""","network_mode":"{escapeJson(network)}"""")
+  if vcpu > 0: payload.add(fmt""","vcpu":{vcpu}""")
+  let effectiveOs = if osName != "": osName else: targetOs
+  if effectiveOs != "": payload.add(fmt""","os":"{escapeJson(effectiveOs)}"""")
+  if ttl > 0: payload.add(fmt""","ttl":{ttl}""")
+  payload.add(buildInputFilesJson(inputFiles))
+  payload.add("}")
+  let authHeaders = buildAuthHeaders("POST", "/execute/async", payload, publicKey, secretKey)
+  let cmd = fmt"""curl -s -X POST {apiUrl("/execute/async")} -H 'Content-Type: application/json' {authHeaders} --data-binary @BODYFILE"""
+  let response = execCurlBody(cmd, payload)
+  return parseJson(response)
+
+proc getJob*(jobId, publicKey, secretKey: string): JsonNode =
+  ## Get status and result of an async execution job via GET /jobs/:id.
+  let safeId = pathId(jobId, "job ID")
+  let path = "/jobs/" & safeId
+  let authHeaders = buildAuthHeaders("GET", path, "", publicKey, secretKey)
+  let cmd = fmt"""curl -s -X GET {apiUrl(path)} {authHeaders}"""
+  let response = execCurl(cmd)
+  return parseJson(response)
+
+proc cancelJob*(jobId, publicKey, secretKey: string): JsonNode =
+  ## Cancel a running async execution job via DELETE /jobs/:id.
+  let safeId = pathId(jobId, "job ID")
+  let path = "/jobs/" & safeId
+  let authHeaders = buildAuthHeaders("DELETE", path, "", publicKey, secretKey)
+  let cmd = fmt"""curl -s -X DELETE {apiUrl(path)} {authHeaders}"""
+  let response = execCurl(cmd)
+  if response.strip() == "":
+    return %*{"cancelled": true}
+  return parseJson(response)
+
 proc cmdExecute(sourceFile: string, envs: seq[string], artifacts: bool, outDir: string, network: string, vcpu: int, publicKey: string, secretKey: string) =
   let lang = detectLanguage(sourceFile)
   if lang == "":
@@ -1107,7 +1156,7 @@ proc cmdSession(list: bool, kill, info, freeze, unfreeze, boost, unboost, execut
   if vcpu > 0: json.add(fmt""","vcpu":{vcpu}""")
   if targetOs != "": json.add(fmt""","os":"{escapeJson(targetOs)}"""")
   if tmux: json.add(""","multiplexer":"tmux"""")
-  if screen: json.add(""","multiplexer":"screen"""")
+  elif screen: json.add(""","multiplexer":"screen"""")
   json.add(buildInputFilesJson(inputFiles))
   json.add("}")
 

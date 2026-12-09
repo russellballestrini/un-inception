@@ -865,7 +865,7 @@
           (format *error-output* "~aError: --vcpu must be between 1 and 8~a~%" *red* *reset*)
           (uiop:quit 1)))))
 
-(defun session-cmd (action id shell input-files &optional vcpu)
+(defun session-cmd (action id shell input-files &optional vcpu multiplexer)
   (let ((api-key (get-api-key)))
     (cond
       ((string= action "list")
@@ -882,8 +882,11 @@
       (t
         (let* ((sh (or shell "bash"))
                (vcpu-json (if vcpu (format nil ",\"vcpu\":~d" vcpu) ""))
+               (multiplexer-json (if (and (stringp multiplexer) (plusp (length multiplexer)))
+                                     (format nil ",\"multiplexer\":\"~a\"" (escape-json multiplexer))
+                                     ""))
                (input-files-json (build-input-files-json input-files))
-               (json (format nil "{\"shell\":\"~a\"~a~a~a~a}" (escape-json sh) (os-json) (network-json) vcpu-json input-files-json))
+               (json (format nil "{\"shell\":\"~a\"~a~a~a~a~a}" (escape-json sh) (os-json) (network-json) vcpu-json multiplexer-json input-files-json))
                (response (curl-post api-key "/sessions" json))
                (session-id (or (parse-json-field response "session_id")
                                (parse-json-field response "id"))))
@@ -1668,6 +1671,33 @@
   "KEY from OBJ, falling back to a nested \"result\" object."
   (or (json-get obj key)
       (json-get (json-get obj "result") key)))
+
+(defun execute-async (language code &key api-key artifacts network vcpu)
+  "Submit CODE asynchronously via POST /execute/async and return the parsed response."
+  (let* ((key (or api-key (get-api-key)))
+         (net-json (if network
+                       (format nil ",\"network_mode\":\"~a\"" (escape-json network))
+                       (network-json)))
+         (vcpu-json (if vcpu (format nil ",\"vcpu\":~d" (parse-vcpu-arg (princ-to-string vcpu))) ""))
+         (artifacts-json (if artifacts ",\"return_artifact\":true" ""))
+         (json (format nil "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a~a}"
+                       (escape-json language) (escape-json code) (os-json) net-json vcpu-json artifacts-json))
+         (response (curl-post key "/execute/async" json)))
+    (or (json-parse response) response)))
+
+(defun get-job (job-id &optional api-key)
+  "Fetch async job status/result via GET /jobs/JOB-ID."
+  (let* ((key (or api-key (get-api-key)))
+         (path (format nil "/jobs/~a" (validate-resource-id job-id)))
+         (response (curl-get key path)))
+    (or (json-parse response) response)))
+
+(defun cancel-job (job-id &optional api-key)
+  "Cancel an async job via DELETE /jobs/JOB-ID."
+  (let* ((key (or api-key (get-api-key)))
+         (path (format nil "/jobs/~a" (validate-resource-id job-id)))
+         (response (curl-delete key path)))
+    (or (json-parse response) response)))
 
 (defun wait-for-job (api-key job-id)
   "Poll GET /jobs/JOB-ID, sleeping 1s growing to 5s, until a terminal status;
@@ -2470,10 +2500,11 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                   (uiop:quit 1))
                 (snapshot-session snap-id snap-name hot)))
              (t
-               ;; Parse session create options including -f and -v/--vcpu
+               ;; Parse session create options including -f, --tmux, --screen, and -v/--vcpu
                (let* ((rest-args (cdr args))
                       (shell nil)
                       (vcpu nil)
+                      (multiplexer nil)
                       (input-files (parse-input-files rest-args)))
                  (do ((tail rest-args (cdr tail)))
                      ((null tail))
@@ -2489,13 +2520,17 @@ Preserves `paas` subcommand arguments (where -n means --lines) and exits on inva
                           (format *error-output* "~aError: ~a requires a value (1-8)~a~%" *red* opt *reset*)
                           (uiop:quit 1))
                         (setf vcpu (parse-vcpu-arg (cadr tail)) tail (cdr tail)))
+                       ((string= opt "--tmux")
+                        (setf multiplexer "tmux"))
+                       ((string= opt "--screen")
+                        (setf multiplexer "screen"))
                        ((string= opt "-f")
                         (when (cdr tail) (setf tail (cdr tail)))) ; already parsed
                        ((and (> (length opt) 0) (char= (char opt 0) #\-))
                         (format *error-output* "Unknown option: ~a~%" opt)
                         (format *error-output* "Usage: un.lisp session [options]~%")
                         (uiop:quit 1)))))
-                 (session-cmd "create" nil shell input-files vcpu)))))
+                 (session-cmd "create" nil shell input-files vcpu multiplexer)))))
           ((string= (first args) "service")
            (cond
              ((and (> (length args) 1) (string= (second args) "--list"))

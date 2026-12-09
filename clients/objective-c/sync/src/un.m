@@ -2642,6 +2642,8 @@ void cmdSession(NSArray* args) {
     NSString* snapshotName = nil;
     BOOL hot = NO;
     NSString* shell = nil;
+    BOOL tmux = NO;
+    BOOL screen = NO;
     NSString* network = nil;
     int vcpu = 0;
     NSMutableArray* inputFiles = [NSMutableArray array];
@@ -2715,6 +2717,10 @@ void cmdSession(NSArray* args) {
                 hot = YES;
             } else if ([arg isEqualToString:@"--shell"] && i + 1 < [args count]) {
                 shell = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--tmux"]) {
+                tmux = YES;
+            } else if ([arg isEqualToString:@"--screen"]) {
+                screen = YES;
             } else if ([arg isEqualToString:@"-f"] && i + 1 < [args count]) {
                 [inputFiles addObject:[args objectAtIndex:++i]];
             } else if (([arg isEqualToString:@"-n"] || [arg isEqualToString:@"--network"]) && i + 1 < [args count]) {
@@ -2914,6 +2920,11 @@ void cmdSession(NSArray* args) {
     if (network) [payload setObject:network forKey:@"network_mode"];
     if (g_targetOS) [payload setObject:g_targetOS forKey:@"os"];
     if (vcpu > 0) [payload setObject:[NSNumber numberWithInt:vcpu] forKey:@"vcpu"];
+    if (tmux) {
+        [payload setObject:@"tmux" forKey:@"multiplexer"];
+    } else if (screen) {
+        [payload setObject:@"screen" forKey:@"multiplexer"];
+    }
 
     if ([inputFiles count] > 0) {
         NSFileManager* fm = [NSFileManager defaultManager];
@@ -4970,7 +4981,9 @@ void showHelp(void) {
     printf("Session options:\n");
     printf("  --list          List active sessions\n");
     printf("  --kill ID       Terminate session\n");
-    printf("  --shell NAME    Shell/REPL (default: bash)\n\n");
+    printf("  --shell NAME    Shell/REPL (default: bash)\n");
+    printf("  --tmux          Enable tmux persistence\n");
+    printf("  --screen        Enable screen persistence\n\n");
     printf("Service options:\n");
     printf("  --list          List services\n");
     printf("  --info ID       Get service details\n");

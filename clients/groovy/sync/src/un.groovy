@@ -1375,6 +1375,7 @@ def sessionCreate(Map options = [:]) {
     ]
     if (options.vcpu) payload.vcpu = options.vcpu
     if (targetOs) payload.os = targetOs
+    if (options.multiplexer) payload.multiplexer = options.multiplexer
     return apiRequest('/sessions', 'POST', payload, publicKey, secretKey)
 }
 
@@ -2469,6 +2470,8 @@ class Args {
     String sessionFrom = null
     String sessionSnapshotName = null
     Boolean sessionHot = false
+    Boolean sessionTmux = false
+    Boolean sessionScreen = false
     Boolean serviceList = false
     String serviceName = null
     String servicePorts = null
@@ -2789,6 +2792,8 @@ def cmdSession(args) {
     if (args.network) payload.network_mode = args.network
     if (args.vcpu > 0) payload.vcpu = args.vcpu
     if (args.targetOs) payload.os = args.targetOs
+    if (args.sessionTmux) payload.multiplexer = 'tmux'
+    else if (args.sessionScreen) payload.multiplexer = 'screen'
 
     if (args.files) {
         payload.input_files = args.files.collect { filepath ->
@@ -3717,6 +3722,12 @@ def parseArgs(argv) {
             case '--kill':
                 args.sessionKill = requireArg(curFlag)
                 break
+            case '--tmux':
+                args.sessionTmux = true
+                break
+            case '--screen':
+                args.sessionScreen = true
+                break
             case '--boost':
                 if (i + 1 >= argv.size()) {
                     System.err.println("${RED}Error: --boost requires a session ID${RESET}")
@@ -3964,6 +3975,8 @@ Execute options:
 Session options:
   --list              List active sessions
   --shell NAME        Shell/REPL to use
+  --tmux              Enable persistence with tmux
+  --screen            Enable persistence with screen
   --kill ID           Terminate session
   --boost ID          Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
   --unboost ID        Unboost session back to 1 vCPU

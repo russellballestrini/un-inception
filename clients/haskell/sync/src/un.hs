@@ -269,6 +269,7 @@ data SessionOpts = SessionOpts
   , sessSnapshotName :: Maybe String
   , sessSnapshotFrom :: Maybe String
   , sessHot :: Bool
+  , sessMultiplexer :: Maybe String
   }
 
 data SessionAction = SessionList | SessionKill String | SessionCreate
@@ -434,7 +435,7 @@ parseSession args = case parseSessionArgs args defaultSessionOpts of
     hPutStrLn stderr $ red ++ msg ++ reset
     exitFailure
   where
-    defaultSessionOpts = SessionOpts SessionCreate Nothing Nothing Nothing [] Nothing Nothing False
+    defaultSessionOpts = SessionOpts SessionCreate Nothing Nothing Nothing [] Nothing Nothing False Nothing
     parseSessionArgs :: [String] -> SessionOpts -> Either String SessionOpts
     parseSessionArgs [] opts = Right opts
     parseSessionArgs ("--list":rest) opts = parseSessionArgs rest opts { sessAction = SessionList }
@@ -449,6 +450,8 @@ parseSession args = case parseSessionArgs args defaultSessionOpts of
     parseSessionArgs ("--restore":id:rest) opts = parseSessionArgs rest opts { sessAction = SessionRestore id }
     parseSessionArgs ("--shell":sh:rest) opts = parseSessionArgs rest opts { sessShell = Just sh }
     parseSessionArgs ("-s":sh:rest) opts = parseSessionArgs rest opts { sessShell = Just sh }
+    parseSessionArgs ("--tmux":rest) opts = parseSessionArgs rest opts { sessMultiplexer = Just "tmux" }
+    parseSessionArgs ("--screen":rest) opts = parseSessionArgs rest opts { sessMultiplexer = Just "screen" }
     parseSessionArgs ("--snapshot-name":n:rest) opts = parseSessionArgs rest opts { sessSnapshotName = Just n }
     parseSessionArgs ("--from":f:rest) opts = parseSessionArgs rest opts { sessSnapshotFrom = Just f }
     parseSessionArgs ("--hot":rest) opts = parseSessionArgs rest opts { sessHot = True }
@@ -733,12 +736,19 @@ sessionCreate = sessionCreateWithOs Nothing
 
 -- | Create a new session on a target OS
 sessionCreateWithOs :: Maybe String -> Maybe String -> Maybe String -> IO (Maybe String)
-sessionCreateWithOs targetOs shell network = do
+sessionCreateWithOs targetOs shell network = sessionCreateWithOptions targetOs shell network Nothing
+
+-- | Create a new session with optional OS, shell, network, and multiplexer ("tmux" or "screen")
+sessionCreateWithOptions :: Maybe String -> Maybe String -> Maybe String -> Maybe String -> IO (Maybe String)
+sessionCreateWithOptions targetOs shell network multiplexer = do
   osJson <- osJsonFor targetOs
   apiKey <- getApiKey
   let shellVal = maybe "bash" id shell
   let networkJson = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") network
-  let json = "{\"shell\":\"" ++ escapeJSON shellVal ++ "\"" ++ networkJson ++ osJson ++ "}"
+  let multiplexerJson = case multiplexer of
+        Just m | not (null m) -> ",\"multiplexer\":\"" ++ escapeJSON m ++ "\""
+        _ -> ""
+  let json = "{\"shell\":\"" ++ escapeJSON shellVal ++ "\"" ++ networkJson ++ multiplexerJson ++ osJson ++ "}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
   return $ maybe (extractJsonString stdout "id") Just (extractJsonString stdout "session_id")
 
@@ -1426,6 +1436,8 @@ printHelp = do
   putStrLn ""
   putStrLn "Session options:"
   putStrLn "  --list               List active sessions"
+  putStrLn "  --tmux               Start session with tmux multiplexer"
+  putStrLn "  --screen             Start session with screen multiplexer"
   putStrLn "  --kill ID            Terminate a session"
   putStrLn "  --boost ID           Boost session vCPU (optional -v/--vcpu N, default 2, 1-8)"
   putStrLn "  --unboost ID         Reset session to default resources"
@@ -1720,6 +1732,9 @@ sessionCommand opts = do
       let shell = maybe "bash" id (sessShell opts)
       let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (sessNetwork opts)
       let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (sessVcpu opts)
+      let multiplexerJSON = case sessMultiplexer opts of
+            Just m | not (null m) -> ",\"multiplexer\":\"" ++ escapeJSON m ++ "\""
+            _ -> ""
       -- Input files
       filesJSON <- if null (sessFiles opts)
         then return ""
@@ -1732,7 +1747,7 @@ sessionCommand opts = do
             ) (sessFiles opts)
           return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
       osJSON <- cliOsJson
-      let json = "{\"shell\":\"" ++ escapeJSON shell ++ "\"" ++ networkJSON ++ vcpuJSON ++ filesJSON ++ osJSON ++ "}"
+      let json = "{\"shell\":\"" ++ escapeJSON shell ++ "\"" ++ networkJSON ++ vcpuJSON ++ multiplexerJSON ++ filesJSON ++ osJSON ++ "}"
       (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions") json
       putStrLn $ yellow ++ "Session created (WebSocket required for interactivity)" ++ reset
       putStrLn stdout

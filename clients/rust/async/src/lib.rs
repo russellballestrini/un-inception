@@ -2704,11 +2704,10 @@ pub async fn create_session(
         if let Some(vcpu) = opts.vcpu {
             body["vcpu"] = serde_json::json!(vcpu);
         }
-        if let Some(tmux) = opts.tmux {
-            body["tmux"] = serde_json::json!(tmux);
-        }
-        if let Some(screen) = opts.screen {
-            body["screen"] = serde_json::json!(screen);
+        if opts.tmux == Some(true) {
+            body["multiplexer"] = serde_json::json!("tmux");
+        } else if opts.screen == Some(true) {
+            body["multiplexer"] = serde_json::json!("screen");
         }
         if let Some(audit) = opts.audit {
             body["audit"] = serde_json::json!(audit);

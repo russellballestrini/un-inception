@@ -741,6 +741,7 @@ session_create() {
     local vcpu="${3:-}"
     local target_os="${4:-$TARGET_OS}"
     local input_files_json="${5:-}"
+    local multiplexer="${6:-}"
 
     local body
     body=$(jq -n --arg shell "$shell" '{shell: $shell}')
@@ -752,6 +753,9 @@ session_create() {
     if [ -n "$vcpu" ]; then
         _valid_vcpu "$vcpu" || return 1
         body=$(echo "$body" | jq --argjson vcpu "$vcpu" '. + {vcpu: $vcpu}')
+    fi
+    if [ -n "$multiplexer" ]; then
+        body=$(echo "$body" | jq --arg mux "$multiplexer" '. + {multiplexer: $mux}')
     fi
     if [ -n "$input_files_json" ]; then
         body=$(echo "$body" | jq --argjson files "$input_files_json" '. + {input_files: $files}') || return 1
@@ -2114,6 +2118,7 @@ cmd_session() {
     local vcpu=""
     local shell=""
     local network=""
+    local multiplexer=""
     local -a files=()
 
     while [ $# -gt 0 ]; do
@@ -2143,6 +2148,8 @@ cmd_session() {
                 fi
                 shell="$2"; shift
                 ;;
+            --tmux) multiplexer="tmux" ;;
+            --screen) multiplexer="screen" ;;
             -n|--network)
                 if [ $# -lt 2 ] || [ -z "$2" ]; then
                     echo -e "${RED}Error: $1 requires a value${RESET}" >&2
@@ -2213,16 +2220,16 @@ cmd_session() {
             echo "$result" | jq -r '"ID: \(.snapshot_id // .id)"'
             ;;
         *)
-            if [ -n "$shell" ]; then
+            if [ -n "$shell" ] || [ -n "$multiplexer" ]; then
                 if [ -n "$vcpu" ]; then
                     _valid_vcpu "$vcpu" || exit 1
                 fi
                 local result
-                result=$(session_create "$shell" "$network" "$vcpu" "$TARGET_OS" "$input_files_json") || exit 1
+                result=$(session_create "${shell:-bash}" "$network" "$vcpu" "$TARGET_OS" "$input_files_json" "$multiplexer") || exit 1
                 echo -e "${GREEN}Session created${RESET}"
                 echo "$result" | jq -r '"ID: \(.session_id // .id)\nShell: \(.shell // empty)"'
             else
-                echo "Usage: bash un.sh session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--shell SHELL" >&2
+                echo "Usage: bash un.sh session --list|--info ID|--kill ID|--freeze ID|--unfreeze ID|--shell SHELL [--tmux|--screen]" >&2
                 exit 1
             fi
             ;;
@@ -2752,6 +2759,8 @@ Commands:
 Session options:
   --list        List all sessions
   --shell SHELL Create session with shell
+  --tmux        Enable tmux multiplexer persistence
+  --screen      Enable GNU screen multiplexer persistence
   --info ID     Get session details
   --kill ID     Terminate session
   --freeze ID   Freeze session

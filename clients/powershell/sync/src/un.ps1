@@ -850,6 +850,92 @@ function Invoke-Execute {
     exit 0
 }
 
+function Invoke-ExecuteAsync {
+    param(
+        [Parameter(Mandatory=$true)][string]$Language,
+        [Parameter(Mandatory=$true)][string]$Code,
+        $EnvVars = @{},
+        $Network = $null,
+        $TargetOs = $script:TargetOs,
+        [switch]$Artifacts,
+        $InputFiles = @(),
+        $Vcpu = $null,
+        [int]$Ttl = 300
+    )
+
+    $payload = Add-TargetOs -Payload @{
+        language = $Language
+        code = $Code
+        ttl = $Ttl
+    } -TargetOs $TargetOs
+
+    if ($EnvVars -and $EnvVars.Count -gt 0) {
+        $payload["env"] = $EnvVars
+    }
+    if ($Network) {
+        $payload["network_mode"] = $Network
+    }
+    if ($InputFiles -and @($InputFiles).Count -gt 0) {
+        $payload["input_files"] = @($InputFiles)
+    }
+    if ($Vcpu) {
+        $payload["vcpu"] = [int]$Vcpu
+    }
+    if ($Artifacts) {
+        $payload["return_artifact"] = $true
+    }
+
+    $body = $payload | ConvertTo-Json -Depth 10
+    return Invoke-Api -Endpoint "/execute/async" -Method "POST" -Body $body
+}
+
+function Get-UnsandboxJob {
+    param([Parameter(Mandatory=$true)][string]$JobId)
+    $safeId = Assert-PathId $JobId
+    return Invoke-Api -Endpoint "/jobs/$safeId" -Method "GET"
+}
+
+function Cancel-UnsandboxJob {
+    param([Parameter(Mandatory=$true)][string]$JobId)
+    $safeId = Assert-PathId $JobId
+    return Invoke-Api -Endpoint "/jobs/$safeId" -Method "DELETE"
+}
+
+function Invoke-Jobs {
+    param($CmdArgs)
+    $CmdArgs = @($CmdArgs)
+    if ($CmdArgs.Count -eq 0) {
+        [Console]::Error.WriteLine("Usage: pwsh un.ps1 jobs --get ID | --cancel ID")
+        exit 1
+    }
+    if ($CmdArgs -contains "--get") {
+        $idx = [array]::IndexOf($CmdArgs, "--get")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+            [Console]::Error.WriteLine("Error: --get requires a job ID")
+            exit 1
+        }
+        $jobId = "$($CmdArgs[$idx + 1])"
+        $result = Get-UnsandboxJob -JobId $jobId
+        $result | ConvertTo-Json -Depth 10
+        return
+    }
+    if ($CmdArgs -contains "--cancel") {
+        $idx = [array]::IndexOf($CmdArgs, "--cancel")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+            [Console]::Error.WriteLine("Error: --cancel requires a job ID")
+            exit 1
+        }
+        $jobId = "$($CmdArgs[$idx + 1])"
+        $result = Cancel-UnsandboxJob -JobId $jobId
+        if ($null -ne $result) {
+            $result | ConvertTo-Json -Depth 10
+        }
+        return
+    }
+    [Console]::Error.WriteLine("Usage: pwsh un.ps1 jobs --get ID | --cancel ID")
+    exit 1
+}
+
 # Create a snapshot of a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
 # --hot takes a live snapshot without freezing ("hot": true).
 function Invoke-LiveSnapshot {
@@ -1027,10 +1113,15 @@ function Invoke-Session {
         $shell = $CmdArgs[$idx + 1]
     }
 
-    # Parse input files
+    # Parse input files and multiplexer flags
     $inputFiles = @()
+    $multiplexer = $null
     for ($i = 0; $i -lt $CmdArgs.Count; $i++) {
-        if ($CmdArgs[$i] -eq "-f" -and ($i + 1) -lt $CmdArgs.Count) {
+        if ($CmdArgs[$i] -eq "--tmux") {
+            $multiplexer = "tmux"
+        } elseif ($CmdArgs[$i] -eq "--screen") {
+            $multiplexer = "screen"
+        } elseif ($CmdArgs[$i] -eq "-f" -and ($i + 1) -lt $CmdArgs.Count) {
             $filepath = $CmdArgs[$i + 1]
             if (-not (Test-Path $filepath)) {
                 Write-Error "Error: Input file not found: $filepath"
@@ -1047,6 +1138,9 @@ function Invoke-Session {
     }
 
     $payload = Add-TargetOs -Payload @{ shell = $shell }
+    if ($multiplexer) {
+        $payload["multiplexer"] = $multiplexer
+    }
     if ($CmdArgs -contains "--network" -or $CmdArgs -contains "-n") {
         $nIdx = if ($CmdArgs -contains "--network") { [array]::IndexOf($CmdArgs, "--network") } else { [array]::IndexOf($CmdArgs, "-n") }
         if ($nIdx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$nIdx + 1]) {
@@ -2958,6 +3052,8 @@ Session options:
   --list, -l      List sessions
   --kill ID       Terminate session
   --shell NAME    Shell/REPL to use
+  --tmux          Enable tmux multiplexer persistence
+  --screen        Enable GNU screen multiplexer persistence
   -f FILE         Input file (can be repeated)
 
 Service options:
@@ -3058,6 +3154,8 @@ if ($effectiveArgs[0] -eq "session") {
     Invoke-Snapshot -CmdArgs $effectiveArgs[1..($effectiveArgs.Count-1)]
 } elseif ($effectiveArgs[0] -eq "image") {
     Invoke-Image -CmdArgs $effectiveArgs[1..($effectiveArgs.Count-1)]
+} elseif ($effectiveArgs[0] -eq "jobs") {
+    Invoke-Jobs -CmdArgs @($effectiveArgs | Select-Object -Skip 1)
 } elseif ($effectiveArgs[0] -eq "paas") {
     exit (Invoke-Paas -CmdArgs @($effectiveArgs | Select-Object -Skip 1))
 } elseif ($effectiveArgs[0] -eq "languages") {

@@ -118,6 +118,8 @@
        01  WS-UOD-ENABLED      PIC X(8).
        01  WS-TYPE             PIC X(32).
        01  WS-SHELL            PIC X(32).
+       01  WS-MULTIPLEXER      PIC X(16) VALUE SPACES.
+       01  WS-ASYNC            PIC X(1) VALUE "0".
        01  WS-HOT              PIC X(8) VALUE "false".
        01  WS-ACCOUNT-INDEX    PIC S9(4) VALUE -1.
        01  WS-ACCOUNT-STR      PIC X(16).
@@ -363,12 +365,15 @@
                    AND WS-ARG1(1:5) NOT = "--os="
                    AND WS-ARG1 NOT = "-a"
                    AND WS-ARG1 NOT = "--artifacts"
+                   AND WS-ARG1 NOT = "--async"
                    AND WS-ARG1 NOT = "-o"
                    AND WS-ARG1 NOT = "--output"
                    AND WS-ARG1(1:9) NOT = "--output="
                    AND WS-ARG1 NOT = "-n"
                    AND WS-ARG1 NOT = "--network"
                EVALUATE TRUE
+                   WHEN WS-ARG1 = "--async"
+                       MOVE "1" TO WS-ASYNC
                    WHEN WS-ARG1 = "-n" OR WS-ARG1 = "--network"
                        PERFORM PARSE-NETWORK-FLAG
                    WHEN WS-ARG1 = "--account"
@@ -478,6 +483,11 @@
 
            IF WS-ARG1 = "snapshot"
                PERFORM HANDLE-SNAPSHOT
+               STOP RUN
+           END-IF.
+
+           IF WS-ARG1 = "jobs"
+               PERFORM HANDLE-JOBS
                STOP RUN
            END-IF.
 
@@ -723,6 +733,9 @@
                IF WS-ARG1 = "-n" OR WS-ARG1 = "--network"
                    PERFORM PARSE-NETWORK-FLAG
                END-IF
+               IF WS-ARG1 = "--async"
+                   MOVE "1" TO WS-ASYNC
+               END-IF
                MOVE SPACES TO WS-ARG1
                ACCEPT WS-ARG1 FROM ARGUMENT-VALUE
                    ON EXCEPTION MOVE SPACES TO WS-ARG1
@@ -756,7 +769,60 @@
            END-IF.
 
       *> Use curl to make request
-           PERFORM MAKE-EXECUTE-REQUEST.
+           IF WS-ASYNC = "1"
+               PERFORM MAKE-EXECUTE-ASYNC-REQUEST
+           ELSE
+               PERFORM MAKE-EXECUTE-REQUEST
+           END-IF.
+
+       HANDLE-JOBS.
+      *> Handle jobs subcommand: jobs --get ID | jobs --cancel ID
+           MOVE SPACES TO WS-ARG2.
+           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG2
+           END-ACCEPT.
+           IF WS-ARG2 = "--get"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES OR WS-ID(1:1) = "-"
+                   DISPLAY "Error: --get requires a job ID"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE WS-ID TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+               PERFORM GET-CREDENTIALS
+               IF WS-API-KEY = SPACES
+                   MOVE WS-PUBLIC-KEY TO WS-API-KEY
+               END-IF
+               PERFORM JOB-GET
+           ELSE IF WS-ARG2 = "--cancel"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES OR WS-ID(1:1) = "-"
+                   DISPLAY "Error: --cancel requires a job ID"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               MOVE WS-ID TO WS-PID-VAL
+               PERFORM VALIDATE-PATH-ID
+               PERFORM GET-CREDENTIALS
+               IF WS-API-KEY = SPACES
+                   MOVE WS-PUBLIC-KEY TO WS-API-KEY
+               END-IF
+               PERFORM JOB-CANCEL
+           ELSE
+               DISPLAY "Usage: un.cob jobs --get ID | --cancel ID"
+                   UPON SYSERR
+               MOVE 1 TO RETURN-CODE
+               STOP RUN
+           END-IF END-IF.
 
        HANDLE-SESSION.
       *> Get credentials
@@ -768,10 +834,15 @@
       *> Initialize session parameters
            MOVE SPACES TO WS-INPUT-FILES.
            MOVE SPACES TO WS-EXEC-CMD.
+           MOVE SPACES TO WS-SHELL.
+           MOVE SPACES TO WS-MULTIPLEXER.
+           MOVE 0 TO WS-VCPU.
 
-      *> Parse session arguments (simplified)
-      *> For full implementation, would need to parse multiple args
-           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE.
+      *> Parse session arguments
+           MOVE SPACES TO WS-ARG2.
+           ACCEPT WS-ARG2 FROM ARGUMENT-VALUE
+               ON EXCEPTION MOVE SPACES TO WS-ARG2
+           END-ACCEPT.
       *> -n/--network MODE may lead our session options
            PERFORM UNTIL WS-ARG2 NOT = "-n" AND WS-ARG2 NOT = "--network"
                PERFORM PARSE-NETWORK-FLAG
@@ -1195,6 +1266,49 @@
 
            PERFORM RUN-SYSTEM-CMD.
 
+       MAKE-EXECUTE-ASYNC-REQUEST.
+      *> Submit async execution via POST /execute/async
+           STRING "TS=$(date +%s); "
+               "BODY=$(jq -Rs --arg l ""$UN_LANG"" --arg os ""$UN_OS"" "
+               "'{language: $l, code: ., ttl: 300} + "
+               "(if $os != """" then {os: $os} else {} end) + "
+               "(if (env.UN_NETWORK // """") != """" then "
+               "{network_mode: env.UN_NETWORK} else {} end)' "
+               "< ""$UN_FILE"") || exit 1; "
+               "SIG=$(printf %s ""$TS:POST:/execute/async:$BODY"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "printf %s ""$BODY"" | "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/execute/async"" "
+               "-H 'Content-Type: application/json' --data-binary @-"
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       JOB-GET.
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/jobs/$UN_ID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X GET ""$UN_API/jobs/$UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       JOB-CANCEL.
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:DELETE:/jobs/$UN_ID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X DELETE ""$UN_API/jobs/$UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
        SESSION-LIST.
            STRING "TS=$(date +%s); "
                "SIG=$(printf %s ""$TS:GET:/sessions:"" | sh -c ""$UNSB_HMAC""); "
@@ -1328,33 +1442,69 @@
            PERFORM RUN-SYSTEM-CMD.
 
        PARSE-SESSION-CREATE-ARGS.
-      *> Parse arguments for session creation
-           ACCEPT WS-ARG3 FROM ARGUMENT-VALUE.
+      *> Parse arguments for session creation (starting with WS-ARG2)
+           MOVE WS-ARG2 TO WS-ARG3.
            PERFORM UNTIL WS-ARG3 = SPACES
-               IF WS-ARG3 = "-f"
-                   ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
-                   IF WS-INPUT-FILES NOT = SPACES
-                       STRING FUNCTION TRIM(WS-INPUT-FILES) ","
-                           FUNCTION TRIM(WS-ARG3)
-                           DELIMITED BY SIZE INTO WS-INPUT-FILES
-                       END-STRING
-                   ELSE
-                       MOVE WS-ARG3 TO WS-INPUT-FILES
-                   END-IF
-               ELSE IF WS-ARG3 = "-n" OR WS-ARG3 = "--network"
-                   PERFORM PARSE-NETWORK-FLAG
-               ELSE
-                   IF WS-ARG3(1:1) = "-"
-                       STRING "Unknown option: " FUNCTION TRIM(WS-ARG3)
-                           DELIMITED BY SIZE INTO WS-ERROR-MSG
-                       END-STRING
-                       DISPLAY WS-ERROR-MSG UPON SYSERR
-                       DISPLAY "Usage: un.cob session [options]" UPON SYSERR
-                       MOVE 1 TO RETURN-CODE
-                       STOP RUN
-                   END-IF
-               END-IF END-IF
+               EVALUATE TRUE
+                   WHEN WS-ARG3 = "--shell" OR WS-ARG3 = "-s"
+                       MOVE SPACES TO WS-SHELL
+                       ACCEPT WS-SHELL FROM ARGUMENT-VALUE
+                           ON EXCEPTION MOVE SPACES TO WS-SHELL
+                       END-ACCEPT
+                       IF WS-SHELL = SPACES
+                           DISPLAY "Error: --shell requires a value"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                   WHEN WS-ARG3 = "--tmux"
+                       MOVE "tmux" TO WS-MULTIPLEXER
+                   WHEN WS-ARG3 = "--screen"
+                       MOVE "screen" TO WS-MULTIPLEXER
+                   WHEN WS-ARG3 = "-v" OR WS-ARG3 = "--vcpu"
+                       MOVE SPACES TO WS-VCPU-STR
+                       ACCEPT WS-VCPU-STR FROM ARGUMENT-VALUE
+                           ON EXCEPTION MOVE SPACES TO WS-VCPU-STR
+                       END-ACCEPT
+                       MOVE FUNCTION NUMVAL(WS-VCPU-STR) TO WS-VCPU
+                       IF WS-VCPU < 1 OR WS-VCPU > 8
+                           DISPLAY "Error: vCPU must be between 1 and 8"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+                   WHEN WS-ARG3 = "-f"
+                       MOVE SPACES TO WS-ARG3
+                       ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                           ON EXCEPTION MOVE SPACES TO WS-ARG3
+                       END-ACCEPT
+                       IF WS-INPUT-FILES NOT = SPACES
+                           STRING FUNCTION TRIM(WS-INPUT-FILES) ","
+                               FUNCTION TRIM(WS-ARG3)
+                               DELIMITED BY SIZE INTO WS-INPUT-FILES
+                           END-STRING
+                       ELSE
+                           MOVE WS-ARG3 TO WS-INPUT-FILES
+                       END-IF
+                   WHEN WS-ARG3 = "-n" OR WS-ARG3 = "--network"
+                       PERFORM PARSE-NETWORK-FLAG
+                   WHEN OTHER
+                       IF WS-ARG3(1:1) = "-"
+                           STRING "Unknown option: "
+                               FUNCTION TRIM(WS-ARG3)
+                               DELIMITED BY SIZE INTO WS-ERROR-MSG
+                           END-STRING
+                           DISPLAY WS-ERROR-MSG UPON SYSERR
+                           DISPLAY "Usage: un.cob session [options]"
+                               UPON SYSERR
+                           MOVE 1 TO RETURN-CODE
+                           STOP RUN
+                       END-IF
+               END-EVALUATE
+               MOVE SPACES TO WS-ARG3
                ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ARG3
+               END-ACCEPT
            END-PERFORM.
 
        SESSION-CREATE.
@@ -1369,10 +1519,17 @@
                "exit 1; }; base64 < ""$f"" | tr -d '\n' | jq -Rsc "
                "--arg n ""$(basename ""$f"")"" "
                "'{filename: $n, content: .}' >> ""$FL"" || exit 1; done; "
-               "JSON=$(jq -sc --arg os ""$UN_OS"" '{shell: ""bash""} + "
+               "JSON=$(jq -sc --arg os ""$UN_OS"" --arg v ""$UN_VCPU"" "
+               "'{shell: (if (env.UN_SHELL // """") != """" "
+               "then env.UN_SHELL else ""bash"" end)} + "
                "(if $os != """" then {os: $os} else {} end) + "
                "(if (env.UN_NETWORK // """") != """" then "
                "{network_mode: env.UN_NETWORK} else {} end) + "
+               "(if (env.UN_MULTIPLEXER // """") != """" then "
+               "{multiplexer: env.UN_MULTIPLEXER} else {} end) + "
+               "(if ($v != """" and (($v | tonumber? // 0) >= 1) "
+               "and (($v | tonumber? // 0) <= 8)) then "
+               "{vcpu: ($v | tonumber)} else {} end) + "
                "(if length > 0 then {input_files: .} else {} end)' "
                """$FL"") || exit 1; "
                "TS=$(date +%s); "
@@ -3615,6 +3772,8 @@
            DISPLAY WS-TYPE UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_SHELL" UPON ENVIRONMENT-NAME.
            DISPLAY WS-SHELL UPON ENVIRONMENT-VALUE.
+           DISPLAY "UN_MULTIPLEXER" UPON ENVIRONMENT-NAME.
+           DISPLAY WS-MULTIPLEXER UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_HOT" UPON ENVIRONMENT-NAME.
            DISPLAY WS-HOT UPON ENVIRONMENT-VALUE.
            DISPLAY "UN_OS" UPON ENVIRONMENT-NAME.

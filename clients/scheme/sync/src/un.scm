@@ -1321,6 +1321,7 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
 
 (define (session-cmd action id shell input-files . rest)
   (define vcpu (and (pair? rest) (car rest)))
+  (define multiplexer (and (pair? rest) (pair? (cdr rest)) (cadr rest)))
   (let ((api-key (get-api-key)))
     (cond
       ((equal? action "list")
@@ -1338,8 +1339,11 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
       (else
         (let* ((sh (or shell "bash"))
                (vcpu-json (if vcpu (format #f ",\"vcpu\":~a" vcpu) ""))
+               (multiplexer-json (if (and (string? multiplexer) (> (string-length multiplexer) 0))
+                                     (format #f ",\"multiplexer\":\"~a\"" (escape-json multiplexer))
+                                     ""))
                (input-files-json (build-input-files-json input-files))
-               (json (format #f "{\"shell\":\"~a\"~a~a~a~a}" (escape-json sh) input-files-json (os-json) (network-json) vcpu-json))
+               (json (format #f "{\"shell\":\"~a\"~a~a~a~a~a}" (escape-json sh) input-files-json (os-json) (network-json) vcpu-json multiplexer-json))
                (response (curl-post api-key "/sessions" json))
                (session-id (or (json-extract-string response "session_id")
                                (json-extract-string response "id"))))
@@ -1803,6 +1807,34 @@ Any other filter is rejected with an error."
   "KEY from OBJ, falling back to a nested \"result\" object."
   (or (json-get obj key)
       (json-get (json-get obj "result") key)))
+
+(define* (execute-async language code #:key api-key want-artifacts network vcpu)
+  "Submit CODE asynchronously via POST /execute/async and return the parsed response."
+  (let* ((key (or api-key (get-api-key)))
+         (net-json (if network
+                       (format #f ",\"network_mode\":\"~a\"" (escape-json network))
+                       (network-json)))
+         (vcpu-json (if vcpu (format #f ",\"vcpu\":~a" (parse-vcpu-arg (format #f "~a" vcpu))) ""))
+         (artifacts-json (if want-artifacts ",\"return_artifact\":true" ""))
+         (json (format #f "{\"language\":\"~a\",\"code\":\"~a\"~a~a~a~a}"
+                       (escape-json language) (escape-json code)
+                       artifacts-json (os-json) net-json vcpu-json))
+         (response (curl-post key "/execute/async" json)))
+    (or (json-parse response) response)))
+
+(define* (get-job job-id #:optional api-key)
+  "Fetch async job status/result via GET /jobs/JOB-ID."
+  (let* ((key (or api-key (get-api-key)))
+         (path (format #f "/jobs/~a" (validate-resource-id job-id)))
+         (response (curl-get key path)))
+    (or (json-parse response) response)))
+
+(define* (cancel-job job-id #:optional api-key)
+  "Cancel an async job via DELETE /jobs/JOB-ID."
+  (let* ((key (or api-key (get-api-key)))
+         (path (format #f "/jobs/~a" (validate-resource-id job-id)))
+         (response (curl-delete key path)))
+    (or (json-parse response) response)))
 
 (define (wait-for-job api-key job-id)
   "Poll GET /jobs/JOB-ID, sleeping 1s growing to 5s, until a terminal status;
@@ -2696,12 +2728,13 @@ Any other filter is rejected with an error."
                 (exit 1))
               (snapshot-session snap-id snap-name hot)))
            (else
-             ;; Parse session create options including -f and -v/--vcpu
+             ;; Parse session create options including -f, --tmux, --screen, and -v/--vcpu
              (let* ((rest-args (cdr args))
                     (input-files (parse-input-files rest-args))
                     (shell #f)
-                    (vcpu #f))
-               ;; Parse --shell and -v/--vcpu options
+                    (vcpu #f)
+                    (multiplexer #f))
+               ;; Parse --shell, --tmux, --screen, and -v/--vcpu options
                (let loop ((args rest-args))
                  (when (pair? args)
                    (cond
@@ -2716,6 +2749,12 @@ Any other filter is rejected with an error."
                           (begin
                             (format (current-error-port) "~aError: ~a requires a value (1-8)~a\n" red (car args) reset)
                             (exit 1))))
+                     ((equal? (car args) "--tmux")
+                      (set! multiplexer "tmux")
+                      (loop (cdr args)))
+                     ((equal? (car args) "--screen")
+                      (set! multiplexer "screen")
+                      (loop (cdr args)))
                      ((and (equal? (car args) "-f") (pair? (cdr args)))
                       (loop (cddr args)))  ; skip -f and its value, already parsed
                      ((and (string? (car args)) (> (string-length (car args)) 0) (char=? (string-ref (car args) 0) #\-))
@@ -2723,7 +2762,7 @@ Any other filter is rejected with an error."
                       (format (current-error-port) "Usage: un.scm session [options]\n")
                       (exit 1))
                      (else (loop (cdr args))))))
-               (session-cmd "create" #f shell input-files vcpu)))))
+               (session-cmd "create" #f shell input-files vcpu multiplexer)))))
         ((equal? (car args) "service")
          (cond
            ((and (> (length args) 1) (equal? (cadr args) "--list"))

@@ -1015,17 +1015,25 @@ pub fn sessionGet(allocator: std.mem.Allocator, session_id: []const u8, public_k
 }
 
 pub fn sessionCreate(allocator: std.mem.Allocator, shell: ?[]const u8, network: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
-    return sessionCreateWithOs(allocator, shell, network, null, public_key, secret_key);
+    return sessionCreateWithOptions(allocator, shell, network, null, null, public_key, secret_key);
 }
 
 // Create a session on a target OS: null (API default), "linux" or "freebsd"
 pub fn sessionCreateWithOs(allocator: std.mem.Allocator, shell: ?[]const u8, network: ?[]const u8, os: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
+    return sessionCreateWithOptions(allocator, shell, network, os, null, public_key, secret_key);
+}
+
+// Create a session with optional target OS ("linux"/"freebsd") and multiplexer ("tmux"/"screen")
+pub fn sessionCreateWithOptions(allocator: std.mem.Allocator, shell: ?[]const u8, network: ?[]const u8, os: ?[]const u8, multiplexer: ?[]const u8, public_key: []const u8, secret_key: []const u8) ![]const u8 {
     const os_field = try osJsonField(os);
     var body = std.ArrayList(u8).init(allocator);
     defer body.deinit();
     try body.append('{');
     try appendJsonField(&body, false, "shell", shell orelse "bash");
     if (network) |n| try appendJsonField(&body, true, "network_mode", n);
+    if (multiplexer) |m| {
+        if (m.len > 0) try appendJsonField(&body, true, "multiplexer", m);
+    }
     try body.appendSlice(os_field);
     try body.append('}');
     return try makeApiRequest(allocator, "POST", "/sessions", body.items, public_key, secret_key);
@@ -2712,7 +2720,7 @@ pub fn main() !u8 {
 
     if (args.len < 2) {
         std.debug.print("Usage: {s} [options] <source_file>\n", .{args[0]});
-        std.debug.print("       {s} session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]\n", .{args[0]});
+        std.debug.print("       {s} session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID|--tmux|--screen]\n", .{args[0]});
         std.debug.print("       {s} service [options]\n", .{args[0]});
         std.debug.print("       {s} service env <action> <service_id> [options]\n", .{args[0]});
         std.debug.print("       {s} snapshot [options]\n", .{args[0]});
@@ -2783,6 +2791,8 @@ pub fn main() !u8 {
         var snapshot_hot = false;
         var session_vcpu: ?u32 = null;
         var session_network: ?[]const u8 = null;
+        var session_tmux = false;
+        var session_screen = false;
         var input_files = std.ArrayList([]const u8).init(allocator);
         defer input_files.deinit();
         var i: usize = 2;
@@ -2842,6 +2852,10 @@ pub fn main() !u8 {
             } else if (mem.eql(u8, args[i], "--shell") and i + 1 < args.len) {
                 i += 1;
                 shell = args[i];
+            } else if (mem.eql(u8, args[i], "--tmux")) {
+                session_tmux = true;
+            } else if (mem.eql(u8, args[i], "--screen")) {
+                session_screen = true;
             } else if ((mem.eql(u8, args[i], "-n") or mem.eql(u8, args[i], "--network")) and i + 1 < args.len) {
                 i += 1;
                 session_network = args[i];
@@ -2937,6 +2951,11 @@ pub fn main() !u8 {
                     try writeJsonEscaped(writer, nm);
                     try writer.writeByte('"');
                 }
+            }
+            if (session_tmux) {
+                try writer.writeAll(",\"multiplexer\":\"tmux\"");
+            } else if (session_screen) {
+                try writer.writeAll(",\"multiplexer\":\"screen\"");
             }
             try writer.writeAll(input_files_json);
             try writer.writeAll(osJsonField(g_target_os) catch "");

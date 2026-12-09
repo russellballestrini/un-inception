@@ -1140,6 +1140,11 @@ contains
             'completed|failed|timeout|cancelled) ', &
             'echo "$RESP" | jq -r ".stdout // .result.stdout // empty"; ', &
             'echo "$RESP" | jq -r ".stderr // .result.stderr // empty" >&2; ', &
+            'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // .result.exit_code // 0" 2>/dev/null); ', &
+            'case "$EC" in ''''|-|*[!0-9-]*) EC=1;; esac; ', &
+            'if [ "$STATUS" != "completed" ] && [ "$EC" = 0 ]; then EC=1; fi; ', &
+            'if [ "$EC" -ne 0 ] 2>/dev/null; then ', &
+            '[ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi; ', &
             'exit 0;; ', &
             'esac; ', &
             'done; ', &
@@ -1543,6 +1548,8 @@ contains
         write(*, '(A)') '  --freeze ID     Freeze session'
         write(*, '(A)') '  --unfreeze ID   Unfreeze session'
         write(*, '(A)') '  --snapshot ID   Snapshot session (--snapshot-name N, --hot = live)'
+        write(*, '(A)') '  --tmux          Enable tmux persistence'
+        write(*, '(A)') '  --screen        Enable screen persistence'
         write(*, '(A)') ''
         write(*, '(A)') 'Service options:'
         write(*, '(A)') '  -l, --list      List services'
@@ -1774,7 +1781,7 @@ contains
         character(len=4096) :: exec_cmd
         integer :: i, stat, boost_vcpu, ios
         logical :: list_mode, kill_mode, snap_mode, hot_mode, boost_mode, unboost_mode
-        logical :: freeze_mode, unfreeze_mode, execute_mode
+        logical :: freeze_mode, unfreeze_mode, execute_mode, tmux_mode, screen_mode
 
         list_mode = .false.
         kill_mode = .false.
@@ -1785,6 +1792,8 @@ contains
         boost_mode = .false.
         unboost_mode = .false.
         execute_mode = .false.
+        tmux_mode = .false.
+        screen_mode = .false.
         boost_vcpu = 0
         session_id = ''
         input_files = ''
@@ -1889,6 +1898,10 @@ contains
                 end if
             else if (trim(arg) == '--hot') then
                 hot_mode = .true.
+            else if (trim(arg) == '--tmux') then
+                tmux_mode = .true.
+            else if (trim(arg) == '--screen') then
+                screen_mode = .true.
             else if (trim(arg) == '-f') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
@@ -1932,6 +1945,13 @@ contains
             call set_env('UN_HOT', 'true')
         else
             call set_env('UN_HOT', 'false')
+        end if
+        if (tmux_mode) then
+            call set_env('UN_MULTIPLEXER', 'tmux')
+        else if (screen_mode) then
+            call set_env('UN_MULTIPLEXER', 'screen')
+        else
+            call set_env('UN_MULTIPLEXER', '')
         end if
 
         if (list_mode) then
@@ -2080,8 +2100,9 @@ contains
                 '[ -f "$f" ] || { echo "Error: File not found: $f" >&2; exit 1; }; ', &
                 'base64 < "$f" | tr -d ''\n'' | jq -Rsc --arg n "$(basename "$f")" ', &
                 '''{filename: $n, content: .}'' >> "$FL" || exit 1; done; ', &
-                'BODY=$(jq -sc --arg os "$UN_OS" ''{shell: "bash"} + ', &
+                'BODY=$(jq -sc --arg os "$UN_OS" --arg mux "$UN_MULTIPLEXER" ''{shell: "bash"} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
+                '(if $mux != "" then {"multiplexer": $mux} else {} end) + ', &
                 '(if length > 0 then {input_files: .} else {} end)'' "$FL") || exit 1; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:POST:/sessions:$BODY" | sh -c "$UNSB_HMAC"); ', &

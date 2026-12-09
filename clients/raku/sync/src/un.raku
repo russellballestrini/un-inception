@@ -1352,11 +1352,13 @@ sub session-get(Str $session-id, Str :$public-key, Str :$secret-key) returns Has
 sub session-create(
     Str :$network-mode = 'zerotrust',
     Str :$shell = 'bash',
+    Str :$multiplexer,
     Str :$os,
     Str :$public-key,
     Str :$secret-key
 ) returns Hash is export {
     my %payload = shell => $shell, network_mode => $network-mode;
+    %payload<multiplexer> = $multiplexer if $multiplexer;
     with-os(%payload, $os);
     return api-request('/sessions', 'POST', %payload, :$public-key, :$secret-key);
 }
@@ -2314,6 +2316,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
     my $hot = False;
     my $shell = '';
     my $network = '';
+    my $multiplexer = '';
     my $vcpu = 0;
     my $vcpu-set = False;
     my @input-files;
@@ -2391,6 +2394,12 @@ sub cmd-session(@args, Int :$account-index = -1) {
                 }
                 $i++;
                 $shell = @args[$i];
+            }
+            when '--tmux' {
+                $multiplexer = 'tmux';
+            }
+            when '--screen' {
+                $multiplexer = 'screen';
             }
             when '-n' {
                 if $i + 1 >= @args.elems {
@@ -2474,6 +2483,7 @@ sub cmd-session(@args, Int :$account-index = -1) {
     with-os(%payload, $TARGET-OS);
     %payload<network_mode> = $network if $network;
     %payload<vcpu> = $vcpu if $vcpu > 0;
+    %payload<multiplexer> = $multiplexer if $multiplexer;
 
     # Add input files
     if @input-files {

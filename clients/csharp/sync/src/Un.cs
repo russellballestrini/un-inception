@@ -435,6 +435,14 @@ class Un
         {
             payload["vcpu"] = args.Vcpu;
         }
+        if (args.SessionTmux)
+        {
+            payload["multiplexer"] = "tmux";
+        }
+        else if (args.SessionScreen)
+        {
+            payload["multiplexer"] = "screen";
+        }
         if (args.Files.Count > 0)
         {
             var inputFiles = new List<Dictionary<string, string>>();
@@ -2478,6 +2486,8 @@ class Un
         public string SessionBoost = null;
         public string SessionUnboost = null;
         public string SessionSnapshot = null;
+        public bool SessionTmux = false;
+        public bool SessionScreen = false;
         public bool ServiceList = false;
         public string ServiceName = null;
         public string ServicePorts = null;
@@ -2622,6 +2632,8 @@ class Un
                 else if (result.Command == "image") result.ImageList = true;
             }
             else if (arg == "-s" || arg == "--shell") result.SessionShell = RequireArg(args, ref i, arg);
+            else if (arg == "--tmux") result.SessionTmux = true;
+            else if (arg == "--screen") result.SessionScreen = true;
             else if (arg == "--kill") result.SessionKill = RequireArg(args, ref i, arg);
             else if (arg == "--boost")
             {
@@ -3231,6 +3243,8 @@ Execute options:
 Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
+  --tmux            Enable persistence with tmux
+  --screen          Enable persistence with screen
   --kill ID         Terminate session
   --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
   --unboost ID      Unboost session back to 1 vCPU
@@ -3656,11 +3670,12 @@ public static class Unsandbox
         catch (Exception ex) { _lastError = ex.Message; return null; }
     }
 
-    public static SessionInfo SessionCreate(string networkMode = null, string shell = null, string publicKey = null, string secretKey = null, string os = null)
+    public static SessionInfo SessionCreate(string networkMode = null, string shell = null, string publicKey = null, string secretKey = null, string os = null, string multiplexer = null)
     {
         var (pk, sk) = ResolveKeys(publicKey, secretKey);
         var payload = new Dictionary<string, object> { ["shell"] = shell ?? "bash" };
         if (networkMode != null) payload["network_mode"] = networkMode;
+        if (!string.IsNullOrEmpty(multiplexer)) payload["multiplexer"] = multiplexer;
         try
         {
             if (os != null) payload["os"] = NormalizeOs(os);

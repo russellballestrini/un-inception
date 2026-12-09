@@ -870,6 +870,47 @@
 (def ^:private job-terminal-statuses #{"completed" "failed" "timeout" "cancelled"})
 (def ^:private job-max-wait-ms (* 10 60 1000))
 
+(defn execute-async
+  "Submit code asynchronously via POST /execute/async and return the parsed response map."
+  ([language code]
+   (execute-async (get-api-key) language code {}))
+  ([a b c]
+   (if (map? c)
+     (execute-async (get-api-key) a b c)
+     (execute-async a b c {})))
+  ([api-key language code opts]
+   (let [{:keys [env network vcpu return-artifact]} opts
+         env-json (if (empty? env) ""
+                    (str ",\"env\":{"
+                         (str/join "," (map (fn [[k v]]
+                                              (str "\"" (escape-json (if (keyword? k) (name k) (str k)))
+                                                   "\":\"" (escape-json (str v)) "\""))
+                                            env))
+                         "}"))
+         artifacts-json (if return-artifact ",\"return_artifact\":true" "")
+         network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+         vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
+         json (str "{\"language\":\"" (escape-json language) "\",\"code\":\"" (escape-json code) "\""
+                   env-json artifacts-json network-json vcpu-json (os-json) "}")
+         body (curl-post api-key "/execute/async" json)]
+     (or (json-parse body) body))))
+
+(defn get-job
+  "Fetch async job status/result via GET /jobs/:id."
+  ([job-id] (get-job (get-api-key) job-id))
+  ([api-key job-id]
+   (let [jid (validate-resource-id! job-id)
+         body (curl-get api-key (str "/jobs/" jid))]
+     (or (json-parse body) body))))
+
+(defn cancel-job
+  "Cancel an async job via DELETE /jobs/:id."
+  ([job-id] (cancel-job (get-api-key) job-id))
+  ([api-key job-id]
+   (let [jid (validate-resource-id! job-id)
+         body (curl-delete api-key (str "/jobs/" jid))]
+     (or (json-parse body) body))))
+
 (defn wait-for-job
   "Poll GET /jobs/:id (1s growing to 5s) until a terminal status; returns our
   parsed job map. Exits 1 loudly on a bad id, an unparseable body, or after
@@ -1096,41 +1137,47 @@
 
 (declare write-owner-only)
 
-(defn session-command [action sid shell network vcpu input-files]
-  (let [api-key (get-api-key)]
-    (case action
-      :list (println (curl-get api-key "/sessions"))
-      :kill (do
-              (curl-delete api-key (str "/sessions/" (validate-resource-id! sid)))
-              (println (str green "Session terminated: " sid reset)))
-      :freeze (do
-                (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/freeze") "{}")
-                (println (str green "Session frozen: " sid reset)))
-      :unfreeze (do
-                  (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unfreeze") "{}")
-                  (println (str green "Session unfreezing: " sid reset)))
-      :boost (let [v (if (nil? vcpu) 2 vcpu)]
-               (if (or (not (integer? v)) (< v 1) (> v 8))
-                 (do
-                   (binding [*out* *err*]
-                     (println (str red "Error: --vcpu must be between 1 and 8" reset)))
-                   (System/exit 1))
-                 (let [json (str "{\"vcpu\":" (validate-vcpu! v) "}")]
-                   (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/boost") json)
-                   (println (str green "Session boosted to " v " vCPU: " sid reset)))))
-      :unboost (do
-                 (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unboost") "{}")
-                 (println (str green "Session unboosted: " sid reset)))
-      :create (let [sh (or shell "bash")
-                    network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
-                    vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
-                    input-files-json (build-input-files-json input-files)
-                    json (str "{\"shell\":\"" (escape-json sh) "\"" network-json vcpu-json (os-json) input-files-json "}")]
-                (let [response (curl-post api-key "/sessions" json)
-                      session-id (require-response-id! response "session create" "session_id" "id")]
-                  (println (str yellow "Session created (WebSocket required)" reset))
-                  (println (str "Session ID: " session-id))
-                  (println response))))))
+(def ^:private session-multiplexer (atom nil))
+
+(defn session-command
+  ([action sid shell network vcpu input-files]
+   (session-command action sid shell network vcpu input-files @session-multiplexer))
+  ([action sid shell network vcpu input-files multiplexer]
+   (let [api-key (get-api-key)]
+     (case action
+       :list (println (curl-get api-key "/sessions"))
+       :kill (do
+               (curl-delete api-key (str "/sessions/" (validate-resource-id! sid)))
+               (println (str green "Session terminated: " sid reset)))
+       :freeze (do
+                 (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/freeze") "{}")
+                 (println (str green "Session frozen: " sid reset)))
+       :unfreeze (do
+                   (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unfreeze") "{}")
+                   (println (str green "Session unfreezing: " sid reset)))
+       :boost (let [v (if (nil? vcpu) 2 vcpu)]
+                (if (or (not (integer? v)) (< v 1) (> v 8))
+                  (do
+                    (binding [*out* *err*]
+                      (println (str red "Error: --vcpu must be between 1 and 8" reset)))
+                    (System/exit 1))
+                  (let [json (str "{\"vcpu\":" (validate-vcpu! v) "}")]
+                    (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/boost") json)
+                    (println (str green "Session boosted to " v " vCPU: " sid reset)))))
+       :unboost (do
+                  (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unboost") "{}")
+                  (println (str green "Session unboosted: " sid reset)))
+       :create (let [sh (or shell "bash")
+                     network-json (if network (str ",\"network_mode\":\"" (escape-json network) "\"") "")
+                     vcpu-json (if vcpu (str ",\"vcpu\":" (validate-vcpu! vcpu)) "")
+                     multiplexer-json (if (seq multiplexer) (str ",\"multiplexer\":\"" (escape-json multiplexer) "\"") "")
+                     input-files-json (build-input-files-json input-files)
+                     json (str "{\"shell\":\"" (escape-json sh) "\"" network-json vcpu-json multiplexer-json (os-json) input-files-json "}")]
+                 (let [response (curl-post api-key "/sessions" json)
+                       session-id (require-response-id! response "session create" "session_id" "id")]
+                   (println (str yellow "Session created (WebSocket required)" reset))
+                   (println (str "Session ID: " session-id))
+                   (println response)))))))
 
 ;; --domains a.com,b.com on service create, sent as "custom_domains"
 (def ^:private service-custom-domains (atom nil))
@@ -2593,6 +2640,18 @@
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id v session-input-files
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
+      (and (= mode :session) (= (first args) "--tmux"))
+      (do
+        (reset! session-multiplexer "tmux")
+        (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :session) (= (first args) "--screen"))
+      (do
+        (reset! session-multiplexer "screen")
+        (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
       (and (= mode :session) (= (first args) "-f"))
       (let [v (require-arg args)]
         (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell (conj session-input-files v)
@@ -2796,7 +2855,7 @@
         (binding [*out* *err*]
           (println (str red "Unknown option: " (first args) reset))
           (println "Usage: un.clj session [options]")
-          (println "Options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
+          (println "Options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, --tmux, --screen, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
         (System/exit 1))
 
       :else

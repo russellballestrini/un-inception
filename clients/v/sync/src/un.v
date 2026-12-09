@@ -1221,6 +1221,29 @@ fn cmd_execute(source_file string, envs []string, artifacts bool, out_dir string
 	}
 }
 
+fn execute_async(language string, code string, pub_key string, secret_key string) string {
+	json := '{"language":"${escape_json(language)}","code":"${escape_json(code)}"}'
+	sig_prefix := signed_shell_prefix('POST', '/execute/async', json, secret_key)
+	cmd := sig_prefix + curl_base('POST', '/execute/async', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+	return exec_curl_body(cmd, json)
+}
+
+fn get_job(job_id string, pub_key string, secret_key string) !string {
+	safe_id := validate_path_id(job_id)!
+	path := '/jobs/' + safe_id
+	sig_prefix := signed_shell_prefix('GET', path, '', secret_key)
+	cmd := sig_prefix + curl_base('GET', path, pub_key)
+	return exec_curl(cmd)
+}
+
+fn cancel_job(job_id string, pub_key string, secret_key string) !string {
+	safe_id := validate_path_id(job_id)!
+	path := '/jobs/' + safe_id
+	sig_prefix := signed_shell_prefix('DELETE', path, '', secret_key)
+	cmd := sig_prefix + curl_base('DELETE', path, pub_key)
+	return exec_curl(cmd)
+}
+
 struct ArtifactEntry {
 	filename       string
 	name           string
@@ -1577,8 +1600,7 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 	}
 	if tmux {
 		json += ',"multiplexer":"tmux"'
-	}
-	if screen {
+	} else if screen {
 		json += ',"multiplexer":"screen"'
 	}
 	json += build_input_files_json(input_files)

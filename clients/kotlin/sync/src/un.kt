@@ -242,6 +242,8 @@ data class Args(
     var sessionBoost: String? = null,
     var sessionUnboost: String? = null,
     var sessionSnapshot: String? = null,
+    var sessionTmux: Boolean = false,
+    var sessionScreen: Boolean = false,
     var serviceList: Boolean = false,
     var serviceName: String? = null,
     var servicePorts: String? = null,
@@ -589,6 +591,11 @@ fun cmdSession(args: Args) {
     }
     if (args.vcpu > 0) {
         payload["vcpu"] = args.vcpu
+    }
+    if (args.sessionTmux) {
+        payload["multiplexer"] = "tmux"
+    } else if (args.sessionScreen) {
+        payload["multiplexer"] = "screen"
     }
 
     // Add input files
@@ -2279,6 +2286,8 @@ fun parseArgs(args: Array<String>): Args {
                 else result.sessionShell = v
             }
             "--kill" -> result.sessionKill = requireArg(flag)
+            "--tmux" -> result.sessionTmux = true
+            "--screen" -> result.sessionScreen = true
             "--boost" -> {
                 if (i + 1 >= args.size) {
                     System.err.println("${RED}Error: --boost requires a session ID${RESET}")
@@ -2758,12 +2767,13 @@ fun sessionGet(sessionId: String, publicKey: String? = null, secretKey: String? 
     return apiRequest("/sessions/${pathSeg(sessionId)}", "GET", null, pk, sk)
 }
 
-fun sessionCreate(networkMode: String? = null, shell: String? = null, publicKey: String? = null, secretKey: String? = null, os: String? = null): Map<String, Any> {
+fun sessionCreate(networkMode: String? = null, shell: String? = null, publicKey: String? = null, secretKey: String? = null, os: String? = null, multiplexer: String? = null): Map<String, Any> {
     val targetOs = normalizeOs(os)
     val (pk, sk) = if (publicKey != null && secretKey != null) Pair(publicKey, secretKey) else getApiKeys(null)
     val payload = mutableMapOf<String, Any>("shell" to (shell ?: "bash"))
     if (networkMode != null) payload["network_mode"] = networkMode
     if (targetOs != null) payload["os"] = targetOs
+    if (!multiplexer.isNullOrEmpty()) payload["multiplexer"] = multiplexer
     return apiRequest("/sessions", "POST", payload, pk, sk)
 }
 
@@ -3362,6 +3372,8 @@ Execute options:
 Session options:
   --list            List active sessions
   --shell NAME      Shell/REPL to use
+  --tmux            Enable persistence with tmux
+  --screen          Enable persistence with screen
   --kill ID         Terminate session
   --boost ID        Boost session vCPU (optional -v/--vcpu N, default 2, range 1-8)
   --unboost ID      Unboost session back to 1 vCPU

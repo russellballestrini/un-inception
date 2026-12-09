@@ -963,6 +963,12 @@ function cmd_session(args)
         payload["vcpu"] = args["vcpu"]
     end
 
+    if get(args, "tmux", false)
+        payload["multiplexer"] = "tmux"
+    elseif get(args, "screen", false)
+        payload["multiplexer"] = "screen"
+    end
+
     # Add input files
     if args["files"] !== nothing
         input_files = []
@@ -1882,6 +1888,12 @@ function main()
             action = :store_true
         "--shell", "-s"
             help = "Shell for session (default: bash)"
+        "--tmux"
+            help = "Start session with tmux multiplexer"
+            action = :store_true
+        "--screen"
+            help = "Start session with screen multiplexer"
+            action = :store_true
         "--kill"
             help = "Terminate session"
         "--freeze"
@@ -2613,6 +2625,9 @@ function session_create(;
                         network::String="zerotrust",
                         vcpu::Union{Integer,Nothing}=nothing,
                         input_files::Union{AbstractVector,Nothing}=nothing,
+                        multiplexer::Union{String,Nothing}=nothing,
+                        tmux::Bool=false,
+                        screen::Bool=false,
                         os::Union{String,Nothing}=nothing,
                         public_key::Union{String,Nothing}=nothing,
                         secret_key::Union{String,Nothing}=nothing)
@@ -2628,6 +2643,18 @@ function session_create(;
     end
     if vcpu !== nothing
         payload["vcpu"] = vcpu
+    end
+    mux = if multiplexer !== nothing && !isempty(multiplexer)
+        multiplexer
+    elseif tmux
+        "tmux"
+    elseif screen
+        "screen"
+    else
+        nothing
+    end
+    if mux !== nothing
+        payload["multiplexer"] = mux
     end
     if input_files !== nothing && !isempty(input_files)
         payload["input_files"] = input_files

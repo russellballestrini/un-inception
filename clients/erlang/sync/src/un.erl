@@ -228,10 +228,21 @@ session_create(Opts) ->
     Shell = maps:get(shell, Opts, "bash"),
     Network = maps:get(network, Opts, undefined),
     Vcpu = maps:get(vcpu, Opts, undefined),
+    Multiplexer = case maps:get(multiplexer, Opts, undefined) of
+        M when is_list(M), M =/= "" -> M;
+        M when is_binary(M), M =/= <<>> -> binary_to_list(M);
+        _ ->
+            case {maps:get(tmux, Opts, false), maps:get(screen, Opts, false)} of
+                {true, _} -> "tmux";
+                {_, true} -> "screen";
+                _ -> undefined
+            end
+    end,
     NetworkJson = case Network of undefined -> ""; N -> ",\"network_mode\":\"" ++ escape_json(N) ++ "\"" end,
     VcpuJson = case Vcpu of undefined -> ""; V -> ",\"vcpu\":" ++ integer_to_list(V) end,
+    MultiplexerJson = case Multiplexer of undefined -> ""; Mux -> ",\"multiplexer\":\"" ++ escape_json(Mux) ++ "\"" end,
     OsJson = os_json(maps:get(os, Opts, undefined)),
-    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ OsJson ++ "}",
+    Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ MultiplexerJson ++ OsJson ++ "}",
     Response = api_post("/sessions", Json, Opts),
     json_id_field(Response, "session_id").
 
@@ -1208,7 +1219,7 @@ dispatch([]) ->
     io:format("~nGlobal options:~n"),
     io:format("  --account N    Use accounts.csv row N (bypasses env vars)~n"),
     io:format("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)~n"),
-    io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID~n"),
+    io:format("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID~n"),
     io:format("Service options: --list, --info ID, --logs ID, --tail ID, --freeze ID, --unfreeze ID, --destroy ID, --lock ID, --unlock ID, --dump-bootstrap ID [FILE], --dump-file FILE, --name NAME~n"),
     io:format("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE~n"),
     halt(1);
@@ -1382,7 +1393,7 @@ poll_execute_job(_ApiKey, JobId, Polls) when Polls >= 100 ->
 poll_execute_job(ApiKey, JobId, Polls) ->
     Delays = [300, 450, 700, 900, 650, 1600, 2000],
     timer:sleep(lists:nth(min(Polls, length(Delays) - 1) + 1, Delays)),
-    Data = json_map(curl_get(ApiKey, "/jobs/" ++ JobId)),
+    Data = json_map(curl_get(ApiKey, "/jobs/" ++ rid(JobId))),
     case maps:get("status", Data, undefined) of
         S when S == "completed"; S == "failed"; S == "timeout"; S == "cancelled" -> unwrap_job_result(Data);
         _ -> poll_execute_job(ApiKey, JobId, Polls + 1)
@@ -1617,9 +1628,14 @@ session_command(Args) ->
                 undefined -> "";
                 V -> ",\"vcpu\":" ++ integer_to_list(V)
             end,
+            Multiplexer = get_multiplexer_opt(Args),
+            MultiplexerJson = case Multiplexer of
+                undefined -> "";
+                Mux -> ",\"multiplexer\":\"" ++ escape_json(Mux) ++ "\""
+            end,
             InputFiles = get_input_files(Args),
             InputFilesJson = build_input_files_json(InputFiles),
-            Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ InputFilesJson ++ cli_os_json() ++ "}",
+            Json = "{\"shell\":\"" ++ escape_json(Shell) ++ "\"" ++ NetworkJson ++ VcpuJson ++ MultiplexerJson ++ InputFilesJson ++ cli_os_json() ++ "}",
             TmpFile = write_temp_file(Json),
             Response = curl_post(ApiKey, "/sessions", TmpFile),
             file:delete(TmpFile),
@@ -1645,6 +1661,12 @@ get_session_flag_opt(_Flag, []) -> undefined;
 get_session_flag_opt(Flag, [Flag, Val | _]) -> Val;
 get_session_flag_opt(Flag, [_ | Rest]) -> get_session_flag_opt(Flag, Rest).
 
+get_multiplexer_opt(Args) -> get_multiplexer_opt(Args, undefined).
+get_multiplexer_opt([], Acc) -> Acc;
+get_multiplexer_opt(["--tmux" | Rest], _Acc) -> get_multiplexer_opt(Rest, "tmux");
+get_multiplexer_opt(["--screen" | Rest], _Acc) -> get_multiplexer_opt(Rest, "screen");
+get_multiplexer_opt([_ | Rest], Acc) -> get_multiplexer_opt(Rest, Acc).
+
 validate_session_args([]) -> ok;
 validate_session_args(["--shell", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["-s", _ | Rest]) -> validate_session_args(Rest);
@@ -1669,6 +1691,8 @@ validate_session_args(["--restore", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--from", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--snapshot-name", _ | Rest]) -> validate_session_args(Rest);
 validate_session_args(["--hot" | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--tmux" | Rest]) -> validate_session_args(Rest);
+validate_session_args(["--screen" | Rest]) -> validate_session_args(Rest);
 validate_session_args([Arg | _]) ->
     case Arg of
         [$- | _] ->

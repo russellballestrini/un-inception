@@ -388,6 +388,7 @@ defmodule Un do
     * `:network` - Network mode
     * `:vcpu` - Number of vCPUs
     * `:input_files` - List of file paths
+    * `:multiplexer` - Terminal multiplexer, "tmux" or "screen"
     * `:os` - Target OS, "linux" or "freebsd" (omitted = API default, linux)
   """
   @spec session_create(keyword()) :: session()
@@ -397,13 +398,27 @@ defmodule Un do
     vcpu = Keyword.get(opts, :vcpu)
     input_files = Keyword.get(opts, :input_files, [])
 
+    multiplexer =
+      case Keyword.get(opts, :multiplexer) do
+        val when is_binary(val) and val != "" ->
+          val
+
+        _ ->
+          cond do
+            Keyword.get(opts, :tmux, false) -> "tmux"
+            Keyword.get(opts, :screen, false) -> "screen"
+            true -> nil
+          end
+      end
+
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{validate_vcpu!(vcpu)}", else: ""
+    multiplexer_json = if multiplexer, do: ",\"multiplexer\":\"#{escape_json(multiplexer)}\"", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Keyword.get(opts, :os))
 
-    json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
+    json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{multiplexer_json}#{input_files_json}#{os_json}}"
     response = api_post("/sessions", json, opts)
 
     %{
@@ -1796,7 +1811,7 @@ defmodule Un do
     IO.puts("  --os OS        Target OS: linux (default) or freebsd (execute, session, service)")
     IO.puts("")
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f FILE, -n MODE, -v N")
-    IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --snapshot ID, --restore ID")
+    IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID")
     IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
     IO.puts("                --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
@@ -1928,7 +1943,7 @@ defmodule Un do
 
   defp cli_poll_job(api_key, job_id, n) do
     Process.sleep(Enum.at(@cli_poll_delays, min(n, length(@cli_poll_delays) - 1)))
-    job = cli_decode_json(curl_get(api_key, "/jobs/#{job_id}"))
+    job = cli_decode_json(curl_get(api_key, "/jobs/#{validate_resource_id!(job_id)}"))
 
     if job["status"] in @terminal_job_statuses do
       unwrap_job_result(job)
@@ -2155,13 +2170,21 @@ defmodule Un do
         network = get_opt(args, "--network", "-n", nil)
         input_files = get_all_opts(args, "-f")
 
+        multiplexer =
+          Enum.reduce(args, nil, fn
+            "--tmux", _acc -> "tmux"
+            "--screen", _acc -> "screen"
+            _, acc -> acc
+          end)
+
         network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
         vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
+        multiplexer_json = if multiplexer, do: ",\"multiplexer\":\"#{escape_json(multiplexer)}\"", else: ""
         input_files_json = build_input_files_json(input_files)
 
         os_json = os_json(Process.get(:target_os))
 
-        json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{input_files_json}#{os_json}}"
+        json = "{\"shell\":\"#{escape_json(shell)}\"#{network_json}#{vcpu_json}#{multiplexer_json}#{input_files_json}#{os_json}}"
         response = curl_post(api_key, "/sessions", json)
         IO.puts("#{@yellow}Session created (WebSocket required)#{@reset}")
         IO.puts(response)
@@ -2231,6 +2254,8 @@ defmodule Un do
   defp validate_session_args(["--from", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--snapshot-name", _ | rest]), do: validate_session_args(rest)
   defp validate_session_args(["--hot" | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--tmux" | rest]), do: validate_session_args(rest)
+  defp validate_session_args(["--screen" | rest]), do: validate_session_args(rest)
   defp validate_session_args([arg | _]) do
     if String.starts_with?(arg, "-") do
       IO.puts(:stderr, "Unknown option: #{arg}")

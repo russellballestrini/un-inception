@@ -169,6 +169,8 @@ type Args = {
     mutable SessionFrom: string option
     mutable SessionSnapshotName: string option
     mutable SessionHot: bool
+    mutable SessionTmux: bool
+    mutable SessionScreen: bool
     mutable ServiceList: bool
     mutable LanguagesJson: bool
     mutable ServiceName: string option
@@ -765,6 +767,23 @@ let awaitServiceExecJob (result: Map<string, obj>) (publicKey: string) (secretKe
                 | _ -> ()
             finished.Value
 
+// Execute code asynchronously with optional extra payload fields (e.g. network_mode, vcpu, os, env, input_files).
+let executeAsyncWithOptions (language: string) (code: string) (options: (string * obj) list) (publicKey: string) (secretKey: string) : Map<string, obj> =
+    let payload = [ ("language", box language); ("code", box code) ] @ options
+    apiRequest "/execute/async" "POST" (Some payload) publicKey secretKey
+
+// Execute code asynchronously. Returns response containing job_id.
+let executeAsync (language: string) (code: string) (publicKey: string) (secretKey: string) : Map<string, obj> =
+    executeAsyncWithOptions language code [] publicKey secretKey
+
+// Get status and result of an async execution job.
+let getJob (jobId: string) (publicKey: string) (secretKey: string) : Map<string, obj> =
+    apiRequest (sprintf "/jobs/%s" (validatePathId jobId)) "GET" None publicKey secretKey
+
+// Cancel a running async execution job.
+let cancelJob (jobId: string) (publicKey: string) (secretKey: string) : Map<string, obj> =
+    apiRequest (sprintf "/jobs/%s" (validatePathId jobId)) "DELETE" None publicKey secretKey
+
 // Handle 428 sudo OTP challenge - prompts user for OTP and retries the request
 let handleSudoChallenge (responseBody: string) (endpoint: string) (method: string) (data: (string * obj) list option) (publicKey: string) (secretKey: string) =
     let challengeId = extractJsonValue responseBody "challenge_id"
@@ -1305,6 +1324,10 @@ let cmdSession (args: Args) =
             payload <- payload @ [("os", box args.Os.Value)]
         if args.Vcpu > 0 then
             payload <- payload @ [("vcpu", box args.Vcpu)]
+        if args.SessionTmux then
+            payload <- payload @ [("multiplexer", box "tmux")]
+        elif args.SessionScreen then
+            payload <- payload @ [("multiplexer", box "screen")]
 
         if args.Files.Count > 0 then
             let inputFiles =
@@ -2473,6 +2496,8 @@ let parseArgs (argv: string[]) =
         SessionFrom = None
         SessionSnapshotName = None
         SessionHot = false
+        SessionTmux = false
+        SessionScreen = false
         ServiceList = false
         LanguagesJson = false
         ServiceName = None
@@ -2671,6 +2696,8 @@ let parseArgs (argv: string[]) =
             | Some "session" -> args.SessionHot <- true
             | Some "service" -> args.ServiceHot <- true
             | _ -> ()
+        | "--tmux" -> args.SessionTmux <- true
+        | "--screen" -> args.SessionScreen <- true
         | "--info" ->
             let value = requireArg "--info"
             match args.Command with
@@ -2834,6 +2861,8 @@ let printHelp () =
     printfn "Session options:"
     printfn "  --list            List active sessions"
     printfn "  --shell NAME      Shell/REPL to use"
+    printfn "  --tmux            Enable persistence with tmux"
+    printfn "  --screen          Enable persistence with screen"
     printfn "  --kill ID         Terminate session"
     printfn ""
     printfn "Service options:"

@@ -472,6 +472,7 @@ variable sa-fid
 \ Execute options: -a / --artifacts asks our API to return artifacts;
 \ -o DIR / --output DIR / --output=DIR picks where they land (implies -a).
 variable want-artifacts  0 want-artifacts !
+variable want-async      0 want-async !
 variable out-dir-addr    0 out-dir-addr !
 variable out-dir-len     0 out-dir-len !
 variable src-addr        0 src-addr !
@@ -494,6 +495,8 @@ variable pa-i
         pa-i @ arg
         2dup s\" -a" compare 0= >r 2dup s\" --artifacts" compare 0= r> or if
             2drop true want-artifacts !
+        else 2dup s\" --async" compare 0= if
+            2drop true want-async !
         else 2dup s\" -o" compare 0= >r 2dup s\" --output" compare 0= r> or if
             2drop
             pa-i @ 1+ argc @ < 0= if
@@ -511,7 +514,7 @@ variable pa-i
             src-len ! src-addr !
         else
             2drop
-        then then then then then
+        then then then then then then
         1 pa-i +!
     repeat
     src-len @ 0= if
@@ -637,6 +640,147 @@ variable pa-i
 
     script-run
     last-rc @ (bye)
+;
+
+\ Execute a file asynchronously: POST /execute/async
+: execute-async ( addr len -- )
+    2dup file-status nip 0<> if
+        s\" Error: File not found" stderr write-line drop
+        2drop
+        1 (bye)
+    then
+
+    2dup detect-language
+    2dup 0 0 d= if
+        2drop 2drop
+        s\" Error: Unknown language" stderr write-line drop
+        1 (bye)
+    then
+
+    get-api-key 2drop
+
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" EXEC_LANG=" r@ write-file throw
+    r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" FILE=" r@ write-file throw
+    r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-network-init
+    s\" BODY=$(jq -Rs --arg l \"$EXEC_LANG\" '{language: $l, code: ., ttl: 300}' < \"$FILE\")" r@ write-line throw
+    s\" BODY" r@ write-os
+    s\" BODY" r@ write-network
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/execute/async:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/execute/async\" -H 'Content-Type: application/json' --un-auth --data-binary @-" r@ write-line throw
+    r> close-file throw
+
+    script-run
+    last-rc @ (bye)
+;
+
+\ Get job status/result by ID: GET /jobs/ID
+: job-get ( addr len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" JOB_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$JOB_ID\" job" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:GET:/jobs/$JOB_ID:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" curl -s -X GET \"$UN_API/jobs/$JOB_ID\" --un-auth" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Cancel a running/pending job by ID: DELETE /jobs/ID
+: job-cancel ( addr len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" JOB_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$JOB_ID\" job" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:DELETE:/jobs/$JOB_ID:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" curl -s -X DELETE \"$UN_API/jobs/$JOB_ID\" --un-auth" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Handle jobs subcommand: jobs --get ID | jobs --cancel ID
+: handle-jobs ( -- )
+    sargc 3 < if
+        s\" Usage: un.forth jobs --get ID | --cancel ID" stderr write-line drop
+        1 (bye)
+    then
+
+    2 sarg 2dup s\" --get" compare 0= if
+        2drop
+        sargc 4 < if
+            s\" Error: --get requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg
+        dup 0= if
+            2drop
+            s\" Error: --get requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --get requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        job-get
+        last-rc @ (bye)
+    then
+
+    2dup s\" --cancel" compare 0= if
+        2drop
+        sargc 4 < if
+            s\" Error: --cancel requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg
+        dup 0= if
+            2drop
+            s\" Error: --cancel requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        over c@ [char] - = if
+            2drop
+            s\" Error: --cancel requires a job ID" stderr write-line drop
+            1 (bye)
+        then
+        job-cancel
+        last-rc @ (bye)
+    then
+
+    2drop
+    s\" Usage: un.forth jobs --get ID | --cancel ID" stderr write-line drop
+    1 (bye)
 ;
 
 \ Session list
@@ -1711,11 +1855,14 @@ variable rot-len
     s\" UN_SHELL='bash'" r@ write-line throw
     s\" INPUT_FILES=''" r@ write-line throw
     s\" VCPU=''" r@ write-line throw
+    s\" MULTIPLEXER=''" r@ write-line throw
     r@ write-network-init
     2 r@ write-set-args
     s\" while [ $# -gt 0 ]; do" r@ write-line throw
     s\"   case \"$1\" in" r@ write-line throw
     s\"     --shell|-s) shift; UN_SHELL=${1-} ;;" r@ write-line throw
+    s\"     --tmux) MULTIPLEXER='tmux' ;;" r@ write-line throw
+    s\"     --screen) MULTIPLEXER='screen' ;;" r@ write-line throw
     s\"     -v|--vcpu) shift; VCPU=${1-}; case \"$VCPU\" in [1-8]) ;; *) echo 'Error: --vcpu must be between 1 and 8' >&2; exit 1 ;; esac ;;" r@ write-line throw
     r@ write-network-case
     s\"     -f) shift; FILE=${1-}" r@ write-line throw
@@ -1736,6 +1883,9 @@ variable rot-len
     s\" fi" r@ write-line throw
     s\" if [ -n \"$VCPU\" ]; then" r@ write-line throw
     s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --arg v \"$VCPU\" '. + {vcpu: ($v | tonumber)}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" if [ -n \"$MULTIPLEXER\" ]; then" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --arg m \"$MULTIPLEXER\" '. + {multiplexer: $m}') || exit 1" r@ write-line throw
     s\" fi" r@ write-line throw
     s\" BODY" r@ write-os
     s\" BODY" r@ write-network
@@ -1886,6 +2036,11 @@ variable rot-len
     then
 
     2dup s\" -v" compare 0= >r 2dup s\" --vcpu" compare 0= r> or if
+        2drop session-create
+        last-rc @ (bye)
+    then
+
+    2dup s\" --tmux" compare 0= >r 2dup s\" --screen" compare 0= r> or if
         2drop session-create
         last-rc @ (bye)
     then
@@ -3379,6 +3534,11 @@ variable rot-len
         last-rc @ (bye)
     then
 
+    2dup s\" jobs" compare 0= if
+        2drop handle-jobs
+        last-rc @ (bye)
+    then
+
     2dup s\" key" compare 0= if
         2drop handle-key
         last-rc @ (bye)
@@ -3394,9 +3554,9 @@ variable rot-len
         last-rc @ (bye)
     then
 
-    \ Default: execute file ([-a] [-o DIR] <source_file>, flags in any order)
+    \ Default: execute file ([-a] [-o DIR] [--async] <source_file>, flags in any order)
     2drop parse-execute-args
-    execute-file
+    want-async @ if execute-async else execute-file then
 ;
 
 main

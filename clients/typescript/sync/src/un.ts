@@ -1259,6 +1259,39 @@ async function cmdSession(args: Args): Promise<void> {
   console.log(`${YELLOW}(Interactive sessions require WebSocket - use un2 for full support)${RESET}`);
 }
 
+export async function executeAsync(
+  language: string,
+  code: string,
+  options: Record<string, any> = {},
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null
+): Promise<any> {
+  const keys = getApiKeys(publicKey, secretKey, account);
+  const payload: Record<string, any> = { ...options, language, code };
+  return apiRequest("/execute/async", "POST", payload, keys);
+}
+
+export async function getJob(
+  jobId: string,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null
+): Promise<any> {
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/jobs/${validatePathSegment(jobId, 'job ID')}`, "GET", null, keys);
+}
+
+export async function cancelJob(
+  jobId: string,
+  publicKey: string | null = null,
+  secretKey: string | null = null,
+  account: number | null = null
+): Promise<any> {
+  const keys = getApiKeys(publicKey, secretKey, account);
+  return apiRequest(`/jobs/${validatePathSegment(jobId, 'job ID')}`, "DELETE", null, keys);
+}
+
 export async function serviceLock(serviceId: string, publicKey: string | null = null, secretKey: string | null = null, account: number | null = null): Promise<any> {
   const keys = getApiKeys(publicKey, secretKey, account);
   return apiRequest(`/services/${validatePathSegment(serviceId)}/lock`, "POST", {}, keys);

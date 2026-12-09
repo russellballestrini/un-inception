@@ -984,15 +984,29 @@ session_get <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @param os Target OS: "linux" or "freebsd" (optional, API default linux)
 #' @param vcpu Number of vCPUs 1-8 (optional)
 #' @param input_files List of input file objects (optional)
+#' @param multiplexer Terminal multiplexer: "tmux" or "screen" (optional)
+#' @param tmux Start session with tmux multiplexer (optional, default: FALSE)
+#' @param screen Start session with screen multiplexer (optional, default: FALSE)
 #' @return Created session details
 #' @export
 session_create <- function(shell = "bash", network = "zerotrust",
                            public_key = NULL, secret_key = NULL, os = NULL,
-                           vcpu = NULL, input_files = NULL) {
+                           vcpu = NULL, input_files = NULL,
+                           multiplexer = NULL, tmux = FALSE, screen = FALSE) {
     payload <- with_os(list(shell = shell), os)
     creds <- get_credentials(public_key, secret_key)
     if (network != "zerotrust") payload$network_mode <- network
     if (!is.null(vcpu)) payload$vcpu <- vcpu
+    mux <- if (!is.null(multiplexer) && nzchar(multiplexer)) {
+        multiplexer
+    } else if (isTRUE(tmux)) {
+        "tmux"
+    } else if (isTRUE(screen)) {
+        "screen"
+    } else {
+        NULL
+    }
+    if (!is.null(mux)) payload$multiplexer <- mux
     if (!is.null(input_files) && length(input_files) > 0) payload$input_files <- input_files
     return(api_request("/sessions", creds$public_key, creds$secret_key,
                        method = "POST", data = payload))
@@ -2575,6 +2589,10 @@ cmd_session <- function(args) {
         payload$vcpu <- args$vcpu
     }
 
+    if (!is.null(args$multiplexer) && nzchar(args$multiplexer)) {
+        payload$multiplexer <- args$multiplexer
+    }
+
     # Add input files
     if (!is.null(args$files)) {
         input_files <- list()
@@ -3668,6 +3686,7 @@ parse_args <- function() {
         clone = NULL,
         clone_name = NULL,
         shell = NULL,
+        multiplexer = NULL,
         dump_bootstrap = NULL,
         dump_file = NULL,
         set_unfreeze_on_demand = NULL,
@@ -3966,6 +3985,12 @@ parse_args <- function() {
         } else if (arg == "--shell" || (arg == "-s" && !is.null(result$command) && result$command == "session")) {
             result$shell <- require_arg(args, i + 1, arg)
             i <- i + 2
+        } else if (arg == "--tmux") {
+            result$multiplexer <- "tmux"
+            i <- i + 1
+        } else if (arg == "--screen") {
+            result$multiplexer <- "screen"
+            i <- i + 1
         } else if (arg == "--buy-credit") {
             result$buy_credit <- TRUE
             i <- i + 1
@@ -4008,7 +4033,7 @@ parse_args <- function() {
         } else {
             cat(sprintf("Unknown option: %s\n", arg), file = stderr())
             cat("Usage: un.r [options] <source_file>\n", file = stderr())
-            cat("       un.r session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID]\n", file = stderr())
+            cat("       un.r session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--tmux|--screen]\n", file = stderr())
             cat("       un.r service [options]\n", file = stderr())
             cat("       un.r service env <action> <service_id> [options]\n", file = stderr())
             cat("       un.r snapshot [options]\n", file = stderr())
