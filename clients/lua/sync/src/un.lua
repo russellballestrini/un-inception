@@ -2571,6 +2571,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
         local env_map = {}
         local has_env = false
         local snap = {}
+        local uod_enabled = nil
 
         while i <= #args do
             if args[i] == "--list" or args[i] == "-l" then
@@ -2702,6 +2703,25 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 action = "resize"
                 target = require_arg(args, i + 1, "--resize")
                 i = i + 1
+            elseif args[i] == "--unfreeze-on-demand" then
+                create.unfreeze_on_demand = true
+            elseif args[i] == "--set-unfreeze-on-demand" then
+                if i + 2 > #args or not args[i + 1] or args[i + 1] == "" or not args[i + 2] or args[i + 2] == "" then
+                    io.stderr:write(RED .. "Error: --set-unfreeze-on-demand requires service ID and true|false" .. RESET .. "\n")
+                    os.exit(1)
+                end
+                local raw_val = args[i + 2]:lower()
+                if raw_val == "true" or raw_val == "1" then
+                    uod_enabled = true
+                elseif raw_val == "false" or raw_val == "0" then
+                    uod_enabled = false
+                else
+                    io.stderr:write(RED .. "Error: --set-unfreeze-on-demand requires true/false or 1/0, got: " .. tostring(args[i + 2]) .. RESET .. "\n")
+                    os.exit(1)
+                end
+                action = "set-unfreeze-on-demand"
+                target = args[i + 1]
+                i = i + 2
             elseif args[i] == "--vcpu" or args[i] == "-v" then
                 local flag = args[i]
                 if i + 1 > #args or not args[i + 1] or args[i + 1] == "" then
@@ -2955,6 +2975,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 os.exit(1)
             end
             print(GREEN .. "Service resized to " .. vcpu .. " vCPU, " .. (vcpu * 2) .. " GB RAM: " .. target .. RESET)
+        elseif action == "set-unfreeze-on-demand" then
+            local result = Un.service_set_unfreeze_on_demand(target, uod_enabled)
+            if not result then
+                io.stderr:write(RED .. "Error: " .. (Un.last_error() or "set-unfreeze-on-demand failed") .. RESET .. "\n")
+                os.exit(1)
+            end
+            print(GREEN .. "Service unfreeze_on_demand set to " .. tostring(uod_enabled) .. ": " .. target .. RESET)
         elseif action == "snapshot" then
             local result = Un.snapshot_service(target, snap)
             if not result then
@@ -2974,7 +3001,7 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
             print(GREEN .. "Service created" .. RESET)
             print(json.encode(result))
         else
-            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
+            print("Usage: lua un.lua service --list|--info ID|--destroy ID|--lock ID|--unlock ID|--redeploy ID [--bootstrap CMD|--bootstrap-file F] [-f FILE]|--freeze ID|--unfreeze ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID [--snapshot-name N] [--hot]|--name NAME [--ports P] [--domains D] [--type T] [--unfreeze-on-demand] [-e KEY=VAL] [--env-file F] [-f FILE] [--bootstrap CMD|--bootstrap-file F]")
             os.exit(1)
         end
     elseif cmd == "snapshot" then

@@ -4380,6 +4380,8 @@ struct CliOptions {
     service_tail: Option<String>,
     service_freeze: Option<String>,
     service_unfreeze: Option<String>,
+    service_set_unfreeze_on_demand: Option<(String, bool)>,
+    service_unfreeze_on_demand: bool,
     service_destroy: Option<String>,
     service_lock: Option<String>,
     service_unlock: Option<String>,
@@ -4488,12 +4490,13 @@ SESSION COMMANDS:
 
 SERVICE COMMANDS:
     un service --list                          List all services
-    un service --name NAME --ports P [-f FILE]  Create service
+    un service --name NAME --ports P [-f FILE] [--unfreeze-on-demand]  Create service
     un service --info ID                       Get service details
     un service --logs ID                       Get all logs
     un service --tail ID                       Get last 9000 lines
     un service --freeze ID                     Pause service
     un service --unfreeze ID                   Resume service
+    un service --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
     un service --destroy ID                    Delete service
     un service --lock ID                       Prevent deletion
     un service --unlock ID                     Allow deletion
@@ -4791,6 +4794,35 @@ fn parse_args(args: &[String]) -> CliOptions {
                     opts.service_unfreeze = Some(args[i + 1].clone());
                     i += 2;
                 } else {
+                    i += 1;
+                }
+            }
+            "--unfreeze-on-demand" => {
+                opts.service_unfreeze_on_demand = true;
+                i += 1;
+            }
+            "--set-unfreeze-on-demand" => {
+                if i + 2 < args.len() && !args[i + 1].is_empty() {
+                    let id = args[i + 1].clone();
+                    match args[i + 2].to_ascii_lowercase().as_str() {
+                        "true" | "1" => {
+                            opts.service_set_unfreeze_on_demand = Some((id, true));
+                        }
+                        "false" | "0" => {
+                            opts.service_set_unfreeze_on_demand = Some((id, false));
+                        }
+                        _ => {
+                            opts.service_parse_error = Some(format!(
+                                "--set-unfreeze-on-demand requires true or false, got '{}'",
+                                args[i + 2]
+                            ));
+                        }
+                    }
+                    i += 3;
+                } else {
+                    opts.service_parse_error = Some(
+                        "--set-unfreeze-on-demand requires ID and true|false".to_string(),
+                    );
                     i += 1;
                 }
             }
@@ -5632,6 +5664,22 @@ fn cmd_service(opts: &CliOptions) -> i32 {
         }
     }
 
+    if let Some((ref id, enabled)) = opts.service_set_unfreeze_on_demand {
+        match set_unfreeze_on_demand(id, enabled, &creds) {
+            Ok(service) => {
+                println!(
+                    "Service {} unfreeze_on_demand set to {}.",
+                    service.service_id, enabled
+                );
+                return EXIT_SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return EXIT_API_ERROR;
+            }
+        }
+    }
+
     if let Some(ref id) = opts.service_destroy {
         match delete_service(id, &creds) {
             Ok(()) => {
@@ -5872,6 +5920,11 @@ fn cmd_service(opts: &CliOptions) -> i32 {
                 d.split(',').map(|s| s.trim().to_string()).collect()
             }),
             service_type: opts.service_type.clone(),
+            unfreeze_on_demand: if opts.service_unfreeze_on_demand {
+                Some(true)
+            } else {
+                None
+            },
             input_files: service_input_files,
             os: opts.os.clone(),
             ..Default::default()

@@ -3395,11 +3395,19 @@ cmd_service <- function(args) {
     }
 
     if (!is.null(args$set_unfreeze_on_demand)) {
-        if (is.null(args$set_unfreeze_on_demand_val)) {
-            cat(sprintf("%sError: --set-unfreeze-on-demand requires true/false or 1/0%s\n", RED, RESET), file = stderr())
+        if (!nzchar(args$set_unfreeze_on_demand) || is.null(args$set_unfreeze_on_demand_val) || !nzchar(args$set_unfreeze_on_demand_val)) {
+            cat(sprintf("%sError: --set-unfreeze-on-demand requires service ID and true|false%s\n", RED, RESET), file = stderr())
             quit(status = 1)
         }
-        enabled <- args$set_unfreeze_on_demand_val %in% c("true", "1")
+        uod_val <- tolower(args$set_unfreeze_on_demand_val)
+        if (uod_val %in% c("true", "1")) {
+            enabled <- TRUE
+        } else if (uod_val %in% c("false", "0")) {
+            enabled <- FALSE
+        } else {
+            cat(sprintf("%sError: --set-unfreeze-on-demand requires true/false or 1/0, got: %s%s\n", RED, args$set_unfreeze_on_demand_val, RESET), file = stderr())
+            quit(status = 1)
+        }
         payload <- list(unfreeze_on_demand = enabled)
         result <- api_request(paste0("/services/", validate_resource_id(args$set_unfreeze_on_demand)), public_key, secret_key, method = "PATCH", data = payload)
         status_msg <- if (enabled) "enabled" else "disabled"
@@ -3866,8 +3874,12 @@ parse_args <- function() {
             result$dump_file <- require_arg(args, i + 1, arg)
             i <- i + 2
         } else if (arg == "--set-unfreeze-on-demand") {
-            result$set_unfreeze_on_demand <- require_arg(args, i + 1, arg)
-            result$set_unfreeze_on_demand_val <- require_arg(args, i + 2, arg)
+            if (i + 2 > length(args) || !nzchar(args[i + 1]) || !nzchar(args[i + 2])) {
+                cat(sprintf("%sError: --set-unfreeze-on-demand requires service ID and true|false%s\n", RED, RESET), file = stderr())
+                quit(status = 1)
+            }
+            result$set_unfreeze_on_demand <- args[i + 1]
+            result$set_unfreeze_on_demand_val <- args[i + 2]
             i <- i + 3
         } else if (arg == "--unfreeze-on-demand") {
             result$unfreeze_on_demand <- TRUE

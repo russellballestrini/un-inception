@@ -1605,6 +1605,34 @@ variable pa-i
     script-run
 ;
 
+create uod-buf 8 allot
+variable uod-buf-len
+
+\ Strictly validate case-insensitive true|1 vs false|0 for --set-unfreeze-on-demand
+: parse-uod-bool ( addr len -- flag-addr flag-len )
+    dup 0= over 5 > or if
+        2drop
+        s\" Error: --set-unfreeze-on-demand requires true/false or 1/0" stderr write-line drop
+        1 (bye)
+    then
+    dup uod-buf-len !
+    0 ?do
+        dup i + c@ dup [char] A [char] Z 1+ within if 32 + then
+        uod-buf i + c!
+    loop
+    drop
+    uod-buf uod-buf-len @ 2dup s\" true" compare 0=
+    -rot s\" 1" compare 0= or if
+        s\" true" exit
+    then
+    uod-buf uod-buf-len @ 2dup s\" false" compare 0=
+    -rot s\" 0" compare 0= or if
+        s\" false" exit
+    then
+    s\" Error: --set-unfreeze-on-demand requires true/false or 1/0" stderr write-line drop
+    1 (bye)
+;
+
 \ Snapshot a session or service: --snapshot ID [--snapshot-name NAME] [--hot]
 \ (--hot sends "hot": true for a live snapshot without freezing). kind is
 \ our literal sessions / services; options reach bash only as $1 $2 ...
@@ -2267,6 +2295,16 @@ variable rot-len
             1 (bye)
         then
         3 sarg s\" false" service-set-uod
+        last-rc @ (bye)
+    then
+
+    2dup s\" --set-unfreeze-on-demand" compare 0= if
+        2drop
+        sargc 5 < if
+            s\" Error: --set-unfreeze-on-demand requires service ID and true|false" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg 4 sarg parse-uod-bool service-set-uod
         last-rc @ (bye)
     then
 

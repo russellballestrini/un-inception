@@ -1258,7 +1258,15 @@ proc cmdService(name, ports, bootstrap, bootstrapFile, serviceType: string, list
     return
 
   if setUnfreezeOnDemand != "":
-    let enabled = setUnfreezeOnDemandEnabled == "true" or setUnfreezeOnDemandEnabled == "1"
+    let enabledLower = setUnfreezeOnDemandEnabled.toLowerAscii()
+    var enabled = false
+    if enabledLower == "true" or enabledLower == "1":
+      enabled = true
+    elif enabledLower == "false" or enabledLower == "0":
+      enabled = false
+    else:
+      stderr.writeLine(RED & "Error: --set-unfreeze-on-demand requires true or false, got: " & setUnfreezeOnDemandEnabled & RESET)
+      quit(1)
     if setServiceUnfreezeOnDemand(setUnfreezeOnDemand, enabled, publicKey, secretKey):
       let status = if enabled: "enabled" else: "disabled"
       echo GREEN & "Unfreeze-on-demand " & status & " for service: " & setUnfreezeOnDemand & RESET
@@ -2802,10 +2810,13 @@ proc main() =
       of "--set-unfreeze-on-demand":
         let flag = args[i]
         if i + 2 >= args.len:
-          stderr.writeLine(RED & "Error: " & flag & " requires ID and ENABLED" & RESET)
+          stderr.writeLine(RED & "Error: " & flag & " requires <service_id> <true|false>" & RESET)
           quit(1)
         setUnfreezeOnDemand = requireArg(args, i, flag)
         setUnfreezeOnDemandEnabled = requireArg(args, i, flag)
+        if setUnfreezeOnDemand.len == 0 or setUnfreezeOnDemand[0] == '-' or setUnfreezeOnDemandEnabled.len == 0:
+          stderr.writeLine(RED & "Error: " & flag & " requires <service_id> <true|false>" & RESET)
+          quit(1)
       of "-f", "--file":
         let file = requireArg(args, i, args[i])
         if fileExists(file):

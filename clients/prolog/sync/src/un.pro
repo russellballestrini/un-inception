@@ -1128,6 +1128,7 @@ service_body_cmd(Cmd) :-
     ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
     ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
     ' + (if (env.UN_DOMAINS // "") != "" then {custom_domains: (env.UN_DOMAINS | split(",") | map(gsub(" "; "")) | map(select(. != "")))} else {} end)',
+    ' + (if (env.UN_UOD // "") == "true" then {unfreeze_on_demand: true} else {} end)',
     ' + (if env.UN_OS != "" then {os: env.UN_OS} else {} end) + (if (env.UN_NETWORK // "") != "" then {network_mode: env.UN_NETWORK} else {} end) + (if (env.UN_VCPU // "") != "" then {vcpu: (env.UN_VCPU | tonumber)} else {} end)\') || exit 1;',
     ' if [ -n "$UN_BOOTSTRAP_FILE" ]; then BODY=$(printf %s "$BODY" | jq -c --rawfile b "$UN_BOOTSTRAP_FILE" \'. + {bootstrap_content: $b}\') || exit 1; fi;'
     ], Cmd).
@@ -1699,6 +1700,7 @@ handle_service(Args) :-
     or_halt(snapshot_create(services, ServiceId, Args)).
 handle_service(Args) :-
     setenv('UN_VCPU', ''),
+    setenv('UN_UOD', ''),
     parse_service_args(Args, '', '', '', '', '', [], '', '', Action, InputFiles),
     execute_service_action(Action, InputFiles).
 
@@ -1838,13 +1840,18 @@ parse_service_args(['--resize', _|_], _, _, _, _, _, _, _, _, _, _) :-
     halt(1).
 parse_service_args(['--set-unfreeze-on-demand', ServiceId, EnabledAtom|_], _, _, _, _, _, _, _, _, _, _) :-
     !,
-    (   (EnabledAtom = 'true' ; EnabledAtom = '1')
+    downcase_atom(EnabledAtom, LowerEnabled),
+    (   (LowerEnabled = 'true' ; LowerEnabled = '1')
     ->  service_set_unfreeze_on_demand(ServiceId, true)
-    ;   (EnabledAtom = 'false' ; EnabledAtom = '0')
+    ;   (LowerEnabled = 'false' ; LowerEnabled = '0')
     ->  service_set_unfreeze_on_demand(ServiceId, false)
     ;   write(user_error, '\x1b[31mError: --set-unfreeze-on-demand requires true/false or 1/0\x1b[0m\n'),
         halt(1)
     ).
+parse_service_args(['--set-unfreeze-on-demand'|_], _, _, _, _, _, _, _, _, _, _) :-
+    !,
+    write(user_error, '\x1b[31mError: --set-unfreeze-on-demand requires service ID and true|false\x1b[0m\n'),
+    halt(1).
 parse_service_args(['--dump-bootstrap', ServiceId|Rest], _, _, _, _, _, _, _, _, _, _) :-
     !,
     (   Rest = ['--dump-file', DumpFile|_]
@@ -1865,6 +1872,10 @@ parse_service_args(['--ports', PortsList|Rest], Name, _, Bootstrap, BootstrapFil
 % --domains a.com,b.com -> "custom_domains": ["a.com","b.com"] (read by service_body_cmd via UN_DOMAINS)
 parse_service_args(['--domains', Domains|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     setenv('UN_DOMAINS', Domains),
+    parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
+parse_service_args(['--unfreeze-on-demand'|Rest], Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
+    !,
+    setenv('UN_UOD', 'true'),
     parse_service_args(Rest, Name, Ports, Bootstrap, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).
 parse_service_args(['--bootstrap', BootstrapVal|Rest], Name, Ports, _, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut) :-
     parse_service_args(Rest, Name, Ports, BootstrapVal, BootstrapFile, ServiceType, InputFiles, Envs, EnvFile, Action, InputFilesOut).

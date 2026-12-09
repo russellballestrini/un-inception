@@ -294,6 +294,7 @@ data ServiceOpts = ServiceOpts
   , svcEnvFile :: Maybe String
   , svcDomains :: Maybe String
   , svcDumpFile :: Maybe String
+  , svcUnfreezeOnDemand :: Bool
   }
 
 data ServiceAction = ServiceList | ServiceInfo String | ServiceLogs String | ServiceTail String
@@ -482,7 +483,7 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     hPutStrLn stderr $ red ++ msg ++ reset
     exitFailure
   where
-    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing
+    defaultServiceOpts = ServiceOpts ServiceCreate Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] Nothing Nothing False [] Nothing Nothing Nothing False
     parseServiceArgs :: [String] -> ServiceOpts -> Either String ServiceOpts
     parseServiceArgs [] opts = Right opts
     parseServiceArgs ("--list":rest) opts = parseServiceArgs rest opts { svcAction = ServiceList }
@@ -502,8 +503,16 @@ parseService args = case parseServiceArgs args defaultServiceOpts of
     parseServiceArgs ("--redeploy":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceRedeploy id }
     parseServiceArgs ("--snapshot":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceSnapshot id }
     parseServiceArgs ("--restore":id:rest) opts = parseServiceArgs rest opts { svcAction = ServiceRestore id }
-    parseServiceArgs ("--unfreeze-on-demand":id:"true":rest) opts = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
-    parseServiceArgs ("--unfreeze-on-demand":id:"false":rest) opts = parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
+    parseServiceArgs ("--unfreeze-on-demand":rest) opts = parseServiceArgs rest opts { svcUnfreezeOnDemand = True }
+    parseServiceArgs ("--set-unfreeze-on-demand":id:val:rest) opts
+      | not (null id) && not ("-" `isPrefixOf` id) =
+      case map toLower val of
+        "true" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
+        "1" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id True }
+        "false" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
+        "0" -> parseServiceArgs rest opts { svcAction = ServiceSetUnfreezeOnDemand id False }
+        _ -> Left $ "Error: --set-unfreeze-on-demand requires true or false, got: " ++ val
+    parseServiceArgs ("--set-unfreeze-on-demand":_) _ = Left "Error: --set-unfreeze-on-demand requires <service_id> <true|false>"
     parseServiceArgs ("--execute":id:"--command":cmd:rest) opts = parseServiceArgs rest opts { svcAction = ServiceExecute id cmd }
     parseServiceArgs ("--dump-bootstrap":id:file:rest) opts
       | not (null file) && not ("-" `isPrefixOf` file) = parseServiceArgs rest opts { svcAction = ServiceDumpBootstrap id (Just file) }
@@ -1439,7 +1448,8 @@ printHelp = do
   putStrLn "  --unfreeze ID        Unfreeze service"
   putStrLn "  --destroy ID         Destroy service"
   putStrLn "  --resize ID          Resize service (requires -v/--vcpu N)"
-  putStrLn "  --unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
+  putStrLn "  --unfreeze-on-demand Enable auto-unfreeze on HTTP request (with --name)"
+  putStrLn "  --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request"
   putStrLn "  --dump-bootstrap ID [FILE]  Dump bootstrap script"
   putStrLn "  --dump-file FILE     Save dumped bootstrap script to FILE (with --dump-bootstrap)"
   putStrLn ""
@@ -1995,6 +2005,7 @@ serviceCommand opts = do
           let networkJSON = maybe "" (\n -> ",\"network_mode\":\"" ++ escapeJSON n ++ "\"") (svcNetwork opts)
           let vcpuJSON = maybe "" (\v -> ",\"vcpu\":" ++ show v) (svcVcpu opts)
           let domainsJSON = maybe "" customDomainsJson (svcDomains opts)
+          let unfreezeOnDemandJSON = if svcUnfreezeOnDemand opts then ",\"unfreeze_on_demand\":true" else ""
           -- Input files
           filesJSON <- if null (svcFiles opts)
             then return ""
@@ -2002,7 +2013,7 @@ serviceCommand opts = do
               fileEntries <- mapM encodeInputFileEntry (svcFiles opts)
               return $ ",\"input_files\":[" ++ intercalate "," fileEntries ++ "]"
           osJSON <- cliOsJson
-          let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ domainsJSON ++ filesJSON ++ osJSON ++ "}"
+          let json = "{\"name\":\"" ++ escapeJSON name ++ "\"" ++ portsJSON ++ typeJSON ++ bootstrapJSON ++ bootstrapContentJSON ++ networkJSON ++ vcpuJSON ++ domainsJSON ++ unfreezeOnDemandJSON ++ filesJSON ++ osJSON ++ "}"
           (_, stdout, _) <- curlPost apiKey (apiBase ++ "/services") json
           putStrLn $ green ++ "Service created" ++ reset
           putStrLn stdout

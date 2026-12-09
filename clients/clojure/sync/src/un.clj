@@ -2740,9 +2740,21 @@
                :resize v service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--set-unfreeze-on-demand"))
-      (let [[v1 v2] (require-two-args args)]
+      (let [[v1 v2] (require-two-args args)
+            _ (when (or (str/blank? v1) (.startsWith ^String v1 "-") (str/blank? v2))
+                (binding [*out* *err*]
+                  (println (str red "Error: --set-unfreeze-on-demand requires <service_id> <true|false>" reset)))
+                (System/exit 1))
+            lower (str/lower-case v2)
+            enabled (cond
+                      (or (= lower "true") (= lower "1")) true
+                      (or (= lower "false") (= lower "0")) false
+                      :else (do
+                              (binding [*out* *err*]
+                                (println (str red "Error: --set-unfreeze-on-demand requires true or false, got: " v2 reset)))
+                              (System/exit 1)))]
         (recur (rest (rest (rest args))) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-               :set-unfreeze-on-demand v1 service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= v2 "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+               :set-unfreeze-on-demand v1 service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file enabled key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--execute"))
       (let [[v1 v2] (require-two-args args)]
@@ -2826,9 +2838,8 @@
                service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs v service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
 
       (and (= mode :service) (= (first args) "--unfreeze-on-demand"))
-      (let [v (require-arg args)]
-        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
-               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file (= v "true") key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+      (recur (rest args) file env-vars artifacts out-dir network vcpu session-action session-id session-shell session-input-files
+             service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file true key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
       ;; Execute options
       (#{"-e" "--env"} (first args))

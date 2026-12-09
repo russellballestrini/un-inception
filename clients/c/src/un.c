@@ -11008,6 +11008,7 @@ void print_usage(const char *prog) {
     fprintf(stderr, "  --destroy ID       Destroy a service\n");
     fprintf(stderr, "  --lock ID          Lock a service to prevent deletion\n");
     fprintf(stderr, "  --unlock ID        Unlock a service to allow deletion\n");
+    fprintf(stderr, "  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request\n");
     fprintf(stderr, "  --auto-unfreeze ID     Enable auto-unfreeze on HTTP request\n");
     fprintf(stderr, "  --no-auto-unfreeze ID  Disable auto-unfreeze on HTTP request\n");
     fprintf(stderr, "  --show-freeze-page ID  Enable freeze page (show payment page when frozen)\n");
@@ -15287,6 +15288,8 @@ int main(int argc, char *argv[]) {
         int do_unlock = 0;
         int do_auto_unfreeze = 0;
         int do_no_auto_unfreeze = 0;
+        int do_set_unfreeze_on_demand = 0;
+        int set_unfreeze_on_demand_val = 0;
         int do_show_freeze_page = 0;
         int do_no_show_freeze_page = 0;
         int do_resize = 0;
@@ -15544,6 +15547,24 @@ int main(int argc, char *argv[]) {
                 do_no_auto_unfreeze = 1;
                 i++;
                 service_id = argv[i];
+            } else if (strcmp(argv[i], "--set-unfreeze-on-demand") == 0) {
+                if (i + 2 >= argc) {
+                    fprintf(stderr, "Error: --set-unfreeze-on-demand requires ID and true|false\n");
+                    free(service_env_content);
+                    return 1;
+                }
+                do_set_unfreeze_on_demand = 1;
+                service_id = argv[++i];
+                const char *val = argv[++i];
+                if (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0) {
+                    set_unfreeze_on_demand_val = 1;
+                } else if (strcasecmp(val, "false") == 0 || strcmp(val, "0") == 0) {
+                    set_unfreeze_on_demand_val = 0;
+                } else {
+                    fprintf(stderr, "Error: --set-unfreeze-on-demand requires true or false, got '%s'\n", val);
+                    free(service_env_content);
+                    return 1;
+                }
             } else if (strcmp(argv[i], "--show-freeze-page") == 0 && i + 1 < argc) {
                 do_show_freeze_page = 1;
                 i++;
@@ -15857,6 +15878,8 @@ int main(int argc, char *argv[]) {
                 return 2;
             }
             ret = update_service_domains(creds, service_id, "custom_domains", service_domains);
+        } else if (do_set_unfreeze_on_demand) {
+            ret = set_unfreeze_on_demand(creds, service_id, set_unfreeze_on_demand_val);
         } else if (do_auto_unfreeze) {
             ret = set_unfreeze_on_demand(creds, service_id, 1);
         } else if (do_no_auto_unfreeze) {

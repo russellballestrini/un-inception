@@ -196,6 +196,7 @@ type Args = {
     mutable ServiceRedeploy: string option
     mutable ServiceSetUnfreezeOnDemand: string option
     mutable ServiceUnfreezeOnDemandValue: string option
+    mutable ServiceUnfreezeOnDemand: bool
     mutable ServiceSnapshot: string option
     mutable ServiceRestore: string option
     mutable ServiceFrom: string option
@@ -2336,8 +2337,19 @@ let cmdService (args: Args) =
         printfn "%sService redeployed: %s%s" green args.ServiceRedeploy.Value reset
         printfn "%s" (toJson (box result))
     elif args.ServiceSetUnfreezeOnDemand.IsSome then
-        let enabledStr = args.ServiceUnfreezeOnDemandValue.Value.ToLower()
-        let enabled = enabledStr = "true" || enabledStr = "1" || enabledStr = "yes" || enabledStr = "on"
+        let rawVal =
+            match args.ServiceUnfreezeOnDemandValue with
+            | Some v -> v
+            | None ->
+                eprintfn "%sError: --set-unfreeze-on-demand requires ID and true|false%s" red reset
+                exit 1
+        let enabled =
+            match rawVal.ToLowerInvariant() with
+            | "true" | "1" -> true
+            | "false" | "0" -> false
+            | _ ->
+                eprintfn "%sError: --set-unfreeze-on-demand requires true|false (or 1|0), got: %s%s" red rawVal reset
+                exit 1
         let payload = [("unfreeze_on_demand", box enabled)]
         let result = apiRequestPatch (sprintf "/services/%s" (validatePathId args.ServiceSetUnfreezeOnDemand.Value)) payload publicKey secretKey
         printfn "%sService unfreeze_on_demand set to %b: %s%s" green enabled args.ServiceSetUnfreezeOnDemand.Value reset
@@ -2429,6 +2441,8 @@ let cmdService (args: Args) =
             payload <- payload @ [("os", box args.Os.Value)]
         if args.Vcpu > 0 then
             payload <- payload @ [("vcpu", box args.Vcpu)]
+        if args.ServiceUnfreezeOnDemand then
+            payload <- payload @ [("unfreeze_on_demand", box true)]
 
         let result = apiRequest "/services" "POST" (Some payload) publicKey secretKey
         let serviceId = firstOf result ["service_id"; "id"]
@@ -2517,6 +2531,7 @@ let parseArgs (argv: string[]) =
         ServiceRedeploy = None
         ServiceSetUnfreezeOnDemand = None
         ServiceUnfreezeOnDemandValue = None
+        ServiceUnfreezeOnDemand = false
         ServiceSnapshot = None
         ServiceRestore = None
         ServiceFrom = None
@@ -2738,9 +2753,10 @@ let parseArgs (argv: string[]) =
         | "--destroy" -> args.ServiceDestroy <- Some (requireArg "--destroy")
         | "--resize" -> args.ServiceResize <- Some (requireArg "--resize")
         | "--redeploy" -> args.ServiceRedeploy <- Some (requireArg "--redeploy")
+        | "--unfreeze-on-demand" -> args.ServiceUnfreezeOnDemand <- true
         | "--set-unfreeze-on-demand" ->
             if i.Value + 2 >= argv.Length then
-                eprintfn "%sError: --set-unfreeze-on-demand requires ID and ENABLED%s" red reset
+                eprintfn "%sError: --set-unfreeze-on-demand requires ID and true|false%s" red reset
                 exit 1
             args.ServiceSetUnfreezeOnDemand <- Some argv.[i.Value + 1]
             args.ServiceUnfreezeOnDemandValue <- Some argv.[i.Value + 2]
@@ -2877,6 +2893,7 @@ let printHelp () =
     printfn "  --lock ID         Lock service to prevent deletion"
     printfn "  --unlock ID       Unlock service"
     printfn "  --resize ID       Resize service (requires --vcpu N)"
+    printfn "  --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)"
     printfn "  --set-unfreeze-on-demand ID true|false"
     printfn "                    Set unfreeze_on_demand for service"
     printfn "  --execute ID      Execute command in service"

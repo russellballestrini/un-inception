@@ -2891,13 +2891,25 @@ Args parseArgs(List<String> argv) {
         args.serviceDumpFile = requireArg(flag);
         break;
       case '--unfreeze-on-demand':
-        args.serviceUnfreezeOnDemand = requireArg(flag);
-        break;
-      case '--unfreeze-on-demand-enabled':
-        args.serviceUnfreezeOnDemandEnabled = requireArg(flag).toLowerCase() == 'true';
-        break;
       case '--with-unfreeze-on-demand':
         args.serviceCreateUnfreezeOnDemand = true;
+        break;
+      case '--set-unfreeze-on-demand':
+        if (i + 2 >= argv.length) {
+          stderr.writeln('${red}Error: --set-unfreeze-on-demand requires ID and true|false$reset');
+          exit(1);
+        }
+        args.serviceUnfreezeOnDemand = argv[++i];
+        final rawUodBool = argv[++i];
+        final lowerUodBool = rawUodBool.toLowerCase();
+        if (lowerUodBool == 'true' || lowerUodBool == '1') {
+          args.serviceUnfreezeOnDemandEnabled = true;
+        } else if (lowerUodBool == 'false' || lowerUodBool == '0') {
+          args.serviceUnfreezeOnDemandEnabled = false;
+        } else {
+          stderr.writeln('${red}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: $rawUodBool$reset');
+          exit(1);
+        }
         break;
       case '--show-freeze-page':
         args.serviceShowFreezePage = requireArg(flag);
@@ -3150,9 +3162,8 @@ Service options:
   --tail ID         Get full log history
   --freeze ID       Freeze service
   --unfreeze ID     Unfreeze service
-  --unfreeze-on-demand ID   Set unfreeze-on-demand for service
-  --unfreeze-on-demand-enabled BOOL   Enable/disable (default: true)
-  --with-unfreeze-on-demand   Enable unfreeze-on-demand when creating service
+  --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
+  --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
   --show-freeze-page ID   Set show-freeze-page for service
   --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service

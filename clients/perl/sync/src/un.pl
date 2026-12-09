@@ -1784,7 +1784,12 @@ sub cmd_service {
 
     if ($options->{set_unfreeze_on_demand}) {
         my $enabled = $options->{set_unfreeze_on_demand_value};
-        Un::service_set_unfreeze_on_demand($options->{set_unfreeze_on_demand}, $enabled);
+        my $result = Un::service_set_unfreeze_on_demand($options->{set_unfreeze_on_demand}, $enabled);
+        unless (defined $result) {
+            my $err = Un::last_error() || 'set-unfreeze-on-demand failed';
+            print STDERR "${RED}Error: $err${RESET}\n";
+            exit 1;
+        }
         my $status = $enabled ? 'enabled' : 'disabled';
         print "${GREEN}Unfreeze-on-demand $status${RESET}\n";
         return;
@@ -2708,7 +2713,16 @@ sub main {
                 exit 1;
             }
             $options{set_unfreeze_on_demand} = $require_arg->($arg);
-            $options{set_unfreeze_on_demand_value} = ($require_arg->($arg) =~ /^(true|1)$/i);
+            my $uod_raw = $require_arg->($arg);
+            my $uod_val = lc($uod_raw);
+            if ($uod_val eq 'true' || $uod_val eq '1') {
+                $options{set_unfreeze_on_demand_value} = 1;
+            } elsif ($uod_val eq 'false' || $uod_val eq '0') {
+                $options{set_unfreeze_on_demand_value} = 0;
+            } else {
+                print STDERR "${RED}Error: --set-unfreeze-on-demand requires true/false or 1/0, got: $uod_raw${RESET}\n";
+                exit 1;
+            }
         } elsif ($arg eq '--json') {
             $options{json} = 1;
         } elsif ($arg eq '--buy-credit') {

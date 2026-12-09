@@ -3885,7 +3885,20 @@ HELP;
         }
 
         if ($serviceOpts['set_unfreeze_on_demand']) {
-            $enabled = in_array($serviceOpts['set_unfreeze_on_demand_enabled'], ['true', '1'], true);
+            $rawEnabled = $serviceOpts['set_unfreeze_on_demand_enabled'];
+            if (!is_string($rawEnabled) || $rawEnabled === '') {
+                $this->cliError('--set-unfreeze-on-demand requires service ID and true|false');
+                exit(1);
+            }
+            $lowerEnabled = strtolower($rawEnabled);
+            if ($lowerEnabled === 'true' || $lowerEnabled === '1') {
+                $enabled = true;
+            } elseif ($lowerEnabled === 'false' || $lowerEnabled === '0') {
+                $enabled = false;
+            } else {
+                $this->cliError("--set-unfreeze-on-demand requires true/false or 1/0, got: {$rawEnabled}");
+                exit(1);
+            }
             $result = $this->setUnfreezeOnDemand($serviceOpts['set_unfreeze_on_demand'], $enabled)->wait();
             $status = $enabled ? 'enabled' : 'disabled';
             echo "Unfreeze-on-demand {$status} for service: " . $serviceOpts['set_unfreeze_on_demand'] . "\n";
@@ -4138,10 +4151,14 @@ HELP;
             } elseif ($arg === '--unfreeze-on-demand') {
                 $opts['unfreeze_on_demand'] = true;
             } elseif ($arg === '--set-unfreeze-on-demand') {
+                if ($i + 2 >= count($args) || $args[$i + 1] === '' || $args[$i + 2] === '') {
+                    $this->cliError('--set-unfreeze-on-demand requires service ID and true|false');
+                    exit(1);
+                }
                 $i++;
-                $opts['set_unfreeze_on_demand'] = $args[$i] ?? null;
+                $opts['set_unfreeze_on_demand'] = $args[$i];
                 $i++;
-                $opts['set_unfreeze_on_demand_enabled'] = $args[$i] ?? null;
+                $opts['set_unfreeze_on_demand_enabled'] = $args[$i];
             }
 
             $i++;

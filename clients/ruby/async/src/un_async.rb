@@ -3551,6 +3551,8 @@ module UnAsync
         tail: nil,
         freeze: nil,
         unfreeze: nil,
+        set_unfreeze_on_demand: nil,
+        unfreeze_on_demand: false,
         destroy: nil,
         lock: nil,
         unlock: nil,
@@ -3605,6 +3607,12 @@ module UnAsync
       end
       parser.on('--unfreeze ID', 'Resume service') do |v|
         service_opts[:unfreeze] = v
+      end
+      parser.on('--unfreeze-on-demand', 'Enable auto-unfreeze on HTTP request') do
+        service_opts[:unfreeze_on_demand] = true
+      end
+      parser.on('--set-unfreeze-on-demand ID', 'Set auto-unfreeze on HTTP request (ID true|false)') do |v|
+        service_opts[:set_unfreeze_on_demand] = v
       end
       parser.on('--destroy ID', 'Delete service') do |v|
         service_opts[:destroy] = v
@@ -3677,6 +3685,22 @@ module UnAsync
       elsif service_opts[:unfreeze]
         unfreeze_service(service_opts[:unfreeze], **creds).value
         puts "Service #{service_opts[:unfreeze]} unfrozen"
+      elsif service_opts[:set_unfreeze_on_demand]
+        service_id = service_opts[:set_unfreeze_on_demand]
+        raw_enabled = ARGV[0]
+        if raw_enabled.nil? || raw_enabled.empty?
+          $stderr.puts 'Error: --set-unfreeze-on-demand requires ID and true|false'
+          exit(EXIT_INVALID_ARGS)
+        end
+        enabled = case raw_enabled.downcase
+                  when 'true', '1' then true
+                  when 'false', '0' then false
+                  else
+                    $stderr.puts "Error: --set-unfreeze-on-demand requires true or false, got '#{raw_enabled}'"
+                    exit(EXIT_INVALID_ARGS)
+                  end
+        set_unfreeze_on_demand(service_id, enabled, **creds).value
+        puts "Service #{service_id} unfreeze_on_demand set to #{enabled}"
       elsif service_opts[:destroy]
         delete_service(service_opts[:destroy], **creds).value
         puts "Service #{service_opts[:destroy]} destroyed"
@@ -3824,6 +3848,7 @@ module UnAsync
           vcpu: options[:vcpu],
           custom_domains: service_opts[:domains],
           service_type: service_opts[:type],
+          unfreeze_on_demand: service_opts[:unfreeze_on_demand],
           os: options[:os],
           input_files: service_input_files,
           **creds
@@ -3886,6 +3911,7 @@ module UnAsync
           --type TYPE            Service type (minecraft, tcp, udp)
           --bootstrap CMD        Bootstrap command
           --bootstrap-file FILE  Bootstrap from file
+          --unfreeze-on-demand   Enable auto-unfreeze on HTTP request (create)
           --env-file FILE        Load env from .env file
           -l, --list             List all services
           --info ID              Get service details
@@ -3893,6 +3919,7 @@ module UnAsync
           --tail ID              Get last 9000 lines
           --freeze ID            Pause service
           --unfreeze ID          Resume service
+          --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
           --destroy ID           Delete service
           --lock ID              Prevent deletion
           --unlock ID            Allow deletion

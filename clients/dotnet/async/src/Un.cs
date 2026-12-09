@@ -1814,9 +1814,31 @@ Args ParseArgs(string[] args)
         else if (arg == "--command") result.ServiceCommand = RequireArg(args, ref i, arg);
         else if (arg == "--dump-bootstrap") result.ServiceDumpBootstrap = RequireArg(args, ref i, arg);
         else if (arg == "--dump-file") result.ServiceDumpFile = RequireArg(args, ref i, arg);
-        else if (arg == "--unfreeze-on-demand") result.ServiceUnfreezeOnDemand = RequireArg(args, ref i, arg);
-        else if (arg == "--unfreeze-on-demand-enabled") result.ServiceUnfreezeOnDemandEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
-        else if (arg == "--with-unfreeze-on-demand") result.ServiceCreateUnfreezeOnDemand = true;
+        else if (arg == "--unfreeze-on-demand" || arg == "--with-unfreeze-on-demand") result.ServiceCreateUnfreezeOnDemand = true;
+        else if (arg == "--set-unfreeze-on-demand")
+        {
+            if (i + 2 >= args.Length)
+            {
+                Console.Error.WriteLine($"{RED}Error: --set-unfreeze-on-demand requires ID and true|false{RESET}");
+                Environment.Exit(1);
+            }
+            result.ServiceUnfreezeOnDemand = args[++i];
+            string rawBool = args[++i];
+            string lowerBool = rawBool.ToLowerInvariant();
+            if (lowerBool == "true" || lowerBool == "1")
+            {
+                result.ServiceUnfreezeOnDemandEnabled = true;
+            }
+            else if (lowerBool == "false" || lowerBool == "0")
+            {
+                result.ServiceUnfreezeOnDemandEnabled = false;
+            }
+            else
+            {
+                Console.Error.WriteLine($"{RED}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: {rawBool}{RESET}");
+                Environment.Exit(1);
+            }
+        }
         else if (arg == "--show-freeze-page") result.ServiceShowFreezePage = RequireArg(args, ref i, arg);
         else if (arg == "--show-freeze-page-enabled") result.ServiceShowFreezePageEnabled = RequireArg(args, ref i, arg).ToLower() == "true";
         else if (arg == "--buy-credit") result.KeyBuyCredit = true;
@@ -2283,9 +2305,8 @@ Service options:
   --resize ID       Resize (use with -v)
   --redeploy ID     Re-run bootstrap
   --snapshot ID     Create snapshot from service
-  --unfreeze-on-demand ID   Set unfreeze-on-demand for service
-  --unfreeze-on-demand-enabled BOOL   Enable/disable (default: true)
-  --with-unfreeze-on-demand   Enable unfreeze-on-demand when creating service
+  --set-unfreeze-on-demand ID true|false  Set unfreeze-on-demand for service
+  --unfreeze-on-demand      Enable unfreeze-on-demand when creating service (alias: --with-unfreeze-on-demand)
   --show-freeze-page ID   Set show-freeze-page for service
   --show-freeze-page-enabled BOOL   Enable/disable (default: true)
   --destroy ID      Destroy service

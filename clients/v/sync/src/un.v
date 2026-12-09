@@ -1764,7 +1764,16 @@ fn cmd_service(name string, ports string, service_type string, bootstrap string,
 
 	// Handle set_unfreeze_on_demand
 	if set_unfreeze_on_demand_id != '' {
-		enabled := set_unfreeze_on_demand_enabled == 'true' || set_unfreeze_on_demand_enabled == '1'
+		enabled_lower := set_unfreeze_on_demand_enabled.to_lower()
+		mut enabled := false
+		if enabled_lower == 'true' || enabled_lower == '1' {
+			enabled = true
+		} else if enabled_lower == 'false' || enabled_lower == '0' {
+			enabled = false
+		} else {
+			eprintln('${red}Error: --set-unfreeze-on-demand requires true or false, got: ${set_unfreeze_on_demand_enabled}${reset}')
+			exit(1)
+		}
 		enabled_str := if enabled { 'true' } else { 'false' }
 		json := '{"unfreeze_on_demand":${enabled_str}}'
 		sig_prefix := signed_shell_prefix('PATCH', '/services/${set_unfreeze_on_demand_id}', json, secret_key)
@@ -3637,8 +3646,8 @@ fn main() {
 				}
 				'--unfreeze-on-demand' { unfreeze_on_demand = true }
 				'--set-unfreeze-on-demand' {
-					if i + 2 >= args.len {
-						eprintln('${red}Error: --set-unfreeze-on-demand requires <id> <true|false>${reset}')
+					if i + 2 >= args.len || args[i + 1].len == 0 || args[i + 1].starts_with('-') || args[i + 2].len == 0 {
+						eprintln('${red}Error: --set-unfreeze-on-demand requires <service_id> <true|false>${reset}')
 						exit(1)
 					}
 					set_unfreeze_on_demand_id = args[i + 1]

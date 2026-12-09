@@ -2123,7 +2123,7 @@ void cmdService(string name, string ports, string bootstrap, string bootstrapFil
         string json = format(`{"unfreeze_on_demand":%s}`, unfreezeOnDemandEnabled ? "true" : "false");
         string path = format("/services/%s", pathId(unfreezeOnDemand));
         string authHeaders = buildAuthHeaders("PATCH", path, json, publicKey, secretKey);
-        string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ "/services/" ~ unfreezeOnDemand), authHeaders, bodyFile(json));
+        string cmd = format(`curl -s -X PATCH %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(json));
         execCurl(cmd);
         string status = unfreezeOnDemandEnabled ? "enabled" : "disabled";
         writefln("%sUnfreeze-on-demand %s for service: %s%s", GREEN, status, unfreezeOnDemand, RESET);
@@ -3338,9 +3338,24 @@ int main(string[] args) {
             else if (args[i] == "--command" && i+1 < args.length) command = args[++i];
             else if (args[i] == "--dump-bootstrap" && i+1 < args.length) dumpBootstrap = args[++i];
             else if (args[i] == "--dump-file" && i+1 < args.length) dumpFile = args[++i];
-            else if (args[i] == "--unfreeze-on-demand" && i+1 < args.length) unfreezeOnDemand = args[++i];
-            else if (args[i] == "--unfreeze-on-demand-enabled" && i+1 < args.length) unfreezeOnDemandEnabled = args[++i] == "true";
-            else if (args[i] == "--with-unfreeze-on-demand") createUnfreezeOnDemand = true;
+            else if (args[i] == "--unfreeze-on-demand" || args[i] == "--with-unfreeze-on-demand") createUnfreezeOnDemand = true;
+            else if (args[i] == "--set-unfreeze-on-demand") {
+                if (i + 2 >= args.length) {
+                    stderr.writefln("%sError: --set-unfreeze-on-demand requires ID and true|false%s", RED, RESET);
+                    return 1;
+                }
+                unfreezeOnDemand = pathId(args[++i]);
+                string rawBool = args[++i];
+                string lowerBool = rawBool.toLower;
+                if (lowerBool == "true" || lowerBool == "1") {
+                    unfreezeOnDemandEnabled = true;
+                } else if (lowerBool == "false" || lowerBool == "0") {
+                    unfreezeOnDemandEnabled = false;
+                } else {
+                    stderr.writefln("%sError: --set-unfreeze-on-demand requires true|false (or 1|0), got: %s%s", RED, rawBool, RESET);
+                    return 1;
+                }
+            }
             else if ((args[i] == "-n" || args[i] == "--network") && i+1 < args.length) network = args[++i];
             else if (args[i] == "-v" || args[i] == "--vcpu") {
                 vcpu = parseVcpuCli(args[i], args, i);

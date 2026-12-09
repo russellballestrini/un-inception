@@ -1813,7 +1813,7 @@ defmodule Un do
     IO.puts("Execute options: -a/--artifacts, -o/--output DIR (implies -a), -e KEY=VALUE, -f/--file FILE, -F/--file-path FILE, -n MODE, -v N")
     IO.puts("Session options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell/-s SHELL, --tmux, --screen, --snapshot ID, --restore ID")
     IO.puts("Service options: --list, --info ID, --logs ID, --tail ID, --name, --ports, --domains, --bootstrap, --dump-bootstrap ID [FILE], --dump-file FILE, -e KEY=VALUE, --env-file FILE")
-    IO.puts("                --set-unfreeze-on-demand ID true|false")
+    IO.puts("                --unfreeze-on-demand, --set-unfreeze-on-demand ID true|false")
     IO.puts("Service env commands: status, set, export, delete")
     IO.puts("Snapshot options: --list, --info ID, --delete ID, --restore ID, --lock ID, --unlock ID, --clone ID --type TYPE")
     IO.puts("Image options: --list, --info ID, --delete ID, --lock ID, --unlock ID,")
@@ -2581,6 +2581,7 @@ defmodule Un do
     network = get_opt(args, "--network", "-n", nil)
     vcpu = get_opt(args, "--vcpu", "-v", nil)
     service_type = get_opt(args, "--type", nil, nil)
+    unfreeze_on_demand = "--unfreeze-on-demand" in args
     input_files = get_all_input_files(args)
     envs = get_all_opts(args, ["-e", "--env"])
     env_file = get_opt(args, "--env-file", nil, nil)
@@ -2601,11 +2602,12 @@ defmodule Un do
     network_json = if network, do: ",\"network_mode\":\"#{escape_json(network)}\"", else: ""
     vcpu_json = if vcpu, do: ",\"vcpu\":#{cli_vcpu(vcpu)}", else: ""
     type_json = if service_type, do: ",\"service_type\":\"#{escape_json(service_type)}\"", else: ""
+    unfreeze_on_demand_json = if unfreeze_on_demand, do: ",\"unfreeze_on_demand\":true", else: ""
     input_files_json = build_input_files_json(input_files)
 
     os_json = os_json(Process.get(:target_os))
 
-    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{input_files_json}#{os_json}}"
+    json = "{\"name\":\"#{escape_json(name)}\"#{ports_json}#{domains_json}#{bootstrap_json}#{bootstrap_content_json}#{network_json}#{vcpu_json}#{type_json}#{unfreeze_on_demand_json}#{input_files_json}#{os_json}}"
     response = curl_post(api_key, "/services", json)
     IO.puts("#{@green}Service created#{@reset}")
     IO.puts(response)

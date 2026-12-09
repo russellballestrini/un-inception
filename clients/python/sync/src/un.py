@@ -3972,6 +3972,8 @@ Examples:
                                help="Pause service")
     service_group.add_argument("--unfreeze", metavar="ID",
                                help="Resume service")
+    service_group.add_argument("--set-unfreeze-on-demand", nargs=2, metavar=("ID", "BOOL"),
+                               help="Set auto-unfreeze on HTTP request (true|false)")
     service_group.add_argument("--destroy", metavar="ID",
                                help="Delete service")
     service_group.add_argument("--lock", metavar="ID",
@@ -4011,6 +4013,8 @@ Examples:
                                 help="Bootstrap command")
     service_parser.add_argument("--bootstrap-file", metavar="FILE",
                                 help="Bootstrap from file")
+    service_parser.add_argument("--unfreeze-on-demand", action="store_true",
+                                help="Enable auto-unfreeze on HTTP request")
     service_parser.add_argument("--env-file", metavar="FILE",
                                 help="Load env from .env file")
     service_parser.add_argument("--snapshot-name", metavar="NAME",
@@ -4536,6 +4540,21 @@ def _handle_service_command(args, public_key: str, secret_key: str):
     elif args.unfreeze:
         result = unfreeze_service(args.unfreeze, public_key, secret_key)
         print(f"Service {args.unfreeze} unfrozen")
+    elif getattr(args, "set_unfreeze_on_demand", None):
+        service_id, raw_enabled = args.set_unfreeze_on_demand
+        lowered = raw_enabled.lower()
+        if lowered in ("true", "1"):
+            enabled = True
+        elif lowered in ("false", "0"):
+            enabled = False
+        else:
+            print(
+                f"Error: --set-unfreeze-on-demand requires true or false, got '{raw_enabled}'",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        result = set_unfreeze_on_demand(service_id, enabled, public_key, secret_key)
+        print(f"Service {service_id} unfreeze_on_demand set to {str(enabled).lower()}")
     elif args.destroy:
         result = delete_service(args.destroy, public_key, secret_key)
         print(f"Service {args.destroy} destroyed")
@@ -4725,6 +4744,7 @@ def _handle_service_command(args, public_key: str, secret_key: str):
             custom_domains=custom_domains,
             vcpu=getattr(args, 'vcpu', 1) or 1,
             service_type=args.service_type,
+            unfreeze_on_demand=bool(getattr(args, "unfreeze_on_demand", False)),
             golden_image=getattr(args, 'golden_image', None),
             input_files=service_input_files,
             target_os=getattr(args, "os", None),

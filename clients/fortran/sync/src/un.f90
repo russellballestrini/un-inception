@@ -2208,10 +2208,11 @@ contains
         character(len=4096) :: bootstrap
         character(len=256) :: snap_name
         integer :: i, stat, ios, resize_vcpu, boot_unit
-        logical :: list_mode, hot_mode
+        logical :: list_mode, hot_mode, uod_mode
 
         list_mode = .false.
         hot_mode = .false.
+        uod_mode = .false.
         svc_domains = ''
         svc_ports = ''
         svc_network = ''
@@ -2316,6 +2317,8 @@ contains
                 end if
             else if (trim(arg) == '--hot') then
                 hot_mode = .true.
+            else if (trim(arg) == '--unfreeze-on-demand') then
+                uod_mode = .true.
             else if (trim(arg) == '-e' .or. trim(arg) == '--env') then
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, arg)
@@ -2466,13 +2469,16 @@ contains
                 end if
             else if (trim(arg) == '--set-unfreeze-on-demand') then
                 operation = 'set-unfreeze-on-demand'
-                if (i+1 <= arg_count()) then
-                    call get_arg(i+1, service_id)
-                    i = i + 1
+                if (i+2 > arg_count()) then
+                    write(0, '(A)') 'Error: --set-unfreeze-on-demand requires service ID and true|false'
+                    stop 1
                 end if
-                if (i+1 <= arg_count()) then
-                    call get_arg(i+1, op_arg)
-                    i = i + 1
+                call get_arg(i+1, service_id)
+                call get_arg(i+2, op_arg)
+                i = i + 2
+                if (len_trim(service_id) == 0 .or. len_trim(op_arg) == 0) then
+                    write(0, '(A)') 'Error: --set-unfreeze-on-demand requires service ID and true|false'
+                    stop 1
                 end if
             end if
             i = i + 1
@@ -2514,6 +2520,11 @@ contains
             call set_env('UN_HOT', 'true')
         else
             call set_env('UN_HOT', 'false')
+        end if
+        if (uod_mode) then
+            call set_env('UN_UOD', 'true')
+        else
+            call set_env('UN_UOD', '')
         end if
 
         ! Handle env subcommand
@@ -2744,11 +2755,11 @@ contains
                 'printf "\033[32m%s\033[0m\n" "Service resized to $VCPU vCPU, $RAM GB RAM"'
             call run_cli(full_cmd)
         else if (trim(operation) == 'set-unfreeze-on-demand' .and. len_trim(service_id) > 0) then
-            ! service_type holds the enabled value (true/false/1/0/yes/no/on/off)
+            ! op_arg holds the enabled value (true/false/1/0)
             write(full_cmd, '(30A)') &
                 'ENABLED_STR=$(printf %s "$UN_ARG" | tr "[:upper:]" "[:lower:]"); ', &
-                'case "$ENABLED_STR" in true|1|yes|on) ENABLED=true;; *) ENABLED=false;; esac; ', &
-                'case "$ENABLED" in true|false) ;; *) echo "Error: enabled must be true or false" >&2; exit 1;; esac; ', &
+                'case "$ENABLED_STR" in true|1) ENABLED=true;; false|0) ENABLED=false;; ', &
+                '*) echo "Error: --set-unfreeze-on-demand requires true/false or 1/0" >&2; exit 1;; esac; ', &
                 'BODY="{\"unfreeze_on_demand\":$ENABLED}"; ', &
                 'TS=$(date +%s); ', &
                 'SIG=$(printf %s "$TS:PATCH:/services/$UN_ID:$BODY" | sh -c "$UNSB_HMAC"); ', &
@@ -2847,7 +2858,7 @@ contains
                 'BC=; [ -z "$UN_BOOT_FILE" ] || BC=$(cat -- "$UN_BOOT_FILE") || ', &
                 '{ echo "Error: cannot read bootstrap file: $UN_BOOT_FILE" >&2; exit 1; }; ', &
                 'BODY=$(jq -sc --arg n "$UN_NAME" --arg os "$UN_OS" --arg d "$UN_DOMAINS" ', &
-                '--arg p "$UN_PORTS" --arg net "$UN_NETWORK" ', &
+                '--arg p "$UN_PORTS" --arg net "$UN_NETWORK" --arg uod "$UN_UOD" ', &
                 '--arg b "$UN_BOOT" --arg bc "$BC" --arg t "$UN_STYPE" --arg v "$UN_VCPU" ''{name: $n} + ', &
                 '(if $os != "" then {os: $os} else {} end) + ', &
                 '(if $t != "" then {service_type: $t} else {} end) + ', &
@@ -2857,6 +2868,7 @@ contains
                 'map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | ', &
                 'if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end) + ', &
                 '(if $net != "" then {network_mode: $net} else {} end) + ', &
+                '(if $uod == "true" then {unfreeze_on_demand: true} else {} end) + ', &
                 '(if $b != "" then {bootstrap: $b} else {} end) + ', &
                 '(if $bc != "" then {bootstrap_content: $bc} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | ', &

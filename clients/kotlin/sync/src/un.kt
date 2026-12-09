@@ -281,6 +281,7 @@ data class Args(
     var serviceResize: String? = null,
     var serviceUnfreezeOnDemand: String? = null,
     var serviceUnfreezeOnDemandValue: Boolean? = null,
+    var serviceCreateUnfreezeOnDemand: Boolean = false,
     var serviceShowFreezePage: String? = null,
     var serviceshowFreezePageValue: Boolean? = null,
     var keyBuyCredit: Boolean = false,
@@ -727,7 +728,7 @@ fun cmdService(args: Args) {
 
     if (args.serviceUnfreezeOnDemand != null) {
         if (args.serviceUnfreezeOnDemandValue == null) {
-            System.err.println("${RED}Error: --unfreeze-on-demand requires true or false${RESET}")
+            System.err.println("${RED}Error: --set-unfreeze-on-demand requires true or false${RESET}")
             exitProcess(1)
         }
         val payload = mapOf("unfreeze_on_demand" to args.serviceUnfreezeOnDemandValue!!)
@@ -851,6 +852,9 @@ fun cmdService(args: Args) {
         }
         if (args.vcpu > 0) {
             payload["vcpu"] = args.vcpu
+        }
+        if (args.serviceCreateUnfreezeOnDemand) {
+            payload["unfreeze_on_demand"] = true
         }
         args.targetOs?.let { payload["os"] = it }
 
@@ -2352,10 +2356,21 @@ fun parseArgs(args: Array<String>): Args {
             "--destroy" -> result.serviceDestroy = requireArg(flag)
             "--redeploy" -> result.serviceRedeploy = requireArg(flag)
             "--resize" -> result.serviceResize = requireArg(flag)
-            "--unfreeze-on-demand" -> {
-                result.serviceUnfreezeOnDemand = requireArg(flag)
-                if (i + 1 < args.size && (args[i + 1] == "true" || args[i + 1] == "false")) {
-                    result.serviceUnfreezeOnDemandValue = args[++i].toBoolean()
+            "--unfreeze-on-demand" -> result.serviceCreateUnfreezeOnDemand = true
+            "--set-unfreeze-on-demand" -> {
+                if (i + 2 >= args.size) {
+                    System.err.println("${RED}Error: --set-unfreeze-on-demand requires ID and true|false${RESET}")
+                    exitProcess(1)
+                }
+                result.serviceUnfreezeOnDemand = args[++i]
+                val rawBool = args[++i]
+                when (rawBool.lowercase()) {
+                    "true", "1" -> result.serviceUnfreezeOnDemandValue = true
+                    "false", "0" -> result.serviceUnfreezeOnDemandValue = false
+                    else -> {
+                        System.err.println("${RED}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: $rawBool${RESET}")
+                        exitProcess(1)
+                    }
                 }
             }
             "--show-freeze-page" -> {
@@ -3384,7 +3399,8 @@ Service options:
   --unlock ID       Unlock service
   --destroy ID      Destroy service
   --resize ID       Resize service (requires --vcpu N)
-  --unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request
+  --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)
+  --set-unfreeze-on-demand ID true|false  Enable/disable auto-unfreeze on HTTP request
   --show-freeze-page ID true|false  Enable/disable showing freeze page when frozen
   --execute ID      Execute command in service
   --command CMD     Command to execute (with --execute)

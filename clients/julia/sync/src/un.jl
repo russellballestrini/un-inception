@@ -1092,14 +1092,24 @@ function cmd_service(args)
         return
     end
 
-    if args["unfreeze-on-demand"] !== nothing
-        enabled = args["unfreeze-on-demand-value"]
-        if enabled === nothing
-            println(stderr, "$(RED)Error: --unfreeze-on-demand requires true or false$(RESET)")
+    set_uod = get(args, "set-unfreeze-on-demand", nothing)
+    if set_uod !== nothing && !isempty(set_uod)
+        if length(set_uod) != 2 || isempty(string(set_uod[1])) || isempty(string(set_uod[2]))
+            println(stderr, "$(RED)Error: --set-unfreeze-on-demand requires <service_id> <true|false>$(RESET)")
             exit(1)
         end
-        api_request_patch("/services/$(validate_resource_id(args["unfreeze-on-demand"]))", public_key, secret_key, data=Dict("unfreeze_on_demand" => enabled))
-        println("$(GREEN)Service unfreeze_on_demand set to $(enabled): $(args["unfreeze-on-demand"])$(RESET)")
+        svc_id = String(set_uod[1])
+        val_lower = lowercase(String(set_uod[2]))
+        if val_lower == "true" || val_lower == "1"
+            enabled = true
+        elseif val_lower == "false" || val_lower == "0"
+            enabled = false
+        else
+            println(stderr, "$(RED)Error: --set-unfreeze-on-demand requires true or false, got: $(set_uod[2])$(RESET)")
+            exit(1)
+        end
+        api_request_patch("/services/$(validate_resource_id(svc_id))", public_key, secret_key, data=Dict("unfreeze_on_demand" => enabled))
+        println("$(GREEN)Service unfreeze_on_demand set to $(enabled): $(svc_id)$(RESET)")
         return
     end
 
@@ -1213,6 +1223,10 @@ function cmd_service(args)
 
         if args["vcpu"] !== nothing
             payload["vcpu"] = args["vcpu"]
+        end
+
+        if get(args, "unfreeze-on-demand", false)
+            payload["unfreeze_on_demand"] = true
         end
 
         # Add input files
@@ -1984,10 +1998,11 @@ function main()
         "--resize"
             help = "Resize service (requires --vcpu N)"
         "--unfreeze-on-demand"
-            help = "Service ID to set unfreeze_on_demand for"
-        "--unfreeze-on-demand-value"
-            help = "Enable/disable unfreeze_on_demand (true or false)"
-            arg_type = Bool
+            help = "Enable auto-unfreeze on HTTP request when creating service"
+            action = :store_true
+        "--set-unfreeze-on-demand"
+            help = "Enable/disable auto-unfreeze on HTTP request (ID true|false)"
+            nargs = 2
         "--execute"
             help = "Execute command in service (ID CMD)"
             nargs = 2

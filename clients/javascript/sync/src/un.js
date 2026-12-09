@@ -2929,13 +2929,15 @@ SESSION COMMANDS:
 
 SERVICE COMMANDS:
   node un.js service --list              List all services
-  node un.js service --name <n> --ports <p> --bootstrap <cmd>
+  node un.js service --name <n> --ports <p> --bootstrap <cmd> [--unfreeze-on-demand]
                                          Create new service
   node un.js service --info <id>         Get service details
   node un.js service --logs <id>         Get service logs
   node un.js service --tail <id>         Get last 9000 lines
   node un.js service --freeze <id>       Pause service
   node un.js service --unfreeze <id>     Resume service
+  node un.js service --set-unfreeze-on-demand <id> <true|false>
+                                         Set auto-unfreeze on HTTP request
   node un.js service --destroy <id>      Delete service
   node un.js service --lock <id>         Prevent deletion
   node un.js service --unlock <id>       Allow deletion
@@ -3058,6 +3060,9 @@ function parseArgs(args) {
     type: null,
     bootstrap: null,
     bootstrapFile: null,
+    unfreezeOnDemand: false,
+    setUnfreezeOnDemand: null,
+    setUnfreezeOnDemandVal: null,
     envFile: null,
     info: null,
     logs: null,
@@ -3225,6 +3230,25 @@ function parseArgs(args) {
     } else if (arg === '--unfreeze') {
       result.unfreeze = requireArg(args, i++, arg);
       i++;
+    } else if (arg === '--unfreeze-on-demand') {
+      result.unfreezeOnDemand = true;
+      i++;
+    } else if (arg === '--set-unfreeze-on-demand') {
+      if (i + 2 >= args.length || !args[i + 1]) {
+        console.error('Error: --set-unfreeze-on-demand requires ID and true|false');
+        process.exit(2);
+      }
+      result.setUnfreezeOnDemand = args[i + 1];
+      const rawVal = String(args[i + 2]).toLowerCase();
+      if (rawVal === 'true' || rawVal === '1') {
+        result.setUnfreezeOnDemandVal = true;
+      } else if (rawVal === 'false' || rawVal === '0') {
+        result.setUnfreezeOnDemandVal = false;
+      } else {
+        console.error(`Error: --set-unfreeze-on-demand requires true or false, got '${args[i + 2]}'`);
+        process.exit(2);
+      }
+      i += 3;
     } else if (arg === '--boost') {
       result.boost = requireArg(args, i++, arg);
       i++;
@@ -3677,6 +3701,13 @@ async function handleService(opts) {
     return;
   }
 
+  // Set unfreeze-on-demand
+  if (opts.setUnfreezeOnDemand) {
+    await setUnfreezeOnDemand(opts.setUnfreezeOnDemand, opts.setUnfreezeOnDemandVal, pk, sk);
+    console.log(`Service ${opts.setUnfreezeOnDemand} unfreeze_on_demand set to ${opts.setUnfreezeOnDemandVal}.`);
+    return;
+  }
+
   // Destroy service
   if (opts.destroy) {
     await deleteService(opts.destroy, pk, sk);
@@ -3829,6 +3860,7 @@ async function handleService(opts) {
       serviceOpts.serviceType = opts.type;
     }
     if (opts.os) serviceOpts.os = opts.os;
+    if (opts.unfreezeOnDemand) serviceOpts.unfreezeOnDemand = true;
     // Build input_files from -f/-F args
     const serviceInputFiles = [];
     for (const fpath of opts.files || []) {

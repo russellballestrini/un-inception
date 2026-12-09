@@ -3129,7 +3129,11 @@ pub fn main() !u8 {
                 svc_env_file = args[i];
             } else if (mem.eql(u8, args[i], "--unfreeze-on-demand")) {
                 unfreeze_on_demand = true;
-            } else if (mem.eql(u8, args[i], "--set-unfreeze-on-demand") and i + 2 < args.len) {
+            } else if (mem.eql(u8, args[i], "--set-unfreeze-on-demand")) {
+                if (i + 2 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-' or args[i + 2].len == 0) {
+                    std.debug.print("{s}Error: --set-unfreeze-on-demand requires <service_id> <true|false>{s}\n", .{ RED, RESET });
+                    return 1;
+                }
                 i += 1;
                 set_unfreeze_on_demand_id = args[i];
                 i += 1;
@@ -3390,10 +3394,18 @@ pub fn main() !u8 {
             std.debug.print("\n{s}Service resized to {d} vCPU, {d} GB RAM{s}\n", .{ GREEN, vcpu, ram, RESET });
         } else if (set_unfreeze_on_demand_id) |svc_id| {
             // Handle set-unfreeze-on-demand
-            const enabled = if (set_unfreeze_on_demand_enabled) |e|
-                mem.eql(u8, e, "true") or mem.eql(u8, e, "1")
-            else
-                false;
+            const enabled_arg = set_unfreeze_on_demand_enabled orelse {
+                std.debug.print("{s}Error: --set-unfreeze-on-demand requires <service_id> <true|false>{s}\n", .{ RED, RESET });
+                return 1;
+            };
+            const enabled = if (std.ascii.eqlIgnoreCase(enabled_arg, "true") or mem.eql(u8, enabled_arg, "1"))
+                true
+            else if (std.ascii.eqlIgnoreCase(enabled_arg, "false") or mem.eql(u8, enabled_arg, "0"))
+                false
+            else {
+                std.debug.print("{s}Error: --set-unfreeze-on-demand requires true or false, got: {s}{s}\n", .{ RED, enabled_arg, RESET });
+                return 1;
+            };
             const enabled_str = if (enabled) "true" else "false";
             const json = try std.fmt.allocPrint(allocator, "{{\"unfreeze_on_demand\":{s}}}", .{enabled_str});
             defer allocator.free(json);

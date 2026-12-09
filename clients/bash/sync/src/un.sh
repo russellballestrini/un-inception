@@ -2250,6 +2250,8 @@ cmd_service() {
     local svc_vcpu=""
     local svc_network=""
     local svc_unfreeze=""
+    local uod_enabled=""
+    local uod_lower=""
     local exec_cmd=""
     local dump_bootstrap_file=""
     local dump_file=""
@@ -2326,6 +2328,24 @@ cmd_service() {
                 svc_network="$2"; shift
                 ;;
             --unfreeze-on-demand) svc_unfreeze="true" ;;
+            --set-unfreeze-on-demand)
+                if [ $# -lt 3 ] || [ -z "$2" ] || [ -z "$3" ]; then
+                    echo -e "${RED}Error: --set-unfreeze-on-demand requires service ID and true|false${RESET}" >&2
+                    exit 1
+                fi
+                action="set-unfreeze-on-demand"
+                target="$2"
+                uod_lower=$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')
+                case "$uod_lower" in
+                    true|1) uod_enabled="true" ;;
+                    false|0) uod_enabled="false" ;;
+                    *)
+                        echo -e "${RED}Error: --set-unfreeze-on-demand requires true/false or 1/0, got: $3${RESET}" >&2
+                        exit 1
+                        ;;
+                esac
+                shift 2
+                ;;
             --name) name="$2"; shift ;;
             --ports) ports="$2"; shift ;;
             --domains) domains="$2"; shift ;;
@@ -2511,6 +2531,10 @@ cmd_service() {
             service_resize "$target" "$svc_vcpu" >/dev/null || exit 1
             echo -e "${GREEN}Service resized to $svc_vcpu vCPU, $((svc_vcpu * 2)) GB RAM: $target${RESET}"
             ;;
+        set-unfreeze-on-demand)
+            service_set_unfreeze_on_demand "$target" "$uod_enabled" >/dev/null || exit 1
+            echo -e "${GREEN}Service unfreeze_on_demand set to $uod_enabled: $target${RESET}"
+            ;;
         snapshot)
             local result
             result=$(snapshot_service "$target" "$snapshot_name" "$hot") || exit 1
@@ -2530,7 +2554,7 @@ cmd_service() {
                 echo -e "${GREEN}Service created${RESET}"
                 echo "$result" | jq -r '"ID: \(.service_id // .id)\nName: \(.name)"'
             else
-                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--name NAME" >&2
+                echo "Usage: bash un.sh service --list|--info ID|--destroy ID|--logs ID|--tail ID|--execute ID CMD|--dump-bootstrap ID [FILE] [--dump-file FILE]|--redeploy ID|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--name NAME [--unfreeze-on-demand]" >&2
                 exit 1
             fi
             ;;

@@ -1020,7 +1020,7 @@ namespace eval Un {
             content [::json::write string $b64]]
     }
 
-    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""} {vcpu ""} {env_pairs ""} {env_file_content ""} {network_mode ""} {input_files ""}} {
+    proc service_create {name {ports ""} {bootstrap ""} {public_key ""} {secret_key ""} {target_os ""} {domains ""} {service_type ""} {bootstrap_content ""} {vcpu ""} {env_pairs ""} {env_file_content ""} {network_mode ""} {input_files ""} {unfreeze_on_demand ""}} {
         set body [::json::write object name [::json::write string $name]]
         set body [with_os $body $target_os]
         if {$ports ne ""} {
@@ -1087,6 +1087,18 @@ namespace eval Un {
             }
             set body [string range [string trimright $body] 0 end-1]
             append body ",\"input_files\":[::json::write array {*}$file_items]\}"
+        }
+        if {$unfreeze_on_demand ne ""} {
+            set uod_lower [string tolower $unfreeze_on_demand]
+            if {$uod_lower eq "true" || $uod_lower eq "1"} {
+                set body [string range [string trimright $body] 0 end-1]
+                append body ",\"unfreeze_on_demand\":true\}"
+            } elseif {$uod_lower eq "false" || $uod_lower eq "0"} {
+                set body [string range [string trimright $body] 0 end-1]
+                append body ",\"unfreeze_on_demand\":false\}"
+            } else {
+                error "Invalid unfreeze_on_demand value: must be true or false"
+            }
         }
         return [api_request_json "/services" "POST" $body $public_key $secret_key]
     }
@@ -2049,6 +2061,8 @@ Requires a partner API key with log access enabled."
         set env_file_content ""
         set network_mode ""
         set input_files {}
+        set unfreeze_on_demand ""
+        set uod_enabled ""
 
         for {set i 0} {$i < [llength $args]} {incr i} {
             set arg [lindex $args $i]
@@ -2166,6 +2180,32 @@ Requires a partner API key with log access enabled."
                 --type { incr i; set service_type [require_arg $args $i $arg] }
                 --bootstrap { incr i; set bootstrap [require_arg $args $i $arg] }
                 --bootstrap-file { incr i; set bootstrap_file [require_arg $args $i $arg] }
+                --unfreeze-on-demand { set unfreeze_on_demand "true" }
+                --set-unfreeze-on-demand {
+                    if {$i + 2 >= [llength $args]} {
+                        puts stderr "${RED}Error: --set-unfreeze-on-demand requires service ID and true|false${RESET}"
+                        exit 1
+                    }
+                    incr i
+                    set svc_id [lindex $args $i]
+                    incr i
+                    set raw_val [lindex $args $i]
+                    if {$svc_id eq "" || $raw_val eq ""} {
+                        puts stderr "${RED}Error: --set-unfreeze-on-demand requires service ID and true|false${RESET}"
+                        exit 1
+                    }
+                    set lower_val [string tolower $raw_val]
+                    if {$lower_val eq "true" || $lower_val eq "1"} {
+                        set uod_enabled "true"
+                    } elseif {$lower_val eq "false" || $lower_val eq "0"} {
+                        set uod_enabled "false"
+                    } else {
+                        puts stderr "${RED}Error: --set-unfreeze-on-demand requires true/false or 1/0, got: $raw_val${RESET}"
+                        exit 1
+                    }
+                    set action "set-unfreeze-on-demand"
+                    set target $svc_id
+                }
             }
         }
 
@@ -2335,6 +2375,10 @@ Requires a partner API key with log access enabled."
                 service_resize $target $svc_vcpu
                 puts "${GREEN}Service resized to $svc_vcpu vCPU, [expr {$svc_vcpu * 2}] GB RAM: $target${RESET}"
             }
+            set-unfreeze-on-demand {
+                service_set_unfreeze_on_demand $target $uod_enabled
+                puts "${GREEN}Service unfreeze_on_demand set to $uod_enabled: $target${RESET}"
+            }
             snapshot {
                 set result [snapshot_service $target $snap_name $hot]
                 puts "${GREEN}Snapshot created${RESET}"
@@ -2346,11 +2390,11 @@ Requires a partner API key with log access enabled."
                         puts stderr "${RED}Error: --vcpu must be between 1 and 8, got: $svc_vcpu${RESET}"
                         exit 1
                     }
-                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content $svc_vcpu $env_pairs $env_file_content $network_mode $input_files]
+                    set result [service_create $name $ports $bootstrap "" "" "" $domains $service_type $bootstrap_content $svc_vcpu $env_pairs $env_file_content $network_mode $input_files $unfreeze_on_demand]
                     puts "${GREEN}Service created${RESET}"
                     puts $result
                 } else {
-                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
+                    puts stderr "Usage: un.tcl service --list|--info ID|--destroy ID|--logs ID|--tail ID|--redeploy ID \[--bootstrap CMD\] \[--bootstrap-file FILE\] \[-f FILE\]|--execute ID CMD|--dump-bootstrap ID \[FILE\] \[--dump-file FILE\]|--resize ID -v N|--set-unfreeze-on-demand ID true|false|--snapshot ID \[--snapshot-name NAME\] \[--hot\]|--name NAME \[--ports P\] \[--domains D\] \[--type T\] \[--vcpu N\] \[-n MODE\] \[--unfreeze-on-demand\] \[-f FILE\] \[-e KEY=VAL\] \[--env-file FILE\] \[--bootstrap CMD\] \[--bootstrap-file FILE\]"
                     exit 1
                 }
             }

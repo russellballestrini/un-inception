@@ -4338,6 +4338,7 @@ public class UnsandboxAsync {
         System.out.println("  --bootstrap CMD       Bootstrap command");
         System.out.println("  --bootstrap-file FILE Upload local file as bootstrap script");
         System.out.println("  --type TYPE           Service type (minecraft/mumble/teamspeak/source/tcp/udp)");
+        System.out.println("  --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)");
         System.out.println("  -e, --env KEY=VAL     Set environment variable (repeatable)");
         System.out.println("  --env-file FILE       Load .env file content into service");
         System.out.println("  -v, --vcpu N          vCPU count (1-8)");
@@ -4346,6 +4347,7 @@ public class UnsandboxAsync {
         System.out.println("  --tail ID             Get last 9000 lines of logs");
         System.out.println("  --freeze ID           Pause service");
         System.out.println("  --unfreeze ID         Resume service");
+        System.out.println("  --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service");
         System.out.println("  --destroy ID          Delete service");
         System.out.println("  --lock ID             Prevent deletion");
         System.out.println("  --unlock ID           Allow deletion");
@@ -4934,6 +4936,9 @@ public class UnsandboxAsync {
         String tailId = null;
         String freezeId = null;
         String unfreezeId = null;
+        String setUnfreezeOnDemandId = null;
+        Boolean setUnfreezeOnDemandVal = null;
+        boolean unfreezeOnDemand = false;
         String destroyId = null;
         String lockId = null;
         String unlockId = null;
@@ -5040,6 +5045,26 @@ public class UnsandboxAsync {
                     System.exit(2);
                 }
                 unfreezeId = args.get(++i);
+                i++;
+            } else if (arg.equals("--unfreeze-on-demand")) {
+                unfreezeOnDemand = true;
+                i++;
+            } else if (arg.equals("--set-unfreeze-on-demand")) {
+                if (i + 2 >= args.size()) {
+                    System.err.println("Error: --set-unfreeze-on-demand requires ID and true|false");
+                    System.exit(2);
+                }
+                setUnfreezeOnDemandId = args.get(++i);
+                String rawVal = args.get(++i);
+                String lowerVal = rawVal.toLowerCase(java.util.Locale.ROOT);
+                if (lowerVal.equals("true") || lowerVal.equals("1")) {
+                    setUnfreezeOnDemandVal = Boolean.TRUE;
+                } else if (lowerVal.equals("false") || lowerVal.equals("0")) {
+                    setUnfreezeOnDemandVal = Boolean.FALSE;
+                } else {
+                    System.err.println("Error: --set-unfreeze-on-demand expects true|false (or 1|0), got: " + rawVal);
+                    System.exit(2);
+                }
                 i++;
             } else if (arg.equals("--destroy")) {
                 if (i + 1 >= args.size()) {
@@ -5249,6 +5274,15 @@ public class UnsandboxAsync {
         } else if (unfreezeId != null) {
             unfreezeService(unfreezeId, publicKey, secretKey).get();
             System.out.println("Service unfrozen: " + unfreezeId);
+        } else if (setUnfreezeOnDemandId != null && setUnfreezeOnDemandVal != null) {
+            try {
+                validatePathSegment(setUnfreezeOnDemandId, "serviceId");
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error: " + e.getMessage());
+                System.exit(1);
+            }
+            setUnfreezeOnDemand(setUnfreezeOnDemandId, setUnfreezeOnDemandVal, publicKey, secretKey).get();
+            System.out.println("Service unfreeze_on_demand set to " + setUnfreezeOnDemandVal + ": " + setUnfreezeOnDemandId);
         } else if (destroyId != null) {
             deleteService(destroyId, publicKey, secretKey).get();
             System.out.println("Service destroyed: " + destroyId);
@@ -5396,7 +5430,7 @@ public class UnsandboxAsync {
                 }
                 createVcpu = vcpu;
             }
-            Map<String, Object> result = createService(name, ports, bootstrap, false, targetOs,
+            Map<String, Object> result = createService(name, ports, bootstrap, unfreezeOnDemand, targetOs,
                 domainList.isEmpty() ? null : domainList, serviceType, bootstrapContent,
                 inputFiles, createVcpu, envMap.isEmpty() ? null : envMap, envFileContent, networkMode,
                 publicKey, secretKey).get();

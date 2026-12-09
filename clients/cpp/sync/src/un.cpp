@@ -1377,7 +1377,7 @@ bool service_env_delete(const string& service_id, const string& public_key, cons
 }
 
 void set_unfreeze_on_demand(const string& service_id, bool enabled, const string& public_key, const string& secret_key) {
-    if (!safe_path_id(service_id)) { cerr << RED << "Error: invalid service_id" << RESET << endl; return; }
+    require_path_id(service_id);
     string path = "/services/" + service_id;
     string enabled_str = enabled ? "true" : "false";
     string body = "{\"unfreeze_on_demand\":" + enabled_str + "}";
@@ -4278,11 +4278,11 @@ int main(int argc, char* argv[]) {
                 set_unfreeze_on_demand_enabled = parse_bool_flag("--enabled", argv[++i]);
             }
             else if (arg == "--unfreeze-on-demand") {
-                if (i+1 >= argc) {
-                    cerr << RED << "Error: --unfreeze-on-demand requires true or false" << RESET << endl;
-                    return 1;
+                if (i+1 < argc && argv[i+1][0] != '-') {
+                    unfreeze_on_demand = parse_bool_flag("--unfreeze-on-demand", argv[++i]);
+                } else {
+                    unfreeze_on_demand = 1;
                 }
-                unfreeze_on_demand = parse_bool_flag("--unfreeze-on-demand", argv[++i]);
             }
             else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
             else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass

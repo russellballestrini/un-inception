@@ -2568,9 +2568,9 @@ def main
     opts.on("--tail=ID", "Get last 9000 lines of service logs") { |id| args[:tail] = id }
     opts.on("--freeze=ID", "Freeze service/session") { |id| args[:sleep] = id }
     opts.on("--unfreeze=ID", "Unfreeze service/session") { |id| args[:wake] = id }
-    opts.on("--unfreeze-on-demand=ID", "Set unfreeze-on-demand for service") { |id| args[:unfreeze_on_demand] = id }
-    opts.on("--unfreeze-on-demand-enabled=BOOL", "Enable/disable unfreeze-on-demand (default: true)") { |b| args[:unfreeze_on_demand_enabled] = b.downcase == "true" }
-    opts.on("--with-unfreeze-on-demand", "Enable unfreeze-on-demand when creating service") { args[:create_unfreeze_on_demand] = true }
+    opts.on("--unfreeze-on-demand", "Enable unfreeze-on-demand when creating service") { args[:create_unfreeze_on_demand] = true }
+    opts.on("--with-unfreeze-on-demand", "Enable unfreeze-on-demand when creating service (alias)") { args[:create_unfreeze_on_demand] = true }
+    opts.on("--set-unfreeze-on-demand=ID", "Set unfreeze-on-demand for service (ID true|false)") { |_id| }
     opts.on("--destroy=ID", "Destroy service") { |id| args[:destroy] = id }
     opts.on("--execute=ID", "Execute command in service/session") { |id| args[:execute] = id }
     opts.on("--command=CMD", "Command to execute (with --execute)") { |cmd| args[:command] = cmd }
@@ -3123,8 +3123,58 @@ def main
     end
   end
 
+  parse_argv = [] of String
+  pre_i = 0
+  while pre_i < ARGV.size
+    tok = ARGV[pre_i]
+    if tok == "--"
+      while pre_i < ARGV.size
+        parse_argv << ARGV[pre_i]
+        pre_i += 1
+      end
+    elsif tok == "--set-unfreeze-on-demand"
+      if pre_i + 2 >= ARGV.size
+        STDERR.puts "#{RED}Error: --set-unfreeze-on-demand requires ID and true|false#{RESET}"
+        exit 1
+      end
+      args[:unfreeze_on_demand] = ARGV[pre_i + 1]
+      raw_uod = ARGV[pre_i + 2]
+      case raw_uod.downcase
+      when "true", "1"
+        args[:unfreeze_on_demand_enabled] = true
+      when "false", "0"
+        args[:unfreeze_on_demand_enabled] = false
+      else
+        STDERR.puts "#{RED}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: #{raw_uod}#{RESET}"
+        exit 1
+      end
+      pre_i += 3
+    elsif tok.starts_with?("--set-unfreeze-on-demand=")
+      uod_id = tok["--set-unfreeze-on-demand=".size..]
+      if uod_id.empty? || pre_i + 1 >= ARGV.size
+        STDERR.puts "#{RED}Error: --set-unfreeze-on-demand requires ID and true|false#{RESET}"
+        exit 1
+      end
+      args[:unfreeze_on_demand] = uod_id
+      raw_uod = ARGV[pre_i + 1]
+      case raw_uod.downcase
+      when "true", "1"
+        args[:unfreeze_on_demand_enabled] = true
+      when "false", "0"
+        args[:unfreeze_on_demand_enabled] = false
+      else
+        STDERR.puts "#{RED}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: #{raw_uod}#{RESET}"
+        exit 1
+      end
+      pre_i += 2
+    else
+      parse_argv << tok
+      pre_i += 1
+    end
+  end
+
   begin
-    parser.parse
+    parser.parse(parse_argv)
   rescue ex : OptionParser::MissingOption
     STDERR.puts "#{RED}Error: #{ex.message}#{RESET}"
     exit 1

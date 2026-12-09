@@ -7977,5 +7977,159 @@ if [ -n "$w64_uod_hits" ]; then
     fail=1
 fi
 
+# Wave 65-1: all 51 primary SDKs must support --set-unfreeze-on-demand,
+# standalone --unfreeze-on-demand, and wire field unfreeze_on_demand in
+# non-comment code.
+w65_uod_parity_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w65_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--([[:space:]]|$|-)|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        {
+            if (is_comment($0)) next
+            if ($0 ~ /--set-unfreeze-on-demand([^A-Za-z0-9_-]|$)/) has_set_uod = 1
+            if ($0 ~ /(^|[^A-Za-z0-9_-])--unfreeze-on-demand([^A-Za-z0-9_-]|$)/) has_uod_flag = 1
+            if ($0 ~ /unfreeze_on_demand/) has_wire_key = 1
+        }
+        END {
+            miss = ""
+            if (!has_set_uod) miss = "--set-unfreeze-on-demand"
+            if (!has_uod_flag) miss = (miss != "" ? miss ", " : "") "--unfreeze-on-demand"
+            if (!has_wire_key) miss = (miss != "" ? miss ", " : "") "unfreeze_on_demand"
+            if (miss != "") print FILENAME ": missing " miss
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w65_res" ] && w65_uod_parity_hits="${w65_uod_parity_hits}${w65_res}
+"
+done
+if [ -n "$w65_uod_parity_hits" ]; then
+    echo "FAIL: primary SDK missing --set-unfreeze-on-demand / --unfreeze-on-demand / unfreeze_on_demand parity (Wave 65-1)"
+    printf '%s' "$w65_uod_parity_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 65-2: strict boolean & positional regression guards for --set-unfreeze-on-demand.
+w65_bool_hits=""
+if [ -f clients/awk/sync/src/un.awk ]; then
+    w65_awk=$(awk '
+        BEGIN { in_blk = 0; found = 0; depth = 0; opened = 0; bad = 0; has_false = 0; has_exit = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*#/) next
+            if (index(line, "(set_uod_enabled == \"true\")") > 0) bad = 1
+            if (!in_blk && line ~ /ARGV\[2\][[:space:]]*==[[:space:]]*"--set-unfreeze-on-demand"/) {
+                in_blk = 1; found = 1; depth = 1; opened = 1; next
+            }
+            if (in_blk) {
+                if (line ~ /"false"/) has_false = 1
+                if (line ~ /exit[[:space:]]+1/) has_exit = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_blk = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing --set-unfreeze-on-demand handler"
+            if (bad) print FILENAME ": bare (set_uod_enabled == \"true\") silently coerces invalid booleans"
+            if (found && !has_false) print FILENAME ": --set-unfreeze-on-demand missing explicit \"false\" check"
+            if (found && !has_exit) print FILENAME ": --set-unfreeze-on-demand missing exit 1 validation"
+        }
+    ' clients/awk/sync/src/un.awk 2>/dev/null)
+    [ -n "$w65_awk" ] && w65_bool_hits="${w65_bool_hits}${w65_awk}
+"
+fi
+if [ -f clients/fortran/sync/src/un.f90 ]; then
+    w65_f90=$(awk '
+        /subroutine handle_service\(/ { in_hs = 1 }
+        in_hs && !on && /trim\(operation\) == '\''set-unfreeze-on-demand'\''/ { on = 1; next }
+        on {
+            if (/^[[:space:]]*(else([[:space:]]|$)|end if)/) exit
+            if (/^[[:space:]]*!/) next
+            if (index($0, "*) ENABLED=false;;") > 0) {
+                print FILENAME ":" NR ": set-unfreeze-on-demand silently coerces invalid values via *) ENABLED=false;;"
+            }
+        }
+        in_hs && /end subroutine handle_service/ { exit }
+    ' clients/fortran/sync/src/un.f90 2>/dev/null)
+    [ -n "$w65_f90" ] && w65_bool_hits="${w65_bool_hits}${w65_f90}
+"
+fi
+if [ -f clients/cpp/sync/src/un.cpp ]; then
+    w65_cpp=$(w39_brace_body clients/cpp/sync/src/un.cpp '^void set_unfreeze_on_demand\(' | awk '
+        BEGIN { bad = 0; in_guard = 0 }
+        {
+            if ($0 ~ /^[[:space:]]*(\/\/|\/\*|\*)/) next
+            if ($0 ~ /![[:space:]]*safe_path_id[[:space:]]*\([[:space:]]*service_id[[:space:]]*\)/) {
+                if ($0 ~ /return[[:space:]]*;/ && $0 !~ /exit[[:space:]]*\(/) bad = 1
+                else in_guard = 1
+                next
+            }
+            if (in_guard) {
+                if ($0 ~ /exit[[:space:]]*\(/) { in_guard = 0; next }
+                if ($0 ~ /return[[:space:]]*;/) { bad = 1; in_guard = 0; next }
+                if ($0 ~ /\}/) in_guard = 0
+            }
+        }
+        END {
+            if (bad) print "clients/cpp/sync/src/un.cpp: set_unfreeze_on_demand returns without exiting on !safe_path_id(service_id)"
+        }
+    ' 2>/dev/null)
+    [ -n "$w65_cpp" ] && w65_bool_hits="${w65_bool_hits}${w65_cpp}
+"
+fi
+w65_forbid_line() {
+    local file="$1" pat="$2" cmt="$3"
+    [ -f "$file" ] || return 0
+    local hit
+    hit=$(grep -nHF -- "$pat" "$file" 2>/dev/null | grep -vE -- "$cmt" || true)
+    [ -n "$hit" ] && w65_bool_hits="${w65_bool_hits}${hit}
+"
+}
+w65_forbid_line clients/clojure/sync/src/un.clj '(= v2 "true")' '^[^:]+:[0-9]+:[[:space:]]*;'
+w65_forbid_line clients/fsharp/sync/src/un.fs 'enabledStr = "true" ||' '^[^:]+:[0-9]+:[[:space:]]*//'
+w65_forbid_line clients/nim/sync/src/un.nim 'setUnfreezeOnDemandEnabled == "true" or' '^[^:]+:[0-9]+:[[:space:]]*#'
+w65_forbid_line clients/ocaml/sync/src/un.ml 'enabled_str = "true" ||' '^[^:]+:[0-9]+:[[:space:]]*\(\*'
+w65_forbid_line clients/perl/sync/src/un.pl '=~ /^(true|1)$/i' '^[^:]+:[0-9]+:[[:space:]]*#'
+w65_forbid_line clients/r/sync/src/un.r 'set_unfreeze_on_demand_val %in% c("true", "1")' '^[^:]+:[0-9]+:[[:space:]]*#'
+w65_forbid_line clients/v/sync/src/un.v "set_unfreeze_on_demand_enabled == 'true' ||" '^[^:]+:[0-9]+:[[:space:]]*//'
+w65_forbid_line clients/php/sync/src/un.php "in_array(\$serviceOpts['set_unfreeze_on_demand_enabled'], ['true', '1'], true)" '^[^:]+:[0-9]+:[[:space:]]*(//|#|/?\*)'
+w65_forbid_line clients/php/async/src/UnsandboxAsync.php "in_array(\$serviceOpts['set_unfreeze_on_demand_enabled'], ['true', '1'], true)" '^[^:]+:[0-9]+:[[:space:]]*(//|#|/?\*)'
+if [ -n "$w65_bool_hits" ]; then
+    echo "FAIL: --set-unfreeze-on-demand strict boolean or path-id guard failed (Wave 65-2)"
+    printf '%s' "$w65_bool_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 65-3: standalone --unfreeze-on-demand create flag regression guards.
+w65_create_hits=""
+if [ -f clients/cobol/sync/src/un.cob ]; then
+    w65_cob=$(grep -nHF 'ACCEPT WS-UNFREEZE-ON-DEMAND FROM ARGUMENT-VALUE' clients/cobol/sync/src/un.cob 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*\*>' || true)
+    [ -n "$w65_cob" ] && w65_create_hits="${w65_create_hits}${w65_cob}
+"
+fi
+if [ -f clients/cpp/sync/src/un.cpp ]; then
+    w65_cpp_uod=$(grep -nHF 'Error: --unfreeze-on-demand requires true or false' clients/cpp/sync/src/un.cpp 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)' || true)
+    [ -n "$w65_cpp_uod" ] && w65_create_hits="${w65_create_hits}${w65_cpp_uod}
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    w65_cr_uod=$(grep -nHF -- '--unfreeze-on-demand=ID' clients/crystal/sync/src/un.cr 2>/dev/null \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)
+    [ -n "$w65_cr_uod" ] && w65_create_hits="${w65_create_hits}${w65_cr_uod}
+"
+fi
+if [ -n "$w65_create_hits" ]; then
+    echo "FAIL: standalone --unfreeze-on-demand create guard failed (Wave 65-3)"
+    printf '%s' "$w65_create_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

@@ -1823,8 +1823,12 @@ service_command(["--resize", ServiceId, "--vcpu", VcpuStr | _]) ->
 service_command(["--resize", ServiceId, "-v", VcpuStr | _]) ->
     cli_service_resize(ServiceId, VcpuStr);
 
-service_command(["--set-unfreeze-on-demand", ServiceId, EnabledStr | _]) ->
+service_command(["--set-unfreeze-on-demand", [First | _] = ServiceId, EnabledStr | _]) when First =/= $- ->
     cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr);
+
+service_command(["--set-unfreeze-on-demand" | _]) ->
+    io:format(standard_error, "\033[31mError: --set-unfreeze-on-demand requires <service_id> <true|false>\033[0m~n", []),
+    halt(1);
 
 service_command(["--execute", ServiceId, "--command", Command | _]) ->
     ApiKey = get_api_key(),
@@ -2033,9 +2037,13 @@ service_command(Args) ->
                 undefined -> "";
                 T -> ",\"service_type\":\"" ++ escape_json(T) ++ "\""
             end,
+            UnfreezeOnDemandJson = case has_unfreeze_on_demand_flag(Args) of
+                true -> ",\"unfreeze_on_demand\":true";
+                false -> ""
+            end,
             InputFilesJson = build_input_files_json(InputFiles),
             DomainsJson = domains_json(get_service_domains(Args)),
-            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ NetworkJson ++ VcpuJson ++ TypeJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
+            Json = "{\"name\":\"" ++ escape_json(Name) ++ "\"" ++ PortsJson ++ BootstrapJson ++ BootstrapContentJson ++ NetworkJson ++ VcpuJson ++ TypeJson ++ UnfreezeOnDemandJson ++ InputFilesJson ++ DomainsJson ++ cli_os_json() ++ "}",
             TmpFile = write_temp_file(Json),
             Response = curl_post(ApiKey, "/services", TmpFile),
             file:delete(TmpFile),
@@ -3817,14 +3825,16 @@ cli_service_resize(ServiceId, VcpuStr) ->
     io:format("\033[32mService resized to ~B vCPU, ~B GB RAM\033[0m~n", [Vcpu, Ram]).
 
 cli_service_set_unfreeze_on_demand(ServiceId, EnabledStr) ->
-    ApiKey = get_api_key(),
     Enabled = case string:lowercase(EnabledStr) of
         "true" -> "true";
         "1" -> "true";
-        "yes" -> "true";
-        "on" -> "true";
-        _ -> "false"
+        "false" -> "false";
+        "0" -> "false";
+        _ ->
+            io:format(standard_error, "\033[31mError: --set-unfreeze-on-demand requires true or false, got: ~s\033[0m~n", [EnabledStr]),
+            halt(1)
     end,
+    ApiKey = get_api_key(),
     Json = "{\"unfreeze_on_demand\":" ++ Enabled ++ "}",
     TmpFile = write_temp_file(Json),
     _ = curl_patch(ApiKey, "/services/" ++ rid(ServiceId), TmpFile),
@@ -3949,6 +3959,10 @@ domains_json(Domains) ->
 get_service_type([]) -> undefined;
 get_service_type(["--type", Type | _]) -> Type;
 get_service_type([_ | Rest]) -> get_service_type(Rest).
+
+has_unfreeze_on_demand_flag([]) -> false;
+has_unfreeze_on_demand_flag(["--unfreeze-on-demand" | _]) -> true;
+has_unfreeze_on_demand_flag([_ | Rest]) -> has_unfreeze_on_demand_flag(Rest).
 
 get_input_files(Args) -> get_input_files(Args, []).
 

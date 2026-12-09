@@ -2061,6 +2061,7 @@ func printHelp() {
         --tail ID             Get last 9000 lines of logs
         --freeze ID           Pause service
         --unfreeze ID         Resume service
+        --set-unfreeze-on-demand ID true|false  Set unfreeze_on_demand for service
         --destroy ID          Delete service
         --lock ID             Prevent deletion
         --unlock ID           Allow deletion
@@ -2074,6 +2075,7 @@ func printHelp() {
         --ports PORTS         Comma-separated ports
         --bootstrap CMD       Bootstrap command
         --bootstrap-file FILE Bootstrap from file
+        --unfreeze-on-demand  Enable auto-unfreeze on HTTP request (with --name)
         --env-file FILE       Load env from .env file
 
     SERVICE-ENV ACTIONS:
@@ -2181,6 +2183,8 @@ class CLIArgs {
     var serviceType: String?
     var bootstrap: String?
     var bootstrapFile: String?
+    var unfreezeOnDemand: Bool = false
+    var setUnfreezeOnDemand: (String, Bool)?
     var envFile: String?
 
     // Snapshot options
@@ -2351,6 +2355,26 @@ class CLIArgs {
             case "--unfreeze":
                 i += 1
                 if i < args.count { unfreeze = args[i] }
+            case "--unfreeze-on-demand":
+                unfreezeOnDemand = true
+            case "--set-unfreeze-on-demand":
+                if i + 2 >= args.count {
+                    fputs("Error: --set-unfreeze-on-demand requires ID and true|false\n", stderr)
+                    exit(2)
+                }
+                i += 1
+                let uodId = args[i]
+                i += 1
+                let rawUodBool = args[i]
+                let lowerUodBool = rawUodBool.lowercased()
+                if lowerUodBool == "true" || lowerUodBool == "1" {
+                    setUnfreezeOnDemand = (uodId, true)
+                } else if lowerUodBool == "false" || lowerUodBool == "0" {
+                    setUnfreezeOnDemand = (uodId, false)
+                } else {
+                    fputs("Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: \(rawUodBool)\n", stderr)
+                    exit(2)
+                }
             case "--boost":
                 i += 1
                 if i < args.count { boost = args[i] }
@@ -2768,6 +2792,9 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
     } else if let unfreezeId = args.unfreeze {
         _ = try unfreezeService(unfreezeId, publicKey: pk, secretKey: sk)
         print("Service \(unfreezeId) unfrozen")
+    } else if let (uodId, uodEnabled) = args.setUnfreezeOnDemand {
+        _ = try setUnfreezeOnDemand(uodId, enabled: uodEnabled, publicKey: pk, secretKey: sk)
+        print("Service unfreeze_on_demand set to \(uodEnabled): \(uodId)")
     } else if let destroyId = args.destroy {
         _ = try deleteService(destroyId, publicKey: pk, secretKey: sk)
         print("Service \(destroyId) destroyed")
@@ -2871,6 +2898,7 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             customDomains: customDomains,
             vcpu: args.vcpu,
             serviceType: args.serviceType,
+            unfreezeOnDemand: args.unfreezeOnDemand,
             os: args.os,
             inputFiles: inputFiles,
             publicKey: pk,

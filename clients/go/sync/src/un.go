@@ -2957,6 +2957,7 @@ Options:
   --type TYPE            Service type (minecraft, tcp, udp)
   --bootstrap CMD        Bootstrap command
   --bootstrap-file FILE  Bootstrap from file
+  --unfreeze-on-demand   Enable auto-unfreeze on HTTP request (create)
   --env-file FILE        Load env from .env file
   -l, --list             List all services
   --info ID              Get service details
@@ -2964,6 +2965,7 @@ Options:
   --tail ID              Get last 9000 lines
   --freeze ID            Pause service
   --unfreeze ID          Resume service
+  --set-unfreeze-on-demand ID true|false  Set auto-unfreeze on HTTP request
   --destroy ID           Delete service
   --lock ID              Prevent deletion
   --unlock ID            Allow deletion
@@ -3784,6 +3786,16 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 		return ExitSuccess
 	}
 
+	// Set unfreeze-on-demand
+	if fs.setUnfreezeOnDemand != "" {
+		_, err := SetUnfreezeOnDemand(creds, fs.setUnfreezeOnDemand, fs.setUnfreezeOnDemandOn)
+		if err != nil {
+			return cliErrorFrom(err, ExitAPIError)
+		}
+		fmt.Printf("Service %s unfreeze_on_demand set to %t\n", fs.setUnfreezeOnDemand, fs.setUnfreezeOnDemandOn)
+		return ExitSuccess
+	}
+
 	// Destroy service
 	if fs.destroy != "" {
 		_, err := DeleteService(creds, fs.destroy)
@@ -3957,6 +3969,7 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 			serviceOpts.CustomDomains = splitCSV(fs.domains)
 		}
 		serviceOpts.ServiceType = fs.serviceType
+		serviceOpts.UnfreezeOnDemand = fs.unfreezeOnDemand
 
 		var vaultEnv map[string]string
 		if fs.envFile != "" {
@@ -3996,35 +4009,38 @@ func runService(creds *Credentials, args []string, opts *CLIOptions) int {
 }
 
 type serviceFlags struct {
-	name          string
-	ports         string
-	domains       string
-	serviceType   string
-	bootstrap     string
-	bootstrapFile string
-	envFile       string
-	list          bool
-	info          string
-	logs          string
-	tail          string
-	freeze        string
-	unfreeze      string
-	destroy       string
-	lock          string
-	unlock        string
-	resize        string
-	redeploy      string
-	execute       string
-	executeCmd    string
-	dumpBootstrap string
-	dumpFile      string
-	parseErr      string
-	snapshot      string
-	snapshotName  string
-	hot           bool
-	envCmd        string
-	envID         string
-	help          bool
+	name                  string
+	ports                 string
+	domains               string
+	serviceType           string
+	bootstrap             string
+	bootstrapFile         string
+	envFile               string
+	list                  bool
+	info                  string
+	logs                  string
+	tail                  string
+	freeze                string
+	unfreeze              string
+	setUnfreezeOnDemand   string
+	setUnfreezeOnDemandOn bool
+	unfreezeOnDemand      bool
+	destroy               string
+	lock                  string
+	unlock                string
+	resize                string
+	redeploy              string
+	execute               string
+	executeCmd            string
+	dumpBootstrap         string
+	dumpFile              string
+	parseErr              string
+	snapshot              string
+	snapshotName          string
+	hot                   bool
+	envCmd                string
+	envID                 string
+	help                  bool
 }
 
 func parseServiceFlags(args []string, fs *serviceFlags) {
@@ -4093,6 +4109,24 @@ func parseServiceFlags(args []string, fs *serviceFlags) {
 				fs.unfreeze = args[i+1]
 				i++
 			}
+		case "--unfreeze-on-demand":
+			fs.unfreezeOnDemand = true
+		case "--set-unfreeze-on-demand":
+			if i+2 >= len(args) || args[i+1] == "" {
+				fs.parseErr = "--set-unfreeze-on-demand requires ID and true|false"
+				return
+			}
+			fs.setUnfreezeOnDemand = args[i+1]
+			switch strings.ToLower(args[i+2]) {
+			case "true", "1":
+				fs.setUnfreezeOnDemandOn = true
+			case "false", "0":
+				fs.setUnfreezeOnDemandOn = false
+			default:
+				fs.parseErr = fmt.Sprintf("--set-unfreeze-on-demand requires true or false, got %q", args[i+2])
+				return
+			}
+			i += 2
 		case "--destroy":
 			if i+1 < len(args) {
 				fs.destroy = args[i+1]

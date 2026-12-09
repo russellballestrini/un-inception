@@ -3174,10 +3174,27 @@ void cmdService(NSArray* args) {
                 vcpu = UNParseVcpuCLI(arg, args, &i);
             } else if ([arg isEqualToString:@"--unfreeze-on-demand"]) {
                 unfreezeOnDemand = YES;
-            } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"] && i + 2 < [args count]) {
+            } else if ([arg isEqualToString:@"--set-unfreeze-on-demand"]) {
+                if (i + 2 >= [args count]) {
+                    fprintf(stderr, "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
                 setUnfreezeOnDemandId = [args objectAtIndex:++i];
                 NSString* enabledStr = [args objectAtIndex:++i];
-                setUnfreezeOnDemandEnabled = [enabledStr isEqualToString:@"true"] || [enabledStr isEqualToString:@"1"];
+                if ([setUnfreezeOnDemandId length] == 0 || [setUnfreezeOnDemandId hasPrefix:@"-"] || [enabledStr length] == 0) {
+                    fprintf(stderr, "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                NSString* lower = [enabledStr lowercaseString];
+                if ([lower isEqualToString:@"true"] || [lower isEqualToString:@"1"]) {
+                    setUnfreezeOnDemandEnabled = YES;
+                } else if ([lower isEqualToString:@"false"] || [lower isEqualToString:@"0"]) {
+                    setUnfreezeOnDemandEnabled = NO;
+                } else {
+                    fprintf(stderr, "%sError: --set-unfreeze-on-demand requires true or false, got: %s%s\n",
+                            [RED UTF8String], [enabledStr UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
             }
         }
     }

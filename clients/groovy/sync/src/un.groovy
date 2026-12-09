@@ -1465,6 +1465,7 @@ def serviceCreate(String name, Map options = [:]) {
     }
     if (options.bootstrap) payload.bootstrap = options.bootstrap
     if (options.networkMode) payload.network_mode = options.networkMode
+    if (options.unfreezeOnDemand) payload.unfreeze_on_demand = true
     def result = apiRequest('/services', 'POST', payload, publicKey, secretKey)
     return firstId(result, ['service_id', 'id'])
 }
@@ -2496,6 +2497,7 @@ class Args {
     String serviceResize = null
     String serviceSetUnfreezeOnDemand = null
     String serviceUnfreezeOnDemandValue = null
+    Boolean serviceUnfreezeOnDemand = false
     String serviceSnapshot = null
     String serviceRestore = null
     String serviceFrom = null
@@ -3463,9 +3465,22 @@ def cmdService(args) {
         return
     }
 
-    if (args.serviceSetUnfreezeOnDemand) {
-        def enabledStr = (args.serviceUnfreezeOnDemandValue ?: 'false').toLowerCase()
-        def enabled = enabledStr in ['true', '1', 'yes', 'on']
+    if (args.serviceSetUnfreezeOnDemand != null) {
+        if (args.serviceUnfreezeOnDemandValue == null) {
+            System.err.println("${RED}Error: --set-unfreeze-on-demand requires ID and true|false${RESET}")
+            System.exit(1)
+        }
+        def rawVal = args.serviceUnfreezeOnDemandValue
+        def enabledStr = rawVal.toLowerCase(java.util.Locale.ROOT)
+        boolean enabled
+        if (enabledStr == 'true' || enabledStr == '1') {
+            enabled = true
+        } else if (enabledStr == 'false' || enabledStr == '0') {
+            enabled = false
+        } else {
+            System.err.println("${RED}Error: --set-unfreeze-on-demand requires true|false (or 1|0), got: ${rawVal}${RESET}")
+            System.exit(1)
+        }
         apiRequestPatch("/services/${pathId(args.serviceSetUnfreezeOnDemand, 'service ID')}", [unfreeze_on_demand: enabled], publicKey, secretKey)
         println("${GREEN}Service unfreeze_on_demand set to ${enabled}: ${args.serviceSetUnfreezeOnDemand}${RESET}")
         return
@@ -3535,6 +3550,7 @@ def cmdService(args) {
         if (args.network) payload.network_mode = args.network
         if (args.vcpu > 0) payload.vcpu = args.vcpu
         if (args.targetOs) payload.os = args.targetOs
+        if (args.serviceUnfreezeOnDemand) payload.unfreeze_on_demand = true
 
         if (args.files || args.filePaths) {
             payload.input_files = buildInputFiles(args.files, args.filePaths)
@@ -3896,11 +3912,16 @@ def parseArgs(argv) {
             case '--resize':
                 args.serviceResize = requireArg(curFlag)
                 break
+            case '--unfreeze-on-demand':
+                args.serviceUnfreezeOnDemand = true
+                break
             case '--set-unfreeze-on-demand':
-                args.serviceSetUnfreezeOnDemand = requireArg(curFlag)
-                if (i + 1 < argv.size() && !argv[i + 1].startsWith('-')) {
-                    args.serviceUnfreezeOnDemandValue = argv[++i]
+                if (i + 2 >= argv.size()) {
+                    System.err.println("${RED}Error: --set-unfreeze-on-demand requires ID and true|false${RESET}")
+                    System.exit(1)
                 }
+                args.serviceSetUnfreezeOnDemand = argv[++i]
+                args.serviceUnfreezeOnDemandValue = argv[++i]
                 break
             case '--execute':
                 args.serviceExecute = requireArg(curFlag)
@@ -4004,6 +4025,8 @@ Service options:
   --destroy ID        Destroy service
   --redeploy ID       Redeploy service
   --resize ID         Resize service (requires --vcpu N)
+  --unfreeze-on-demand
+                      Enable auto-unfreeze on HTTP request (with --name)
   --set-unfreeze-on-demand ID true|false
                       Set unfreeze_on_demand for service
   --execute ID        Execute command in service

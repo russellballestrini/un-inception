@@ -3992,24 +3992,43 @@ END {
                 exit 1
             }
             service_resize(resize_id, resize_vcpu)
-        } else if (ARGC >= 4 && ARGV[2] == "--set-unfreeze-on-demand") {
-            # Parse enabled flag
+        } else if (ARGC >= 3 && ARGV[2] == "--set-unfreeze-on-demand") {
+            if (ARGC < 4 || ARGV[3] == "") {
+                print RED "Error: --set-unfreeze-on-demand requires service ID and true|false" RESET > "/dev/stderr"
+                exit 1
+            }
             set_uod_id = ARGV[3]
             set_uod_enabled = ""
             i = 4
             while (i < ARGC) {
-                if (ARGV[i] == "--enabled" && i + 1 < ARGC) {
+                if (ARGV[i] == "--enabled") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "") {
+                        print RED "Error: --enabled requires true|false" RESET > "/dev/stderr"
+                        exit 1
+                    }
                     set_uod_enabled = ARGV[i + 1]
                     i += 2
+                } else if (set_uod_enabled == "") {
+                    set_uod_enabled = ARGV[i]
+                    i++
                 } else {
                     i++
                 }
             }
             if (set_uod_enabled == "") {
-                print RED "Error: --enabled (true/false) is required with --set-unfreeze-on-demand" RESET > "/dev/stderr"
+                print RED "Error: --set-unfreeze-on-demand requires true/false or 1/0" RESET > "/dev/stderr"
                 exit 1
             }
-            set_unfreeze_on_demand(set_uod_id, (set_uod_enabled == "true"))
+            set_uod_lower = tolower(set_uod_enabled)
+            if (set_uod_lower == "true" || set_uod_lower == "1") {
+                set_uod_bool = 1
+            } else if (set_uod_lower == "false" || set_uod_lower == "0") {
+                set_uod_bool = 0
+            } else {
+                print RED "Error: --set-unfreeze-on-demand requires true/false or 1/0, got: " set_uod_enabled RESET > "/dev/stderr"
+                exit 1
+            }
+            set_unfreeze_on_demand(set_uod_id, set_uod_bool)
         } else if (ARGC >= 3 && ARGV[2] == "--execute") {
             if (ARGC < 5 || ARGV[3] == "" || ARGV[4] == "") {
                 print RED "Error: --execute requires service ID and command" RESET > "/dev/stderr"

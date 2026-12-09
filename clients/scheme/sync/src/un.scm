@@ -1431,15 +1431,20 @@ interpolated into a URL path: non-empty, at most 256 chars, no '..', and only
              (format (current-error-port) "~aError: --resize requires --vcpu N (1-8)~a\n" red reset)
              (exit 1))))
       ((equal? action "set-unfreeze-on-demand")
-       (if bootstrap  ;; reusing bootstrap as the enabled value
-           (let* ((enabled (or (equal? bootstrap "true") (equal? bootstrap "1")))
+       (if (and id (> (string-length id) 0) bootstrap (> (string-length bootstrap) 0))  ;; reusing bootstrap as the enabled value
+           (let* ((enabled (cond
+                             ((or (string-ci=? bootstrap "true") (string-ci=? bootstrap "1")) #t)
+                             ((or (string-ci=? bootstrap "false") (string-ci=? bootstrap "0")) #f)
+                             (else
+                               (format (current-error-port) "~aError: --set-unfreeze-on-demand requires true or false, got: ~a~a\n" red bootstrap reset)
+                               (exit 1))))
                   (enabled-str (if enabled "true" "false"))
                   (msg (if enabled "enabled" "disabled"))
                   (json (format #f "{\"unfreeze_on_demand\":~a}" enabled-str)))
              (curl-patch api-key (format #f "/services/~a" (validate-resource-id id)) json)
              (format #t "~aUnfreeze-on-demand ~a for service: ~a~a\n" green msg id reset))
            (begin
-             (format (current-error-port) "~aError: --set-unfreeze-on-demand requires true/false or 1/0~a\n" red reset)
+             (format (current-error-port) "~aError: --set-unfreeze-on-demand requires <service_id> <true|false>~a\n" red reset)
              (exit 1))))
       ((equal? action "env-status")
        (service-env-status api-key id))
@@ -2853,11 +2858,18 @@ Any other filter is rejected with an error."
                            (exit 1))))
                     (else (loop (cdr args))))))
               (service-cmd "resize" resize-id #f #f #f #f #f '() '() #f vcpu-val)))
-           ((and (> (length args) 3) (equal? (cadr args) "--set-unfreeze-on-demand"))
-            ;; Parse --set-unfreeze-on-demand ID true/false
-            (let* ((service-id (caddr args))
-                   (enabled-val (list-ref args 3)))
-              (service-cmd "set-unfreeze-on-demand" service-id #f #f enabled-val #f #f '() '() #f #f)))
+           ((and (> (length args) 1) (equal? (cadr args) "--set-unfreeze-on-demand"))
+            ;; Parse --set-unfreeze-on-demand ID true|false
+            (if (or (<= (length args) 3)
+                    (= (string-length (caddr args)) 0)
+                    (char=? (string-ref (caddr args) 0) #\-)
+                    (= (string-length (list-ref args 3)) 0))
+                (begin
+                  (format (current-error-port) "~aError: --set-unfreeze-on-demand requires <service_id> <true|false>~a\n" red reset)
+                  (exit 1))
+                (let* ((service-id (caddr args))
+                       (enabled-val (list-ref args 3)))
+                  (service-cmd "set-unfreeze-on-demand" service-id #f #f enabled-val #f #f '() '() #f #f))))
            ((and (> (length args) 3) (equal? (cadr args) "--execute"))
             (service-cmd "execute" (caddr args) #f #f (list-ref args 3) #f #f '() '() #f #f))
            ((or (and (> (length args) 1) (equal? (cadr args) "--dump-bootstrap"))

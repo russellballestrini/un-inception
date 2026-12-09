@@ -3088,12 +3088,18 @@ let service_command action name ports bootstrap bootstrap_file service_type netw
   | "set_unfreeze_on_demand" ->
     (match (name, ports) with
      | (Some sid, Some enabled_str) ->
-       let enabled = enabled_str = "true" || enabled_str = "1" in
+       let enabled = match String.lowercase_ascii enabled_str with
+         | "true" | "1" -> true
+         | "false" | "0" -> false
+         | _ ->
+           Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires true or false, got: %s%s\n" red enabled_str reset;
+           exit 1
+       in
        let _ = set_service_unfreeze_on_demand sid enabled in
        let status = if enabled then "enabled" else "disabled" in
        Printf.printf "%sUnfreeze-on-demand %s for service: %s%s\n" green status sid reset
      | _ ->
-       Printf.fprintf stderr "Error: --set-unfreeze-on-demand requires service ID and enabled (true/false)\n";
+       Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n" red reset;
        exit 1)
   | "execute" ->
     (match name with
@@ -4066,7 +4072,11 @@ let main () =
       | "--env-file" :: f :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand (Some f) rest
       | "--domains" :: d :: rest -> cli_service_domains := Some d; parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
       | "--unfreeze-on-demand" :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu true env_file rest
-      | "--set-unfreeze-on-demand" :: id :: enabled :: rest -> parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--set-unfreeze-on-demand" :: id :: enabled :: rest when String.length id > 0 && id.[0] <> '-' ->
+        parse_service "set_unfreeze_on_demand" (Some id) (Some enabled) bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest
+      | "--set-unfreeze-on-demand" :: _ ->
+        Printf.fprintf stderr "%sError: --set-unfreeze-on-demand requires <service_id> <true|false>%s\n" red reset;
+        exit 1
       | ("-e" | "--env") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip -e/--env, already parsed *)
       | ("-f" | "--file" | "-F" | "--file-path") :: _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest (* skip file flags, already parsed *)
       | _ :: rest -> parse_service action name ports bootstrap bootstrap_file service_type network vcpu unfreeze_on_demand env_file rest

@@ -1991,7 +1991,7 @@
                ELSE IF WS-ARG3 = "--bootstrap-file"
                    ACCEPT WS-BOOTSTRAP-FILE FROM ARGUMENT-VALUE
                ELSE IF WS-ARG3 = "--unfreeze-on-demand"
-                   ACCEPT WS-UNFREEZE-ON-DEMAND FROM ARGUMENT-VALUE
+                   MOVE "true" TO WS-UNFREEZE-ON-DEMAND
                ELSE IF WS-ARG3 = "-e" OR WS-ARG3 = "--env"
                    ACCEPT WS-ARG3 FROM ARGUMENT-VALUE
                    IF WS-SVC-ENVS NOT = SPACES
