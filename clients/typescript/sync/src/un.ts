@@ -1190,6 +1190,27 @@ async function cmdSession(args: Args): Promise<void> {
     return;
   }
 
+  if (args.execute) {
+    if (!args.command_arg) {
+      console.error(`${RED}Error: --execute requires ID and CMD${RESET}`);
+      process.exit(1);
+    }
+    const payload = { language: "bash", code: args.command_arg };
+    let result = await apiRequest(`/sessions/${validatePathSegment(args.execute)}/execute`, "POST", payload, keys);
+    // POST /sessions/:id/execute returns 202 {"job_id": ...}; poll until terminal
+    if (result && typeof result === 'object' &&
+        (result.stdout === undefined || result.status === 'pending' || result.status === 'running' || result.status === 'queued') &&
+        result.job_id !== undefined) {
+      result = await waitServiceExecuteJob(result.job_id, keys);
+    }
+    if (result.stdout) process.stdout.write(`${BLUE}${result.stdout}${RESET}`);
+    if (result.stderr) process.stderr.write(`${RED}${result.stderr}${RESET}`);
+    const rc = jobExitCode(result);
+    const finalCode = rc === 0 ? 0 : (rc >= 1 && rc <= 255 ? rc : 1);
+    if (finalCode !== 0) process.exit(finalCode);
+    return;
+  }
+
   if (args.sleep) {
     await apiRequest(`/sessions/${validatePathSegment(args.sleep)}/freeze`, "POST", null, keys);
     console.log(`${GREEN}Session frozen: ${args.sleep}${RESET}`);
@@ -2872,6 +2893,16 @@ function parseArgs(argv: string[]): Args {
     } else if (arg === '--execute') {
       args.execute = requireArg(argv, i++, arg);
       i++;
+      if (args.command === 'session') {
+        if (args.execute === '--command') {
+          console.error(`${RED}Error: --execute requires ID and CMD${RESET}`);
+          process.exit(1);
+        }
+        if (i < argv.length && !argv[i].startsWith('-')) {
+          args.command_arg = argv[i];
+          i++;
+        }
+      }
     } else if (arg === '--command') {
       args.command_arg = requireArg(argv, i++, arg);
       i++;

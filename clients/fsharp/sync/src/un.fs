@@ -162,6 +162,8 @@ type Args = {
     mutable SessionKill: string option
     mutable SessionBoost: string option
     mutable SessionUnboost: string option
+    mutable SessionExecute: string option
+    mutable SessionCommand: string option
     mutable SessionSnapshot: string option
     mutable SessionRestore: string option
     mutable SessionFrom: string option
@@ -1256,6 +1258,37 @@ let cmdSession (args: Args) =
         let id = args.SessionUnboost.Value
         let _ = apiRequest (sprintf "/sessions/%s/unboost" (validatePathId id)) "POST" (Some ([] : (string * obj) list)) publicKey secretKey
         printfn "%sSession unboosted: %s%s" green id reset
+    elif args.SessionExecute.IsSome then
+        if args.SessionCommand.IsNone || String.IsNullOrEmpty(args.SessionCommand.Value) then
+            eprintfn "%sError: --execute requires ID and CMD (or --command CMD)%s" red reset
+            exit 1
+        let payload = [("language", box "bash"); ("code", box args.SessionCommand.Value)]
+        let result = apiRequest (sprintf "/sessions/%s/execute" (validatePathId args.SessionExecute.Value)) "POST" (Some payload) publicKey secretKey
+        let result = awaitServiceExecJob result publicKey secretKey
+        match result.TryFind "stdout" with
+        | Some stdout when not (String.IsNullOrEmpty(stdout.ToString())) ->
+            printf "%s%s%s" blue (stdout.ToString()) reset
+        | _ -> ()
+        match result.TryFind "stderr" with
+        | Some stderr when not (String.IsNullOrEmpty(stderr.ToString())) ->
+            eprintf "%s%s%s" red (stderr.ToString()) reset
+        | _ -> ()
+        let sessExitCode =
+            match result.TryFind "exit_code" with
+            | Some ec when not (isNull ec) ->
+                match Double.TryParse(ec.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                | true, v -> int v
+                | _ -> 0
+            | _ -> 0
+        // failed / timeout / cancelled is never a success, whatever exit_code says
+        let sessExitCode =
+            match firstOf result ["status"] with
+            | Some st when sessExitCode = 0 && (st = "failed" || st = "timeout" || st = "cancelled") -> 1
+            | _ -> sessExitCode
+        if sessExitCode <> 0 then
+            // clamp into 1..255: a negative / >255 code must never wrap to 0
+            let finalExit = if sessExitCode >= 1 && sessExitCode <= 255 then sessExitCode else 1
+            exit finalExit
     elif args.ServiceSleep.IsSome then
         let id = args.ServiceSleep.Value
         let _ = apiRequest (sprintf "/sessions/%s/freeze" (validatePathId id)) "POST" None publicKey secretKey
@@ -2433,6 +2466,8 @@ let parseArgs (argv: string[]) =
         SessionKill = None
         SessionBoost = None
         SessionUnboost = None
+        SessionExecute = None
+        SessionCommand = None
         SessionSnapshot = None
         SessionRestore = None
         SessionFrom = None
@@ -2687,8 +2722,23 @@ let parseArgs (argv: string[]) =
             args.ServiceSetUnfreezeOnDemand <- Some argv.[i.Value + 1]
             args.ServiceUnfreezeOnDemandValue <- Some argv.[i.Value + 2]
             i.Value <- i.Value + 2
-        | "--execute" -> args.ServiceExecute <- Some (requireArg "--execute")
-        | "--command" -> args.ServiceCommand <- Some (requireArg "--command")
+        | "--execute" ->
+            let id = requireArg "--execute"
+            match args.Command with
+            | Some "session" ->
+                if id = "--command" then
+                    eprintfn "%sError: --execute requires ID and CMD%s" red reset
+                    exit 1
+                args.SessionExecute <- Some id
+                if i.Value + 1 < argv.Length && not (argv.[i.Value + 1].StartsWith("-")) then
+                    i.Value <- i.Value + 1
+                    args.SessionCommand <- Some argv.[i.Value]
+            | _ -> args.ServiceExecute <- Some id
+        | "--command" ->
+            let value = requireArg "--command"
+            match args.Command with
+            | Some "session" -> args.SessionCommand <- Some value
+            | _ -> args.ServiceCommand <- Some value
         | "--dump-bootstrap" -> args.ServiceDumpBootstrap <- Some (requireArg "--dump-bootstrap")
         | "--dump-file" -> args.ServiceDumpFile <- Some (requireArg "--dump-file")
         | "--buy-credit" -> args.KeyBuyCredit <- true

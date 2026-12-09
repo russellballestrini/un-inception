@@ -1081,7 +1081,39 @@ pub fn sessionExecute(allocator: std.mem.Allocator, session_id: []const u8, comm
     try appendJsonField(&body, false, "language", "bash");
     try appendJsonField(&body, true, "code", command);
     try body.append('}');
-    return try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
+    const resp = try makeApiRequest(allocator, "POST", path, body.items, public_key, secret_key);
+
+    // HTTP 202: command was handed off to a job (job_id without stdout, or pending/running/queued),
+    // so poll GET /jobs/:id until a terminal status and return that job body.
+    var job_id_copy: ?[]u8 = null;
+    {
+        const first = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch null;
+        defer if (first) |f| f.deinit();
+        if (first) |f| {
+            if (f.value == .object) {
+                const st = jsonStr(f.value, "status") orelse "";
+                const is_pending = mem.eql(u8, st, "pending") or mem.eql(u8, st, "running") or mem.eql(u8, st, "queued");
+                if (f.value.object.get("stdout") == null or is_pending) {
+                    if (jsonStr(f.value, "job_id")) |pending| {
+                        if (pending.len > 0) {
+                            job_id_copy = allocator.dupe(u8, pending) catch |err| {
+                                allocator.free(resp);
+                                return err;
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const jid = job_id_copy orelse return resp;
+    defer allocator.free(jid);
+    allocator.free(resp);
+    const job_body = (try cliPollServiceJob(allocator, jid, public_key, secret_key)) orelse {
+        setLastError("session execute job did not reach a terminal status");
+        return ApiError.HttpError;
+    };
+    return job_body;
 }
 
 // Service functions
@@ -3227,6 +3259,16 @@ pub fn main() !u8 {
                 if (exec_rc < 0 or exec_rc > 255) return 1;
                 const exec_rc_u8: u8 = @intCast(exec_rc);
                 return exec_rc_u8;
+            }
+            if (jsonStr(parsed.value, "status")) |st| {
+                if (mem.eql(u8, st, "failed") or mem.eql(u8, st, "timeout") or mem.eql(u8, st, "cancelled")) {
+                    if (jsonStr(parsed.value, "error")) |err_msg| {
+                        std.debug.print("{s}Error: execute {s}: {s}{s}\n", .{ RED, st, err_msg, RESET });
+                    } else {
+                        std.debug.print("{s}Error: execute ended with status: {s}{s}\n", .{ RED, st, RESET });
+                    }
+                    return 1;
+                }
             }
         } else if (dump_bootstrap) |bootstrap_id| {
             std.debug.print("Fetching bootstrap script from {s}...\n", .{bootstrap_id});

@@ -1009,7 +1009,19 @@ string sessionExecute(string sessionId, string command, string publicKey, string
     string body_ = format(`{"language":"bash","code":"%s"}`, escapeJson(command));
     string authHeaders = buildAuthHeaders("POST", path, body_, publicKey, secretKey);
     string cmd = format(`curl -s -X POST %s -H 'Content-Type: application/json' %s --data-binary @%s`, shellQuote(API_BASE ~ path), authHeaders, bodyFile(body_));
-    return execCurl(cmd);
+    string result = execCurl(cmd);
+    // HTTP 202 {"job_id": ...} without stdout (or pending/running/queued): poll GET /jobs/:id until terminal.
+    JSONValue root;
+    try { root = parseJSON(result); } catch (Exception) { return result; }
+    if (root.type == JSONType.object) {
+        string jid = jStr(root, "job_id");
+        string st = jStr(root, "status");
+        bool pending = st == "pending" || st == "running" || st == "queued";
+        if (!jid.empty && (("stdout" in root.object) is null || pending)) {
+            return pollServiceJob(jid, publicKey, secretKey).toString();
+        }
+    }
+    return result;
 }
 
 // Service functions

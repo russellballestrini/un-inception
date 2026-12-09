@@ -2899,12 +2899,17 @@ public static class UnsandboxAsync
         try
         {
             var result = await ApiCallAsync($"/sessions/{ValidatePathSegment(sessionId)}/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
+            result = await AwaitServiceExecJobAsync(result, pk, sk).ConfigureAwait(false);
+            var status = GetString(result, "status");
+            var failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            var exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3042,12 +3047,16 @@ public static class UnsandboxAsync
         {
             var result = await ApiCallAsync($"/services/{ValidatePathSegment(serviceId)}/execute", HttpMethod.Post, payload, pk, sk).ConfigureAwait(false);
             result = await AwaitServiceExecJobAsync(result, pk, sk).ConfigureAwait(false);
+            var status = GetString(result, "status");
+            var failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            var exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }

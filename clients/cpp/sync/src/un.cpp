@@ -1552,6 +1552,9 @@ string session_unboost(const string& session_id, const string& public_key, const
     return exec_curl(cmd);
 }
 
+static string resolve_service_exec_job(const string& initial, const string& public_key,
+                                       const string& secret_key, string& job_id, string& status);
+
 string session_execute(const string& session_id, const string& command, const string& public_key, const string& secret_key) {
     if (!safe_path_id(session_id)) return invalid_arg_json("invalid session_id");
     string path = "/sessions/" + session_id + "/execute";
@@ -1560,7 +1563,9 @@ string session_execute(const string& session_id, const string& command, const st
     string cmd = "curl -s -X POST " + shell_quote(API_BASE + path) + " "
                  "-H 'Content-Type: application/json' "
                  + auth_headers + " --data-binary " + body_arg(body);
-    return exec_curl(cmd);
+    // HTTP 202 {"job_id": ...} without stdout: poll GET /jobs/:id until terminal.
+    string job_id, status;
+    return resolve_service_exec_job(exec_curl(cmd), public_key, secret_key, job_id, status);
 }
 
 // Service functions
@@ -1676,9 +1681,6 @@ string service_logs(const string& service_id, bool all, const string& public_key
     string cmd = "curl -s -X GET " + shell_quote(API_BASE + path) + " " + auth_headers;
     return exec_curl(cmd);
 }
-
-static string resolve_service_exec_job(const string& initial, const string& public_key,
-                                       const string& secret_key, string& job_id, string& status);
 
 string service_execute(const string& service_id, const string& command, int timeout_ms, const string& public_key, const string& secret_key) {
     if (!safe_path_id(service_id)) return invalid_arg_json("invalid service_id");

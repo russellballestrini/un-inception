@@ -469,7 +469,7 @@ defmodule Un do
   def session_execute(session_id, command, opts \\ []) do
     json = "{\"language\":\"bash\",\"code\":\"#{escape_json(command)}\"}"
     response = api_post("/sessions/#{validate_resource_id!(session_id)}/execute", json, opts)
-    parse_result(response)
+    service_execute_result(response, opts)
   end
 
   # ============================================================================

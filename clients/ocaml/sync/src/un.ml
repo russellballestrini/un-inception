@@ -1206,8 +1206,11 @@ let wait ?public_key ?secret_key ?(max_polls=100) job_id =
 
       let job = get_job ?public_key ?secret_key job_id in
       if List.mem job.status terminal_states then
+        let failed_status = List.mem job.status ["failed"; "timeout"; "cancelled"] in
         match job.result with
-        | Some result -> result
+        | Some result ->
+          let exit_code = if failed_status && result.exit_code = 0 then 1 else result.exit_code in
+          { result with exit_code; success = (exit_code = 0 && not failed_status) }
         | None -> { success = false; stdout = ""; stderr = ""; exit_code = 1; job_id = Some job_id }
       else
         poll (i + 1)
@@ -1557,14 +1560,57 @@ let session_unboost ?public_key ?secret_key session_id =
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/unboost" (validate_resource_id session_id)) "{}" in
   not (String.length response > 0 && Str.string_match (Str.regexp ".*\"error\"") response 0)
 
+(** A job_id from a response, safe for a URL path: 1..256 chars of A-Z a-z 0-9 _ - *)
+let is_safe_job_id id =
+  let n = String.length id in
+  let ok = ref (n > 0 && n <= 256) in
+  String.iter (fun c ->
+    match c with
+    | 'A'..'Z' | 'a'..'z' | '0'..'9' | '_' | '-' -> ()
+    | _ -> ok := false) id;
+  !ok
+
+(** Result of POST /services/:id/execute or /sessions/:id/execute. An async run
+    answers 202 {job_id} without stdout; we then poll GET /jobs/:job_id ([wait])
+    until terminal.
+    @raise Invalid_argument on an unsafe job_id
+    @raise Failure if polling gives up *)
+let service_execute_result ?public_key ?secret_key response =
+  let status = extract_json_value response "status" in
+  let terminal_status = match status with
+    | Some s -> List.mem s ["completed"; "failed"; "timeout"; "cancelled"]
+    | None -> false in
+  let pending_status = match status with
+    | Some s -> List.mem s ["pending"; "running"; "queued"]
+    | None -> false in
+  match extract_json_value response "job_id" with
+  | Some job_id when not terminal_status && (not (has_json_key response "stdout") || pending_status) ->
+    if not (is_safe_job_id job_id) then
+      invalid_arg ("Invalid job_id in service execute response: " ^ String.escaped job_id);
+    wait ?public_key ?secret_key job_id
+  | _ ->
+    let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
+    let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
+    let raw_exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
+    let failed_status = match status with
+      | Some s -> List.mem s ["failed"; "timeout"; "cancelled"]
+      | None -> false in
+    let exit_code = if failed_status && raw_exit_code = 0 then 1 else raw_exit_code in
+    { success = (exit_code = 0 && not failed_status); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
+
+(** CLI form of [service_execute_result]: a bad job_id or a poll that gives up
+    is reported on stderr with exit 1, never an empty success *)
+let cli_service_execute_result response =
+  try service_execute_result response with
+  | Invalid_argument msg | Failure msg ->
+    Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
+    exit 1
+
 (** Execute a command in a session *)
 let session_execute ?public_key ?secret_key session_id command =
   let json = Printf.sprintf "{\"language\":\"bash\",\"code\":\"%s\"}" (escape_json command) in
   let response = api_post ?public_key ?secret_key (Printf.sprintf "/sessions/%s/execute" (validate_resource_id session_id)) json in
-  let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
-  let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
-  let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
-  { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
+  service_execute_result ?public_key ?secret_key response
 
 (* ============================================================================
    Library API - Services (17)
@@ -1669,40 +1715,6 @@ let service_logs ?public_key ?secret_key ?(all_logs=false) service_id =
     else Printf.sprintf "/services/%s/logs" (validate_resource_id service_id)
   in
   api_get ?public_key ?secret_key endpoint
-
-(** A job_id from a response, safe for a URL path: 1..256 chars of A-Z a-z 0-9 _ - *)
-let is_safe_job_id id =
-  let n = String.length id in
-  let ok = ref (n > 0 && n <= 256) in
-  String.iter (fun c ->
-    match c with
-    | 'A'..'Z' | 'a'..'z' | '0'..'9' | '_' | '-' -> ()
-    | _ -> ok := false) id;
-  !ok
-
-(** Result of POST /services/:id/execute. An async run answers 202 {job_id}
-    without stdout; we then poll GET /jobs/:job_id ([wait]) until terminal.
-    @raise Invalid_argument on an unsafe job_id
-    @raise Failure if polling gives up *)
-let service_execute_result ?public_key ?secret_key response =
-  match extract_json_value response "job_id" with
-  | Some job_id when not (has_json_key response "stdout") ->
-    if not (is_safe_job_id job_id) then
-      invalid_arg ("Invalid job_id in service execute response: " ^ String.escaped job_id);
-    wait ?public_key ?secret_key job_id
-  | _ ->
-    let stdout_val = match extract_result_value response "stdout" with Some s -> unescape_json s | None -> "" in
-    let stderr_val = match extract_result_value response "stderr" with Some s -> unescape_json s | None -> "" in
-    let exit_code = match extract_result_int response "exit_code" with Some i -> i | None -> 0 in
-    { success = (exit_code = 0); stdout = stdout_val; stderr = stderr_val; exit_code; job_id = None }
-
-(** CLI form of [service_execute_result]: a bad job_id or a poll that gives up
-    is reported on stderr with exit 1, never an empty success *)
-let cli_service_execute_result response =
-  try service_execute_result response with
-  | Invalid_argument msg | Failure msg ->
-    Printf.fprintf stderr "%sError: %s%s\n" red msg reset;
-    exit 1
 
 (** Execute a command in a service *)
 let service_execute ?public_key ?secret_key ?timeout_ms service_id command =

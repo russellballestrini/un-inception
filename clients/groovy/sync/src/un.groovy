@@ -1134,7 +1134,9 @@ def firstId(result, List keys) {
  * GET /jobs/:job_id until a terminal status before reading stdout/stderr.
  */
 def awaitServiceExecJob(result, String publicKey, String secretKey, int maxPolls = 600) {
-    if (!(result instanceof Map) || result.containsKey('stdout')) return result
+    if (!(result instanceof Map)) return result
+    def initialStatus = (result.status ?: '').toString()
+    if (result.containsKey('stdout') && result.stdout != null && !(initialStatus in ['pending', 'running', 'queued'])) return result
     def jobId = firstId(result, ['job_id'])
     if (!jobId) return result
     def path = "/jobs/${pathId(jobId, 'job ID')}"
@@ -1421,7 +1423,8 @@ def sessionUnboost(String sessionId, Map options = [:]) {
  */
 def sessionExecute(String sessionId, String command, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
-    return apiRequest("/sessions/${pathId(sessionId, 'session ID')}/execute", 'POST', [language: 'bash', code: command], publicKey, secretKey)
+    def result = apiRequest("/sessions/${pathId(sessionId, 'session ID')}/execute", 'POST', [language: 'bash', code: command], publicKey, secretKey)
+    return awaitServiceExecJob(result, publicKey, secretKey)
 }
 
 // ============================================================================

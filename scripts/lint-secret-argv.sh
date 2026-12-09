@@ -7394,5 +7394,272 @@ if [ -f clients/powershell/sync/src/un.ps1 ]; then
     fi
 fi
 
+# Wave 62-1: 51/51 primary SDKs must support POST /sessions/:id/execute with
+# bounded 202 job_id polling and must never send a legacy {"command":...} body.
+w62_exec_hits=""
+for f in $w35_sdk_files; do
+    [ -f "$f" ] || continue
+    w62_res=$(awk '
+        function is_comment(s) {
+            return (s ~ /^[[:space:]]*(#|\/\/|\/\*|\*|--|;|%|!|\*>|\(\*|\\[[:space:]])/)
+        }
+        { L[NR] = $0 }
+        END {
+            found = 0
+            for (i = 1; i <= NR; i++) {
+                line = L[i]
+                if (is_comment(line)) continue
+                if (line !~ /\/sessions\/.*\/execute/) continue
+                found = 1
+                ok = 0
+                lo = (i > 5 ? i - 5 : 1)
+                hi = (i + 60 <= NR ? i + 60 : NR)
+                for (j = lo; j <= hi; j++) {
+                    if (is_comment(L[j])) continue
+                    if (L[j] ~ /(wait_for_job|waitForJob|WaitForJob|wait_for_job_sync|wait_job|wait-for-job|waitJob|wait\(|poll_job_status|pollServiceJob|pollServiceJobRaw|cliPollServiceJob|service_exec_result|service_execute_result|resolve_service_exec_job|resolve_service_execute|resolve_service_exec|resolveServiceExec|Resolve-ServiceExecResult|un_exec_resolve|AwaitServiceExecJob|AwaitServiceExecJobAsync|awaitServiceExecJob|await_service_exec_job|waitServiceExecuteJob|job_id)/) {
+                        ok = 1
+                        break
+                    }
+                }
+                if (!ok) print FILENAME ":" i ": /sessions/.../execute lacks job_id/wait polling"
+                blo = (i > 5 ? i - 5 : 1)
+                bhi = (i + 5 <= NR ? i + 5 : NR)
+                ctx = ""
+                for (j = blo; j <= bhi; j++) {
+                    if (is_comment(L[j])) continue
+                    ctx = ctx "\n" L[j]
+                }
+                if (ctx ~ /(\{[[:space:]]*\\?"command\\?"[[:space:]]*:|\{[[:space:]]*command[[:space:]]*:|\["command"\][[:space:]]*=|@\{[[:space:]]*command[[:space:]]*=|\[\("command",)/ && !(ctx ~ /language/ && ctx ~ /code/)) {
+                    print FILENAME ":" i ": /sessions/.../execute builds legacy {\"command\":...} body without language+code"
+                }
+            }
+            if (!found) print FILENAME ": missing /sessions/.../execute call"
+        }
+    ' "$f" 2>/dev/null)
+    [ -n "$w62_res" ] && w62_exec_hits="${w62_exec_hits}${w62_res}
+"
+done
+if [ -n "$w62_exec_hits" ]; then
+    echo "FAIL: primary SDK missing /sessions/:id/execute, job_id polling, or uses legacy command body (Wave 62-1)"
+    printf '%s' "$w62_exec_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 62-2: Zig, Erlang, OCaml, C#, .NET sync, and .NET async must check
+# failed/timeout/cancelled status and never hardcode Success = true.
+w62_status_hits=""
+if [ -f clients/zig/sync/src/un.zig ]; then
+    w62_zig=$(awk '
+        BEGIN { in_blk = 0; found = 0; depth = 0; opened = 0; has_f = 0; has_t = 0; has_c = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*\/\//) next
+            if (!in_blk && line ~ /else[[:space:]]+if[[:space:]]*\([[:space:]]*execute_id[[:space:]]*\)/) {
+                in_blk = 1; found = 1; depth = 0; opened = 0
+                sub(/^.*else[[:space:]]+if[[:space:]]*\([[:space:]]*execute_id[[:space:]]*\)/, "", line)
+            }
+            if (in_blk) {
+                if (line ~ /"failed"/) has_f = 1
+                if (line ~ /"timeout"/) has_t = 1
+                if (line ~ /"cancelled"/) has_c = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) in_blk = 0
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing service --execute block"
+            else if (!has_f || !has_t || !has_c) print FILENAME ": service --execute block missing failed/timeout/cancelled status check"
+        }
+    ' clients/zig/sync/src/un.zig 2>/dev/null)
+    [ -n "$w62_zig" ] && w62_status_hits="${w62_status_hits}${w62_zig}
+"
+fi
+if [ -f clients/erlang/sync/src/un.erl ]; then
+    w62_erl=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_f = 0; has_t = 0; has_c = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*%/) next
+            if (in_fn && line ~ /^[a-z][a-zA-Z0-9_]*\(/) in_fn = 0
+            if (!in_fn && line ~ /^parse_result\(/) { in_fn = 1; found = 1 }
+            if (in_fn) {
+                if (line ~ /"failed"/) has_f = 1
+                if (line ~ /"timeout"/) has_t = 1
+                if (line ~ /"cancelled"/) has_c = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing parse_result/1"
+            else if (!has_f || !has_t || !has_c) print FILENAME ": parse_result/1 missing failed/timeout/cancelled status check"
+        }
+    ' clients/erlang/sync/src/un.erl 2>/dev/null)
+    [ -n "$w62_erl" ] && w62_status_hits="${w62_status_hits}${w62_erl}
+"
+fi
+if [ -f clients/ocaml/sync/src/un.ml ]; then
+    w62_ml=$(awk '
+        BEGIN {
+            fn = ""
+            found_w = 0; wf = 0; wt = 0; wc = 0
+            found_s = 0; sf = 0; st = 0; sc = 0
+        }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*\(\*/) next
+            if (line ~ /^let[[:space:]]+wait([[:space:]]|$)/) { fn = "wait"; found_w = 1 }
+            else if (line ~ /^let[[:space:]]+service_execute_result([[:space:]]|$)/) { fn = "ser"; found_s = 1 }
+            else if (line ~ /^let[[:space:]]+/ || line ~ /^type[[:space:]]+/) { fn = "" }
+            if (fn == "wait") {
+                if (line ~ /"failed"/) wf = 1
+                if (line ~ /"timeout"/) wt = 1
+                if (line ~ /"cancelled"/) wc = 1
+            } else if (fn == "ser") {
+                if (line ~ /"failed"/) sf = 1
+                if (line ~ /"timeout"/) st = 1
+                if (line ~ /"cancelled"/) sc = 1
+            }
+        }
+        END {
+            if (!found_w) print FILENAME ": missing wait"
+            else if (!wf || !wt || !wc) print FILENAME ": wait missing failed/timeout/cancelled check"
+            if (!found_s) print FILENAME ": missing service_execute_result"
+            else if (!sf || !st || !sc) print FILENAME ": service_execute_result missing failed/timeout/cancelled check"
+        }
+    ' clients/ocaml/sync/src/un.ml 2>/dev/null)
+    [ -n "$w62_ml" ] && w62_status_hits="${w62_status_hits}${w62_ml}
+"
+fi
+for csf in clients/csharp/sync/src/Un.cs clients/dotnet/sync/src/Un.cs clients/dotnet/async/src/Un.cs; do
+    [ -f "$csf" ] || continue
+    w62_cs=$(awk '
+        BEGIN { in_m = 0; mname = ""; depth = 0; opened = 0; count = 0; bad_s = 0; has_f = 0; has_t = 0; has_c = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*(\/\/|\*|\/\*)/) next
+            if (!in_m && line ~ /public[[:space:]]+static[[:space:]]+(async[[:space:]]+Task<)?ExecuteResult\??>?[[:space:]]+(SessionExecute|ServiceExecute)[A-Za-z0-9_]*[[:space:]]*\(/) {
+                in_m = 1; count++; depth = 0; opened = 0; bad_s = 0; has_f = 0; has_t = 0; has_c = 0
+                mname = line
+                sub(/^.*ExecuteResult\??>?[[:space:]]+/, "", mname)
+                sub(/\(.*/, "", mname)
+            }
+            if (in_m) {
+                if (line ~ /Success[[:space:]]*=[[:space:]]*true([^A-Za-z0-9_]|$)/) bad_s = 1
+                if (line ~ /"failed"/) has_f = 1
+                if (line ~ /"timeout"/) has_t = 1
+                if (line ~ /"cancelled"/) has_c = 1
+                tmp = line
+                o = gsub(/\{/, "{", tmp)
+                c = gsub(/\}/, "}", tmp)
+                depth += o - c
+                if (o > 0) opened = 1
+                if (opened && depth <= 0) {
+                    if (bad_s) print FILENAME ": " mname " hardcodes Success = true"
+                    if (!has_f || !has_t || !has_c) print FILENAME ": " mname " missing failed/timeout/cancelled check"
+                    in_m = 0
+                }
+            }
+        }
+        END {
+            if (count < 2) print FILENAME ": expected both SessionExecute* and ServiceExecute* methods (found " count ")"
+        }
+    ' "$csf" 2>/dev/null)
+    [ -n "$w62_cs" ] && w62_status_hits="${w62_status_hits}${w62_cs}
+"
+done
+if [ -n "$w62_status_hits" ]; then
+    echo "FAIL: Zig/Erlang/OCaml/C#/.NET failed/timeout/cancelled or Success=true regression (Wave 62-2)"
+    printf '%s' "$w62_status_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 62-3: Clojure, Common Lisp, and Scheme session-execute must poll wait-for-job
+# and properly emit stderr / exit_code / failed-status (or call print-exec-result).
+w62_lisp_hits=""
+if [ -f clients/clojure/sync/src/un.clj ]; then
+    w62_clj=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_w = 0; has_err = 0; has_ec = 0; has_f = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*;/) next
+            if (in_fn && line ~ /^\(/) in_fn = 0
+            if (!in_fn && line ~ /^\(defn[[:space:]]+session-execute([[:space:]\[]|$)/) { in_fn = 1; found = 1 }
+            if (in_fn) {
+                if (line ~ /wait-for-job/) has_w = 1
+                if (line ~ /"stderr"/) has_err = 1
+                if (line ~ /exit_code|job-exit-code/) has_ec = 1
+                if (line ~ /"failed"/) has_f = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing (defn session-execute ...)"
+            else {
+                if (!has_w) print FILENAME ": session-execute missing wait-for-job"
+                if (!has_err) print FILENAME ": session-execute missing stderr handling"
+                if (!has_ec) print FILENAME ": session-execute missing exit_code handling"
+                if (!has_f) print FILENAME ": session-execute missing failed status handling"
+            }
+        }
+    ' clients/clojure/sync/src/un.clj 2>/dev/null)
+    [ -n "$w62_clj" ] && w62_lisp_hits="${w62_lisp_hits}${w62_clj}
+"
+fi
+if [ -f clients/lisp/sync/src/un.lisp ]; then
+    w62_cl=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_w = 0; has_p = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*;/) next
+            if (in_fn && line ~ /^\(/) in_fn = 0
+            if (!in_fn && line ~ /^\(defun[[:space:]]+session-execute([[:space:]]|$)/) { in_fn = 1; found = 1 }
+            if (in_fn) {
+                if (line ~ /wait-for-job/) has_w = 1
+                if (line ~ /print-exec-result/) has_p = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing (defun session-execute ...)"
+            else {
+                if (!has_w) print FILENAME ": session-execute missing wait-for-job"
+                if (!has_p) print FILENAME ": session-execute missing print-exec-result"
+            }
+        }
+    ' clients/lisp/sync/src/un.lisp 2>/dev/null)
+    [ -n "$w62_cl" ] && w62_lisp_hits="${w62_lisp_hits}${w62_cl}
+"
+fi
+if [ -f clients/scheme/sync/src/un.scm ]; then
+    w62_scm=$(awk '
+        BEGIN { in_fn = 0; found = 0; has_w = 0; has_p = 0 }
+        {
+            line = $0
+            if (line ~ /^[[:space:]]*;/) next
+            if (in_fn && line ~ /^\(/) in_fn = 0
+            if (!in_fn && line ~ /^\(define[[:space:]]+\(session-execute([[:space:]]|$)/) { in_fn = 1; found = 1 }
+            if (in_fn) {
+                if (line ~ /wait-for-job/) has_w = 1
+                if (line ~ /print-exec-result/) has_p = 1
+            }
+        }
+        END {
+            if (!found) print FILENAME ": missing (define (session-execute ...))"
+            else {
+                if (!has_w) print FILENAME ": session-execute missing wait-for-job"
+                if (!has_p) print FILENAME ": session-execute missing print-exec-result"
+            }
+        }
+    ' clients/scheme/sync/src/un.scm 2>/dev/null)
+    [ -n "$w62_scm" ] && w62_lisp_hits="${w62_lisp_hits}${w62_scm}
+"
+fi
+if [ -n "$w62_lisp_hits" ]; then
+    echo "FAIL: Clojure/Lisp/Scheme session-execute polling or output/exit regression (Wave 62-3)"
+    printf '%s' "$w62_lisp_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

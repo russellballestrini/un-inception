@@ -1080,8 +1080,9 @@ session_unboost <- function(session_id, public_key = NULL, secret_key = NULL) {
 #' @export
 session_execute <- function(session_id, command, public_key = NULL, secret_key = NULL) {
     creds <- get_credentials(public_key, secret_key)
-    return(api_request(paste0("/sessions/", validate_resource_id(session_id), "/execute"), creds$public_key, creds$secret_key,
-                       method = "POST", data = list(language = "bash", code = command)))
+    result <- api_request(paste0("/sessions/", validate_resource_id(session_id), "/execute"), creds$public_key, creds$secret_key,
+                          method = "POST", data = list(language = "bash", code = command))
+    return(resolve_service_execute(result, creds$public_key, creds$secret_key))
 }
 
 # =============================================================================
@@ -1282,7 +1283,11 @@ service_execute <- function(service_id, command, timeout_ms = 30000,
 # seconds) until our job reaches a terminal status, then return its result.
 # Stops loudly on timeout; never fabricates output.
 resolve_service_execute <- function(result, public_key, secret_key, max_wait = 600) {
-    if (!is.list(result) || is.null(result$job_id) || !is.null(result$stdout)) {
+    in_flight <- is.list(result) && !is.null(result$status) && length(result$status) == 1 &&
+        !is.na(result$status) && (as.character(result$status) %in% c("pending", "running", "queued"))
+    if (!is.list(result) || is.null(result$job_id) || length(result$job_id) != 1 ||
+        is.na(result$job_id) || !nzchar(as.character(result$job_id)) ||
+        (!is.null(result$stdout) && !in_flight)) {
         return(result)
     }
     job_id <- validate_resource_id(as.character(result$job_id))

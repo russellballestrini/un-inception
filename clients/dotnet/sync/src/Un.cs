@@ -2558,12 +2558,17 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/sessions/{Unsandbox.ValidatePathSegment(sessionId)}/execute", HttpMethod.Post, payload, pk, sk);
+            result = AwaitServiceExecJob(result, jobPath => ApiCall(jobPath, HttpMethod.Get, null, pk, sk));
+            var status = GetString(result, "status");
+            var failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            var exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -2701,12 +2706,16 @@ public static class Unsandbox
         {
             var result = ApiCall($"/services/{Unsandbox.ValidatePathSegment(serviceId)}/execute", HttpMethod.Post, payload, pk, sk);
             result = AwaitServiceExecJob(result, jobPath => ApiCall(jobPath, HttpMethod.Get, null, pk, sk));
+            var status = GetString(result, "status");
+            var failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            var exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }

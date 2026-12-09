@@ -3713,12 +3713,17 @@ public static class Unsandbox
         try
         {
             var result = ApiCall($"/sessions/{Un.Seg(sessionId)}/execute", "POST", payload, pk, sk);
+            result = Un.AwaitServiceExecJob(result, p => ApiCall(p, "GET", null, pk, sk));
+            string status = GetString(result, "status");
+            bool failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            int exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }
@@ -3857,12 +3862,16 @@ public static class Unsandbox
         {
             var result = ApiCall($"/services/{Un.Seg(serviceId)}/execute", "POST", payload, pk, sk);
             result = Un.AwaitServiceExecJob(result, p => ApiCall(p, "GET", null, pk, sk));
+            string status = GetString(result, "status");
+            bool failedStatus = status == "failed" || status == "timeout" || status == "cancelled";
+            int exitCode = GetInt(result, "exit_code");
+            if (exitCode == 0 && failedStatus) exitCode = 1;
             return new ExecuteResult
             {
                 Stdout = GetString(result, "stdout"),
                 Stderr = GetString(result, "stderr"),
-                ExitCode = GetInt(result, "exit_code"),
-                Success = true
+                ExitCode = exitCode,
+                Success = exitCode == 0 && !failedStatus
             };
         }
         catch (Exception ex) { _lastError = ex.Message; return null; }

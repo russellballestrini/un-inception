@@ -980,7 +980,16 @@ namespace eval Un {
 
     proc session_execute {session_id command {public_key ""} {secret_key ""}} {
         set body [::json::write object language [::json::write string bash] code [::json::write string $command]]
-        return [api_request_json "/sessions/[path_id $session_id]/execute" "POST" $body $public_key $secret_key]
+        set result [api_request_json "/sessions/[path_id $session_id]/execute" "POST" $body $public_key $secret_key]
+        # 202 Accepted: our command runs as a job; poll until it finishes
+        if {![catch {dict size $result}] && [dict exists $result job_id]} {
+            set job_id [dict get $result job_id]
+            set status [expr {[dict exists $result status] ? [dict get $result status] : ""}]
+            if {$job_id ne "" && $job_id ne "null" && (![dict exists $result stdout] || $status in {pending running queued})} {
+                return [wait_job [path_id $job_id "job id"] $public_key $secret_key]
+            }
+        }
+        return $result
     }
 
     # ============================================================================

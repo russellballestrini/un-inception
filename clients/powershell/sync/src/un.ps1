@@ -963,6 +963,54 @@ function Invoke-Session {
         return
     }
 
+    if ($CmdArgs -contains "--execute") {
+        $idx = [array]::IndexOf($CmdArgs, "--execute")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])" -eq "--command") {
+            [Console]::Error.WriteLine("Error: --execute requires ID and CMD")
+            exit 1
+        }
+        $sessionId = $CmdArgs[$idx + 1]
+        $execCmd = $null
+        if ($CmdArgs -contains "--command") {
+            $cIdx = [array]::IndexOf($CmdArgs, "--command")
+            if (($cIdx + 1) -ge $CmdArgs.Count -or -not $CmdArgs[$cIdx + 1]) {
+                [Console]::Error.WriteLine("Error: --command requires a value")
+                exit 1
+            }
+            $execCmd = $CmdArgs[$cIdx + 1]
+        } else {
+            if (($idx + 2) -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 2]) {
+                [Console]::Error.WriteLine("Error: --execute requires ID and CMD")
+                exit 1
+            }
+            $execCmd = $CmdArgs[$idx + 2]
+        }
+        $payload = @{ language = "bash"; code = $execCmd } | ConvertTo-Json -Compress
+        $result = Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)/execute" -Method "POST" -Body $payload
+        $result = Resolve-ServiceExecResult $result
+
+        if ($result.stdout) {
+            [Console]::Out.Write("$($result.stdout)")
+        }
+        if ($result.stderr) {
+            [Console]::Error.Write("$($result.stderr)")
+        }
+
+        $names = @($result.PSObject.Properties.Name)
+        $rc = 0
+        $hasExit = ($names -contains "exit_code" -and $null -ne $result.exit_code)
+        if ($hasExit) {
+            try { $rc = [long]$result.exit_code } catch { $rc = 1 }
+            if ($rc -ne 0 -and ($rc -lt 1 -or $rc -gt 255)) { $rc = 1 }
+            $rc = [int]$rc
+        }
+        if ($rc -eq 0 -and @("failed", "timeout", "cancelled") -contains "$($result.status)") {
+            [Console]::Error.WriteLine("Error: job $($result.status)")
+            $rc = 1
+        }
+        exit $rc
+    }
+
     if ($CmdArgs -contains "--snapshot") {
         Invoke-LiveSnapshot -CmdArgs $CmdArgs -Kind "sessions"
         return

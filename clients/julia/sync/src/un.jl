@@ -185,7 +185,11 @@ const JOB_TERMINAL_STATUSES = ("completed", "failed", "timeout", "cancelled")
 # GET /jobs/:job_id until a terminal status before reading stdout/stderr.
 function await_service_exec_job(result, pk, sk)
     result isa AbstractDict || return result
-    haskey(result, "stdout") && return result
+    initial_status = first_id(result, "status")
+    in_flight = initial_status !== nothing && initial_status in ("pending", "running", "queued")
+    if haskey(result, "stdout") && result["stdout"] !== nothing && !in_flight
+        return result
+    end
     job_id = first_id(result, "job_id")
     job_id === nothing && return result
     path = "/jobs/$(validate_resource_id(job_id))"
@@ -2736,7 +2740,8 @@ function session_execute(session_id::String, command::String;
         get_api_keys(nothing)
     end
 
-    return api_request("/sessions/$(validate_resource_id(session_id))/execute", pk, sk, method="POST", data=Dict("language" => "bash", "code" => command))
+    result = api_request("/sessions/$(validate_resource_id(session_id))/execute", pk, sk, method="POST", data=Dict("language" => "bash", "code" => command))
+    return await_service_exec_job(result, pk, sk)
 end
 
 """

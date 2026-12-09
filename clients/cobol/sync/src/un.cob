@@ -767,6 +767,7 @@
 
       *> Initialize session parameters
            MOVE SPACES TO WS-INPUT-FILES.
+           MOVE SPACES TO WS-EXEC-CMD.
 
       *> Parse session arguments (simplified)
       *> For full implementation, would need to parse multiple args
@@ -839,6 +840,29 @@
                    ON EXCEPTION MOVE SPACES TO WS-ID
                END-ACCEPT
                PERFORM SESSION-UNBOOST
+           ELSE IF WS-ARG2 = "--execute"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               MOVE SPACES TO WS-EXEC-CMD
+               ACCEPT WS-EXEC-CMD FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-EXEC-CMD
+               END-ACCEPT
+               IF WS-EXEC-CMD = "--command"
+                   MOVE SPACES TO WS-EXEC-CMD
+                   ACCEPT WS-EXEC-CMD FROM ARGUMENT-VALUE
+                       ON EXCEPTION MOVE SPACES TO WS-EXEC-CMD
+                   END-ACCEPT
+               END-IF
+               IF WS-ID = SPACES OR WS-ID = "--command"
+                   OR WS-EXEC-CMD = SPACES
+                   DISPLAY "Error: --execute requires ID and CMD"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SESSION-EXECUTE
            ELSE IF WS-ARG2 = "--snapshot"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                MOVE "sessions" TO WS-TYPE
@@ -1221,6 +1245,54 @@
                "-H 'Content-Type: application/json' "
                "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Session unboosted: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SESSION-EXECUTE.
+           STRING "BODY=$(jq -cn --arg c ""$UN_EXEC_CMD"" "
+               "'{language: ""bash"", code: $c}') || exit 1; "
+               "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:POST:/sessions/$UN_ID/execute:$BODY"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "RESP=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
+               "sh -c ""$UNSB_REQ"" _ -X POST "
+               """$UN_API/sessions/$UN_ID/execute"" "
+               "-H 'Content-Type: application/json' "
+               "--data-binary @-) || exit 1; "
+               "JID=$(printf '%s\n' ""$RESP"" | jq -r 'if (.stdout // "
+               ".result.stdout) == null or .status == ""pending"" or "
+               ".status == ""running"" or .status == ""queued"" then "
+               ".job_id // empty else empty end'); "
+               "if [ -n ""$JID"" ]; then "
+               "case ""$JID"" in *[!A-Za-z0-9_-]*) JID=;; esac; "
+               "if [ -z ""$JID"" ] || [ ${#JID} -gt 128 ]; then "
+               "echo 'Error: server returned an invalid job id' >&2; "
+               "exit 1; fi; D=1; W=0; ST=; "
+               "while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); "
+               "D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:GET:/jobs/$JID:"" | "
+               "sh -c ""$UNSB_HMAC""); "
+               "R=$(UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X GET ""$UN_API/jobs/$JID"") || continue; "
+               "ST=$(printf '%s\n' ""$R"" | jq -r '.status // empty'); "
+               "case ""$ST"" in completed|failed|timeout|cancelled) "
+               "RESP=$R; break;; esac; done; "
+               "case ""$ST"" in completed|failed|timeout|cancelled) ;; "
+               "*) echo ""Error: job $JID not finished after ${W}s"" >&2; "
+               "exit 1;; esac; fi; "
+               "printf '%s\n' ""$RESP"" | jq -j '.stdout // .result.stdout // empty'; "
+               "printf '%s\n' ""$RESP"" | jq -j '.stderr // .result.stderr // empty' >&2; "
+               "EC=$(printf '%s\n' ""$RESP"" | jq -r '.exit_code // "
+               ".result.exit_code // 0'); "
+               "case ""$EC"" in ''|-|*[!0-9-]*) EC=1;; esac; "
+               "case ""$(printf '%s\n' ""$RESP"" | jq -r '.status // "
+               ".result.status // empty')"" in failed|timeout|cancelled) "
+               "[ ""$EC"" -ne 0 ] 2>/dev/null || EC=1;; esac; "
+               "if [ ""$EC"" -ne 0 ] 2>/dev/null; then "
+               "[ ""$EC"" -gt 0 ] && [ ""$EC"" -le 255 ] || EC=1; "
+               "exit ""$EC""; fi"
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 

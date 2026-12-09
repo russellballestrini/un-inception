@@ -1771,9 +1771,10 @@ contains
         character(len=1024) :: session_id   ! wide enough to catch > 256-char IDs
         character(len=1024) :: public_key, secret_key, input_files
         character(len=256) :: snap_name
+        character(len=4096) :: exec_cmd
         integer :: i, stat, boost_vcpu, ios
         logical :: list_mode, kill_mode, snap_mode, hot_mode, boost_mode, unboost_mode
-        logical :: freeze_mode, unfreeze_mode
+        logical :: freeze_mode, unfreeze_mode, execute_mode
 
         list_mode = .false.
         kill_mode = .false.
@@ -1783,10 +1784,12 @@ contains
         hot_mode = .false.
         boost_mode = .false.
         unboost_mode = .false.
+        execute_mode = .false.
         boost_vcpu = 0
         session_id = ''
         input_files = ''
         snap_name = ''
+        exec_cmd = ''
 
         ! Parse session arguments
         i = 2
@@ -1823,6 +1826,42 @@ contains
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, session_id)
                     i = i + 1
+                end if
+            else if (trim(arg) == '--execute') then
+                execute_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                    i = i + 1
+                    if (trim(session_id) == '--command') then
+                        write(0, '(A)') 'Error: --execute requires ID and CMD'
+                        stop 1
+                    end if
+                end if
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, exec_cmd)
+                    if (trim(exec_cmd) == '--command') then
+                        exec_cmd = ''
+                        i = i + 1
+                        if (i+1 <= arg_count()) then
+                            call get_arg(i+1, exec_cmd)
+                            i = i + 1
+                        else
+                            write(0, '(A)') 'Error: --command requires a value'
+                            stop 1
+                        end if
+                    else if (trim(exec_cmd) == '--account') then
+                        exec_cmd = ''
+                    else
+                        i = i + 1
+                    end if
+                end if
+            else if (trim(arg) == '--command') then
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, exec_cmd)
+                    i = i + 1
+                else
+                    write(0, '(A)') 'Error: --command requires a value'
+                    stop 1
                 end if
             else if (trim(arg) == '-v' .or. trim(arg) == '--vcpu') then
                 if (i+1 <= arg_count()) then
@@ -1885,6 +1924,7 @@ contains
         ! Ids, -f paths and os reach our scripts through the environment
         if (len_trim(session_id) > 0) call validate_path_id(session_id, 'session')
         call set_env('UN_ID', trim(session_id))
+        call set_env('UN_EXEC_CMD', trim(exec_cmd))
         call set_env('UN_FILES', trim(input_files))
         call set_env('UN_OS', trim(target_os))
         call set_env('UN_SNAP_NAME', trim(snap_name))
@@ -1976,6 +2016,47 @@ contains
                 '-H "Content-Type: application/json" ', &
                 '--data-binary @-) || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Session unboosted: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (execute_mode) then
+            if (len_trim(session_id) == 0 .or. len_trim(exec_cmd) == 0) then
+                write(0, '(A)') 'Error: --execute requires ID and CMD'
+                stop 1
+            end if
+            full_cmd = &
+                'BODY=$(jq -cn --arg c "$UN_EXEC_CMD" ''{language: "bash", code: $c}'') || exit 1; ' // &
+                'TS=$(date +%s); ' // &
+                'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/execute:$BODY" | sh -c "$UNSB_HMAC"); ' // &
+                'RESP=$(printf %s "$BODY" | UNSB_TS="$TS" UNSB_SIG="$SIG" ' // &
+                'sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/execute" ' // &
+                '-H "Content-Type: application/json" ' // &
+                '--data-binary @-) || exit 1; ' // &
+                'JID=$(printf "%s\n" "$RESP" | ' // &
+                'jq -r ''if (.stdout // .result.stdout) == null or .status == "pending" ' // &
+                'or .status == "running" or .status == "queued" ' // &
+                'then .job_id // empty else empty end''); ' // &
+                'if [ -n "$JID" ]; then ' // &
+                'case "$JID" in *[!A-Za-z0-9_-]*) JID=;; esac; ' // &
+                'if [ -z "$JID" ] || [ ${#JID} -gt 128 ]; then ' // &
+                'echo "Error: server returned an invalid job id" >&2; exit 1; fi; ' // &
+                'D=1; W=0; ST=; ' // &
+                'while [ $W -lt 600 ]; do sleep $D; W=$((W + D)); ' // &
+                'D=$((D * 2)); [ $D -le 5 ] || D=5; TS=$(date +%s); ' // &
+                'SIG=$(printf %s "$TS:GET:/jobs/$JID:" | sh -c "$UNSB_HMAC"); ' // &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X GET ' // &
+                '"$UN_API/jobs/$JID") || continue; ' // &
+                'ST=$(printf "%s\n" "$R" | jq -r ".status // empty"); ' // &
+                'case "$ST" in completed|failed|timeout|cancelled) RESP=$R; break;; esac; done; ' // &
+                'case "$ST" in completed|failed|timeout|cancelled) ;; ' // &
+                '*) echo "Error: job $JID not finished after ${W}s" >&2; exit 1;; esac; fi; ' // &
+                'printf "%s\n" "$RESP" | jq -j ".stdout // .result.stdout // empty"; ' // &
+                'printf "%s\n" "$RESP" | jq -j ".stderr // .result.stderr // empty" >&2; ' // &
+                'EC=$(printf "%s\n" "$RESP" | jq -r ".exit_code // .result.exit_code // 0" 2>/dev/null); ' // &
+                'case "$EC" in ''''|-|*[!0-9-]*) EC=1;; esac; ' // &
+                'ST2=$(printf "%s\n" "$RESP" | jq -r ".status // .result.status // empty" 2>/dev/null); ' // &
+                'if [ "$EC" = 0 ]; then case "$ST2" in failed|timeout|cancelled) ' // &
+                'echo "Error: job $ST2" >&2; EC=1;; esac; fi; ' // &
+                'if [ "$EC" -ne 0 ] 2>/dev/null; then ' // &
+                '[ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi'
             call run_cli(full_cmd)
         else if (snap_mode .and. len_trim(session_id) > 0) then
             ! Live snapshot: --hot sends "hot": true (no freeze)

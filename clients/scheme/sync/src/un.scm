@@ -1667,9 +1667,23 @@ Any other filter is rejected with an error."
   (let* ((api-key (get-api-key))
          (json (format #f "{\"language\":\"bash\",\"code\":\"~a\"}" (escape-json command)))
          (response (curl-post api-key (format #f "/sessions/~a/execute" (validate-resource-id id)) json))
-         (stdout-val (json-extract-string response "stdout")))
-    (when stdout-val
-      (display (format #f "~a~a~a" blue stdout-val reset)))))
+         (parsed (json-parse response))
+         (job-id (json-get parsed "job_id"))
+         (status (json-get parsed "status")))
+    (cond
+      ;; HTTP 202: only a job_id came back, so poll our job to completion
+      ((and (string? job-id)
+            (> (string-length job-id) 0)
+            (not (and (string? status) (member status job-terminal-statuses)))
+            (or (not (json-get parsed "stdout"))
+                (and (string? status) (member status '("pending" "running" "queued")))))
+       (print-exec-result (wait-for-job api-key job-id)))
+      ((or (json-get parsed "stdout") (json-get parsed "stderr") (json-get parsed "exit_code")
+           (json-get parsed "status") (json-get parsed "result"))
+       (print-exec-result parsed))
+      (else
+       (format (current-error-port) "~aError: unexpected session execute response: ~a~a\n" red response reset)
+       (exit 1)))))
 
 ;; Service additional functions
 (define (service-lock id)

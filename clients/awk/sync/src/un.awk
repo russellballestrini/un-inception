@@ -963,6 +963,7 @@ function session_execute(id, command    , timestamp, signature, sig_input, sig_c
     }
     close(cmd); http_check()
     if (body_tmp != "") body_rm(body_tmp)
+    response = service_exec_result(response)
     print response
 }
 

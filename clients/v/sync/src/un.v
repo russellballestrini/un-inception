@@ -1474,10 +1474,10 @@ fn resolve_exec_body(response string, pub_key string, secret_key string, what st
 	return response
 }
 
-fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost string, unboost string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
+fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost string, unboost string, execute string, command string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([kill, freeze, unfreeze, boost, unboost])
+	require_path_ids([kill, freeze, unfreeze, boost, unboost, execute])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/sessions', '', secret_key)
@@ -1531,6 +1531,32 @@ fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost str
 		cmd := sig_prefix + curl_base('POST', '/sessions/' + unboost + '/unboost', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
 		exec_curl_body(cmd, body)
 		println('${green}Session unboosted: ${unboost}${reset}')
+		return
+	}
+
+	if execute != '' {
+		if command == '' {
+			eprintln('${red}Error: --execute requires ID and CMD${reset}')
+			exit(1)
+		}
+		json := '{"language":"bash","code":"${escape_json(command)}"}'
+		sig_prefix := signed_shell_prefix('POST', '/sessions/${execute}/execute', json, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + execute + '/execute', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		result := exec_curl_body(cmd, json)
+		res := resolve_service_exec(result, pub_key, secret_key)
+		if res.stdout != '' {
+			print(res.stdout)
+		}
+		if res.stderr != '' {
+			eprint(res.stderr)
+		}
+		if res.exit_code != 0 {
+			exit(clamp_exit_code(res.exit_code))
+		}
+		if res.status in ['failed', 'timeout', 'cancelled'] {
+			eprintln('${red}Error: job ${res.status}${reset}')
+			exit(1)
+		}
 		return
 	}
 
@@ -3280,6 +3306,8 @@ fn main() {
 		mut unfreeze := ''
 		mut boost := ''
 		mut unboost := ''
+		mut execute := ''
+		mut command := ''
 		mut shell := ''
 		mut network := ''
 		mut vcpu := 0
@@ -3329,6 +3357,32 @@ fn main() {
 					}
 					i++
 					unboost = args[i]
+				}
+				'--execute' {
+					if i + 1 >= args.len || args[i + 1] == '' || args[i + 1] == '--command' {
+						eprintln('${red}Error: --execute requires ID and CMD${reset}')
+						exit(1)
+					}
+					i++
+					execute = args[i]
+					if i + 1 < args.len {
+						if args[i + 1] == '--command' {
+							i++
+							if i + 1 >= args.len {
+								eprintln('${red}Error: --command requires a value${reset}')
+								exit(1)
+							}
+							i++
+							command = args[i]
+						} else if !args[i + 1].starts_with('-') {
+							i++
+							command = args[i]
+						}
+					}
+				}
+				'--command' {
+					command = require_arg(args, i, '--command')
+					i++
 				}
 				'--shell' {
 					shell = require_arg(args, i, '--shell')
@@ -3400,7 +3454,7 @@ fn main() {
 			return
 		}
 
-		cmd_session(list, kill, freeze, unfreeze, boost, unboost, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
+		cmd_session(list, kill, freeze, unfreeze, boost, unboost, execute, command, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
 		return
 	}
 

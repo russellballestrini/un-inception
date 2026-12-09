@@ -1534,9 +1534,25 @@
   (let* ((api-key (get-api-key))
          (json (format nil "{\"language\":\"bash\",\"code\":\"~a\"}" (escape-json command)))
          (response (curl-post api-key (format nil "/sessions/~a/execute" (validate-resource-id id)) json))
-         (stdout-val (parse-json-field response "stdout")))
-    (when stdout-val
-      (format t "~a~a~a" *blue* stdout-val *reset*))))
+         (parsed (json-parse response))
+         (job-id (json-get parsed "job_id"))
+         (status (json-get parsed "status")))
+    (cond
+      ;; HTTP 202: only a job_id came back, so poll our job to completion
+      ((and (stringp job-id)
+            (plusp (length job-id))
+            (not (and (stringp status)
+                      (member status '("completed" "failed" "timeout" "cancelled") :test #'string=)))
+            (or (null (json-get parsed "stdout"))
+                (and (stringp status)
+                     (member status '("pending" "running" "queued") :test #'string=))))
+       (print-exec-result (wait-for-job api-key job-id)))
+      ((or (json-get parsed "stdout") (json-get parsed "stderr") (json-get parsed "exit_code")
+           (json-get parsed "status") (json-get parsed "result"))
+       (print-exec-result parsed))
+      (t
+       (format *error-output* "~aError: unexpected session execute response: ~a~a~%" *red* response *reset*)
+       (uiop:quit 1)))))
 
 ;; Service additional functions
 (defun service-lock (id)

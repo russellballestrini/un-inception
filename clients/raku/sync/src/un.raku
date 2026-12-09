@@ -1395,7 +1395,14 @@ sub session-unboost(Str $session-id, Str :$public-key, Str :$secret-key) returns
 #| Execute command in a session
 sub session-execute(Str $session-id, Str $command, Str :$public-key, Str :$secret-key) returns Hash is export {
     my %payload = language => 'bash', code => $command;
-    return api-request("/sessions/{path-id($session-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    my %result = api-request("/sessions/{path-id($session-id)}/execute", 'POST', %payload, :$public-key, :$secret-key);
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    my $status = %result<status> // '';
+    if %result<job_id>.defined && %result<job_id> ne '' && (!%result<stdout>.defined || $status eq 'pending' || $status eq 'running' || $status eq 'queued') {
+        my $job-id = path-id(%result<job_id>, 'job id');
+        return wait($job-id, :$public-key, :$secret-key);
+    }
+    return %result;
 }
 
 # ============================================================================

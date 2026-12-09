@@ -271,7 +271,7 @@ session_execute(SessionId, Command) -> session_execute(SessionId, Command, #{}).
 session_execute(SessionId, Command, Opts) ->
     Json = "{\"language\":\"bash\",\"code\":\"" ++ escape_json(Command) ++ "\"}",
     Response = api_post("/sessions/" ++ rid(SessionId) ++ "/execute", Json, Opts),
-    parse_result(Response).
+    service_execute_result(Response, Opts).
 
 %% ============================================================================
 %% Service Functions (17)
@@ -1135,11 +1135,17 @@ parse_result(Response) ->
             _ -> extract_json_field(Response, K)
         end
     end,
+    Status = Str("status"),
+    FailedStatus = lists:member(Status, ["failed", "timeout", "cancelled"]),
+    FinalExitCode = case FailedStatus andalso ExitCode == 0 of
+        true -> 1;
+        false -> ExitCode
+    end,
     #{
-        success => ExitCode == 0,
+        success => (FinalExitCode == 0 andalso not FailedStatus),
         stdout => Str("stdout"),
         stderr => Str("stderr"),
-        exit_code => ExitCode,
+        exit_code => FinalExitCode,
         job_id => Str("job_id"),
         language => Str("language"),
         execution_time => undefined

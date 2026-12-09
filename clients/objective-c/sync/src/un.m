@@ -1487,6 +1487,16 @@ NSString* UNDetectLanguage(NSString* filename) {
  */
 - (NSDictionary*)sessionUnboost:(NSString*)sessionId;
 
+/**
+ * Execute a shell command inside a session (POST /sessions/:id/execute).
+ * Polls GET /jobs/:job_id when the API returns 202 with a job_id.
+ *
+ * @param sessionId Session ID
+ * @param command Shell command to execute
+ * @return Response dictionary
+ */
+- (NSDictionary*)sessionExecute:(NSString*)sessionId command:(NSString*)command;
+
 @end
 
 @implementation UNClient
@@ -1917,6 +1927,41 @@ NSString* UNDetectLanguage(NSString* filename) {
     NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/unboost", sessionId];
     NSDictionary* payload = [NSDictionary dictionary];
     return [self apiRequest:endpoint method:@"POST" data:payload];
+}
+
+- (NSDictionary*)sessionExecute:(NSString*)sessionId command:(NSString*)command {
+    NSDictionary* idError = UNPathIdError(sessionId);
+    if (idError) return idError;
+    NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/execute", sessionId];
+    NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:
+        @"bash", @"language",
+        command ?: @"", @"code",
+        nil];
+    NSDictionary* result = [self apiRequest:endpoint method:@"POST" data:payload];
+    if (![result isKindOfClass:[NSDictionary class]]) return result;
+    id jobIdObj = [result objectForKey:@"job_id"];
+    id statusObj = [result objectForKey:@"status"];
+    NSString* initialStatus = [statusObj isKindOfClass:[NSString class]] ? (NSString*)statusObj : nil;
+    BOOL nonTerminal = [initialStatus isEqualToString:@"pending"] ||
+                       [initialStatus isEqualToString:@"running"] ||
+                       [initialStatus isEqualToString:@"queued"];
+    id stdoutObj = [result objectForKey:@"stdout"];
+    BOOL noStdout = (stdoutObj == nil || stdoutObj == [NSNull null]);
+    if ([jobIdObj isKindOfClass:[NSString class]] && ![result objectForKey:@"status_code"] &&
+        (noStdout || nonTerminal)) {
+        return [self wait:(NSString*)jobIdObj maxPolls:300];
+    }
+    id nested = [result objectForKey:@"result"];
+    if (noStdout && [nested isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:result];
+        [merged addEntriesFromDictionary:(NSDictionary*)nested];
+        id topStatus = [result objectForKey:@"status"];
+        id topJobId = [result objectForKey:@"job_id"];
+        if (topStatus) [merged setObject:topStatus forKey:@"status"];
+        if (topJobId) [merged setObject:topJobId forKey:@"job_id"];
+        return merged;
+    }
+    return result;
 }
 
 @end
@@ -2591,6 +2636,8 @@ void cmdSession(NSArray* args) {
     NSString* unfreezeId = nil;
     NSString* boostId = nil;
     NSString* unboostId = nil;
+    NSString* executeId = nil;
+    NSString* executeCmd = nil;
     NSString* snapshotId = nil;
     NSString* snapshotName = nil;
     BOOL hot = NO;
@@ -2631,6 +2678,35 @@ void cmdSession(NSArray* args) {
                     exit(1);
                 }
                 unboostId = [args objectAtIndex:++i];
+            } else if ([arg isEqualToString:@"--execute"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: --execute requires ID and CMD%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                executeId = [args objectAtIndex:++i];
+                if ([executeId isEqualToString:@"--command"]) {
+                    fprintf(stderr, "%sError: --execute requires ID and CMD%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                if (i + 1 < [args count]) {
+                    NSString* nextArg = [args objectAtIndex:i + 1];
+                    if ([nextArg isEqualToString:@"--command"]) {
+                        i++;
+                        if (i + 1 >= [args count]) {
+                            fprintf(stderr, "%sError: --command requires a value%s\n", [RED UTF8String], [RESET UTF8String]);
+                            exit(1);
+                        }
+                        executeCmd = [args objectAtIndex:++i];
+                    } else if (![nextArg hasPrefix:@"-"]) {
+                        executeCmd = [args objectAtIndex:++i];
+                    }
+                }
+            } else if ([arg isEqualToString:@"--command"]) {
+                if (i + 1 >= [args count]) {
+                    fprintf(stderr, "%sError: --command requires a value%s\n", [RED UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                executeCmd = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--snapshot"] && i + 1 < [args count]) {
                 snapshotId = [args objectAtIndex:++i];
             } else if ([arg isEqualToString:@"--snapshot-name"] && i + 1 < [args count]) {
@@ -2732,6 +2808,89 @@ void cmdSession(NSArray* args) {
         apiRequestCLI(endpoint, @"POST", [NSDictionary dictionary], publicKey, secretKey);
         printf("%sSession unboosted: %s%s\n", [GREEN UTF8String], [unboostId UTF8String], [RESET UTF8String]);
         return;
+    }
+
+    if (executeId) {
+        if (!executeCmd || [executeCmd length] == 0) {
+            fprintf(stderr, "%sError: --execute requires ID and CMD%s\n", [RED UTF8String], [RESET UTF8String]);
+            exit(1);
+        }
+        UNRequirePathId(executeId);
+        NSString* endpoint = [NSString stringWithFormat:@"/sessions/%@/execute", executeId];
+        NSDictionary* payload = [NSDictionary dictionaryWithObjectsAndKeys:
+            @"bash", @"language",
+            executeCmd, @"code",
+            nil];
+        NSDictionary* result = apiRequestCLI(endpoint, @"POST", payload, publicKey, secretKey);
+        id jobIdObj = [result objectForKey:@"job_id"];
+        id statusObj = [result objectForKey:@"status"];
+        NSString* initialStatus = [statusObj isKindOfClass:[NSString class]] ? (NSString*)statusObj : nil;
+        BOOL nonTerminal = [initialStatus isEqualToString:@"pending"] ||
+                           [initialStatus isEqualToString:@"running"] ||
+                           [initialStatus isEqualToString:@"queued"];
+        id stdoutObj = [result objectForKey:@"stdout"];
+        BOOL noStdout = (stdoutObj == nil || stdoutObj == [NSNull null]);
+        if ([jobIdObj isKindOfClass:[NSString class]] && (noStdout || nonTerminal)) {
+            NSString* jobId = (NSString*)jobIdObj;
+            NSSet* terminalStates = [NSSet setWithArray:[NSArray arrayWithObjects:@"completed", @"failed", @"timeout", @"cancelled", nil]];
+            NSDate* started = [NSDate date];
+            int pollCount = 0;
+            if (UNPathIdError(jobId)) {
+                fprintf(stderr, "%sError: invalid job_id from API%s\n", [RED UTF8String], [RESET UTF8String]);
+                exit(1);
+            }
+            while (1) {
+                NSDictionary* job;
+                id st;
+                if ([[NSDate date] timeIntervalSinceDate:started] >= 600.0) {
+                    fprintf(stderr, "%sError: job %s did not finish within 600s%s\n", [RED UTF8String], [jobId UTF8String], [RESET UTF8String]);
+                    exit(1);
+                }
+                usleep(UN_POLL_DELAYS[MIN(pollCount, UN_POLL_DELAYS_COUNT - 1)] * 1000);
+                pollCount++;
+                job = apiRequestCLI([NSString stringWithFormat:@"/jobs/%@", jobId], @"GET", nil, publicKey, secretKey);
+                st = [job objectForKey:@"status"];
+                if ([st isKindOfClass:[NSString class]] && [terminalStates containsObject:st]) {
+                    result = job;
+                    break;
+                }
+            }
+        }
+        /* Merge nested "result" object up to top level while keeping top-level status */
+        if (([result objectForKey:@"stdout"] == nil || [result objectForKey:@"stdout"] == [NSNull null]) &&
+            [[result objectForKey:@"result"] isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:result];
+            [merged addEntriesFromDictionary:(NSDictionary*)[result objectForKey:@"result"]];
+            id topStatus = [result objectForKey:@"status"];
+            if (topStatus) [merged setObject:topStatus forKey:@"status"];
+            result = merged;
+        }
+        {
+            id outVal = [result objectForKey:@"stdout"];
+            id errVal = [result objectForKey:@"stderr"];
+            if ([outVal isKindOfClass:[NSString class]] && [(NSString*)outVal length] > 0) {
+                printf("%s", [(NSString*)outVal UTF8String]);
+            }
+            if ([errVal isKindOfClass:[NSString class]] && [(NSString*)errVal length] > 0) {
+                fprintf(stderr, "%s", [(NSString*)errVal UTF8String]);
+            }
+        }
+        {
+            int exitCode = 0;
+            id ecVal = [result objectForKey:@"exit_code"];
+            if ([ecVal respondsToSelector:@selector(intValue)]) {
+                exitCode = [ecVal intValue];
+            }
+            id finalSt = [result objectForKey:@"status"];
+            if (exitCode == 0 && [finalSt isKindOfClass:[NSString class]] &&
+                ([(NSString*)finalSt isEqualToString:@"failed"] ||
+                 [(NSString*)finalSt isEqualToString:@"timeout"] ||
+                 [(NSString*)finalSt isEqualToString:@"cancelled"])) {
+                exitCode = 1;
+            }
+            if (exitCode != 0 && (exitCode < 1 || exitCode > 255)) exitCode = 1;
+            exit(exitCode);
+        }
     }
 
     if (snapshotId) {

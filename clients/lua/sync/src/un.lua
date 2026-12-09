@@ -1137,7 +1137,14 @@ end
 
 function Un.session_execute(session_id, command, opts)
     if not Un.path_id(session_id, "session id") then return nil end
-    return Un.api_request("POST", "/sessions/" .. session_id .. "/execute", { language = "bash", code = command }, opts)
+    local res = Un.api_request("POST", "/sessions/" .. session_id .. "/execute", { language = "bash", code = command }, opts)
+    -- 202 Accepted: our command runs as a job; poll until it finishes
+    if type(res) == "table" and type(res.job_id) == "string" and res.job_id ~= "" and
+       (res.stdout == nil or res.status == "pending" or res.status == "running" or res.status == "queued") then
+        if not Un.path_id(res.job_id, "job id") then return nil end
+        return Un.wait_job(res.job_id, opts)
+    end
+    return res
 end
 
 -- ============================================================================

@@ -656,6 +656,30 @@ session_unboost(SessionId) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Session execute command
+session_execute(SessionId, Command) :-
+    get_secret_key(SecretKey),
+    un_env(['UN_ID'=SessionId, 'UN_EXEC_CMD'=Command]),
+    atomic_list_concat([
+    'BODY=$(jq -cn --arg c "$UN_EXEC_CMD" \'{language: "bash", code: $c}\') || exit 1',
+    'TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/sessions/$UN_ID/execute:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE")',
+    'RESP=$(curl -s -X POST "$UN_API/sessions/$UN_ID/execute" -H "Content-Type: application/json" --un-auth --un-body "$BODY") || exit 1',
+    'RESP=$(un_exec_resolve "$RESP") || exit 1',
+    'printf \'%s\\n\' "$RESP" | jq -j ".stdout // .result.stdout // empty"',
+    'printf \'%s\\n\' "$RESP" | jq -j ".stderr // .result.stderr // empty" >&2',
+    'EC=$(printf \'%s\\n\' "$RESP" | jq -r ".exit_code // .result.exit_code // 0" 2>/dev/null)',
+    'case "$EC" in ""|-|*[!0-9-]*) EC=1 ;; esac',
+    'ST=$(printf \'%s\\n\' "$RESP" | jq -r ".status // .result.status // empty" 2>/dev/null)',
+    'if [ "$EC" = 0 ]; then case "$ST" in failed|timeout|cancelled) EC=1 ;; esac; fi',
+    'if [ "$EC" -ne 0 ] 2>/dev/null; then [ "$EC" -gt 0 ] && [ "$EC" -le 255 ] || EC=1; exit "$EC"; fi',
+    'exit 0'
+    ], '\n', Cmd),
+    signed_shell(SecretKey, Cmd, Status),
+    (   Status =:= 0
+    ->  true
+    ;   halt(Status)
+    ).
+
 % Session freeze
 session_freeze(SessionId) :-
     get_secret_key(SecretKey),
@@ -1443,6 +1467,19 @@ handle_session(Args) :-
 handle_session(Args) :-
     memberchk('--unboost', Args), !,
     write(user_error, 'Error: --unboost requires session ID\n'),
+    halt(1).
+handle_session(Args) :-
+    append(_, ['--execute', SessionId|_], Args),
+    SessionId \= '--command',
+    append(_, ['--command', Command|_], Args), !,
+    or_halt(session_execute(SessionId, Command)).
+handle_session(Args) :-
+    append(_, ['--execute', SessionId, Command|_], Args),
+    SessionId \= '--command', Command \= '--command', !,
+    or_halt(session_execute(SessionId, Command)).
+handle_session(Args) :-
+    memberchk('--execute', Args), !,
+    write(user_error, 'Error: --execute requires ID and CMD\n'),
     halt(1).
 handle_session(Args) :-
     append(_, ['--snapshot', SessionId|_], Args), !,

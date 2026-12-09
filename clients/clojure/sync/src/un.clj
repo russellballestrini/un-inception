@@ -1890,10 +1890,37 @@
   (let [api-key (get-api-key)
         json (str "{\"language\":\"bash\",\"code\":\"" (escape-json command) "\"}")
         response (curl-post api-key (str "/sessions/" (validate-resource-id! id) "/execute") json)
-        stdout-val (extract-field "stdout" response)]
+        parsed (json-parse response)
+        raw-result (if (and (map? parsed)
+                            (non-empty-str (get parsed "job_id"))
+                            (not (#{"completed" "failed" "timeout" "cancelled"} (get parsed "status")))
+                            (or (not (contains? parsed "stdout"))
+                                (#{"pending" "running" "queued"} (get parsed "status"))))
+                     (wait-for-job api-key (get parsed "job_id"))
+                     parsed)
+        result (if (and (map? raw-result)
+                        (map? (get raw-result "result")))
+                 (merge raw-result (get raw-result "result") (select-keys raw-result ["status" "job_id"]))
+                 raw-result)
+        [stdout-val stderr-val exit-code]
+        (if (map? result)
+          [(non-empty-str (get result "stdout"))
+           (non-empty-str (get result "stderr"))
+           (job-exit-code result 0)]
+          [(extract-field "stdout" response)
+           (extract-field "stderr" response)
+           (job-exit-code {"exit_code" (extract-field "exit_code" response)
+                           "status" (extract-field "status" response)}
+                          0)])]
     (when stdout-val
       (print (str blue stdout-val reset))
-      (flush))))
+      (flush))
+    (when stderr-val
+      (binding [*out* *err*]
+        (print (str red stderr-val reset))
+        (flush)))
+    (when-not (zero? exit-code)
+      (System/exit exit-code))))
 
 ;; Service additional functions
 (defn service-lock [id]

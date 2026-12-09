@@ -784,7 +784,15 @@ sessionExecute sessionId command = do
   apiKey <- getApiKey
   let json = "{\"language\":\"bash\",\"code\":\"" ++ escapeJSON command ++ "\"}"
   (_, stdout, _) <- curlPost apiKey (apiBase ++ "/sessions/" ++ validateResourceId sessionId ++ "/execute") json
-  return stdout
+  let parsed = parseLogJson stdout
+  case (parsed >>= jsonObjStr "job_id", parsed >>= jsonObjField "stdout") of
+    -- HTTP 202: handed off to a background job; poll GET /jobs/:id to terminal
+    (Just jid, Nothing) -> do
+      polled <- pollServiceJobRaw apiKey jid
+      case polled of
+        Left err -> ioError (userError ("sessionExecute: " ++ err))
+        Right (_, raw) -> return raw
+    _ -> return stdout
 
 -- | List all services
 serviceList :: IO String

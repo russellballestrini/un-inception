@@ -798,9 +798,17 @@ session_execute() {
     local command="$2"
     # POST /sessions/:id/execute requires language + code; the legacy
     # {"command"} body is rejected with HTTP 400.
-    local body
+    local body result job_id
     body=$(jq -cn --arg code "$command" '{language: "bash", code: $code}') || return 1
-    api_request "POST" "/sessions/$session_id/execute" "$body"
+    result=$(api_request "POST" "/sessions/$session_id/execute" "$body") || return 1
+    # 202 Accepted: our command runs as a job; poll until it finishes
+    job_id=$(printf '%s' "$result" | jq -r 'if type == "object" and (.job_id | type) == "string" and .job_id != "" and (.stdout == null or .status == "pending" or .status == "running" or .status == "queued") then .job_id else "" end' 2>/dev/null)
+    if [ -n "$job_id" ]; then
+        _valid_id "$job_id" || return 1
+        wait_job "$job_id"
+        return $?
+    fi
+    printf '%s' "$result"
 }
 
 # ============================================================================

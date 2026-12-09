@@ -733,6 +733,52 @@ variable pa-i
     script-run
 ;
 
+\ Session execute command (POST /sessions/ID/execute)
+: session-execute ( id-addr id-len cmd-addr cmd-len -- )
+    get-api-key 2drop
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SESSION_ID=" r@ write-file throw
+    2over r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
+    s\" EXEC_CMD=" r@ write-file throw
+    r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" BODY=$(jq -cn --arg c \"$EXEC_CMD\" '{language: \"bash\", code: $c}') || exit 1" r@ write-line throw
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/sessions/$SESSION_ID/execute:$BODY\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(printf '%s' \"$BODY\" | curl -s -X POST \"$UN_API/sessions/$SESSION_ID/execute\" -H 'Content-Type: application/json' --un-auth --data-binary @-) || exit 1" r@ write-line throw
+    s\" JID=$(printf '%s\\n' \"$RESP\" | jq -r 'if (.stdout // .result.stdout) == null or .status == \"pending\" or .status == \"running\" or .status == \"queued\" then .job_id // empty else empty end' 2>/dev/null)" r@ write-line throw
+    s\" if [ -n \"$JID\" ]; then" r@ write-line throw
+    s\"   case $JID in *[!A-Za-z0-9_-]*) JID= ;; esac" r@ write-line throw
+    s\"   if [ -z \"$JID\" ] || [ ${#JID} -gt 128 ]; then echo 'Error: server returned an invalid job id' >&2; exit 1; fi" r@ write-line throw
+    s\"   D=1; W=0; ST=" r@ write-line throw
+    s\"   while [ $W -lt 600 ]; do" r@ write-line throw
+    s\"     sleep $D; W=$((W + D)); D=$((D * 2 > 5 ? 5 : D * 2))" r@ write-line throw
+    s\"     TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\"     SIGNATURE=$(printf '%s' \"$TIMESTAMP:GET:/jobs/$JID:\" | unsb_hmac)" r@ write-line throw
+    s\"     R=$(curl -s \"$UN_API/jobs/$JID\" --un-auth) || continue" r@ write-line throw
+    s\"     ST=$(printf '%s\\n' \"$R\" | jq -r '.status // empty' 2>/dev/null)" r@ write-line throw
+    s\"     case $ST in completed|failed|timeout|cancelled) RESP=$R; break ;; esac" r@ write-line throw
+    s\"   done" r@ write-line throw
+    s\"   case $ST in completed|failed|timeout|cancelled) ;; *) echo \"Error: job $JID not finished after ${W}s\" >&2; exit 1 ;; esac" r@ write-line throw
+    s\" fi" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq -j '.stdout // .result.stdout // empty'" r@ write-line throw
+    s\" printf '%s\\n' \"$RESP\" | jq -j '.stderr // .result.stderr // empty' >&2" r@ write-line throw
+    s\" EC=$(printf '%s\\n' \"$RESP\" | jq -r '.exit_code // .result.exit_code // 0' 2>/dev/null); case $EC in ''|-|*[!0-9-]*) EC=1 ;; esac" r@ write-line throw
+    s\" if [ \"$EC\" = 0 ]; then case $(printf '%s\\n' \"$RESP\" | jq -r '.status // .result.status // empty' 2>/dev/null) in failed|timeout|cancelled) EC=1 ;; esac; fi" r@ write-line throw
+    s\" if [ \"$EC\" -ne 0 ] 2>/dev/null; then [ \"$EC\" -gt 0 ] && [ \"$EC\" -le 255 ] || EC=1; exit \"$EC\"; fi" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 \ Session freeze
 : session-freeze ( addr len -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1781,6 +1827,30 @@ variable rot-len
             1 (bye)
         then
         3 sarg session-unboost
+        last-rc @ (bye)
+    then
+
+    2dup s\" --execute" compare 0= if
+        2drop
+        sargc 5 < if
+            s\" Error: --execute requires session ID and command" stderr write-line drop
+            1 (bye)
+        then
+        3 sarg 2dup s\" --command" compare 0= if
+            2drop
+            s\" Error: --execute requires session ID and command" stderr write-line drop
+            1 (bye)
+        then
+        4 sarg 2dup s\" --command" compare 0= if
+            2drop
+            sargc 6 < if
+                2drop
+                s\" Error: --command requires a value" stderr write-line drop
+                1 (bye)
+            then
+            5 sarg
+        then
+        session-execute
         last-rc @ (bye)
     then
 
