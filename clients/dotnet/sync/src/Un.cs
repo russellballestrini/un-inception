@@ -3122,18 +3122,19 @@ public static class Unsandbox
     }
 
     private static string? GetString(Dictionary<string, object> result, string key)
-        => result.TryGetValue(key, out var v) && v is JsonElement el ? el.GetString() : null;
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
 
     private static int GetInt(Dictionary<string, object> result, string key)
-        => result.TryGetValue(key, out var v) && v is JsonElement el && el.TryGetInt32(out var i) ? i : 0;
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var i) ? i : 0;
 
     private static long GetLong(Dictionary<string, object> result, string key)
-        => result.TryGetValue(key, out var v) && v is JsonElement el && el.TryGetInt64(out var i) ? i : 0;
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var i) ? i : 0;
 
     private static double GetDouble(Dictionary<string, object> result, string key)
-        => result.TryGetValue(key, out var v) && v is JsonElement el && el.TryGetDouble(out var d) ? d : 0;
+        => result.TryGetValue(key, out var v) && v is JsonElement el && el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out var d) ? d : 0;
 
-    private static string GetStr(JsonElement el, string prop) => el.TryGetProperty(prop, out var p) ? p.GetString() ?? "" : "";
+    private static string GetStr(JsonElement el, string prop)
+        => el.ValueKind == JsonValueKind.Object && el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
 }
 
 // --- Data Types ---

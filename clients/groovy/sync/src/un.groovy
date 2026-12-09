@@ -909,6 +909,37 @@ String pathId(id, String label = 'resource ID') {
     return s
 }
 
+/**
+ * Parse and validate a comma-separated list of ports in 1..65535.
+ *
+ * @param raw comma-separated string of ASCII-digit port numbers
+ * @return non-empty list of validated integer ports
+ * @throws IllegalArgumentException if empty or any token is not an integer in 1..65535
+ */
+List<Integer> parsePorts(String raw) {
+    if (raw == null || raw.trim().isEmpty()) {
+        throw new IllegalArgumentException("invalid ports list '${raw ?: ''}' (expected comma-separated integers in 1..65535)")
+    }
+    List<Integer> result = []
+    for (String part : raw.split(',', -1)) {
+        String token = part.trim()
+        if (!(token ==~ /^[0-9]+$/)) {
+            throw new IllegalArgumentException("invalid port '${token}' (expected integer in 1..65535)")
+        }
+        int port
+        try {
+            port = Integer.parseInt(token)
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("invalid port '${token}' (expected integer in 1..65535)")
+        }
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("invalid port '${token}' (expected integer in 1..65535)")
+        }
+        result.add(port)
+    }
+    return result
+}
+
 def execute(String language, String code, Map options = [:]) {
     def targetOs = normalizeOs(options.os)
     def (publicKey, secretKey) = getCredentials(
@@ -1412,7 +1443,7 @@ def serviceCreate(String name, Map options = [:]) {
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = [name: name]
     if (targetOs) payload.os = targetOs
-    if (options.ports) payload.ports = options.ports.split(',').collect { it.trim().toInteger() }
+    if (options.ports != null) payload.ports = parsePorts(options.ports.toString())
     if (options.domains) {
         def domainList = (options.domains instanceof Collection ? options.domains : options.domains.toString().split(','))
             .collect { it.toString().trim() }.findAll { it }
@@ -1626,7 +1657,7 @@ def snapshotClone(String snapshotId, String cloneType, String name = null, Strin
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = [type: cloneType]
     if (name) payload.name = name
-    if (ports) payload.ports = ports.split(',').collect { it.trim().toInteger() }
+    if (ports != null && !ports.isEmpty()) payload.ports = parsePorts(ports)
     if (shell) payload.shell = shell
     def result = apiRequest("/snapshots/${pathId(snapshotId, 'snapshot ID')}/clone", 'POST', payload, publicKey, secretKey)
     return result.session_id ?: result.service_id
@@ -1738,7 +1769,7 @@ def imageSpawn(String imageId, String name = null, String ports = null, String b
     def (publicKey, secretKey) = getCredentials(options.publicKey, options.secretKey)
     def payload = [:]
     if (name) payload.name = name
-    if (ports) payload.ports = ports.split(',').collect { it.trim().toInteger() }
+    if (ports != null && !ports.isEmpty()) payload.ports = parsePorts(ports)
     if (bootstrap) payload.bootstrap = bootstrap
     if (networkMode) payload.network_mode = networkMode
     def result = apiRequest("/images/${pathId(imageId, 'image ID')}/spawn", 'POST', payload, publicKey, secretKey)
@@ -2779,7 +2810,7 @@ def cmdSnapshot(args) {
         def payload = [type: args.snapshotType]
         if (args.snapshotName) payload.name = args.snapshotName
         if (args.snapshotShell) payload.shell = args.snapshotShell
-        if (args.snapshotPorts) payload.ports = args.snapshotPorts.split(',').collect { it.trim().toInteger() }
+        if (args.snapshotPorts != null) payload.ports = parsePorts(args.snapshotPorts)
         def output = apiRequest("/snapshots/${pathId(args.snapshotClone, 'snapshot ID')}/clone", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Created from snapshot${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
@@ -2855,7 +2886,7 @@ def cmdImage(args) {
     if (args.imageSpawn) {
         def payload = [:]
         if (args.imageName) payload.name = args.imageName
-        if (args.imagePorts) payload.ports = args.imagePorts.split(',').collect { it.trim().toInteger() }
+        if (args.imagePorts != null) payload.ports = parsePorts(args.imagePorts)
         def output = apiRequest("/images/${pathId(args.imageSpawn, 'image ID')}/spawn", 'POST', payload, publicKey, secretKey)
         println("${GREEN}Service spawned from image${RESET}")
         println(JsonOutput.prettyPrint(JsonOutput.toJson(output)))
@@ -3417,8 +3448,8 @@ def cmdService(args) {
     if (args.serviceName) {
         def payload = [name: args.serviceName]
 
-        if (args.servicePorts) {
-            payload.ports = args.servicePorts.split(',').collect { it.trim().toInteger() }
+        if (args.servicePorts != null) {
+            payload.ports = parsePorts(args.servicePorts)
         }
         if (args.serviceDomains) {
             def domainList = args.serviceDomains.split(',').collect { it.trim() }.findAll { it }

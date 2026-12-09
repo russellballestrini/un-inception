@@ -3687,6 +3687,21 @@ int cmd_rotate_key(const string& public_key, const string& secret_key, const str
 }
 
 #ifndef UN_NO_MAIN
+static int parse_vcpu_arg(const string& flag, const string& val) {
+    try {
+        size_t pos = 0;
+        int parsed = stoi(val, &pos);
+        if (pos != val.size() || parsed < 1 || parsed > 8) {
+            cerr << RED << "Error: " << flag << " requires an integer 1-8, got: " << val << RESET << endl;
+            exit(1);
+        }
+        return parsed;
+    } catch (...) {
+        cerr << RED << "Error: " << flag << " requires an integer 1-8, got: " << val << RESET << endl;
+        exit(1);
+    }
+}
+
 int main(int argc, char* argv[]) {
     // Global --os OS / --os=OS: strip it from argv and validate before any
     // credential lookup or request.
@@ -3788,7 +3803,7 @@ int main(int argc, char* argv[]) {
     if (argc < 2) {
         cerr << "Usage: " << argv[0] << " [options] <source_file>" << endl;
         cerr << "       " << argv[0] << " languages [--json]" << endl;
-        cerr << "       " << argv[0] << " session [--list|--kill ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]" << endl;
+        cerr << "       " << argv[0] << " session [--list|--kill ID|--freeze ID|--unfreeze ID|--boost ID [--vcpu N]|--unboost ID|--snapshot ID]" << endl;
         cerr << "       " << argv[0] << " service [options]" << endl;
         cerr << "       " << argv[0] << " image [options]" << endl;
         cerr << "       " << argv[0] << " key [options]" << endl;
@@ -3856,6 +3871,7 @@ int main(int argc, char* argv[]) {
     if (cmd_type == "session") {
         bool list = false;
         string kill, shell, network;
+        string freeze_id, unfreeze_id;
         string boost_id, unboost_id;
         int vcpu = 0;
         bool vcpu_set = false;
@@ -3871,6 +3887,20 @@ int main(int argc, char* argv[]) {
             else if (arg == "--snapshot-name" && i+1 < argc) snapshot_name = argv[++i];
             else if (arg == "--hot") snapshot_hot = true;
             else if (arg == "--kill" && i+1 < argc) kill = argv[++i];
+            else if (arg == "--freeze") {
+                if (i+1 >= argc || string(argv[i+1]).empty() || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --freeze requires a session ID" << RESET << endl;
+                    return 1;
+                }
+                freeze_id = argv[++i];
+            }
+            else if (arg == "--unfreeze") {
+                if (i+1 >= argc || string(argv[i+1]).empty() || argv[i+1][0] == '-') {
+                    cerr << RED << "Error: --unfreeze requires a session ID" << RESET << endl;
+                    return 1;
+                }
+                unfreeze_id = argv[++i];
+            }
             else if (arg == "--boost") {
                 if (i+1 >= argc) {
                     cerr << RED << "Error: --boost requires a session ID" << RESET << endl;
@@ -3893,20 +3923,8 @@ int main(int argc, char* argv[]) {
                     cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
                     return 1;
                 }
-                string val = argv[++i];
-                try {
-                    size_t pos = 0;
-                    int parsed = stoi(val, &pos);
-                    if (pos != val.size() || parsed < 1 || parsed > 8) {
-                        cerr << RED << "Error: " << arg << " requires an integer 1-8, got: " << val << RESET << endl;
-                        return 1;
-                    }
-                    vcpu = parsed;
-                    vcpu_set = true;
-                } catch (...) {
-                    cerr << RED << "Error: " << arg << " requires an integer 1-8, got: " << val << RESET << endl;
-                    return 1;
-                }
+                vcpu = parse_vcpu_arg(arg, argv[++i]);
+                vcpu_set = true;
             }
             else if (arg == "--tmux") tmux = true;
             else if (arg == "--screen") screen = true;
@@ -3917,6 +3935,22 @@ int main(int argc, char* argv[]) {
         if (!snapshot_id.empty()) {
             // --hot takes a live snapshot without freezing the session
             string result = snapshot_session(snapshot_id, snapshot_name, snapshot_hot, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        if (!freeze_id.empty()) {
+            require_path_id(freeze_id);
+            string result = session_freeze(freeze_id, public_key, secret_key);
+            cout << result << endl;
+            string err;
+            return json_object_string(result, "error", err) ? 1 : 0;
+        }
+
+        if (!unfreeze_id.empty()) {
+            require_path_id(unfreeze_id);
+            string result = session_unfreeze(unfreeze_id, public_key, secret_key);
             cout << result << endl;
             string err;
             return json_object_string(result, "error", err) ? 1 : 0;
@@ -3994,7 +4028,13 @@ int main(int argc, char* argv[]) {
             else if (arg == "--dump-bootstrap" && i+1 < argc) dump_bootstrap = argv[++i];
             else if (arg == "--dump-file" && i+1 < argc) dump_file = argv[++i];
             else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
-            else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
+            else if (arg == "-v" || arg == "--vcpu") {
+                if (i+1 >= argc) {
+                    cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
+                    return 1;
+                }
+                vcpu = parse_vcpu_arg(arg, argv[++i]);
+            }
             else if (arg == "--set-unfreeze-on-demand" && i+1 < argc) set_unfreeze_on_demand_id = argv[++i];
             else if (arg == "--enabled" && i+1 < argc) {
                 string val = argv[++i];
@@ -4078,7 +4118,13 @@ int main(int argc, char* argv[]) {
             artifacts = true;  // -o/--output implies -a
         }
         else if ((arg == "-n" || arg == "--network") && i+1 < argc) network = argv[++i];
-        else if ((arg == "-v" || arg == "--vcpu") && i+1 < argc) vcpu = stoi(argv[++i]);
+        else if (arg == "-v" || arg == "--vcpu") {
+            if (i+1 >= argc) {
+                cerr << RED << "Error: " << arg << " requires an integer 1-8" << RESET << endl;
+                return 1;
+            }
+            vcpu = parse_vcpu_arg(arg, argv[++i]);
+        }
         else if (arg == "-k" && i+1 < argc) { string kv = argv[++i]; if (secret_key.empty()) public_key = kv; }
         else if (arg == "--account" && i+1 < argc) i++;  // already handled in first pass
         else if (arg[0] == '-') {

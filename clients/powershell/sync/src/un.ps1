@@ -884,6 +884,30 @@ function Invoke-Session {
         return
     }
 
+    if ($CmdArgs -contains "--freeze") {
+        $idx = [array]::IndexOf($CmdArgs, "--freeze")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+            Write-Error "Error: --freeze requires a session ID"
+            exit 1
+        }
+        $sessionId = $CmdArgs[$idx + 1]
+        Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)/freeze" -Method "POST" -Body "{}" | Out-Null
+        Write-Host "`e[32mSession frozen: $sessionId`e[0m"
+        return
+    }
+
+    if ($CmdArgs -contains "--unfreeze") {
+        $idx = [array]::IndexOf($CmdArgs, "--unfreeze")
+        if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1] -or "$($CmdArgs[$idx + 1])".StartsWith("-")) {
+            Write-Error "Error: --unfreeze requires a session ID"
+            exit 1
+        }
+        $sessionId = $CmdArgs[$idx + 1]
+        Invoke-Api -Endpoint "/sessions/$(Assert-PathId $sessionId)/unfreeze" -Method "POST" -Body "{}" | Out-Null
+        Write-Host "`e[32mSession unfreezing: $sessionId`e[0m"
+        return
+    }
+
     if ($CmdArgs -contains "--boost") {
         $idx = [array]::IndexOf($CmdArgs, "--boost")
         if ($idx + 1 -ge $CmdArgs.Count -or -not $CmdArgs[$idx + 1]) {

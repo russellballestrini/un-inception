@@ -1100,6 +1100,12 @@
       :kill (do
               (curl-delete api-key (str "/sessions/" (validate-resource-id! sid)))
               (println (str green "Session terminated: " sid reset)))
+      :freeze (do
+                (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/freeze") "{}")
+                (println (str green "Session frozen: " sid reset)))
+      :unfreeze (do
+                  (curl-post api-key (str "/sessions/" (validate-resource-id! sid) "/unfreeze") "{}")
+                  (println (str green "Session unfreezing: " sid reset)))
       :boost (let [v (if (nil? vcpu) 2 vcpu)]
                (if (or (not (integer? v)) (< v 1) (> v 8))
                  (do
@@ -2472,6 +2478,24 @@
       (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :kill (second args) session-shell session-input-files
              service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode)
 
+      (and (= mode :session) (= (first args) "--freeze"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --freeze requires session ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :freeze (second args) session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
+      (and (= mode :session) (= (first args) "--unfreeze"))
+      (if (or (< (count args) 2) (str/blank? (second args)) (.startsWith ^String (second args) "-"))
+        (do
+          (binding [*out* *err*]
+            (println (str red "Error: --unfreeze requires session ID" reset)))
+          (System/exit 1))
+        (recur (rest (rest args)) file env-vars artifacts out-dir network vcpu :unfreeze (second args) session-shell session-input-files
+               service-action service-id service-name service-ports service-bootstrap service-bootstrap-file service-type service-input-files service-envs service-env-file service-unfreeze-on-demand key-buy-credit image-action image-id image-source-type image-visibility image-name image-ports image-description image-key mode))
+
       (and (= mode :session) (= (first args) "--boost"))
       (if (< (count args) 2)
         (do
@@ -2632,7 +2656,7 @@
         (binding [*out* *err*]
           (println (str red "Unknown option: " (first args) reset))
           (println "Usage: un.clj session [options]")
-          (println "Options: --list, --kill ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
+          (println "Options: --list, --kill ID, --freeze ID, --unfreeze ID, --boost ID [--vcpu/-v N], --unboost ID, --shell SHELL, -s SHELL, -f FILE, -n NETWORK, -v/--vcpu VCPU"))
         (System/exit 1))
 
       :else

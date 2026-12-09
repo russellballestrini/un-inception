@@ -3941,5 +3941,484 @@ if [ -n "$w52_w4_hits" ]; then
     fail=1
 fi
 
+# Wave 53 helper: print a balanced-parenthesis S-expression block starting at RE.
+w53_paren_body() {
+    W53_RE="$2" awk '
+        BEGIN { re = ENVIRON["W53_RE"] }
+        !on && $0 ~ re { on = 1 }
+        on {
+            print
+            t = $0
+            gsub(/"([^"\\]|\\.)*"/, "", t)
+            sub(/;.*$/, "", t)
+            o = gsub(/\(/, "", t); c = gsub(/\)/, "", t)
+            d += o - c; if (o > 0) seen = 1
+            if ((seen && d <= 0) || ++n > 400) exit
+        }' "$1" 2>/dev/null
+}
+
+# Wave 53-1: all 11 Wave 53 SDKs (C++/AWK/V/PowerShell/Clojure/Lisp/Scheme/
+# Fortran/COBOL/Forth/Prolog) must dispatch session --freeze/--unfreeze in
+# their session CLI handlers, and C++ must not use unguarded vcpu = stoi(argv[++i]).
+w53_freeze_hits=""
+if [ -f clients/cpp/sync/src/un.cpp ]; then
+    w53_cpp_sess=$(
+        {
+            w39_brace_body clients/cpp/sync/src/un.cpp '^[[:space:]]*if[[:space:]]*\([[:space:]]*cmd_type[[:space:]]*==[[:space:]]*"session"[[:space:]]*\)'
+            w39_brace_body clients/cpp/sync/src/un.cpp '^void[[:space:]]+cmd_session\('
+        } | grep -vE '^[[:space:]]*(//|\*)'
+    )
+    if [ -z "$w53_cpp_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}clients/cpp/sync/src/un.cpp: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_cpp_sess" | grep -qF -- '"--freeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/cpp/sync/src/un.cpp: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_cpp_sess" | grep -qF -- '"--unfreeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/cpp/sync/src/un.cpp: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_cpp_sess" | grep -qE '(/freeze|session_freeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/cpp/sync/src/un.cpp: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_cpp_sess" | grep -qE '(/unfreeze|session_unfreeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/cpp/sync/src/un.cpp: session CLI missing /unfreeze dispatch
+"
+    fi
+    w53_cpp_vcpu=$(grep -nHE 'vcpu[[:space:]]*=[[:space:]]*stoi\([[:space:]]*argv\[\+\+i\][[:space:]]*\)' \
+        clients/cpp/sync/src/un.cpp 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_cpp_vcpu" ] && w53_freeze_hits="${w53_freeze_hits}${w53_cpp_vcpu}
+"
+fi
+if [ -f "$awk_src" ]; then
+    w53_awk_sess=$(w39_brace_body "$awk_src" '^[[:space:]]*if[[:space:]]*\(ARGV\[1\][[:space:]]*==[[:space:]]*"session"\)' \
+        | grep -vE '^[[:space:]]*#')
+    if [ -z "$w53_awk_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${awk_src}: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_awk_sess" | grep -qF -- '"--freeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${awk_src}: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_awk_sess" | grep -qF -- '"--unfreeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${awk_src}: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_awk_sess" | grep -qE '(/freeze|session_freeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${awk_src}: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_awk_sess" | grep -qE '(/unfreeze|session_unfreeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${awk_src}: session CLI missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f clients/v/sync/src/un.v ]; then
+    w53_v_sess=$(
+        {
+            w39_brace_body clients/v/sync/src/un.v "^[[:space:]]*if[[:space:]]+args\\[1\\][[:space:]]*==[[:space:]]*'session'"
+            w39_brace_body clients/v/sync/src/un.v '^fn[[:space:]]+cmd_session\('
+        } | grep -vE '^[[:space:]]*//'
+    )
+    if [ -z "$w53_v_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}clients/v/sync/src/un.v: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_v_sess" | grep -qF -- "'--freeze'" \
+            || w53_freeze_hits="${w53_freeze_hits}clients/v/sync/src/un.v: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_v_sess" | grep -qF -- "'--unfreeze'" \
+            || w53_freeze_hits="${w53_freeze_hits}clients/v/sync/src/un.v: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_v_sess" | grep -qE '(/freeze|session_freeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/v/sync/src/un.v: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_v_sess" | grep -qE '(/unfreeze|session_unfreeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/v/sync/src/un.v: session CLI missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f clients/powershell/sync/src/un.ps1 ]; then
+    w53_ps_sess=$(w39_brace_body clients/powershell/sync/src/un.ps1 '^function[[:space:]]+Invoke-Session([^A-Za-z0-9_-]|$)' \
+        | grep -vE '^[[:space:]]*#')
+    if [ -z "$w53_ps_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}clients/powershell/sync/src/un.ps1: Invoke-Session not found
+"
+    else
+        printf '%s\n' "$w53_ps_sess" | grep -qF -- '--freeze' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/powershell/sync/src/un.ps1: Invoke-Session missing --freeze flag
+"
+        printf '%s\n' "$w53_ps_sess" | grep -qF -- '--unfreeze' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/powershell/sync/src/un.ps1: Invoke-Session missing --unfreeze flag
+"
+        printf '%s\n' "$w53_ps_sess" | grep -qE '(/freeze|[Ss]ession-?[Ff]reeze|[Ff]reeze-?[Ss]ession)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/powershell/sync/src/un.ps1: Invoke-Session missing /freeze dispatch
+"
+        printf '%s\n' "$w53_ps_sess" | grep -qE '(/unfreeze|[Ss]ession-?[Uu]nfreeze|[Uu]nfreeze-?[Ss]ession)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}clients/powershell/sync/src/un.ps1: Invoke-Session missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$clj_src" ]; then
+    w53_clj_sess=$(
+        {
+            w39_indent_body "$clj_src" '^\(defn[[:space:]]+session-command([[:space:]]|$)'
+            awk '
+                !on && /^[[:space:]]*\(=[[:space:]]+\(first[[:space:]]+args\)[[:space:]]+"session"\)/ { on = 1 }
+                on && /^[[:space:]]*\(=[[:space:]]+\(first[[:space:]]+args\)[[:space:]]+"service"\)/ { exit }
+                on { print }
+            ' "$clj_src" 2>/dev/null
+            grep -E 'mode[[:space:]]+:session' "$clj_src" 2>/dev/null || true
+        } | grep -vE '^[[:space:]]*;'
+    )
+    if [ -z "$w53_clj_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${clj_src}: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_clj_sess" | grep -qF -- '"--freeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${clj_src}: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_clj_sess" | grep -qF -- '"--unfreeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${clj_src}: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_clj_sess" | grep -qE '(/freeze|session-freeze|freeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${clj_src}: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_clj_sess" | grep -qE '(/unfreeze|session-unfreeze|unfreeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${clj_src}: session CLI missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$lisp_src" ]; then
+    w53_lisp_sess=$(
+        {
+            w39_indent_body "$lisp_src" '^\(defun[[:space:]]+session-cmd([[:space:]]|$)'
+            w53_paren_body "$lisp_src" '^[[:space:]]*\(\(string=[[:space:]]+\(first[[:space:]]+args\)[[:space:]]+"session"\)'
+        } | grep -vE '^[[:space:]]*;'
+    )
+    if [ -z "$w53_lisp_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${lisp_src}: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_lisp_sess" | grep -qF -- '"--freeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${lisp_src}: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_lisp_sess" | grep -qF -- '"--unfreeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${lisp_src}: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_lisp_sess" | grep -qE '(/freeze|session-freeze|freeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${lisp_src}: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_lisp_sess" | grep -qE '(/unfreeze|session-unfreeze|unfreeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${lisp_src}: session CLI missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$scm_src" ]; then
+    w53_scm_sess=$(
+        {
+            w39_indent_body "$scm_src" '^\(define[[:space:]]+\(session-cmd([[:space:]]|$)'
+            w53_paren_body "$scm_src" '^[[:space:]]*\(\(equal\?[[:space:]]+\(car[[:space:]]+args\)[[:space:]]+"session"\)'
+        } | grep -vE '^[[:space:]]*;'
+    )
+    if [ -z "$w53_scm_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${scm_src}: session CLI handler not found
+"
+    else
+        printf '%s\n' "$w53_scm_sess" | grep -qF -- '"--freeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${scm_src}: session CLI missing --freeze flag
+"
+        printf '%s\n' "$w53_scm_sess" | grep -qF -- '"--unfreeze"' \
+            || w53_freeze_hits="${w53_freeze_hits}${scm_src}: session CLI missing --unfreeze flag
+"
+        printf '%s\n' "$w53_scm_sess" | grep -qE '(/freeze|session-freeze|freeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${scm_src}: session CLI missing /freeze dispatch
+"
+        printf '%s\n' "$w53_scm_sess" | grep -qE '(/unfreeze|session-unfreeze|unfreeze-session)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${scm_src}: session CLI missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$f90_src" ]; then
+    w53_f90_sess=$(awk '
+        /^[[:space:]]*subroutine[[:space:]]+handle_session[( ]/ { on = 1 }
+        on { print }
+        on && /^[[:space:]]*end[[:space:]]+subroutine[[:space:]]+handle_session/ { exit }
+    ' "$f90_src" 2>/dev/null | grep -vE '^[[:space:]]*!')
+    if [ -z "$w53_f90_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${f90_src}: handle_session not found
+"
+    else
+        printf '%s\n' "$w53_f90_sess" | grep -qF -- '--freeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${f90_src}: handle_session missing --freeze flag
+"
+        printf '%s\n' "$w53_f90_sess" | grep -qF -- '--unfreeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${f90_src}: handle_session missing --unfreeze flag
+"
+        printf '%s\n' "$w53_f90_sess" | grep -qiE '(/freeze|session_freeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${f90_src}: handle_session missing /freeze dispatch
+"
+        printf '%s\n' "$w53_f90_sess" | grep -qiE '(/unfreeze|session_unfreeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${f90_src}: handle_session missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$cob_src" ]; then
+    w53_cob_sess=$(awk '
+        !on && /^[[:space:]]*HANDLE-SESSION\./ { on = 1; print; next }
+        on && /^[[:space:]]{7}[A-Z][A-Z0-9-]*\.[[:space:]]*$/ { exit }
+        on { print }
+    ' "$cob_src" 2>/dev/null | grep -vE '^[[:space:]]*(\*|\*>)')
+    if [ -z "$w53_cob_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${cob_src}: HANDLE-SESSION not found
+"
+    else
+        printf '%s\n' "$w53_cob_sess" | grep -qF -- '--freeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${cob_src}: HANDLE-SESSION missing --freeze flag
+"
+        printf '%s\n' "$w53_cob_sess" | grep -qF -- '--unfreeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${cob_src}: HANDLE-SESSION missing --unfreeze flag
+"
+        printf '%s\n' "$w53_cob_sess" | grep -qiE '(/freeze|SESSION-FREEZE)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${cob_src}: HANDLE-SESSION missing /freeze dispatch
+"
+        printf '%s\n' "$w53_cob_sess" | grep -qiE '(/unfreeze|SESSION-UNFREEZE)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${cob_src}: HANDLE-SESSION missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$forth_src" ]; then
+    w53_forth_sess=$(awk '
+        !on && /^:[[:space:]]+handle-session([[:space:]]|$)/ { on = 1; print; next }
+        on && /^;[[:space:]]*$/ { print; exit }
+        on { print }
+    ' "$forth_src" 2>/dev/null | grep -vE '^[[:space:]]*\\([[:space:]]|$)')
+    if [ -z "$w53_forth_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${forth_src}: handle-session not found
+"
+    else
+        printf '%s\n' "$w53_forth_sess" | grep -qF -- '--freeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${forth_src}: handle-session missing --freeze flag
+"
+        printf '%s\n' "$w53_forth_sess" | grep -qF -- '--unfreeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${forth_src}: handle-session missing --unfreeze flag
+"
+        printf '%s\n' "$w53_forth_sess" | grep -qE '(/freeze|session-freeze)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${forth_src}: handle-session missing /freeze dispatch
+"
+        printf '%s\n' "$w53_forth_sess" | grep -qE '(/unfreeze|session-unfreeze)([^A-Za-z0-9_-]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${forth_src}: handle-session missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -f "$prolog_src" ]; then
+    w53_pro_sess=$(awk '
+        /^handle_session\(/ { on = 1; print; next }
+        on && /^[a-z][a-zA-Z0-9_]*\(/ && !/^handle_session\(/ { exit }
+        on { print }
+    ' "$prolog_src" 2>/dev/null | grep -vE '^[[:space:]]*%')
+    if [ -z "$w53_pro_sess" ]; then
+        w53_freeze_hits="${w53_freeze_hits}${prolog_src}: handle_session not found
+"
+    else
+        printf '%s\n' "$w53_pro_sess" | grep -qF -- '--freeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${prolog_src}: handle_session missing --freeze flag
+"
+        printf '%s\n' "$w53_pro_sess" | grep -qF -- '--unfreeze' \
+            || w53_freeze_hits="${w53_freeze_hits}${prolog_src}: handle_session missing --unfreeze flag
+"
+        printf '%s\n' "$w53_pro_sess" | grep -qE '(/freeze|session_freeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${prolog_src}: handle_session missing /freeze dispatch
+"
+        printf '%s\n' "$w53_pro_sess" | grep -qE '(/unfreeze|session_unfreeze)([^A-Za-z0-9_]|$)' \
+            || w53_freeze_hits="${w53_freeze_hits}${prolog_src}: handle_session missing /unfreeze dispatch
+"
+    fi
+fi
+if [ -n "$w53_freeze_hits" ]; then
+    echo "FAIL: session CLI --freeze/--unfreeze missing in Wave 53 SDK(s) or unguarded C++ stoi(argv[++i])"
+    printf '%s' "$w53_freeze_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 53-2: reject raw jq split(",") | map(tonumber) / gsub(" "; "") | tonumber
+# in Fortran/COBOL/Forth/Prolog and unvalidated table.insert(ports, tonumber(p)) in Lua.
+w53_w2_hits=""
+for f in "$f90_src" "$cob_src" "$forth_src" "$prolog_src"; do
+    [ -f "$f" ] || continue
+    w53_jq_p=$(grep -nHE '(\|[[:space:]]*map\([[:space:]]*tonumber[[:space:]]*\)|gsub\(" "; ""\)[[:space:]]*\|[[:space:]]*tonumber[[:space:]]*\))' \
+        "$f" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_jq_p" ] && w53_w2_hits="${w53_w2_hits}${w53_jq_p}
+"
+done
+if [ -f clients/lua/sync/src/un.lua ]; then
+    w53_lua_p=$(grep -nHE 'table\.insert\([[:space:]]*ports[[:space:]]*,[[:space:]]*tonumber\(' \
+        clients/lua/sync/src/un.lua 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_lua_p" ] && w53_w2_hits="${w53_w2_hits}${w53_lua_p}
+"
+fi
+if [ -n "$w53_w2_hits" ]; then
+    echo "FAIL: unvalidated jq map(tonumber) / Lua table.insert(ports, tonumber(p)) port parsing"
+    printf '%s' "$w53_w2_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 53-3: reject unvalidated port-parsing regressions across the 10 Slice U3
+# SDKs (Python sync+async, Java sync+async, Swift, Crystal, Dart, F#, Groovy,
+# Julia, Raku) and verify 65535 bounds checking appears in each.
+w53_ports_hits=""
+for pyf in clients/python/sync/src/un.py clients/python/async/src/un_async.py; do
+    [ -f "$pyf" ] || continue
+    w53_py_p=$(grep -nHE '\[[[:space:]]*int\([[:space:]]*p\.strip\(\)[[:space:]]*\)[[:space:]]+for[[:space:]]+p[[:space:]]+in[[:space:]]+args\.ports\.split' \
+        "$pyf" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_py_p" ] && w53_ports_hits="${w53_ports_hits}${w53_py_p}
+"
+done
+for jf in clients/java/sync/src/Un.java clients/java/async/src/UnsandboxAsync.java; do
+    [ -f "$jf" ] || continue
+    w53_j_skip=$(grep -nHE '(//[[:space:]]*[Ss]kip[[:space:]]+(invalid|non-numeric)[[:space:]]+port|catch[[:space:]]*\([[:space:]]*NumberFormatException[[:space:]]+ignored[[:space:]]*\))' \
+        "$jf" 2>/dev/null || true)
+    [ -n "$w53_j_skip" ] && w53_ports_hits="${w53_ports_hits}${w53_j_skip}
+"
+    w53_j_loop=$(awk '
+        { L[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*(\/\/|\*)/) continue
+                if (L[i] !~ /for[[:space:]]*\([[:space:]]*String[[:space:]]+p[[:space:]]*:[[:space:]]*ports\.split\(/) continue
+                for (j = i + 1; j <= i + 12 && j <= NR; j++) {
+                    if (L[j] ~ /catch[[:space:]]*\([[:space:]]*NumberFormatException/) {
+                        has_stmt = 0
+                        for (k = j + 1; k <= j + 6 && k <= NR; k++) {
+                            if (L[k] ~ /^[[:space:]]*\}/) break
+                            if (L[k] !~ /^[[:space:]]*($|\/\/|\/\*|\*)/) { has_stmt = 1; break }
+                        }
+                        if (!has_stmt) print FILENAME ":" j ":" L[j]
+                        break
+                    }
+                }
+            }
+        }
+    ' "$jf" 2>/dev/null)
+    [ -n "$w53_j_loop" ] && w53_ports_hits="${w53_ports_hits}${w53_j_loop}
+"
+done
+if [ -f clients/swift/sync/src/un.swift ]; then
+    w53_sw_p=$(grep -nHE '\.compactMap[[:space:]]*\{[[:space:]]*Int\([[:space:]]*\$0\.trimmingCharacters' \
+        clients/swift/sync/src/un.swift 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_sw_p" ] && w53_ports_hits="${w53_ports_hits}${w53_sw_p}
+"
+fi
+if [ -f clients/crystal/sync/src/un.cr ]; then
+    w53_cr_p=$(grep -nHE "ports_str\\.split\\(['\"],['\"]\\)\\.map\\(&\\.to_i\\)" \
+        clients/crystal/sync/src/un.cr 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_cr_p" ] && w53_ports_hits="${w53_ports_hits}${w53_cr_p}
+"
+fi
+if [ -f clients/dart/sync/src/un.dart ]; then
+    w53_dt_p=$(grep -nHE '\.map\([[:space:]]*\([[:space:]]*p[[:space:]]*\)[[:space:]]*=>[[:space:]]*int\.parse\([[:space:]]*p\.trim\(\)[[:space:]]*\)[[:space:]]*\)' \
+        clients/dart/sync/src/un.dart 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_dt_p" ] && w53_ports_hits="${w53_ports_hits}${w53_dt_p}
+"
+fi
+if [ -f "$fs_src" ]; then
+    w53_fs_p=$(grep -nHE 'box[[:space:]]*\([[:space:]]*int[[:space:]]*\([[:space:]]*p\.Trim\(\)[[:space:]]*\)[[:space:]]*\)' \
+        "$fs_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_fs_p" ] && w53_ports_hits="${w53_ports_hits}${w53_fs_p}
+"
+fi
+if [ -f "$gr_src" ]; then
+    w53_gr_p=$(grep -nHE '\.collect[[:space:]]*\{[[:space:]]*it\.trim\(\)\.toInteger\(\)[[:space:]]*\}' \
+        "$gr_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_gr_p" ] && w53_ports_hits="${w53_ports_hits}${w53_gr_p}
+"
+fi
+if [ -f clients/julia/sync/src/un.jl ]; then
+    w53_jl_p=$(grep -nHE '\[[[:space:]]*parse\([[:space:]]*Int,[[:space:]]*strip\([[:space:]]*p[[:space:]]*\)[[:space:]]*\)[[:space:]]+for[[:space:]]+p[[:space:]]+in' \
+        clients/julia/sync/src/un.jl 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_jl_p" ] && w53_ports_hits="${w53_ports_hits}${w53_jl_p}
+"
+fi
+if [ -f clients/raku/sync/src/un.raku ]; then
+    w53_rk_p=$(grep -nHE "\\\$ports\\.split\\(['\"],['\"]\\)>>\\.Int" \
+        clients/raku/sync/src/un.raku 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_rk_p" ] && w53_ports_hits="${w53_ports_hits}${w53_rk_p}
+"
+fi
+for pf in \
+    clients/python/sync/src/un.py \
+    clients/python/async/src/un_async.py \
+    clients/java/sync/src/Un.java \
+    clients/java/async/src/UnsandboxAsync.java \
+    clients/swift/sync/src/un.swift \
+    clients/crystal/sync/src/un.cr \
+    clients/dart/sync/src/un.dart \
+    clients/fsharp/sync/src/un.fs \
+    clients/groovy/sync/src/un.groovy \
+    clients/julia/sync/src/un.jl \
+    clients/raku/sync/src/un.raku; do
+    [ -f "$pf" ] || continue
+    if ! grep -nHF '65535' "$pf" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" | grep -q .; then
+        w53_ports_hits="${w53_ports_hits}${pf}: missing 65535 port bounds check
+"
+    fi
+done
+if [ -n "$w53_ports_hits" ]; then
+    echo "FAIL: unvalidated port parsing or missing 65535 bounds check in Wave 53 U3 SDK(s)"
+    printf '%s' "$w53_ports_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
+# Wave 53-4: .NET sync GetInt/GetLong/GetDouble must guard with JsonValueKind.Number
+# (and GetString/GetStr with JsonValueKind.String), and Objective-C must not have
+# unguarded [[result objectForKey:@"exit_code"] intValue].
+w53_w4_hits=""
+if [ -f clients/dotnet/sync/src/Un.cs ]; then
+    w53_dn_sync=$(awk '
+        { L[NR] = $0 }
+        END {
+            req["GetInt"] = "JsonValueKind\\.Number"
+            req["GetLong"] = "JsonValueKind\\.Number"
+            req["GetDouble"] = "JsonValueKind\\.Number"
+            req["GetString"] = "JsonValueKind\\.String"
+            req["GetStr"] = "JsonValueKind\\.String"
+            for (i = 1; i <= NR; i++) {
+                if (L[i] ~ /^[[:space:]]*\/\//) continue
+                for (fn in req) {
+                    if (L[i] ~ "private[[:space:]]+static[[:space:]]+[A-Za-z?]+[[:space:]]+" fn "\\(") {
+                        seen[fn] = 1
+                        ctx = L[i] " " (i < NR ? L[i + 1] : "") " " (i + 1 < NR ? L[i + 2] : "")
+                        if (ctx !~ req[fn]) {
+                            print FILENAME ":" i ": " fn " missing " req[fn] " guard"
+                        }
+                    }
+                }
+            }
+            for (fn in req) {
+                if (!seen[fn]) print FILENAME ": " fn " helper not found"
+            }
+        }
+    ' clients/dotnet/sync/src/Un.cs 2>/dev/null)
+    [ -n "$w53_dn_sync" ] && w53_w4_hits="${w53_w4_hits}${w53_dn_sync}
+"
+fi
+if [ -f "$m_src" ]; then
+    w53_m_ec=$(grep -nHE '\[\[[[:space:]]*result[[:space:]]+objectForKey:@"exit_code"[[:space:]]*\][[:space:]]+intValue\]' \
+        "$m_src" 2>/dev/null | grep -vE -- "$COMMENT_LINE_PAT" || true)
+    [ -n "$w53_m_ec" ] && w53_w4_hits="${w53_w4_hits}${w53_m_ec}
+"
+    w53_m_exec=$(w39_brace_body "$m_src" '^void[[:space:]]+cmdExecute\(' | grep -vE '^[[:space:]]*(//|\*)')
+    if [ -z "$w53_m_exec" ]; then
+        w53_w4_hits="${w53_w4_hits}${m_src}: cmdExecute not found
+"
+    elif ! printf '%s\n' "$w53_m_exec" | grep -qF 'respondsToSelector:@selector(intValue)'; then
+        w53_w4_hits="${w53_w4_hits}${m_src}: cmdExecute missing respondsToSelector:@selector(intValue) guard
+"
+    fi
+fi
+if [ -n "$w53_w4_hits" ]; then
+    echo "FAIL: .NET sync JsonValueKind guard or Objective-C exit_code NSNull guard regression"
+    printf '%s' "$w53_w4_hits" | sed 's/^/    /' | cut -c1-200
+    fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "secret-argv lint: clean"
 exit "$fail"

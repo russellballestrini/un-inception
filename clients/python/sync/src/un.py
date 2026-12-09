@@ -2410,19 +2410,37 @@ def buy_credit_url(public_key: Optional[str] = None, portal_base: Optional[str] 
 def _fork_ports(ports) -> List[int]:
     """Ports as a list of ints from a list/tuple or a comma-separated string."""
     if isinstance(ports, str):
-        items = [p.strip() for p in ports.split(",") if p.strip()]
+        items = [p.strip() for p in ports.split(",")]
     else:
         items = list(ports)
+    if not items:
+        raise ValueError(f"Invalid ports list: {ports!r}")
     out: List[int] = []
     for p in items:
-        try:
-            n = int(p)
-        except (TypeError, ValueError):
+        if isinstance(p, bool):
             raise ValueError(f"Invalid ports list: {ports!r}")
-        if isinstance(p, bool) or n < 1 or n > 65535:
+        if isinstance(p, str):
+            s = p.strip()
+            if not s or not s.isascii() or not s.isdigit():
+                raise ValueError(f"Invalid ports list: {ports!r}")
+            n = int(s)
+        elif isinstance(p, int):
+            n = p
+        else:
+            raise ValueError(f"Invalid ports list: {ports!r}")
+        if n < 1 or n > 65535:
             raise ValueError(f"Invalid ports list: {ports!r}")
         out.append(n)
     return out
+
+
+def _parse_cli_ports(raw: str) -> List[int]:
+    """Parse and validate a comma-separated --ports CLI argument."""
+    try:
+        return _fork_ports(raw)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(2)
 
 
 def _fork_body(name=None, ports=None, vcpu=None, network=None, start=None) -> Dict[str, Any]:
@@ -4536,7 +4554,7 @@ def _handle_service_command(args, public_key: str, secret_key: str):
             print("Error: --ports required when creating service", file=sys.stderr)
             sys.exit(2)
 
-        ports = [int(p.strip()) for p in args.ports.split(",")]
+        ports = _parse_cli_ports(args.ports)
 
         bootstrap = None
         if args.bootstrap_file:
@@ -4648,8 +4666,8 @@ def _handle_snapshot_command(args, public_key: str, secret_key: str):
     elif args.clone:
         clone_type = args.clone_type or "session"
         ports = None
-        if args.ports:
-            ports = [int(p.strip()) for p in args.ports.split(",")]
+        if args.ports is not None:
+            ports = _parse_cli_ports(args.ports)
 
         result = clone_snapshot(
             args.clone,
@@ -4717,8 +4735,8 @@ def _handle_image_command(args, public_key: str, secret_key: str):
             print("Error: --name required for --spawn", file=sys.stderr)
             sys.exit(2)
         ports = None
-        if args.ports:
-            ports = [int(p.strip()) for p in args.ports.split(",")]
+        if args.ports is not None:
+            ports = _parse_cli_ports(args.ports)
         result = spawn_from_image(
             args.spawn,
             name=args.name,

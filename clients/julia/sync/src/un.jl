@@ -117,6 +117,35 @@ function validate_resource_id(id)::String
     return sid
 end
 
+"""
+    parse_ports(raw::AbstractString) -> Vector{Int}
+
+Parse a comma-separated list of ports, enforcing non-empty ASCII-digit tokens
+in 1..65535. Prints an error to stderr and exits 1 on invalid input.
+"""
+function parse_ports(raw::AbstractString)::Vector{Int}
+    parts = split(raw, ',')
+    ports = Int[]
+    for part in parts
+        s = strip(part)
+        if isempty(s) || !occursin(r"^[0-9]+$", s)
+            println(stderr, "$(RED)Error: invalid port '$(s)' (expected integer in 1..65535)$(RESET)")
+            exit(1)
+        end
+        p = tryparse(Int, s)
+        if p === nothing || p < 1 || p > 65535
+            println(stderr, "$(RED)Error: invalid port '$(s)' (expected integer in 1..65535)$(RESET)")
+            exit(1)
+        end
+        push!(ports, p)
+    end
+    if isempty(ports)
+        println(stderr, "$(RED)Error: invalid ports list '$(raw)' (expected comma-separated integers in 1..65535)$(RESET)")
+        exit(1)
+    end
+    return ports
+end
+
 # Add "os" to a request payload when a target OS is given
 function with_os!(payload::Dict, os)
     if os !== nothing
@@ -1126,7 +1155,7 @@ function cmd_service(args)
         payload = with_os!(Dict{String,Any}("name" => args["name"]), TARGET_OS[])
 
         if args["ports"] !== nothing
-            ports = [parse(Int, strip(p)) for p in split(args["ports"], ',')]
+            ports = parse_ports(args["ports"])
             payload["ports"] = ports
         end
 
@@ -2146,7 +2175,7 @@ function cmd_image(args)
             payload["name"] = args["name"]
         end
         if args["ports"] !== nothing
-            ports = [parse(Int, strip(p)) for p in split(args["ports"], ',')]
+            ports = parse_ports(args["ports"])
             payload["ports"] = ports
         end
         result = api_request("/images/$(validate_resource_id(args["spawn"]))/spawn", public_key, secret_key, method="POST", data=payload)
@@ -2239,7 +2268,7 @@ function cmd_snapshot(args)
             payload["shell"] = args["shell"]
         end
         if args["ports"] !== nothing
-            ports = [parse(Int, strip(p)) for p in split(args["ports"], ',')]
+            ports = parse_ports(args["ports"])
             payload["ports"] = ports
         end
         result = api_request("/snapshots/$(validate_resource_id(args["clone"]))/clone", public_key, secret_key, method="POST", data=payload)

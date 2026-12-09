@@ -329,6 +329,32 @@ String validatePathSegment(String? id) {
   return id;
 }
 
+final RegExp _asciiDigitsRe = RegExp(r'^[0-9]+$');
+
+/// Parse a comma-separated ports string, enforcing non-empty ASCII-digit tokens in 1..65535.
+List<int> parsePorts(String raw) {
+  final parts = raw.split(',');
+  final ports = <int>[];
+  for (final part in parts) {
+    final token = part.trim();
+    if (!_asciiDigitsRe.hasMatch(token)) {
+      stderr.writeln("${red}Error: invalid port '$token' (expected integer in 1..65535)$reset");
+      exit(1);
+    }
+    final port = int.tryParse(token);
+    if (port == null || port < 1 || port > 65535) {
+      stderr.writeln("${red}Error: invalid port '$token' (expected integer in 1..65535)$reset");
+      exit(1);
+    }
+    ports.add(port);
+  }
+  if (ports.isEmpty) {
+    stderr.writeln("${red}Error: invalid ports list '$raw' (expected comma-separated integers in 1..65535)$reset");
+    exit(1);
+  }
+  return ports;
+}
+
 String detectLanguage(String filename) {
   // Compound extensions win over their single-extension suffix (.ts / .cs)
   final lower = filename.toLowerCase();
@@ -1370,7 +1396,7 @@ Future<void> cmdService(Args args) async {
       'name': args.serviceName!,
     };
     if (args.servicePorts != null) {
-      payload['ports'] = args.servicePorts!.split(',').map((p) => int.parse(p.trim())).toList();
+      payload['ports'] = parsePorts(args.servicePorts!);
     }
     if (args.serviceDomains != null) {
       final domains = args.serviceDomains!.split(',').map((d) => d.trim()).where((d) => d.isNotEmpty).toList();
@@ -1603,7 +1629,7 @@ Future<void> cmdImage(Args args) async {
       payload['name'] = args.imageName;
     }
     if (args.imagePorts != null) {
-      payload['ports'] = args.imagePorts!.split(',').map((p) => int.parse(p.trim())).toList();
+      payload['ports'] = parsePorts(args.imagePorts!);
     }
     final result = await apiRequestCurl('/images/${validatePathSegment(args.imageSpawn)}/spawn', 'POST', jsonEncode(payload), publicKey, secretKey);
     print('${green}Service spawned from image$reset');
@@ -1779,7 +1805,7 @@ Future<void> cmdSnapshot(Args args) async {
       payload['name'] = args.snapshotName;
     }
     if (args.snapshotPorts != null) {
-      payload['ports'] = args.snapshotPorts!.split(',').map((p) => int.parse(p.trim())).toList();
+      payload['ports'] = parsePorts(args.snapshotPorts!);
     }
     if (args.snapshotShell != null) {
       payload['shell'] = args.snapshotShell;

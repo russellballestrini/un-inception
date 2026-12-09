@@ -709,6 +709,62 @@ variable pa-i
     script-run
 ;
 
+\ Session freeze
+: session-freeze ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SESSION_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/sessions/$SESSION_ID/freeze:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/sessions/$SESSION_ID/freeze\" --un-auth) || exit $?" r@ write-line throw
+    s\" HTTP_CODE=$(printf '%s\\n' \"$RESP\" | tail -n1)" r@ write-line throw
+    s\" RESP_BODY=$(printf '%s\\n' \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in" r@ write-line throw
+    s\"   2[0-9][0-9]) printf '\\033[32mSession frozen: %s\\033[0m\\n' \"$SESSION_ID\" ;;" r@ write-line throw
+    s\"   *) printf '\\033[31mError: HTTP %s\\033[0m\\n' \"$HTTP_CODE\" >&2; [ -n \"$RESP_BODY\" ] && printf '%s\\n' \"$RESP_BODY\" >&2; exit 1 ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
+\ Session unfreeze
+: session-unfreeze ( addr len -- )
+    get-api-key 2drop  \ credential check only; our script re-reads our public key
+    script-begin >r
+    s\" #!/bin/bash\nUN_API=${UNSANDBOX_API_URL:-https://api.unsandbox.com}; while [ \"${UN_API%/}\" != \"$UN_API\" ]; do UN_API=${UN_API%/}; done" r@ write-line throw
+    s\" SESSION_ID=" r@ write-file throw
+    2dup r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    s\" unsb_pid \"$SESSION_ID\" session" r@ write-line throw
+    s\" PUBLIC_KEY=" r@ write-file throw
+    get-public-key r@ write-sh-quoted
+    s\" \n" r@ write-file throw
+    r@ write-sk
+    s\" TIMESTAMP=$(date +%s)" r@ write-line throw
+    s\" MESSAGE=\"$TIMESTAMP:POST:/sessions/$SESSION_ID/unfreeze:\"" r@ write-line throw
+    s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
+    s\" RESP=$(curl -s -w '\\n%{http_code}' -X POST \"$UN_API/sessions/$SESSION_ID/unfreeze\" --un-auth) || exit $?" r@ write-line throw
+    s\" HTTP_CODE=$(printf '%s\\n' \"$RESP\" | tail -n1)" r@ write-line throw
+    s\" RESP_BODY=$(printf '%s\\n' \"$RESP\" | sed '$d')" r@ write-line throw
+    s\" case \"$HTTP_CODE\" in" r@ write-line throw
+    s\"   2[0-9][0-9]) printf '\\033[32mSession unfreezing: %s\\033[0m\\n' \"$SESSION_ID\" ;;" r@ write-line throw
+    s\"   *) printf '\\033[31mError: HTTP %s\\033[0m\\n' \"$HTTP_CODE\" >&2; [ -n \"$RESP_BODY\" ] && printf '%s\\n' \"$RESP_BODY\" >&2; exit 1 ;;" r@ write-line throw
+    s\" esac" r@ write-line throw
+    2drop
+    r> close-file throw
+    script-run
+;
+
 \ Service list
 : service-list ( -- )
     get-api-key 2drop  \ credential check only; our script re-reads our public key
@@ -1349,7 +1405,9 @@ variable pa-i
     s\" fi" r@ write-line throw
     s\" [ -z \"$NAME\" ] && echo 'Error: --name required' && exit 1" r@ write-line throw
     s\" PAYLOAD=$(jq -cn --arg n \"$NAME\" '{name: $n}')" r@ write-line throw
-    s\" [ -n \"$PORTS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
+    s\" if [ -n \"$PORTS\" ]; then" r@ write-line throw
+    s\"   PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq -c --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(gsub(\"^[[:space:]]+|[[:space:]]+$\"; \"\")) | map(select(. != \"\")) | if length == 0 then error(\"invalid ports\") else . end | map(if test(\"^[0-9]+$\") then tonumber else error(\"invalid port: \" + .) end | if . >= 1 and . <= 65535 then . else error(\"port out of range\") end))}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" [ -n \"$DOMAINS\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg d \"$DOMAINS\" '. + {custom_domains: ($d | split(\",\"))}')" r@ write-line throw
     s\" [ -n \"$TYPE\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq --arg t \"$TYPE\" '. + {service_type: $t}')" r@ write-line throw
     s\" [ -n \"$UOD\" ] && PAYLOAD=$(printf '%s' \"$PAYLOAD\" | jq '. + {unfreeze_on_demand: true}')" r@ write-line throw
@@ -1622,6 +1680,26 @@ variable rot-len
             1 (bye)
         then
         3 sarg session-kill
+        last-rc @ (bye)
+    then
+
+    2dup s\" --freeze" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --freeze requires session ID" type cr
+            1 (bye)
+        then
+        3 sarg session-freeze
+        last-rc @ (bye)
+    then
+
+    2dup s\" --unfreeze" compare 0= if
+        2drop
+        argc @ 4 < if
+            s\" Error: --unfreeze requires session ID" type cr
+            1 (bye)
+        then
+        3 sarg session-unfreeze
         last-rc @ (bye)
     then
 
@@ -2258,7 +2336,9 @@ variable rot-len
     s\" done" r@ write-line throw
     s\" BODY='{}'" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
-    s\" [ -n \"$PORTS\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
+    s\" if [ -n \"$PORTS\" ]; then" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(gsub(\"^[[:space:]]+|[[:space:]]+$\"; \"\")) | map(select(. != \"\")) | if length == 0 then error(\"invalid ports\") else . end | map(if test(\"^[0-9]+$\") then tonumber else error(\"invalid port: \" + .) end | if . >= 1 and . <= 65535 then . else error(\"port out of range\") end))}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/images/$IMAGE_ID/spawn:$BODY\"" r@ write-line throw
     s\" SIGNATURE=$(echo -n \"$MESSAGE\" | unsb_hmac)" r@ write-line throw
@@ -2634,7 +2714,9 @@ variable rot-len
     s\" done" r@ write-line throw
     s\" BODY=$(jq -cn --arg t \"$CLONE_TYPE\" '{type: $t}')" r@ write-line throw
     s\" [ -n \"$NAME\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg n \"$NAME\" '. + {name: $n}')" r@ write-line throw
-    s\" [ -n \"$PORTS\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(tonumber))}')" r@ write-line throw
+    s\" if [ -n \"$PORTS\" ]; then" r@ write-line throw
+    s\"   BODY=$(printf '%s' \"$BODY\" | jq -c --arg p \"$PORTS\" '. + {ports: ($p | split(\",\") | map(gsub(\"^[[:space:]]+|[[:space:]]+$\"; \"\")) | map(select(. != \"\")) | if length == 0 then error(\"invalid ports\") else . end | map(if test(\"^[0-9]+$\") then tonumber else error(\"invalid port: \" + .) end | if . >= 1 and . <= 65535 then . else error(\"port out of range\") end))}') || exit 1" r@ write-line throw
+    s\" fi" r@ write-line throw
     s\" [ -n \"$UN_SHELL\" ] && BODY=$(printf '%s' \"$BODY\" | jq --arg s \"$UN_SHELL\" '. + {shell: $s}')" r@ write-line throw
     s\" TIMESTAMP=$(date +%s)" r@ write-line throw
     s\" MESSAGE=\"$TIMESTAMP:POST:/snapshots/$SNAPSHOT_ID/clone:$BODY\"" r@ write-line throw

@@ -411,6 +411,33 @@ sub cli-path-id($id, Str $label = 'resource ID' --> Str) {
     return $ok;
 }
 
+#| Parse and validate a comma-separated list of ports in 1..65535. Dies on invalid input.
+sub parse-ports(Str $raw --> Array) is export {
+    die "invalid ports list: must not be empty" unless $raw.defined && $raw.trim ne '';
+    my @ports;
+    for $raw.split(',') -> $part {
+        my $token = $part.trim;
+        die "invalid port '$token': expected integer in 1..65535"
+            unless $token ~~ /^ <[0..9]>+ $/;
+        my $p = $token.Int;
+        die "invalid port '$token': expected integer in 1..65535"
+            unless 1 <= $p <= 65535;
+        @ports.push($p);
+    }
+    die "invalid ports list: must not be empty" unless @ports.elems > 0;
+    return @ports;
+}
+
+# CLI variant: report invalid ports as a red error and exit 1
+sub cli-parse-ports(Str $raw --> Array) {
+    my $ok = try parse-ports($raw);
+    unless $ok.defined {
+        note "{$RED}Error: {$!.message}{$RESET}";
+        exit 1;
+    }
+    return $ok;
+}
+
 # Extension to language mapping, kept in sync with
 # detect_language_from_extension() in clients/c/src/un.c
 our %EXT_MAP is export = (
@@ -1392,7 +1419,7 @@ sub service-create(
 ) returns Str is export {
     my %payload = name => $name;
     with-os(%payload, $os);
-    %payload<ports> = $ports.split(',')>>.Int if $ports;
+    %payload<ports> = parse-ports($ports) if $ports;
     %payload<custom_domains> = $domains.split(',') if $domains;
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
@@ -1588,7 +1615,7 @@ sub snapshot-clone(
 ) returns Str is export {
     my %payload = type => $clone-type;
     %payload<name> = $name if $name;
-    %payload<ports> = $ports.split(',')>>.Int if $ports;
+    %payload<ports> = parse-ports($ports) if $ports;
     %payload<shell> = $shell if $shell;
     my %result = api-request("/snapshots/{path-id($snapshot-id)}/clone", 'POST', %payload, :$public-key, :$secret-key);
     return %result<service_id> // %result<session_id> // %result<id> // '';
@@ -1688,7 +1715,7 @@ sub image-spawn(
 ) returns Str is export {
     my %payload;
     %payload<name> = $name if $name;
-    %payload<ports> = $ports.split(',')>>.Int if $ports;
+    %payload<ports> = parse-ports($ports) if $ports;
     %payload<bootstrap> = $bootstrap if $bootstrap;
     %payload<network_mode> = $network-mode if $network-mode;
     my %result = api-request("/images/{path-id($image-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
@@ -2735,7 +2762,7 @@ sub cmd-service(@args, Int :$account-index = -1) {
         with-os(%payload, $TARGET-OS);
 
         if $ports {
-            %payload<ports> = $ports.split(',')>>.Int;
+            %payload<ports> = cli-parse-ports($ports);
         }
 
         if $type {
@@ -3320,7 +3347,7 @@ sub cmd-image(@args, Int :$account-index = -1) {
         my %payload;
         %payload<name> = $name if $name;
         if $ports {
-            %payload<ports> = $ports.split(',')>>.Int;
+            %payload<ports> = cli-parse-ports($ports);
         }
         my %result = api-request("/images/{cli-path-id($spawn-id)}/spawn", 'POST', %payload, :$public-key, :$secret-key);
         say "{$GREEN}Service spawned from image{$RESET}";
@@ -3451,6 +3478,7 @@ sub cmd-snapshot(@args, Int :$account-index = -1) {
 
     if $clone-id {
         $clone-type ||= 'session';
+        cli-parse-ports($ports) if $ports;
         my $new-id = snapshot-clone(cli-path-id($clone-id), :$clone-type, :$name, :$ports, :$shell, :$public-key, :$secret-key);
         say "{$GREEN}Cloned to $clone-type: $new-id{$RESET}";
         return;

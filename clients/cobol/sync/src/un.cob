@@ -734,6 +734,30 @@
            ELSE IF WS-ARG2 = "--kill"
                ACCEPT WS-ID FROM ARGUMENT-VALUE
                PERFORM SESSION-KILL
+           ELSE IF WS-ARG2 = "--freeze"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES
+                   DISPLAY "Error: --freeze requires session ID"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SESSION-FREEZE
+           ELSE IF WS-ARG2 = "--unfreeze"
+               MOVE SPACES TO WS-ID
+               ACCEPT WS-ID FROM ARGUMENT-VALUE
+                   ON EXCEPTION MOVE SPACES TO WS-ID
+               END-ACCEPT
+               IF WS-ID = SPACES
+                   DISPLAY "Error: --unfreeze requires session ID"
+                       UPON SYSERR
+                   MOVE 1 TO RETURN-CODE
+                   STOP RUN
+               END-IF
+               PERFORM SESSION-UNFREEZE
            ELSE IF WS-ARG2 = "--boost"
                MOVE SPACES TO WS-ID
                ACCEPT WS-ID FROM ARGUMENT-VALUE
@@ -1134,6 +1158,35 @@
                "-H 'Content-Type: application/json' "
                "--data-binary @- >/dev/null && "
                "printf '\033[32m%s\033[0m\n' ""Session unboosted: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SESSION-FREEZE.
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s ""$TS:POST:/sessions/$UN_ID/freeze:"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X POST ""$UN_API/sessions/$UN_ID/freeze"" "
+               ">/dev/null && "
+               "printf '\033[32m%s\033[0m\n' "
+               """Session frozen: $UN_ID"""
+               DELIMITED BY SIZE INTO WS-CURL-CMD
+           END-STRING.
+
+           PERFORM RUN-SYSTEM-CMD.
+
+       SESSION-UNFREEZE.
+           STRING "TS=$(date +%s); "
+               "SIG=$(printf %s "
+               """$TS:POST:/sessions/$UN_ID/unfreeze:"" "
+               "| sh -c ""$UNSB_HMAC""); "
+               "UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" sh -c ""$UNSB_REQ"" "
+               "_ -X POST ""$UN_API/sessions/$UN_ID/unfreeze"" "
+               ">/dev/null && "
+               "printf '\033[32m%s\033[0m\n' "
+               """Session unfreezing: $UN_ID"""
                DELIMITED BY SIZE INTO WS-CURL-CMD
            END-STRING.
 
@@ -1733,8 +1786,14 @@
                "--arg bc ""$BC"" --arg u ""$UN_UOD"" "
                "--arg os ""$UN_OS"" --arg v ""$UN_VCPU"" "
                "--slurpfile fl ""$FL"" '{name: $n} "
-               "+ (if $p != """" then {ports: ($p | split("","") "
-               "| map(tonumber))} else {} end) "
+               "+ (if $p != """" then {ports: ($p | split("","") | "
+               "map(gsub(""^[[:space:]]+|[[:space:]]+$""; """")) | "
+               "map(select(. != """")) | "
+               "if length == 0 then error(""invalid ports"") else . "
+               "end | map(if test(""^[0-9]+$"") then tonumber else "
+               "error(""invalid port: "" + .) end | if . >= 1 and "
+               ". <= 65535 then . else error(""port out of range"") "
+               "end))} else {} end) "
                "+ (if $d != """" then "
                "{custom_domains: ($d | split("",""))} "
                "else {} end) "
@@ -2560,8 +2619,14 @@
            STRING "TS=$(date +%s); "
                "BODY=$(jq -cn --arg n ""$UN_NAME"" --arg p ""$UN_PORTS"" "
                "'(if $n != """" then {name: $n} else {} end) + "
-               "(if $p != """" then {ports: ($p | split("","") "
-               "| map(tonumber))} else {} end)') || exit 1; "
+               "(if $p != """" then {ports: ($p | split("","") | "
+               "map(gsub(""^[[:space:]]+|[[:space:]]+$""; """")) | "
+               "map(select(. != """")) | "
+               "if length == 0 then error(""invalid ports"") else . "
+               "end | map(if test(""^[0-9]+$"") then tonumber else "
+               "error(""invalid port: "" + .) end | if . >= 1 and "
+               ". <= 65535 then . else error(""port out of range"") "
+               "end))} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/images/$UN_ID/spawn:$BODY"" | sh -c ""$UNSB_HMAC""); "
                "printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "
                "sh -c ""$UNSB_REQ"" _ -X POST ""$UN_API/images/$UN_ID/spawn"" "
@@ -2857,8 +2922,14 @@
                "BODY=$(jq -cn --arg t ""$UN_TYPE"" --arg n ""$UN_NAME"" "
                "--arg p ""$UN_PORTS"" --arg sh ""$UN_SHELL"" '{type: $t} + "
                "(if $n != """" then {name: $n} else {} end) + "
-               "(if $p != """" then {ports: ($p | split("","") "
-               "| map(tonumber))} else {} end) + "
+               "(if $p != """" then {ports: ($p | split("","") | "
+               "map(gsub(""^[[:space:]]+|[[:space:]]+$""; """")) | "
+               "map(select(. != """")) | "
+               "if length == 0 then error(""invalid ports"") else . "
+               "end | map(if test(""^[0-9]+$"") then tonumber else "
+               "error(""invalid port: "" + .) end | if . >= 1 and "
+               ". <= 65535 then . else error(""port out of range"") "
+               "end))} else {} end) + "
                "(if $sh != """" then {shell: $sh} else {} end)') || exit 1; "
                "SIG=$(printf %s ""$TS:POST:/snapshots/$UN_ID/clone:$BODY"" | sh -c ""$UNSB_HMAC""); "
                "R=$(printf %s ""$BODY"" | UNSB_TS=""$TS"" UNSB_SIG=""$SIG"" "

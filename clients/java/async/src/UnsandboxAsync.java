@@ -359,6 +359,30 @@ public class UnsandboxAsync {
         return value;
     }
 
+    private static List<Integer> parsePorts(String ports) {
+        if (ports == null || ports.trim().isEmpty()) {
+            throw new IllegalArgumentException("Invalid ports: must be a comma-separated list of integers in 1..65535");
+        }
+        List<Integer> portList = new ArrayList<>();
+        for (String p : ports.split(",", -1)) {
+            String t = p.trim();
+            if (!t.matches("\\d+")) {
+                throw new IllegalArgumentException("Invalid port: '" + t + "' (must be an integer in 1..65535)");
+            }
+            int port;
+            try {
+                port = Integer.parseInt(t);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid port: '" + t + "' (must be an integer in 1..65535)");
+            }
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("Invalid port: " + port + " (must be in 1..65535)");
+            }
+            portList.add(port);
+        }
+        return portList;
+    }
+
     private static void ensureDir0700(Path dir) throws IOException {
         if (dir == null) {
             return;
@@ -2178,15 +2202,7 @@ public class UnsandboxAsync {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("name", name);
         if (ports != null && !ports.isEmpty()) {
-            List<Integer> portList = new ArrayList<>();
-            for (String p : ports.split(",")) {
-                try {
-                    portList.add(Integer.parseInt(p.trim()));
-                } catch (NumberFormatException e) {
-                    // Skip invalid port
-                }
-            }
-            data.put("ports", portList);
+            data.put("ports", parsePorts(ports));
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
             data.put("bootstrap", bootstrap);
@@ -3004,17 +3020,7 @@ public class UnsandboxAsync {
             data.put("name", name);
         }
         if (ports != null && !ports.isEmpty()) {
-            List<Integer> portList = new ArrayList<>();
-            for (String p : ports.split(",")) {
-                try {
-                    portList.add(Integer.parseInt(p.trim()));
-                } catch (NumberFormatException ignored) {
-                    // skip non-numeric port token
-                }
-            }
-            if (!portList.isEmpty()) {
-                data.put("ports", portList);
-            }
+            data.put("ports", parsePorts(ports));
         }
         if (shell != null && !shell.isEmpty()) {
             data.put("shell", shell);
@@ -3252,27 +3258,14 @@ public class UnsandboxAsync {
         String secretKey
     ) {
         String iid = validatePathSegment(imageId, "imageId");
-        List<Integer> portList = new ArrayList<>();
-        if (ports != null && !ports.isEmpty()) {
-            for (String p : ports.split(",")) {
-                String t = p.trim();
-                if (t.isEmpty()) {
-                    continue;
-                }
-                try {
-                    portList.add(Integer.parseInt(t));
-                } catch (NumberFormatException e) {
-                    throw new IllegalArgumentException("Invalid port: " + t);
-                }
-            }
-        }
+        List<Integer> portList = (ports != null && !ports.isEmpty()) ? parsePorts(ports) : null;
         String[] creds = resolveCredentials(publicKey, secretKey);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("network_mode", (networkMode != null && !networkMode.isEmpty()) ? networkMode : "zerotrust");
         if (name != null && !name.isEmpty()) {
             data.put("name", name);
         }
-        if (!portList.isEmpty()) {
+        if (portList != null) {
             data.put("ports", portList);
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {

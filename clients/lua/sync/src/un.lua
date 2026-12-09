@@ -2833,9 +2833,13 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 i = i + 1
                 name = args[i]
             elseif args[i] == "--ports" then
+                if i + 1 > #args then
+                    io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
+                    os.exit(1)
+                end
                 i = i + 1
                 local raw_ports = args[i] or ""
-                if raw_ports:match(",%s*$") then
+                if raw_ports:match("^%s*,") or raw_ports:match(",%s*,") or raw_ports:match(",%s*$") then
                     io.stderr:write(RED .. "Error: invalid ports '" .. raw_ports .. "' (expected comma-separated integers 1-65535)" .. RESET .. "\n")
                     os.exit(1)
                 end
@@ -3001,10 +3005,29 @@ if arg and arg[0] and debug.getinfo(1, "S").source == "@" .. arg[0] then
                 i = i + 1
                 name = args[i]
             elseif args[i] == "--ports" then
+                if i + 1 > #args then
+                    io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
+                    os.exit(1)
+                end
                 i = i + 1
+                local raw_ports = args[i] or ""
+                if raw_ports:match("^%s*,") or raw_ports:match(",%s*,") or raw_ports:match(",%s*$") then
+                    io.stderr:write(RED .. "Error: invalid ports '" .. raw_ports .. "' (expected comma-separated integers 1-65535)" .. RESET .. "\n")
+                    os.exit(1)
+                end
                 ports = {}
-                for p in args[i]:gmatch("[^,]+") do
-                    table.insert(ports, tonumber(p))
+                for p in raw_ports:gmatch("[^,]+") do
+                    p = p:match("^%s*(.-)%s*$")
+                    local n = tonumber(p)
+                    if not p:match("^%d+$") or #p > 5 or not n or n < 1 or n > 65535 then
+                        io.stderr:write(RED .. "Error: invalid port '" .. p .. "' (expected integer 1-65535)" .. RESET .. "\n")
+                        os.exit(1)
+                    end
+                    table.insert(ports, math.floor(n))
+                end
+                if #ports == 0 then
+                    io.stderr:write(RED .. "Error: --ports requires comma-separated integers 1-65535" .. RESET .. "\n")
+                    os.exit(1)
                 end
             end
             i = i + 1

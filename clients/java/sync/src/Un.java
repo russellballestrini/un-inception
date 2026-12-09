@@ -320,6 +320,30 @@ public class Un {
         return value;
     }
 
+    private static List<Integer> parsePorts(String ports) {
+        if (ports == null || ports.trim().isEmpty()) {
+            throw new IllegalArgumentException("Invalid ports: must be a comma-separated list of integers in 1..65535");
+        }
+        List<Integer> portList = new ArrayList<>();
+        for (String p : ports.split(",", -1)) {
+            String t = p.trim();
+            if (!t.matches("\\d+")) {
+                throw new IllegalArgumentException("Invalid port: '" + t + "' (must be an integer in 1..65535)");
+            }
+            int port;
+            try {
+                port = Integer.parseInt(t);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Invalid port: '" + t + "' (must be an integer in 1..65535)");
+            }
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("Invalid port: " + port + " (must be in 1..65535)");
+            }
+            portList.add(port);
+        }
+        return portList;
+    }
+
     private static void ensureDir0700(Path dir) throws IOException {
         if (dir == null) {
             return;
@@ -2265,16 +2289,7 @@ public class Un {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("name", name);
         if (ports != null && !ports.isEmpty()) {
-            // Parse ports string into list
-            List<Integer> portList = new ArrayList<>();
-            for (String p : ports.split(",")) {
-                try {
-                    portList.add(Integer.parseInt(p.trim()));
-                } catch (NumberFormatException e) {
-                    // Skip invalid port
-                }
-            }
-            data.put("ports", portList);
+            data.put("ports", parsePorts(ports));
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
             data.put("bootstrap", bootstrap);
@@ -3131,17 +3146,7 @@ public class Un {
             data.put("name", name);
         }
         if (ports != null && !ports.isEmpty()) {
-            List<Integer> portList = new ArrayList<>();
-            for (String p : ports.split(",")) {
-                try {
-                    portList.add(Integer.parseInt(p.trim()));
-                } catch (NumberFormatException e) {
-                    // Skip invalid port
-                }
-            }
-            if (!portList.isEmpty()) {
-                data.put("ports", portList);
-            }
+            data.put("ports", parsePorts(ports));
         }
         if (shell != null && !shell.isEmpty()) {
             data.put("shell", shell);
@@ -3536,15 +3541,7 @@ public class Un {
             data.put("name", name);
         }
         if (ports != null && !ports.isEmpty()) {
-            List<Integer> portList = new ArrayList<>();
-            for (String p : ports.split(",")) {
-                try {
-                    portList.add(Integer.parseInt(p.trim()));
-                } catch (NumberFormatException e) {
-                    // Skip invalid port
-                }
-            }
-            data.put("ports", portList);
+            data.put("ports", parsePorts(ports));
         }
         if (bootstrap != null && !bootstrap.isEmpty()) {
             data.put("bootstrap", bootstrap);

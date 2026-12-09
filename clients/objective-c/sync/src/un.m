@@ -2492,7 +2492,18 @@ void cmdExecute(NSArray* args) {
     }
 
     {
-        int exitCode = [[result objectForKey:@"exit_code"] intValue];
+        int exitCode = 0;
+        id ecVal = [result objectForKey:@"exit_code"];
+        id finalSt = [result objectForKey:@"status"];
+        if ([ecVal respondsToSelector:@selector(intValue)]) {
+            exitCode = [ecVal intValue];
+        }
+        if (exitCode == 0 && [finalSt isKindOfClass:[NSString class]] &&
+            ([(NSString*)finalSt isEqualToString:@"failed"] ||
+             [(NSString*)finalSt isEqualToString:@"timeout"] ||
+             [(NSString*)finalSt isEqualToString:@"cancelled"])) {
+            exitCode = 1;
+        }
         /* Clamp non-zero exit codes into 1..255 so they never wrap to 0 */
         if (exitCode != 0 && (exitCode < 1 || exitCode > 255)) exitCode = exitCode < 0 ? 1 : 255;
         exit(exitCode);

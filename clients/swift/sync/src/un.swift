@@ -276,6 +276,28 @@ func validatePathSegment(_ value: String, name: String = "id") throws -> String 
     return value
 }
 
+/// Parse a comma-separated ports string, enforcing non-empty ASCII-digit tokens in 1..65535.
+func parsePorts(_ raw: String) -> [Int] {
+    let parts = raw.components(separatedBy: ",")
+    var ports: [Int] = []
+    for part in parts {
+        let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty,
+              token.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+              let port = Int(token),
+              port >= 1 && port <= 65535 else {
+            fputs("Error: invalid port '\(token)' (expected integer in 1..65535)\n", stderr)
+            exit(1)
+        }
+        ports.append(port)
+    }
+    if ports.isEmpty {
+        fputs("Error: invalid ports list '\(raw)' (expected comma-separated integers in 1..65535)\n", stderr)
+        exit(1)
+    }
+    return ports
+}
+
 /// Validate a PaaS log source ("all", "api", "portal", or "pool/<node>") and return "/logs/...".
 func buildLogsPath(_ source: String, stream: Bool = false) throws -> String {
     let suffix = stream ? "/stream" : ""
@@ -2675,7 +2697,7 @@ func handleServiceCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
             exit(2)
         }
 
-        let ports = portsStr.components(separatedBy: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let ports = parsePorts(portsStr)
 
         var bootstrapContent: String? = nil
         if let bootstrapFile = args.bootstrapFile {
@@ -2786,7 +2808,7 @@ func handleSnapshotCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         let cloneType = args.cloneType ?? "session"
         var ports: [Int]? = nil
         if let portsStr = args.ports {
-            ports = portsStr.components(separatedBy: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            ports = parsePorts(portsStr)
         }
 
         let result = try cloneSnapshot(
@@ -2859,7 +2881,7 @@ func handleImageCommand(_ args: CLIArgs, _ pk: String, _ sk: String) throws {
         }
         var ports: [Int]? = nil
         if let portsStr = args.ports {
-            ports = portsStr.components(separatedBy: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            ports = parsePorts(portsStr)
         }
         let result = try spawnFromImage(
             spawnId,

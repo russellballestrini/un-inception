@@ -1508,6 +1508,8 @@ contains
         write(*, '(A)') 'Session options:'
         write(*, '(A)') '  -l, --list      List active sessions'
         write(*, '(A)') '  --kill ID       Terminate session'
+        write(*, '(A)') '  --freeze ID     Freeze session'
+        write(*, '(A)') '  --unfreeze ID   Unfreeze session'
         write(*, '(A)') '  --snapshot ID   Snapshot session (--snapshot-name N, --hot = live)'
         write(*, '(A)') ''
         write(*, '(A)') 'Service options:'
@@ -1738,9 +1740,12 @@ contains
         character(len=256) :: snap_name
         integer :: i, stat, boost_vcpu, ios
         logical :: list_mode, kill_mode, snap_mode, hot_mode, boost_mode, unboost_mode
+        logical :: freeze_mode, unfreeze_mode
 
         list_mode = .false.
         kill_mode = .false.
+        freeze_mode = .false.
+        unfreeze_mode = .false.
         snap_mode = .false.
         hot_mode = .false.
         boost_mode = .false.
@@ -1758,6 +1763,18 @@ contains
                 list_mode = .true.
             else if (trim(arg) == '--kill') then
                 kill_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--freeze') then
+                freeze_mode = .true.
+                if (i+1 <= arg_count()) then
+                    call get_arg(i+1, session_id)
+                    i = i + 1
+                end if
+            else if (trim(arg) == '--unfreeze') then
+                unfreeze_mode = .true.
                 if (i+1 <= arg_count()) then
                     call get_arg(i+1, session_id)
                     i = i + 1
@@ -1860,6 +1877,30 @@ contains
                 'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X DELETE "$UN_API/sessions/$UN_ID" ', &
                 ') || exit 1; ', &
                 'printf "\033[32m%s\033[0m\n" "Session terminated: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (freeze_mode) then
+            if (len_trim(session_id) == 0) then
+                write(0, '(A)') 'Error: --freeze requires a session ID'
+                stop 1
+            end if
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/freeze:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/freeze" ', &
+                ') || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Session frozen: $UN_ID"'
+            call run_cli(full_cmd)
+        else if (unfreeze_mode) then
+            if (len_trim(session_id) == 0) then
+                write(0, '(A)') 'Error: --unfreeze requires a session ID'
+                stop 1
+            end if
+            write(full_cmd, '(20A)') &
+                'TS=$(date +%s); ', &
+                'SIG=$(printf %s "$TS:POST:/sessions/$UN_ID/unfreeze:" | sh -c "$UNSB_HMAC"); ', &
+                'R=$(UNSB_TS="$TS" UNSB_SIG="$SIG" sh -c "$UNSB_CURL" _ -X POST "$UN_API/sessions/$UN_ID/unfreeze" ', &
+                ') || exit 1; ', &
+                'printf "\033[32m%s\033[0m\n" "Session unfreezing: $UN_ID"'
             call run_cli(full_cmd)
         else if (boost_mode) then
             if (len_trim(session_id) == 0) then
@@ -2793,7 +2834,10 @@ contains
                 'TS=$(date +%s); ', &
                 'BODY=$(jq -cn --arg t "$UN_TYPE" --arg n "$UN_NAME" --arg p "$UN_PORTS" --arg d "$UN_DOMAINS" ', &
                 '--arg sh "$UN_SHELL" ''{type: $t} + (if $n != "" then {name: $n} else {} end) + ', &
-                '(if $p != "" then {ports: ($p | split(",") | map(tonumber))} else {} end) + ', &
+                '(if $p != "" then {ports: ($p | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) | ', &
+                'map(select(. != "")) | if length == 0 then error("invalid ports") else . end | ', &
+                'map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | ', &
+                'if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
                 '| map(select(. != "")))} else {} end) + ', &
                 '(if $sh != "" then {shell: $sh} else {} end)'') || exit 1; ', &
@@ -3053,7 +3097,10 @@ contains
             write(full_cmd, '(25A)') &
                 'BODY=$(jq -cn --arg n "$UN_NAME" --arg p "$UN_PORTS" --arg d "$UN_DOMAINS" ', &
                 '''(if $n != "" then {name: $n} else {} end) + ', &
-                '(if $p != "" then {ports: ($p | split(",") | map(tonumber))} else {} end) + ', &
+                '(if $p != "" then {ports: ($p | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) | ', &
+                'map(select(. != "")) | if length == 0 then error("invalid ports") else . end | ', &
+                'map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | ', &
+                'if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end) + ', &
                 '(if $d != "" then {custom_domains: ($d | split(",") | map(ltrimstr(" ") | rtrimstr(" ")) ', &
                 '| map(select(. != "")))} else {} end)'') ', &
                 '|| exit 1; ', &

@@ -1470,10 +1470,10 @@ fn resolve_exec_body(response string, pub_key string, secret_key string, what st
 	return response
 }
 
-fn cmd_session(list bool, kill string, boost string, unboost string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
+fn cmd_session(list bool, kill string, freeze string, unfreeze string, boost string, unboost string, shell string, network string, vcpu int, target_os string, tmux bool, screen bool, input_files []string, api_key string) {
 	pub_key := public_key_for(api_key)
 	secret_key := get_secret_key()
-	require_path_ids([kill, boost, unboost])
+	require_path_ids([kill, freeze, unfreeze, boost, unboost])
 
 	if list {
 		sig_prefix := signed_shell_prefix('GET', '/sessions', '', secret_key)
@@ -1487,6 +1487,24 @@ fn cmd_session(list bool, kill string, boost string, unboost string, shell strin
 		cmd := sig_prefix + curl_base('DELETE', '/sessions/' + kill, pub_key)
 		exec_curl(cmd)
 		println('${green}Session terminated: ${kill}${reset}')
+		return
+	}
+
+	if freeze != '' {
+		body := '{}'
+		sig_prefix := signed_shell_prefix('POST', '/sessions/${freeze}/freeze', body, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + freeze + '/freeze', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		exec_curl_body(cmd, body)
+		println('${green}Session frozen: ${freeze}${reset}')
+		return
+	}
+
+	if unfreeze != '' {
+		body := '{}'
+		sig_prefix := signed_shell_prefix('POST', '/sessions/${unfreeze}/unfreeze', body, secret_key)
+		cmd := sig_prefix + curl_base('POST', '/sessions/' + unfreeze + '/unfreeze', pub_key) + " -H 'Content-Type: application/json' --data-binary @BODYFILE"
+		exec_curl_body(cmd, body)
+		println('${green}Session unfreezing: ${unfreeze}${reset}')
 		return
 	}
 
@@ -3186,6 +3204,8 @@ fn main() {
 	if args[1] == 'session' {
 		mut list := false
 		mut kill := ''
+		mut freeze := ''
+		mut unfreeze := ''
 		mut boost := ''
 		mut unboost := ''
 		mut shell := ''
@@ -3205,6 +3225,22 @@ fn main() {
 				'--kill' {
 					i++
 					kill = args[i]
+				}
+				'--freeze' {
+					if i + 1 >= args.len || args[i + 1] == '' || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --freeze requires a session ID${reset}')
+						exit(1)
+					}
+					i++
+					freeze = args[i]
+				}
+				'--unfreeze' {
+					if i + 1 >= args.len || args[i + 1] == '' || args[i + 1].starts_with('-') {
+						eprintln('${red}Error: --unfreeze requires a session ID${reset}')
+						exit(1)
+					}
+					i++
+					unfreeze = args[i]
 				}
 				'--boost' {
 					if i + 1 >= args.len {
@@ -3296,7 +3332,7 @@ fn main() {
 			return
 		}
 
-		cmd_session(list, kill, boost, unboost, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
+		cmd_session(list, kill, freeze, unfreeze, boost, unboost, shell, network, vcpu, target_os, tmux, screen, input_files, api_key)
 		return
 	}
 

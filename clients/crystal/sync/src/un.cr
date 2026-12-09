@@ -442,6 +442,29 @@ def path_id(id : String, label = "resource ID") : String
   id
 end
 
+def parse_ports(ports_str : String) : Array(Int32)
+  parts = ports_str.split(',')
+  ports = [] of Int32
+  parts.each do |raw|
+    token = raw.strip
+    unless token.matches?(/\A[0-9]+\z/)
+      STDERR.puts "#{RED}Error: invalid port '#{token}' (expected integer in 1..65535)#{RESET}"
+      exit 1
+    end
+    port = token.to_i32?
+    if port.nil? || port < 1 || port > 65535
+      STDERR.puts "#{RED}Error: invalid port '#{token}' (expected integer in 1..65535)#{RESET}"
+      exit 1
+    end
+    ports << port
+  end
+  if ports.empty?
+    STDERR.puts "#{RED}Error: invalid ports list '#{ports_str}' (expected comma-separated integers in 1..65535)#{RESET}"
+    exit 1
+  end
+  ports
+end
+
 def api_request_with_sudo(endpoint : String, public_key : String, secret_key : String?, method = "GET", data : JSON::Any? = nil) : {Int32, JSON::Any}
   url = URI.parse(API_BASE + endpoint)
   headers = HTTP::Headers{
@@ -1472,7 +1495,7 @@ def cmd_image(args)
       payload.as_h["name"] = JSON::Any.new(name)
     end
     if ports_str = args[:image_ports]?.as?(String)
-      ports = ports_str.split(',').map(&.to_i)
+      ports = parse_ports(ports_str)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
     end
     result = api_request("/images/#{path_id(spawn_id)}/spawn", public_key, secret_key, method: "POST", data: payload)
@@ -1656,7 +1679,7 @@ def cmd_snapshot(args)
       payload.as_h["name"] = JSON::Any.new(name)
     end
     if ports_str = (args[:snapshot_ports]?.as?(String) || args[:ports]?.as?(String))
-      ports = ports_str.split(',').map(&.to_i)
+      ports = parse_ports(ports_str)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
     end
     if shell = (args[:snapshot_shell]?.as?(String) || args[:shell]?.as?(String))
@@ -2174,7 +2197,7 @@ def cmd_service(args)
 
     # Add ports
     if ports_str = args[:ports]?.as?(String)
-      ports = ports_str.split(',').map(&.to_i)
+      ports = parse_ports(ports_str)
       payload.as_h["ports"] = JSON.parse(ports.to_json)
     end
 

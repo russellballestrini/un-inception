@@ -652,6 +652,44 @@ session_unboost(SessionId) :-
         []),
     signed_shell(SecretKey, Cmd, 0).
 
+% Session freeze
+session_freeze(SessionId) :-
+    get_secret_key(SecretKey),
+    set_path_id(SessionId),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:POST:/sessions/$UN_ID/freeze:"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/sessions/$UN_ID/freeze" --un-auth) || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) echo -e "\\x1b[32mSession frozen: $UN_ID\\x1b[0m" ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
+% Session unfreeze
+session_unfreeze(SessionId) :-
+    get_secret_key(SecretKey),
+    set_path_id(SessionId),
+    atomic_list_concat([
+        'TIMESTAMP=$(date +%s); ',
+        'MESSAGE="$TIMESTAMP:POST:/sessions/$UN_ID/unfreeze:"; ',
+        'SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); ',
+        'RESP=$(curl -s -w \'\\n%{http_code}\' -X POST "$UN_API/sessions/$UN_ID/unfreeze" --un-auth) || exit 1; ',
+        'HTTP_CODE=$(printf "%s\\n" "$RESP" | tail -n1); ',
+        'RESP_BODY=$(printf "%s\\n" "$RESP" | sed \'$d\'); ',
+        'case "$HTTP_CODE" in ',
+        '2[0-9][0-9]) echo -e "\\x1b[32mSession unfreezing: $UN_ID\\x1b[0m" ;; ',
+        '*) echo -e "\\x1b[31mError: HTTP $HTTP_CODE\\x1b[0m" >&2; ',
+        '[ -n "$RESP_BODY" ] && printf "%s\\n" "$RESP_BODY" >&2; exit 1 ;; ',
+        'esac'
+    ], Cmd),
+    signed_shell(SecretKey, Cmd, 0).
+
 % Session create with optional input files
 session_create(Shell, InputFiles) :-
     get_secret_key(SecretKey),
@@ -943,7 +981,7 @@ service_body_env(Name, Ports, Bootstrap, BootstrapFile, ServiceType) :-
 service_body_cmd(Cmd) :-
     atomic_list_concat([
     'BODY=$(jq -cn --arg f "[$INPUT_FILES]" \'{name: env.UN_NAME}',
-    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)',
+    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")) | if length == 0 then error("invalid ports") else . end | map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end)',
     ' + (if env.UN_BOOTSTRAP != "" then {bootstrap: env.UN_BOOTSTRAP} else {} end)',
     ' + (if env.UN_STYPE != "" then {service_type: env.UN_STYPE} else {} end)',
     ' + (if $f != "[]" then {input_files: ($f | fromjson)} else {} end)',
@@ -1255,7 +1293,7 @@ image_spawn(ImageId, Name, Ports) :-
     get_secret_key(SecretKey),
     un_env(['UN_ID'=ImageId, 'UN_NAME'=Name, 'UN_PORTS'=Ports]),
     format(atom(Cmd),
-        'BODY=$(jq -cn \'(if env.UN_NAME != "" then {name: env.UN_NAME} else {} end) + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/spawn:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/spawn" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq . && echo -e "\\x1b[32mService spawned from image\\x1b[0m"',
+        'BODY=$(jq -cn \'(if env.UN_NAME != "" then {name: env.UN_NAME} else {} end) + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")) | if length == 0 then error("invalid ports") else . end | map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end)\') || exit 1; TIMESTAMP=$(date +%s); MESSAGE="$TIMESTAMP:POST:/images/$UN_ID/spawn:$BODY"; SIGNATURE=$(hmac "$UN_SK" "$MESSAGE"); curl -s -X POST "$UN_API/images/$UN_ID/spawn" -H "Content-Type: application/json" --un-auth --un-body "$BODY" | jq . && echo -e "\\x1b[32mService spawned from image\\x1b[0m"',
         []),
     signed_shell(SecretKey, Cmd, 0).
 
@@ -1364,6 +1402,20 @@ handle_session(['--list'|_]) :- !, session_list.
 handle_session(['-l'|_]) :- !, session_list.
 handle_session(['--kill', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
 handle_session(['--destroy', SessionId|_]) :- !, or_halt(session_kill(SessionId)).
+handle_session(Args) :-
+    append(_, ['--freeze', SessionId|_], Args), !,
+    or_halt(session_freeze(SessionId)).
+handle_session(Args) :-
+    memberchk('--freeze', Args), !,
+    write(user_error, 'Error: --freeze requires session ID\n'),
+    halt(1).
+handle_session(Args) :-
+    append(_, ['--unfreeze', SessionId|_], Args), !,
+    or_halt(session_unfreeze(SessionId)).
+handle_session(Args) :-
+    memberchk('--unfreeze', Args), !,
+    write(user_error, 'Error: --unfreeze requires session ID\n'),
+    halt(1).
 handle_session(Args) :-
     append(_, ['--boost', SessionId|_], Args), !,
     parse_boost_vcpu(Args, Vcpu),
@@ -2195,6 +2247,6 @@ snapshot_clone_body_cmd(Cmd) :-
     atomic_list_concat([
     'BODY=$(jq -cn \'{type: env.UN_CTYPE}',
     ' + (if env.UN_NAME != "" then {name: env.UN_NAME} else {} end)',
-    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub(" "; "") | tonumber))} else {} end)',
+    ' + (if env.UN_PORTS != "" then {ports: (env.UN_PORTS | split(",") | map(gsub("^[[:space:]]+|[[:space:]]+$"; "")) | map(select(. != "")) | if length == 0 then error("invalid ports") else . end | map(if test("^[0-9]+$") then tonumber else error("invalid port: " + .) end | if . >= 1 and . <= 65535 then . else error("port out of range") end))} else {} end)',
     ' + (if env.UN_SHELL != "" then {shell: env.UN_SHELL} else {} end)\') || exit 1;'
     ], Cmd).

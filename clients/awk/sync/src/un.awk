@@ -3525,6 +3525,18 @@ END {
             session_list()
         } else if (ARGC >= 4 && ARGV[2] == "--kill") {
             session_kill(ARGV[3])
+        } else if (ARGC >= 3 && ARGV[2] == "--freeze") {
+            if (ARGC < 4 || ARGV[3] == "" || substr(ARGV[3], 1, 1) == "-") {
+                print RED "Error: --freeze requires a session ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            session_freeze(ARGV[3])
+        } else if (ARGC >= 3 && ARGV[2] == "--unfreeze") {
+            if (ARGC < 4 || ARGV[3] == "" || substr(ARGV[3], 1, 1) == "-") {
+                print RED "Error: --unfreeze requires a session ID" RESET > "/dev/stderr"
+                exit 1
+            }
+            session_unfreeze(ARGV[3])
         } else if (ARGC >= 3 && ARGV[2] == "--boost") {
             if (ARGC < 4 || ARGV[3] == "" || substr(ARGV[3], 1, 1) == "-") {
                 print RED "Error: --boost requires a session ID" RESET > "/dev/stderr"
@@ -3574,11 +3586,13 @@ END {
             # --restore takes snapshot ID directly
             session_restore(ARGV[3])
         } else {
-            # Parse session creation or reordered boost/unboost arguments
+            # Parse session creation or reordered freeze/unfreeze/boost/unboost arguments
             shell = ""
             network = ""
             vcpu = ""
             input_files = ""
+            freeze_id = ""
+            unfreeze_id = ""
             boost_id = ""
             unboost_id = ""
 
@@ -3596,6 +3610,20 @@ END {
                         exit 1
                     }
                     vcpu = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--freeze") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --freeze requires a session ID" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    freeze_id = ARGV[i + 1]
+                    i += 2
+                } else if (ARGV[i] == "--unfreeze") {
+                    if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
+                        print RED "Error: --unfreeze requires a session ID" RESET > "/dev/stderr"
+                        exit 1
+                    }
+                    unfreeze_id = ARGV[i + 1]
                     i += 2
                 } else if (ARGV[i] == "--boost") {
                     if (i + 1 >= ARGC || ARGV[i + 1] == "" || substr(ARGV[i + 1], 1, 1) == "-") {
@@ -3627,7 +3655,11 @@ END {
                 }
             }
 
-            if (boost_id != "") {
+            if (freeze_id != "") {
+                session_freeze(freeze_id)
+            } else if (unfreeze_id != "") {
+                session_unfreeze(unfreeze_id)
+            } else if (boost_id != "") {
                 session_boost(boost_id, (vcpu != "" ? vcpu : 2))
             } else if (unboost_id != "") {
                 session_unboost(unboost_id)

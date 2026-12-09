@@ -79,6 +79,24 @@ let validatePathId (id: string) : string =
         exit 1
     id
 
+let parsePorts (raw: string) : obj[] =
+    let isAsciiDigit (c: char) = c >= '0' && c <= '9'
+    if String.IsNullOrWhiteSpace(raw) then
+        eprintfn "%sError: invalid ports list '%s' (expected comma-separated integers in 1..65535)%s" red (if isNull raw then "" else raw) reset
+        exit 1
+    let parts = raw.Split(',')
+    parts
+    |> Array.map (fun p ->
+        let token = p.Trim()
+        if String.IsNullOrEmpty(token) || not (Seq.forall isAsciiDigit token) then
+            eprintfn "%sError: invalid port '%s' (expected integer in 1..65535)%s" red token reset
+            exit 1
+        match Int32.TryParse(token) with
+        | true, port when port >= 1 && port <= 65535 -> box port
+        | _ ->
+            eprintfn "%sError: invalid port '%s' (expected integer in 1..65535)%s" red token reset
+            exit 1)
+
 // Mirrors detect_language_from_extension in clients/c/src/un.c
 let extMap =
     Map.ofList [
@@ -2083,7 +2101,7 @@ let cmdImage (args: Args) =
         if args.ImageName.IsSome then
             payload <- payload @ [("name", box args.ImageName.Value)]
         if args.ImagePorts.IsSome then
-            let ports = args.ImagePorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
+            let ports = parsePorts args.ImagePorts.Value
             payload <- payload @ [("ports", box ports)]
         let result = apiRequest (sprintf "/images/%s/spawn" (validatePathId args.ImageSpawn.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sService spawned from image%s" green reset
@@ -2131,7 +2149,7 @@ let cmdSnapshot (args: Args) =
         if args.SnapshotShell.IsSome then
             payload <- payload @ [("shell", box args.SnapshotShell.Value)]
         if args.SnapshotPorts.IsSome then
-            let ports = args.SnapshotPorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
+            let ports = parsePorts args.SnapshotPorts.Value
             payload <- payload @ [("ports", box ports)]
         let result = apiRequest (sprintf "/snapshots/%s/clone" (validatePathId args.SnapshotClone.Value)) "POST" (Some payload) publicKey secretKey
         printfn "%sCreated from snapshot%s" green reset
@@ -2302,7 +2320,7 @@ let cmdService (args: Args) =
     elif args.ServiceName.IsSome then
         let mutable payload = [("name", box args.ServiceName.Value)]
         if args.ServicePorts.IsSome then
-            let ports = args.ServicePorts.Value.Split(',') |> Array.map (fun p -> box (int (p.Trim())))
+            let ports = parsePorts args.ServicePorts.Value
             payload <- payload @ [("ports", box (ResizeArray<obj>(ports)))]
         if args.ServiceDomains.IsSome then
             // --domains a.com,b.com -> "custom_domains": ["a.com", "b.com"]
